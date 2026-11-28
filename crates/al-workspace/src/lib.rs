@@ -1679,6 +1679,30 @@ fn file_object_identities(
         .collect()
 }
 
+/// The manifest `preprocessorSymbols` of the package a virtual source file
+/// belongs to. Virtual files sit in `virtual_file::cache_dir()/<package>/`,
+/// where no `app.json` exists, so the file index finds no symbols for them.
+/// Same-named packages share a folder: the symbols are used only when every
+/// such package lists the same ones. `None` for any other path.
+fn virtual_file_symbols(workspace: &Workspace, path: &Path) -> Option<Arc<[String]>> {
+    let package_dir = path.parent()?;
+    if package_dir.parent()? != al_symbols::virtual_file::cache_dir() {
+        return None;
+    }
+    let dir_name = package_dir.file_name()?.to_str()?;
+    let mut found: Option<Arc<[String]>> = None;
+    for app_path in workspace.symbols.app_paths_in_package_dir(dir_name) {
+        let symbols = al_symbols::source_index::get_or_build(&app_path)
+            .ok()?
+            .preprocessor_symbols();
+        match &found {
+            Some(previous) if *previous != symbols => return None,
+            _ => found = Some(symbols),
+        }
+    }
+    found
+}
+
 /// Update workspace index and document cache when a file is opened or changed.
 ///
 /// Parses the text exactly once, warms the document cache with the resulting
@@ -1691,7 +1715,10 @@ fn file_object_identities(
 pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     let symbols = uri
         .to_file_path()
-        .map(|path| workspace.file_index.preprocessor_symbols_for(&path))
+        .map(|path| {
+            virtual_file_symbols(workspace, &path)
+                .unwrap_or_else(|| workspace.file_index.preprocessor_symbols_for(&path))
+        })
         .unwrap_or_default();
     workspace
         .documents

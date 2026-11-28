@@ -163,8 +163,10 @@ and the analyzer disagree about what a keyword is" drift.
   obsolete-use `AL-NL008`, and architecture-layer `AL-NL009` diagnostics share the editor,
   CLI/daemon, and native build surfaces. `al.enableNativeLint` and `al.nativeLintRules` are
   honored.
-- 🟡 The build and fix commands in `al-lsp` (`server/daemon/build_dispatch/`) parse without the
-  app's `preprocessorSymbols`, so `#if` blocks on those symbols are inactive there.
+- 🟡 Two cases parse without `preprocessorSymbols`, so `#if` blocks on those symbols are inactive
+  there: text sent to the daemon with no file path (`sort-members` with supplied content), and a
+  file outside every app. A package's virtual source file takes the package manifest's symbols,
+  unless same-named packages list different ones.
 - 🟡 Formatter line wrapping is intentionally limited to supported single-line object properties.
   It does not attempt general expression reflow.
 

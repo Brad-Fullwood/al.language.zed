@@ -1508,3 +1508,85 @@ mod call_graph_progress_tests {
         assert_eq!(progress.snapshot().state, DependencySourceState::Ready);
     }
 }
+
+mod virtual_file_symbol_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn write_package(path: &Path, app_id: &str, name: &str, symbols: &str) {
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Test" Version="1.0.0.0" />{symbols}</Package>"#
+        );
+        let mut zip_data = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut zip_data));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("NavxManifest.xml", options).unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.start_file("SymbolReference.json", options).unwrap();
+            zip.write_all(br#"{"Tables":[]}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut bytes = Vec::from(&b"NAVX"[..]);
+        bytes.resize(40, 0);
+        bytes.extend_from_slice(&zip_data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    const CLEAN24: &str =
+        r#"<PreprocessorSymbols><PreprocessorSymbol Name="CLEAN24" /></PreprocessorSymbols>"#;
+
+    fn virtual_uri(package: &str) -> url::Url {
+        let path = al_symbols::virtual_file::cache_dir()
+            .join(al_symbols::virtual_file::package_dir_name(package))
+            .join("Probe.Codeunit.al");
+        url::Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn a_virtual_file_takes_its_packages_manifest_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Gated Symbols Probe.app");
+        write_package(
+            &app,
+            "31111111-1111-1111-1111-111111111111",
+            "Gated Symbols Probe",
+            CLEAN24,
+        );
+        let workspace = Workspace::new();
+        workspace.symbols.load_packages(&[&app]).unwrap();
+
+        let uri = virtual_uri("Gated Symbols Probe");
+        on_document_change(&workspace, &uri, "codeunit 50100 Probe\n{\n}\n");
+        assert_eq!(
+            &*workspace.documents.preprocessor_symbols(&uri),
+            ["CLEAN24".to_string()]
+        );
+    }
+
+    #[test]
+    fn same_named_packages_with_other_symbols_give_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.app");
+        let second = dir.path().join("second.app");
+        let name = "Split Symbols Probe";
+        write_package(
+            &first,
+            "41111111-1111-1111-1111-111111111111",
+            name,
+            CLEAN24,
+        );
+        write_package(
+            &second,
+            "42222222-2222-2222-2222-222222222222",
+            name,
+            "<PreprocessorSymbols />",
+        );
+        let workspace = Workspace::new();
+        workspace.symbols.load_packages(&[&first, &second]).unwrap();
+
+        let uri = virtual_uri(name);
+        on_document_change(&workspace, &uri, "codeunit 50100 Probe\n{\n}\n");
+        assert!(workspace.documents.preprocessor_symbols(&uri).is_empty());
+    }
+}

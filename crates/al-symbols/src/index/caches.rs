@@ -234,6 +234,27 @@ impl SymbolIndex {
             .map(|record| record.value().path.clone())
     }
 
+    /// The `.app` paths of the packages whose virtual source files are
+    /// written under `dir_name`, the folder that
+    /// [`crate::virtual_file::package_dir_name`] gives for a display name.
+    /// Same-named packages share a folder, so this can return several paths.
+    pub fn app_paths_in_package_dir(&self, dir_name: &str) -> Vec<std::path::PathBuf> {
+        let folded = fold_name(dir_name);
+        let mut paths: Vec<_> = self
+            .app_paths
+            .iter()
+            .filter(|record| {
+                fold_name(&crate::virtual_file::package_dir_name(
+                    &record.value().name_key,
+                )) == folded
+            })
+            .map(|record| record.value().path.clone())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
     /// Resolve the `.app` path of the package `entry` was indexed from.
     ///
     /// [`Self::app_path`] looks a package up by display name and picks one of
