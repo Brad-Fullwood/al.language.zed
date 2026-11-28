@@ -341,7 +341,7 @@ mod tests {
         let got = AuthSettings::for_project_root(dir.path(), tenant).unwrap();
         assert_eq!(got.client_id, "11111111-2222-3333-4444-555555555555");
         let other =
-            AuthSettings::for_project_root(dir.path(), "5c823c3b-d5c9-4853-b74c-d59b81265f78")
+            AuthSettings::for_project_root(dir.path(), "7f3e2a10-5b4c-4d8e-9a61-0c2d3e4f5a6b")
                 .unwrap();
         assert_eq!(other, AuthSettings::default());
     }

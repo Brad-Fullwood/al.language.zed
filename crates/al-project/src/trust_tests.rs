@@ -995,7 +995,7 @@ fn a_cloud_target_without_a_registered_tenant_is_refused() {
         cloud.clone().with_tenant(Some("default"), None),
         cloud
             .clone()
-            .with_tenant(Some("5c823c3b-d5c9-4853-b74c-d59b81265f78"), None),
+            .with_tenant(Some("7f3e2a10-5b4c-4d8e-9a61-0c2d3e4f5a6b"), None),
     ] {
         let error = authorize_cached_credential(
             project.path(),

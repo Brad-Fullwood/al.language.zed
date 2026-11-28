@@ -256,7 +256,7 @@ package-semantic-equivalence check.
 > global function (a list taken from an `alc` probe) or, in a table, a Record method. Calls in
 > pages, table extensions and the other kinds are not checked, because the base object's procedures
 > are not loaded. `AL0132` needs the table in the workspace or a loaded package. Type mismatches,
-> overload resolution and everything else still need `alc` or the bridge. On the DMS project `alc` reports 0 errors and the native pass 0.
+> overload resolution and everything else still need `alc` or the bridge. On the reference project `alc` reports 0 errors and the native pass 0.
 > Findings: `journey-02-pack-native-accepts-unquoted-missing-field`,
 > `journey-03-lsp-undeclared-identifier-no-diagnostic`.
 

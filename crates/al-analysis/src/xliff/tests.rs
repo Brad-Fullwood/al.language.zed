@@ -1524,8 +1524,8 @@ fn refresh_keeps_the_al_object_target_of_the_generated_unit() {
 #[test]
 fn generated_file_follows_alc_naming_and_layout() {
     assert_eq!(
-        generated_xlf_file_name("Advania UK_DMS Customisation"),
-        "Advania UK_DMS Customisation.g.xlf"
+        generated_xlf_file_name("Contoso Ltd_Sales Customisation"),
+        "Contoso Ltd_Sales Customisation.g.xlf"
     );
     assert_eq!(generated_xlf_file_name("A/B:C"), "ABC.g.xlf");
     assert_eq!(generated_xlf_file_name(""), "default.g.xlf");

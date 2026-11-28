@@ -370,10 +370,10 @@ pub fn missing_tenant_message(what: &str) -> String {
 mod tests {
     use super::*;
 
-    const DMS: &str = "5c823c3b-d5c9-4853-b74c-d59b81265f78";
+    const CUSTOMER: &str = "7f3e2a10-5b4c-4d8e-9a61-0c2d3e4f5a6b";
     const CDX: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
 
-    /// The incident shape: DMS is a customer tenant. These tests make no
+    /// The incident shape: CUSTOMER is a customer tenant. These tests make no
     /// network call, they stop at the guard.
     fn registry() -> (tempfile::TempDir, Registry) {
         let dir = tempfile::tempdir().unwrap();
@@ -383,7 +383,7 @@ mod tests {
             format!(
                 r#"{{"tenants":{{
                 "{CDX}":{{"name":"CDX","kind":"demo"}},
-                "{DMS}":{{"name":"DMS","kind":"customer"}}}}}}"#
+                "{CUSTOMER}":{{"name":"Contoso","kind":"customer"}}}}}}"#
             ),
         )
         .unwrap();
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn config_names_dms_and_no_tenant_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(None, None, Some(DMS), &registry).unwrap_err();
+        let error = require(None, None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("--tenant"), "{error}");
         assert!(error.0.starts_with(REFUSAL_PREFIX), "{error}");
     }
@@ -402,26 +402,32 @@ mod tests {
     #[test]
     fn cdx_tenant_with_dms_config_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(Some(CDX), None, Some(DMS), &registry).unwrap_err();
+        let error = require(Some(CDX), None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("does not match"), "{error}");
     }
 
     #[test]
-    fn dms_without_purpose_is_refused() {
+    fn customer_without_purpose_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(Some(DMS), None, Some(DMS), &registry).unwrap_err();
+        let error = require(Some(CUSTOMER), None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("customer tenant"), "{error}");
-        assert!(require(Some(DMS), Some("  "), Some(DMS), &registry).is_err());
+        assert!(require(Some(CUSTOMER), Some("  "), Some(CUSTOMER), &registry).is_err());
     }
 
     #[test]
-    fn dms_with_purpose_passes_and_banner_names_it() {
+    fn customer_with_purpose_passes_and_banner_names_it() {
         let (_dir, registry) = registry();
-        let info = require(Some(DMS), Some("ticket 123"), Some(DMS), &registry).unwrap();
-        assert_eq!(info.name, "DMS");
+        let info = require(
+            Some(CUSTOMER),
+            Some("ticket 123"),
+            Some(CUSTOMER),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(info.name, "Contoso");
         assert_eq!(
             info.banner(),
-            format!("tenant DMS ({DMS}) customer, purpose: ticket 123")
+            format!("tenant Contoso ({CUSTOMER}) customer, purpose: ticket 123")
         );
     }
 
@@ -466,8 +472,8 @@ mod tests {
     #[test]
     fn editor_mode_needs_the_configuration_purpose_for_a_customer() {
         let (_dir, registry) = registry();
-        assert!(require_from_config(Some(DMS), None, &registry).is_err());
-        let info = require_from_config(Some(DMS), Some("ticket 123"), &registry).unwrap();
+        assert!(require_from_config(Some(CUSTOMER), None, &registry).is_err());
+        let info = require_from_config(Some(CUSTOMER), Some("ticket 123"), &registry).unwrap();
         assert_eq!(info.kind, "customer");
         assert!(require_from_config(Some(CDX), None, &registry).is_ok());
     }
@@ -516,16 +522,16 @@ mod tests {
         // CLI mode, customer tenant: the configuration's tenantPurpose does
         // not stand in for --purpose (codex-r2-08).
         let customer = |purpose: Option<&str>| Declaration {
-            tenant: Some(DMS.to_string()),
+            tenant: Some(CUSTOMER.to_string()),
             purpose: purpose.map(str::to_string),
         };
         let untyped = scope_declaration(customer(None), async {
-            guard_cloud_connection(Some(DMS), Some("ticket 1"))
+            guard_cloud_connection(Some(CUSTOMER), Some("ticket 1"))
         })
         .await;
         assert!(untyped.unwrap_err().0.contains("customer tenant"));
         let typed = scope_declaration(customer(Some("ticket 1")), async {
-            guard_cloud_connection(Some(DMS), None)
+            guard_cloud_connection(Some(CUSTOMER), None)
         })
         .await;
         assert!(typed.is_ok());
