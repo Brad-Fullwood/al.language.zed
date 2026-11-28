@@ -172,7 +172,7 @@ pub(in crate::server::daemon) fn dispatch_location(
     }
 
     if let Some(entry) = candidates.first() {
-        let app_path = workspace.symbols.app_path(&entry.package);
+        let app_path = workspace.symbols.app_path_for_entry(entry);
         match al_symbols::virtual_file::get_or_create_with_availability(entry, app_path.as_deref())
         {
             Ok(materialized) => {

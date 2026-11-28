@@ -171,8 +171,10 @@ impl SymbolIndex {
             Vec::new()
         };
 
-        for (seq, _) in &to_remove {
+        for (seq, arc) in &to_remove {
             self.all.remove(seq);
+            self.by_address
+                .remove_if(&(Arc::as_ptr(arc) as usize), |_, indexed| indexed == seq);
         }
 
         Self::retain_arcs_not_in(&self.by_name, &ptrs);

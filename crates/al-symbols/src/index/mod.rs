@@ -80,6 +80,9 @@ pub struct SymbolIndex {
     /// packages sharing a display name legitimately share one bucket here.
     by_package: DashMap<String, Vec<Arc<SymbolEntry>>>,
     all: DashMap<usize, IndexedEntry>,
+    /// The `all` key of each indexed entry, keyed by the entry's address, so
+    /// `package_key_of` finds an entry without scanning `all`.
+    by_address: DashMap<usize, usize>,
     next_id: std::sync::atomic::AtomicUsize,
     /// Package paths keyed by canonical identity (`package_identity_key`).
     app_paths: DashMap<String, AppPathRecord>,
@@ -161,6 +164,7 @@ impl SymbolIndex {
             by_extends: DashMap::new(),
             by_package: DashMap::new(),
             all: DashMap::new(),
+            by_address: DashMap::new(),
             next_id: std::sync::atomic::AtomicUsize::new(0),
             app_paths: DashMap::new(),
             source_path_cache: DashMap::new(),

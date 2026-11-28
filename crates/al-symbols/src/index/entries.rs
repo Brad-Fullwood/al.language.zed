@@ -19,6 +19,7 @@ impl SymbolIndex {
                 package_key,
             },
         );
+        self.by_address.insert(Arc::as_ptr(&arc) as usize, seq);
         self.by_name
             .entry(name_lower)
             .or_default()

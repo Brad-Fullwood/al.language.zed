@@ -495,6 +495,66 @@ mod tests {
         );
     }
 
+    /// Subscribers to codeunit 50100 "Pub A", one by id, one by name, and the
+    /// lines of the subscribers that references from `position` lists.
+    fn subscriber_lines_from(position: Position) -> Vec<u32> {
+        const PUB: &str = r#"codeunit 50100 "Pub A"
+{
+    [IntegrationEvent(false, false)]
+    procedure OnAfterPost()
+    begin
+    end;
+}"#;
+        const SUBS: &str = r#"codeunit 50102 "Subs"
+{
+    [EventSubscriber(ObjectType::Codeunit, 50100, 'OnAfterPost', '', false, false)]
+    local procedure ById()
+    begin
+    end;
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Pub A", 'OnAfterPost', '', false, false)]
+    local procedure ByName()
+    begin
+    end;
+}"#;
+        let pub_uri = Url::parse("file:///test/pub.al").expect("test");
+        let subs = Url::parse("file:///test/subs.al").expect("test");
+        let ws = Workspace::new();
+        for (uri, text) in [(&pub_uri, PUB), (&subs, SUBS)] {
+            ws.documents.open(uri.clone(), text.to_string()).unwrap();
+            ws.file_index
+                .add_file(uri.to_file_path().unwrap(), text.to_string());
+        }
+        let mut lines: Vec<u32> = references(&ws, &subs, position, true)
+            .iter()
+            .filter(|loc| loc.uri == subs)
+            .map(|loc| loc.range.start.line)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// A4-opus-r3-06: references from the event literal of a subscriber that
+    /// writes the id list the subscriber that writes the name.
+    #[test]
+    fn references_from_an_id_subscriber_list_a_named_subscriber() {
+        let lines = subscriber_lines_from(Position {
+            line: 2,
+            character: 52,
+        });
+        assert_eq!(lines, vec![2, 6]);
+    }
+
+    /// A4-opus-r3-06: the reverse, from the subscriber that writes the name.
+    #[test]
+    fn references_from_a_named_subscriber_list_an_id_subscriber() {
+        let lines = subscriber_lines_from(Position {
+            line: 6,
+            character: 65,
+        });
+        assert_eq!(lines, vec![2, 6]);
+    }
+
     #[test]
     fn event_references_match_a_numeric_publisher() {
         // A subscriber names its publisher by its bare integer id.

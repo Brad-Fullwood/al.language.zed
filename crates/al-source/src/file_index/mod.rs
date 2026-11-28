@@ -546,6 +546,16 @@ impl FileIndex {
     /// The first call after construction behaves like a full scan (no prior
     /// metadata recorded).
     pub fn incremental_scan(&self, root: &Path) -> Result<ScanDelta, ScanError> {
+        self.incremental_scan_with(root, read_stable_file)
+    }
+
+    /// [`Self::incremental_scan`] with the file reader as a parameter, so a
+    /// test can fail one read.
+    fn incremental_scan_with(
+        &self,
+        root: &Path,
+        read: impl Fn(&Path, &FileMetadata) -> Result<String, ScanError>,
+    ) -> Result<ScanDelta, ScanError> {
         let mut delta = ScanDelta::default();
         let paths = collect_al_files(root)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
@@ -567,8 +577,12 @@ impl FileIndex {
 
         // An edited `app.json` changes how every file of that app parses
         // (`preprocessorSymbols`) and how its objects rank. Reread each known
-        // app and reparse the files of an app whose identity changed.
+        // app and reparse the files of an app whose identity changed. The new
+        // identities are written to `self.apps` only when every read below
+        // succeeds: a failed scan leaves the old identity, so the next scan
+        // sees the change again.
         let mut stale_apps = std::collections::HashSet::new();
+        let mut fresh_apps = std::collections::HashMap::new();
         let known_apps: Vec<PathBuf> = self.apps.iter().map(|e| e.key().clone()).collect();
         for app_root in known_apps {
             let app_json = app_root.join("app.json");
@@ -580,7 +594,7 @@ impl FileIndex {
                 }
             };
             if self.apps.get(&app_root).is_some_and(|old| *old != fresh) {
-                self.apps.insert(app_root.clone(), fresh);
+                fresh_apps.insert(app_root.clone(), fresh);
                 stale_apps.insert(app_root);
             }
         }
@@ -603,7 +617,7 @@ impl FileIndex {
             if unchanged && !self.racy.contains(path) {
                 continue;
             }
-            let content = match read_stable_file(path, current_meta) {
+            let content = match read(path, current_meta) {
                 Ok(content) => content,
                 Err(err) => {
                     set_aside(err, &mut delta.skipped, &self.racy)?;
@@ -627,6 +641,9 @@ impl FileIndex {
 
         // Discovery and every changed-file read completed successfully. Only
         // now publish the new generation and evict deleted paths.
+        for (app_root, identity) in fresh_apps {
+            self.apps.insert(app_root, identity);
+        }
         for (path, content, metadata) in staged {
             let before = self.topology_of(&path);
             self.add_file_with_meta(path.clone(), content, Some(metadata));
@@ -1369,13 +1386,28 @@ fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, Scan
         path: path.to_path_buf(),
         source,
     })?;
-    let after = strict_file_metadata(path)?;
+    let after = metadata_after_read(path)?;
     if &after != expected || content.len() as u64 != expected.size {
         return Err(ScanError::ChangedDuringScan {
             path: path.to_path_buf(),
         });
     }
     Ok(content)
+}
+
+/// The metadata of a file that was just read. A file removed since the read
+/// changed during the scan, which marks it racy instead of failing the scan.
+fn metadata_after_read(path: &Path) -> Result<FileMetadata, ScanError> {
+    match strict_file_metadata(path) {
+        Err(ScanError::InspectPath { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err(ScanError::ChangedDuringScan {
+                path: path.to_path_buf(),
+            })
+        }
+        other => other,
+    }
 }
 
 /// The files a full scan read, and the ones it set aside.

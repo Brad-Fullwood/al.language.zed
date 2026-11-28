@@ -551,13 +551,68 @@ pub(crate) fn event_publisher(
             })
         })?;
     let object = attribute.object?;
+    let object_keyword = attribute.object_type.to_ascii_lowercase();
+    // The literal names the publisher by id or by name. Other subscribers can
+    // use the other form, so both are filled from the object when it is known.
+    let (object_name, object_id) =
+        resolve_publisher_object(workspace, &object_keyword, &object.name).unwrap_or_else(|| {
+            let id = object.name.parse::<i64>().ok();
+            (object.name, id)
+        });
     Some(SubscriberTarget {
         argument: SubscriberArgumentKind::Event,
-        object_keyword: attribute.object_type.to_ascii_lowercase(),
-        object_id: object.name.parse::<i64>().ok(),
-        object_name: object.name,
+        object_keyword,
+        object_id,
+        object_name,
         current_name: clean_name.to_string(),
     })
+}
+
+/// The name and id of the object of kind `keyword` that `argument` (an id
+/// such as `80` or a name such as `Sales-Post`) names: a workspace object
+/// first, then a package object. `None` when neither holds one.
+fn resolve_publisher_object(
+    workspace: &Workspace,
+    keyword: &str,
+    argument: &str,
+) -> Option<(String, Option<i64>)> {
+    let id = argument.parse::<i64>().ok();
+    let in_workspace = match id {
+        Some(id) => workspace.file_index.object_infos.iter().find_map(|infos| {
+            infos
+                .value()
+                .iter()
+                .find(|info| info.id == Some(id) && info.kind.eq_ignore_ascii_case(keyword))
+                .cloned()
+        }),
+        None => workspace
+            .file_index
+            .object_paths(argument)
+            .iter()
+            .find_map(|path| {
+                workspace
+                    .file_index
+                    .object_info_named(path, argument, Some(keyword))
+            }),
+    };
+    if let Some(info) = in_workspace {
+        return Some((info.name, info.id));
+    }
+    let kind = keyword.parse::<al_symbols::model::ObjectKind>().ok()?;
+    let entry = match id {
+        Some(id) => i32::try_from(id)
+            .ok()
+            .and_then(|id| workspace.symbols.get_by_id(kind, id).into_iter().next()),
+        None => workspace
+            .symbols
+            .get_by_name(argument)
+            .into_iter()
+            .find(|entry| entry.kind == kind),
+    }?;
+    Some((
+        entry.name.clone(),
+        (entry.id > 0).then_some(i64::from(entry.id)),
+    ))
 }
 
 /// The edits that rewrite `target` in every `[EventSubscriber]` of one file.
@@ -1740,6 +1795,15 @@ mod tests {
 }
 "#
         );
+    }
+
+    /// An object argument that names no known object keeps the literal as the
+    /// target, so only subscribers that spell it the same way match.
+    #[test]
+    fn an_unknown_publisher_object_keeps_the_literal() {
+        let ws = Workspace::new();
+        let target = super::resolve_publisher_object(&ws, "codeunit", "50999");
+        assert!(target.is_none());
     }
 
     /// A subscriber that names the publisher by id has no name to rewrite.

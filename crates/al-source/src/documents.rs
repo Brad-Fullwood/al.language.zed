@@ -130,7 +130,18 @@ pub struct DocumentStore {
     max_doc_bytes: std::sync::atomic::AtomicUsize,
     /// Preprocessor symbols of the project that owns each document, used when
     /// a document is parsed again after its tree left the cache.
-    preprocessor_symbols: DashMap<Url, std::sync::Arc<[String]>>,
+    preprocessor_symbols: DashMap<Url, DocumentSymbols>,
+    /// Source of [`DocumentSymbols::generation`]. One counter for the whole
+    /// store, so a document closed and opened again never reuses a number.
+    symbol_generation: std::sync::atomic::AtomicU64,
+}
+
+/// The preprocessor symbols of one document and the generation they were set
+/// in. A document with no entry parses with no symbols at generation 0.
+#[derive(Debug, Clone)]
+struct DocumentSymbols {
+    symbols: std::sync::Arc<[String]>,
+    generation: u64,
 }
 
 /// Byte accounting for memory directly owned by the open-document cache.
@@ -177,26 +188,67 @@ impl DocumentStore {
             parse_locks: DashMap::new(),
             max_doc_bytes: std::sync::atomic::AtomicUsize::new(0),
             preprocessor_symbols: DashMap::new(),
+            symbol_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Record the preprocessor symbols `uri` is parsed with. A change drops
-    /// the cached tree, which was parsed with the old symbols.
+    /// Record the preprocessor symbols `uri` is parsed with. A change raises
+    /// the document's symbol generation and drops the cached tree, which was
+    /// parsed with the old symbols. It does not take the parse lock: a parse
+    /// running now caches its tree through [`Self::cache_tree_parsed_with`],
+    /// which refuses a tree of an older generation.
     pub fn set_preprocessor_symbols(&self, uri: &Url, symbols: std::sync::Arc<[String]>) {
-        let previous = self
-            .preprocessor_symbols
-            .insert(uri.clone(), symbols.clone())
-            .unwrap_or_default();
-        if previous != symbols {
+        let changed = match self.preprocessor_symbols.entry(uri.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let changed = entry.get().symbols != symbols;
+                if changed {
+                    *entry.get_mut() = DocumentSymbols {
+                        symbols,
+                        generation: self.next_symbol_generation(),
+                    };
+                }
+                changed
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let changed = !symbols.is_empty();
+                let generation = if changed {
+                    self.next_symbol_generation()
+                } else {
+                    0
+                };
+                entry.insert(DocumentSymbols {
+                    symbols,
+                    generation,
+                });
+                changed
+            }
+        };
+        if changed {
             self.trees.remove(uri);
         }
     }
 
+    fn next_symbol_generation(&self) -> u64 {
+        self.symbol_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
     /// The preprocessor symbols recorded for `uri`, empty when none were set.
     pub fn preprocessor_symbols(&self, uri: &Url) -> std::sync::Arc<[String]> {
+        self.preprocessor_symbols_with_generation(uri).0
+    }
+
+    /// The preprocessor symbols of `uri` and their generation, read together.
+    /// Pass the generation to [`Self::cache_tree_parsed_with`] with the tree
+    /// parsed from these symbols.
+    pub fn preprocessor_symbols_with_generation(
+        &self,
+        uri: &Url,
+    ) -> (std::sync::Arc<[String]>, u64) {
         self.preprocessor_symbols
             .get(uri)
-            .map(|symbols| symbols.clone())
+            .map(|entry| (entry.symbols.clone(), entry.generation))
             .unwrap_or_default()
     }
 
@@ -500,6 +552,9 @@ impl DocumentStore {
         if let Some((_, tree)) = self.trees.remove(old_uri) {
             self.trees.insert(new_uri.clone(), tree);
         }
+        if let Some((_, symbols)) = self.preprocessor_symbols.remove(old_uri) {
+            self.preprocessor_symbols.insert(new_uri.clone(), symbols);
+        }
         if let Some((_, lock)) = self.parse_locks.remove(old_uri) {
             self.parse_locks.insert(new_uri, lock);
         }
@@ -751,6 +806,41 @@ impl DocumentStore {
         self.evict_trees_over_cap();
     }
 
+    /// [`Self::cache_tree`] for a tree parsed with the symbols of
+    /// `symbol_generation`. The tree is dropped when the document's symbols
+    /// changed since they were read. The check and the insert run under the
+    /// document's symbol entry lock, so a concurrent
+    /// [`Self::set_preprocessor_symbols`] either sees the tree and removes it or
+    /// runs after the check has refused it.
+    pub fn cache_tree_parsed_with(
+        &self,
+        uri: &Url,
+        version: i32,
+        symbol_generation: u64,
+        tree: tree_sitter::Tree,
+    ) {
+        {
+            let entry = self.preprocessor_symbols.entry(uri.clone());
+            let current = match &entry {
+                dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().generation,
+                dashmap::mapref::entry::Entry::Vacant(_) => 0,
+            };
+            if current != symbol_generation {
+                return;
+            }
+            let stamp = self.next_tree_stamp();
+            self.trees.insert(
+                uri.clone(),
+                CachedTree {
+                    version,
+                    tree,
+                    last_access: stamp,
+                },
+            );
+        }
+        self.evict_trees_over_cap();
+    }
+
     /// Number of cached parse trees. Test-only accessor used to assert the
     /// LRU cap bounds cache growth.
     #[cfg(test)]
@@ -853,10 +943,14 @@ mod tests {
             )
             .unwrap();
         let tree = parse_al(&store.get_text(&old_uri).unwrap());
+        let symbols: std::sync::Arc<[String]> = vec!["CLEAN24".to_string()].into();
+        store.set_preprocessor_symbols(&old_uri, symbols.clone());
         store.cache_tree(&old_uri, store.get_version(&old_uri).unwrap(), tree);
         let old_lock = store.parse_lock(&old_uri);
 
         store.rename(&old_uri, new_uri.clone()).unwrap();
+        assert_eq!(store.preprocessor_symbols(&new_uri), symbols);
+        assert!(store.preprocessor_symbols(&old_uri).is_empty());
         assert!(!store.contains(&old_uri));
         assert_eq!(store.get_version(&new_uri), Some(1));
         assert_eq!(store.get_client_version(&new_uri), Some(42));
@@ -866,6 +960,47 @@ mod tests {
             &old_lock,
             &store.parse_lock(&new_uri)
         ));
+    }
+
+    /// A4-opus-r3-07: a parse that read the symbols before they changed does
+    /// not cache its tree, so the next request parses with the new symbols.
+    #[test]
+    fn a_tree_parsed_before_a_symbol_change_is_not_cached() {
+        let store = DocumentStore::new();
+        let uri = test_uri("symbol_generation");
+        store
+            .open(uri.clone(), "codeunit 50100 A { }".to_string())
+            .unwrap();
+        let version = store.get_version(&uri).unwrap();
+        let (symbols, generation) = store.preprocessor_symbols_with_generation(&uri);
+        assert!(symbols.is_empty());
+        let tree = parse_al(&store.get_text(&uri).unwrap());
+
+        store.set_preprocessor_symbols(&uri, vec!["CLEAN24".to_string()].into());
+        store.cache_tree_parsed_with(&uri, version, generation, tree.clone());
+        assert!(store.get_cached_tree_at_version(&uri, version).is_none());
+
+        let (_, current) = store.preprocessor_symbols_with_generation(&uri);
+        store.cache_tree_parsed_with(&uri, version, current, tree);
+        assert!(store.get_cached_tree_at_version(&uri, version).is_some());
+    }
+
+    /// Setting the same symbols again keeps the generation, so the daemon
+    /// refresh does not discard parses that are running.
+    #[test]
+    fn the_same_symbols_keep_the_generation() {
+        let store = DocumentStore::new();
+        let uri = test_uri("symbol_generation_same");
+        store
+            .open(uri.clone(), "codeunit 50100 A { }".to_string())
+            .unwrap();
+        store.set_preprocessor_symbols(&uri, std::sync::Arc::from([]));
+        assert_eq!(store.preprocessor_symbols_with_generation(&uri).1, 0);
+        store.set_preprocessor_symbols(&uri, vec!["A".to_string()].into());
+        let (_, first) = store.preprocessor_symbols_with_generation(&uri);
+        store.set_preprocessor_symbols(&uri, vec!["A".to_string()].into());
+        assert_eq!(store.preprocessor_symbols_with_generation(&uri).1, first);
+        assert_ne!(first, 0);
     }
 
     #[test]

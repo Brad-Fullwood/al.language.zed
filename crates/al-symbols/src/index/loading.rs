@@ -188,6 +188,7 @@ impl SymbolIndex {
         self.by_extends.clear();
         self.by_package.clear();
         self.all.clear();
+        self.by_address.clear();
         self.next_id.store(0, std::sync::atomic::Ordering::Relaxed);
         self.app_paths.clear();
         self.source_path_cache.clear();

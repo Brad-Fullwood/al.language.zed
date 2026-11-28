@@ -227,6 +227,44 @@ pub fn native_workspace_diagnostics(
     native_workspace_diagnostics_at_root(workspace, config, None)
 }
 
+/// The package tables of the binding pass, built once per symbol index
+/// generation and shared by every request until the packages change.
+///
+/// Packages are in `workspace.symbols`. The `workspace` entries there are left
+/// out: only a call graph build refreshes them, so after an edit they still
+/// held a removed field and hid its AL0132 until the next build. Workspace
+/// objects are layered on top per request, from the cached parse trees.
+fn package_binding_symbols(
+    workspace: &Workspace,
+) -> std::sync::Arc<al_emit::binding::BindingSymbols> {
+    let cache = native_pass_cache(workspace);
+    // Read before the entries, so a package load during the build leaves the
+    // stored table older than the index and the next request builds again.
+    let generation = workspace.symbols.generation();
+    let mut slot = cache
+        .binding_packages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((stored, symbols)) = slot.as_ref() {
+        if *stored == generation {
+            return std::sync::Arc::clone(symbols);
+        }
+    }
+    let mut symbols = al_emit::binding::BindingSymbols::new();
+    for entry in workspace.symbols.all_entries() {
+        if entry.package != "workspace" {
+            symbols.add_entry(&entry);
+        }
+    }
+    #[cfg(test)]
+    cache
+        .binding_package_builds
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let symbols = std::sync::Arc::new(symbols);
+    *slot = Some((generation, std::sync::Arc::clone(&symbols)));
+    symbols
+}
+
 /// `AL0118` and `AL0132` from the tree-based binding pass in `al-emit`, the
 /// same pass the native build uses to refuse a project. Declarations come from
 /// the workspace symbol table, which holds the workspace objects and the loaded
@@ -241,17 +279,8 @@ fn native_binding_diagnostics(
     if !wanted.iter().any(|code| config.is_lint_rule_enabled(code)) {
         return Vec::new();
     }
-    let mut symbols = al_emit::binding::BindingSymbols::new();
-    // Packages are in `workspace.symbols`. Workspace objects are read from the
-    // cached parse trees, the way the native build reads them. The
-    // `workspace` entries of `workspace.symbols` are left out: only a call
-    // graph build refreshes them, so after an edit they still held a removed
-    // field and hid its AL0132 until the next build.
-    for entry in workspace.symbols.all_entries() {
-        if entry.package != "workspace" {
-            symbols.add_entry(&entry);
-        }
-    }
+    let mut symbols =
+        al_emit::binding::BindingSymbols::layered_on(package_binding_symbols(workspace));
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     for (path, _) in al_insight::calls::indexed_objects(&workspace.file_index) {
@@ -336,17 +365,48 @@ type NativePassResult = std::sync::Arc<Vec<(std::path::PathBuf, SyntaxDiagnostic
 /// `OnceLock::get_or_init` makes the later ones wait for the first.
 type NativePassCell = std::sync::Arc<std::sync::OnceLock<NativePassResult>>;
 
+/// A key, the file its single-file pass was for, and the findings once the
+/// pass finished with the open document text they were computed from.
+type SingleFileEntry = (NativePassKey, std::path::PathBuf, Option<SingleFileResult>);
+
+/// The findings of one single-file pass. Text supplied to the daemon for a
+/// path outside the project replaces the document without a new stamp, so
+/// the stored findings hold only while the document text is the same `Arc`.
+type SingleFileResult = (
+    Option<std::sync::Arc<String>>,
+    std::sync::Arc<Vec<SyntaxDiagnostic>>,
+);
+
+fn same_text(a: Option<&std::sync::Arc<String>>, b: Option<&std::sync::Arc<String>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Cached pass results for one stamp, stored in
 /// [`Workspace::native_diagnostics_cache`].
 #[derive(Default)]
 struct NativePassCache {
     entries: std::sync::Mutex<Vec<(NativePassKey, NativePassCell)>>,
-    /// The file each key's single-file computation was for. A request for a
+    /// The file each key's single-file computation was for, and its result
+    /// once computed. A repeat for that file reads the result. A request for a
     /// second file under the same key runs the workspace-wide pass instead.
-    single_file: std::sync::Mutex<Vec<(NativePassKey, std::path::PathBuf)>>,
+    single_file: std::sync::Mutex<Vec<SingleFileEntry>>,
+    /// The package part of the binding pass and the symbol index generation it
+    /// was built from. See [`package_binding_symbols`].
+    binding_packages:
+        std::sync::Mutex<Option<(u64, std::sync::Arc<al_emit::binding::BindingSymbols>)>>,
     /// Workspace-wide passes run, across threads.
     #[cfg(test)]
     runs: std::sync::atomic::AtomicUsize,
+    /// Single-file passes run.
+    #[cfg(test)]
+    single_file_runs: std::sync::atomic::AtomicUsize,
+    /// Builds of the package part of the binding pass.
+    #[cfg(test)]
+    binding_package_builds: std::sync::atomic::AtomicUsize,
 }
 
 /// Run a workspace-wide pass once per stamp. Publishing diagnostics for N
@@ -421,41 +481,67 @@ fn per_file_pass(
         .iter()
         .find(|(stored, _)| *stored == key)
         .and_then(|(_, cell)| cell.get().cloned());
-    let cached = cached.or_else(|| {
+    if let Some(result) = cached {
+        return result
+            .iter()
+            .filter(|(finding_path, _)| finding_path == path)
+            .map(|(_, diagnostic)| diagnostic.clone())
+            .collect();
+    }
+    let text = Url::from_file_path(path)
+        .ok()
+        .and_then(|uri| workspace.documents.get_text_arc(&uri));
+    {
         let mut single_file = cache
             .single_file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        single_file.retain(|(stored, _)| stored.stamp == key.stamp);
-        match single_file.iter().find(|(stored, _)| *stored == key) {
-            Some((_, earlier)) if earlier != path => {
+        single_file.retain(|(stored, _, _)| stored.stamp == key.stamp);
+        match single_file.iter().find(|(stored, _, _)| *stored == key) {
+            Some((_, earlier, _)) if earlier != path => {
                 drop(single_file);
-                Some(cached_pass(workspace, config, project_root, pass))
+                return cached_pass(workspace, config, project_root, pass)
+                    .iter()
+                    .filter(|(finding_path, _)| finding_path == path)
+                    .map(|(_, diagnostic)| diagnostic.clone())
+                    .collect();
             }
-            Some(_) => None,
-            None => {
-                single_file.push((key.clone(), path.to_path_buf()));
-                None
+            Some((_, _, Some((stored_text, result))))
+                if same_text(stored_text.as_ref(), text.as_ref()) =>
+            {
+                return result.as_ref().clone();
             }
+            // The first request for this file is still computing, or the
+            // document text changed under the same stamp.
+            Some(_) => {}
+            None => single_file.push((key.clone(), path.to_path_buf(), None)),
         }
-    });
-    match cached {
-        Some(result) => result
-            .iter()
-            .filter(|(finding_path, _)| finding_path == path)
-            .map(|(_, diagnostic)| diagnostic.clone())
-            .collect(),
-        None => native_workspace_diagnostics_impl(
-            workspace,
-            config,
-            project_root,
-            transactions,
-            Some(path),
-        )
-        .into_iter()
-        .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
-        .collect(),
     }
+    #[cfg(test)]
+    cache
+        .single_file_runs
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let result: Vec<SyntaxDiagnostic> = native_workspace_diagnostics_impl(
+        workspace,
+        config,
+        project_root,
+        transactions,
+        Some(path),
+    )
+    .into_iter()
+    .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
+    .collect();
+    let mut single_file = cache
+        .single_file
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = single_file
+        .iter_mut()
+        .find(|(stored, earlier, _)| *stored == key && earlier == path)
+    {
+        entry.2 = Some((text, std::sync::Arc::new(result.clone())));
+    }
+    result
 }
 
 fn cached_pass(
@@ -1171,6 +1257,72 @@ mod tests {
             al_workspace::on_document_change(ws, uri, &text);
         }
         uris
+    }
+
+    fn single_file_runs(ws: &Workspace) -> usize {
+        native_pass_cache(ws)
+            .single_file_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn binding_package_builds(ws: &Workspace) -> usize {
+        native_pass_cache(ws)
+            .binding_package_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A4-opus-r3-08: a repeat request for the same file and stamp reads the
+    /// stored result.
+    #[test]
+    fn a_repeat_single_file_request_reads_the_stored_result() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        let first = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        let second = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 1);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(pass_runs(&ws), 0);
+    }
+
+    /// Text that replaces a document without a new stamp (the daemon's
+    /// supplied text) is not answered from the stored result.
+    #[test]
+    fn a_replaced_document_under_the_same_stamp_runs_again() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        ws.documents.close(&uris[0]);
+        ws.documents
+            .open(uris[0].clone(), "codeunit 50100 C0 { }".to_string())
+            .unwrap();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+    }
+
+    /// A4-opus-r3-02: the package part of the binding pass is built once per
+    /// symbol index generation, not on each pass.
+    #[test]
+    fn the_package_binding_table_is_built_once_per_symbol_generation() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        al_workspace::on_document_change(&ws, &uris[0], "codeunit 50100 C0 { }");
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+        assert_eq!(binding_package_builds(&ws), 1);
+
+        ws.symbols.add_entries(&[al_symbols::model::SymbolEntry {
+            kind: al_symbols::model::ObjectKind::Table,
+            id: 18,
+            name: "Customer".to_string(),
+            package: "Base Application".to_string(),
+            ..Default::default()
+        }]);
+        native_workspace_diagnostics_at_root(&ws, &config, None);
+        assert_eq!(binding_package_builds(&ws), 2);
     }
 
     #[test]
