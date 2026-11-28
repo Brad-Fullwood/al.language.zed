@@ -398,7 +398,7 @@ pub(super) async fn acquire_bc_token(
     // (`authenticate login`). Requiring them to extract that bearer token and
     // pass it back defeats the purpose of the cache and made the first real MCP
     // call negotiate with an empty bearer token.
-    match al_bc::http_auth::access_token_from_env() {
+    match al_bc::http_auth::access_token_for_tenant(Some(&config.tenant)) {
         Ok(Some(token)) => Ok(token),
         Ok(None) => {
             // A daemon request that carried no access token (none at all, or
@@ -1545,6 +1545,44 @@ mod acquire_bc_token_tests {
         .await
         .expect("an online target needs no project trust");
         assert_eq!(token, "request-token");
+    }
+
+    /// Decisions A3 round 5, item 1: a token whose `tid` names another tenant
+    /// is refused before anything is sent, and the message names both ids.
+    #[tokio::test]
+    async fn a_request_token_for_another_tenant_is_refused() {
+        let (_dir, workspace) = untrusted_project();
+        let tenant = al_bc::tenant_guard::install_test_registry().to_string();
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".to_string(),
+            environment_name: Some("SANDBOX".to_string()),
+            authentication: "AAD".to_string(),
+            tenant: tenant.clone(),
+            ..BcDebugConfig::default()
+        };
+        let other_tenant = "00000000-0000-4000-8000-00000000000b";
+        let credentials = al_bc::http_auth::Credentials {
+            access_token: Some(al_bc::http_auth::test_jwt(
+                &serde_json::json!({ "tid": other_tenant }),
+            )),
+            basic: None,
+        };
+        let (code, message) = al_bc::http_auth::scope(credentials, async {
+            acquire_bc_token(
+                &workspace,
+                &config,
+                "",
+                al_project::trust::TargetSource::Repository,
+            )
+            .await
+        })
+        .await
+        .expect_err("the token names another tenant");
+        assert_eq!(code, al_protocol::jsonrpc::error_codes::INVALID_PARAMS);
+        assert!(
+            message.contains(other_tenant) && message.contains(&tenant),
+            "{message}"
+        );
     }
 
     /// A daemon request with no credentials, no environment token and no cached

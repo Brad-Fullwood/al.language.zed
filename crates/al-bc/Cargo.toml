@@ -7,6 +7,9 @@ description = "Business Central Dev API REST client (OAuth/HTTP Basic — Window
 repository.workspace = true
 [dependencies]
 al-types = { path = "../al-types", version = "0.1.0" }
+# base64url decode of a JWT payload (`http_auth::check_token_tenant`).
+# Already in Cargo.lock through reqwest.
+base64 = "0.22"
 dirs = { workspace = true }
 reqwest = { workspace = true }
 zeroize = { workspace = true }

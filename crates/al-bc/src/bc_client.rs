@@ -492,7 +492,7 @@ impl BcClient {
                 }
             }
             AuthMethod::AAD => {
-                let token = crate::http_auth::access_token_from_env()?
+                let token = crate::http_auth::access_token_for_tenant(self.tenant.as_deref())?
                     .ok_or(BcClientError::MissingCredentials)?;
                 req = req.bearer_auth(token);
             }
@@ -775,6 +775,38 @@ mod tests {
             }
             other => panic!("expected AppFileTooLarge, got {other:?}"),
         }
+    }
+
+    /// Decisions A3 round 5, item 1: publish does not send a token whose
+    /// `tid` names another tenant.
+    #[tokio::test]
+    async fn apply_auth_refuses_a_token_for_another_tenant() {
+        let client = BcClient {
+            client: reqwest::Client::new(),
+            base_url: REJECTED_SERVER_BASE_URL.to_string(),
+            auth: AuthMethod::AAD,
+            tenant: Some("00000000-0000-4000-8000-00000000000b".to_string()),
+        };
+        let credentials = crate::http_auth::Credentials {
+            access_token: Some(crate::http_auth::test_jwt(
+                &serde_json::json!({ "tid": "00000000-0000-4000-8000-00000000000a" }),
+            )),
+            basic: None,
+        };
+        let result = crate::http_auth::scope(credentials, async {
+            client.apply_auth(client.client.get(REJECTED_SERVER_BASE_URL))
+        })
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(BcClientError::CredentialConfiguration(
+                    crate::http_auth::AccessTokenEnvError::TenantMismatch { .. }
+                ))
+            ),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[derive(Debug, serde::Deserialize)]
