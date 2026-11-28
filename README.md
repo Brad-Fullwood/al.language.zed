@@ -24,7 +24,7 @@ This project reimplements a large part of that tooling in Rust:
 - Native `.app` compilation is implemented in Rust: source is syntax/project/declaration/binding verified, packaged into NAVX/ZIP `.app` artifacts, reopened for integrity checks, and atomically handed off only after all blocking checks pass.
 - Business Central-specific workflows such as impact analysis, event tracing, subscriber lookup, dead-code detection, SQL anti-pattern detection, audit checks, and upgrade reports are exposed through the CLI, daemon JSON-RPC, and MCP tools.
 - Batch test execution includes native interpreter paths for pure-logic codeunits and the supported workspace-record subset, with conservative routing to `liveBc` for base-app/package records, unsupported record behavior, mixed/unknown codeunits, and platform-dependent behavior. `liveBc` tests are reported as skipped until a client for BC's TestRunnerHub exists (finding testing-01-live-bc-dev-tests-endpoint-invented.md).
-- Zed talks to the same engine through LSP, DAP, and the `al-tools` MCP context server. The language package also ships an AL task list and inline test/event runnables that drive `al-explorer`, and repository contributors have extra CLI tasks in `.zed/tasks.json`.
+- Zed talks to the same engine through LSP, DAP, and the `al-tools` MCP context server. The language package also ships an AL task list and inline test runnables that drive `al-explorer`, and repository contributors have extra CLI tasks in `.zed/tasks.json`.
 
 The goal is full native implementation where that is realistic, with Microsoft compatibility and fallback where exact compiler or runtime behavior still belongs to Microsoft.
 
@@ -313,7 +313,10 @@ The Zed extension resolves `al-lsp` in this order:
 2. The GitHub release tagged with the extension's own version (`v` plus the
    version in `extension.toml`, never the latest release). The extension uses the
    download already on disk if there is one, deletes the directories of other
-   versions, and otherwise downloads the asset for the current platform. When the
+   versions, and otherwise downloads the asset for the current platform. The files
+   are checked against `binary-checksums.txt` once, when they are downloaded. A
+   download on disk is used as it is. Delete the `al-lsp-v<version>` directory in
+   the extension's work directory to make the extension download it again. When the
    release is missing or the download fails it reports one error that names the
    version and both routes: `make install` from the repository, or a release that
    matches.
@@ -459,6 +462,8 @@ Release-critical invariants:
 ## Installation
 
 Install from source. The extension is not listed in Zed's extension gallery yet.
+
+Install Rust with rustup first, on every platform: Zed builds the extension from the clone. On Linux and macOS, `make install` also needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the .NET 8 SDK.
 
 1. Run `git clone --recurse-submodules https://github.com/Brad-Fullwood/al.language.zed`.
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
@@ -646,10 +651,12 @@ Before tagging:
    above the generated list of changes, and the preflight fails when it is missing or empty.
 9. Run repository consistency checks, release hygiene checks, and the relevant test suite.
 10. Require a green CI push run on `dev` or `main` for the commit being tagged, and that commit on
-    `dev` or `main`. The tag workflow enforces both before building artifacts. Tag the merge
-    commit, not a branch head.
+    `dev` or `main`. The tag workflow enforces both before building artifacts. Tag the commit
+    on `dev` or `main` whose push run is green, not a commit of a feature branch.
 11. Push the superproject commit only after the referenced grammar commit is available remotely.
 12. Tag from the exact commit you want users to install.
+13. Do not replace the assets of a published release. The extension keeps a download it
+    already has, so a fix gets a new version and a new tag.
 
 Every asset listed in `checksums.txt` also gets a Sigstore build-provenance attestation, signed
 against the release workflow's own identity. Check a downloaded asset with:
