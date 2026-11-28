@@ -311,6 +311,13 @@ fn attributes(procedure: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
     found
 }
 
+/// True when `procedure` carries `[TryFunction]`.
+pub(super) fn is_try_function(procedure: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    attributes(procedure, source)
+        .iter()
+        .any(|attribute| attribute_name(attribute) == "tryfunction")
+}
+
 /// `[EventSubscriber(...)]` → `eventsubscriber`.
 fn attribute_name(attribute: &str) -> String {
     attribute

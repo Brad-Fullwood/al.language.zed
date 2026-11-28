@@ -7,7 +7,9 @@
 
 use crate::interpreter::eval_error;
 use crate::interpreter::scope::{CallFrame, Eval, ScopeStack};
-use crate::interpreter::value::{ErrorInfo, Value};
+use crate::interpreter::value::{
+    ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
+};
 use al_syntax::IdentifierText;
 
 use super::frames::{
@@ -270,7 +272,42 @@ pub(super) struct DeclarationSite<'t> {
 /// Bind `args` to the declaration's parameters, run its body and return what
 /// it yields. `ctx.var_writebacks` carries the final values of `var`
 /// parameters.
+///
+/// A `[TryFunction]` returns true when its body completes. Where its value is
+/// used, an AL error inside it is caught: the call returns false and the error
+/// becomes the last error. Database writes made before the error stay, `var`
+/// parameters keep what was assigned, and a call that succeeds leaves the last
+/// error as it was (checks-A5.md round 4, D1). As a statement, or where the
+/// call position is not known, the error reaches the caller. Timeout, cancel
+/// and local runtime gap errors are never caught.
 pub(super) fn run_declaration(
+    declaration: Declaration<'_>,
+    site: DeclarationSite<'_>,
+    args: Vec<Value>,
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Eval {
+    let statement = ctx.pending_call_statement.take();
+    if !super::events::is_try_function(declaration.node, site.source) {
+        return run_declaration_body(declaration, site, args, stack, ctx);
+    }
+    match run_declaration_body(declaration, site, args, stack, ctx) {
+        Eval::Normal(_) => Eval::Normal(Value::Boolean(true)),
+        Eval::Error(error)
+            if statement == Some(false)
+                && !matches!(
+                    error.error_type.as_deref(),
+                    Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
+                ) =>
+        {
+            ctx.last_error = Some(error);
+            Eval::Normal(Value::Boolean(false))
+        }
+        other => other,
+    }
+}
+
+fn run_declaration_body(
     declaration: Declaration<'_>,
     site: DeclarationSite<'_>,
     args: Vec<Value>,

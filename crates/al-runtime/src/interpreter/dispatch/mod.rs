@@ -193,6 +193,13 @@ pub struct DispatchCtx {
     /// `eval_expression_stmt` immediately before evaluating a call.
     #[doc(hidden)]
     pub stmt_position: bool,
+    /// The position of the procedure call being dispatched, for a
+    /// `[TryFunction]`: `Some(true)` as a statement, `Some(false)` where its
+    /// value is used, `None` where the dispatcher did not say (handlers,
+    /// subscribers, triggers). Set by `dispatch_call_scoped` and taken by
+    /// `run_declaration`.
+    #[doc(hidden)]
+    pub pending_call_statement: Option<bool>,
     /// The most recent error captured by `asserterror`, surfaced through the
     /// `GetLastErrorText` / `ClearLastError` builtins.
     pub last_error: Option<ErrorInfo>,
@@ -271,6 +278,7 @@ impl DispatchCtx {
             handlers_called: std::collections::HashSet::new(),
             next_record_handle: 0,
             stmt_position: false,
+            pending_call_statement: None,
             last_error: None,
             work_date: None,
             random_state: DEFAULT_RANDOM_SEED,

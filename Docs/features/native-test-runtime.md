@@ -52,6 +52,14 @@ values can be map keys. `Label` declarations bind to their text.
 `continue`, and `asserterror`. The `for` loop variable can be a quoted name (`"My Index"`) or a name
 that is also a keyword (`Value`), as in `foreach`.
 
+**Try methods:** a call to a `[TryFunction]` procedure whose value is used (`if TryCheck() then`,
+`Ok := TryCheck()`, an argument or `exit(TryCheck())`) returns true when the procedure completes. An
+error inside it makes the call return false and sets the text `GetLastErrorText` returns. Database
+writes made before the error stay, and so do the values assigned to `var` parameters. A call that
+succeeds leaves the last error text as it was. Called as a statement, the error reaches the caller.
+An error of the local runtime itself (a timeout, a cancel, or AL it does not implement) is not
+caught.
+
 **Expressions (`interpreter/eval_expr/`):** literals (including Date/Time/BigInteger), identifiers
 (case-insensitive, and a quoted name such as `"Line No."` by its text inside the quotes), unary and
 binary operators with the documented AL precedence and left associativity, inclusive ranges and
@@ -90,7 +98,7 @@ directions, where `'='` takes a midpoint away from zero as BC does, `Power`, `Ma
 D/W/M/Q/Y terms, C periods and month-end clamping, `WorkDate` with the session default of today),
 `Evaluate` (writes back to its `var` argument, returns false in an expression and raises as a
 statement), deterministic `Random`/`Randomize`, `Clear`, and `GetLastErrorText`/`ClearLastError`
-wired to `asserterror` capture. `Clear` sets a variable to its type's default. A codeunit variable
+wired to `asserterror` and try method capture. `Clear` sets a variable to its type's default. A codeunit variable
 gets a new instance, a JSON variable refers to a new empty node, and a record gets a new view with
 its fields, filters and table globals reset. The table's rows stay, and a temporary record's rows go
 with its old view. `supports_global_builtin` is the shared safe list: the test router sends bare
