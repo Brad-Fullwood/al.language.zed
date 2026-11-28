@@ -8340,3 +8340,180 @@ fn an_unparsed_calcformula_does_not_stop_the_table_loading() {
     );
     assert!(message.contains("Odd"), "{message}");
 }
+
+/// The probe table of checks-A5.md round 3, C1, C3, C3b and C4.
+const FIND_ROW_TABLE: &str = r#"table 50191 "Find Row"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+        field(2; Amount; Decimal) { }
+        field(3; Dt; Date) { }
+        field(4; Txt; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Id) { Clustered = true; }
+        key(ByAmount; Amount) { }
+        key(ByDt; Dt) { }
+        key(ByTxt; Txt) { }
+    }
+}
+"#;
+
+const FIND_ROW_TESTS: &str = r#"codeunit 50192 "Find Row Tests"
+{
+    local procedure SeedC1()
+    var
+        R: Record "Find Row";
+    begin
+        R.Id := 1;
+        R.Amount := 0;
+        R.Dt := 0D;
+        R.Txt := '';
+        R.Insert();
+        R.Init();
+        R.Id := 2;
+        R.Insert();
+        R.Init();
+        R.Id := 3;
+        R.Amount := -5;
+        R.Dt := 20260101D;
+        R.Txt := 'x';
+        R.Insert();
+    end;
+
+    local procedure Ids(var R: Record "Find Row"): Text
+    var
+        Out: Text;
+    begin
+        if R.FindSet() then
+            repeat
+                Out += Format(R.Id);
+            until R.Next() = 0;
+        exit(Out);
+    end;
+
+    procedure SortC1(): Text
+    var
+        R: Record "Find Row";
+        Out: Text;
+    begin
+        SeedC1();
+        R.SetCurrentKey(Amount);
+        Out := Ids(R);
+        R.Ascending(false);
+        Out += ' ' + Ids(R);
+        R.Ascending(true);
+        R.SetCurrentKey(Dt);
+        Out += ' ' + Ids(R);
+        R.SetCurrentKey(Txt);
+        Out += ' ' + Ids(R);
+        exit(Out);
+    end;
+
+    local procedure Seed3(var R: Record "Find Row")
+    begin
+        R.Id := 1;
+        R.Amount := 30;
+        R.Insert();
+        R.Id := 2;
+        R.Amount := 10;
+        R.Insert();
+        R.Id := 3;
+        R.Amount := 20;
+        R.Insert();
+        R.Reset();
+    end;
+
+    procedure Step(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        B: Record "Find Row";
+        Moved: Integer;
+    begin
+        Seed3(R);
+        case CaseNo of
+            1: begin R.Get(2); Moved := R.Next(); end;
+            2: begin R.Get(3); Moved := R.Next(); end;
+            3: begin R.Get(2); Moved := R.Next(-1); end;
+            4: begin R.Get(1); Moved := R.Next(-1); end;
+            11: begin R.FindSet(); R.Get(3); Moved := R.Next(); end;
+            12: begin R.FindSet(); R.Get(2); Moved := R.Next(); end;
+            13: begin R.SetRange(Id, 1, 2); R.Get(1); Moved := R.Next(); end;
+            14: begin R.SetRange(Id, 1, 2); R.Get(2); Moved := R.Next(); end;
+            15: begin R.SetRange(Id, 1, 2); R.Get(3); Moved := R.Next(-1); end;
+            16: begin R.SetRange(Id, 1, 2); R.Get(3); Moved := R.Next(); end;
+            17: begin R.SetCurrentKey(Amount); R.Get(2); Moved := R.Next(); end;
+            18: begin R.SetCurrentKey(Amount); R.Get(1); Moved := R.Next(); end;
+            19: begin R.SetCurrentKey(Amount); R.Get(3); Moved := R.Next(-1); end;
+            21: begin R.FindSet(); B.Get(2); B.Delete(); Moved := R.Next(); end;
+            22: begin R.FindSet(); R.Next(); B.Get(3); B.Delete(); Moved := R.Next(); end;
+            23: begin R.Find('-'); B.Get(2); B.Delete(); Moved := R.Next(); end;
+            24: begin R.FindSet(); B.Get(1); B.Delete(); Moved := R.Next(); end;
+            25: begin R.FindSet(); B.Get(2); B.Delete(); B.Get(3); B.Delete(); Moved := R.Next(); end;
+        end;
+        exit(Format(Moved) + ' ' + Format(R.Id));
+    end;
+}
+"#;
+
+fn run_find_row(proc: &str, args: Vec<Value>) -> Eval {
+    run(
+        &[
+            ("/ws/FindRow.al", FIND_ROW_TABLE),
+            ("/ws/FindRowTests.al", FIND_ROW_TESTS),
+        ],
+        "Find Row Tests",
+        proc,
+        args,
+    )
+}
+
+/// checks-A5.md round 3, C1: an unassigned field sorts as its typed zero.
+#[test]
+fn an_unassigned_field_sorts_as_its_typed_zero() {
+    assert_eq!(
+        ok(run_find_row("SortC1", vec![])),
+        Value::Text("312 213 123 123".into())
+    );
+}
+
+/// checks-A5.md round 3: C3 (cases 1 to 4), C3b (11 to 19), C4 (21 to 25).
+/// Each pair is the return value of Next and the Id afterwards.
+#[test]
+fn next_steps_from_the_buffer_as_bc_does() {
+    let cases = [
+        (1, "1 3"),
+        (2, "0 3"),
+        (3, "-1 1"),
+        (4, "0 1"),
+        (11, "0 3"),
+        (12, "1 3"),
+        (13, "1 2"),
+        (14, "0 2"),
+        (15, "-1 2"),
+        (16, "0 3"),
+        (17, "1 3"),
+        (18, "0 1"),
+        (19, "-1 2"),
+        (21, "1 3"),
+        (22, "0 2"),
+        (23, "1 3"),
+        (24, "1 2"),
+        (25, "0 1"),
+    ];
+    let mut wrong = Vec::new();
+    for (case_no, expected) in cases {
+        let got = run_find_row("Step", vec![Value::Integer(case_no)]);
+        let got = match got {
+            Eval::Normal(Value::Text(t)) | Eval::Exit(Value::Text(t)) => t,
+            Eval::Error(e) => format!("error: {}", e.message),
+            other => format!("{other:?}"),
+        };
+        if got != expected {
+            wrong.push(format!("case {case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

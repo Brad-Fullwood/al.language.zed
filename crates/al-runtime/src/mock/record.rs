@@ -56,8 +56,6 @@ pub enum RecordError {
     DuplicateKey,
     #[error("primary key field {0} has no value in current row")]
     MissingKeyField(FieldNo),
-    #[error("no current row (use FindFirst/FindSet before Next)")]
-    NoCurrentRow,
     #[error("end of set reached")]
     EndOfSet,
     #[error("filter parse error for field {0}: {1}")]
@@ -181,11 +179,17 @@ impl SortKey {
     /// The sort key normalises each cell exactly as the primary-key index does. A BC
     /// `Code` cell is caseless, so `'a'` must sort next to `'A'` rather than after every
     /// upper-case value, and an `Integer` cell must sort among `Decimal` cells by value
-    /// rather than ahead of them all on `Value`'s variant tag.
-    fn key_of(&self, row: &Row) -> Vec<Value> {
+    /// rather than ahead of them all on `Value`'s variant tag. A cell the row never
+    /// assigned sorts as the field's typed default, as BC stores it (checks-A5.md
+    /// round 3, C1).
+    fn key_of(&self, row: &Row, defaults: &HashMap<FieldNo, Value>) -> Vec<Value> {
         self.fields
             .iter()
-            .map(|f| row.get(f).map(normalize_key_value).unwrap_or(Value::Empty))
+            .map(|f| {
+                cell_or_default(row, defaults, *f)
+                    .map(normalize_key_value)
+                    .unwrap_or(Value::Empty)
+            })
             .collect()
     }
 }
@@ -492,12 +496,16 @@ impl MockRecord {
         }
     }
 
+    /// `GET`: load the row with primary key `key`. The cursor of an earlier
+    /// Find is dropped, so the next `Next` steps from this row (checks-A5.md
+    /// round 3, C3b).
     pub fn get_in(&self, view: &mut RecordView, key: PrimaryKey) -> Result<(), RecordError> {
         let key = normalize_key(&key);
         let row = self.rows.get(&key).ok_or(RecordError::NotFound)?;
         view.current = row.clone();
         view.x_rec = row.clone();
         view.calculated.clear();
+        view.clear_cursor();
         Ok(())
     }
 
@@ -576,12 +584,9 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         self.rows.remove(&key).ok_or(RecordError::NotFound)?;
-        // Keep `iter_pos` intact: BC's canonical delete loop
-        // `if FindSet then repeat Delete until Next() = 0` relies on `Next`
-        // advancing from the current position to the next surviving key. The
-        // deleted key stays in `iter_set` (a snapshot) and is simply stepped
-        // over; clearing `iter_pos` here made the next `Next()` error with
-        // "no current row" and abort the loop after a single delete.
+        // Keep the cursor: in `if FindSet then repeat Delete until Next() = 0`
+        // the buffer still holds the deleted row's key, so `next_in` walks the
+        // snapshot from it and steps over every key no longer stored.
         Ok(())
     }
 
@@ -796,7 +801,9 @@ impl MockRecord {
         keys.sort_by(|a, b| {
             let row_a = self.rows.get(a).unwrap();
             let row_b = self.rows.get(b).unwrap();
-            sort_key.key_of(row_a).cmp(&sort_key.key_of(row_b))
+            sort_key
+                .key_of(row_a, &self.field_defaults)
+                .cmp(&sort_key.key_of(row_b, &self.field_defaults))
         });
         // Ties on the current key fall back to primary-key order, which
         // descending order reverses too.
@@ -881,20 +888,8 @@ impl MockRecord {
         }
         self.build_iter_set(view);
         let buffer_key = self.current_primary_key(view)?;
-        let buffer_sort = view.sort_key.key_of(&view.current);
-        let descending = view.sort_key.descending;
-        // Where an entry stands against the buffer in the view's order.
-        let order = |key: &PrimaryKey| {
-            let row = self.rows.get(key).expect("iter_set holds stored keys");
-            let ordering =
-                (view.sort_key.key_of(row), key).cmp(&(buffer_sort.clone(), &buffer_key));
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        };
         for c in which.chars() {
+            let order = |key: &PrimaryKey| self.order_against_buffer(view, &buffer_key, key);
             let found = match c {
                 '=' => view.iter_set.iter().position(|key| *key == buffer_key),
                 '>' => view
@@ -915,33 +910,97 @@ impl MockRecord {
         Ok(false)
     }
 
+    /// Where the stored row `key` stands against the buffer of `view`, whose
+    /// primary key is `buffer_key`, in the view's order.
+    fn order_against_buffer(
+        &self,
+        view: &RecordView,
+        buffer_key: &PrimaryKey,
+        key: &PrimaryKey,
+    ) -> std::cmp::Ordering {
+        let row = self.rows.get(key).expect("iter_set holds stored keys");
+        let ordering = (view.sort_key.key_of(row, &self.field_defaults), key).cmp(&(
+            view.sort_key.key_of(&view.current, &self.field_defaults),
+            buffer_key,
+        ));
+        if view.sort_key.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+
     pub fn find(&mut self, which: &str) -> Result<bool, RecordError> {
         self.with_default_view(|table, view| table.find_in(view, which))
     }
 
-    /// `NEXT` — advance to the next (or previous) record.
+    /// `NEXT(steps)`: move `steps` rows forward (or back for a negative count)
+    /// in the view's order and return the number of rows actually moved.
     ///
-    /// `steps` is typically 1 (forward) or -1 (backward), matching BC's
-    /// `NEXT(steps)` signature.  Returns `Ok(steps_actually_moved)`.
+    /// BC moves as far as it can toward the target, so a `Next(N)` that
+    /// overshoots the end stops at the last row and reports the partial move.
+    /// A move of 0 leaves the buffer as it was.
+    ///
+    /// The step starts from the buffer. While the buffer is the row the last
+    /// Find or Next loaded, Next walks that snapshot and steps over rows
+    /// deleted since (checks-A5.md round 3, C4). After a `Get`, or any other
+    /// change of the buffer's key, Next steps from the buffer's place in the
+    /// view's order, also when that row is outside the filters (C3, C3b).
     pub fn next_in(&self, view: &mut RecordView, steps: i32) -> Result<i32, RecordError> {
-        let current_pos = view.iter_pos.ok_or(RecordError::NoCurrentRow)?;
-        if steps == 0 || view.iter_set.is_empty() {
+        if steps == 0 {
             return Ok(0);
         }
-        // BC moves as far as possible toward the target and returns the number
-        // of steps ACTUALLY taken, rather than staying put and returning 0 on
-        // overshoot. `until Next() = 0` loops behave the same either way,
-        // but a batch `Next(N)` that overshoots the end now advances to the
-        // boundary and reports the partial move.
-        let last = view.iter_set.len() as i64 - 1;
-        let target = current_pos as i64 + steps as i64;
-        let clamped = target.clamp(0, last);
-        let actual = clamped - current_pos as i64;
-        if actual == 0 {
+        let buffer_key: PrimaryKey = self
+            .primary_key_fields
+            .iter()
+            .map(|&f| {
+                cell_or_default(&view.current, &self.field_defaults, f)
+                    .map(normalize_key_value)
+                    .unwrap_or(Value::Empty)
+            })
+            .collect();
+        let forward = steps > 0;
+        let wanted = steps.unsigned_abs() as usize;
+        let on_cursor = view
+            .iter_pos
+            .is_some_and(|pos| view.iter_set.get(pos) == Some(&buffer_key));
+
+        // The positions in `iter_set` Next may land on, nearest first.
+        let candidates: Vec<usize> = if on_cursor {
+            let pos = view.iter_pos.expect("on_cursor checked iter_pos");
+            let stored = |i: &usize| self.rows.contains_key(&view.iter_set[*i]);
+            if forward {
+                (pos + 1..view.iter_set.len())
+                    .filter(stored)
+                    .take(wanted)
+                    .collect()
+            } else {
+                (0..pos).rev().filter(stored).take(wanted).collect()
+            }
+        } else {
+            self.build_iter_set(view);
+            view.iter_pos = None;
+            let order =
+                |i: &usize| self.order_against_buffer(view, &buffer_key, &view.iter_set[*i]);
+            if forward {
+                (0..view.iter_set.len())
+                    .filter(|i| order(i) == std::cmp::Ordering::Greater)
+                    .take(wanted)
+                    .collect()
+            } else {
+                (0..view.iter_set.len())
+                    .rev()
+                    .filter(|i| order(i) == std::cmp::Ordering::Less)
+                    .take(wanted)
+                    .collect()
+            }
+        };
+        let Some(&target) = candidates.last() else {
             return Ok(0);
-        }
-        self.load_row_at(view, clamped as usize)?;
-        Ok(actual as i32)
+        };
+        self.load_row_at(view, target)?;
+        let moved = i32::try_from(candidates.len()).expect("at most |steps| candidates");
+        Ok(if forward { moved } else { -moved })
     }
 
     pub fn next(&mut self, steps: i32) -> Result<i32, RecordError> {
@@ -1598,10 +1657,9 @@ mod tests {
     }
 
     #[test]
-    fn test_next_without_findset_error() {
+    fn next_without_a_find_on_an_empty_table_moves_nothing() {
         let mut rec = make_table();
-        let err = rec.next(1).unwrap_err();
-        assert_eq!(err, RecordError::NoCurrentRow);
+        assert_eq!(rec.next(1).unwrap(), 0);
     }
 
     #[test]
