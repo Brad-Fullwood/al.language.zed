@@ -4,8 +4,8 @@
 //! on every launch it builds. After `make install` the extension runs
 //! `dev/al-lsp`. Without that it runs the release download for its version.
 //! A stale `al-lsp` used to run silently against a newer extension. Here the
-//! binary compares version and commit with its own and records one warning on
-//! a mismatch. No flag (an older extension, another editor) means no check.
+//! binary compares version and commit with its own (the version only for a
+//! release download) and records one warning on a mismatch. No flag (an older extension, another editor) means no check.
 //! Unknown flags are ignored by the argument scan in `bin/al-lsp.rs`, so an
 //! older `al-lsp` started with this flag still starts.
 

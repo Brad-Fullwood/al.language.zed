@@ -320,9 +320,10 @@ The Zed extension resolves `al-lsp` in this order:
 
 `al-lsp` on `PATH` is not consulted. Every launch the extension builds (language
 server, debug adapter, AL Tools) passes `--extension-build <version>+git.<commit>`.
-`al-lsp` compares that with its own build. On a mismatch it logs one line at start and
-shows one warning after `initialize`: which `al-lsp` build runs, from which path, and
-which extension build it does not match. No flag, or the same version and commit, is silent.
+`al-lsp` compares that with its own build: the version and the commit, or the version
+only for a release download, which is built from the tag. On a mismatch it logs one line at
+start and shows one warning after `initialize`: which `al-lsp` build runs, from which path,
+and which extension build it does not match. No flag, or a matching build, is silent.
 
 `lsp.al-lsp.binary.path`, `lsp.al-lsp.binary.arguments` and the debug adapter path
 are not in that list. Zed hands the extension one value with a worktree's
@@ -463,7 +464,7 @@ Install from source. The extension is not listed in Zed's extension gallery yet.
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
 3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
 
-`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from the v0.5.0 release. A clone of the default branch builds an extension newer than the release, and the language server then warns that the builds do not match.
+`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from the v0.5.0 release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 
