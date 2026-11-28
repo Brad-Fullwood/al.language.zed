@@ -1833,6 +1833,81 @@ mod dispatch_tests {
         );
     }
 
+    /// A downloaded package is indexed once. The request after the download
+    /// must not list the package folders again, or the batch loads twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn downloaded_packages_are_not_loaded_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            serde_json::json!({
+                "id": "00000000-0000-0000-0000-000000000000",
+                "name": "Downloaded",
+                "publisher": "Tests",
+                "version": "1.0.0.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let packages = dir.path().join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        *ws.config.write().await = al_project::trust::evaluate(dir.path()).unwrap().config;
+        super::initialize_daemon_workspace(&ws, dir.path())
+            .await
+            .expect("the project loads");
+
+        let downloaded = packages.join("Tests_New_1.0.0.0.app");
+        write_table_package(
+            &downloaded,
+            "00000000-0000-0000-0000-0000000001a3",
+            "New",
+            50_142,
+            "New Package Table",
+        );
+        let result = [serde_json::json!({
+            "status": "ok",
+            "path": downloaded.display().to_string(),
+        })];
+        crate::server::daemon::build_dispatch::publish_downloaded_packages(&ws, &result)
+            .await
+            .expect("the downloaded package is indexed");
+        let revision = ws.package_revision();
+
+        al_workspace::refresh_project_files(&ws).await;
+
+        assert_eq!(
+            ws.package_revision(),
+            revision,
+            "the package folders were listed again after the download"
+        );
+        assert!(ws.symbols.find_by_name("New Package Table").is_some());
+    }
+
+    /// `ping` reads no project state, so it must answer while a refresh holds
+    /// the project lock. Without the early return in `dispatch_request_inner`
+    /// the request waits on that lock.
+    #[tokio::test]
+    async fn ping_is_answered_without_the_project_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        set_test_project_root(&ws, dir.path());
+        let shutdown = Notify::new();
+        let _refresh = ws.project.write().await;
+        let ping = Box::pin(dispatch_request(
+            &ws,
+            Request::new(1, "ping", None),
+            &shutdown,
+        ));
+        let response = match futures::poll!(ping) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => {
+                panic!("ping waited on the project lock held by a refresh")
+            }
+        };
+        assert_eq!(response.result, Some(serde_json::json!("pong")));
+    }
+
     /// A client whose request is blocked on the dependency source index needs
     /// to be able to see that from a second connection, or a timeout carries
     /// no reason and the natural response is a retry into the next one.

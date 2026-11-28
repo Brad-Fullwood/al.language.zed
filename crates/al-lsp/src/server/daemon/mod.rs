@@ -1159,6 +1159,19 @@ async fn dispatch_request_inner(
     req: Request,
     shutdown: &Notify,
 ) -> Response {
+    // These answer without the per request refreshes. `status` is not listed
+    // because it reports the launch configuration error those refreshes read.
+    if matches!(req.method.as_str(), "handshake" | "ping" | "shutdown") {
+        let method = req.method.clone();
+        let params = req.params.clone().unwrap_or(serde_json::Value::Null);
+        let declared = DISPATCHERS
+            .iter()
+            .find(|dispatcher| dispatcher.method == method);
+        let response = dispatch_method(workspace, req, shutdown).await;
+        let response = path_refusal_advice(declared, response);
+        let response = scope::apply(workspace, &method, &params, response);
+        return projection::apply(&method, &params, response);
+    }
     // Trust first: it swaps in the configuration whose package folders the
     // project refresh lists.
     refresh_trust(workspace).await;

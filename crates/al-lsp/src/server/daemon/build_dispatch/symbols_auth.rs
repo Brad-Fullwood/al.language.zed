@@ -850,43 +850,22 @@ pub(in crate::server::daemon) async fn dispatch_download_symbols(
         .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("error"))
         .count();
 
-    // refresh the workspace symbol indexes so the freshly-downloaded
-    // packages become visible to hover/completion/definition without
-    // requiring a daemon restart. Mirrors the LSP-side
-    // `download_symbols_command` reload sequence in
-    // `crate::server::workspace::download_symbols_command`.
-    let loaded = match refresh_workspace_after_download(workspace, &result) {
+    // Index the downloaded packages and record the package folders as loaded.
+    // See `publish_downloaded_packages`.
+    let loaded = match publish_downloaded_packages(workspace, &result).await {
         Ok(count) => count,
-        Err(error) => {
+        Err(message) => {
             return Response {
                 id,
                 result: None,
                 error: Some(RpcError {
                     code: error_codes::INTERNAL_ERROR,
-                    message: format!("Downloaded symbol package batch was not indexed: {error}"),
+                    message,
                 }),
                 ..Default::default()
             };
         }
     };
-    if success > 0 {
-        let config = workspace.config.read().await.clone();
-        if let Some(project) = workspace.project.write().await.as_mut() {
-            if let Err(error) = project.apply_symbol_settings(&config) {
-                return Response {
-                    id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: error_codes::INTERNAL_ERROR,
-                        message: format!(
-                            "Downloaded packages were indexed, but configured package folders could not be refreshed: {error}"
-                        ),
-                    }),
-                    ..Default::default()
-                };
-            }
-        }
-    }
 
     Response {
         id,
@@ -924,6 +903,45 @@ fn find_satisfied_package(
     }
     None
 }
+
+/// Loads the downloaded packages into the live index and re-lists the package
+/// folders. The `Err` text is the message the download response carries.
+///
+/// Afterwards the index matches the package folders. The next request skips
+/// the folder reload, so the batch is not loaded a second time.
+pub(in crate::server::daemon) async fn publish_downloaded_packages(
+    workspace: &Workspace,
+    result: &[serde_json::Value],
+) -> Result<usize, String> {
+    let success = result
+        .iter()
+        .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("ok"))
+        .count();
+    // Refresh the workspace symbol indexes so the freshly-downloaded packages
+    // become visible to hover/completion/definition without requiring a daemon
+    // restart. Mirrors the LSP-side `download_symbols_command` reload sequence
+    // in `crate::server::workspace::download_symbols_command`.
+    let loaded = refresh_workspace_after_download(workspace, result)
+        .map_err(|error| format!("Downloaded symbol package batch was not indexed: {error}"))?;
+    if success == 0 {
+        return Ok(loaded);
+    }
+    let config = workspace.config.read().await.clone();
+    if let Some(project) = workspace.project.write().await.as_mut() {
+        if let Err(error) = project.apply_symbol_settings(&config) {
+            return Err(format!(
+                "Downloaded packages were indexed, but configured package folders could not be refreshed: {error}"
+            ));
+        }
+    }
+    workspace.mark_package_generation_changed();
+    workspace.mark_generation_changed();
+    // A package copied in during the index step above is covered by this
+    // stamp but not indexed. It loads when the folders next change.
+    al_workspace::record_package_folders_stamp(workspace).await;
+    Ok(loaded)
+}
+
 fn refresh_workspace_after_download(
     workspace: &Workspace,
     result: &[serde_json::Value],
