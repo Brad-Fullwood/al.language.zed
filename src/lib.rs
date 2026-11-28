@@ -579,7 +579,7 @@ impl zed::Extension for AlExtension {
 
         let worktree_root = worktree.root_path();
         let dotnet_path = settings::child_dotnet_path(settings.settings.as_ref(), &worktree_root);
-        self.cached_dotnet_path = dotnet_path.clone().map(|path| (worktree.id(), path));
+        self.cached_dotnet_path = dotnet_path.map(|path| (worktree.id(), path));
 
         let binary_path =
             self.find_or_download_binary(Some(language_server_id), launch.program.as_deref())?;
@@ -587,9 +587,7 @@ impl zed::Extension for AlExtension {
         Ok(zed::Command {
             command: binary_path,
             args: dev_binary::with_extension_build(launch.args, dev_binary::EXTENSION_BUILD),
-            env: dotnet_path
-                .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
-                .unwrap_or_default(),
+            env: settings::child_env(settings.settings.as_ref(), &worktree_root),
         })
     }
 
@@ -692,9 +690,7 @@ impl zed::Extension for AlExtension {
         Ok(zed::Command {
             command,
             args,
-            env: dotnet_path
-                .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
-                .unwrap_or_default(),
+            env: settings::dotnet_env(dotnet_path),
         })
     }
 

@@ -325,6 +325,23 @@ pub fn child_dotnet_path(
         .filter(|path| !is_worktree_resident_program(path, worktree_root))
 }
 
+/// The environment a child process gets for a `dotnetPath`: one
+/// `AL_DOTNET_PATH` pair, or nothing.
+pub fn dotnet_env(dotnet_path: Option<String>) -> Vec<(String, String)> {
+    dotnet_path
+        .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
+        .unwrap_or_default()
+}
+
+/// The environment the language server and the debug adapter get from the
+/// `lsp."al-lsp".settings` object: [`dotnet_env`] of [`child_dotnet_path`].
+pub fn child_env(
+    user_settings: Option<&serde_json::Value>,
+    worktree_root: &str,
+) -> Vec<(String, String)> {
+    dotnet_env(child_dotnet_path(user_settings, worktree_root))
+}
+
 /// Whether `path` starts at a filesystem root: `/…`, `\…`, or a drive such as
 /// `C:\…` or `C:/…`.
 fn is_absolute_path(path: &str) -> bool {

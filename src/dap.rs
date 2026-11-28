@@ -100,9 +100,7 @@ pub fn build_dap_binary(
                 .map_err(|error| format!("AL DAP: cannot serialize compile settings: {error}"))?,
         ));
     }
-    if let Some(path) = crate::settings::child_dotnet_path(user_settings, &workspace_path) {
-        envs.push(("AL_DOTNET_PATH".to_string(), path));
-    }
+    envs.extend(crate::settings::child_env(user_settings, &workspace_path));
 
     Ok(zed::DebugAdapterBinary {
         command: Some(al_lsp_path),
