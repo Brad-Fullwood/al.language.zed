@@ -93,10 +93,9 @@ pub(crate) fn run_tui() -> Result<(), Box<dyn Error>> {
 
     let _ = terminal.show_cursor();
 
-    if let Err(err) = res {
-        eprintln!("{:?}", err);
-    }
-
+    // Returning the error drops the guard first, so the caller prints it
+    // after the alternate screen is left.
+    res?;
     Ok(())
 }
 
