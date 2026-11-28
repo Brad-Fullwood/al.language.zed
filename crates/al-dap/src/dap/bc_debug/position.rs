@@ -58,6 +58,14 @@ pub(crate) fn debugger_line_to_client(line: i64, lines_start_at_1: bool) -> i64 
     }
 }
 
+/// BC line of an object to the client's line in the object's file. BC counts
+/// lines inside the object's compilation unit, so the object's
+/// [`object_line_shift`] comes off, as DebugAdapterStackTraceHandler.cs:80-101
+/// does. The editor adapter and the daemon session both use this.
+pub(crate) fn server_line_to_client(line: i64, lines_start_at_1: bool, line_shift: i64) -> i64 {
+    debugger_line_to_client(line, lines_start_at_1).saturating_sub(line_shift)
+}
+
 /// Same rule for columns (`ConvertClientColumnToDebuggerColumn`, DebugHelper.cs:114-121).
 pub(crate) fn debugger_column_to_client(column: i64, columns_start_at_1: bool) -> i64 {
     if columns_start_at_1 && column > 0 {

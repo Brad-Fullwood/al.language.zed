@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::dap::bc_debug::{get_web_endpoint, publish_app, BcDebugConfig, BcDebugSession};
 use crate::dap::DapError;
@@ -320,6 +320,7 @@ where
                 // request calls Attach (DebugAdapterAttachRequestHandler.cs).
                 if command == "attach" {
                     if let Err(e) = debug_session.attach(&config).await {
+                        stop_unused_session(&debug_session).await;
                         self.reply_failure(
                             out,
                             request_seq,
@@ -343,6 +344,7 @@ where
                     ) {
                         Ok(url) => Some(url),
                         Err(error) => {
+                            stop_unused_session(&debug_session).await;
                             self.reply_failure(
                                 out,
                                 request_seq,
@@ -435,6 +437,99 @@ where
         write_dap(out, &make_event(&self.seq, "terminated", None)).await?;
         Ok(())
     }
+
+    /// Answer client requests until the client disconnects, its input ends or
+    /// a reply cannot be written, and write each queued BC event as it comes.
+    /// Every way out stops a session that is still held.
+    pub(super) async fn serve<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        out: &mut W,
+        requests: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        let result = self.serve_until_exit(out, requests, events).await;
+        self.stop_session_on_exit().await;
+        result
+    }
+
+    async fn serve_until_exit<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        out: &mut W,
+        requests: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        loop {
+            let body = tokio::select! {
+                // A BC push event queued by the forwarder, written right away.
+                Some(frame) = events.recv() => {
+                    if let Err(e) = crate::dap::framing::write_dap_frame(out, &frame).await {
+                        tracing::warn!("Failed to write BC event to Zed: {e}");
+                    }
+                    continue;
+                }
+                // A client request from the stdin reader task.
+                maybe_body = requests.recv() => match maybe_body {
+                    Some(b) => b,
+                    None => return Ok(()), // stdin closed (EOF) or read error
+                },
+            };
+
+            let msg: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("Bad JSON from client: {e}");
+                    continue;
+                }
+            };
+
+            let command = msg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let request_seq = msg.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+            let arguments = msg
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+
+            debug!("DAP request: {command} (seq={request_seq})");
+
+            if self
+                .handle_request(out, &command, request_seq, &arguments)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Stop the held session when the adapter exits without a `disconnect`.
+    /// The editor is gone, so the result is only logged, and the stop gets
+    /// [`EXIT_STOP_TIMEOUT`] instead of the usual 10 seconds.
+    pub(super) async fn stop_session_on_exit(&self) {
+        let Some(session) = self.session.lock().await.take() else {
+            return;
+        };
+        match tokio::time::timeout(EXIT_STOP_TIMEOUT, session.stop_debugging()).await {
+            Ok(Ok(())) => info!("Debug session stopped at adapter exit"),
+            Ok(Err(error)) => debug!(%error, "StopDebugging at adapter exit failed"),
+            Err(_) => debug!("StopDebugging at adapter exit did not answer in time"),
+        }
+    }
+}
+
+/// How long the adapter waits for StopDebugging when it exits without a
+/// `disconnect`.
+const EXIT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End a connected session the launch or attach will not use. The session has
+/// no Drop that ends the Business Central side, and the request already
+/// fails, so a refused stop is only logged.
+async fn stop_unused_session(session: &BcDebugSession) {
+    if let Err(error) = session.stop_debugging().await {
+        debug!(%error, "stopping the unused debug session failed");
+    }
 }
 
 /// Send `DebugAdapterConfigurationDone` once. Later calls after a success
@@ -507,6 +602,103 @@ mod tests {
                 "{capability} must stay false until the native adapter has a real implementation"
             );
         }
+    }
+
+    /// A writer whose every write fails, as stdout does once the editor is gone.
+    struct BrokenPipe;
+
+    impl tokio::io::AsyncWrite for BrokenPipe {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn sent_stop(fake: &crate::dap::bc_debug::fake::FakeBc) -> bool {
+        fake.sent_frames()
+            .iter()
+            .any(|frame| frame["target"] == "StopDebugging")
+    }
+
+    fn request_frame(command: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "seq": 1, "type": "request", "command": command }))
+            .unwrap()
+    }
+
+    /// Decisions A3 round 5, item 2: the client's input ends with a session held.
+    #[tokio::test]
+    async fn stdin_end_stops_the_session() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        *state.session.lock().await = Some(Arc::new(session));
+        let (requests_tx, mut requests) = tokio::sync::mpsc::channel(4);
+        let (_events_tx, mut events) = tokio::sync::mpsc::channel(4);
+        drop(requests_tx);
+        let mut out = Vec::new();
+
+        state
+            .serve(&mut out, &mut requests, &mut events)
+            .await
+            .unwrap();
+
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+        assert!(state.session.lock().await.is_none());
+    }
+
+    /// The reply to a request cannot be written: the error is returned and
+    /// the session is stopped.
+    #[tokio::test]
+    async fn write_error_stops_the_session() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        *state.session.lock().await = Some(Arc::new(session));
+        let (requests_tx, mut requests) = tokio::sync::mpsc::channel(4);
+        let (_events_tx, mut events) = tokio::sync::mpsc::channel(4);
+        requests_tx.send(request_frame("threads")).await.unwrap();
+
+        let result = state
+            .serve(&mut BrokenPipe, &mut requests, &mut events)
+            .await;
+
+        assert!(result.is_err());
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+    }
+
+    /// A hub that no longer answers holds the exit for 2 seconds, not the
+    /// 10 seconds StopDebugging gets otherwise.
+    #[tokio::test]
+    async fn exit_stop_gives_up_after_two_seconds() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        fake.reply_never("StopDebugging");
+        *state.session.lock().await = Some(Arc::new(session));
+
+        let started = std::time::Instant::now();
+        state.stop_session_on_exit().await;
+
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+        let waited = started.elapsed();
+        assert!(
+            waited >= EXIT_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
     }
 
     #[tokio::test]

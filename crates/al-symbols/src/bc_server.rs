@@ -396,7 +396,9 @@ impl BcServerClient {
                 // recover via the OAuth flow instead of re-presenting a dead
                 // credential on every retry.
                 if self.env_token_active() {
-                    if let Some(token) = al_bc::http_auth::access_token_from_env()? {
+                    if let Some(token) =
+                        al_bc::http_auth::access_token_for_tenant(self.tenant.as_deref())?
+                    {
                         return Ok(request.bearer_auth(token));
                     }
                 }

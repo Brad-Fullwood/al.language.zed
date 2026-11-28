@@ -1019,6 +1019,34 @@ impl BcDebugSession {
     pub(crate) fn test_disconnected_owned(connection_id: &str) -> Self {
         Self::test_wired(connection_id.to_string()).0
     }
+
+    /// A session whose hub answers every call with the error completion
+    /// `error`, for tests in other crates. Must be built inside a tokio runtime.
+    pub fn test_refusing(connection_id: &str, error: &str) -> Self {
+        let (session, _event_tx, completion_tx, _break_event_tx, mut ws_rx) =
+            Self::test_wired(connection_id.to_string());
+        let error = error.to_string();
+        tokio::spawn(async move {
+            while let Some(frame) = ws_rx.recv().await {
+                let id = serde_json::from_str::<serde_json::Value>(&frame)
+                    .ok()
+                    .and_then(|v| v.get("invocationId")?.as_str().map(str::to_string));
+                let Some(id) = id else { continue };
+                let reply = SignalRMessage {
+                    type_: 3,
+                    target: None,
+                    arguments: None,
+                    invocation_id: Some(id),
+                    result: None,
+                    error: Some(error.clone()),
+                };
+                if completion_tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        session
+    }
 }
 
 #[cfg(test)]

@@ -63,7 +63,7 @@ pub enum TestSnapshotCommands {
 
 #[derive(Subcommand)]
 pub enum DebugCommands {
-    /// Compile and start a debug session
+    /// Start a debug session against the published app
     Start {
         /// Launch configuration name (uses first config if omitted)
         #[arg(long)]

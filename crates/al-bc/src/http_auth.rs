@@ -9,6 +9,13 @@ pub enum AccessTokenEnvError {
     Blank { name: &'static str },
     #[error("BC_ACCESS_TOKEN and BC_TOKEN are both set to different values")]
     Conflict,
+    #[error(
+        "the access token from BC_ACCESS_TOKEN or BC_TOKEN is for tenant {token_tenant}, but this request is for tenant {requested_tenant}. No request was sent"
+    )]
+    TenantMismatch {
+        token_tenant: String,
+        requested_tenant: String,
+    },
 }
 
 fn normalize_token_value<'a>(
@@ -59,6 +66,65 @@ pub fn access_token_from_env() -> Result<Option<String>, AccessTokenEnvError> {
     let access_token = read("BC_ACCESS_TOKEN")?;
     let legacy_token = read("BC_TOKEN")?;
     resolve_access_token_values(access_token.as_deref(), legacy_token.as_deref())
+}
+
+/// [`access_token_from_env`] for a request to `tenant`, refused when the
+/// token names another tenant.
+///
+/// When the token decodes as a JWT with a `tid` claim and `tenant` is a tenant
+/// GUID, the two must match, so a token set for one tenant is not sent with a
+/// request for another. The claim is read without a signature check: the rule
+/// only stops a mistake, and Business Central still checks the token. A token
+/// that is not a JWT, a token without `tid`, and a tenant that is not a GUID
+/// (`common`, a domain name, an on-premises `default`) pass unchecked.
+pub fn access_token_for_tenant(
+    tenant: Option<&str>,
+) -> Result<Option<String>, AccessTokenEnvError> {
+    let token = access_token_from_env()?;
+    if let (Some(token), Some(tenant)) = (token.as_deref(), tenant) {
+        check_token_tenant(token, tenant)?;
+    }
+    Ok(token)
+}
+
+/// The tenant rule of [`access_token_for_tenant`] for one token.
+pub fn check_token_tenant(token: &str, tenant: &str) -> Result<(), AccessTokenEnvError> {
+    let requested = tenant.trim();
+    if !crate::tenant_guard::is_guid(requested) {
+        return Ok(());
+    }
+    match token_tenant_id(token) {
+        Some(token_tenant) if !token_tenant.eq_ignore_ascii_case(requested) => {
+            Err(AccessTokenEnvError::TenantMismatch {
+                token_tenant,
+                requested_tenant: requested.to_string(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A made up JWT with `claims` as its payload and no real signature, for tests
+/// of [`check_token_tenant`] here and in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_jwt(claims: &serde_json::Value) -> String {
+    use base64::Engine as _;
+    let encode = |value: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    let header = serde_json::json!({ "alg": "none", "typ": "JWT" });
+    format!("{}.{}.sig", encode(&header), encode(claims))
+}
+
+/// The `tid` claim of a JWT's payload, unverified.
+fn token_tenant_id(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("tid")?.as_str().map(str::to_string)
 }
 
 /// Read `BC_USERNAME` / `BC_PASSWORD`, the HTTP Basic credentials every BC
@@ -272,6 +338,76 @@ pub fn warn_insecure_tls(context: &str) {
     let msg = insecure_tls_message(context);
     tracing::warn!("{msg}");
     eprintln!("al-lsp: {msg}");
+}
+
+#[cfg(test)]
+mod tenant_claim_tests {
+    use super::*;
+
+    const TENANT_A: &str = "00000000-0000-4000-8000-00000000000a";
+    const TENANT_B: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn jwt(claims: serde_json::Value) -> String {
+        test_jwt(&claims)
+    }
+
+    #[test]
+    fn a_token_for_the_requested_tenant_passes() {
+        let token = jwt(serde_json::json!({ "tid": TENANT_A }));
+        assert_eq!(check_token_tenant(&token, TENANT_A), Ok(()));
+        assert_eq!(check_token_tenant(&token, &TENANT_A.to_uppercase()), Ok(()));
+    }
+
+    #[test]
+    fn a_token_for_another_tenant_is_refused_with_both_ids() {
+        let token = jwt(serde_json::json!({ "tid": TENANT_A }));
+        let error = check_token_tenant(&token, TENANT_B).unwrap_err();
+        assert_eq!(
+            error,
+            AccessTokenEnvError::TenantMismatch {
+                token_tenant: TENANT_A.to_string(),
+                requested_tenant: TENANT_B.to_string(),
+            }
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(TENANT_A) && message.contains(TENANT_B),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn tokens_and_tenants_that_cannot_be_compared_pass() {
+        let token = jwt(serde_json::json!({ "tid": TENANT_A }));
+        assert_eq!(check_token_tenant(&token, "common"), Ok(()));
+        assert_eq!(
+            check_token_tenant(&token, "contoso.onmicrosoft.com"),
+            Ok(())
+        );
+        assert_eq!(check_token_tenant("opaque-token", TENANT_B), Ok(()));
+        let no_tid = jwt(serde_json::json!({ "aud": "https://api.businesscentral.dynamics.com" }));
+        assert_eq!(check_token_tenant(&no_tid, TENANT_B), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_request_token_is_checked_against_the_tenant() {
+        let credentials = Credentials {
+            access_token: Some(jwt(serde_json::json!({ "tid": TENANT_A }))),
+            basic: None,
+        };
+        let result = scope(credentials, async {
+            (
+                access_token_for_tenant(Some(TENANT_A)).map(|token| token.is_some()),
+                access_token_for_tenant(Some(TENANT_B)).map(|token| token.is_some()),
+            )
+        })
+        .await;
+        assert_eq!(result.0, Ok(true));
+        assert!(matches!(
+            result.1,
+            Err(AccessTokenEnvError::TenantMismatch { .. })
+        ));
+    }
 }
 
 #[cfg(test)]
