@@ -220,8 +220,12 @@ pub fn retarget_app_json_to_environment(dir: &Path, version: &str) -> Result<Str
         .ok_or_else(|| format!("'{version}' is not an environment version"))?;
     let target = format!("{major}.0.0.0");
     let path = dir.join("app.json");
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = al_types::regular_file::read_regular_text_file(
+        &path,
+        al_types::regular_file::MAX_APP_JSON_BYTES,
+    )
+    .map_err(|e| format!("read {}: {e}", path.display()))?
+    .ok_or_else(|| format!("read {}: file not found", path.display()))?;
     let mut manifest: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     manifest["application"] = serde_json::json!(target);
@@ -1722,6 +1726,22 @@ mod tests {
             let error = generate_app_json(&config).expect_err("invalid runtime must fail");
             assert!(error.contains(runtime), "error was: {error}");
         }
+    }
+
+    #[test]
+    fn environment_version_step_reads_an_app_json_with_a_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            "\u{feff}{\"application\":\"1.0.0.0\",\"platform\":\"1.0.0.0\"}",
+        )
+        .unwrap();
+
+        let target = retarget_app_json_to_environment(dir.path(), "28.1.12345.0");
+        assert_eq!(target, Ok("28.0.0.0".to_string()));
+        let text = std::fs::read_to_string(dir.path().join("app.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["application"], "28.0.0.0");
     }
 
     #[test]
