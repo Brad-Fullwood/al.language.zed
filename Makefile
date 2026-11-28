@@ -30,6 +30,10 @@ EXPLORER_BIN := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-explorer
 # for terminal use, but the extension does not look here.
 INSTALL_DIR ?= $(HOME)/.local/bin
 UNAME_S := $(shell uname -s)
+# The text both Windows guards print. A clone of the default branch can carry a
+# version that has no release yet, so it names the release tag.
+EXT_VERSION := $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' "$(ROOT)/extension.toml" 2>/dev/null | head -1)
+WINDOWS_INSTALL_MESSAGE := make install supports Linux and macOS. On Windows, clone the release tag (git clone --recurse-submodules --branch v$(EXT_VERSION) https://github.com/Brad-Fullwood/al.language.zed), skip make install, and run zed: install dev extension on that clone. It downloads al-lsp from that release. See README, Installation.
 # Zed's dev-extension directory is platform-specific: XDG data dir on Linux,
 # Application Support on macOS (a supported dev platform per CI/README).
 ifeq ($(UNAME_S),Darwin)
@@ -72,7 +76,7 @@ install: install-build wasm
 
 # The optimised binaries `install` copies.
 install-build:
-	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: make install supports Linux and macOS. On Windows, install the dev extension from the clone in Zed and let it download the release (README, Installation)."; exit 1;; esac
+	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
 	@echo "=== Building al-lsp (semantic) and al-explorer, profile $(INSTALL_PROFILE) ==="
 	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic
 	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer
@@ -104,7 +108,7 @@ install-lsp:
 # Microsoft's AL dotnet tool, `al` is Microsoft's altool wrapper and is left
 # alone. Use `al-explorer` in scripts.
 install-files:
-	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: make install supports Linux and macOS. On Windows, install the dev extension from the clone in Zed and let it download the release (README, Installation)."; exit 1;; esac
+	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
 	@test -x "$(LSP_BIN)" || { echo "ERROR: $(LSP_BIN) missing, run 'make install-build' first."; exit 1; }
 	@test -x "$(EXPLORER_BIN)" || { echo "ERROR: $(EXPLORER_BIN) missing, run 'make install-build' first."; exit 1; }
 	@set -e; \
@@ -118,14 +122,15 @@ install-files:
 	 elif cmp -s "$$a" "$(INSTALL_DIR)/al-explorer"; then claim_alias=1; \
 	 fi; \
 	 bdir=$$(ls -dt "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge 2>/dev/null | head -1); \
+ if [ -z "$$bdir" ]; then echo "ERROR: no semantic bridge under $(TARGET_DIR)/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge, run 'make install-build' first. Nothing was installed."; exit 1; fi; \
 	 for dest in "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; do \
 	   stage="$$dest/.al-install.tmp"; \
 	   rm -rf "$$stage"; mkdir -p "$$stage"; \
 	   cp -p "$(LSP_BIN)" "$$stage/al-lsp"; \
 	   cp -p "$(EXPLORER_BIN)" "$$stage/al-explorer"; \
-	   if [ -n "$$bdir" ]; then cp -rp "$$bdir" "$$stage/bridge"; fi; \
+	   cp -rp "$$bdir" "$$stage/bridge"; \
 	   "$$stage/al-lsp" --version >/dev/null || { echo "ERROR: staged $$stage/al-lsp does not run"; exit 1; }; \
-	   if [ -n "$$bdir" ]; then rm -rf "$$dest/bridge"; mv "$$stage/bridge" "$$dest/bridge"; fi; \
+	   rm -rf "$$dest/bridge"; mv "$$stage/bridge" "$$dest/bridge"; \
 	   mv -f "$$stage/al-lsp" "$$dest/al-lsp"; \
 	   mv -f "$$stage/al-explorer" "$$dest/al-explorer"; \
 	   rmdir "$$stage"; \
