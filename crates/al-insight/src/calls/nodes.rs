@@ -208,9 +208,9 @@ pub(super) fn register_procedures_from_tree(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcedureDecl {
     /// The declared name, unquoted, with its original casing.
-    pub name: String,
+    pub name: CompactString,
     /// `(attribute name, full attribute text)` pairs, as written.
-    pub attributes: Vec<(String, String)>,
+    pub attributes: Box<[(String, String)]>,
     /// Whether the declaration carries the `local` modifier.
     pub is_local: bool,
 }
@@ -219,18 +219,18 @@ impl ProcedureDecl {
     /// `None` for a declaration without a readable, non-empty name, which the
     /// graph does not register.
     pub fn from_node(proc_node: tree_sitter::Node, source: &[u8]) -> Option<Self> {
-        let name = proc_node
+        let name: CompactString = proc_node
             .child_by_field_name("name")?
             .utf8_text(source)
             .ok()?
             .unquote_identifier()
-            .into_owned();
+            .into();
         if name.is_empty() {
             return None;
         }
         Some(Self {
             name,
-            attributes: collect_procedure_attributes(proc_node, source),
+            attributes: collect_procedure_attributes(proc_node, source).into_boxed_slice(),
             is_local: has_local_modifier(proc_node, source),
         })
     }
@@ -269,7 +269,7 @@ pub(super) fn register_procedure_decl(
     obj_idx: petgraph::graph::NodeIndex,
     insight: &mut InsightGraph,
 ) {
-    let proc_name = decl.name.clone();
+    let proc_name = decl.name.to_string();
     let attributes = &decl.attributes;
 
     // AL attributes are case-insensitive at the language level — `[eventsubscriber(...)]`,

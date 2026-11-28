@@ -263,14 +263,14 @@ fn summary_keeps_every_object_of_a_multi_object_file_and_its_effects() {
     for (object, info) in summary.objects.iter().zip(&declarations) {
         let scope = object_node(&parsed.tree, info);
         assert_eq!(
-            object.effects,
-            node_effect_sites(scope, &parsed.tree, SUMMARY_FIXTURE),
+            &object.effects[..],
+            &node_effect_sites(scope, &parsed.tree, SUMMARY_FIXTURE)[..],
             "{}",
             object.name
         );
     }
     let effect_names = |object: &ObjectSummary| -> Vec<String> {
-        let mut names: Vec<String> = object.effects.iter().map(|e| e.name.clone()).collect();
+        let mut names: Vec<String> = object.effects.iter().map(|e| e.name.to_string()).collect();
         names.sort();
         names
     };
@@ -281,7 +281,7 @@ fn summary_keeps_every_object_of_a_multi_object_file_and_its_effects() {
         ["OnInsert", "OnValidate", "OnValidate"]
     );
     // Each field's OnValidate keeps its own calls, in document order.
-    let validates = &summary.objects[3].calls["onvalidate"];
+    let validates = summary.objects[3].calls.get("onvalidate").unwrap();
     assert_eq!(validates.len(), 2);
     assert!(matches!(
         &validates[0].call_sites[..],

@@ -273,7 +273,7 @@ mod tests {
         summary.files[0].objects[0]
             .procedures
             .iter()
-            .map(|procedure| procedure.name.clone())
+            .map(|procedure| procedure.name.to_string())
             .collect()
     }
 
