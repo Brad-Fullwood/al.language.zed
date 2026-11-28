@@ -508,7 +508,9 @@ async fn run() {
             move |tenant| {
                 let auth_root = auth_root.clone();
                 async move {
-                    match al_bc::http_auth::access_token_from_env().map_err(|e| e.to_string())? {
+                    match al_bc::http_auth::access_token_for_tenant(Some(&tenant))
+                        .map_err(|e| e.to_string())?
+                    {
                         Some(token) => Ok(token),
                         None => {
                             let client = reqwest::Client::new();

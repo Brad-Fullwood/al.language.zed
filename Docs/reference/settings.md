@@ -134,7 +134,7 @@ variables are set they must match. A blank, non-UTF-8, or conflicting override i
 network access. A token whose `tid` claim names another tenant than the request's tenant GUID is
 refused before network access too, with both tenant ids in the message. The claim is read without
 a signature check. A token that is not a JWT, or a tenant given as `common` or a domain name, is
-sent unchecked. The editor debug adapter does not apply this check yet.
+sent unchecked. The editor debug adapter applies the same check.
 
 ## Recommended settings prompt
 
