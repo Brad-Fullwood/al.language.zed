@@ -9,7 +9,6 @@
 //! path uses, so both paths give the same graph.
 
 use super::*;
-use std::collections::BTreeMap;
 
 /// What the graph and transaction lint read from one parsed source file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17,17 +16,17 @@ pub struct SourceFileSummary {
     /// Where the file came from, for example its path inside a package archive.
     pub archive_path: String,
     /// Every object the file declares, in document order.
-    pub objects: Vec<ObjectSummary>,
+    pub objects: Box<[ObjectSummary]>,
 }
 
 /// One object declaration of a summarized file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectSummary {
     /// The declaration keyword as the grammar reports it, for example `codeunit`.
-    pub kind: String,
+    pub kind: CompactString,
     pub id: Option<i64>,
     /// The object name with its original casing.
-    pub name: String,
+    pub name: CompactString,
     /// Where the declaration starts in the file, which orders objects the
     /// same way the tree path does.
     pub start_byte: usize,
@@ -35,10 +34,10 @@ pub struct ObjectSummary {
     /// eager edge resolution.
     pub call_suffixes: usize,
     /// Every procedure and trigger, in registration order.
-    pub procedures: Vec<ProcedureDecl>,
+    pub procedures: Box<[ProcedureDecl]>,
     /// Lowercase procedure name to the calls of every declaration of that
     /// name, in document order: each field's `OnValidate`, each overload.
-    pub calls: BTreeMap<String, Vec<ProcedureCalls>>,
+    pub calls: SortedMap<CompactString, Box<[ProcedureCalls]>>,
     /// The calls in the section heads of the object (page `field(...; Expr)`,
     /// report `column(...; Expr)`). The object is their caller.
     #[serde(default)]
@@ -46,7 +45,7 @@ pub struct ObjectSummary {
     /// The effects of every procedure and trigger of this object, in the
     /// order [`node_effect_sites`] finds them. Transaction lint credits them
     /// to this object.
-    pub effects: Vec<ProcedureEffectSites>,
+    pub effects: Box<[ProcedureEffectSites]>,
 }
 
 impl SourceFileSummary {
@@ -64,29 +63,29 @@ impl SourceFileSummary {
                 let mut call_suffixes = 0;
                 count_call_suffixes(node, &mut call_suffixes);
                 let procedures = procedure_decls_in_node(node, bytes);
-                let mut calls = BTreeMap::new();
+                let mut calls = Vec::new();
                 let mut declarations = procedures_by_name(node, bytes);
                 for decl in &procedures {
-                    let key = decl.name.to_lowercase();
+                    let key = decl.name.as_str().to_lowercase();
                     let Some(nodes) = declarations.remove(&key) else {
                         continue;
                     };
-                    let declared: Vec<ProcedureCalls> = nodes
+                    let declared: Box<[ProcedureCalls]> = nodes
                         .into_iter()
                         .map(|proc_node| ProcedureCalls::from_node(proc_node, source))
                         .collect();
-                    calls.insert(key, declared);
+                    calls.push((CompactString::from(key), declared));
                 }
                 ObjectSummary {
-                    kind: info.kind,
+                    kind: info.kind.into(),
                     id: info.id,
-                    name: info.name,
+                    name: info.name.into(),
                     start_byte: info.range.start_byte,
                     call_suffixes,
-                    procedures,
-                    calls,
+                    procedures: procedures.into_boxed_slice(),
+                    calls: calls.into_iter().collect(),
                     head_calls: ProcedureCalls::from_object_heads(node, source),
-                    effects: node_effect_sites(node, tree, source),
+                    effects: node_effect_sites(node, tree, source).into_boxed_slice(),
                 }
             })
             .collect();
@@ -96,15 +95,14 @@ impl SourceFileSummary {
         }
     }
 
-    /// Bytes this summary owns: struct sizes, string and vector capacities,
-    /// and an estimate for the `BTreeMap` of procedure calls. Allocator
-    /// overhead per allocation is not counted.
+    /// Bytes this summary owns: struct sizes and the heap bytes of its strings
+    /// and slices. Allocator overhead per allocation is not counted.
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        fn vec<T>(items: &Vec<T>) -> usize {
-            items.capacity() * size_of::<T>()
+        fn vec<T>(items: &[T]) -> usize {
+            std::mem::size_of_val(items)
         }
-        fn pairs(pairs: &Vec<(String, String)>) -> usize {
+        fn pairs(pairs: &[(String, String)]) -> usize {
             vec(pairs)
                 + pairs
                     .iter()
@@ -144,36 +142,31 @@ impl SourceFileSummary {
             effect.label.capacity()
         }
         fn procedure_effects(sites: &ProcedureEffectSites) -> usize {
-            sites.name.capacity()
+            name(&sites.name)
                 + pairs(&sites.attributes)
                 + vec(&sites.writes)
                 + vec(&sites.commits)
                 + sites.writes.iter().map(effect).sum::<usize>()
                 + sites.commits.iter().map(effect).sum::<usize>()
         }
-        // A `BTreeMap` filled in key order, as deserializing fills it, leaves
-        // its nodes about half full, so each entry takes about two slots.
-        const BTREE_SLOTS_PER_ENTRY: usize = 2;
         let objects: usize = self
             .objects
             .iter()
             .map(|object| {
-                object.kind.capacity()
-                    + object.name.capacity()
+                name(&object.kind)
+                    + name(&object.name)
                     + vec(&object.procedures)
                     + object
                         .procedures
                         .iter()
-                        .map(|decl| decl.name.capacity() + pairs(&decl.attributes))
+                        .map(|decl| name(&decl.name) + pairs(&decl.attributes))
                         .sum::<usize>()
+                    + names(&object.calls)
                     + object
                         .calls
                         .iter()
-                        .map(|(name, declared)| {
-                            BTREE_SLOTS_PER_ENTRY * size_of::<(String, Vec<ProcedureCalls>)>()
-                                + name.capacity()
-                                + vec(declared)
-                                + declared.iter().map(calls).sum::<usize>()
+                        .map(|(_, declared)| {
+                            vec(declared) + declared.iter().map(calls).sum::<usize>()
                         })
                         .sum::<usize>()
                     + calls(&object.head_calls)
@@ -234,11 +227,11 @@ pub fn register_dependency_summary_nodes(
         let object_kind = declared_object_kind(path, &object.kind)?;
         let object_id = declared_object_id(path, object.id, object_kind)?;
         let object_index = insight.ensure_node(
-            NodeKey::Object(object_kind, object.name.to_lowercase()),
+            NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
             InsightNode::Object {
                 kind: object_kind,
                 id: object_id,
-                name: object.name.clone(),
+                name: object.name.to_string(),
                 package: "dependency-source".to_string(),
             },
         );
@@ -312,8 +305,8 @@ fn resolve_summary_objects<'a>(
                 .ok_or_else(|| SourceGraphError::MissingCallableNode {
                     path: path.to_path_buf(),
                     kind: object_kind,
-                    object: object.name.clone(),
-                    member: decl.name.clone(),
+                    object: object.name.to_string(),
+                    member: decl.name.to_string(),
                 })?;
             if !needs_resolution(call_graph.resolution_state(proc_id)) {
                 continue;

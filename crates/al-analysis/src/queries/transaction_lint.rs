@@ -5,9 +5,11 @@
 //! event, trigger, interface, and dependency graph. A file-local token scan
 //! cannot see the transaction stack that gives either operation its meaning.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use al_insight::calls::{EffectSite, ProcedureEffectSites, SourceRange};
 use al_insight::graph::{InsightGraph, NodeKey};
 use al_insight::index::{CallGraph, EdgeKind, NodeId};
 use al_symbols::ObjectKind;
@@ -69,32 +71,17 @@ pub fn transaction_lint_rules() -> &'static [WorkspaceLintRuleInfo] {
     RULES
 }
 
+/// The effects of one procedure. Those of a dependency summary borrow its
+/// path and effect sites, those read from a project tree own them.
 #[derive(Debug, Clone)]
-struct EffectSite {
-    range: Range,
-    byte_start: usize,
-    label: String,
-}
-
-impl From<&al_insight::calls::EffectSite> for EffectSite {
-    fn from(site: &al_insight::calls::EffectSite) -> Self {
-        Self {
-            range: al_syntax::types::SyntaxRange::from(site.range).into(),
-            byte_start: site.byte_start,
-            label: site.label.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ProcedureEffects {
+struct ProcedureEffects<'a> {
     node: NodeId,
-    file: PathBuf,
+    file: Cow<'a, Path>,
     declaration_range: Range,
     reportable: bool,
     is_try_function: bool,
-    writes: Vec<EffectSite>,
-    commits: Vec<EffectSite>,
+    writes: Cow<'a, [EffectSite]>,
+    commits: Cow<'a, [EffectSite]>,
     /// Dependency/workspace event named by `[EventSubscriber]`, when present.
     subscriber_target: Option<(String, String)>,
 }
@@ -123,10 +110,16 @@ fn compute_transaction_lints(
 ) -> Result<Vec<WorkspaceLintDiagnostic>, al_workspace::CallGraphBuildError> {
     // Ensure the cached graph is workspace-enriched (package nodes alone are
     // insufficient), then build a private fully-resolved edge set. The shared
-    // interactive graph intentionally resolves only high-fanout files eagerly.
+    // interactive graph resolves only high-fanout files eagerly and also links
+    // interface declarations to their implementers, so its edges are not the
+    // ones this pass walks. Its node table is the one this pass needs: both
+    // are built from `insight`, so the private graph shares it.
     let (insight, cached_call_graph) = workspace.get_or_build_call_graph()?;
+    let mut call_graph = match cached_call_graph.as_ref() {
+        Some(cached) => cached.with_shared_nodes(&insight),
+        None => CallGraph::build_from_insight(&insight),
+    };
     drop(cached_call_graph);
-    let mut call_graph = CallGraph::build_from_insight(&insight);
     al_insight::calls::resolve_all_workspace_call_edges(
         &workspace.file_index,
         &workspace.symbols,
@@ -150,7 +143,7 @@ fn compute_transaction_lints(
 /// Both rules over the effects of every procedure and the resolved graph,
 /// sorted by file and position.
 fn lint_effects(
-    effects: &[ProcedureEffects],
+    effects: &[ProcedureEffects<'_>],
     call_graph: &CallGraph,
 ) -> Vec<WorkspaceLintDiagnostic> {
     if effects.is_empty() {
@@ -158,7 +151,7 @@ fn lint_effects(
     }
     // Several procedures can share a node, such as a table's field triggers,
     // so each node keeps every effect.
-    let mut by_node: HashMap<NodeId, Vec<&ProcedureEffects>> = HashMap::new();
+    let mut by_node: HashMap<NodeId, Vec<&ProcedureEffects<'_>>> = HashMap::new();
     for effect in effects {
         by_node.entry(effect.node).or_default().push(effect);
     }
@@ -180,14 +173,14 @@ fn lint_effects(
 }
 
 fn lint_commits(
-    effects: &[ProcedureEffects],
-    by_node: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &[ProcedureEffects<'_>],
+    by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
     seen: &mut HashSet<(&'static str, PathBuf, u32, u32)>,
 ) {
     for effect in effects.iter().filter(|effect| effect.reportable) {
-        for commit in &effect.commits {
+        for commit in effect.commits.iter() {
             // Same-procedure ordering is exact: only a write textually before
             // this Commit() is evidence of an earlier mutation.
             let local_write = effect
@@ -226,8 +219,8 @@ fn lint_commits(
                         "{}; Commit() can finalize the transaction and prevent callers from rolling a database change back.",
                         capitalize(&reason)
                     ),
-                    file: effect.file.clone(),
-                    range: commit.range,
+                    file: effect.file.to_path_buf(),
+                    range: lsp_range(commit.range),
                     severity: WorkspaceLintSeverity::Warning,
                 },
             );
@@ -236,8 +229,8 @@ fn lint_commits(
 }
 
 fn lint_try_stacks(
-    effects: &[ProcedureEffects],
-    by_node: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &[ProcedureEffects<'_>],
+    by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
     seen: &mut HashSet<(&'static str, PathBuf, u32, u32)>,
@@ -252,11 +245,11 @@ fn lint_try_stacks(
                 continue;
             };
             for &effect in group {
-                for write in &effect.writes {
+                for write in effect.writes.iter() {
                     let (file, range, message) = if effect.reportable {
                         (
-                        effect.file.clone(),
-                        write.range,
+                        effect.file.to_path_buf(),
+                        lsp_range(write.range),
                         format!(
                             "{} is reachable from [TryFunction] through {}; database changes in a try-function call stack are not rolled back when the try call fails.",
                             write.label,
@@ -269,7 +262,7 @@ fn lint_try_stacks(
                         // the project TryFunction declaration and name the proven
                         // external write/path in the message.
                         (
-                        root.file.clone(),
+                        root.file.to_path_buf(),
                         root.declaration_range,
                         format!(
                             "{} in dependency source is reachable from this [TryFunction] through {}; database changes in a try-function call stack are not rolled back when the try call fails.",
@@ -318,7 +311,7 @@ fn push_once(
 /// runtime call direction, so it is excluded from transaction traversal.
 fn find_upstream_write_path(
     start: NodeId,
-    effects: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
 ) -> Option<Vec<NodeId>> {
     let mut queue = VecDeque::from([(start, vec![start])]);
@@ -384,7 +377,7 @@ fn collect_effects(
     file_index: &al_source::file_index::FileIndex,
     insight: &InsightGraph,
     reportable: bool,
-) -> Result<Vec<ProcedureEffects>, al_insight::calls::SourceGraphError> {
+) -> Result<Vec<ProcedureEffects<'static>>, al_insight::calls::SourceGraphError> {
     // One row per object declaration: a file declaring a table and then a
     // codeunit yields both, and each object's walk stays inside its own
     // declaration so the codeunit's procedures are not credited to the table.
@@ -400,10 +393,10 @@ fn collect_effects(
         let scope = al_insight::calls::object_node(&tree, &object);
         for sites in al_insight::calls::node_effect_sites(scope, &tree, &source) {
             effects.extend(procedure_effects(
-                &path,
+                Cow::Owned(path.clone()),
                 &object.name,
                 object_kind,
-                &sites,
+                Cow::Owned(sites),
                 insight,
                 reportable,
             ));
@@ -414,11 +407,11 @@ fn collect_effects(
 
 /// [`collect_effects`] for summarized dependency files, whose effect sites
 /// were read from the tree when the summary was built.
-fn collect_summary_effects(
-    files: &[al_insight::calls::SummarizedFile<'_>],
+fn collect_summary_effects<'a>(
+    files: &[al_insight::calls::SummarizedFile<'a>],
     insight: &InsightGraph,
     reportable: bool,
-) -> Result<Vec<ProcedureEffects>, al_insight::calls::SourceGraphError> {
+) -> Result<Vec<ProcedureEffects<'a>>, al_insight::calls::SourceGraphError> {
     let mut effects = Vec::new();
     // Each object's effects under its own name, as the tree path does.
     for (path, object) in files
@@ -429,10 +422,10 @@ fn collect_summary_effects(
         al_insight::calls::declared_object_id(path, object.id, object_kind)?;
         for sites in &object.effects {
             effects.extend(procedure_effects(
-                path,
+                Cow::Borrowed(path),
                 &object.name,
                 object_kind,
-                sites,
+                Cow::Borrowed(sites),
                 insight,
                 reportable,
             ));
@@ -443,14 +436,14 @@ fn collect_summary_effects(
 
 /// Resolve one procedure's effect sites against the graph. `None` when the
 /// graph has no callable node for it.
-fn procedure_effects(
-    path: &std::path::Path,
+fn procedure_effects<'a>(
+    path: Cow<'a, Path>,
     object_name: &str,
     object_kind: ObjectKind,
-    sites: &al_insight::calls::ProcedureEffectSites,
+    sites: Cow<'a, ProcedureEffectSites>,
     insight: &InsightGraph,
     reportable: bool,
-) -> Option<ProcedureEffects> {
+) -> Option<ProcedureEffects<'a>> {
     let attributes = &sites.attributes;
     let node_key = callable_key(object_kind, object_name, &sites.name, attributes);
     let node = CallGraph::node_id_for(insight, &node_key)?;
@@ -460,16 +453,31 @@ fn procedure_effects(
     let subscriber_target = subscriber_target(attributes)
         .filter(|(object, event)| subscriber_event_is_resolved(insight, object, event));
 
+    let declaration_range = lsp_range(sites.declaration_range);
+    let (writes, commits) = match sites {
+        Cow::Borrowed(sites) => (
+            Cow::Borrowed(&*sites.writes),
+            Cow::Borrowed(&*sites.commits),
+        ),
+        Cow::Owned(sites) => (
+            Cow::Owned(sites.writes.into_vec()),
+            Cow::Owned(sites.commits.into_vec()),
+        ),
+    };
     Some(ProcedureEffects {
         node,
-        file: path.to_path_buf(),
-        declaration_range: al_syntax::types::SyntaxRange::from(sites.declaration_range).into(),
+        file: path,
+        declaration_range,
         reportable,
         is_try_function,
-        writes: sites.writes.iter().map(EffectSite::from).collect(),
-        commits: sites.commits.iter().map(EffectSite::from).collect(),
+        writes,
+        commits,
         subscriber_target,
     })
+}
+
+fn lsp_range(range: SourceRange) -> Range {
+    al_syntax::types::SyntaxRange::from(range).into()
 }
 
 fn callable_key(
@@ -742,6 +750,63 @@ codeunit 70001 "Dependency Writer"
             &caller_with_write.replace("        Customer.Modify();\n", ""),
         );
         check(false);
+    }
+
+    /// The pass reads the node table of the cached graph. After an edit that
+    /// adds an object, a second pass must see the new nodes and give the
+    /// findings a graph with its own copy of the nodes gives.
+    #[test]
+    fn a_pass_after_an_edit_adding_an_object_sees_its_nodes() {
+        let ws = Workspace::new();
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let helper = url::Url::parse("file:///proj/Helper.al").unwrap();
+        let with_copied_nodes = || {
+            let (insight, cached) = ws.get_or_build_call_graph().unwrap();
+            drop(cached);
+            let mut call_graph = CallGraph::build_from_insight(&insight);
+            al_insight::calls::resolve_all_workspace_call_edges(
+                &ws.file_index,
+                &ws.symbols,
+                &insight,
+                &mut call_graph,
+            )
+            .unwrap();
+            let effects = collect_effects(&ws.file_index, &insight, true).unwrap();
+            format!("{:?}", lint_effects(&effects, &call_graph))
+        };
+        open_and_index(
+            &ws,
+            &caller,
+            r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit "Helper";
+    begin
+        Customer.Modify();
+        Helper.Run();
+    end;
+}"#,
+        );
+        let before = format!("{:?}", transaction_lints(&ws).unwrap());
+        assert!(!before.contains(COMMIT_AFTER_DATABASE_CHANGE), "{before}");
+        assert_eq!(before, with_copied_nodes());
+
+        open_and_index(
+            &ws,
+            &helper,
+            r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+        Commit();
+    end;
+}"#,
+        );
+        let after = format!("{:?}", transaction_lints(&ws).unwrap());
+        assert!(after.contains("Caller::Start -> Helper::Run"), "{after}");
+        assert_eq!(after, with_copied_nodes());
     }
 
     #[test]
@@ -1145,22 +1210,21 @@ codeunit 50100 "Local"
     fn two_effects_on_one_node_are_kept() {
         let effect = |is_try_function: bool, line: u32, label: &str| ProcedureEffects {
             node: NodeId(7),
-            file: PathBuf::from("Try.al"),
+            file: Cow::Owned(PathBuf::from("Try.al")),
             declaration_range: Range::default(),
             reportable: true,
             is_try_function,
-            writes: vec![EffectSite {
-                range: Range {
-                    start: super::super::Position { line, character: 4 },
-                    end: super::super::Position {
-                        line,
-                        character: 12,
-                    },
+            writes: Cow::Owned(vec![EffectSite {
+                range: SourceRange {
+                    start_line: line,
+                    start_character: 4,
+                    end_line: line,
+                    end_character: 12,
                 },
                 byte_start: line as usize,
                 label: label.to_string(),
-            }],
-            commits: Vec::new(),
+            }]),
+            commits: Cow::Owned(Vec::new()),
             subscriber_target: None,
         };
         let effects = [
