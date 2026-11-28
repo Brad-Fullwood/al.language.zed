@@ -31,14 +31,16 @@ files, snippets, themes, and JSON schemas for project files.
 | `overrides.scm` | marks comments and strings as the `comment` and `string` scopes, which the `not_in` bracket rules in `config.toml` read |
 | `semantic_token_rules.json` | maps the LSP semantic token types (from `al-lsp`) to Zed theme classes, each the style Microsoft's AL extension gives the same construct (e.g. `builtinType→@type.builtin.al`, `tableField→@variable.other.member`, `excludedCode→@comment.unused`). The `.al` classes are defined by the BC themes and fall back to their generic prefix in other themes |
 | `tasks.json` | the AL task list Zed's task picker shows: compile, package, download symbols, authenticate, project-wide lint and format, dependency queries, project analysis reports, workspace fixups and test runs, all `al-explorer` subcommands. Work on the symbol or line under the cursor (subscribers of an event, the source of a subscriber, composed objects, impact, suggested events, sorting members) is a code lens or code action on that line instead, so it cannot run in the wrong place |
-| `runnables.scm` | inline run buttons next to `[Test]`, `[TestPermissions]` and `[HandlerFunctions]` procedures, tagged `al-test` |
+| `runnables.scm` | inline run buttons next to `[Test]`, `[TestPermissions]` and `[HandlerFunctions]` procedures of a codeunit, with the attribute name in any case, tagged `al-test`. The button runs the task "AL: Run Test", which passes the codeunit id and the procedure name (`$ZED_CUSTOM_codeunit`, `$ZED_CUSTOM_method`) to `al-explorer test-run --method` |
 
 ### `al-explorer` must be on `PATH`
 
 `tasks.json` and `runnables.scm` are a pair: the runnable queries emit the `al-test` tag that task
 entries subscribe to, so a tag added to one needs a task in the other or the inline run button
 resolves to nothing. The smoke test
-`every_runnable_tag_has_a_task_that_subscribes_to_it` enforces that.
+`every_runnable_tag_has_a_task_that_subscribes_to_it` enforces that, and
+`every_al_test_task_runs_the_test_beside_the_button` checks that the `al-test` task takes the
+codeunit and method captures.
 
 Both invoke a bare `al-explorer`. Stable Zed task JSON cannot address a binary inside the extension
 work directory, so the extension's own downloaded copy is not reachable from a task. The tasks

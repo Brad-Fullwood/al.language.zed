@@ -166,6 +166,7 @@ dependencies = [
  "al-project",
  "al-protocol",
  "al-symbols",
+ "al-syntax",
  "al-types",
  "clap",
  "clap_complete",

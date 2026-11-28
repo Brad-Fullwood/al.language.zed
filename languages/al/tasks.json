@@ -234,13 +234,18 @@
     "label": "AL: Discover Tests",
     "command": "al-explorer",
     "args": ["tests"],
-    "tags": ["al-test"],
     "reveal": "always"
   },
   {
     "label": "AL: Run All Tests",
     "command": "al-explorer",
     "args": ["test-run-all"],
+    "reveal": "always"
+  },
+  {
+    "label": "AL: Run Test $ZED_CUSTOM_method",
+    "command": "al-explorer",
+    "args": ["test-run", "$ZED_CUSTOM_codeunit", "--method", "$ZED_CUSTOM_method"],
     "tags": ["al-test"],
     "reveal": "always"
   },
