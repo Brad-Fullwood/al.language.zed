@@ -375,7 +375,7 @@ pub(super) fn dispatch_calcfields(
         Err(e) => return crate::interpreter::unsupported_error(e),
     };
     // Resolve each field name to its number + formula up front (one borrow).
-    let targets: Vec<(FieldNo, Option<CalcFormula>)> = {
+    let targets: Vec<(FieldNo, Option<super::table_meta::FlowDef>)> = {
         let store = ctx.records.get_mut(&key).expect("store just ensured");
         let mut targets = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -389,10 +389,14 @@ pub(super) fn dispatch_calcfields(
         targets
     };
     for (field_no, formula) in targets {
-        let Some(formula) = formula else {
-            return eval_error(format!(
-                "CalcFields: field number {field_no} is not a supported FlowField"
-            ));
+        let formula = match formula {
+            Some(Ok(formula)) => formula,
+            Some(Err(reason)) => return crate::interpreter::unsupported_error(reason),
+            None => {
+                return eval_error(format!(
+                    "CalcFields: field number {field_no} is not a supported FlowField"
+                ))
+            }
         };
         match eval_flowfield(ctx, &key, handle, &formula) {
             Eval::Normal(v) => {
@@ -450,6 +454,11 @@ pub(super) fn eval_flowfield(
         Err(e) => return crate::interpreter::unsupported_error(e),
     };
 
+    // BC fails a `-Count` FlowField on an Integer field with a cast error the
+    // AL code cannot catch (checks-A5.md C8 row 1), so there is no value to copy.
+    if formula.negate && formula.formula_type == FormulaType::Count {
+        return crate::interpreter::unsupported_error("a FlowField with CalcFormula '-Count'");
+    }
     let agg = match formula.formula_type {
         FormulaType::Sum => FlowAgg::Sum,
         FormulaType::Average => FlowAgg::Average,
@@ -492,8 +501,34 @@ pub(super) fn eval_flowfield(
     }
 
     match store.record.calc_flow(&conditions, target, agg) {
+        Ok(value) if formula.negate => negate_flow_value(&formula.formula_type, value),
         Ok(value) => Eval::Normal(value),
         Err(error) => eval_error(format!("FlowField calculation failed: {error}")),
+    }
+}
+
+/// Apply the leading minus of a `-Sum(...)` style formula, as BC does
+/// (checks-A5.md C7, C8): Sum, Average, Min and Max are negated, Exist is
+/// inverted and Lookup ignores the minus.
+fn negate_flow_value(formula_type: &FormulaType, value: Value) -> Eval {
+    let overflow = || eval_error("FlowField calculation failed: arithmetic overflow");
+    match (formula_type, value) {
+        (FormulaType::Lookup, value) => Eval::Normal(value),
+        (FormulaType::Exist, Value::Boolean(b)) => Eval::Normal(Value::Boolean(!b)),
+        (_, Value::Integer(n)) => n
+            .checked_neg()
+            .map_or_else(overflow, |n| Eval::Normal(Value::Integer(n))),
+        (_, Value::BigInteger(n)) => n
+            .checked_neg()
+            .map_or_else(overflow, |n| Eval::Normal(Value::BigInteger(n))),
+        (_, Value::Decimal(d)) => Eval::Normal(Value::Decimal(-d)),
+        (_, Value::Duration(n)) => n
+            .checked_neg()
+            .map_or_else(overflow, |n| Eval::Normal(Value::Duration(n))),
+        (_, other) => crate::interpreter::unsupported_error(format!(
+            "a negated FlowField with a {} result",
+            other.type_name()
+        )),
     }
 }
 

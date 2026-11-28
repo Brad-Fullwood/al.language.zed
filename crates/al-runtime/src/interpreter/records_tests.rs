@@ -8176,3 +8176,167 @@ fn texts_in_variables_and_frames_count_toward_the_test_budget() {
         Value::Integer(10)
     );
 }
+
+/// Tables shaped like the probe tables of checks-A5.md C7 and C8: lines A 3 and
+/// A 4, head C with no lines.
+const NEG_HEAD_TABLE: &str = r#"table 50196 "Neg Head"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+        field(2; Balance; Decimal) { FieldClass = FlowField; CalcFormula = sum("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(3; NegBalance; Decimal) { FieldClass = FlowField; CalcFormula = - sum("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(4; NegAvg; Decimal) { FieldClass = FlowField; CalcFormula = - average("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(5; NegMin; Decimal) { FieldClass = FlowField; CalcFormula = - min("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(6; NegMax; Decimal) { FieldClass = FlowField; CalcFormula = - max("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(7; NegLookup; Decimal) { FieldClass = FlowField; CalcFormula = - lookup("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(8; NegExist; Boolean) { FieldClass = FlowField; CalcFormula = - exist("Neg Line" where("Head Code" = field(Code))); }
+        field(9; NegCount; Integer) { FieldClass = FlowField; CalcFormula = - count("Neg Line" where("Head Code" = field(Code))); }
+        field(10; Odd; Decimal) { FieldClass = FlowField; CalcFormula = sum("Neg Line".Amount where("Head Code" = field(upperlimit(Code)))); }
+    }
+    keys
+    {
+        key(PK; Code) { Clustered = true; }
+    }
+}
+"#;
+
+const NEG_LINE_TABLE: &str = r#"table 50197 "Neg Line"
+{
+    fields
+    {
+        field(1; "Entry No."; Integer) { }
+        field(2; "Head Code"; Code[20]) { }
+        field(3; Amount; Decimal) { }
+    }
+    keys
+    {
+        key(PK; "Entry No.") { Clustered = true; }
+    }
+}
+"#;
+
+const NEG_TESTS: &str = r#"codeunit 50198 "Neg Tests"
+{
+    local procedure Seed(Code: Code[20]; var Head: Record "Neg Head")
+    var
+        Line: Record "Neg Line";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.Code := 'C';
+        Head.Insert();
+        Line."Entry No." := 1;
+        Line."Head Code" := 'A';
+        Line.Amount := 3;
+        Line.Insert();
+        Line."Entry No." := 2;
+        Line."Head Code" := 'A';
+        Line.Amount := 4;
+        Line.Insert();
+        Head.Get(Code);
+    end;
+
+    procedure Sums(): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(Balance, NegBalance);
+        exit(Format(Head.Balance) + ' ' + Format(Head.NegBalance));
+    end;
+
+    procedure Kinds(Code: Code[20]): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed(Code, Head);
+        Head.CalcFields(NegAvg, NegMin, NegMax, NegLookup, NegExist);
+        exit(Format(Head.NegAvg) + ' ' + Format(Head.NegMin) + ' ' + Format(Head.NegMax) + ' ' + Format(Head.NegLookup) + ' ' + Format(Head.NegExist));
+    end;
+
+    procedure NegCount()
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(NegCount);
+    end;
+
+    procedure OddInsertWorks(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        exit(Head.Count());
+    end;
+
+    procedure OddCalcFields()
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(Odd);
+    end;
+}
+"#;
+
+fn run_neg(proc: &str, args: Vec<Value>) -> Eval {
+    run(
+        &[
+            ("/ws/NegHead.al", NEG_HEAD_TABLE),
+            ("/ws/NegLine.al", NEG_LINE_TABLE),
+            ("/ws/NegTests.al", NEG_TESTS),
+        ],
+        "Neg Tests",
+        proc,
+        args,
+    )
+}
+
+/// checks-A5.md C7 row 1: Balance=7 NegBalance=-7.
+#[test]
+fn a_negated_sum_flowfield_loads_and_negates() {
+    assert_eq!(ok(run_neg("Sums", vec![])), Value::Text("7 -7".into()));
+}
+
+/// checks-A5.md C8: -average -3.5, -min -3, -max -4, -lookup 3, -exist No.
+#[test]
+fn a_leading_minus_on_each_formula_kind_matches_bc() {
+    assert_eq!(
+        ok(run_neg("Kinds", vec![Value::Code("A".into())])),
+        Value::Text("-3.5 -3 -4 3 No".into())
+    );
+}
+
+/// checks-A5.md C8, head C with no lines: -exist gives Yes.
+#[test]
+fn a_negated_exist_with_no_rows_is_true() {
+    let text = match ok(run_neg("Kinds", vec![Value::Code("C".into())])) {
+        Value::Text(text) => text,
+        other => panic!("{other:?}"),
+    };
+    assert!(text.ends_with(" Yes"), "{text}");
+}
+
+/// checks-A5.md C8 row 1: BC fails `-count` with an error AL cannot catch.
+#[test]
+fn a_negated_count_flowfield_is_unsupported() {
+    let message = error_message(run_neg("NegCount", vec![]));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+}
+
+/// A formula the local parser refuses leaves the rest of the table usable.
+#[test]
+fn an_unparsed_calcformula_does_not_stop_the_table_loading() {
+    assert_eq!(ok(run_neg("OddInsertWorks", vec![])), Value::Integer(2));
+    let message = error_message(run_neg("OddCalcFields", vec![]));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+    assert!(message.contains("Odd"), "{message}");
+}
