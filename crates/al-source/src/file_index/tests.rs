@@ -1615,3 +1615,74 @@ fn fifo_app_json_does_not_block_the_refresh() {
     assert!(refused, "a FIFO app.json is refused, not read");
     assert!(scanned, "the scan completes past the FIFO app.json");
 }
+
+/// A4-opus-r3-03: a scan that fails after an `app.json` edit keeps the old
+/// identity, so the next scan still reparses the app's files with the new
+/// symbols.
+#[test]
+fn a_failed_scan_keeps_the_app_change_for_the_next_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app_json = |symbols: &str| {
+        format!(
+            r#"{{"id":"00000000-0000-0000-0000-000000000001","name":"a","preprocessorSymbols":{symbols}}}"#
+        )
+    };
+    fs::write(root.join("app.json"), app_json("[]")).unwrap();
+    let old = SystemTime::now() - std::time::Duration::from_secs(60);
+    let mut files = Vec::new();
+    for name in ["A", "B"] {
+        let file = root.join(format!("{name}.Codeunit.al"));
+        fs::write(
+            &file,
+            format!(
+                "codeunit 5010{} {name}\n{{\n#if CLEAN24\n    procedure New{name}()\n    begin\n    end;\n#endif\n}}\n",
+                files.len()
+            ),
+        )
+        .unwrap();
+        // Older than the racy window, so only the app change can reparse it.
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        files.push(file);
+    }
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    fs::write(root.join("app.json"), app_json(r#"["CLEAN24"]"#)).unwrap();
+
+    let failing = files[1].clone();
+    let result = index.incremental_scan_with(root, |path, metadata| {
+        if path == failing {
+            return Err(ScanError::InspectPath {
+                path: path.to_path_buf(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            });
+        }
+        read_stable_file(path, metadata)
+    });
+    assert!(result.is_err());
+
+    let mut delta = index.incremental_scan(root).unwrap();
+    delta.changed.sort();
+    assert_eq!(delta.changed, files);
+    assert!(index
+        .lookup_procedures("NewA")
+        .is_some_and(|found| !found.is_empty()));
+    assert_eq!(&*index.preprocessor_symbols_for(&files[0]), ["CLEAN24"]);
+}
+
+/// A file removed after it was read changed during the scan. It is marked
+/// racy and does not fail the scan.
+#[test]
+fn a_file_removed_after_its_read_changed_during_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("Gone.Codeunit.al");
+    assert!(matches!(
+        metadata_after_read(&gone),
+        Err(ScanError::ChangedDuringScan { .. })
+    ));
+}
