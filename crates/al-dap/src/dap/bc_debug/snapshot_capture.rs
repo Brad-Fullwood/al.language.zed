@@ -747,6 +747,11 @@ fn rescue_staged_zip(
         )));
     }
     record.zip_path = Some(recovery.to_path_buf());
+    // A valid zip in the staging file means the server finished the capture.
+    let now = now_secs();
+    record.finished_at = Some(now);
+    record.last_status = Some("Finished".to_string());
+    record.last_status_at = Some(now);
     let note = format!(
         "The snapshot zip from an earlier finish was kept at {}. Move it before running finish again, if you expect a new capture. No finish request was sent to the server",
         recovery.display()
@@ -1336,6 +1341,11 @@ mod tests {
         assert!(!staging_in(store_dir.path()).exists());
         assert_eq!(record.zip_path, Some(recovery.clone()));
         assert_eq!(store.load(CTX).unwrap().unwrap().zip_path, Some(recovery));
+        assert!(record.finished_at.is_some());
+        assert_eq!(record.last_status.as_deref(), Some("Finished"));
+        let reloaded = store.load(CTX).unwrap().unwrap();
+        assert!(reloaded.finished_at.is_some());
+        assert_eq!(reloaded.last_status.as_deref(), Some("Finished"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -1387,6 +1397,9 @@ mod tests {
         assert_eq!(std::fs::read(&recovery).unwrap(), EMPTY_ZIP);
         assert!(!staging.exists());
         assert_eq!(store.load(CTX).unwrap().unwrap().zip_path, Some(recovery));
+        let reloaded = store.load(CTX).unwrap().unwrap();
+        assert!(reloaded.finished_at.is_some());
+        assert_eq!(reloaded.last_status.as_deref(), Some("Finished"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
