@@ -267,17 +267,10 @@ async fn run() {
     let log_path = log_dir.join("al-lsp.log");
 
     // Bounded growth: al-lsp is a long-lived daemon, so an unrotated log would
-    // grow without limit. When the existing file exceeds the cap, roll it to
-    // al-lsp.log.old (one generation kept) before reopening in append mode.
+    // grow without limit. The writer checks the size when the file opens and
+    // after each MiB it writes, and rolls the file to al-lsp.log.old past the cap.
     const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-    if fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0) > MAX_LOG_BYTES {
-        let _ = fs::rename(&log_path, log_dir.join("al-lsp.log.old"));
-    }
-
-    let log_file = match fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
+    let log_file = match al_lsp::log_file::RotatingLog::open(&log_path, MAX_LOG_BYTES, 1024 * 1024)
     {
         Ok(f) => f,
         Err(e) => {
