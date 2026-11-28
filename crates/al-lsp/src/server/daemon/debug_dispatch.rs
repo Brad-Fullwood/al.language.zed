@@ -151,6 +151,16 @@ fn resolve_object_metadata(
     Some((kind_to_object_type(&info.kind), id, line_shift))
 }
 
+/// The line shift of each BC object from the workspace file index, the lookup
+/// the editor adapter makes for its stack frames (`native_dap_object_source`).
+fn line_shift_resolver(workspace: &Workspace) -> al_dap::native_debug::LineShiftResolver {
+    let file_index = std::sync::Arc::clone(&workspace.file_index);
+    Box::new(move |object_type, object_id| {
+        crate::server::dap_mode::native_dap_object_source(&file_index, object_type, object_id)
+            .map_or(0, |source| source.line_shift)
+    })
+}
+
 pub(super) use al_bc::launch::pick_config as pick_named_config;
 
 /// The active project's root, waiting up to about 50 ms for a writer.
@@ -564,7 +574,9 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
         };
     let launch_browser = config.launch_browser;
 
-    match NativeDebugSession::start(config, &access_token).await {
+    match NativeDebugSession::start_resolving(config, &access_token, line_shift_resolver(workspace))
+        .await
+    {
         Ok(mut session) => {
             let session_id = session.session_id().to_string();
             let browser_url = if launch_browser {
@@ -2315,6 +2327,26 @@ mod serialization_helper_tests {
 #[cfg(test)]
 mod review_a2_tests {
     use super::*;
+
+    /// A3-opus-r5-01: the daemon session gets each object's line shift from
+    /// the file index. Codeunit 50100 is the second object of its file.
+    #[test]
+    fn line_shift_resolver_gives_the_second_object_its_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Two.al");
+        // Rows: 0 using, 1 blank, 2-4 table, 5 blank, 6-9 codeunit.
+        let source = "using System;\n\ntable 50200 T\n{\n}\n\ncodeunit 50100 C\n{\n    x;\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(path, source.to_string());
+        let resolve = line_shift_resolver(&workspace);
+        let codeunit = al_dap::dap::native_dap::kind_to_object_type("codeunit");
+        let table = al_dap::dap::native_dap::kind_to_object_type("table");
+        // File row 8 is row 4 of the codeunit's own unit.
+        assert_eq!(resolve(codeunit, 50100), -4);
+        assert_eq!(resolve(table, 50200), 0);
+        assert_eq!(resolve(codeunit, 50999), 0);
+    }
 
     /// A2-neon-17 item 3: a request that overlaps a manifest refresh waits
     /// for the project lock instead of reporting no active project.
