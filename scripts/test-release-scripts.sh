@@ -330,9 +330,11 @@ test_bash32_portability() {
     # A guard on the source text: bash 4 features, and a heredoc inside "$(...)", which bash 3.2
     # fails to parse when the heredoc body holds an apostrophe. The words are split so this
     # function does not match itself.
+    local mf="map""file" ra="read""array" cp="co""proc" pattern
+    pattern='^[^#]*((^|[;&|(])[[:space:]]*('"${mf}|${ra}"')\b|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|\b'"${cp}"'\b)'
     hits=""
     for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
-        hits+="$(grep -nE '^[^#]*((^|[;&|(])[[:space:]]*('map'file|'read'array)\b|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|\b'co'proc\b)' "${f}" | sed "s|^|${f#"${REPO}"/}:|" || true)"
+        hits+="$(grep -nE "${pattern}" "${f}" | sed "s|^|${f#"${REPO}"/}:|" || true)"
         hits+="$(awk -v f="${f#"${REPO}"/}" '
             prev ~ /\$\([[:space:]]*$/ && /<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
             /\$\([^)]*<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
