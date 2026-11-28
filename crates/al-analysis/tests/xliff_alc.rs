@@ -81,3 +81,54 @@ fn generate_captions_matches_alc() {
         XliffOptions::from_features(&["TranslationFile", "GenerateCaptions"]),
     );
 }
+
+/// `xlf generate` writes the units in the order of the `.g.xlf` inside the
+/// `.app` the native build writes for the same sources.
+#[test]
+fn generate_orders_units_as_the_native_build_does() {
+    let mut objects = Vec::new();
+    let workspace = project_workspace();
+    let mut paths: Vec<_> = workspace
+        .file_index
+        .files
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    paths.sort();
+    for path in &paths {
+        let text = workspace
+            .file_index
+            .files
+            .get(path)
+            .expect("file")
+            .value()
+            .clone();
+        objects.extend(al_emit::extract_objects(&text, &path.to_string_lossy()));
+    }
+    let emitted = al_emit::assemble::xliff_xml(&objects, 15).expect("units");
+    let emitted = String::from_utf8(emitted).expect("utf-8");
+    let emitted_ids: Vec<String> = emitted
+        .split("<trans-unit id=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap_or_default().to_string())
+        .collect();
+    let generated: Vec<String> =
+        extract_translation_units_with(&workspace, XliffOptions::default())
+            .into_iter()
+            .map(|unit| unit.id)
+            .collect();
+    let in_both: Vec<&String> = generated
+        .iter()
+        .filter(|id| emitted_ids.contains(id))
+        .collect();
+    let emitted_in_both: Vec<&String> = emitted_ids
+        .iter()
+        .filter(|id| generated.contains(id))
+        .collect();
+    assert!(
+        in_both.len() >= 15,
+        "too few shared units: {}",
+        in_both.len()
+    );
+    assert_eq!(in_both, emitted_in_both);
+}
