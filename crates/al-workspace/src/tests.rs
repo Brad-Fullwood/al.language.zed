@@ -1276,8 +1276,8 @@ mod workspace_lifecycle_tests {
 
     /// A workspace holding the project in a fresh directory whose `app.json`
     /// asks for application 25, after its first refresh.
-    async fn refreshed_project(tag: &str) -> (Workspace, std::path::PathBuf) {
-        let workspace = make_workspace();
+    async fn refreshed_project(tag: &str) -> (Arc<Workspace>, std::path::PathBuf) {
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir(tag);
         write_manifest(&dir, "25.0.0.0");
         *workspace.project.write().await =
@@ -1394,7 +1394,7 @@ mod workspace_lifecycle_tests {
     /// from the old folder stayed until the daemon exited.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_changed_package_cache_setting_loads_the_new_folder() {
-        let workspace = make_workspace();
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir("packagecachesetting");
         write_manifest(&dir, "25.0.0.0");
         let default_folder = dir.join(".alpackages");
@@ -1443,12 +1443,87 @@ mod workspace_lifecycle_tests {
         assert_eq!(names, ["New Folder Table"]);
     }
 
+    /// A package folder that cannot be listed leaves the packages in use. The
+    /// next refresh lists the folders again and loads the packages that arrived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_package_folder_listing_that_failed_is_tried_again() {
+        let workspace = Arc::new(make_workspace());
+        let dir = unique_tempdir("packagelistfailed");
+        write_manifest(&dir, "25.0.0.0");
+        let packages = dir.join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::write(
+            packages.join("Old.app"),
+            table_package("00000000-0000-0000-0000-0000000000b1", "Old Table"),
+        )
+        .unwrap();
+        initialize_core_workspace(&workspace, &dir)
+            .await
+            .expect("the project loads");
+
+        // A regular file cannot be listed as a package folder.
+        std::fs::write(dir.join("extra"), "not a folder").unwrap();
+        workspace.config.write().await.app_local_folder_paths = vec![PathBuf::from("extra")];
+        std::fs::write(
+            packages.join("New.app"),
+            table_package("00000000-0000-0000-0000-0000000000b2", "New Table"),
+        )
+        .unwrap();
+
+        refresh_project_files(&workspace).await;
+        assert!(workspace.symbols.get_by_name("New Table").is_empty());
+
+        std::fs::remove_file(dir.join("extra")).unwrap();
+        refresh_project_files(&workspace).await;
+        assert_eq!(workspace.symbols.get_by_name("New Table").len(), 1);
+    }
+
+    /// A refresh whose caller is cancelled still loads the packages it found.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_package_reload_still_publishes() {
+        let workspace = Arc::new(make_workspace());
+        let dir = unique_tempdir("packagecancelled");
+        write_manifest(&dir, "25.0.0.0");
+        let packages = dir.join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::write(
+            packages.join("Old.app"),
+            table_package("00000000-0000-0000-0000-0000000000b1", "Old Table"),
+        )
+        .unwrap();
+        initialize_core_workspace(&workspace, &dir)
+            .await
+            .expect("the project loads");
+        std::fs::write(
+            packages.join("New.app"),
+            table_package("00000000-0000-0000-0000-0000000000b2", "New Table"),
+        )
+        .unwrap();
+
+        // The reload takes the stamps lock, then waits here for the config read.
+        let config_guard = workspace.config.write().await;
+        let ws = Arc::clone(&workspace);
+        let request = tokio::spawn(async move { refresh_project_files(&ws).await });
+        let mut turns = 0;
+        while workspace.project_file_stamps.try_lock().is_ok() {
+            turns += 1;
+            assert!(turns < 100_000, "the reload never took the stamps lock");
+            tokio::task::yield_now().await;
+        }
+        request.abort();
+        let _ = request.await;
+        drop(config_guard);
+
+        let _stamps = workspace.project_file_stamps.lock().await;
+        assert_eq!(workspace.symbols.get_by_name("New Table").len(), 1);
+    }
+
     /// A project put in place without a package stamp, as tests do, keeps
     /// the symbol index it was given until its folders change: the first
     /// refresh only records the stamp.
     #[tokio::test]
     async fn the_first_refresh_of_an_unstamped_project_records_the_package_stamp() {
-        let workspace = make_workspace();
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir("packagestamp");
         write_manifest(&dir, "25.0.0.0");
         let packages = dir.join(".alpackages");

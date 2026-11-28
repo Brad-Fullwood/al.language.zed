@@ -1828,13 +1828,22 @@ pub fn refresh_workspace_files(
 /// from every answer. A manifest that no longer loads leaves the one read
 /// before in place. Calls run one at a time, so every request after an edit
 /// sees it.
-pub async fn refresh_project_files(workspace: &Workspace) {
-    let Some(root) = loaded_project_root(workspace).await else {
-        return;
-    };
-    let mut stamps = workspace.project_file_stamps.lock().await;
-    refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
-    refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
+    // The reload runs in its own task. A caller that is dropped, such as an
+    // MCP request that is cancelled, leaves the reload to finish and publish.
+    let owned = Arc::clone(workspace);
+    let task = tokio::spawn(async move {
+        let workspace: &Workspace = &owned;
+        let Some(root) = loaded_project_root(workspace).await else {
+            return;
+        };
+        let mut stamps = workspace.project_file_stamps.lock().await;
+        refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+    });
+    if let Err(error) = task.await {
+        tracing::warn!(%error, "workspace: the project file refresh task failed");
+    }
 }
 
 /// Read `app.json` and the debug configuration files into the loaded project
@@ -1851,6 +1860,17 @@ pub async fn refresh_manifest_files(workspace: &Workspace) {
     };
     let mut stamps = workspace.project_file_stamps.lock().await;
     refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+}
+
+/// For a caller that has itself loaded every package now in the folders, so
+/// the next refresh does not load them again.
+pub async fn record_package_folders_stamp(workspace: &Workspace) {
+    let Some(root) = loaded_project_root(workspace).await else {
+        return;
+    };
+    let config = workspace.config.read().await.clone();
+    let fingerprint = al_project::project::package_folders_fingerprint(&root, &config);
+    workspace.project_file_stamps.lock().await.packages = Some(fingerprint);
 }
 
 async fn loaded_project_root(workspace: &Workspace) -> Option<PathBuf> {
@@ -1908,14 +1928,19 @@ async fn refresh_manifest_and_launch_files(
 /// A package loaded before is read back from the symbol cache on disk, so
 /// most of the cost is the packages that are new. A package that does not
 /// load is skipped with a warning, as at startup. A folder that cannot be
-/// listed leaves the packages loaded before in use.
+/// listed leaves the packages loaded before in use, and the next call lists
+/// the folders again.
 async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut Option<u64>) {
     let config = workspace.config.read().await.clone();
     // Taken before the folders are listed, so a package that lands while
     // they load moves the stamp again and is loaded on the next call.
     let fingerprint = al_project::project::package_folders_fingerprint(root, &config);
-    let previous = last.replace(fingerprint);
-    if previous.is_none_or(|previous| previous == fingerprint) {
+    // No stamp yet, so the packages loaded with the project stay in use.
+    if last.is_none() {
+        *last = Some(fingerprint);
+        return;
+    }
+    if *last == Some(fingerprint) {
         return;
     }
     let Some(mut project) = workspace.project.read().await.clone() else {
@@ -1964,6 +1989,9 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
+    // Stored after the publish. A listing or worker failure returns above
+    // before this line, so the stamp stays and the next call tries again.
+    *last = Some(fingerprint);
     tracing::info!(
         root = %root.display(),
         packages = loaded.len(),
