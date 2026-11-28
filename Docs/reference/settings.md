@@ -131,7 +131,10 @@ browser and prints the device code line to stderr straight away. `al-explorer au
 BC credentials (secrets, prefer OAuth/keyring): `BC_CLIENT_ID`, canonical `BC_ACCESS_TOKEN`
 (`BC_TOKEN` is a compatibility alias), and `BC_USERNAME`/`BC_PASSWORD`. When both bearer-token
 variables are set they must match. A blank, non-UTF-8, or conflicting override is rejected before
-network access.
+network access. A token whose `tid` claim names another tenant than the request's tenant GUID is
+refused before network access too, with both tenant ids in the message. The claim is read without
+a signature check. A token that is not a JWT, or a tenant given as `common` or a domain name, is
+sent unchecked. The editor debug adapter does not apply this check yet.
 
 ## Recommended settings prompt
 
