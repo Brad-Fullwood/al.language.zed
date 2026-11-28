@@ -1,11 +1,13 @@
 //! LSP method dispatchers — hover, definition, references, completions, etc.
 
+use std::sync::Arc;
+
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_workspace::Workspace;
 use serde::Serialize;
 
 use super::{
-    extract_position, invalid_params, optional_bool_param, optional_bounded_usize_param,
+    extract_position, invalid_params, offload, optional_bool_param, optional_bounded_usize_param,
     read_document_from_params, rpc_error, serialized_response,
 };
 
@@ -73,8 +75,8 @@ pub(super) fn dispatch_definition(
     }
 }
 
-pub(super) fn dispatch_references(
-    workspace: &Workspace,
+pub(super) async fn dispatch_references(
+    workspace: &Arc<Workspace>,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
@@ -89,22 +91,30 @@ pub(super) fn dispatch_references(
         Ok(document) => document,
         Err(response) => return response,
     };
-    let locations = match al_analysis::queries::references::references(
-        workspace,
-        &uri,
-        position,
-        include_declaration,
-    ) {
-        Ok(locations) => locations,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("references query failed: {error}"),
-            );
-        }
-    };
-    serialized_response(id, &locations, "textDocument/references")
+    let ws = Arc::clone(workspace);
+    // `_supplied` is still bound here, so the supplied document stays in the
+    // store until the blocking pass returns.
+    // The reference walk reads the whole workspace, so it runs on the blocking
+    // pool and does not stall the async worker.
+    offload(id, "references", move || {
+        let locations = match al_analysis::queries::references::references(
+            &ws,
+            &uri,
+            position,
+            include_declaration,
+        ) {
+            Ok(locations) => locations,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("references query failed: {error}"),
+                );
+            }
+        };
+        serialized_response(id, &locations, "textDocument/references")
+    })
+    .await
 }
 
 pub(super) fn dispatch_implementations(
@@ -178,8 +188,8 @@ pub(super) fn dispatch_signature_help(
     }
 }
 
-pub(super) fn dispatch_rename(
-    workspace: &Workspace,
+pub(super) async fn dispatch_rename(
+    workspace: &Arc<Workspace>,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
@@ -189,23 +199,32 @@ pub(super) fn dispatch_rename(
     let Some(new_name) = params.get("newName").and_then(|v| v.as_str()) else {
         return invalid_params(id);
     };
+    let new_name = new_name.to_owned();
     let (uri, _supplied) = match read_document_from_params(workspace, params, id) {
         Ok(document) => document,
         Err(response) => return response,
     };
-    let result = al_analysis::queries::rename::rename(workspace, &uri, position, new_name);
-    match result {
-        Ok(Some(we)) => serialized_response(id, &we, "textDocument/rename"),
-        Ok(None) => Response::null(id),
-        Err(error @ al_analysis::queries::rename::RenameError::Collision { .. }) => {
-            rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string())
+    let ws = Arc::clone(workspace);
+    // `_supplied` is still bound here, so the supplied document stays in the
+    // store until the blocking pass returns.
+    // The rename walks the whole workspace, so it runs on the blocking pool and
+    // does not stall the async worker.
+    offload(id, "rename", move || {
+        let result = al_analysis::queries::rename::rename(&ws, &uri, position, &new_name);
+        match result {
+            Ok(Some(we)) => serialized_response(id, &we, "textDocument/rename"),
+            Ok(None) => Response::null(id),
+            Err(error @ al_analysis::queries::rename::RenameError::Collision { .. }) => {
+                rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string())
+            }
+            Err(error) => rpc_error(
+                id,
+                error_codes::INTERNAL_ERROR,
+                &format!("rename query failed: {error}"),
+            ),
         }
-        Err(error) => rpc_error(
-            id,
-            error_codes::INTERNAL_ERROR,
-            &format!("rename query failed: {error}"),
-        ),
-    }
+    })
+    .await
 }
 
 pub(super) fn dispatch_document_symbols(
@@ -1280,12 +1299,12 @@ pub(super) fn dispatch_composed(
                 Ok(availability) => availability,
                 Err(error) => {
                     return rpc_error(
-                            id,
-                            error_codes::INTERNAL_ERROR,
-                            &format!(
-                                "composed-symbol base source availability serialization failed: {error}"
-                            ),
-                        );
+                        id,
+                        error_codes::INTERNAL_ERROR,
+                        &format!(
+                            "composed-symbol base source availability serialization failed: {error}"
+                        ),
+                    );
                 }
             };
             base.insert("source_availability".into(), base_availability);

@@ -47,7 +47,7 @@ fn member_signatures_render_one_line_per_member() {
 /// a conforming third-party client rejects.
 #[tokio::test]
 async fn empty_results_serialise_as_an_explicit_null_result() {
-    let workspace = Workspace::new();
+    let workspace = std::sync::Arc::new(Workspace::new());
     let uri = url::Url::parse("file:///proj/Foo.Codeunit.al").unwrap();
     workspace
         .documents
@@ -63,7 +63,7 @@ async fn empty_results_serialise_as_an_explicit_null_result() {
     rename["newName"] = serde_json::json!("Bar");
     for response in [
         dispatch_definition(&workspace, 7, &position),
-        dispatch_rename(&workspace, 8, &rename),
+        dispatch_rename(&workspace, 8, &rename).await,
         dispatch_hover(&workspace, 9, &position).await,
     ] {
         let frame = serde_json::to_value(&response).expect("response serialises");
@@ -722,10 +722,10 @@ fn dispatch_definition_rejects_missing_position() {
     assert_invalid_params(&resp, 2);
 }
 
-#[test]
-fn dispatch_references_rejects_missing_position() {
-    let ws = al_workspace::Workspace::new();
-    let resp = dispatch_references(&ws, 5, &serde_json::json!({ "uri": "file:///tmp/x.al" }));
+#[tokio::test]
+async fn dispatch_references_rejects_missing_position() {
+    let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+    let resp = dispatch_references(&ws, 5, &serde_json::json!({ "uri": "file:///tmp/x.al" })).await;
     assert_invalid_params(&resp, 5);
 }
 
@@ -826,14 +826,15 @@ async fn dispatch_code_actions_with_an_end_line_offers_wrap_in_region() {
     );
 }
 
-#[test]
-fn dispatch_rename_rejects_missing_new_name() {
-    let ws = al_workspace::Workspace::new();
+#[tokio::test]
+async fn dispatch_rename_rejects_missing_new_name() {
+    let ws = std::sync::Arc::new(al_workspace::Workspace::new());
     let resp = dispatch_rename(
         &ws,
         10,
         &serde_json::json!({ "uri": "file:///tmp/x.al", "line": 0, "character": 0 }),
-    );
+    )
+    .await;
     assert_invalid_params(&resp, 10);
 }
 
@@ -906,9 +907,9 @@ fn dispatch_search_rejects_invalid_optional_parameters() {
     }
 }
 
-#[test]
-fn dispatch_references_rejects_non_boolean_include_declaration() {
-    let ws = al_workspace::Workspace::new();
+#[tokio::test]
+async fn dispatch_references_rejects_non_boolean_include_declaration() {
+    let ws = std::sync::Arc::new(al_workspace::Workspace::new());
     let resp = dispatch_references(
         &ws,
         14,
@@ -918,7 +919,8 @@ fn dispatch_references_rejects_non_boolean_include_declaration() {
             "character": 0,
             "includeDeclaration": "yes"
         }),
-    );
+    )
+    .await;
     assert_invalid_params(&resp, 14);
 }
 

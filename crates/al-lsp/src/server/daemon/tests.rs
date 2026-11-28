@@ -2666,17 +2666,72 @@ mod review_a2_dispatch {
             background_code_analysis: false,
             ..Default::default()
         };
-        refresh_trust_with(&workspace, move |_| {
-            // A panic here fails the worker, and the refresh then denies
-            // privileged settings instead of writing `evaluated`.
-            assert_ne!(TRUST_INPUTS.load(Ordering::Acquire), fingerprint);
-            Ok::<_, String>(evaluated)
-        })
+        refresh_trust_with(
+            &workspace,
+            al_project::trust::inputs_fingerprint,
+            move |_| {
+                // A panic here fails the worker, and the refresh then denies
+                // privileged settings instead of writing `evaluated`.
+                assert_ne!(TRUST_INPUTS.load(Ordering::Acquire), fingerprint);
+                Ok::<_, String>(evaluated)
+            },
+        )
         .await;
 
         assert!(
             !workspace.config.read().await.background_code_analysis,
             "the evaluated configuration was written"
+        );
+    }
+
+    /// The trust fingerprint reads the project's inputs, so it runs on the
+    /// blocking pool. Here the fingerprint waits for a release that another
+    /// task sends. That task can run only if the runtime thread is free while
+    /// the fingerprint waits.
+    #[tokio::test]
+    async fn trust_fingerprint_does_not_block_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("app.json"), "{}").unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new());
+        set_test_project_root(&workspace, &root);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let released_in_time = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waited = std::sync::Arc::clone(&released_in_time);
+        let fingerprint = move |_root: &std::path::Path| {
+            held_tx.send(()).unwrap();
+            let released = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            waited.store(released, std::sync::atomic::Ordering::SeqCst);
+            // The value does not matter here. The closure only has to wait.
+            1
+        };
+
+        let refresh_ws = std::sync::Arc::clone(&workspace);
+        let refresh = tokio::spawn(async move {
+            refresh_trust_with(&refresh_ws, fingerprint, |_root: &std::path::Path| {
+                Ok::<_, String>(al_project::config::AlConfig::default())
+            })
+            .await;
+        });
+        tokio::spawn(async move {
+            // The release follows the fingerprint's start, whatever order the
+            // two tasks run in.
+            tokio::task::spawn_blocking(move || held_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .ok();
+            let _ = release_tx.send(());
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), refresh)
+            .await
+            .expect("trust refresh did not finish within 10 seconds")
+            .expect("trust refresh task panicked");
+        assert!(
+            released_in_time.load(std::sync::atomic::Ordering::SeqCst),
+            "the release arrived after the fingerprint stopped waiting, so the fingerprint held the runtime thread"
         );
     }
 }
