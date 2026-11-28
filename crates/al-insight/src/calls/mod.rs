@@ -24,7 +24,7 @@ use std::sync::Arc;
 use al_symbols::{ObjectKind, SymbolEntry, SymbolIndex};
 
 use super::graph::{EventNodeType, InsightEdge, InsightGraph, InsightNode, NodeKey};
-use super::index::{CallGraph, EdgeResolutionState, NodeId};
+use super::index::{CallGraph, CallGraphChange, EdgeKind, EdgeResolutionState, NodeId};
 use al_source::file_index::FileIndex;
 
 /// A broken invariant in a source index used to construct a call graph.

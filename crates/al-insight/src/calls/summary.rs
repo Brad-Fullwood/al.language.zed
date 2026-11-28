@@ -342,3 +342,184 @@ fn resolve_summary_objects<'a>(
     }
     Ok(resolved)
 }
+
+/// Which dependency procedures a summary pass resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryPass {
+    /// [`populate_summary_call_edges`]: the objects at or above the fanout
+    /// threshold.
+    HighFanout,
+    /// [`resolve_all_summary_call_edges`]: every object.
+    All,
+}
+
+/// The changes one summary pass made to a call graph, with the state of the
+/// nodes the pass reads as it found them.
+///
+/// The pass reads the resolution state of each procedure it may resolve and
+/// the outgoing edges of each caller it adds an edge from. Everything else it
+/// reads comes from the summaries, the symbol index and the insight graph. On
+/// a call graph of the same insight graph, whose read nodes are in the same
+/// state, with the same summaries and symbols, the pass makes the same
+/// changes, so [`replay_summary_pass`] makes them without resolving again.
+#[derive(Debug)]
+pub struct SummaryEdges {
+    pass: SummaryPass,
+    changes: Vec<CallGraphChange>,
+    read_nodes: Vec<NodeId>,
+    /// The read nodes that had a state or an outgoing edge, with both.
+    touched: HashMap<NodeId, (EdgeResolutionState, Vec<(NodeId, EdgeKind)>)>,
+}
+
+impl SummaryEdges {
+    pub fn pass(&self) -> SummaryPass {
+        self.pass
+    }
+
+    /// Bytes the recording holds, without allocator overhead.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.changes.capacity() * size_of::<CallGraphChange>()
+            + self.read_nodes.capacity() * size_of::<NodeId>()
+            + self
+                .touched
+                .values()
+                .map(|(_, edges)| {
+                    size_of::<(NodeId, (EdgeResolutionState, Vec<(NodeId, EdgeKind)>))>()
+                        + edges.capacity() * size_of::<(NodeId, EdgeKind)>()
+                })
+                .sum::<usize>()
+    }
+}
+
+fn node_state(
+    call_graph: &CallGraph,
+    node: NodeId,
+) -> Option<(EdgeResolutionState, Vec<(NodeId, EdgeKind)>)> {
+    let state = call_graph.resolution_state(node);
+    let edges = call_graph.callees_of(node);
+    if state == EdgeResolutionState::Unresolved && edges.is_empty() {
+        return None;
+    }
+    Some((
+        state,
+        edges
+            .iter()
+            .map(|edge| (edge.to, edge.kind.clone()))
+            .collect(),
+    ))
+}
+
+/// The objects a pass resolves, in the order it resolves them.
+fn pass_objects<'a>(
+    files: &[SummarizedFile<'a>],
+    pass: SummaryPass,
+) -> Vec<(&'a Path, &'a ObjectSummary)> {
+    let objects = summarized_objects(files);
+    match pass {
+        SummaryPass::All => objects,
+        SummaryPass::HighFanout => {
+            if objects.is_empty() {
+                return objects;
+            }
+            let threshold = tier1_threshold_of(
+                objects
+                    .iter()
+                    .map(|(_, object)| object.call_suffixes)
+                    .collect(),
+            );
+            objects
+                .into_iter()
+                .filter(|(_, object)| object.call_suffixes >= threshold)
+                .collect()
+        }
+    }
+}
+
+/// Every procedure node a pass may resolve and every object node it adds a
+/// head call edge from.
+fn pass_read_nodes(
+    objects: &[(&Path, &ObjectSummary)],
+    insight: &InsightGraph,
+) -> Result<Vec<NodeId>, SourceGraphError> {
+    let mut nodes = Vec::new();
+    for (path, object) in objects {
+        let object_kind = declared_object_kind(path, &object.kind)?;
+        for decl in &object.procedures {
+            nodes.push(
+                callable_node_id(insight, object_kind, &object.name, &decl.name).ok_or_else(
+                    || SourceGraphError::MissingCallableNode {
+                        path: path.to_path_buf(),
+                        kind: object_kind,
+                        object: object.name.to_string(),
+                        member: decl.name.to_string(),
+                    },
+                )?,
+            );
+        }
+        if let Some(object_node) = CallGraph::node_id_for(
+            insight,
+            &NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
+        ) {
+            nodes.push(object_node);
+        }
+    }
+    nodes.sort_by_key(|node| node.0);
+    nodes.dedup();
+    Ok(nodes)
+}
+
+/// Run `pass` over `files` and record what it changed. The recording is
+/// `None` when the pass changed a node outside the ones it was found to read,
+/// so a replay could not be checked.
+pub fn run_summary_pass_recorded(
+    files: &[SummarizedFile<'_>],
+    symbols: &SymbolIndex,
+    insight: &InsightGraph,
+    call_graph: &mut CallGraph,
+    pass: SummaryPass,
+) -> Result<Option<SummaryEdges>, SourceGraphError> {
+    let objects = pass_objects(files, pass);
+    let read_nodes = pass_read_nodes(&objects, insight)?;
+    let touched = read_nodes
+        .iter()
+        .filter_map(|node| node_state(call_graph, *node).map(|state| (*node, state)))
+        .collect();
+    call_graph.start_recording();
+    let outcome = match pass {
+        SummaryPass::HighFanout => populate_summary_call_edges(files, symbols, insight, call_graph),
+        SummaryPass::All => resolve_all_summary_call_edges(files, symbols, insight, call_graph),
+    };
+    let changes = call_graph.take_recording();
+    outcome?;
+    let covered = changes.iter().all(|change| {
+        let node = match change {
+            CallGraphChange::Edge(edge) => edge.from,
+            CallGraphChange::State(node, _) => *node,
+        };
+        read_nodes
+            .binary_search_by_key(&node.0, |read| read.0)
+            .is_ok()
+    });
+    Ok(covered.then_some(SummaryEdges {
+        pass,
+        changes,
+        read_nodes,
+        touched,
+    }))
+}
+
+/// Make the changes of `recorded` on `call_graph` when every node the pass
+/// reads is in the state the recording found it in. Returns whether it did.
+/// `call_graph` must be a graph of the insight graph the recording was made
+/// on, with the same summaries and symbol index.
+pub fn replay_summary_pass(recorded: &SummaryEdges, call_graph: &mut CallGraph) -> bool {
+    let same = recorded
+        .read_nodes
+        .iter()
+        .all(|node| node_state(call_graph, *node).as_ref() == recorded.touched.get(node));
+    if same {
+        call_graph.apply_changes(&recorded.changes);
+    }
+    same
+}

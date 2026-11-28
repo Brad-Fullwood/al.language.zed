@@ -508,6 +508,28 @@ impl InsightGraph {
         self.graph.node_count()
     }
 
+    /// One line per node and per edge, sorted. Two graphs with the same
+    /// nodes and edges give the same lines whatever order the nodes were
+    /// added in.
+    pub fn sorted_description(&self) -> Vec<String> {
+        use petgraph::visit::EdgeRef;
+        let mut lines: Vec<String> = self
+            .graph
+            .node_indices()
+            .map(|idx| format!("node {:?}", self.graph[idx]))
+            .chain(self.graph.edge_references().map(|edge| {
+                format!(
+                    "edge {:?} {:?} {:?}",
+                    self.graph[edge.source()],
+                    edge.weight(),
+                    self.graph[edge.target()]
+                )
+            }))
+            .collect();
+        lines.sort();
+        lines
+    }
+
     pub fn edge_count(&self) -> usize {
         self.graph.edge_count()
     }
