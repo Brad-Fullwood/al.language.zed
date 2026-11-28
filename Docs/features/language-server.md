@@ -191,9 +191,12 @@ The Zed extension resolves `al-lsp` in this order:
 
 `al-lsp` on `PATH` is not consulted. The extension passes `--extension-build
 <version>+git.<commit>[.dirty]` on every launch. `al-lsp` (`crates/al-lsp/src/extension_build.rs`)
-compares version and commit with its own build. On a mismatch it logs one line at start and sends
-one `window/showMessage` warning after `initialize` that names its build, its path and the
-extension build, and says to run `make install`. Same build, or no flag, is silent. Unknown flags
+compares version and commit with its own build. For a release download (an `al-lsp-v<version>`
+directory) it compares the version only, because the release is built from the tag and the
+extension from whatever the clone has checked out. On a mismatch it logs one line at start and
+sends one `window/showMessage` warning after `initialize` that names its build, its path and the
+extension build, and says what to do: `make install` on Linux and macOS, a clone of the release
+tag on Windows and for a release download. A matching build, or no flag, is silent. Unknown flags
 are ignored by `al-lsp`, so an older binary still starts.
 
 ## Log and project state

@@ -303,14 +303,50 @@ fn child_dotnet_path_keeps_a_path_outside_the_worktree() {
 }
 
 #[test]
-fn both_spawn_routes_use_child_dotnet_path() {
+fn child_env_drops_a_dotnet_path_inside_the_worktree() {
+    let settings = serde_json::json!({"al": {"dotnetPath": "/work/app/tools/dotnet"}});
+    assert_eq!(
+        crate::settings::child_env(Some(&settings), "/work/app"),
+        Vec::<(String, String)>::new()
+    );
+}
+
+#[test]
+fn child_env_passes_a_dotnet_path_outside_the_worktree() {
+    let settings = serde_json::json!({"al": {"dotnetPath": "/usr/share/dotnet/dotnet"}});
+    assert_eq!(
+        crate::settings::child_env(Some(&settings), "/work/app"),
+        vec![(
+            "AL_DOTNET_PATH".to_string(),
+            "/usr/share/dotnet/dotnet".to_string()
+        )]
+    );
+}
+
+#[test]
+fn child_env_without_a_setting_is_empty() {
+    assert_eq!(
+        crate::settings::child_env(None, "/work/app"),
+        Vec::<(String, String)>::new()
+    );
+}
+
+/// A guard on the source text: the two routes take the env from `child_env`,
+/// whose behaviour the `child_env_*` tests check, and build no `AL_DOTNET_PATH`
+/// pair of their own.
+#[test]
+fn spawn_routes_build_the_dotnet_env_through_settings() {
     for (route, source) in [
         ("lib.rs", include_str!("lib.rs")),
         ("dap.rs", include_str!("dap.rs")),
     ] {
         assert!(
-            source.contains("child_dotnet_path("),
-            "{route} does not call child_dotnet_path"
+            source.contains("child_env("),
+            "{route} does not call child_env"
+        );
+        assert!(
+            !source.contains("\"AL_DOTNET_PATH\""),
+            "{route} builds an AL_DOTNET_PATH pair of its own"
         );
         assert!(
             !source.contains("is_worktree_resident_program("),

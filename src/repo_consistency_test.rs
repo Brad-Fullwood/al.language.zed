@@ -356,7 +356,7 @@ fn github_repo_is_owner_slash_repo() {
 /// extension ignores (see `settings::resolve_server_launch`).
 #[test]
 fn an_unusable_release_names_the_version_and_both_routes() {
-    let msg = release_unavailable_message("v0.4.0", "no releases found");
+    let msg = release_unavailable_message("v0.4.0", "no releases found", false);
     assert!(
         msg.contains("v0.4.0") && msg.contains("no releases found"),
         "{msg}"
@@ -367,6 +367,45 @@ fn an_unusable_release_names_the_version_and_both_routes() {
         "{msg}"
     );
     assert!(!msg.contains("\"path\": \""), "{msg}");
+}
+
+/// On Windows `make install` stops at once, so the text names a clone of a
+/// published tag. It must not send the user to the tag that just failed.
+#[test]
+fn an_unusable_release_on_windows_names_a_published_tag_clone() {
+    let msg = release_unavailable_message("v0.4.0", "no releases found", true);
+    assert!(
+        msg.contains("v0.4.0") && msg.contains("no releases found"),
+        "{msg}"
+    );
+    assert!(!msg.contains("make install` in"), "{msg}");
+    assert!(msg.contains("does not run on Windows"), "{msg}");
+    assert!(
+        msg.contains("git clone --recurse-submodules --branch <that tag>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--branch v0.4.0"), "{msg}");
+    assert!(
+        msg.contains(&format!("https://github.com/{GITHUB_REPO}/releases")),
+        "{msg}"
+    );
+}
+
+/// al-lsp recognises a release download by the directory the extension
+/// unpacks it into. Both sides must name the same directory.
+#[test]
+fn al_lsp_knows_the_release_download_directory() {
+    let dir = format!(
+        "{}{}",
+        crate::RELEASE_DIR_PREFIX,
+        crate::release_tag("0.4.0+git.a")
+    );
+    assert_eq!(dir, "al-lsp-v0.4.0");
+    let al_lsp = include_str!("../crates/al-lsp/src/extension_build.rs");
+    assert!(
+        al_lsp.contains("pub const RELEASE_DIR_PREFIX: &str = \"al-lsp-v\";"),
+        "crates/al-lsp/src/extension_build.rs must name the `al-lsp-v` release directory"
+    );
 }
 
 /// Committed code must always target a released extension API.
@@ -1040,5 +1079,120 @@ fn release_dryrun_steps_match_the_testing_guide() {
     assert_eq!(
         items, total,
         "Docs/testing-guide.md section 7 lists {items} numbered steps, but release-dryrun runs {total}"
+    );
+}
+
+/// The lines of job `job` in a workflow, from its key to the next job key.
+fn job_lines<'a>(source: &'a str, job: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| job_key(line) == Some(job))
+        .unwrap_or_else(|| panic!("no job `{job}`"));
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| job_key(line).is_some() || is_top_level_key(line))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    lines[start..end].to_vec()
+}
+
+/// The numbers in the value of a `timeout-minutes:` line, comment excluded.
+/// A matrix expression such as `${{ cond && 90 || 45 }}` gives both.
+fn timeout_minutes(line: &str) -> Vec<u64> {
+    let value = line.split_once("timeout-minutes:").map_or("", |(_, v)| v);
+    let value = value.split('#').next().unwrap_or("");
+    value
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// release.yml builds `x86_64-apple-darwin` on a macOS runner, so the dev
+/// semantic build must too.
+#[test]
+fn semantic_other_os_builds_the_x86_64_macos_target() {
+    let ci = include_str!("../.github/workflows/ci.yml");
+    let release = include_str!("../.github/workflows/release.yml");
+    assert!(release.contains("target: x86_64-apple-darwin"));
+    let job = job_lines(ci, "semantic-other-os").join("\n");
+    assert!(
+        job.contains("target: x86_64-apple-darwin"),
+        "semantic-other-os has no x86_64-apple-darwin leg"
+    );
+    assert!(
+        job.contains("${{ matrix.target || 'host' }}-cargo-"),
+        "each semantic-other-os leg needs its own cache key, with the target before `cargo-`"
+    );
+}
+
+/// The build script runs inside the cross image, so every `cross build` step
+/// passes the commit in, and the commit is recorded with the 12 characters the
+/// extension stamp uses.
+#[test]
+fn every_cross_build_passes_the_commit() {
+    for (file, source) in [
+        ("ci.yml", include_str!("../.github/workflows/ci.yml")),
+        (
+            "release.yml",
+            include_str!("../.github/workflows/release.yml"),
+        ),
+    ] {
+        assert!(
+            source.contains(
+                r#"echo "AL_BUILD_HASH=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV""#
+            ),
+            "{file} does not record AL_BUILD_HASH"
+        );
+        let lines: Vec<&str> = source.lines().collect();
+        let builds: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].contains("run: cross build "))
+            .collect();
+        assert!(!builds.is_empty(), "{file} has no cross build step");
+        for at in builds {
+            let step_start = (0..at)
+                .rev()
+                .find(|&i| lines[i].trim_start().starts_with("- name:"))
+                .unwrap_or_else(|| panic!("{file}:{} has no step name", at + 1));
+            assert!(
+                lines[step_start..at]
+                    .iter()
+                    .any(|line| line.contains("CROSS_CONTAINER_OPTS:")
+                        && line.contains("-e AL_BUILD_HASH")),
+                "{file}:{}: the cross build does not pass AL_BUILD_HASH into the container",
+                at + 1
+            );
+        }
+    }
+}
+
+/// The release preflight waits CI_TIMEOUT_SECONDS for the CI run. The wait must
+/// outlast the longest ci.yml job limit, and the preflight job must outlast the wait.
+#[test]
+fn release_ci_wait_outlasts_every_ci_job() {
+    let ci = include_str!("../.github/workflows/ci.yml");
+    let release = include_str!("../.github/workflows/release.yml");
+    let longest_ci_minutes = ci
+        .lines()
+        .filter(|line| line.starts_with("    timeout-minutes:"))
+        .flat_map(timeout_minutes)
+        .max()
+        .expect("ci.yml has job timeouts");
+    let wait_seconds: u64 = release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("CI_TIMEOUT_SECONDS:"))
+        .map(|value| value.trim().trim_matches('"').parse().expect("a number"))
+        .expect("release.yml sets CI_TIMEOUT_SECONDS");
+    let preflight_minutes = job_lines(release, "release-preflight")
+        .iter()
+        .find(|line| line.starts_with("    timeout-minutes:"))
+        .map(|line| timeout_minutes(line)[0])
+        .expect("release-preflight has a timeout");
+    assert!(
+        wait_seconds > longest_ci_minutes * 60,
+        "CI_TIMEOUT_SECONDS {wait_seconds} must exceed the longest ci.yml job limit ({longest_ci_minutes} min)"
+    );
+    assert!(
+        preflight_minutes * 60 > wait_seconds,
+        "release-preflight limit {preflight_minutes} min must outlast the CI wait ({wait_seconds} s)"
     );
 }

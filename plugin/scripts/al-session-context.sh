@@ -38,7 +38,10 @@ if [ -x "$fetch_script" ]; then
 	fetch_note="$("$fetch_script" 2>/dev/null || true)"
 fi
 
-context=$(
+# The text sits in a function, not in a heredoc inside "$(...)". bash 3.2, the
+# stock macOS /bin/bash, reads quotes inside "$(...)" through a heredoc body, so
+# the apostrophes below stopped the whole script from parsing there.
+session_context_text() {
 	cat <<'EOF'
 This is a Business Central AL project. The al-bc plugin indexes every object in
 the workspace and in the .app packages under .alpackages, including Base
@@ -66,7 +69,9 @@ agent rather than the Explore agent. Grep finds text; these tools read the
 symbol index and the call and event graphs, so they also see .app package code
 that no grep can reach.
 EOF
-)
+}
+
+context="$(session_context_text)"
 
 if [ -n "$fetch_note" ]; then
 	context="$context

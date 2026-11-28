@@ -185,11 +185,24 @@ test_hygiene_fixtures() {
     expect_in stderr "Cargo.lock zed-al version" "hygiene fixture: refusal names the Cargo.lock check"
 }
 
-# Writes one fake workflow run to a JSON file in the shape gh run list --json prints.
-# rows_json <file> <head sha> <event> <head branch> <status> <conclusion>
+# Writes fake workflow runs to a JSON file in the shape gh run list --json prints.
+# rows_json <file> <head sha> <event> <head branch> <status> <conclusion> [<status> <conclusion>]...
+# Each status and conclusion pair after the first is one more run (databaseId 102, 103, ...)
+# of the same sha, event and branch, listed after the first.
 rows_json() {
-    printf '[{"databaseId":101,"status":"%s","conclusion":"%s","url":"https://example.invalid/runs/101","headSha":"%s","headBranch":"%s","event":"%s"}]\n' \
-        "$5" "$6" "$2" "$4" "$3" > "$1"
+    local file="$1" sha="$2" event="$3" branch="$4" id=101 sep=""
+    shift 4
+    {
+        printf '['
+        while [ "$#" -ge 2 ]; do
+            printf '%s{"databaseId":%s,"status":"%s","conclusion":"%s","url":"https://example.invalid/runs/%s","headSha":"%s","headBranch":"%s","event":"%s"}' \
+                "${sep}" "${id}" "$1" "$2" "${id}" "${sha}" "${branch}" "${event}"
+            sep=","
+            id=$((id + 1))
+            shift 2
+        done
+        printf ']\n'
+    } > "${file}"
 }
 
 # Runs require-ci-success.sh in the fixture repo with the stub gh. The rows come from the JSON file given first.
@@ -239,6 +252,28 @@ STUB
     expect_exit 0 "require ci: completed success push run on dev passes"
     expect_in stdout "CI succeeded for" "require ci: success line names the run"
 
+    rows_json "$t/rows-failed.json" "${head_dev}" push dev completed failure
+    run_require_ci "$t/rows-failed.json"
+    expect_nonzero "require ci: a failed push run on dev is refused"
+    expect_in stderr "none succeeded" "require ci: failed run refusal says none succeeded"
+    expect_in stderr "https://example.invalid/runs/101" "require ci: failed run refusal names the run"
+
+    # CI_TIMEOUT_SECONDS is 0, so a run that is still going ends in the timeout at once.
+    rows_json "$t/rows-in-progress.json" "${head_dev}" push dev in_progress ""
+    run_require_ci "$t/rows-in-progress.json"
+    expect_nonzero "require ci: a run in progress past the timeout is refused"
+    expect_in stderr "timed out waiting" "require ci: a run in progress is waited for, not refused at once"
+
+    rows_json "$t/rows-pending.json" "${head_dev}" push dev pending ""
+    run_require_ci "$t/rows-pending.json"
+    expect_nonzero "require ci: a pending run past the timeout is refused"
+    expect_in stderr "timed out waiting" "require ci: a pending run is waited for, not refused at once"
+
+    rows_json "$t/rows-rerun.json" "${head_dev}" push dev completed failure completed success
+    run_require_ci "$t/rows-rerun.json"
+    expect_exit 0 "require ci: a failed attempt plus a successful rerun of the same commit passes"
+    expect_in stdout "runs/102" "require ci: the pass names the successful rerun"
+
     rows_json "$t/rows-push-feature.json" "${head_dev}" push feature/x completed success
     run_require_ci "$t/rows-push-feature.json"
     expect_nonzero "require ci: push run on a feature branch is refused"
@@ -282,7 +317,43 @@ test_release_notes() {
     expect_in stderr "tree-sitter-al submodule directory is missing" "release notes: the run reaches the submodule check"
 }
 
+# Stock macOS /bin/bash is 3.2, and make release-dryrun and the plugin hooks run there.
+test_bash32_portability() {
+    local fx="$t/hyg-bash32" f hits
+    # Behaviour: the hygiene script with the bash 4 array builtins disabled, as on bash 3.2.
+    make_hygiene_fixture "${fx}"
+    printf 'enable -n mapfile readarray\n' > "$t/no-mapfile.bash"
+    run_cmd env BASH_ENV="$t/no-mapfile.bash" bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_in stdout "example schema URLs use" "bash 3.2: hygiene schema check runs without mapfile"
+    expect_in stderr "tree-sitter-al submodule directory is missing" "bash 3.2: hygiene without mapfile reaches the submodule check"
+
+    # A guard on the source text: bash 4 features, and a heredoc inside "$(...)", which bash 3.2
+    # fails to parse when the heredoc body holds an apostrophe. The words are split so this
+    # function does not match itself.
+    local mf="map""file" ra="read""array" cp="co""proc" pattern
+    pattern='^[^#]*((^|[;&|(])[[:space:]]*('"${mf}|${ra}"')\b|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|\b'"${cp}"'\b)'
+    hits=""
+    for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
+        hits+="$(grep -nE "${pattern}" "${f}" | sed "s|^|${f#"${REPO}"/}:|" || true)"
+        hits+="$(awk -v f="${f#"${REPO}"/}" '
+            prev ~ /\$\([[:space:]]*$/ && /<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            /\$\([^)]*<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            { prev = $0 }' "${f}")"
+    done
+    [ -z "${hits}" ] || fail "bash 3.2: scripts use features stock macOS bash lacks: ${hits}"
+    pass "bash 3.2: no bash 4 features or heredoc inside \$( in scripts and plugin scripts"
+
+    # BASH32=/path/to/bash-3.2 also parses every script with that shell.
+    if [ -n "${BASH32:-}" ]; then
+        for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
+            "${BASH32}" -n "${f}" || fail "bash 3.2: ${f} does not parse under ${BASH32}"
+        done
+        pass "bash 3.2: every script parses under ${BASH32}"
+    fi
+}
+
 main() {
+    test_bash32_portability
     test_grammar_ancestry
     test_glibc_floor
     test_hygiene_fixtures

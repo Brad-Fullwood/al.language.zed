@@ -80,7 +80,7 @@ require_ci_success() {
                 esac
             done <<< "${rows}"
 
-            if ! grep -Eq $'\t(queued|in_progress|waiting|requested)\t' <<< "${rows}"; then
+            if ! grep -Eq $'\t(queued|in_progress|waiting|requested|pending)\t' <<< "${rows}"; then
                 echo "${rows}" >&2
                 fail "found ${CI_WORKFLOW} run(s) for ${sha}, but none succeeded"
             fi
