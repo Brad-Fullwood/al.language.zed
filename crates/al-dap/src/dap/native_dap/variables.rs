@@ -176,21 +176,23 @@ where
             .unwrap_or(0);
         // Clone Arc and drop guard before async work.
         let session_arc = self.session.lock().await.clone();
-        let result = match session_arc {
-            Some(session) => match session.evaluate(frame_id, expression).await {
-                Ok(result) => result,
-                Err(error) => {
-                    self.reply_failure(
-                        out,
-                        request_seq,
-                        command,
-                        format!("Business Central evaluation failed: {error}"),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            },
-            None => serde_json::Value::Null,
+        let Some(session) = session_arc else {
+            self.reply_failure(out, request_seq, command, "No debug session".to_string())
+                .await?;
+            return Ok(());
+        };
+        let result = match session.evaluate(frame_id, expression).await {
+            Ok(result) => result,
+            Err(error) => {
+                self.reply_failure(
+                    out,
+                    request_seq,
+                    command,
+                    format!("Business Central evaluation failed: {error}"),
+                )
+                .await?;
+                return Ok(());
+            }
         };
         let display = bc_node_display_value(&result);
         let type_name = result
@@ -504,14 +506,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evaluate_without_session_returns_empty_result() {
+    async fn evaluate_without_session_fails_with_no_debug_session() {
         let (_, frames) = run_request(
             "evaluate",
             serde_json::json!({"expression": "Customer.Name", "frameId": 0}),
         )
         .await;
-        assert_eq!(frames[0]["success"], true);
-        assert_eq!(frames[0]["body"]["result"], "");
-        assert_eq!(frames[0]["body"]["variablesReference"], 0);
+        assert_eq!(frames[0]["success"], false);
+        assert_eq!(frames[0]["message"], "No debug session");
     }
 }
