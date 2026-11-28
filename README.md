@@ -463,8 +463,7 @@ Install from source. The extension is not listed in Zed's extension gallery yet.
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
 3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
 
-`make install` supports Linux and macOS. On Windows, skip step 2: after the v0.5.0 release
-exists, `zed: install dev extension` on the clone downloads `al-lsp` from that release.
+`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from the v0.5.0 release. A clone of the default branch builds an extension newer than the release, and the language server then warns that the builds do not match.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 
