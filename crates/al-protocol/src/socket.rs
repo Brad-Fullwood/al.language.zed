@@ -125,10 +125,18 @@ pub(crate) fn spawn_lock_path(project_root: &Path) -> Option<PathBuf> {
 /// `getuid()` via FFI), use `$TMPDIR` on macOS, and use `%LOCALAPPDATA%`/`%TEMP%`
 /// on Windows. Returns `None` only if none of these can be determined at all.
 fn runtime_dir() -> Option<String> {
+    runtime_dir_from(std::env::var("XDG_RUNTIME_DIR").ok())
+}
+
+/// [`runtime_dir`] with the value of `XDG_RUNTIME_DIR` passed in, so tests
+/// need not change the process environment.
+fn runtime_dir_from(xdg_runtime_dir: Option<String>) -> Option<String> {
     #[cfg(unix)]
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+    if let Some(dir) = xdg_runtime_dir {
         return Some(dir);
     }
+    #[cfg(not(unix))]
+    let _ = xdg_runtime_dir;
     platform_runtime_dir()
 }
 
@@ -199,22 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn runtime_dir_falls_back_when_xdg_runtime_dir_unset() {
-        // Safety: test-only env mutation; no other test in this crate reads
-        // XDG_RUNTIME_DIR/TMPDIR, so there's nothing else in-process to race.
-        let prev_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-        std::env::remove_var("XDG_RUNTIME_DIR");
-
-        let dir = runtime_dir();
-
-        if let Some(prev) = prev_xdg {
-            std::env::set_var("XDG_RUNTIME_DIR", prev);
-        }
-
+    fn runtime_dir_falls_back_without_xdg_runtime_dir() {
         assert!(
-            dir.is_some(),
-            "runtime_dir() must resolve a fallback when XDG_RUNTIME_DIR is unset"
+            runtime_dir_from(None).is_some(),
+            "runtime_dir_from(None) must resolve a fallback when XDG_RUNTIME_DIR is unset"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_prefers_xdg_runtime_dir() {
+        assert_eq!(runtime_dir_from(Some("/x".into())), Some("/x".into()));
     }
 
     #[test]
