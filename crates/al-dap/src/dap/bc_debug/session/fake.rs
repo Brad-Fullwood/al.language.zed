@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 enum Reply {
     Ok(serde_json::Value),
     Err(String),
+    /// No completion at all, as from a hub that stopped answering.
+    Never,
 }
 
 /// Handle to a fake BC debug hub. See the module doc.
@@ -74,6 +76,7 @@ impl FakeBc {
                 let msg = match reply {
                     Some(Reply::Ok(r)) => completion(&id, Some(r), None),
                     Some(Reply::Err(e)) => completion(&id, None, Some(&e)),
+                    Some(Reply::Never) => continue,
                     // No queued reply → an empty completion, i.e. the same
                     // `Ok(None)` the real hub sends for a fire-and-forget op.
                     None => completion(&id, None, None),
@@ -113,6 +116,16 @@ impl FakeBc {
             .entry(target.to_string())
             .or_default()
             .push_back(Reply::Err(error.to_string()));
+    }
+
+    /// Leave the next `invoke` of `target` unanswered.
+    pub(crate) fn reply_never(&self, target: &str) {
+        self.replies
+            .lock()
+            .unwrap()
+            .entry(target.to_string())
+            .or_default()
+            .push_back(Reply::Never);
     }
 
     /// Inject a server-push type-1 callback (e.g. `"Break"`) into the event

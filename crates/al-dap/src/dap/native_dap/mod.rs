@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use tokio::io::{self, BufReader};
 use tokio::sync::{watch, Mutex};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info};
 
 use crate::dap::bc_debug::{BcDebugConfig, BcDebugSession};
 use crate::dap::framing::{read_dap_body, write_dap_frame};
@@ -342,53 +342,11 @@ where
         }
     });
 
-    loop {
-        let body = tokio::select! {
-            // A BC push event queued by the forwarder — write it right away.
-            Some(frame) = dap_event_rx.recv() => {
-                if let Err(e) = write_dap_frame(&mut stdout, &frame).await {
-                    warn!("Failed to write BC event to Zed: {e}");
-                }
-                continue;
-            }
-            // A client request from the stdin-reader task.
-            maybe_body = req_rx.recv() => match maybe_body {
-                Some(b) => b,
-                None => break, // stdin closed (EOF) or read error
-            },
-        };
-
-        let msg: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Bad JSON from client: {e}");
-                continue;
-            }
-        };
-
-        let command = msg
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let request_seq = msg.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-        let arguments = msg
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        debug!("DAP request: {command} (seq={request_seq})");
-
-        if state
-            .handle_request(&mut stdout, &command, request_seq, &arguments)
-            .await?
-        {
-            break;
-        }
-    }
-
+    let result = state
+        .serve(&mut stdout, &mut req_rx, &mut dap_event_rx)
+        .await;
     info!("Native DAP server shutting down");
-    Ok(())
+    result
 }
 
 fn make_response(
