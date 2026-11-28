@@ -127,14 +127,16 @@ test_glibc_floor() {
     expect_exit 2 "glibc floor: text file exits 2"
 }
 
-# Copies the files check_versions and check_example_schema_tag read, then commits them.
+# Copies the files check_versions, check_example_schema_tag and check_release_tag_text read,
+# then commits them. The release notes are left out, test_release_notes adds them.
 # The fixture has no tree-sitter-al submodule, so the script stops at the submodule check.
 make_hygiene_fixture() {
     local dir="$1" f
     assert_in_t "${dir}"
-    mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer"
+    mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts"
     for f in scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
-        examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml; do
+        examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml README.md \
+        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh; do
         cp -p "${REPO}/${f}" "${dir}/${f}"
     done
     git_fx "${dir}" init -q -b main
@@ -157,6 +159,9 @@ test_hygiene_fixtures() {
     expect_nonzero "hygiene fixture: unmodified copy stops at the submodule check"
     expect_in stdout "example schema URLs use" "hygiene fixture: unmodified copy passes the schema check"
     expect_in stderr "tree-sitter-al submodule directory is missing" "hygiene fixture: unmodified copy reaches the submodule check"
+    local version
+    version="v$(awk -F'"' '/^version = / { print $2; exit }' "${REPO}/extension.toml")"
+    expect_in stdout "install text and plugin scripts name ${version}" "hygiene fixture: unmodified copy passes the tag text check"
 
     # Schema URL: rewrite the first versioned schema URL to v0.3.0.
     fx="$t/hyg-schema"
@@ -183,6 +188,40 @@ test_hygiene_fixtures() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
     expect_nonzero "hygiene fixture: zed-al at 0.0.1 in Cargo.lock is refused"
     expect_in stderr "Cargo.lock zed-al version" "hygiene fixture: refusal names the Cargo.lock check"
+
+
+    # README: the Windows clone names an older tag.
+    fx="$t/hyg-readme-tag"
+    make_hygiene_fixture "${fx}"
+    sed "s/--branch ${version}/--branch v0.4.0/" "${REPO}/README.md" > "${fx}/README.md"
+    grep -qF -- "--branch v0.4.0" "${fx}/README.md" || fail "hygiene README fixture: no --branch line rewritten"
+    commit_fixture_change "${fx}" "README clones v0.4.0"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: README cloning v0.4.0 is refused"
+    expect_in stderr "README.md:" "hygiene fixture: refusal names the README line"
+    expect_in stderr "expected --branch ${version}" "hygiene fixture: refusal names the expected tag"
+
+    # Release notes of this version without the Windows clone line.
+    fx="$t/hyg-notes-tag"
+    make_hygiene_fixture "${fx}"
+    mkdir -p "${fx}/Docs/release-notes"
+    printf '# Notes\n\nNo clone line.\n' > "${fx}/Docs/release-notes/${version}.md"
+    commit_fixture_change "${fx}" "release notes without a clone line"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: release notes without --branch are refused"
+    expect_in stderr "Docs/release-notes/${version}.md has no" "hygiene fixture: refusal names the release notes"
+
+    # A plugin script that still names an older release.
+    fx="$t/hyg-plugin-tag"
+    make_hygiene_fixture "${fx}"
+    sed "s/^AL_RELEASE_TAG=\"${version}\"$/AL_RELEASE_TAG=\"v0.2.2\"/" "${REPO}/plugin/scripts/al-fetch-release.sh" \
+        > "${fx}/plugin/scripts/al-fetch-release.sh"
+    grep -q '^AL_RELEASE_TAG="v0.2.2"$' "${fx}/plugin/scripts/al-fetch-release.sh" \
+        || fail "hygiene plugin fixture: AL_RELEASE_TAG not rewritten"
+    commit_fixture_change "${fx}" "plugin names v0.2.2"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: a plugin script at v0.2.2 is refused"
+    expect_in stderr "plugin/scripts/al-fetch-release.sh must set AL_RELEASE_TAG=\"${version}\"" "hygiene fixture: refusal names the plugin script"
 }
 
 # Writes fake workflow runs to a JSON file in the shape gh run list --json prints.
@@ -308,13 +347,33 @@ test_release_notes() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh" --tag "${tag}"
     expect_in stderr "missing Docs/release-notes/${tag}.md" "release notes: an empty notes file is refused"
 
-    printf '# Notes\n' > "${fx}/Docs/release-notes/${tag}.md"
+    printf '# Notes\n\n`git clone --recurse-submodules --branch %s <url>`\n' "${tag}" > "${fx}/Docs/release-notes/${tag}.md"
     commit_fixture_change "${fx}" "release notes"
     git_fx "${fx}" tag -f "${tag}" >/dev/null
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh" --tag "${tag}"
     expect_nonzero "release notes: with notes the fixture stops at a later check"
     expect_in stdout "release notes Docs/release-notes/${tag}.md present" "release notes: the notes check passes"
     expect_in stderr "tree-sitter-al submodule directory is missing" "release notes: the run reaches the submodule check"
+}
+
+# A guard on the source text: prints each line of the files given that uses a bash 4
+# feature, or a heredoc inside "$(...)", which bash 3.2 fails to parse when the heredoc
+# body holds an apostrophe. The words are split so this function does not match itself.
+# Word boundaries are spelled out because \b is a GNU extension to ERE. A grep status
+# above 1 is an error, not "no hit", and fails the test. GUARD_GREP replaces grep in a test.
+bash4_feature_hits() {
+    local mf="map""file" ra="read""array" cp="co""proc" pattern f rc out
+    pattern='^[^#]*((^|[;&|(])[[:space:]]*('"${mf}|${ra}"')([^A-Za-z0-9_]|$)|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|(^|[^A-Za-z0-9_])'"${cp}"'([^A-Za-z0-9_]|$))'
+    for f in "$@"; do
+        rc=0
+        out="$("${GUARD_GREP:-grep}" -nE "${pattern}" "${f}")" || rc=$?
+        [ "${rc}" -le 1 ] || fail "bash 3.2: grep exited ${rc} on ${f}, so the guard checked nothing"
+        [ -z "${out}" ] || printf '%s\n' "${out}" | sed "s|^|${f#"${REPO}"/}:|"
+        awk -v f="${f#"${REPO}"/}" '
+            prev ~ /\$\([[:space:]]*$/ && /<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            /\$\([^)]*<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            { prev = $0 }' "${f}"
+    done
 }
 
 # Stock macOS /bin/bash is 3.2, and make release-dryrun and the plugin hooks run there.
@@ -327,19 +386,23 @@ test_bash32_portability() {
     expect_in stdout "example schema URLs use" "bash 3.2: hygiene schema check runs without mapfile"
     expect_in stderr "tree-sitter-al submodule directory is missing" "bash 3.2: hygiene without mapfile reaches the submodule check"
 
-    # A guard on the source text: bash 4 features, and a heredoc inside "$(...)", which bash 3.2
-    # fails to parse when the heredoc body holds an apostrophe. The words are split so this
-    # function does not match itself.
-    local mf="map""file" ra="read""array" cp="co""proc" pattern
-    pattern='^[^#]*((^|[;&|(])[[:space:]]*('"${mf}|${ra}"')\b|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|\b'"${cp}"'\b)'
-    hits=""
-    for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
-        hits+="$(grep -nE "${pattern}" "${f}" | sed "s|^|${f#"${REPO}"/}:|" || true)"
-        hits+="$(awk -v f="${f#"${REPO}"/}" '
-            prev ~ /\$\([[:space:]]*$/ && /<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
-            /\$\([^)]*<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
-            { prev = $0 }' "${f}")"
-    done
+    # The guard finds a bash 4 feature in a file, and a grep error fails it instead of
+    # reading as no hit.
+    local mf="map""file" cp="co""proc"
+    printf '#!/usr/bin/env bash\n# %s in a comment\n%ss=1\n  %s -t lines < input\nx=1; %s worker\n' \
+        "${mf}" "${mf}" "${mf}" "${cp}" > "$t/bash4-fixture.sh"
+    hits="$(bash4_feature_hits "$t/bash4-fixture.sh")"
+    [ "$(grep -c . <<< "${hits}")" -eq 2 ] && grep -q ':4:' <<< "${hits}" && grep -q ':5:' <<< "${hits}" \
+        || fail "bash 3.2: the guard should report lines 4 and 5 of the fixture, got: ${hits}"
+    pass "bash 3.2: the guard finds a bash 4 feature and skips comments and longer names"
+    printf '#!/bin/sh\necho "grep: bad pattern" >&2\nexit 2\n' > "$t/grep-error"
+    chmod 755 "$t/grep-error"
+    if (GUARD_GREP="$t/grep-error" bash4_feature_hits "$t/bash4-fixture.sh") > /dev/null 2>&1; then
+        fail "bash 3.2: a grep error must fail the guard"
+    fi
+    pass "bash 3.2: a grep error fails the guard"
+
+    hits="$(bash4_feature_hits "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh)"
     [ -z "${hits}" ] || fail "bash 3.2: scripts use features stock macOS bash lacks: ${hits}"
     pass "bash 3.2: no bash 4 features or heredoc inside \$( in scripts and plugin scripts"
 
@@ -352,7 +415,39 @@ test_bash32_portability() {
     fi
 }
 
+# al-bin.sh prints the manual install steps when it finds no binaries. They name the
+# plugin's release tag, the asset for the platform uname reports and a checksum step.
+# A copy of the script runs with a stub uname, a PATH without al-explorer and a data
+# directory under $t, so nothing on this machine is found.
+test_plugin_manual_install() {
+    local dir="$t/plugin-manual" version case_os case_arch asset sum extract
+    assert_in_t "${dir}"
+    mkdir -p "${dir}/plugin/scripts" "${dir}/stub" "${dir}/home"
+    cp -p "${REPO}/plugin/scripts/al-bin.sh" "${dir}/plugin/scripts/al-bin.sh"
+    version="v$(awk -F'"' '/^version = / { print $2; exit }' "${REPO}/extension.toml")"
+    for case_os in "Linux x86_64 al-linux-x86_64.tar.gz sha256sum tar" \
+        "Darwin arm64 al-macos-aarch64.tar.gz shasum tar" \
+        "MINGW64_NT-10.0-19045 x86_64 al-windows-x86_64.zip sha256sum Expand-Archive"; do
+        read -r case_os case_arch asset sum extract <<< "${case_os}"
+        printf '#!/bin/sh\ncase "$1" in -s) echo %s ;; -m) echo %s ;; esac\n' "${case_os}" "${case_arch}" > "${dir}/stub/uname"
+        chmod 755 "${dir}/stub/uname"
+        run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
+            bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
+        expect_exit 127 "plugin manual install ${case_os}: no binaries found"
+        expect_in stderr "releases/download/${version}/${asset}" "plugin manual install ${case_os}: names ${asset} of ${version}"
+        expect_in stderr "releases/download/${version}/checksums.txt" "plugin manual install ${case_os}: downloads checksums.txt"
+        expect_in stderr "${sum}" "plugin manual install ${case_os}: checks the archive with ${sum}"
+        expect_in stderr "-c checksums.txt --ignore-missing" "plugin manual install ${case_os}: checksum step"
+        expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
+        if grep -qF "releases/latest" <<< "${ERR}"; then
+            fail "plugin manual install ${case_os}: names releases/latest: ${ERR}"
+        fi
+        pass "plugin manual install ${case_os}: no releases/latest"
+    done
+}
+
 main() {
+    test_plugin_manual_install
     test_bash32_portability
     test_grammar_ancestry
     test_glibc_floor

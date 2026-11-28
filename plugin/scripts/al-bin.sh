@@ -14,6 +14,9 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/Brad-Fullwood/al.language.zed"
+# The release whose archive the manual install text names: the version this
+# plugin ships with. scripts/check-release-hygiene.sh ties it to extension.toml.
+AL_RELEASE_TAG="v0.5.0"
 
 log() {
 	printf '%s\n' "$*" >&2
@@ -126,13 +129,35 @@ if [ -z "$bin_dir" ]; then
 	log "     make install"
 	log "   It copies both binaries and bridge/ into ~/.local/bin, which this script finds on PATH."
 	log ""
-	log "2. Download a release archive. It carries al-lsp, al-explorer and the"
-	log "   semantic bridge together:"
-	log "     $REPO_URL/releases/latest/download/al-linux-x86_64.tar.gz"
-	log "   Other assets: al-linux-aarch64.tar.gz, al-macos-x86_64.tar.gz,"
-	log "   al-macos-aarch64.tar.gz, al-windows-x86_64.zip."
-	log "     mkdir -p \"$data_bin\""
-	log "     tar -xzf al-linux-x86_64.tar.gz -C \"$data_bin\""
+	# The asset names match the artifact_name values in .github/workflows/release.yml.
+	asset=""
+	sum_cmd="sha256sum"
+	case "$(uname -s)-$(uname -m)" in
+	Linux-x86_64 | Linux-amd64) asset="al-linux-x86_64.tar.gz" ;;
+	Linux-aarch64 | Linux-arm64) asset="al-linux-aarch64.tar.gz" ;;
+	Darwin-x86_64) asset="al-macos-x86_64.tar.gz" sum_cmd="shasum -a 256" ;;
+	Darwin-arm64 | Darwin-aarch64) asset="al-macos-aarch64.tar.gz" sum_cmd="shasum -a 256" ;;
+	MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) asset="al-windows-x86_64.zip" ;;
+	esac
+	release_url="$REPO_URL/releases/download/$AL_RELEASE_TAG"
+	log "2. Download the $AL_RELEASE_TAG release archive. It carries al-lsp, al-explorer and the"
+	log "   semantic bridge together. Check it against the release's checksums.txt before"
+	log "   you extract it:"
+	if [ -n "$asset" ]; then
+		log "     curl -fLO $release_url/$asset"
+		log "     curl -fLO $release_url/checksums.txt"
+		log "     $sum_cmd -c checksums.txt --ignore-missing"
+		log "     mkdir -p \"$data_bin\""
+		case "$asset" in
+		*.zip) log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$data_bin'\"" ;;
+		*) log "     tar -xzf $asset -C \"$data_bin\"" ;;
+		esac
+	else
+		log "   No archive is published for this platform ($(uname -s) $(uname -m))."
+	fi
+	log "   Assets of $release_url/: al-linux-x86_64.tar.gz,"
+	log "   al-linux-aarch64.tar.gz, al-macos-x86_64.tar.gz, al-macos-aarch64.tar.gz,"
+	log "   al-windows-x86_64.zip. README, Release Process, also shows gh attestation verify."
 	log ""
 	log "3. Point AL_BIN_DIR at a directory that already holds both:"
 	log "     export AL_BIN_DIR=/path/to/dir"

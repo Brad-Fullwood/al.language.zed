@@ -34,11 +34,12 @@ set -uo pipefail
 REPO="Brad-Fullwood/al.language.zed"
 BINARY_CHECKSUMS_ASSET="binary-checksums.txt"
 
-# The release this script trusts, not whatever GitHub calls "latest" today.
-# Bump this only after cutting a release built from a release.yml that
-# publishes binary-checksums.txt (see BINARY_CHECKSUMS_ASSET in src/lib.rs and
-# the "Collect per-binary checksums" step in .github/workflows/release.yml).
-AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-v0.2.2}"
+# The release this script trusts, not whatever GitHub calls "latest" today: the
+# version this plugin ships with. scripts/check-release-hygiene.sh ties
+# AL_RELEASE_TAG to extension.toml. Set AL_PIN_RELEASE_TAG together with
+# AL_PIN_CHECKSUMS_SHA256 below to trust another release.
+AL_RELEASE_TAG="v0.5.0"
+AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 
 # The SHA-256 of the binary-checksums.txt that AL_PIN_RELEASE_TAG published.
 # A tag names a release, and anyone with write access to the repository can

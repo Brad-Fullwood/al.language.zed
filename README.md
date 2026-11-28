@@ -469,7 +469,7 @@ Install Rust with rustup first, on every platform: Zed builds the extension from
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
 3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
 
-`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from the v0.5.0 release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download.
+`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from that release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 
@@ -646,6 +646,9 @@ Before tagging:
 5. Regenerate `languages/al` and confirm `git submodule status` has no leading `+`.
 6. Bump the synchronized product versions in `extension.toml`, root `Cargo.toml`, `al-lsp`,
    `al-explorer`, and `Cargo.lock`. Version library crates independently when their APIs change.
+   The release hygiene check also requires the new tag in the Windows `--branch` clone of README
+   Installation and of the release notes, and in `AL_RELEASE_TAG` of `plugin/scripts/al-bin.sh`
+   and `plugin/scripts/al-fetch-release.sh`.
 7. Make the tag name match the product version, for example `v0.3.0` for version `0.3.0`.
 8. Write the release notes in `Docs/release-notes/<tag>.md`. The release publishes that file
    above the generated list of changes, and the preflight fails when it is missing or empty.

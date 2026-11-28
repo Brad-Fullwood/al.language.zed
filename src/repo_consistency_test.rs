@@ -1182,6 +1182,14 @@ fn release_ci_wait_outlasts_every_ci_job() {
         .find_map(|line| line.trim().strip_prefix("CI_TIMEOUT_SECONDS:"))
         .map(|value| value.trim().trim_matches('"').parse().expect("a number"))
         .expect("release.yml sets CI_TIMEOUT_SECONDS");
+    // A maintainer who runs `check-release-hygiene.sh --require-ci` locally gets the
+    // script's default, so it must outlast the same jobs.
+    let script_default_seconds: u64 = include_str!("../scripts/check-release-hygiene.sh")
+        .lines()
+        .find_map(|line| line.strip_prefix("CI_TIMEOUT_SECONDS=\"${CI_TIMEOUT_SECONDS:-"))
+        .and_then(|rest| rest.strip_suffix("}\""))
+        .map(|value| value.parse().expect("a number"))
+        .expect("check-release-hygiene.sh sets a CI_TIMEOUT_SECONDS default");
     let preflight_minutes = job_lines(release, "release-preflight")
         .iter()
         .find(|line| line.starts_with("    timeout-minutes:"))
@@ -1190,6 +1198,10 @@ fn release_ci_wait_outlasts_every_ci_job() {
     assert!(
         wait_seconds > longest_ci_minutes * 60,
         "CI_TIMEOUT_SECONDS {wait_seconds} must exceed the longest ci.yml job limit ({longest_ci_minutes} min)"
+    );
+    assert!(
+        script_default_seconds > longest_ci_minutes * 60,
+        "the CI_TIMEOUT_SECONDS default {script_default_seconds} in check-release-hygiene.sh must exceed the longest ci.yml job limit ({longest_ci_minutes} min)"
     );
     assert!(
         preflight_minutes * 60 > wait_seconds,

@@ -15,7 +15,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TAG_NAME=""
 CHANGED_SINCE=""
 REQUIRE_CI=0
-CI_TIMEOUT_SECONDS="${CI_TIMEOUT_SECONDS:-3600}"
+CI_TIMEOUT_SECONDS="${CI_TIMEOUT_SECONDS:-6000}"
 CI_POLL_SECONDS="${CI_POLL_SECONDS:-30}"
 CI_WORKFLOW="${CI_WORKFLOW:-CI}"
 # CI runs on push and on pull_request to main and dev. Only a push run on
@@ -39,7 +39,7 @@ Options:
   --changed-since <ref|auto>  Check generated-source/output co-change since ref.
                               "auto" uses the previous v* tag before --tag.
   --require-ci                Wait for a successful CI workflow run on HEAD.
-  --ci-timeout-seconds <n>    Timeout for --require-ci (default: 3600).
+  --ci-timeout-seconds <n>    Timeout for --require-ci (default: 6000).
   --regenerate                Run make grammar and fail if generated outputs change.
   --full-regenerate           Requires a pinned unpacked Microsoft AL extension
                               at AL_EXTENSION_PATH; regenerates the complete
@@ -257,6 +257,43 @@ check_example_schema_tag() {
     done
     [ "${bad}" -eq 0 ] || fail "example schema URLs must use ${expected} (the extension.toml version)"
     ok "example schema URLs use ${expected}"
+}
+
+# README and the release notes tell Windows users to clone the release tag, and the
+# plugin scripts name the release they download. Each must name the
+# extension.toml version, so a version bump cannot leave them on the old tag.
+check_release_tag_text() {
+    local expected file hit line_no bad=0 found
+    expected="v$(package_version extension.toml)"
+    for file in README.md "Docs/release-notes/${expected}.md"; do
+        if [ ! -f "${file}" ]; then
+            [ "${file}" != README.md ] || fail "missing README.md"
+            continue
+        fi
+        found=0
+        while IFS= read -r hit; do
+            line_no="${hit%%:*}"
+            found=1
+            if [ "${hit#*:}" != "--branch ${expected}" ]; then
+                echo "ERROR: ${file}:${line_no} gives ${hit#*:}, expected --branch ${expected}" >&2
+                bad=1
+            fi
+        done < <(grep -noE -- '--branch v[^[:space:]`]*' "${file}" || true)
+        if [ "${found}" -eq 0 ]; then
+            echo "ERROR: ${file} has no 'git clone ... --branch ${expected}' for the Windows install" >&2
+            bad=1
+        fi
+    done
+    for file in plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh; do
+        [ -f "${file}" ] || fail "missing ${file}"
+        hit="$(grep -nE '^AL_RELEASE_TAG="[^"]*"$' "${file}" || true)"
+        if [ "${hit}" != "${hit%%$'\n'*}" ] || [ "${hit#*:}" != "AL_RELEASE_TAG=\"${expected}\"" ]; then
+            echo "ERROR: ${file} must set AL_RELEASE_TAG=\"${expected}\" once, found: ${hit:-nothing}" >&2
+            bad=1
+        fi
+    done
+    [ "${bad}" -eq 0 ] || fail "the release tag in the install text and the plugin scripts must be ${expected} (the extension.toml version)"
+    ok "install text and plugin scripts name ${expected}"
 }
 
 check_submodule_and_grammar_rev() {
@@ -656,6 +693,7 @@ fi
 check_versions
 check_release_notes
 check_example_schema_tag
+check_release_tag_text
 check_submodule_and_grammar_rev
 check_actions_sha_pinned
 check_generated_files_exist
