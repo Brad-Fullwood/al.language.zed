@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use al_types::regular_file::MAX_APP_JSON_BYTES;
 use dashmap::DashMap;
 
 /// Prevents runaway memory usage if a workspace root accidentally includes a huge directory tree.
@@ -19,9 +20,6 @@ pub const MAX_AL_FILE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
 /// Bound the complete source snapshot staged before an atomic index refresh.
 /// Reaching the cap is an explicit scan error rather than a partial index.
 pub const MAX_WORKSPACE_SOURCE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-
-/// Largest `app.json` the index reads. Matches the cap `al-project` applies to the same file.
-const MAX_APP_JSON_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
