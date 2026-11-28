@@ -25,7 +25,7 @@ use super::relations::{RelationIndex, RenameCascade};
 use super::store::{ensure_store, records_disabled_error, records_enabled, RecordStore, TableRef};
 use super::validate::{
     dispatch_calcfields, dispatch_calcsums, dispatch_modifyall, dispatch_testfield,
-    dispatch_validate,
+    dispatch_validate, refresh_flow_filter_values,
 };
 
 /// True if `method` is a record API method implemented by the local runtime.
@@ -89,6 +89,27 @@ pub(crate) fn dispatch_record_method(
     }
     let nodes: Vec<Node> = args_node.map(arg_expr_nodes).unwrap_or_default();
     let lower = method.to_ascii_lowercase();
+
+    // A filter on a FlowField tests the value calculated per row, so the
+    // methods that read the filters get those values first.
+    const READS_FILTERS: [&str; 11] = [
+        "findfirst",
+        "findlast",
+        "findset",
+        "find",
+        "next",
+        "count",
+        "countapprox",
+        "isempty",
+        "deleteall",
+        "modifyall",
+        "calcsums",
+    ];
+    if READS_FILTERS.contains(&lower.as_str()) {
+        if let Err(error) = refresh_flow_filter_values(ctx, table, handle) {
+            return error;
+        }
+    }
 
     // CalcFields takes field-name args (not value expressions): evaluate each
     // named FlowField's CalcFormula and write the result into the buffer so a

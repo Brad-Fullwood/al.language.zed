@@ -5,6 +5,7 @@
 //! a field's `TableRelation` is one the local runtime can check, so the two
 //! cannot disagree on what needs live Business Central.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use al_syntax::IdentifierText;
@@ -17,12 +18,12 @@ use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::Value;
 use crate::mock::calcformula_parser::{CalcFormula, FormulaType, WhereValue};
 use crate::mock::filter;
-use crate::mock::record::{FieldNo, FlowAgg, FlowFilter};
+use crate::mock::record::{FieldNo, FlowAgg, FlowFilter, PrimaryKey, Row};
 
 use super::crud::{write_all, RecordWrite};
 use super::field_access::{read_buffer_field, record_value_on, visible_field_value, x_rec_of};
 use super::helpers::node_text;
-use super::store::{ensure_store, TableRef};
+use super::store::{ensure_store, RecordStore, TableRef};
 use super::table_meta::load_table_meta;
 
 /// `Rec.Validate(Field[, Value])` — assign the field (when a value is given),
@@ -424,9 +425,22 @@ pub(super) fn eval_flowfield(
     handle: u64,
     formula: &CalcFormula,
 ) -> Eval {
-    // 1. Resolve any FIELD(...) references against the calculating record's
-    //    buffer first, before borrowing the referenced store (they may be the
-    //    same store for a self-referencing FlowField).
+    eval_flowfield_with(ctx, current_key, formula, |store, field| {
+        read_buffer_field(store, handle, field)
+    })
+}
+
+/// Evaluate `formula` with each `FIELD(...)` value read by `field_value` from
+/// the calculating record's store `current_key`.
+fn eval_flowfield_with(
+    ctx: &mut DispatchCtx,
+    current_key: &str,
+    formula: &CalcFormula,
+    field_value: impl Fn(&RecordStore, FieldNo) -> Value,
+) -> Eval {
+    // 1. Resolve any FIELD(...) references against the calculating record
+    //    first, before borrowing the referenced store (they may be the same
+    //    store for a self-referencing FlowField).
     let field_values: Vec<Option<Value>> = {
         let store = ctx.records.get(current_key).expect("store just ensured");
         let mut values = Vec::with_capacity(formula.where_clause.len());
@@ -437,7 +451,7 @@ pub(super) fn eval_flowfield(
                         Ok(field_no) => field_no,
                         Err(error) => return eval_error(format!("FlowField: {error}")),
                     };
-                    Some(read_buffer_field(store, handle, f))
+                    Some(field_value(store, f))
                 }
                 _ => None,
             };
@@ -530,6 +544,67 @@ fn negate_flow_value(formula_type: &FormulaType, value: Value) -> Eval {
             other.type_name()
         )),
     }
+}
+
+/// Before a method that reads the filters of view `handle`, calculate every
+/// FlowField those filters name for each stored row and hand the values to the
+/// view, so the filters test the value BC calculates per row (checks-A5.md
+/// round 3, C2). `FIELD(...)` values come from the row itself. With no filter
+/// on a FlowField the view keeps none. Returns the error of a formula the
+/// local runtime cannot calculate.
+pub(super) fn refresh_flow_filter_values(
+    ctx: &mut DispatchCtx,
+    table: &TableRef,
+    handle: u64,
+) -> Result<(), Eval> {
+    let key = ensure_store(ctx, table).map_err(crate::interpreter::unsupported_error)?;
+    let store = ctx.records.get_mut(&key).expect("store just ensured");
+    let Some(view) = store.views.get_mut(&handle) else {
+        return Ok(());
+    };
+    let fields: BTreeSet<FieldNo> = view
+        .filtered_fields()
+        .filter(|field| store.flowfields.contains_key(field))
+        .collect();
+    if fields.is_empty() {
+        view.clear_flow_filter_values();
+        return Ok(());
+    }
+    let mut formulas = Vec::with_capacity(fields.len());
+    for field in &fields {
+        match &store.flowfields[field] {
+            Ok(formula) => formulas.push((*field, formula.clone())),
+            Err(reason) => return Err(crate::interpreter::unsupported_error(reason)),
+        }
+    }
+    let rows: Vec<(PrimaryKey, Row)> = store
+        .record
+        .stored_rows()
+        .map(|(key, row)| (key.clone(), row.clone()))
+        .collect();
+    let mut by_key = BTreeMap::new();
+    for (row_key, row) in rows {
+        let mut values = Row::new();
+        for (field, formula) in &formulas {
+            let value = eval_flowfield_with(ctx, &key, formula, |store, f| {
+                row.get(&f)
+                    .filter(|value| !matches!(value, Value::Empty))
+                    .or_else(|| store.field_defaults.get(&f))
+                    .cloned()
+                    .unwrap_or(Value::Empty)
+            });
+            match value {
+                Eval::Normal(value) => values.insert(*field, value),
+                other => return Err(other),
+            };
+        }
+        by_key.insert(row_key, values);
+    }
+    let store = ctx.records.get_mut(&key).expect("store just ensured");
+    if let Some(view) = store.views.get_mut(&handle) {
+        view.set_flow_filter_values(fields, by_key);
+    }
+    Ok(())
 }
 
 /// Parse a `CONST(...)` literal into the most specific scalar `Value`. Matching

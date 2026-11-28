@@ -215,6 +215,10 @@ pub struct RecordView {
     /// FlowFields calculated on this view by `CalcFields`. A FlowField outside
     /// this set reads as its type default (zero), as in BC before a calculation.
     calculated: BTreeSet<FieldNo>,
+    /// The value of each filtered FlowField for every stored row, which the
+    /// filters test in place of the stored cell. `None` when no filter is on a
+    /// FlowField.
+    flow_filter_values: Option<FlowFilterValues>,
 }
 
 impl RecordView {
@@ -239,6 +243,28 @@ impl RecordView {
         self.current = other.current.clone();
         self.x_rec = other.x_rec.clone();
         self.calculated = other.calculated.clone();
+    }
+
+    /// The fields of this view's filters, in field number order.
+    pub fn filtered_fields(&self) -> impl Iterator<Item = FieldNo> + '_ {
+        self.filters.keys().copied()
+    }
+
+    /// Set the values the filters on the FlowFields `fields` test: for each
+    /// stored row key, the value of each field calculated for that row.
+    /// Business Central filters a FlowField on the value calculated per row,
+    /// on normal and temporary records alike (checks-A5.md round 3, C2).
+    pub fn set_flow_filter_values(
+        &mut self,
+        fields: BTreeSet<FieldNo>,
+        by_key: BTreeMap<PrimaryKey, Row>,
+    ) {
+        self.flow_filter_values = Some(FlowFilterValues { fields, by_key });
+    }
+
+    /// Drop the values of [`Self::set_flow_filter_values`].
+    pub fn clear_flow_filter_values(&mut self) {
+        self.flow_filter_values = None;
     }
 
     /// Drop the iteration set and position, as `DeleteAll` does.
@@ -303,14 +329,29 @@ fn sum_cells<'a>(cells: impl Iterator<Item = &'a Value>) -> Result<Value, Record
     })
 }
 
-fn row_matches_filters(filters: &BTreeMap<FieldNo, FieldFilter>, row: &Row) -> bool {
-    for (&field, filter) in filters {
-        let value = row.get(&field).unwrap_or(&Value::Empty);
-        if !filter.matches(value) {
+/// Whether the stored row `key` passes the filters of `view`. A filter on a
+/// FlowField reads the value calculated for that row (see
+/// [`RecordView::set_flow_filter_values`]), not the stored cell.
+fn row_matches_filters(view: &RecordView, key: &PrimaryKey, row: &Row) -> bool {
+    for (&field, filter) in &view.filters {
+        let value = match &view.flow_filter_values {
+            Some(flow) if flow.fields.contains(&field) => {
+                flow.by_key.get(key).and_then(|values| values.get(&field))
+            }
+            _ => row.get(&field),
+        };
+        if !filter.matches(value.unwrap_or(&Value::Empty)) {
             return false;
         }
     }
     true
+}
+
+/// The FlowField values a view's filters test, calculated per stored row.
+#[derive(Debug, Clone, Default)]
+struct FlowFilterValues {
+    fields: BTreeSet<FieldNo>,
+    by_key: BTreeMap<PrimaryKey, Row>,
 }
 
 /// An in-memory BC record table.
@@ -621,7 +662,7 @@ impl MockRecord {
         let doomed: Vec<PrimaryKey> = self
             .rows
             .iter()
-            .filter(|(_, row)| row_matches_filters(&view.filters, row))
+            .filter(|(key, row)| row_matches_filters(view, key, row))
             .map(|(key, _)| key.clone())
             .collect();
         for key in &doomed {
@@ -789,7 +830,7 @@ impl MockRecord {
             .rows
             .iter()
             .filter_map(|(key, row)| {
-                if row_matches_filters(&view.filters, row) {
+                if row_matches_filters(view, key, row) {
                     Some(key.clone())
                 } else {
                     None
@@ -1010,8 +1051,8 @@ impl MockRecord {
     /// `ISEMPTY` — `true` if no rows match the view's filters.
     pub fn is_empty_in(&self, view: &RecordView) -> bool {
         self.rows
-            .values()
-            .all(|row| !row_matches_filters(&view.filters, row))
+            .iter()
+            .all(|(key, row)| !row_matches_filters(view, key, row))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1021,8 +1062,8 @@ impl MockRecord {
     /// `COUNT` — number of rows matching the view's filters.
     pub fn count_in(&self, view: &RecordView) -> usize {
         self.rows
-            .values()
-            .filter(|row| row_matches_filters(&view.filters, row))
+            .iter()
+            .filter(|(key, row)| row_matches_filters(view, key, row))
             .count()
     }
 
@@ -1047,8 +1088,8 @@ impl MockRecord {
             return Err(RecordError::PrimaryKeyModifyAll(field));
         }
         let mut changed = 0;
-        for row in self.rows.values_mut() {
-            if row_matches_filters(&view.filters, row) {
+        for (key, row) in self.rows.iter_mut() {
+            if row_matches_filters(view, key, row) {
                 row.insert(field, value.clone());
                 changed += 1;
             }
@@ -1113,6 +1154,11 @@ impl MockRecord {
     }
 
     /// The primary key of a stored row, missing cells taken as defaults.
+    /// Every stored row with its primary key, in primary key order.
+    pub fn stored_rows(&self) -> impl Iterator<Item = (&PrimaryKey, &Row)> {
+        self.rows.iter()
+    }
+
     fn key_of_row(&self, row: &Row) -> Result<PrimaryKey, RecordError> {
         self.primary_key_fields
             .iter()
@@ -1131,9 +1177,9 @@ impl MockRecord {
     pub fn calc_sum_in(&self, view: &RecordView, field: FieldNo) -> Result<Value, RecordError> {
         let total = sum_cells(
             self.rows
-                .values()
-                .filter(|row| row_matches_filters(&view.filters, row))
-                .filter_map(|row| row.get(&field)),
+                .iter()
+                .filter(|(key, row)| row_matches_filters(view, key, row))
+                .filter_map(|(_, row)| row.get(&field)),
         )?;
         let declared_decimal = matches!(self.field_defaults.get(&field), Some(Value::Decimal(_)));
         Ok(match total {

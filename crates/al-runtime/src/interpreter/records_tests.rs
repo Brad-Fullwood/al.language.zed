@@ -8517,3 +8517,218 @@ fn next_steps_from_the_buffer_as_bc_does() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// The probe tables of checks-A5.md round 3, C2: lines A 60, A 40, B 5 and
+/// heads A, B, C.
+const FLOW_HEAD_TABLE: &str = r#"table 50192 "Flow Head"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+        field(2; Balance; Decimal) { FieldClass = FlowField; CalcFormula = sum("Flow Line".Amount where("Head Code" = field(Code))); }
+        field(3; Note; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Code) { Clustered = true; }
+    }
+}
+"#;
+
+const FLOW_LINE_TABLE: &str = r#"table 50193 "Flow Line"
+{
+    fields
+    {
+        field(1; "Entry No."; Integer) { }
+        field(2; "Head Code"; Code[20]) { }
+        field(3; Amount; Decimal) { }
+    }
+    keys
+    {
+        key(PK; "Entry No.") { Clustered = true; }
+    }
+}
+"#;
+
+const FLOW_FILTER_TESTS: &str = r#"codeunit 50194 "Flow Filter Tests"
+{
+    local procedure AddLine(EntryNo: Integer; HeadCode: Code[20]; Amount: Decimal)
+    var
+        Line: Record "Flow Line";
+    begin
+        Line."Entry No." := EntryNo;
+        Line."Head Code" := HeadCode;
+        Line.Amount := Amount;
+        Line.Insert();
+    end;
+
+    local procedure Seed(var H: Record "Flow Head")
+    begin
+        AddLine(1, 'A', 60);
+        AddLine(2, 'A', 40);
+        AddLine(3, 'B', 5);
+        H.Code := 'A';
+        H.Insert();
+        H.Code := 'B';
+        H.Insert();
+        H.Code := 'C';
+        H.Insert();
+    end;
+
+    local procedure One(var H: Record "Flow Head"): Text
+    var
+        T: Text;
+    begin
+        T := Format(H.Count()) + ' ' + Format(H.IsEmpty()) + ' ';
+        if H.FindFirst() then
+            T += H.Code + ',' + Format(H.Balance)
+        else
+            T += 'false';
+        T += ' ';
+        if H.FindSet() then
+            repeat
+                T += H.Code;
+            until H.Next() = 0;
+        exit(T + '|');
+    end;
+
+    local procedure Rows(var H: Record "Flow Head"): Text
+    var
+        Out: Text;
+    begin
+        H.SetFilter(Balance, '>0');
+        Out := One(H);
+        H.SetRange(Balance, 100);
+        Out += One(H);
+        H.SetRange(Balance, 0);
+        Out += One(H);
+        H.Reset();
+        exit(Out);
+    end;
+
+    local procedure Probe(var H: Record "Flow Head"): Text
+    var
+        Out: Text;
+    begin
+        Seed(H);
+        Out := Rows(H);
+        H.Get('A');
+        H.CalcFields(Balance);
+        H.Modify();
+        AddLine(4, 'A', -100);
+        Out += Rows(H);
+        H.Get('A');
+        exit(Out + Format(H.Balance));
+    end;
+
+    procedure Normal(): Text
+    var
+        H: Record "Flow Head";
+    begin
+        exit(Probe(H));
+    end;
+
+    procedure Temporary(): Text
+    var
+        H: Record "Flow Head" temporary;
+    begin
+        exit(Probe(H));
+    end;
+
+    procedure Writes(): Text
+    var
+        H: Record "Flow Head";
+        Check: Record "Flow Head";
+    begin
+        Seed(H);
+        H.SetFilter(Balance, '>0');
+        H.ModifyAll(Note, 'x');
+        Check.SetRange(Note, 'x');
+        H.SetRange(Balance, 0);
+        H.DeleteAll();
+        H.Reset();
+        exit(Format(Check.Count()) + ' ' + Format(H.Count()) + ' ' + Format(H.Get('C')));
+    end;
+}
+"#;
+
+fn run_flow_filter(proc: &str) -> Value {
+    ok(run(
+        &[
+            ("/ws/FlowHead.al", FLOW_HEAD_TABLE),
+            ("/ws/FlowLine.al", FLOW_LINE_TABLE),
+            ("/ws/FlowFilterTests.al", FLOW_FILTER_TESTS),
+        ],
+        "Flow Filter Tests",
+        proc,
+        vec![],
+    ))
+}
+
+/// checks-A5.md round 3, C2: a filter on a FlowField tests the value
+/// calculated per row and ignores the stored cell.
+#[test]
+fn a_flowfield_filter_tests_the_value_calculated_per_row() {
+    let before = "2 No A,0 AB|1 No A,0 A|1 No C,0 C|";
+    assert_eq!(
+        run_flow_filter("Normal"),
+        Value::Text(format!("{before}1 No B,0 B|0 Yes false |2 No A,0 AC|0"))
+    );
+    // The temporary record keeps the 100 that CalcFields; Modify stored, and
+    // the filter still tests the calculated 0 (C2 rows 7 and 9).
+    assert_eq!(
+        run_flow_filter("Temporary"),
+        Value::Text(format!("{before}1 No B,0 B|0 Yes false |2 No A,100 AC|100"))
+    );
+}
+
+/// ModifyAll and DeleteAll select their rows by the calculated FlowField too.
+#[test]
+fn modifyall_and_deleteall_select_rows_by_the_calculated_flowfield() {
+    assert_eq!(run_flow_filter("Writes"), Value::Text("2 2 No".into()));
+}
+
+/// A filter on a FlowField the local runtime cannot calculate raises the
+/// unsupported error.
+#[test]
+fn a_filter_on_an_uncalculable_flowfield_is_unsupported() {
+    let cu = r#"codeunit 50199 "Neg Filter Tests"
+{
+    procedure FilterNegCount(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.SetRange(NegCount, 0);
+        exit(Head.Count());
+    end;
+
+    procedure FilterOdd(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.SetRange(Odd, 0);
+        exit(Head.Count());
+    end;
+}
+"#;
+    for proc in ["FilterNegCount", "FilterOdd"] {
+        let message = error_message(run(
+            &[
+                ("/ws/NegHead.al", NEG_HEAD_TABLE),
+                ("/ws/NegLine.al", NEG_LINE_TABLE),
+                ("/ws/NegFilterTests.al", cu),
+            ],
+            "Neg Filter Tests",
+            proc,
+            vec![],
+        ));
+        assert!(
+            message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+            "{proc}: {message}"
+        );
+    }
+}
