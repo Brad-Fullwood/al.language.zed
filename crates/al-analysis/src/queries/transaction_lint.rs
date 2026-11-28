@@ -126,14 +126,11 @@ fn compute_transaction_lints(
         &insight,
         &mut call_graph,
     )?;
+    // Replays the dependency summary edges of the last pass on the same
+    // insight graph when the nodes they read are unchanged.
+    workspace.resolve_all_summary_call_edges_reusing(&insight, &mut call_graph)?;
     let dependency_sources = workspace.get_or_build_dependency_source_index()?;
     let dependency_files = dependency_sources.files();
-    al_insight::calls::resolve_all_summary_call_edges(
-        &dependency_files,
-        &workspace.symbols,
-        &insight,
-        &mut call_graph,
-    )?;
 
     let mut effects = collect_effects(&workspace.file_index, &insight, true)?;
     effects.extend(collect_summary_effects(&dependency_files, &insight, false)?);
@@ -1238,5 +1235,167 @@ codeunit 50100 "Local"
             .map(|diagnostic| diagnostic.range.start.line)
             .collect();
         assert_eq!(lines, [1, 2]);
+    }
+
+    /// A caller with every variable its body variants below use, so the
+    /// variants differ only inside the body.
+    fn reuse_caller(body: &str) -> String {
+        format!(
+            r#"codeunit 50100 "Caller"
+{{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit "Helper";
+        Writer: Codeunit "Dependency Writer";
+    begin
+{body}
+    end;
+}}"#
+        )
+    }
+
+    fn reuse_helper(run: &str) -> String {
+        format!(
+            r#"codeunit 50101 "Helper"
+{{
+    {run}
+    begin
+    end;
+
+    procedure Other()
+    begin
+        Commit();
+    end;
+}}"#
+        )
+    }
+
+    /// The call graph, insight graph and transaction findings of `ws`, with
+    /// node ids replaced by node descriptions so two workspaces compare.
+    fn graph_and_findings(ws: &Workspace) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (insight, call_graph) = ws.get_or_build_call_graph().unwrap();
+        let calls = call_graph.as_ref().unwrap().sorted_description(&insight);
+        let nodes = insight.sorted_description();
+        drop(call_graph);
+        let findings = transaction_lints(ws)
+            .unwrap()
+            .iter()
+            .map(|finding| format!("{finding:?}"))
+            .collect();
+        (calls, nodes, findings)
+    }
+
+    fn reuse_workspace(caller: &str, helper: &str) -> (Workspace, tempfile::TempDir) {
+        let ws = Workspace::new();
+        let package = install_dependency_source_package(
+            &ws,
+            &[("src/DependencyWriter.al", DEPENDENCY_WRITER)],
+        );
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Caller.al").unwrap(),
+            caller,
+        );
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Helper.al").unwrap(),
+            helper,
+        );
+        (ws, package)
+    }
+
+    /// After each body edit the build reuses the kept one, leaves the symbol
+    /// index and its composed views alone, and gives the graphs and findings
+    /// a build from nothing gives for the same text.
+    #[test]
+    fn body_edits_reuse_the_kept_build_and_match_a_fresh_build() {
+        let helper = reuse_helper("procedure Run()");
+        let (ws, _package) = reuse_workspace(&reuse_caller("        Helper.Run();"), &helper);
+        drop(graph_and_findings(&ws));
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let bodies = [
+            // A call added, to a dependency procedure that writes.
+            "        Helper.Run();\n        Writer.WriteCustomer();",
+            // A call removed.
+            "        Writer.WriteCustomer();",
+            // The call target changed, to a procedure that commits.
+            "        Helper.Other();",
+            // A commit after a write.
+            "        Customer.Modify();\n        Helper.Other();\n        Commit();",
+        ];
+        for (step, body) in bodies.into_iter().enumerate() {
+            let text = reuse_caller(body);
+            open_and_index(&ws, &caller, &text);
+            drop(
+                ws.symbols
+                    .get_composed_cached(ObjectKind::Codeunit, "Helper"),
+            );
+            let generation = ws.symbols.generation();
+            let reused = ws.call_graph_reuse_counts().0;
+            let edited = graph_and_findings(&ws);
+            assert_eq!(ws.call_graph_reuse_counts().0, reused + 1, "step {step}");
+            assert_eq!(ws.symbols.generation(), generation, "step {step}");
+            assert!(!ws.symbols.is_composed_cache_empty(), "step {step}");
+
+            let (fresh, _fresh_package) = reuse_workspace(&text, &helper);
+            assert_eq!(edited, graph_and_findings(&fresh), "step {step}");
+        }
+        assert!(
+            ws.call_graph_reuse_counts().1 > 0,
+            "no summary pass was replayed"
+        );
+    }
+
+    /// Edits that keep the procedure names but change a declaration take a
+    /// full build, and give what a build from nothing gives.
+    #[test]
+    fn declaration_edits_with_the_same_procedure_names_take_a_full_build() {
+        let caller = reuse_caller("        Helper.Run();");
+        let (ws, _package) = reuse_workspace(&caller, &reuse_helper("procedure Run()"));
+        drop(graph_and_findings(&ws));
+        let helper = url::Url::parse("file:///proj/Helper.al").unwrap();
+        for run in [
+            "procedure Run(Value: Integer)",
+            "local procedure Run(Value: Integer)",
+            "[IntegrationEvent(false, false)]\n    local procedure Run(Value: Integer)",
+        ] {
+            let text = reuse_helper(run);
+            open_and_index(&ws, &helper, &text);
+            let reused = ws.call_graph_reuse_counts().0;
+            let edited = graph_and_findings(&ws);
+            assert_eq!(ws.call_graph_reuse_counts().0, reused, "{run}");
+            let (fresh, _fresh_package) = reuse_workspace(&caller, &text);
+            assert_eq!(edited, graph_and_findings(&fresh), "{run}");
+        }
+    }
+
+    /// A full build reads the workspace entries it writes, so a second full
+    /// build in the same workspace gives what the first one gives.
+    #[test]
+    fn a_full_build_does_not_read_the_entries_of_the_build_before() {
+        let caller = reuse_caller("        Helper.Run();");
+        let helper = reuse_helper("procedure Run()");
+        let (first, _first_package) = reuse_workspace(&caller, &helper);
+        let once = graph_and_findings(&first);
+        first.invalidate_insight_graph();
+        assert_eq!(graph_and_findings(&first), once);
+
+        // A procedure removed from the file is not kept as a node.
+        let (ws, _package) = reuse_workspace(&caller, &helper);
+        drop(graph_and_findings(&ws));
+        let without_other = r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#;
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Helper.al").unwrap(),
+            without_other,
+        );
+        let (fresh, _fresh_package) = reuse_workspace(&caller, without_other);
+        assert_eq!(graph_and_findings(&ws), graph_and_findings(&fresh));
     }
 }

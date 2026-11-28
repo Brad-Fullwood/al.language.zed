@@ -3,8 +3,141 @@
 
 use super::*;
 
+/// One workspace object as the call graph build reads it from its file: the
+/// symbol entry written to the [`SymbolIndex`] and the procedure and trigger
+/// declarations registered as graph nodes.
+#[derive(Debug, Clone)]
+pub struct WorkspaceObject {
+    pub path: std::path::PathBuf,
+    pub entry: al_symbols::SymbolEntry,
+    pub declarations: Vec<ProcedureDecl>,
+}
+
+/// Every object of the file index as [`WorkspaceObject`]s, ordered by path
+/// and position in the file.
+pub fn collect_workspace_objects(
+    file_index: &FileIndex,
+) -> Result<Vec<WorkspaceObject>, SourceGraphError> {
+    // Snapshot the (path, info) pairs in one short-lived shard iteration, so
+    // no shard lock is held while each file's tree is walked.
+    indexed_objects(file_index)
+        .into_iter()
+        .map(|(path, info)| workspace_object(file_index, path, &info))
+        .collect()
+}
+
+/// The [`WorkspaceObject`]s of one file, in document order. Empty for a file
+/// the index does not hold or that declares no object.
+pub fn collect_workspace_objects_in(
+    file_index: &FileIndex,
+    path: &Path,
+) -> Result<Vec<WorkspaceObject>, SourceGraphError> {
+    // The same source as `indexed_objects`, so a file gives the same objects
+    // here as in the whole-index walk.
+    let mut infos = file_index
+        .object_infos
+        .get(path)
+        .map(|infos| infos.value().clone())
+        .unwrap_or_default();
+    infos.sort_by_key(|info| info.range.start_byte);
+    infos
+        .into_iter()
+        .map(|info| workspace_object(file_index, path.to_path_buf(), &info))
+        .collect()
+}
+
+fn workspace_object(
+    file_index: &FileIndex,
+    path: std::path::PathBuf,
+    info: &al_source::file_index::CachedObjectInfo,
+) -> Result<WorkspaceObject, SourceGraphError> {
+    let ok = indexed_object_kind(&path, info)?;
+    let id = indexed_object_id(&path, info, ok)?;
+    let (source, tree) = indexed_parse(file_index, &path)?;
+    // This object's own declaration: the whole tree gave the first object of
+    // a file every member of the file.
+    let node = object_node(&tree, info);
+    let source_bytes = source.as_bytes();
+    // MethodSymbol and FieldSymbol data go to the SymbolIndex so that
+    // parameter lookups (lookup_event_params) find workspace methods and
+    // scaffolding (`generate page --table`) finds workspace table fields. A
+    // member-less object is still pushed: it must be resolvable by name, id
+    // and composition.
+    let fields = match ok {
+        ObjectKind::Table | ObjectKind::TableExtension => {
+            extract_fields_from_tree(node, source_bytes)
+        }
+        _ => Vec::new(),
+    };
+    let entry = al_symbols::SymbolEntry {
+        kind: ok,
+        id,
+        name: info.name.clone(),
+        package: "workspace".to_string(),
+        methods: extract_methods_from_tree(node, source_bytes),
+        fields,
+        extends: info_extends_from_tree(node, source_bytes),
+        // Interface dispatch resolution finds implementors through the
+        // `implements` clause, and these entries are the only workspace
+        // symbol entries.
+        implements: info_implements_from_tree(tree.root_node(), source_bytes, &info.name),
+        properties: extract_object_properties_from_tree(node, source_bytes),
+        ..Default::default()
+    };
+    Ok(WorkspaceObject {
+        path,
+        entry,
+        declarations: procedure_decls_in_node(node, source_bytes),
+    })
+}
+
+/// Replace the `workspace` entries of `symbols` with the entries of `objects`.
+pub fn write_workspace_entries(symbols: &SymbolIndex, objects: &[WorkspaceObject]) {
+    symbols.remove_workspace_entries();
+    if !objects.is_empty() {
+        symbols.add_entries_owned(objects.iter().map(|object| object.entry.clone()).collect());
+    }
+}
+
+/// Add an object node for each of `objects`, a node for each of its
+/// procedures, events and subscribers with the edge from the object, and the
+/// subscriber edges.
+pub fn add_workspace_object_nodes(objects: &[WorkspaceObject], insight: &mut InsightGraph) {
+    for object in objects {
+        let entry = &object.entry;
+        let obj_idx = insight.ensure_node(
+            NodeKey::Object(entry.kind, entry.name.to_lowercase()),
+            InsightNode::Object {
+                kind: entry.kind,
+                id: entry.id,
+                name: entry.name.clone(),
+                package: "workspace".to_string(),
+            },
+        );
+        for decl in &object.declarations {
+            register_procedure_decl(decl, entry.kind, &entry.name, obj_idx, insight);
+        }
+    }
+    // Without this pass the subscribers registered above carried their
+    // target on the node but had no SubscribesTo edge, so `trace` showed
+    // origins and nothing else.
+    insight.resolve_subscriber_edges();
+}
+
+/// What the call graph build reads from the objects of one file, as bytes
+/// that are equal exactly when the build would register the same entries
+/// and nodes for the file.
+pub fn workspace_objects_fingerprint(objects: &[WorkspaceObject]) -> Vec<u8> {
+    let parts: Vec<(&al_symbols::SymbolEntry, &[ProcedureDecl])> = objects
+        .iter()
+        .map(|object| (&object.entry, object.declarations.as_slice()))
+        .collect();
+    // Plain structs with string keys serialize without error.
+    serde_json::to_vec(&parts).unwrap_or_default()
+}
+
 /// Register workspace objects, procedures, events, and subscribers as
-/// InsightGraph nodes.
+/// InsightGraph nodes, and write the workspace entries of `symbols`.
 ///
 /// Must be called **before** the graph is wrapped in Arc. Detects:
 /// - `[EventSubscriber]` attributes → `InsightNode::Subscriber`
@@ -17,83 +150,9 @@ pub fn register_workspace_nodes(
     symbols: &SymbolIndex,
     insight: &mut InsightGraph,
 ) -> Result<(), SourceGraphError> {
-    let mut workspace_entries: Vec<al_symbols::SymbolEntry> = Vec::new();
-
-    // Snapshot the (path, info) pairs in one short-lived shard iteration.
-    // The body of this loop calls
-    // file_index.get_cached_parse(path) which acquires *other* DashMap
-    // shards (files / file_trees) and runs a full tree walk per entry —
-    // Previously, we held the object_info shard read lock the entire time,
-    // blocking concurrent did_change writers to that shard for the
-    // duration of the build. Cloning the snapshot is cheap (kB-scale)
-    // versus the cost of an N-file tree walk that follows.
-    let snapshot = indexed_objects(file_index);
-
-    for (path, info) in snapshot {
-        let path = path.as_path();
-        let info = &info;
-
-        let ok = indexed_object_kind(path, info)?;
-        let id = indexed_object_id(path, info, ok)?;
-        let obj_key = NodeKey::Object(ok, info.name.to_lowercase());
-        let obj_idx = insight.ensure_node(
-            obj_key,
-            InsightNode::Object {
-                kind: ok,
-                id,
-                name: info.name.clone(),
-                package: "workspace".to_string(),
-            },
-        );
-
-        let (source, tree) = indexed_parse(file_index, path)?;
-        // This object's own declaration: the whole tree gave the first
-        // object of a file every member of the file.
-        let node = object_node(&tree, info);
-
-        let source_bytes = source.as_bytes();
-        register_procedures_from_tree(node, source_bytes, ok, &info.name, obj_idx, insight);
-
-        // Also extract MethodSymbol + FieldSymbol data and add to the
-        // SymbolIndex so that parameter lookups (lookup_event_params) find
-        // workspace methods and scaffolding (`generate page --table`) finds
-        // workspace table fields. Always push the entry — even a
-        // member-less object must be resolvable by name/id/composition.
-        let methods = extract_methods_from_tree(node, source_bytes);
-        let fields = match ok {
-            ObjectKind::Table | ObjectKind::TableExtension => {
-                extract_fields_from_tree(node, source_bytes)
-            }
-            _ => Vec::new(),
-        };
-        workspace_entries.push(al_symbols::SymbolEntry {
-            kind: ok,
-            id,
-            name: info.name.clone(),
-            package: "workspace".to_string(),
-            methods,
-            fields,
-            extends: info_extends_from_tree(node, source_bytes),
-            // Capture the `implements` clause so interface dispatch
-            // resolution can find implementors. This pass is the authoritative
-            // source for workspace symbol entries (it clobbers the "workspace"
-            // package), so without it `implements` would always be empty.
-            implements: info_implements_from_tree(tree.root_node(), source_bytes, &info.name),
-            properties: extract_object_properties_from_tree(node, source_bytes),
-            ..Default::default()
-        });
-    }
-
-    symbols.remove_workspace_entries();
-    if !workspace_entries.is_empty() {
-        symbols.add_entries_owned(workspace_entries);
-    }
-
-    // connect workspace Subscriber nodes to their target Event nodes.
-    // Without this pass the subscribers registered above carried their
-    // target on the node but had no SubscribesTo edge, so `trace` showed
-    // origins and nothing else.
-    insight.resolve_subscriber_edges();
+    let objects = collect_workspace_objects(file_index)?;
+    add_workspace_object_nodes(&objects, insight);
+    write_workspace_entries(symbols, &objects);
     Ok(())
 }
 

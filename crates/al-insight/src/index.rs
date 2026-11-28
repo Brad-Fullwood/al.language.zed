@@ -122,6 +122,31 @@ pub struct CallGraph {
     /// Shared by a graph made with [`CallGraph::with_shared_nodes`].
     nodes: Arc<HashMap<NodeId, NodeInfo>>,
     resolution: HashMap<NodeId, EdgeResolutionState>,
+    /// The changes made since [`CallGraph::start_recording`], when recording.
+    recording: Option<Vec<CallGraphChange>>,
+}
+
+/// One change to a [`CallGraph`]: an edge inserted (a duplicate is not one)
+/// or a resolution state set.
+#[derive(Debug, Clone)]
+pub enum CallGraphChange {
+    Edge(CallEdge),
+    State(NodeId, EdgeResolutionState),
+}
+
+/// The node table of a call graph, shared by the graphs made from it with
+/// [`CallGraph::with_node_table`].
+#[derive(Debug, Clone)]
+pub struct NodeTable(Arc<HashMap<NodeId, NodeInfo>>);
+
+impl NodeTable {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -197,6 +222,78 @@ impl CallGraph {
     pub fn with_shared_nodes(&self, graph: &InsightGraph) -> Self {
         debug_assert_eq!(self.nodes.len(), graph.graph.node_count());
         Self::with_nodes(Arc::clone(&self.nodes), graph)
+    }
+
+    /// This graph's node table, to build later graphs of the same insight
+    /// graph without a new copy.
+    pub fn node_table(&self) -> NodeTable {
+        NodeTable(Arc::clone(&self.nodes))
+    }
+
+    /// The graph [`build_from_insight`](Self::build_from_insight) returns for
+    /// `graph`, holding `table`. `table` must come from a graph built from
+    /// `graph`.
+    pub fn with_node_table(table: &NodeTable, graph: &InsightGraph) -> Self {
+        debug_assert_eq!(table.len(), graph.graph.node_count());
+        Self::with_nodes(Arc::clone(&table.0), graph)
+    }
+
+    /// [`InsightGraph::sorted_description`] for this graph of `insight`: one
+    /// line per node with its resolution state and one per edge, sorted,
+    /// with each node written as its insight node and its outgoing and
+    /// incoming edges sorted in its line.
+    pub fn sorted_description(&self, insight: &InsightGraph) -> Vec<String> {
+        let describe = |id: NodeId| match insight.graph.node_weight(NodeIndex::new(id.0)) {
+            Some(node) => format!("{node:?}"),
+            None => format!("missing {}", id.0),
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for id in self.nodes.keys().copied() {
+            let mut outgoing: Vec<String> = self
+                .callees_of(id)
+                .iter()
+                .map(|edge| format!("{} {}", edge.kind, describe(edge.to)))
+                .collect();
+            outgoing.sort();
+            let mut incoming: Vec<String> = self
+                .callers_of(id)
+                .iter()
+                .map(|edge| format!("{} {}", edge.kind, describe(edge.from)))
+                .collect();
+            incoming.sort();
+            lines.push(format!(
+                "node {} {:?} out {:?} in {:?}",
+                describe(id),
+                self.resolution_state(id),
+                outgoing,
+                incoming
+            ));
+        }
+        lines.sort();
+        lines
+    }
+
+    /// Record every later edge insert and resolution state change until
+    /// [`take_recording`](Self::take_recording).
+    pub fn start_recording(&mut self) {
+        self.recording = Some(Vec::new());
+    }
+
+    /// The changes recorded since [`start_recording`](Self::start_recording),
+    /// in order. Recording stops.
+    pub fn take_recording(&mut self) -> Vec<CallGraphChange> {
+        self.recording.take().unwrap_or_default()
+    }
+
+    /// Make `changes` again, in order. On a graph in the state the recording
+    /// started from, the result is the graph the recording ended with.
+    pub fn apply_changes(&mut self, changes: &[CallGraphChange]) {
+        for change in changes {
+            match change {
+                CallGraphChange::Edge(edge) => self.insert_edge(edge.clone()),
+                CallGraphChange::State(node, state) => self.set_resolution_state(*node, *state),
+            }
+        }
     }
 
     fn with_nodes(nodes: Arc<HashMap<NodeId, NodeInfo>>, graph: &InsightGraph) -> Self {
@@ -356,6 +453,9 @@ impl CallGraph {
     }
 
     pub fn set_resolution_state(&mut self, node: NodeId, state: EdgeResolutionState) {
+        if let Some(recording) = self.recording.as_mut() {
+            recording.push(CallGraphChange::State(node, state));
+        }
         self.resolution.insert(node, state);
     }
 
@@ -370,6 +470,9 @@ impl CallGraph {
             return;
         }
 
+        if let Some(recording) = self.recording.as_mut() {
+            recording.push(CallGraphChange::Edge(edge.clone()));
+        }
         self.outgoing
             .entry(edge.from)
             .or_default()

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod call_graph_reuse;
 mod dependency_sources;
 mod doctor;
 mod project_pass_cache;
@@ -553,6 +554,8 @@ pub struct Workspace {
     /// with Base Application, and concurrent or retried callers running their
     /// own copy of it is the difference between one wait and several.
     call_graph_builds: std::sync::atomic::AtomicU64,
+    /// The last full call graph build, reused after body edits.
+    call_graph_reuse: call_graph_reuse::CallGraphReuse,
     /// Active profiler session loaded from a `.alcpuprofile` file.
     ///
     /// When a profile is loaded the hints are stored here so that `code_lens`
@@ -655,6 +658,7 @@ impl Workspace {
             call_graph_progress: CallGraphProgress::default(),
             project_pass_cache: project_pass_cache::ProjectPassCache::default(),
             call_graph_builds: std::sync::atomic::AtomicU64::new(0),
+            call_graph_reuse: call_graph_reuse::CallGraphReuse::default(),
             profiler_session: std::sync::RwLock::new(None),
             test_results: std::sync::RwLock::new(None),
             last_compile_affected: tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -775,6 +779,8 @@ impl Workspace {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.call_invalidation_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.call_graph_reuse.note_unknown_edit();
+        self.call_graph_reuse.forget();
         reset_optional_cache(&self.insight_graph, "insight_graph");
         reset_optional_cache(&self.insight_graph_revision, "insight_graph_revision");
         reset_optional_cache(&self.call_graph, "call_graph");
@@ -785,8 +791,24 @@ impl Workspace {
         );
     }
 
-    /// Invalidate the call graph while retaining the insight graph.
+    /// Invalidate the call graph while retaining the insight graph. The next
+    /// build is a full one.
     pub fn invalidate_call_graph_only(&self) {
+        self.call_graph_reuse.note_unknown_edit();
+        self.invalidate_call_graph_revision();
+    }
+
+    /// Invalidate the call graph after an edit of `path` that changed no
+    /// object or procedure declaration. The next build reuses the last full
+    /// one when the declarations of `path` still match it.
+    pub fn invalidate_call_graph_for_edit(&self, path: &std::path::Path) {
+        // Noted before the revision moves, so a build that sees the new
+        // revision also sees the path.
+        self.call_graph_reuse.note_edit(path);
+        self.invalidate_call_graph_revision();
+    }
+
+    fn invalidate_call_graph_revision(&self) {
         self.call_invalidation_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         reset_optional_cache(&self.call_graph, "call_graph");
@@ -1320,40 +1342,36 @@ impl Workspace {
         self.call_graph_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let build_mark = self.call_graph_progress.begin();
+        let dependency_files = dependency_sources.files();
         let build = || {
-            let mut graph = InsightGraph::new();
-            graph.build_from_index(&self.symbols);
-            al_insight::calls::register_workspace_nodes(
-                &self.file_index,
-                &self.symbols,
-                &mut graph,
-            )?;
-            let dependency_files = dependency_sources.files();
-            al_insight::calls::register_dependency_summary_nodes(&dependency_files, &mut graph)?;
-            let insight = Arc::new(graph);
-
-            let mut cg = CallGraph::build_from_insight(&insight);
-            al_insight::calls::populate_workspace_call_edges(
-                &self.file_index,
-                &self.symbols,
-                &insight,
-                &mut cg,
-            )?;
-            al_insight::calls::link_interface_implementers(&self.symbols, &insight, &mut cg);
-            al_insight::calls::populate_summary_call_edges(
+            // After edits inside procedure bodies only the call edges change:
+            // keep the insight graph and node table of the last full build,
+            // resolve the workspace edges again and replay the recorded
+            // dependency summary edges.
+            if let Some(built) = self.reuse_call_graph(
+                built_at_insight_revision,
+                &dependency_fingerprint,
                 &dependency_files,
-                &self.symbols,
-                &insight,
-                &mut cg,
-            )?;
-            Ok::<_, CallGraphBuildError>((insight, cg))
+            ) {
+                return Ok((built, None));
+            }
+            let (built, record) = self.full_call_graph_build(&dependency_files)?;
+            Ok::<_, CallGraphBuildError>((built, Some(record)))
         };
-        let (insight, cg) = match tokio::runtime::Handle::try_current() {
+        let ((insight, cg), record) = match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(build)
             }
             _ => build(),
         }?;
+        if let Some(record) = record {
+            self.keep_call_graph_build(
+                &insight,
+                built_at_insight_revision,
+                dependency_fingerprint.clone(),
+                record,
+            );
+        }
 
         // Acquire every publication lock before mutating any of them. If one
         // lock is poisoned, no partial graph generation is published.
@@ -1778,11 +1796,13 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     if topology_change {
         workspace.invalidate_insight_graph();
     } else {
-        // Body-only edit — call edges may have shifted, but the insight
-        // graph's node topology is still valid. Drop only call_graph so
-        // the next cross-file query pays the (~smaller) call-graph rebuild
-        // instead of the full insight + call build.
-        workspace.invalidate_call_graph_only();
+        // An edit that changed no object or procedure: the next call graph
+        // build reuses the insight graph and node table of the last full
+        // build and resolves the call edges again.
+        match uri.to_file_path() {
+            Ok(path) => workspace.invalidate_call_graph_for_edit(&path),
+            Err(()) => workspace.invalidate_call_graph_only(),
+        }
     }
     workspace.mark_generation_changed();
 }
