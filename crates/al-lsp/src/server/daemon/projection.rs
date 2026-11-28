@@ -26,9 +26,10 @@ pub(crate) enum ListTarget {
 
 /// Every method whose result holds a list, and where that list is.
 ///
-/// Adding a list-returning method means adding one line here. `lint` and
-/// `metrics` are absent because they return an array under `--all` and an
-/// object for one file, so there is no single place to project; `deps`,
+/// Adding a list-returning method means adding one line here. `lint` is
+/// absent because its rows differ by mode: findings for one file, per file
+/// rows under `all`. `metrics` is absent because it returns an array under
+/// `--all` and an object for one file. `deps`,
 /// `deps.graph` and `diag` are small enough to read whole. `documentSymbols`
 /// is a tree whose root is the file's objects (usually one), so a page of it
 /// would page objects, not their members.

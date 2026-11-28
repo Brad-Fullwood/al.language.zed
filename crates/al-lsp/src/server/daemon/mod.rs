@@ -4,8 +4,9 @@
 //! - Listens on a deterministic local endpoint
 //! - Initializes a Workspace for the given project
 //! - Accepts JSON-RPC requests and routes them to core queries
-//! - Exits after 30 minutes with no connections and no running work, or as
-//!   soon as its project root stops existing
+//! - Exits after 30 minutes with no request and no load running
+//!   (`AL_DAEMON_IDLE_SECS`, `--idle-timeout-secs`), or once its project root
+//!   has been missing for `MISSING_ROOT_POLLS` checks
 //!
 //! # Platform support
 //!
