@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 #[test]
 fn a_search_from_an_agent_returns_summaries_unless_it_asks_for_members() {
@@ -1272,4 +1273,225 @@ async fn agent_diagnostics_do_not_start_the_bridge_without_background_analysis()
                 .as_str()
                 .is_some_and(|reason| reason.contains("backgroundCodeAnalysis"))
     ));
+}
+
+/// One `serve_mcp` run over in-memory pipes. The test writes requests to
+/// `input` and reads responses from `output`.
+struct McpPipe {
+    input: DuplexStream,
+    output: BufReader<DuplexStream>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+fn start_server(workspace: Arc<Workspace>, call_permits: Arc<tokio::sync::Semaphore>) -> McpPipe {
+    let (input, server_input) = tokio::io::duplex(1 << 20);
+    let (server_output, output) = tokio::io::duplex(1 << 20);
+    let server = tokio::spawn(serve_mcp(
+        workspace,
+        Arc::new(Notify::new()),
+        BufReader::new(server_input),
+        server_output,
+        call_permits,
+    ));
+    McpPipe {
+        input,
+        output: BufReader::new(output),
+        server,
+    }
+}
+
+fn permits(count: usize) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(count))
+}
+
+async fn send(input: &mut DuplexStream, message: serde_json::Value) {
+    input
+        .write_all(format!("{message}\n").as_bytes())
+        .await
+        .expect("write a request");
+}
+
+/// The next response frame, or `None` once the output is closed. A frame that
+/// does not arrive within 30 seconds fails the test.
+async fn next_frame(output: &mut BufReader<DuplexStream>) -> Option<serde_json::Value> {
+    let mut line = String::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        output.read_line(&mut line),
+    )
+    .await
+    .expect("no response frame within 30 seconds");
+    if read.expect("read a response frame") == 0 {
+        return None;
+    }
+    Some(serde_json::from_str(line.trim()).expect("response frame is JSON"))
+}
+
+async fn drain(output: &mut BufReader<DuplexStream>) -> Vec<serde_json::Value> {
+    let mut frames = Vec::new();
+    while let Some(frame) = next_frame(output).await {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Ends the run and returns every frame still unread. The caller drops any
+/// guard first, so blocked calls can answer. EOF on the input stops the loop,
+/// and the output closes once every call task has finished.
+async fn finish(pipe: McpPipe) -> Vec<serde_json::Value> {
+    let McpPipe {
+        input,
+        mut output,
+        server,
+    } = pipe;
+    drop(input);
+    let frames = drain(&mut output).await;
+    server
+        .await
+        .expect("serve task joins")
+        .expect("serve_mcp returns Ok at EOF");
+    frames
+}
+
+async fn handshake(pipe: &mut McpPipe) {
+    send(&mut pipe.input, initialize_message(1)).await;
+    let response = next_frame(&mut pipe.output)
+        .await
+        .expect("initialize answer");
+    assert_eq!(response["id"], 1);
+    send(
+        &mut pipe.input,
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+}
+
+/// A `status` call. It waits in `refresh_trust` while the test holds the
+/// `project` write lock.
+fn status_call(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "al_call", "arguments": {"method": "status"}}
+    })
+}
+
+fn ping(id: u64) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"})
+}
+
+fn cancelled(request_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": request_id}
+    })
+}
+
+#[tokio::test]
+async fn a_repeated_running_id_is_refused_in_the_loop() {
+    let workspace = ws();
+    let guard = workspace.project.write().await;
+    let mut pipe = start_server(Arc::clone(&workspace), permits(MAX_MCP_CALLS_IN_FLIGHT));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(7)).await;
+    send(&mut pipe.input, status_call(7)).await;
+    send(&mut pipe.input, ping(99)).await;
+
+    let mut before_ping = Vec::new();
+    loop {
+        let frame = next_frame(&mut pipe.output)
+            .await
+            .expect("ping answer before EOF");
+        if frame["id"] == 99 {
+            break;
+        }
+        before_ping.push(frame);
+    }
+    assert!(
+        before_ping
+            .iter()
+            .any(|frame| frame["id"] == 7 && frame["error"]["code"] == -32600),
+        "the repeated call 7 is refused before the ping answer, got {before_ping:?}"
+    );
+
+    drop(guard);
+    finish(pipe).await;
+}
+
+#[tokio::test]
+async fn ping_is_answered_while_eight_calls_wait() {
+    let workspace = ws();
+    let guard = workspace.project.write().await;
+    let mut pipe = start_server(Arc::clone(&workspace), permits(MAX_MCP_CALLS_IN_FLIGHT));
+    handshake(&mut pipe).await;
+    for id in 1..=MAX_MCP_CALLS_IN_FLIGHT as u64 {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    send(&mut pipe.input, ping(99)).await;
+
+    let first = next_frame(&mut pipe.output)
+        .await
+        .expect("a frame before EOF");
+    assert_eq!(first["id"], 99);
+
+    drop(guard);
+    finish(pipe).await;
+}
+
+#[tokio::test]
+async fn a_call_cancelled_while_it_waits_never_answers() {
+    let workspace = ws();
+    let guard = workspace.project.write().await;
+    let mut pipe = start_server(Arc::clone(&workspace), permits(1));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(1)).await;
+    send(&mut pipe.input, status_call(2)).await;
+    send(&mut pipe.input, cancelled(2)).await;
+    // The reader handles messages in order. This answer shows the cancel was
+    // processed while call 1 still holds the only permit.
+    send(&mut pipe.input, ping(99)).await;
+    let answer = next_frame(&mut pipe.output)
+        .await
+        .expect("ping answer before EOF");
+    assert_eq!(answer["id"], 99);
+
+    drop(guard);
+    let frames = finish(pipe).await;
+    assert!(
+        frames.iter().any(|frame| frame["id"] == 1),
+        "call 1 answers, got {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|frame| frame["id"] != 2),
+        "cancelled call 2 answered: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_without_a_permit_does_not_start() {
+    let workspace = ws();
+    let call_permits = permits(1);
+    let held = Arc::clone(&call_permits)
+        .acquire_owned()
+        .await
+        .expect("take the only permit");
+    let mut pipe = start_server(Arc::clone(&workspace), Arc::clone(&call_permits));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(5)).await;
+
+    drop(pipe.input);
+    pipe.server
+        .await
+        .expect("serve task joins")
+        .expect("serve_mcp returns Ok at EOF");
+    // Closing the semaphore wakes the waiting call, which returns without answering.
+    call_permits.close();
+    drop(held);
+    let frames = drain(&mut pipe.output).await;
+    assert!(
+        frames.iter().all(|frame| frame["id"] != 5),
+        "call 5 answered without a permit: {frames:?}"
+    );
 }

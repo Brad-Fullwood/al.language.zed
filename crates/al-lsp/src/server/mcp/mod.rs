@@ -1724,9 +1724,9 @@ async fn handle_mcp_session_message(
                 );
             }
         }
-        // Notifications never receive JSON-RPC responses. Other notifications
-        // (including cancellation) are currently informational for this
-        // sequential stdio dispatcher.
+        // Notifications get no response. `notifications/initialized` moves the
+        // lifecycle. `serve_mcp` handles `notifications/cancelled` before this
+        // function is called.
         return None;
     }
 
@@ -1822,12 +1822,12 @@ fn is_long_running_call(msg: &serde_json::Value) -> bool {
         && msg.get("id").is_some()
 }
 
-async fn write_mcp_frame(
-    stdout: &Arc<tokio::sync::Mutex<tokio::io::Stdout>>,
+async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin + Send>(
+    out: &Arc<tokio::sync::Mutex<W>>,
     frame: &serde_json::Value,
 ) -> std::io::Result<()> {
     // One frame per guard, so concurrent responses never interleave bytes.
-    let mut guard = stdout.lock().await;
+    let mut guard = out.lock().await;
     guard.write_all(frame.to_string().as_bytes()).await?;
     guard.write_all(b"\n").await?;
     guard.flush().await
@@ -1865,18 +1865,42 @@ pub async fn run_mcp(project_root: PathBuf) -> Result<(), Box<dyn std::error::Er
 
     tracing::info!(project = %project_root.display(), tools = tools().len(), "MCP server ready");
 
-    // Never triggered in MCP mode — exists because the shared dispatcher's
+    // Never triggered in MCP mode. It exists because the shared dispatcher's
     // "shutdown" route signals it (an agent calling it just ends our loop
     // via stdin EOF anyway).
     let shutdown = Arc::new(Notify::new());
 
-    let mut reader = BufReader::new(tokio::io::stdin());
-    // stdout is shared with the concurrently dispatched `tools/call` tasks, so
-    // every frame is written under one lock — MCP frames must not interleave.
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let call_permits = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CALLS_IN_FLIGHT));
+    serve_mcp(
+        workspace,
+        shutdown,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        call_permits,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Serve newline-delimited JSON-RPC from `reader` and write responses to
+/// `writer`. Returns at EOF on `reader`. Calls already spawned are detached,
+/// not awaited.
+async fn serve_mcp<R, W>(
+    workspace: Arc<Workspace>,
+    shutdown: Arc<Notify>,
+    mut reader: R,
+    writer: W,
+    call_permits: Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // The writer is shared with the concurrently dispatched `tools/call` tasks,
+    // so every frame is written under one lock. MCP frames must not interleave.
+    let stdout = Arc::new(tokio::sync::Mutex::new(writer));
     let mut lifecycle = McpLifecycle::default();
     let mut in_flight: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let call_permits = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CALLS_IN_FLIGHT));
     loop {
         // Bounded read: an unbounded `read_line` lets one huge client line
         // allocate without limit before it is even parsed. Same 64 MB cap the
@@ -1927,8 +1951,8 @@ pub async fn run_mcp(project_root: PathBuf) -> Result<(), Box<dyn std::error::Er
         }
 
         // A `tools/call` can run for minutes (live-BC test snapshot, build).
-        // Dispatch it concurrently so cheap lifecycle traffic — `ping` above
-        // all — keeps being answered while it runs, instead of the client
+        // Dispatch it concurrently so cheap lifecycle traffic, `ping` above
+        // all, keeps being answered while it runs, instead of the client
         // concluding the server is dead.
         if lifecycle == McpLifecycle::Ready && is_long_running_call(&msg) {
             let key = msg
