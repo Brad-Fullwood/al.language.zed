@@ -8732,3 +8732,71 @@ fn a_filter_on_an_uncalculable_flowfield_is_unsupported() {
         );
     }
 }
+
+/// checks-A5.md round 3, C5: a temporary record stores the value CalcFields
+/// calculated when it is modified, and Get reads it back until the next
+/// CalcFields. A normal record does not store it.
+#[test]
+fn calcfields_then_modify_on_a_temporary_record_keeps_the_value() {
+    let cu = r#"codeunit 50200 "Calc Modify Tests"
+{
+    local procedure AddLine(EntryNo: Integer; Amount: Decimal)
+    var
+        Line: Record "Neg Line";
+    begin
+        Line."Entry No." := EntryNo;
+        Line."Head Code" := 'A';
+        Line.Amount := Amount;
+        Line.Insert();
+    end;
+
+    local procedure Probe(var Head: Record "Neg Head"): Text
+    var
+        Out: Text;
+    begin
+        AddLine(1, 3);
+        AddLine(2, 4);
+        Head.Code := 'A';
+        Head.Insert();
+        Head.CalcFields(Balance);
+        Out := Format(Head.Balance);
+        Head.Modify();
+        Clear(Head.Balance);
+        Head.Get('A');
+        Out += ' ' + Format(Head.Balance);
+        AddLine(3, 10);
+        Head.Get('A');
+        Out += ' ' + Format(Head.Balance);
+        Head.CalcFields(Balance);
+        exit(Out + ' ' + Format(Head.Balance));
+    end;
+
+    procedure Temporary(): Text
+    var
+        Head: Record "Neg Head" temporary;
+    begin
+        exit(Probe(Head));
+    end;
+
+    procedure Normal(): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        exit(Probe(Head));
+    end;
+}
+"#;
+    let files = [
+        ("/ws/NegHead.al", NEG_HEAD_TABLE),
+        ("/ws/NegLine.al", NEG_LINE_TABLE),
+        ("/ws/CalcModifyTests.al", cu),
+    ];
+    assert_eq!(
+        ok(run(&files, "Calc Modify Tests", "Temporary", vec![])),
+        Value::Text("7 7 7 17".into())
+    );
+    assert_eq!(
+        ok(run(&files, "Calc Modify Tests", "Normal", vec![])),
+        Value::Text("7 0 0 17".into())
+    );
+}
