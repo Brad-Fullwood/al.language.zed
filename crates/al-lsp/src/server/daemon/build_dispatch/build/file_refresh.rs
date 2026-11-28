@@ -168,7 +168,10 @@ pub(crate) fn write_al_file_and_refresh(
         previous.as_ref().map(|source| &source.permissions),
     )?;
 
-    if let Err(document_error) = workspace.documents.replace_or_open(uri, content.clone()) {
+    if let Err(document_error) = workspace
+        .documents
+        .replace_or_open(uri.clone(), content.clone())
+    {
         let rollback = match &previous {
             Some(previous) => {
                 atomic_write_source(path, &previous.content, Some(&previous.permissions))
@@ -183,6 +186,7 @@ pub(crate) fn write_al_file_and_refresh(
         }
         return Err(document_error.into());
     }
+    crate::server::daemon::set_document_symbols(workspace, &uri, path);
 
     workspace.file_index.add_file(path.to_path_buf(), content);
     // add_file records the new metadata, so the next refresh sees no change
@@ -276,7 +280,7 @@ pub(crate) fn rename_al_file_and_refresh(
     }
 
     if old_document_open && old_uri != new_uri {
-        if let Err(document_error) = workspace.documents.rename(&old_uri, new_uri) {
+        if let Err(document_error) = workspace.documents.rename(&old_uri, new_uri.clone()) {
             let rollback = std::fs::rename(new, old)
                 .map_err(|source| io_error("roll back rename", new, source));
             if let Err(rollback_error) = rollback {
@@ -287,6 +291,8 @@ pub(crate) fn rename_al_file_and_refresh(
             }
             return Err(document_error.into());
         }
+        // The new path can belong to another app with other symbols.
+        crate::server::daemon::set_document_symbols(workspace, &new_uri, new);
     }
     workspace.file_index.remove_file(old);
     workspace
@@ -437,6 +443,63 @@ mod tests {
         );
         assert_eq!(ws.documents.get_version(&new_uri), Some(1));
         assert_eq!(ws.documents.get_client_version(&new_uri), Some(17));
+    }
+
+    /// An app folder with `preprocessorSymbols` in its `app.json`.
+    fn app_with_symbols(root: &Path, name: &str, symbols: &[&str]) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("app.json"),
+            serde_json::json!({
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": name,
+                "publisher": "Test",
+                "version": "1.0.0.0",
+                "preprocessorSymbols": symbols,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// A4-opus-r3-01: an open document renamed into another app takes the
+    /// symbols of the new app.
+    #[test]
+    fn rename_into_another_app_takes_its_preprocessor_symbols() {
+        let ws = empty_ws();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let first = app_with_symbols(tmp.path(), "First", &["FIRST"]);
+        let second = app_with_symbols(tmp.path(), "Second", &["SECOND"]);
+        let old = first.join("Moved.al");
+        let new = second.join("Moved.al");
+        let content = r#"codeunit 50101 "Moved" { }"#.to_string();
+        std::fs::write(&old, &content).unwrap();
+        ws.file_index.add_file(old.clone(), content.clone());
+        let old_uri = url::Url::from_file_path(&old).unwrap();
+        let new_uri = url::Url::from_file_path(&new).unwrap();
+        ws.documents.open(old_uri.clone(), content).unwrap();
+        crate::server::daemon::set_document_symbols(&ws, &old_uri, &old);
+        assert_eq!(&*ws.documents.preprocessor_symbols(&old_uri), ["FIRST"]);
+
+        rename_al_file_and_refresh(&ws, &old, &new).unwrap();
+
+        assert_eq!(&*ws.documents.preprocessor_symbols(&new_uri), ["SECOND"]);
+        assert!(ws.documents.preprocessor_symbols(&old_uri).is_empty());
+    }
+
+    /// A4-opus-r3-01: a file the daemon writes takes the symbols of its app.
+    #[test]
+    fn write_helper_sets_the_apps_preprocessor_symbols() {
+        let ws = empty_ws();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_symbols(tmp.path(), "App", &["CLEAN24"]);
+        let path = app.join("New.al");
+        write_al_file_and_refresh(&ws, &path, r#"codeunit 50100 "New" { }"#.to_string(), None)
+            .unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap();
+        assert_eq!(&*ws.documents.preprocessor_symbols(&uri), ["CLEAN24"]);
     }
 
     /// `write_al_file_and_refresh` propagates I/O errors
