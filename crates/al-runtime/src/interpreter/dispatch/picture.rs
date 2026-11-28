@@ -142,7 +142,7 @@ fn standard_picture(value: &Value, number: i64) -> Result<&'static str, String> 
         (true, 3) => Ok("<Integer Thousand><Decimals><Sign>"),
         (true, 4) => Ok("<Integer><Decimals><Sign>"),
         _ => Err(format!(
-            "standard format {number} of a {} is not supported by the local runtime",
+            "standard format {number} of a {}",
             value.type_name()
         )),
     }
@@ -222,12 +222,7 @@ pub(crate) fn render_picture(value: &Value, picture: &str) -> Result<String, Str
             Part::Component { name, argument } => (name, argument),
         };
         let width = argument.and_then(|a| a.trim().parse::<usize>().ok());
-        let unsupported = || {
-            format!(
-                "format component <{name}> of a {} is not supported by the local runtime",
-                value.type_name()
-            )
-        };
+        let unsupported = || format!("format component <{name}> of a {}", value.type_name());
         match name.as_str() {
             "filler character" | "precision" => {}
             "standard format" => {

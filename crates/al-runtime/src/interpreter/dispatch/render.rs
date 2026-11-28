@@ -41,13 +41,15 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
         Some(Value::Integer(9)) => render_value_xml(value),
         Some(Value::Integer(n)) => match super::picture::render_standard(value, *n) {
             Ok(text) => text,
-            Err(error) => return eval_error(format!("Format: {error}")),
+            Err(error) => return crate::interpreter::unsupported_error(format!("Format: {error}")),
         },
         Some(Value::Text(s)) | Some(Value::Code(s)) if s.is_empty() => render_value(value),
         Some(Value::Text(s)) | Some(Value::Code(s)) => {
             match super::picture::render_picture(value, s) {
                 Ok(text) => text,
-                Err(error) => return eval_error(format!("Format: {error}")),
+                Err(error) => {
+                    return crate::interpreter::unsupported_error(format!("Format: {error}"))
+                }
             }
         }
         Some(other) => {

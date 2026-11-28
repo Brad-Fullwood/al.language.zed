@@ -154,7 +154,9 @@ fn eval_expr_inner(
                         Some(v) => Eval::Normal(v),
                         None => {
                             records::implicit_field_get(name, stack, ctx).unwrap_or_else(|| {
-                                Eval::Error(error_info(format!("unbound identifier: {name}")))
+                                crate::interpreter::unsupported_error(format!(
+                                    "unbound identifier: {name}"
+                                ))
                             })
                         }
                     },
@@ -174,10 +176,10 @@ fn eval_expr_inner(
                     .map(Eval::Normal)
                     .or_else(|| records::implicit_field_get(name, stack, ctx))
                     .unwrap_or_else(|| {
-                        Eval::Error(error_info(format!(
-                            "unsupported expression kind: {}",
+                        crate::interpreter::unsupported_error(format!(
+                            "the expression kind {}",
                             node.kind()
-                        )))
+                        ))
                     }),
             }
         }
@@ -193,6 +195,6 @@ fn eval_expr_inner(
         }
         // Anything else: signal a clear error rather than silently
         // returning a default — failing loud is better than failing wrong.
-        other => Eval::Error(error_info(format!("unsupported expression kind: {other}"))),
+        other => crate::interpreter::unsupported_error(format!("the expression kind {other}")),
     }
 }

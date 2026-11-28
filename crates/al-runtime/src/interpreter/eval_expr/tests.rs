@@ -663,7 +663,8 @@ fn boolean_logic_works() {
 fn unsupported_operator_yields_error() {
     let e = error_of(apply_binary("**", Value::Integer(2), Value::Integer(3)));
     assert!(
-        e.message.contains("not supported"),
+        e.message
+            .starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
         "expected helpful error, got: {}",
         e.message
     );

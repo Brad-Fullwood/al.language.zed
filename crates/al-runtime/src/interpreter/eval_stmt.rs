@@ -39,7 +39,9 @@ use crate::interpreter::eval_expr::eval_expr;
 use crate::interpreter::indexing;
 use crate::interpreter::records;
 use crate::interpreter::scope::{Eval, ScopeStack};
-use crate::interpreter::value::{ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT};
+use crate::interpreter::value::{
+    ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
+};
 
 /// Evaluate a single tree-sitter statement node.
 ///
@@ -682,12 +684,13 @@ fn eval_asserterror(
     let result = eval_stmt(body_node, source, stack, ctx);
 
     match result {
-        // Deadline and cancel errors end the run. They are not AL errors, so
-        // asserterror must not catch them.
+        // Deadline, cancel and local runtime gap errors are not AL errors, so
+        // asserterror must not catch them. A gap caught here would pass a test
+        // whose AL never ran.
         Eval::Error(caught)
             if matches!(
                 caught.error_type.as_deref(),
-                Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED)
+                Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
             ) =>
         {
             Eval::Error(caught)
@@ -1572,6 +1575,32 @@ mod tests {
             "asserterror should succeed when body errors; got {:?}",
             eval
         );
+    }
+
+    #[test]
+    fn asserterror_does_not_catch_a_local_runtime_gap() {
+        // An unbound name compiles nowhere, so only a local gap raises it. A caught
+        // gap would pass a test whose AL never ran.
+        let (eval, _) = run_stmt("asserterror x := NoSuchName;");
+        match eval {
+            Eval::Error(e) => {
+                assert_eq!(e.error_type.as_deref(), Some(ERROR_TYPE_UNSUPPORTED));
+                assert!(
+                    e.message
+                        .starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+                    "{}",
+                    e.message
+                );
+            }
+            other => panic!("expected the gap to pass through asserterror, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn asserterror_still_catches_an_al_error_that_says_not_supported() {
+        let (eval, _) =
+            run_stmt("asserterror error('This is not supported by the local runtime');");
+        assert!(matches!(eval, Eval::Normal(_)), "got {eval:?}");
     }
 
     #[test]

@@ -277,7 +277,7 @@ pub(crate) fn dispatch_call_scoped(
                         args[0].type_name()
                     )),
                     Ok(_) => Eval::Normal(Value::Boolean(false)),
-                    Err(error) => eval_error(error),
+                    Err(error) => error,
                 };
             }
             "dmy2date" => return builtin_dmy2date(&args, ctx),

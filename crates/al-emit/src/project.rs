@@ -427,8 +427,17 @@ pub fn build_verified_app_from_project_with_packages(
     let input_started = std::time::Instant::now();
     let mut timings = BuildTimings::default();
     let app_json_path = project_dir.join("app.json");
-    let app_json_text = std::fs::read_to_string(&app_json_path)
-        .map_err(|e| EmitError::Project(format!("reading {}: {e}", app_json_path.display())))?;
+    let app_json_text = al_types::regular_file::read_regular_text_file(
+        &app_json_path,
+        al_types::regular_file::MAX_APP_JSON_BYTES,
+    )
+    .map_err(|e| EmitError::Project(format!("reading {}: {e}", app_json_path.display())))?
+    .ok_or_else(|| {
+        EmitError::Project(format!(
+            "reading {}: file not found",
+            app_json_path.display()
+        ))
+    })?;
     let app_json: serde_json::Value = match serde_json::from_str(&app_json_text) {
         Ok(value) => value,
         Err(error) => {
@@ -1021,6 +1030,57 @@ mod tests {
         assert_eq!(diagnostic.file, "app.json");
         assert!(diagnostic.line > 1);
         assert!(diagnostic.end_column > diagnostic.column);
+    }
+
+    #[test]
+    fn native_build_accepts_an_app_json_with_a_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            concat!(
+                "\u{feff}",
+                r#"{ "id":"aaaaaaaa-1111-2222-3333-444444444444", "name":"Bodies",
+                 "publisher":"P", "version":"1.0.0.0", "runtime":"14.0",
+                 "idRanges":[{"from":50100,"to":50149}] }"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Bodies.al"),
+            "codeunit 50100 Bodies { procedure NeedsText(): Text begin exit(7); end; procedure TakesOne(Value: Integer) begin end; procedure Caller() begin TakesOne(); end; }",
+        )
+        .unwrap();
+
+        let result =
+            build_verified_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z").unwrap();
+        assert!(result.app.is_some(), "{:?}", result.diagnostics);
+        assert!(result
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "ALN0100"));
+    }
+
+    /// An `.al` file saved with a UTF-8 BOM, as Windows editors write it, builds
+    /// like the same file without one.
+    #[test]
+    fn native_build_accepts_an_al_file_with_a_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"aaaaaaaa-1111-2222-3333-444444444444","name":"App","publisher":"P",
+                "version":"1.0.0.0","runtime":"15.0","idRanges":[{"from":50100,"to":50199}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Good.al"),
+            "\u{feff}codeunit 50100 Good { procedure P() begin end; }",
+        )
+        .unwrap();
+
+        let result =
+            build_verified_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z").unwrap();
+        assert!(result.app.is_some(), "{:?}", result.diagnostics);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     }
 
     #[test]

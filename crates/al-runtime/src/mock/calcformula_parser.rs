@@ -48,6 +48,8 @@ pub struct CalcFormula {
     /// Optional field name (required for Sum, Average, Min, Max, Lookup).
     pub field_name: Option<String>,
     pub where_clause: Vec<WhereCondition>,
+    /// The formula starts with `-` (`-Sum(...)`).
+    pub negate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -347,6 +349,11 @@ pub fn parse(formula: &str) -> Result<CalcFormula, CalcParseError> {
         return Err(CalcParseError::Empty);
     }
 
+    // AL allows a minus before the formula type: `-Sum(...)`.
+    let (negate, trimmed) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, trimmed),
+    };
     let mut p = Parser::new(trimmed);
 
     let type_kw = p.read_keyword()?;
@@ -414,12 +421,56 @@ pub fn parse(formula: &str) -> Result<CalcFormula, CalcParseError> {
         table_name,
         field_name,
         where_clause,
+        negate,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AL allows a minus before the formula type, and alc compiles it for every
+    /// kind (checks-A5.md C7, C8).
+    #[test]
+    fn a_leading_minus_sets_negate() {
+        for text in [
+            r#"-Sum("Chk Flow Line".Amount where("Head Code" = field(Code)))"#,
+            r#"- sum("Chk Flow Line".Amount where("Head Code" = field(Code)))"#,
+        ] {
+            let f = parse(text).unwrap();
+            assert_eq!(f.formula_type, FormulaType::Sum, "{text}");
+            assert!(f.negate, "{text}");
+            assert_eq!(f.table_name, "Chk Flow Line");
+            assert_eq!(f.field_name.as_deref(), Some("Amount"));
+            assert_eq!(f.where_clause.len(), 1);
+        }
+        let e = parse(r#"-Exist("Chk Neg Line" where("Head Code" = field(Code)))"#).unwrap();
+        assert_eq!(e.formula_type, FormulaType::Exist);
+        assert!(e.negate);
+        assert!(!parse(r#"Sum("Sales Line".Amount)"#).unwrap().negate);
+    }
+
+    /// The list al-insight's `parse_calc_formula` test reads too.
+    #[test]
+    fn the_shared_formula_list_parses_as_listed() {
+        let list = include_str!("../../tests/fixtures/calc_formulas.txt");
+        let mut checked = 0;
+        for line in list
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let (expect, formula) = line
+                .split_once('\t')
+                .expect("accept or reject, a tab, a formula");
+            match expect {
+                "accept" => assert!(parse(formula).is_ok(), "{formula}: {:?}", parse(formula)),
+                "reject" => assert!(parse(formula).is_err(), "{formula}"),
+                other => panic!("unknown expectation {other}"),
+            }
+            checked += 1;
+        }
+        assert!(checked >= 10);
+    }
 
     #[test]
     fn test_sum_simple() {

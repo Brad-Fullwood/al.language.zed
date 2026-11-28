@@ -55,10 +55,10 @@ pub(super) fn eval_unary(
         ("-", Value::Decimal(n)) => Eval::Normal(Value::Decimal(-n)),
         ("-", Value::Option { ordinal, .. }) => checked_int(ordinal.checked_neg(), false),
         ("not", Value::Boolean(b)) => Eval::Normal(Value::Boolean(!b)),
-        (op, v) => Eval::Error(error_info(format!(
-            "unary operator `{op}` not supported on {}",
+        (op, v) => crate::interpreter::unsupported_error(format!(
+            "the unary operator `{op}` on {}",
             v.type_name()
-        ))),
+        )),
     }
 }
 
@@ -347,9 +347,9 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
                 "+" => checked_decimal(a.checked_add(b)),
                 "-" => checked_decimal(a.checked_sub(b)),
                 "*" => checked_decimal(a.checked_mul(b)),
-                "div" | "mod" => Eval::Error(error_info(format!(
-                    "binary operator `{op}` is integer-only (not supported on Decimal)"
-                ))),
+                "div" | "mod" => crate::interpreter::unsupported_error(format!(
+                    "the binary operator `{op}` on Decimal, it is integer-only"
+                )),
                 _ => unreachable!("op pre-filtered by apply_binary"),
             }
         }
@@ -424,11 +424,11 @@ pub(crate) fn apply_binary(operator: &str, left: Value, right: Value) -> Eval {
             Eval::Normal(Value::Boolean(false))
         }
 
-        (op, a, b) => Eval::Error(error_info(format!(
-            "binary operator `{op}` not supported on ({}, {})",
+        (op, a, b) => crate::interpreter::unsupported_error(format!(
+            "the binary operator `{op}` on ({}, {})",
             a.type_name(),
             b.type_name()
-        ))),
+        )),
     }
 }
 

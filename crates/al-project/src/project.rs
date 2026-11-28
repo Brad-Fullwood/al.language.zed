@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DiscoveryError;
-use al_types::regular_file::{open_regular_file, read_text_up_to};
+use al_types::regular_file::{open_regular_file, read_text_up_to, MAX_APP_JSON_BYTES};
 
 #[derive(Debug, Clone)]
 pub struct AlProject {
@@ -400,13 +400,6 @@ pub fn find_project(start: &Path) -> Result<AlProject, DiscoveryError> {
         searched: searched_str,
     })
 }
-
-/// Maximum bytes accepted for an `app.json`. The largest legitimate manifest
-/// we've observed across hundreds of AL projects is ~20 KB (heavy
-/// `dependencies` + `idRanges` arrays). 1 MiB is two orders of magnitude past
-/// that, more than enough headroom for any real project while still refusing
-/// pathological inputs that would OOM the daemon on `read_to_string`.
-const MAX_APP_JSON_BYTES: u64 = 1_048_576;
 
 /// Load the exact `app.json` in `project_root` with the same size and schema
 /// validation used by workspace discovery.

@@ -17,10 +17,9 @@ use crate::interpreter::eval_error;
 use crate::interpreter::indexing;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::{RecordValue, Value};
-use crate::mock::calcformula_parser::CalcFormula;
 use crate::mock::record::{FieldNo, MockRecord, RecordView};
 
-use super::table_meta::{load_table_meta, TableMeta};
+use super::table_meta::{load_table_meta, FlowDef, TableMeta};
 
 /// A live record-table backing store: the `MockRecord` data plus the
 /// field-name→number map recovered from the workspace table definition.
@@ -29,10 +28,10 @@ pub struct RecordStore {
     pub record: MockRecord,
     /// Lowercased field name → field number, from the table's `fields` section.
     field_by_name: HashMap<String, FieldNo>,
-    /// FlowField field number → its parsed `CalcFormula`. Only fields with a
-    /// `FieldClass = FlowField` *and* a parseable formula appear here; reads and
-    /// `CalcFields` of these are computed from the referenced table's store.
-    pub(super) flowfields: HashMap<FieldNo, CalcFormula>,
+    /// FlowField field number → its parsed `CalcFormula`, or why the local
+    /// parser refused it. Every field with `FieldClass = FlowField` appears
+    /// here. `CalcFields` of these is computed from the referenced table's store.
+    pub(super) flowfields: HashMap<FieldNo, FlowDef>,
     /// Field number → the typed default value of the declared field type
     /// (`0` / `''` / `false` / `0D` …). Reads of never-assigned fields return
     /// this default (BC zero-initialises every field); fields with types the

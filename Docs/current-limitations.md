@@ -54,6 +54,14 @@ live in [ROADMAP.md](../ROADMAP.md).
   entry/natural-exit paths, and condition-level MC/DC for compound
   IF/WHILE/REPEAT decisions. MC/DC vectors come from the original evaluation,
   so coverage does not repeat calls or alter runtime semantics.
+- A Text field in a key sorts and range filters in exact character order (`A B Z a b é`).
+  Business Central compares letters first, then accent, then case (`a A b B é Z`, and
+  `e..f` holds `E` and `é` but not `F`). Code keys sort as on BC (`1 10 2 A1 A10 A2`).
+- AL the local runtime does not implement fails the test with a message that starts
+  `Not supported by the local runtime:`. These gaps still give an ordinary error, which
+  `asserterror` catches: an unsupported JSON path, `CalcDate` with an unsupported period, a
+  TableRelation check on a table the runtime cannot load, a Dictionary lookup with a key type the
+  runtime does not support, and a call to a procedure the workspace does not declare.
 - `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay` needs the same client and returns the same
   error. `validate` and `diff` work offline.
 

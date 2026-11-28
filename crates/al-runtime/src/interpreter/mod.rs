@@ -37,6 +37,22 @@ pub(crate) fn error_info(message: impl Into<String>) -> ErrorInfo {
     }
 }
 
+/// An error for AL the local runtime does not implement. `construct` names it.
+/// The error type lets it pass through `asserterror`, and the message starts with
+/// [`value::UNSUPPORTED_PREFIX`].
+pub(crate) fn unsupported_info(construct: impl AsRef<str>) -> ErrorInfo {
+    ErrorInfo {
+        message: format!("{}{}", value::UNSUPPORTED_PREFIX, construct.as_ref()),
+        error_type: Some(value::ERROR_TYPE_UNSUPPORTED.to_string()),
+        source: None,
+    }
+}
+
+/// [`unsupported_info`] wrapped as an `Eval`.
+pub(crate) fn unsupported_error(construct: impl AsRef<str>) -> Eval {
+    Eval::Error(unsupported_info(construct))
+}
+
 /// [`error_info`] wrapped as the `Eval` an evaluation step returns.
 pub(crate) fn eval_error(message: impl Into<String>) -> Eval {
     Eval::Error(error_info(message))

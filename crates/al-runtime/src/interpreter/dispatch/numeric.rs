@@ -157,7 +157,7 @@ pub(super) fn builtin_arraylen(args: &[Value]) -> Eval {
             }
         }
         [Value::Array(_), _] => {
-            eval_error("ArrayLen of a dimension other than 1 is not supported locally")
+            crate::interpreter::unsupported_error("ArrayLen of a dimension other than 1")
         }
         _ => eval_error("ArrayLen expects an array"),
     }

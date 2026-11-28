@@ -2743,3 +2743,59 @@ end;
         uses_global.reasons
     );
 }
+
+/// The local runtime does not calculate FlowFields on Find and Next, so a test
+/// that calls SetAutoCalcFields runs on Business Central. The rule rests on
+/// `supports_record_method` leaving the method out.
+#[test]
+fn set_auto_calc_fields_routes_to_live_bc() {
+    let workspace = Workspace::new();
+    workspace.file_index.add_file(
+        std::path::PathBuf::from("/tmp/AutoHead.Table.al"),
+        r#"table 50990 "Auto Head"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+        field(2; Balance; Decimal) { FieldClass = FlowField; CalcFormula = count("Auto Head"); }
+    }
+    keys
+    {
+        key(PK; Code) { }
+    }
+}"#
+        .to_string(),
+    );
+    workspace.file_index.add_file(
+        std::path::PathBuf::from("/tmp/AutoTest.Codeunit.al"),
+        r#"codeunit 50991 "Auto Test"
+{
+Subtype = Test;
+[Test]
+procedure AutoCalc()
+var R: Record "Auto Head";
+begin
+    R.SetAutoCalcFields(Balance);
+    R.FindFirst();
+end;
+}"#
+        .to_string(),
+    );
+    let results = classify_all(&workspace).unwrap();
+    let result = results
+        .iter()
+        .find(|result| result.method_name == "AutoCalc")
+        .expect("AutoCalc is classified");
+    assert_eq!(
+        result.decision,
+        RoutingDecision::LiveBc,
+        "{:?}",
+        result.reasons
+    );
+    assert!(
+        result.reasons.iter().any(|reason| reason.message
+            == "calls unsupported Record.SetAutoCalcFields (requires BC semantics)"),
+        "{:?}",
+        result.reasons
+    );
+}

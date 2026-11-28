@@ -5,6 +5,11 @@
 
 use std::path::Path;
 
+/// The largest `app.json` a read accepts. The largest manifest seen in real
+/// projects is about 20 KB, so 1 MiB leaves room for any project and still
+/// refuses an input that would fill memory.
+pub const MAX_APP_JSON_BYTES: u64 = 1_048_576;
+
 // Windows tools write a UTF-8 BOM, which serde_json rejects.
 pub fn strip_utf8_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)

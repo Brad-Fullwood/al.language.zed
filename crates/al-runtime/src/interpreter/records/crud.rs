@@ -25,7 +25,7 @@ use super::relations::{RelationIndex, RenameCascade};
 use super::store::{ensure_store, records_disabled_error, records_enabled, RecordStore, TableRef};
 use super::validate::{
     dispatch_calcfields, dispatch_calcsums, dispatch_modifyall, dispatch_testfield,
-    dispatch_validate,
+    dispatch_validate, refresh_flow_filter_values,
 };
 
 /// True if `method` is a record API method implemented by the local runtime.
@@ -90,6 +90,27 @@ pub(crate) fn dispatch_record_method(
     let nodes: Vec<Node> = args_node.map(arg_expr_nodes).unwrap_or_default();
     let lower = method.to_ascii_lowercase();
 
+    // A filter on a FlowField tests the value calculated per row, so the
+    // methods that read the filters get those values first.
+    const READS_FILTERS: [&str; 11] = [
+        "findfirst",
+        "findlast",
+        "findset",
+        "find",
+        "next",
+        "count",
+        "countapprox",
+        "isempty",
+        "deleteall",
+        "modifyall",
+        "calcsums",
+    ];
+    if READS_FILTERS.contains(&lower.as_str()) {
+        if let Err(error) = refresh_flow_filter_values(ctx, table, handle) {
+            return error;
+        }
+    }
+
     // CalcFields takes field-name args (not value expressions): evaluate each
     // named FlowField's CalcFormula and write the result into the buffer so a
     // subsequent plain read sees it. Handled before the value-eval loop so the
@@ -126,7 +147,7 @@ pub(crate) fn dispatch_record_method(
         }
         let key = match ensure_store(ctx, table) {
             Ok(key) => key,
-            Err(error) => return eval_error(error),
+            Err(error) => return crate::interpreter::unsupported_error(error),
         };
         let store = ctx.records.get_mut(&key).expect("store just ensured");
         let mut field_nos = Vec::with_capacity(nodes.len());
@@ -197,7 +218,7 @@ pub(crate) fn dispatch_record_method(
     let operate = |ctx: &mut DispatchCtx| {
         let key = match ensure_store(ctx, table) {
             Ok(k) => k,
-            Err(e) => return eval_error(e),
+            Err(e) => return crate::interpreter::unsupported_error(e),
         };
 
         // Resolve the field-name argument for field-reference methods.
@@ -399,7 +420,7 @@ pub(super) fn write_all(
         || (run_trigger && declares(ctx, &table.name, TableCode::Trigger(write.trigger())));
     let key = match ensure_store(ctx, table) {
         Ok(key) => key,
-        Err(error) => return eval_error(error),
+        Err(error) => return crate::interpreter::unsupported_error(error),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let mut view = store.take_view(handle);
@@ -502,7 +523,7 @@ fn dispatch_rename(
 
     let key = match ensure_store(ctx, table) {
         Ok(key) => key,
-        Err(error) => return eval_error(error),
+        Err(error) => return crate::interpreter::unsupported_error(error),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     if values.len() != store.record.primary_key_len() {
@@ -593,7 +614,7 @@ fn dispatch_rename(
 
     let key = match ensure_store(ctx, table) {
         Ok(key) => key,
-        Err(error) => return eval_error(error),
+        Err(error) => return crate::interpreter::unsupported_error(error),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let mut view = store.take_view(handle);
@@ -773,7 +794,7 @@ fn run_record_method(
     let mutation_result = |method: &str, result: Result<(), RecordError>| match result {
         Ok(()) => Eval::Normal(Value::Boolean(true)),
         Err(error @ RecordError::TriggerExecutionUnsupported(_)) => {
-            eval_error(format!("{method}: {error}"))
+            crate::interpreter::unsupported_error(format!("{method}: {error}"))
         }
         Err(error) if stmt_position => eval_error(format!("{method}: {error}")),
         Err(_) => Eval::Normal(Value::Boolean(false)),
@@ -982,7 +1003,7 @@ fn run_record_method(
             }
             Eval::Normal(Value::Boolean(store.record.is_empty_in(view)))
         }
-        other => eval_error(format!("unsupported record method: {other}")),
+        other => crate::interpreter::unsupported_error(format!("the record method {other}")),
     }
 }
 

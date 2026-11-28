@@ -157,13 +157,17 @@ copies the rows it holds.
 Supported behavior:
 
 - Workspace table metadata supplies field numbers, field types, and primary keys. Fields never
-  assigned read back as their typed zero value (0 / '' / false / 0D) and match zero filters.
+  assigned read back as their typed zero value (0 / '' / false / 0D), match zero filters and sort
+  as that zero, so a row after `Init` sorts with the rows that hold zero.
 - Init/Get/Insert/Modify/Delete (`Get` with fewer values than key fields, or none, fills the
   rest with their defaults, as BC does), field reads/writes, Find/FindSet/FindFirst/FindLast/Next,
   `Find` with no argument as `Find('=')`, and a `Find` string of `=`, `>` and `<` tried in the order
   written, where `>` and `<` are the next and previous record in the current sort order, with BC
   statement/expression semantics (a statement-position `Get`/`Find*` miss raises, `if Rec.Get`
   yields false, and `if Rec.Insert() then` takes the false branch on a duplicate key).
+- `Next` steps from the buffer. After `Get` it moves from the row `Get` loaded, in the current key
+  and under the current filters, also when that row is outside the filters. After a Find it steps
+  over rows deleted since, and a `Next` that cannot move returns 0 and leaves the buffer as it was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
   `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
   precedence.
@@ -185,8 +189,13 @@ Supported behavior:
   on that view. A value assigned in code reads back until the next read of the record. Insert and
   Modify keep it in the buffer and do not store it. Init, Get, Find and Next clear the calculation
   and the assigned value. A temporary record differs, as in BC: Insert sets each FlowField to zero
-  and stores zero, Modify stores the assigned value, and later reads return the stored value.
-  SetAutoCalcFields has no local support and selects LiveBc.
+  and stores zero, Modify stores the assigned or calculated value, and later reads return the
+  stored value. A filter on a FlowField tests the value calculated for each row, with `FIELD()`
+  read from that row, and ignores any stored value. A leading minus (`-Sum(...)`) negates Sum,
+  Average, Min and Max, inverts Exist and has no effect on Lookup, as in BC. `-Count`, `Linked`
+  and a formula the local parser does not read raise the unsupported error described below when
+  calculated or filtered, and the rest of the table still works. SetAutoCalcFields has no local
+  support and selects LiveBc.
 - Rename (the full new primary key, written with the rest of the buffer), TestField (empty, or a
   given value), IsTemporary. As in BC, a rename updates every field whose plain TableRelation names
   the renamed table's single-field key. A test that renames a table named by a conditional or
@@ -338,8 +347,11 @@ tests from blocked server tests.
   than the debug server's session-local breakpoint IDs. Validation and file-to-file diff remain
   BC-free.
 
-Routing to live BC is by design: the native runner does not guess platform behavior it cannot
-reproduce exactly.
+Routing to live BC is by design for platform behavior the native runner does not implement. AL that
+routes locally but reaches a construct the interpreter lacks fails the test with a message that
+starts `Not supported by the local runtime:` and names the construct. `asserterror` does not catch
+that error, so a test that expects an error does not pass on a gap. The differences from BC that
+remain in local runs are listed in [current limitations](../current-limitations.md#native-test-runtime).
 
 `make live-bc-contracts` checks publish and the DAP control loop against a tenant and environment you supply.
 Its test-run and snapshot steps cannot pass until the TestRunnerHub client exists, because they start the test through
