@@ -185,11 +185,24 @@ test_hygiene_fixtures() {
     expect_in stderr "Cargo.lock zed-al version" "hygiene fixture: refusal names the Cargo.lock check"
 }
 
-# Writes one fake workflow run to a JSON file in the shape gh run list --json prints.
-# rows_json <file> <head sha> <event> <head branch> <status> <conclusion>
+# Writes fake workflow runs to a JSON file in the shape gh run list --json prints.
+# rows_json <file> <head sha> <event> <head branch> <status> <conclusion> [<status> <conclusion>]...
+# Each status and conclusion pair after the first is one more run (databaseId 102, 103, ...)
+# of the same sha, event and branch, listed after the first.
 rows_json() {
-    printf '[{"databaseId":101,"status":"%s","conclusion":"%s","url":"https://example.invalid/runs/101","headSha":"%s","headBranch":"%s","event":"%s"}]\n' \
-        "$5" "$6" "$2" "$4" "$3" > "$1"
+    local file="$1" sha="$2" event="$3" branch="$4" id=101 sep=""
+    shift 4
+    {
+        printf '['
+        while [ "$#" -ge 2 ]; do
+            printf '%s{"databaseId":%s,"status":"%s","conclusion":"%s","url":"https://example.invalid/runs/%s","headSha":"%s","headBranch":"%s","event":"%s"}' \
+                "${sep}" "${id}" "$1" "$2" "${id}" "${sha}" "${branch}" "${event}"
+            sep=","
+            id=$((id + 1))
+            shift 2
+        done
+        printf ']\n'
+    } > "${file}"
 }
 
 # Runs require-ci-success.sh in the fixture repo with the stub gh. The rows come from the JSON file given first.
@@ -238,6 +251,28 @@ STUB
     run_require_ci "$t/rows-push-dev.json"
     expect_exit 0 "require ci: completed success push run on dev passes"
     expect_in stdout "CI succeeded for" "require ci: success line names the run"
+
+    rows_json "$t/rows-failed.json" "${head_dev}" push dev completed failure
+    run_require_ci "$t/rows-failed.json"
+    expect_nonzero "require ci: a failed push run on dev is refused"
+    expect_in stderr "none succeeded" "require ci: failed run refusal says none succeeded"
+    expect_in stderr "https://example.invalid/runs/101" "require ci: failed run refusal names the run"
+
+    # CI_TIMEOUT_SECONDS is 0, so a run that is still going ends in the timeout at once.
+    rows_json "$t/rows-in-progress.json" "${head_dev}" push dev in_progress ""
+    run_require_ci "$t/rows-in-progress.json"
+    expect_nonzero "require ci: a run in progress past the timeout is refused"
+    expect_in stderr "timed out waiting" "require ci: a run in progress is waited for, not refused at once"
+
+    rows_json "$t/rows-pending.json" "${head_dev}" push dev pending ""
+    run_require_ci "$t/rows-pending.json"
+    expect_nonzero "require ci: a pending run past the timeout is refused"
+    expect_in stderr "timed out waiting" "require ci: a pending run is waited for, not refused at once"
+
+    rows_json "$t/rows-rerun.json" "${head_dev}" push dev completed failure completed success
+    run_require_ci "$t/rows-rerun.json"
+    expect_exit 0 "require ci: a failed attempt plus a successful rerun of the same commit passes"
+    expect_in stdout "runs/102" "require ci: the pass names the successful rerun"
 
     rows_json "$t/rows-push-feature.json" "${head_dev}" push feature/x completed success
     run_require_ci "$t/rows-push-feature.json"
