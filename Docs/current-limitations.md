@@ -65,8 +65,9 @@ live in [ROADMAP.md](../ROADMAP.md).
   family. Deployment against a specific BC service tier is a live-environment
   integration profile. `make live-bc-contracts` is that strict profile:
   absent tenant/environment/version/token inputs report `UNAVAILABLE` with exit
-  2, while the repository-owned fixture must pass completed publish/install,
-  the live DAP control loop. The `liveBc`-routed test and snapshot
+  2, while the repository fixture must pass publish and the live DAP control
+  loop (attach, breakpoint verification, stack, evaluation, step, continue and
+  disconnect). The `liveBc`-routed test and snapshot
   capture/replay steps wait for the TestRunnerHub client. A complete caller-supplied project contract remains available
   for app-specific validation.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
