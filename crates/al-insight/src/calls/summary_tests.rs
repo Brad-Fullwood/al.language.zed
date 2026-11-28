@@ -337,3 +337,42 @@ fn the_builder_fingerprint_hashes_the_fixture_summary() {
     }
     assert_eq!(summary_builder_fingerprint(), hash);
 }
+
+/// A graph on a shared node table, once fully resolved, holds the same nodes
+/// and the same edges in the same order as a graph with its own copy.
+#[test]
+fn a_graph_on_a_shared_node_table_resolves_like_a_fresh_one() {
+    let sources = fixture_sources();
+    let symbols = fixture_symbols(&sources);
+    let trees = build_from_trees(&sources, &symbols);
+    let index = FileIndex::new();
+    for (path, text) in &sources {
+        index.add_file(path.clone(), text.clone());
+    }
+    let mut shared = trees.eager.with_shared_nodes(&trees.insight);
+    resolve_all_workspace_call_edges(&index, &symbols, &trees.insight, &mut shared).unwrap();
+
+    let ordered = |graph: &CallGraph| {
+        let mut ids: Vec<NodeId> = graph.node_ids().collect();
+        ids.sort_by_key(|id| id.0);
+        ids.into_iter()
+            .map(|id| {
+                let ends = |edges: &[crate::index::CallEdge]| {
+                    edges
+                        .iter()
+                        .map(|edge| format!("{}>{}:{:?}", edge.from.0, edge.to.0, edge.kind))
+                        .collect::<Vec<_>>()
+                };
+                format!(
+                    "{:?} {:?} out {:?} in {:?}",
+                    graph.node_info(id).map(|info| (&info.object, &info.name)),
+                    graph.resolution_state(id),
+                    ends(graph.callees_of(id)),
+                    ends(graph.callers_of(id)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(trees.complete.edge_count() > 0);
+    assert_eq!(ordered(&shared), ordered(&trees.complete));
+}

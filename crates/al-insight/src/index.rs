@@ -21,6 +21,7 @@
 //! case but is fast in practice because the graph is sparse.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use petgraph::graph::NodeIndex;
 use serde::Serialize;
@@ -118,7 +119,8 @@ pub struct CallGraph {
     outgoing: HashMap<NodeId, Vec<CallEdge>>,
     /// Reverse adjacency list (same edges, indexed by target).
     incoming: HashMap<NodeId, Vec<CallEdge>>,
-    nodes: HashMap<NodeId, NodeInfo>,
+    /// Shared by a graph made with [`CallGraph::with_shared_nodes`].
+    nodes: Arc<HashMap<NodeId, NodeInfo>>,
     resolution: HashMap<NodeId, EdgeResolutionState>,
 }
 
@@ -177,13 +179,31 @@ impl CallGraph {
     /// not store them (they require source-level parsing).  Call
     /// [`CallGraph::add_direct_call`] after parsing.
     pub fn build_from_insight(graph: &InsightGraph) -> Self {
-        let mut cg = CallGraph::new();
+        let nodes = graph
+            .graph
+            .node_indices()
+            .map(|idx| {
+                let id = NodeId::from(idx);
+                (id, node_info(id, &graph.graph[idx]))
+            })
+            .collect();
+        Self::with_nodes(Arc::new(nodes), graph)
+    }
 
-        for idx in graph.graph.node_indices() {
-            let id = NodeId::from(idx);
-            let info = node_info(id, &graph.graph[idx]);
-            cg.nodes.insert(id, info);
-        }
+    /// The graph [`build_from_insight`](Self::build_from_insight) returns for
+    /// `graph`, holding this graph's node table instead of a new copy. This
+    /// graph must have been built from `graph`. Call edges added to this graph
+    /// are not copied.
+    pub fn with_shared_nodes(&self, graph: &InsightGraph) -> Self {
+        debug_assert_eq!(self.nodes.len(), graph.graph.node_count());
+        Self::with_nodes(Arc::clone(&self.nodes), graph)
+    }
+
+    fn with_nodes(nodes: Arc<HashMap<NodeId, NodeInfo>>, graph: &InsightGraph) -> Self {
+        let mut cg = CallGraph {
+            nodes,
+            ..CallGraph::default()
+        };
 
         for edge_ref in graph.graph.edge_references() {
             use petgraph::visit::EdgeRef;
@@ -325,7 +345,7 @@ impl CallGraph {
     }
 
     pub fn register_node(&mut self, id: NodeId, info: NodeInfo) {
-        self.nodes.insert(id, info);
+        Arc::make_mut(&mut self.nodes).insert(id, info);
     }
 
     pub fn resolution_state(&self, node: NodeId) -> EdgeResolutionState {
