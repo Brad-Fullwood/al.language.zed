@@ -9,7 +9,6 @@
 //! The store is separate from `~/.local/state/bc-snapshot`, which belongs to
 //! the Python `bc-snapshot` tool.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -154,33 +153,14 @@ impl SessionStore {
 
     /// Write the record, replacing an earlier one for the same context.
     ///
-    /// The bytes go to a new temporary file (created exclusively, so an entry
-    /// planted at that name is refused) that is then renamed over the target.
-    /// A rename replaces a link at the target instead of following it.
+    /// The write goes through `output_file::write_no_follow_blocking`. Each
+    /// save uses its own temporary name, and the rename replaces a link at the
+    /// target instead of following it.
     pub fn save(&self, record: &SessionRecord) -> std::io::Result<PathBuf> {
         let target = self.path_for(&record.debugging_context)?;
         create_private_dir(&self.dir)?;
         let json = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-        let tmp = self.dir.join(format!(
-            ".{}.{}.tmp",
-            record.debugging_context.to_ascii_lowercase(),
-            std::process::id()
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let result = options.open(&tmp).and_then(|mut file| {
-            file.write_all(&json)?;
-            file.sync_all()
-        });
-        if let Err(error) = result.and_then(|()| std::fs::rename(&tmp, &target)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error);
-        }
+        crate::output_file::write_no_follow_blocking(&target, &json)?;
         Ok(target)
     }
 
@@ -394,5 +374,35 @@ mod tests {
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].debugging_context, CTX_A);
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_record_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SessionStore::at(dir.path()));
+        let rec = record(CTX_A, 10);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let store = std::sync::Arc::clone(&store);
+                let rec = rec.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        store.save(&rec).expect("save");
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(store.load(CTX_A).unwrap().is_some());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".tmp")),
+            "{names:?}"
+        );
     }
 }
