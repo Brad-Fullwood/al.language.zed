@@ -317,7 +317,41 @@ test_release_notes() {
     expect_in stderr "tree-sitter-al submodule directory is missing" "release notes: the run reaches the submodule check"
 }
 
+# Stock macOS /bin/bash is 3.2, and make release-dryrun and the plugin hooks run there.
+test_bash32_portability() {
+    local fx="$t/hyg-bash32" f hits
+    # Behaviour: the hygiene script with the bash 4 array builtins disabled, as on bash 3.2.
+    make_hygiene_fixture "${fx}"
+    printf 'enable -n mapfile readarray\n' > "$t/no-mapfile.bash"
+    run_cmd env BASH_ENV="$t/no-mapfile.bash" bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_in stdout "example schema URLs use" "bash 3.2: hygiene schema check runs without mapfile"
+    expect_in stderr "tree-sitter-al submodule directory is missing" "bash 3.2: hygiene without mapfile reaches the submodule check"
+
+    # A guard on the source text: bash 4 features, and a heredoc inside "$(...)", which bash 3.2
+    # fails to parse when the heredoc body holds an apostrophe. The words are split so this
+    # function does not match itself.
+    hits=""
+    for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
+        hits+="$(grep -nE '^[^#]*((^|[;&|(])[[:space:]]*('map'file|'read'array)\b|declare -A|local -A|\$\{[A-Za-z_][A-Za-z_0-9]*(,,|\^\^)|&[>]>|\b'co'proc\b)' "${f}" | sed "s|^|${f#"${REPO}"/}:|" || true)"
+        hits+="$(awk -v f="${f#"${REPO}"/}" '
+            prev ~ /\$\([[:space:]]*$/ && /<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            /\$\([^)]*<<-?[[:space:]]*["'"'"']?[A-Za-z_]/ { print f ":" NR ": heredoc inside $(" }
+            { prev = $0 }' "${f}")"
+    done
+    [ -z "${hits}" ] || fail "bash 3.2: scripts use features stock macOS bash lacks: ${hits}"
+    pass "bash 3.2: no bash 4 features or heredoc inside \$( in scripts and plugin scripts"
+
+    # BASH32=/path/to/bash-3.2 also parses every script with that shell.
+    if [ -n "${BASH32:-}" ]; then
+        for f in "${REPO}"/scripts/*.sh "${REPO}"/plugin/scripts/*.sh "${REPO}"/plugin/tests/*.sh "${REPO}"/plugin/evals/*.sh; do
+            "${BASH32}" -n "${f}" || fail "bash 3.2: ${f} does not parse under ${BASH32}"
+        done
+        pass "bash 3.2: every script parses under ${BASH32}"
+    fi
+}
+
 main() {
+    test_bash32_portability
     test_grammar_ancestry
     test_glibc_floor
     test_hygiene_fixtures

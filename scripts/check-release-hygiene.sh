@@ -239,7 +239,10 @@ check_example_schema_tag() {
     [ -f "${file}" ] || fail "missing ${file}"
 
     local hits=() hit line_no bad=0
-    mapfile -t hits < <(grep -nE "${re}" "${file}" || true)
+    # A read loop, because stock macOS /bin/bash 3.2 has no `mapfile`.
+    while IFS= read -r hit; do
+        hits+=("${hit}")
+    done < <(grep -nE "${re}" "${file}" || true)
     if [ "${#hits[@]}" -eq 0 ]; then
         warn "no schema URLs in ${file}; nothing to check"
         return 0
