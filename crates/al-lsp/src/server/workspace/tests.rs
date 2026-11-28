@@ -121,7 +121,7 @@ fn comments_and_trailing_commas_together() {
 fn deep_merge_preserves_base_keys() {
     let base = json!({"a": 1, "b": 2});
     let overrides = json!({"c": 3});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"], 1);
     assert_eq!(merged["b"], 2);
     assert_eq!(merged["c"], 3);
@@ -131,25 +131,25 @@ fn deep_merge_preserves_base_keys() {
 fn deep_merge_recurses_objects() {
     let base = json!({"lsp": {"other": {"enabled": true}}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["other"]["enabled"], true);
     assert!(merged["lsp"]["al-lsp"].is_object());
 }
 
 #[test]
-fn deep_merge_replaces_non_objects() {
+fn fill_missing_keeps_user_non_objects() {
     let base = json!({"theme": "dark"});
     let overrides = json!({"theme": "light"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["theme"], "light");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["theme"], "dark");
 }
 
 #[test]
-fn deep_merge_replaces_arrays() {
+fn fill_missing_keeps_user_arrays() {
     let base = json!({"items": [1, 2]});
     let overrides = json!({"items": [3, 4, 5]});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["items"], json!([3, 4, 5]));
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["items"], json!([1, 2]));
 }
 
 #[test]
@@ -685,30 +685,29 @@ fn malformed_json_after_stripping_returns_err() {
 }
 
 #[test]
-fn deep_merge_override_object_replaces_base_scalar() {
-    // base has a scalar where the override has an object: the object wins
-    // (the `(_, override_val)` arm), not a merge attempt.
+fn fill_missing_keeps_base_scalar_over_object() {
+    // base has a scalar where the override has an object: the base scalar stays.
     let base = json!({"al-lsp": "scalar"});
     let overrides = json!({"al-lsp": {"settings": {"x": 1}}});
-    let merged = deep_merge(&base, &overrides);
-    assert!(merged["al-lsp"].is_object());
-    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["al-lsp"], "scalar");
 }
 
 #[test]
-fn deep_merge_override_scalar_replaces_base_object() {
-    // Inverse: base has an object, override has a scalar — scalar replaces.
+fn fill_missing_keeps_base_object_over_scalar() {
+    // Inverse: base has an object, override has a scalar. The base object stays.
     let base = json!({"al-lsp": {"settings": {"x": 1}}});
     let overrides = json!({"al-lsp": "scalar"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["al-lsp"], "scalar");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert!(merged["al-lsp"].is_object());
+    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
 }
 
 #[test]
 fn deep_merge_recurses_three_levels_deep() {
     let base = json!({"a": {"b": {"keep": 1}}});
     let overrides = json!({"a": {"b": {"add": 2}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"]["b"]["keep"], 1);
     assert_eq!(merged["a"]["b"]["add"], 2);
 }
@@ -1179,18 +1178,23 @@ fn line_comment_at_eof_without_newline_is_stripped() {
 
 #[test]
 fn deep_merge_inserts_override_key_absent_in_base() {
-    // The `None => override_val.clone()` arm: a nested object key present in
-    // the override but absent in the base is inserted wholesale.
+    // A nested object key present in the override but absent in the base is
+    // inserted wholesale.
     let base = json!({"lsp": {"existing": 1}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {"x": 5}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["al-lsp"]["settings"]["x"], 5);
     assert_eq!(merged["lsp"]["existing"], 1);
 }
 
 #[test]
 fn deep_merge_into_empty_base_yields_overrides() {
-    let merged = deep_merge(&json!({}), &recommended_al_settings());
+    let merged = fill_missing(
+        &json!({}),
+        &recommended_al_settings(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
     assert!(merged["lsp"]["al-lsp"]["settings"].is_object());
     assert_eq!(merged["languages"]["AL"]["language_servers"][0], "al-lsp");
 }

@@ -56,7 +56,7 @@ receive the `source` actions (*AL: Format File*, *AL: Lint File*).
 | `al.getStatus` | health snapshot JSON |
 | `al.reindex` | re-run workspace init in background |
 | `al.compile` | build with `alc` when the toolchain is found, else the verified native emitter with structured diagnostics (`al.useOfficialCompiler` forces either) |
-| `al.applyRecommendedSettings` | apply recommended Zed AL workspace settings |
+| `al.applyRecommendedSettings` | add the recommended AL settings missing from Zed's `settings.json`, keep values already set, and keep a `.bak` copy |
 | `al.findReferences` | references of the symbol at a position. Argument: one object `{ "uri": "file:///...", "position": {"line": 0, "character": 0} }`. Returns `Location[]` |
 | `al.showSubscribers` | go to the subscribers of the event publisher at a position. Argument: `{ uri, position }` as for `al.findReferences`. Errors when the position is not on an event publisher |
 | `al.showEventSource` | go to the publisher of the `[EventSubscriber]` at a position. Argument: `{ uri, position }` |

@@ -142,7 +142,7 @@ Zed's `settings.json` already holds `lsp.al-lsp` and a `languages.AL.language_se
 `al-lsp`. Any answer, including a dismissed notification, writes the sentinel, so the prompt appears once per
 machine. Delete the file to see it again. A request that fails to reach the client leaves no sentinel.
 
-Yes deep merges these values into Zed's `settings.json` (the command `al.applyRecommendedSettings` does the same):
+Yes adds those of these values that Zed's `settings.json` does not set yet (the command `al.applyRecommendedSettings` does the same). A value the user has set stays, and the message names the keys added and the keys kept:
 
 - `lsp.al-lsp.settings`: `al.enableCodeAnalysis` true, `al.backgroundCodeAnalysis` true,
   `al.diagnosticsScope` `project`, `al.diagnosticsTrigger` `continuous`, `al.codeAnalyzers`
@@ -152,10 +152,11 @@ Yes deep merges these values into Zed's `settings.json` (the command `al.applyRe
   `debuggers` `["al"]`, `language_servers` `["al-lsp"]`, `semantic_tokens` `combined`, `colorize_brackets`
   true, `inlay_hints.enabled` true.
 
-The file is parsed with comments removed and written back with `serde_json::to_string_pretty`, so Yes drops
-every comment in the user's `settings.json`. Arrays in the recommended set replace the user's arrays
-(`language_servers`, `debuggers`, `al.codeAnalyzers`) and are not merged. Back up a commented
-`settings.json` before answering Yes. The editor end to end harness pre-creates the sentinel
+The one change to a value the user set is `languages.AL.language_servers`: a list without `al-lsp` gets
+`al-lsp` put first, and the user's other servers follow in their order. The file is parsed with comments
+removed and written back with `serde_json::to_string_pretty`, so the new file has no comments. The old file
+is copied byte for byte to `settings.json.bak` with the same file mode. A `settings.json` that is a symbolic
+link is written at its target, and the link stays. A file that does not parse is left as it is. The editor end to end harness pre-creates the sentinel
 (`drive.sh --no-settings-prompt`) so the prompt does not cover screenshots.
 
 ## Project-file schemas
