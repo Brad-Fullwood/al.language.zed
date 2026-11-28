@@ -19,7 +19,7 @@ jobs:
   release-preflight:
     name: Release hygiene
     runs-on: ubuntu-latest
-    timeout-minutes: 75 # the job took 9.3 min on 2026-10-18. It must outlast the 60 min CI wait (CI_TIMEOUT_SECONDS 3600)
+    timeout-minutes: 120 # the job took 9.3 min on 2026-10-18. It must outlast the 100 min CI wait (CI_TIMEOUT_SECONDS 6000)
     permissions:
       contents: read
       actions: read
@@ -44,7 +44,8 @@ jobs:
         run: ./scripts/check-release-hygiene.sh --tag "${GITHUB_REF_NAME}" --changed-since auto --require-ci
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_TIMEOUT_SECONDS: "3600"
+          # Longer than the longest ci.yml job limit (90 min, the macOS leg of ci).
+          CI_TIMEOUT_SECONDS: "6000"
           CI_POLL_SECONDS: "30"
 
   build-binaries:
@@ -132,18 +133,37 @@ jobs:
         if: matrix.cross
         run: dotnet build crates/al-semantic/bridge/AlBridge.csproj -c Release --nologo -o "$GITHUB_WORKSPACE/prebuilt-bridge"
 
+      # The build script runs inside the cross image, so it gets the commit from
+      # AL_BUILD_HASH instead of running git there. 12 characters, as the
+      # extension's own build stamp uses.
+      - name: Record the commit for the build identity (cross)
+        if: matrix.cross
+        shell: bash
+        run: echo "AL_BUILD_HASH=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
       - name: Build al-lsp binary (cross)
         if: matrix.cross
         env:
           AL_BRIDGE_PREBUILT: ${{ github.workspace }}/prebuilt-bridge
           # cross mounts the workspace at its host path, so the container sees
           # the prebuilt bridge at the same path as the host.
-          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge"
+          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge -e AL_BUILD_HASH"
         run: cross build -p al-lsp --bin al-lsp --release --features semantic --target ${{ matrix.target }} --locked
 
       - name: Build al-explorer binary (cross)
         if: matrix.cross
+        env:
+          CROSS_CONTAINER_OPTS: "-e AL_BUILD_HASH"
         run: cross build -p al-explorer --release --target ${{ matrix.target }} --locked
+
+      - name: Check the binaries carry the commit (cross)
+        if: matrix.cross
+        shell: bash
+        run: |
+          for bin in al-lsp al-explorer; do
+            grep -aqF "${AL_BUILD_HASH}" "target/${{ matrix.target }}/release/${bin}" \
+              || { echo "::error::${bin} does not carry commit ${AL_BUILD_HASH}"; exit 1; }
+          done
 
       # Keep binaries at the archive root for extension binary resolution.
       - name: Package artifacts (Unix)
