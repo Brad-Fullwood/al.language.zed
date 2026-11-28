@@ -65,11 +65,25 @@ fn is_safe_version(v: &str) -> bool {
 
 /// The one error for a release that cannot be used. Two routes fix it: install
 /// from the repository, or publish a release that matches this extension.
-fn release_unavailable_message(tag: &str, underlying: &str) -> String {
+/// `make install` does not run on Windows, so there the text names a clone of
+/// a published release tag, which brings an extension whose release exists.
+fn release_unavailable_message(tag: &str, underlying: &str, windows: bool) -> String {
+    let route = if windows {
+        format!(
+            "`make install` does not run on Windows. Choose a tag listed at \
+             https://github.com/{GITHUB_REPO}/releases, run `git clone \
+             --recurse-submodules --branch <that tag> https://github.com/{GITHUB_REPO}`, \
+             then run `zed: install dev extension` and choose that clone."
+        )
+    } else {
+        format!(
+            "Either run `make install` in the extension repo, which installs the \
+             matching al-lsp, or use a release tagged {tag} from \
+             https://github.com/{GITHUB_REPO}/releases."
+        )
+    };
     format!(
-        "No usable al-lsp release {tag} for this extension ({underlying}). Either run \
-         `make install` in the extension repo, which installs the matching al-lsp, or \
-         use a release tagged {tag} from https://github.com/{GITHUB_REPO}/releases. \
+        "No usable al-lsp release {tag} for this extension ({underlying}). {route} \
          The extension ignores `lsp.\"al-lsp\".binary.path` and `binary.arguments`, \
          because Zed hands them over merged with a worktree's own settings and they \
          name a program to run."
@@ -429,14 +443,16 @@ impl AlExtension {
         arch: zed::Architecture,
     ) -> Result<String> {
         let tag = release_tag(dev_binary::EXTENSION_BUILD);
+        let windows = matches!(os, zed::Os::Windows);
         if !is_safe_version(&tag) {
             return Err(release_unavailable_message(
                 &tag,
                 "the version is not a valid tag",
+                windows,
             ));
         }
         let version = tag.clone();
-        let unavailable = |why: &str| release_unavailable_message(&tag, why);
+        let unavailable = |why: &str| release_unavailable_message(&tag, why, windows);
 
         if let Some(binary_path) =
             Self::downloaded_release(&format!("{RELEASE_DIR_PREFIX}{version}"), os)

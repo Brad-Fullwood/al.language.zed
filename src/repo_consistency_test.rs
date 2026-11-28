@@ -356,7 +356,7 @@ fn github_repo_is_owner_slash_repo() {
 /// extension ignores (see `settings::resolve_server_launch`).
 #[test]
 fn an_unusable_release_names_the_version_and_both_routes() {
-    let msg = release_unavailable_message("v0.4.0", "no releases found");
+    let msg = release_unavailable_message("v0.4.0", "no releases found", false);
     assert!(
         msg.contains("v0.4.0") && msg.contains("no releases found"),
         "{msg}"
@@ -367,6 +367,45 @@ fn an_unusable_release_names_the_version_and_both_routes() {
         "{msg}"
     );
     assert!(!msg.contains("\"path\": \""), "{msg}");
+}
+
+/// On Windows `make install` stops at once, so the text names a clone of a
+/// published tag. It must not send the user to the tag that just failed.
+#[test]
+fn an_unusable_release_on_windows_names_a_published_tag_clone() {
+    let msg = release_unavailable_message("v0.4.0", "no releases found", true);
+    assert!(
+        msg.contains("v0.4.0") && msg.contains("no releases found"),
+        "{msg}"
+    );
+    assert!(!msg.contains("make install` in"), "{msg}");
+    assert!(msg.contains("does not run on Windows"), "{msg}");
+    assert!(
+        msg.contains("git clone --recurse-submodules --branch <that tag>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--branch v0.4.0"), "{msg}");
+    assert!(
+        msg.contains(&format!("https://github.com/{GITHUB_REPO}/releases")),
+        "{msg}"
+    );
+}
+
+/// al-lsp recognises a release download by the directory the extension
+/// unpacks it into. Both sides must name the same directory.
+#[test]
+fn al_lsp_knows_the_release_download_directory() {
+    let dir = format!(
+        "{}{}",
+        crate::RELEASE_DIR_PREFIX,
+        crate::release_tag("0.4.0+git.a")
+    );
+    assert_eq!(dir, "al-lsp-v0.4.0");
+    let al_lsp = include_str!("../crates/al-lsp/src/extension_build.rs");
+    assert!(
+        al_lsp.contains("pub const RELEASE_DIR_PREFIX: &str = \"al-lsp-v\";"),
+        "crates/al-lsp/src/extension_build.rs must name the `al-lsp-v` release directory"
+    );
 }
 
 /// Committed code must always target a released extension API.
