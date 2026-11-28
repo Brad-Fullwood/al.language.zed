@@ -61,8 +61,9 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// Write the bytes to a fresh sibling `.<name>.<pid>.<n>.tmp`, then rename it
 /// over `path`. An existing regular file at `path` is replaced, so a hard link
 /// to it keeps the old bytes. The rename replaces a link planted at `path`
-/// after the first check instead of following it.
-fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+/// after the first check instead of following it. If the temp name is already
+/// taken, the call fails and leaves that entry alone.
+pub(crate) fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let parent = path.parent().ok_or_else(|| {
@@ -86,10 +87,9 @@ fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()>
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let written = options.open(&temp).and_then(|mut file| {
-        file.write_all(contents)?;
-        file.sync_all()
-    });
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
     written
         .and_then(|()| std::fs::rename(&temp, path))
         .inspect_err(|_| {

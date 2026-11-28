@@ -507,6 +507,16 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     if let Err(message) = config.validate_native() {
         return Response::error(id, error_codes::INVALID_PARAMS, message);
     }
+    {
+        // A `start` declared for another tenant must not stop the retained
+        // session, so it is refused before any request is sent.
+        let slot = workspace.debug_session.lock().await;
+        if let Some(session) = slot.as_ref() {
+            if let Err(message) = guard_retained(&session.config) {
+                return Response::error(id, error_codes::INVALID_PARAMS, message);
+            }
+        }
+    }
 
     let source = if inline {
         al_project::trust::TargetSource::Inline
@@ -583,6 +593,19 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                 None
             };
             let mut slot = workspace.debug_session.lock().await;
+            // Another `start` can fill the slot while this one connects, so
+            // the check runs again here.
+            let retained_guard = match slot.as_ref() {
+                Some(old_session) => guard_retained(&old_session.config),
+                None => Ok(()),
+            };
+            if let Err(message) = retained_guard {
+                drop(slot);
+                if let Err(stop_error) = session.stop().await {
+                    tracing::warn!(%stop_error, "debug start: stopping the unused session failed");
+                }
+                return Response::error(id, error_codes::INVALID_PARAMS, message);
+            }
             // A2-neon-13 item 2: replacing the stored session without a stop
             // left the old one attached in Business Central.
             if let Some(mut old) = slot.take() {
@@ -2174,6 +2197,52 @@ mod dispatch_debug_tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn start_refuses_while_a_session_on_another_tenant_is_retained() {
+        use al_bc::tenant_guard::{
+            install_test_registry, scope_declaration, Declaration, TEST_DEMO_TENANT,
+            TEST_UNSIGNED_TENANT,
+        };
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        install_test_registry();
+        let ws = Workspace::new();
+        let retained = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: TEST_DEMO_TENANT.into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_with_config(retained));
+
+        // Without the check, start stops at the token step ("No active
+        // project"), so this test sends nothing either way.
+        let params = json!({
+            "cmd": "start",
+            "tenant": TEST_UNSIGNED_TENANT,
+            "environmentType": "Sandbox",
+            "environmentName": "SANDBOX",
+            "authentication": "AAD",
+        });
+        let declared = Declaration {
+            tenant: Some(TEST_UNSIGNED_TENANT.into()),
+            purpose: None,
+        };
+        let response = scope_declaration(declared, dispatch_debug(&ws, 1, &params)).await;
+        assert_eq!(err_code(&response), error_codes::INVALID_PARAMS);
+        let message = err_msg(&response);
+        assert!(
+            message.contains("This debug session is on tenant"),
+            "{message}"
+        );
+        assert!(message.contains(TEST_DEMO_TENANT), "{message}");
+        let slot = ws.debug_session.lock().await;
+        let kept = slot
+            .as_ref()
+            .expect("the retained session must stay in the slot");
+        assert_eq!(kept.config.tenant, TEST_DEMO_TENANT);
     }
 }
 

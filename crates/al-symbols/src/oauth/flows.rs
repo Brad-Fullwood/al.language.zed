@@ -783,7 +783,13 @@ mod tests {
             refresh_token: None,
             expires_in: 3600,
         };
-        save_cached_token(&token_cache_path(tenant), tenant, &tok, settings);
+        let path = token_cache_path(tenant);
+        save_cached_token(&path, tenant, &tok, settings);
+        assert!(
+            path.is_file(),
+            "the token cache file {} was not written",
+            path.display()
+        );
     }
 
     fn acquire_cached_only(tenant: &str, settings: &AuthSettings) -> Result<String, OAuthError> {
