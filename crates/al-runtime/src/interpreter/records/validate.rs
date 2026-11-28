@@ -51,7 +51,7 @@ pub(super) fn dispatch_validate(
     };
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     let field_no = match ctx.records[&key].resolve_field(&field_name) {
         Ok(field_no) => field_no,
@@ -234,7 +234,7 @@ pub(super) fn dispatch_testfield(
     };
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let field_name = node_text(field_node, source)
@@ -296,7 +296,7 @@ pub(super) fn dispatch_modifyall(
     };
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let field_no = match store.resolve_field(&node_text(field_node, source)) {
@@ -329,7 +329,7 @@ pub(super) fn dispatch_calcsums(
     }
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let mut view = store.take_view(handle);
@@ -372,7 +372,7 @@ pub(super) fn dispatch_calcfields(
     }
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     // Resolve each field name to its number + formula up front (one borrow).
     let targets: Vec<(FieldNo, Option<CalcFormula>)> = {
@@ -447,7 +447,7 @@ pub(super) fn eval_flowfield(
     //    the calculating record is temporary.
     let ref_key = match ensure_store(ctx, &TableRef::persistent(&formula.table_name)) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
 
     let agg = match formula.formula_type {
@@ -459,10 +459,7 @@ pub(super) fn eval_flowfield(
         FormulaType::Exist => FlowAgg::Exist,
         FormulaType::Lookup => FlowAgg::Lookup,
         FormulaType::Linked => {
-            return eval_error(
-                "FlowField CalcFormula 'Linked' is a record relationship, not an aggregation, \
-                 and is not modelled by the BC-free interpreter",
-            );
+            return crate::interpreter::unsupported_error("a FlowField with CalcFormula 'Linked'");
         }
     };
 

@@ -66,8 +66,8 @@ pub(crate) fn dispatch_list_method(
         .iter()
         .any(|arg| matches!(arg, Value::List(other) if other.same(&list)))
     {
-        return eval_error(format!(
-            "List.{method} with the list itself as an argument is not supported by the local runtime"
+        return crate::interpreter::unsupported_error(format!(
+            "List.{method} with the list itself as an argument"
         ));
     }
     if let ("contains" | "indexof" | "lastindexof" | "remove", [needle]) =
@@ -215,7 +215,7 @@ fn list_method_on(
             }
             _ => eval_error("List.Insert expects an Integer index and one value"),
         },
-        other => eval_error(format!("unsupported List method: {other}")),
+        other => crate::interpreter::unsupported_error(format!("the List method {other}")),
     }
 }
 
@@ -594,7 +594,7 @@ pub(crate) fn dispatch_text_method(
                 chars[..zero].iter().chain(&chars[end..]).collect(),
             ))
         }
-        other => eval_error(format!("unsupported Text method: {other}")),
+        other => crate::interpreter::unsupported_error(format!("the Text method {other}")),
     }
 }
 
@@ -751,8 +751,8 @@ pub(crate) fn dispatch_textbuilder_method(
             *text = text.replace(&old, &new);
             Eval::Normal(Value::Boolean(true))
         }
-        _ => eval_error(format!(
-            "TextBuilder.{method} with these arguments is not supported by the local runtime"
+        _ => crate::interpreter::unsupported_error(format!(
+            "TextBuilder.{method} with these arguments"
         )),
     };
     // The builder's text counts toward the test's total as it is now.
@@ -857,12 +857,7 @@ fn dict_key(value: &Value) -> Result<String, String> {
         Value::Option {
             type_name, ordinal, ..
         } => format!("O{}:{ordinal}", type_name.to_ascii_lowercase()),
-        other => {
-            return Err(format!(
-                "Dictionary keys of type {} are not supported by the local runtime",
-                other.type_name()
-            ))
-        }
+        other => return Err(format!("Dictionary keys of type {}", other.type_name())),
     })
 }
 
@@ -930,7 +925,7 @@ pub(crate) fn dispatch_dict_method(
                         Eval::Normal(Value::Empty)
                     }
                 },
-                Err(error) => eval_error(error),
+                Err(error) => crate::interpreter::unsupported_error(error),
             },
             _ => eval_error("Dictionary.Add expects exactly a key and a value"),
         },
@@ -957,7 +952,7 @@ pub(crate) fn dispatch_dict_method(
                         (_, None) => Eval::Normal(Value::Boolean(false)),
                     }
                 }
-                Err(error) => eval_error(error),
+                Err(error) => crate::interpreter::unsupported_error(error),
             },
             _ => eval_error(
                 "Dictionary.Set expects a key, a value and an optional var for the old value",
@@ -969,7 +964,7 @@ pub(crate) fn dispatch_dict_method(
                     Some((_, value)) => Eval::Normal(value.clone()),
                     None => eval_error("Dictionary.Get: the key does not exist"),
                 },
-                Err(error) => eval_error(error),
+                Err(error) => crate::interpreter::unsupported_error(error),
             },
             _ => eval_error(
                 "Dictionary.Get with a var out-parameter requires live BC; \
@@ -979,7 +974,7 @@ pub(crate) fn dispatch_dict_method(
         "containskey" => match args.as_slice() {
             [key] => match dict_key(key) {
                 Ok(key_text) => Eval::Normal(Value::Boolean(entries.contains_key(&key_text))),
-                Err(error) => eval_error(error),
+                Err(error) => crate::interpreter::unsupported_error(error),
             },
             _ => eval_error("Dictionary.ContainsKey expects exactly one key"),
         },
@@ -992,7 +987,7 @@ pub(crate) fn dispatch_dict_method(
                     }
                     None => Eval::Normal(Value::Boolean(false)),
                 },
-                Err(error) => eval_error(error),
+                Err(error) => crate::interpreter::unsupported_error(error),
             },
             _ => eval_error("Dictionary.Remove expects exactly one key"),
         },
@@ -1025,6 +1020,6 @@ pub(crate) fn dispatch_dict_method(
                 dict.value_type(),
             )))
         }
-        other => eval_error(format!("unsupported Dictionary method: {other}")),
+        other => crate::interpreter::unsupported_error(format!("the Dictionary method {other}")),
     }
 }

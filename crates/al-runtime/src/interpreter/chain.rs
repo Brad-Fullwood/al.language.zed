@@ -155,8 +155,8 @@ fn eval_prefix(
                 normal(indexing::read_element(name, *last, source, stack, ctx))
             })
         }
-        other => Err(eval_error(format!(
-            "unsupported step '{other}' in a chained call"
+        other => Err(crate::interpreter::unsupported_error(format!(
+            "the step '{other}' in a chained call"
         ))),
     }
 }
@@ -214,8 +214,8 @@ fn call_on(
         _ => false,
     };
     if !supported {
-        return eval_error(format!(
-            "{}.{method} in a chained call is not supported by the local runtime",
+        return crate::interpreter::unsupported_error(format!(
+            "{}.{method} in a chained call",
             receiver.type_name()
         ));
     }

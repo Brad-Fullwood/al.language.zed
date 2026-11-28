@@ -145,7 +145,7 @@ pub(crate) fn dispatch_enum_method(
     match method.to_ascii_lowercase().as_str() {
         "asinteger" => Eval::Normal(Value::Integer(*ordinal)),
         "names" | "ordinals" => dispatch_enum_static(type_name, method, args, ctx),
-        other => eval_error(format!("unsupported enum method: {other}")),
+        other => crate::interpreter::unsupported_error(format!("the enum method {other}")),
     }
 }
 
@@ -185,6 +185,8 @@ pub(crate) fn dispatch_enum_static(
                 None => eval_error(format!("{wanted} is not an ordinal of enum '{type_name}'")),
             }
         }
-        (other, _) => eval_error(format!("unsupported call {other} on enum '{type_name}'")),
+        (other, _) => {
+            crate::interpreter::unsupported_error(format!("the call {other} on enum '{type_name}'"))
+        }
     }
 }

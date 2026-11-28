@@ -854,6 +854,11 @@ pub struct ErrorInfo {
 pub const ERROR_TYPE_TIMEOUT: &str = "Timeout";
 /// `ErrorInfo::error_type` for a cancelled run. `asserterror` passes it through.
 pub const ERROR_TYPE_CANCELLED: &str = "Cancelled";
+/// `ErrorInfo::error_type` for AL the local runtime does not implement. `asserterror`
+/// passes it through, so a gap never counts as the error a test expects.
+pub const ERROR_TYPE_UNSUPPORTED: &str = "LocalRuntimeUnsupported";
+/// The start of every message that carries [`ERROR_TYPE_UNSUPPORTED`].
+pub const UNSUPPORTED_PREFIX: &str = "Not supported by the local runtime: ";
 
 impl Value {
     /// Move the values this value holds into `into`: an Array's elements, a

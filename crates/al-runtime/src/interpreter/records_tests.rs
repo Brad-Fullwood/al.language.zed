@@ -521,6 +521,34 @@ fn insert_duplicate_key_errors() {
     }
 }
 
+/// BC returns 3 for `ArrayLen(Matrix, 2)`, so this asserterror fails the test on
+/// BC. The local runtime does not bind an array of two dimensions. Its error must
+/// pass through asserterror, or the test would pass locally.
+#[test]
+fn asserterror_lets_an_unimplemented_arraylen_through() {
+    let cu = r#"codeunit 50101 "Gap Tests"
+{
+    procedure ArrayLenGap()
+    var
+        Matrix: array[2, 3] of Integer;
+        N: Integer;
+    begin
+        asserterror N := ArrayLen(Matrix, 2);
+    end;
+}
+"#;
+    let message = error_message(run(
+        &[("/ws/GapTests.al", cu)],
+        "Gap Tests",
+        "ArrayLenGap",
+        vec![],
+    ));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+}
+
 #[test]
 fn asserterror_catches_duplicate_insert() {
     let cu = r#"codeunit 50101 "Item Tests"
@@ -3360,7 +3388,8 @@ fn chained_calls_apply_every_step_in_order() {
     assert_eq!(ok(chain("ElementCharacter")), Value::Text("d".into()));
     let unsupported = error_message(chain("UnsupportedStep"));
     assert!(
-        unsupported.contains("Text.IndexOfAny in a chained call is not supported"),
+        unsupported
+            .contains("Not supported by the local runtime: Text.IndexOfAny in a chained call"),
         "{unsupported}"
     );
 }
@@ -6998,7 +7027,7 @@ fn texts_and_lists_under_the_limits_still_grow() {
 fn an_array_past_the_limit_is_not_made() {
     assert_eq!(
         error_message(run_growing("HugeArray")),
-        "unbound identifier: a"
+        "Not supported by the local runtime: unbound identifier: a"
     );
     assert_eq!(
         ok(run_growing("ArrayAtTheLimit")),

@@ -68,7 +68,7 @@ pub(crate) fn field_get(
     }
     let key = match ensure_store(ctx, table) {
         Ok(k) => k,
-        Err(e) => return eval_error(e),
+        Err(e) => return crate::interpreter::unsupported_error(e),
     };
     let f = {
         let store = ctx.records.get_mut(&key).expect("store just ensured");
@@ -161,7 +161,7 @@ fn set_record_field(
     }
     let key = match ensure_store(ctx, &table) {
         Ok(k) => k,
-        Err(e) => return Some(eval_error(e)),
+        Err(e) => return Some(crate::interpreter::unsupported_error(e)),
     };
     let store = ctx.records.get_mut(&key).expect("store just ensured");
     let f = match store.resolve_field(field_name) {
