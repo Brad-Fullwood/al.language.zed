@@ -163,12 +163,18 @@ fn line_shift_resolver(workspace: &Workspace) -> al_dap::native_debug::LineShift
 
 pub(super) use al_bc::launch::pick_config as pick_named_config;
 
-/// The active project's root, waiting up to about 50 ms for a writer.
+/// The active project's root, waiting a moment for a writer.
 ///
 /// A manifest refresh holds the project write lock for a moment. These sync
 /// callers used one `try_read`, so a request that overlapped a refresh was
-/// told there was no active project.
+/// told there was no active project. Two of them are called from
+/// `build_dispatch`, so they stay sync. Inside a tokio runtime the wait is
+/// [`super::project_root_with_wait`], which sleeps no runtime thread. Outside
+/// one it retries for up to about 50 ms.
 fn project_root(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return super::project_root_with_wait(workspace).ok().flatten();
+    }
     for _ in 0..50 {
         if let Ok(guard) = workspace.project.try_read() {
             return guard.as_ref().map(|project| project.root.clone());
@@ -1117,6 +1123,17 @@ async fn debug_history(workspace: &Workspace, id: u64, params: &serde_json::Valu
     }
 }
 
+/// True when a failed StopDebugging leaves a session another `debug stop` can
+/// still end: BC did not answer in time (`Timeout`) or answered with an error
+/// (`ServerError`). On `ConnectionFailed` the hub connection is closed, so
+/// this session object cannot send again.
+fn stop_can_be_retried(error: &al_dap::dap::DapError) -> bool {
+    matches!(
+        error,
+        al_dap::dap::DapError::Timeout(_) | al_dap::dap::DapError::ServerError(_)
+    )
+}
+
 async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value) -> Response {
     use al_protocol::jsonrpc::error_codes;
 
@@ -1136,27 +1153,38 @@ async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value)
             error: None,
             ..Default::default()
         },
-        Some(session) => {
-            let stop_result = session.stop().await;
-            *guard = None;
-            match stop_result {
-                Ok(()) => Response {
+        Some(session) => match session.stop().await {
+            Ok(()) => {
+                *guard = None;
+                Response {
                     id,
                     result: Some(serde_json::json!({"cmd": "stop", "status": "stopped"})),
                     error: None,
                     ..Default::default()
-                },
-                Err(e) => Response {
+                }
+            }
+            Err(e) => {
+                let message = if stop_can_be_retried(&e) {
+                    format!(
+                        "stop() failed: {e}. The session is kept, so `debug stop` can be run again."
+                    )
+                } else {
+                    *guard = None;
+                    format!(
+                        "stop() failed: {e}. The connection to Business Central is closed, so the session was removed."
+                    )
+                };
+                Response {
                     id,
                     result: None,
                     error: Some(RpcError {
                         code: error_codes::INTERNAL_ERROR,
-                        message: format!("stop() failed: {e}"),
+                        message,
                     }),
                     ..Default::default()
-                },
+                }
             }
-        }
+        },
     }
 }
 
@@ -2384,6 +2412,88 @@ mod review_a2_tests {
         assert_eq!(resolve(codeunit, 50100), -4);
         assert_eq!(resolve(table, 50200), 0);
         assert_eq!(resolve(codeunit, 50999), 0);
+    }
+
+    /// A3-opus-r5-07: on a multi thread runtime a short project write is
+    /// waited for without a thread sleep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_root_waits_for_a_short_project_write_on_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new());
+        crate::server::daemon::set_test_project_root(&workspace, dir.path());
+        let holder_workspace = std::sync::Arc::clone(&workspace);
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = holder_workspace.project.blocking_write();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+        wait_locked.recv().unwrap();
+        let root = project_root(&workspace);
+        holder.join().unwrap();
+        assert!(root.is_some());
+    }
+
+    /// A3-opus-r5-03: BC answered StopDebugging with an error, so the session
+    /// stays and a second `debug stop` reaches it.
+    #[tokio::test]
+    async fn a_refused_stop_keeps_the_session_for_a_retry() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+
+        for _ in 0..2 {
+            let response = debug_stop(&ws, 1, &serde_json::json!({})).await;
+            let message = response.error.expect("the stop failed").message;
+            assert!(message.contains("server busy"), "{message}");
+            assert!(message.contains("can be run again"), "{message}");
+            assert!(ws.debug_session.lock().await.is_some());
+        }
+    }
+
+    /// A3-opus-r5-03: with the hub connection closed the session cannot send
+    /// again, so it is removed and the message says why.
+    #[tokio::test]
+    async fn a_stop_on_a_closed_connection_removes_the_session() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_with_config(config));
+
+        let response = debug_stop(&ws, 1, &serde_json::json!({})).await;
+        let message = response.error.expect("the stop failed").message;
+        assert!(
+            message.contains("connection to Business Central is closed"),
+            "{message}"
+        );
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    #[test]
+    fn only_timeouts_and_server_errors_keep_a_failed_stop() {
+        use al_dap::dap::DapError;
+        assert!(stop_can_be_retried(&DapError::Timeout(
+            std::time::Duration::from_secs(10)
+        )));
+        assert!(stop_can_be_retried(&DapError::ServerError("busy".into())));
+        assert!(!stop_can_be_retried(&DapError::ConnectionFailed(
+            "closed".into()
+        )));
     }
 
     /// A2-neon-17 item 3: a request that overlaps a manifest refresh waits

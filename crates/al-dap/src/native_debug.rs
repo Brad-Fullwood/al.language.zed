@@ -629,6 +629,15 @@ impl NativeDebugSession {
             config,
         )
     }
+
+    /// Test-only: a session with `config` whose hub answers every call,
+    /// StopDebugging included, with the error `error`. Needs a tokio runtime.
+    pub fn test_refusing_with_config(config: BcDebugConfig, error: &str) -> Self {
+        Self::from_parts(
+            BcDebugSession::test_refusing("test-connection", error),
+            config,
+        )
+    }
 }
 
 #[cfg(test)]
