@@ -1105,16 +1105,11 @@ async fn run_semantic_analysis(
             // semantic pipeline is broken. Throttle to once per session via
             // `should_report_semantic_failure` so opening many files with a
             // poisoned bridge does not spam the editor.
-            // Cooldown is transient (recovers in ~30s) — do NOT notify the user.
-            // Timeout and Poisoned indicate persistent breakage.
-            let is_persistent = matches!(
-                &error,
-                crate::semantic::SemanticError::Timeout(_)
-                    | crate::semantic::SemanticError::Poisoned
-            );
-            let should_restart =
-                is_persistent || matches!(&error, crate::semantic::SemanticError::HostInit(_));
-            if should_restart {
+            // Cooldown is transient, so the user is not told about it. A
+            // timeout leaves the call running in the runtime, which a restart
+            // cannot stop. A poisoned host is replaced by a new bridge value.
+            let restarted = al_workspace::restart_can_help(&error);
+            if restarted {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await
@@ -1122,11 +1117,20 @@ async fn run_semantic_analysis(
                     tracing::warn!(error = %restart_error, "semantic bridge restart failed");
                 }
             }
-            if is_persistent && server.should_report_semantic_failure() {
-                if let Some(sink) = server.workspace.notify_sink.get() {
-                    sink(&format!(
-                        "AL semantic analysis failed: {error}. The bridge restart path has been invoked."
-                    ));
+            let message = match &error {
+                crate::semantic::SemanticError::Timeout(_) => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge is still running that call. Semantic results come back when it ends."
+                )),
+                crate::semantic::SemanticError::Poisoned => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge was restarted."
+                )),
+                _ => None,
+            };
+            if let Some(message) = message {
+                if server.should_report_semantic_failure() {
+                    if let Some(sink) = server.workspace.notify_sink.get() {
+                        sink(&message);
+                    }
                 }
             }
             Some(vec![semantic_pipeline_diagnostic(format!(
@@ -1311,13 +1315,9 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             progress
                 .end(server, "The AL compiler pass failed. See the log.")
                 .await;
-            // A2-neon-17 item 2: a bridge that timed out or is poisoned is
-            // restarted, as the per-file pass does.
-            if matches!(
-                &error,
-                crate::semantic::SemanticError::Timeout(_)
-                    | crate::semantic::SemanticError::Poisoned
-            ) {
+            // A poisoned bridge is restarted, as the per-file pass does. A
+            // timeout is not: the call keeps running in the runtime.
+            if matches!(&error, crate::semantic::SemanticError::Poisoned) {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await

@@ -15,9 +15,74 @@ use super::host::DotNetHost;
 
 static NEXT_BRIDGE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn global_call_gate() -> Arc<tokio::sync::Semaphore> {
-    static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    Arc::clone(GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
+/// What every bridge value in a process shares. The runtime is loaded once
+/// per process and a call that passed its limit keeps running in it, so a new
+/// bridge value waits on the same gate and sees the same timeout stamp.
+#[derive(Debug)]
+pub struct CallState {
+    /// One permit. It moves into the blocking closure and is released only
+    /// when the runtime call returns, so no second call enters while one runs.
+    gate: Arc<tokio::sync::Semaphore>,
+    /// Monotonic process seconds of the most recent timeout, 0 for none.
+    /// Combined with `TIMEOUT_COOLDOWN`, calls are refused for a while after
+    /// a timeout and then let through once the timed out call has returned.
+    last_timeout_secs: std::sync::atomic::AtomicU64,
+    /// Monotonic process seconds when the running call reached the runtime,
+    /// 0 while no call runs.
+    busy_since_secs: std::sync::atomic::AtomicU64,
+}
+
+impl Default for CallState {
+    fn default() -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
+            busy_since_secs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl CallState {
+    /// The state the bridge values of this process share.
+    fn global() -> Arc<Self> {
+        static STATE: std::sync::OnceLock<Arc<CallState>> = std::sync::OnceLock::new();
+        Arc::clone(STATE.get_or_init(Arc::default))
+    }
+}
+
+/// Clears `busy_since_secs` when the runtime call returns or panics.
+struct BusyMark<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl<'a> BusyMark<'a> {
+    fn start(stamp: &'a std::sync::atomic::AtomicU64) -> Self {
+        stamp.store(monotonic_secs(), std::sync::atomic::Ordering::Relaxed);
+        Self(stamp)
+    }
+}
+
+impl Drop for BusyMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What a bridge value calls: the in process runtime, or a fake in tests.
+pub trait BridgeHost: Send {
+    fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, SemanticError>;
+}
+
+impl BridgeHost for DotNetHost {
+    fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, SemanticError> {
+        DotNetHost::call(self, method, params)
+    }
 }
 
 fn monotonic_secs() -> u64 {
@@ -316,23 +381,15 @@ fn validate_error_codes(codes: &[ErrorCodeInfo]) -> Result<(), SemanticError> {
 /// function pointers — no subprocess, no JSON-RPC, no stdio.
 ///
 /// Thread-safe: can be shared across tokio tasks via `Arc`. Concurrent bridge
-/// calls are serialized by a `std::sync::Mutex` around `DotNetHost` — the CLR
+/// calls are serialized by a `std::sync::Mutex` around the host — the CLR
 /// response buffer is shared, so only one call may be in flight at a time.
 pub struct SemanticBridge {
-    host: Arc<std::sync::Mutex<DotNetHost>>,
-    /// Prevents timed-out callers from accumulating abandoned blocking tasks
-    /// behind the host mutex. The permit moves into the blocking closure and is
-    /// released only when the CLR call actually returns.
-    call_gate: Arc<tokio::sync::Semaphore>,
+    host: Arc<std::sync::Mutex<Box<dyn BridgeHost>>>,
+    state: Arc<CallState>,
     version: String,
     generation: u64,
-    /// Monotonic process-relative timestamp (seconds) when the most recent
-    /// timeout fired, or 0 if
-    /// no timeout has occurred. Combined with `TIMEOUT_COOLDOWN`, this drives
-    /// the retry-after-cooldown behaviour: a single transient timeout no
-    /// longer permanently disables semantic analysis for the rest of the
-    /// process's life.
-    last_timeout_secs: std::sync::atomic::AtomicU64,
+    /// Set once a call on this value got an answer from the runtime.
+    answered: std::sync::atomic::AtomicBool,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -368,18 +425,6 @@ async fn acquire_call_gate(
 /// will simply re-trip the timeout and reset the cooldown; a transient
 /// timeout (slow GC, paging) gets a chance to recover.
 const TIMEOUT_COOLDOWN: Duration = Duration::from_secs(60);
-
-/// Carry a timeout cooldown stamp forward into a (new) bridge generation.
-///
-/// Only a non-zero `secs` is applied — a fresh stamp must never be cleared by
-/// a restart (which would shorten an active cooldown and let an in-flight hung
-/// call from the prior generation be bypassed). Extracted as a free function
-/// so the advance-only semantics can be unit-tested without loading the CLR.
-fn seed_timeout_stamp(stamp: &std::sync::atomic::AtomicU64, secs: u64) {
-    if secs != 0 {
-        stamp.fetch_max(secs, std::sync::atomic::Ordering::Relaxed);
-    }
-}
 
 /// Outcome of the timeout-cooldown gate (see [`cooldown_gate`]).
 ///
@@ -484,14 +529,43 @@ impl SemanticBridge {
     pub fn new(code_analysis: &Path, version: &str) -> Result<Self, SemanticError> {
         let (bridge_dll, runtime_config) = super::host::find_bridge_dll()?;
         let host = DotNetHost::new(&bridge_dll, &runtime_config, code_analysis)?;
+        Ok(Self::with_host(
+            Box::new(host),
+            version,
+            CallState::global(),
+        ))
+    }
 
-        Ok(Self {
+    /// A bridge value over `host`, sharing `state` with the other values that
+    /// call the same runtime. Tests pass a fake host and their own state.
+    pub fn with_host(host: Box<dyn BridgeHost>, version: &str, state: Arc<CallState>) -> Self {
+        Self {
             host: Arc::new(std::sync::Mutex::new(host)),
-            call_gate: global_call_gate(),
+            state,
             version: version.to_string(),
             generation: NEXT_BRIDGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
-        })
+            answered: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a call on this value got an answer from the runtime. A restart
+    /// of a value that never answered counts toward the restart limit.
+    pub fn answered(&self) -> bool {
+        self.answered.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many seconds the running runtime call has taken so far, `None`
+    /// while no call runs. A call that passed its limit still counts here
+    /// until it returns.
+    pub fn busy_for_secs(&self) -> Option<u64> {
+        match self
+            .state
+            .busy_since_secs
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => None,
+            since => Some(monotonic_secs().saturating_sub(since)),
+        }
     }
 
     pub fn version(&self) -> &str {
@@ -505,22 +579,12 @@ impl SemanticBridge {
         self.generation
     }
 
-    /// The monotonic process-seconds stamp of the most recent timeout (0 = none). Used by
-    /// `restart_bridge` to carry the cooldown window across a bridge restart:
-    /// a fresh `SemanticBridge` starts with `last_timeout_secs = 0`, but a
-    /// hung CLR call from the old bridge may still be in flight (its
-    /// `spawn_blocking` thread keeps the old host's `Arc<Mutex>` alive). Losing
-    /// the stamp would let the new bridge's first call bypass the cooldown gate.
+    /// The monotonic process seconds of the most recent timeout, 0 for none.
+    /// Every bridge value of the process shares it.
     pub fn last_timeout_secs(&self) -> u64 {
-        self.last_timeout_secs
+        self.state
+            .last_timeout_secs
             .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Seed this bridge's timeout stamp from a prior bridge generation. Only
-    /// advances the stamp (a non-zero prior value), never clears an existing
-    /// one, so a restart cannot accidentally shorten an active cooldown.
-    pub fn seed_last_timeout_secs(&self, secs: u64) {
-        seed_timeout_stamp(&self.last_timeout_secs, secs);
     }
 
     fn parse_response<T: serde::de::DeserializeOwned>(
@@ -594,9 +658,9 @@ impl SemanticBridge {
     ) -> Result<serde_json::Value, SemanticError> {
         let now = monotonic_secs();
         match cooldown_gate(
-            &self.last_timeout_secs,
+            &self.state.last_timeout_secs,
             &self.host,
-            &self.call_gate,
+            &self.state.gate,
             now,
             TIMEOUT_COOLDOWN,
             method,
@@ -606,10 +670,10 @@ impl SemanticBridge {
         }
 
         let host = Arc::clone(&self.host);
-        let call_gate = Arc::clone(&self.call_gate);
+        let state = Arc::clone(&self.state);
         let method = method.to_string();
 
-        let permit = acquire_call_gate(call_gate, queue_wait).await?;
+        let permit = acquire_call_gate(Arc::clone(&self.state.gate), queue_wait).await?;
         let operation = async move {
             tokio::task::spawn_blocking(move || {
                 // Keep the async permit alive in the blocking task. If the
@@ -618,6 +682,7 @@ impl SemanticBridge {
                 // abandoned CLR invocation behind it.
                 let _permit = permit;
                 let mut guard = host.lock().map_err(|_| SemanticError::Poisoned)?;
+                let _busy = BusyMark::start(&state.busy_since_secs);
                 guard.call(&method, params)
             })
             .await
@@ -629,10 +694,17 @@ impl SemanticBridge {
         let result = tokio::time::timeout(timeout, operation).await;
 
         match result {
-            Ok(inner) => inner,
+            Ok(inner) => {
+                if matches!(inner, Ok(_) | Err(SemanticError::RpcError { .. })) {
+                    self.answered
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                inner
+            }
             Err(_) => {
                 let now = monotonic_secs();
-                self.last_timeout_secs
+                self.state
+                    .last_timeout_secs
                     .store(now, std::sync::atomic::Ordering::Relaxed);
                 Err(SemanticError::Timeout(timeout))
             }
@@ -872,13 +944,14 @@ mod tests {
         {
             let gate = Arc::new(tokio::sync::Semaphore::new(1));
             let held = Arc::clone(&gate).acquire_owned().await.unwrap();
-            let bridge = SemanticBridge {
-                host: Arc::new(std::sync::Mutex::new(DotNetHost)),
-                call_gate: gate,
-                version: String::new(),
-                generation: 0,
-                last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
-            };
+            let bridge = SemanticBridge::with_host(
+                Box::new(DotNetHost),
+                "",
+                Arc::new(CallState {
+                    gate,
+                    ..CallState::default()
+                }),
+            );
             let start = std::time::Instant::now();
             let err = bridge
                 .type_at_with_package_cache(
@@ -1308,36 +1381,6 @@ mod tests {
     }
 
     #[test]
-    fn test_seed_timeout_stamp_carries_nonzero_forward() {
-        // Restart path: a brand-new bridge starts at 0, but a hung call from
-        // the prior generation left a cooldown stamp. Seeding must carry that
-        // stamp forward so the new bridge's first call still hits the gate.
-        let fresh = AtomicU64::new(0);
-        seed_timeout_stamp(&fresh, 1_000);
-        assert_eq!(fresh.load(Ordering::Relaxed), 1_000);
-    }
-
-    #[test]
-    fn test_seed_timeout_stamp_zero_is_noop() {
-        // A healthy old bridge (no recent timeout) must not clobber the new
-        // bridge's stamp — seeding 0 is a no-op so we never shorten/erase an
-        // active cooldown that may have been set in the meantime.
-        let existing = AtomicU64::new(1_000);
-        seed_timeout_stamp(&existing, 0);
-        assert_eq!(existing.load(Ordering::Relaxed), 1_000);
-    }
-
-    #[test]
-    fn test_seed_timeout_stamp_never_moves_backwards() {
-        let stamp = AtomicU64::new(2_000);
-        seed_timeout_stamp(&stamp, 1_234);
-        assert_eq!(stamp.load(Ordering::Relaxed), 2_000);
-
-        seed_timeout_stamp(&stamp, 2_500);
-        assert_eq!(stamp.load(Ordering::Relaxed), 2_500);
-    }
-
-    #[test]
     fn test_parse_response_ok_maps_through() {
         let value = serde_json::json!({
             "file": "/src/a.al",
@@ -1482,13 +1525,7 @@ mod tests {
         // would fail with NotInitialized. Only the stub build can run this.
         #[cfg(not(feature = "semantic"))]
         {
-            let bridge = SemanticBridge {
-                host: Arc::new(std::sync::Mutex::new(DotNetHost)),
-                call_gate: global_call_gate(),
-                version: String::new(),
-                generation: 0,
-                last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
-            };
+            let bridge = SemanticBridge::with_host(Box::new(DotNetHost), "", Arc::default());
             let req = AnalyzeRequest {
                 file: PathBuf::from("/app/Codeunit.txt"),
                 source: String::new(),
@@ -1511,13 +1548,7 @@ mod tests {
         // got past the size check would fail with NotInitialized instead.
         #[cfg(not(feature = "semantic"))]
         {
-            let bridge = SemanticBridge {
-                host: Arc::new(std::sync::Mutex::new(DotNetHost)),
-                call_gate: global_call_gate(),
-                version: String::new(),
-                generation: 0,
-                last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
-            };
+            let bridge = SemanticBridge::with_host(Box::new(DotNetHost), "", Arc::default());
             let req = AnalyzeRequest {
                 file: PathBuf::from("/app/Codeunit.al"),
                 source: "codeunit 50000 Foo { }".to_string(),
@@ -1537,6 +1568,152 @@ mod tests {
                         if size == MAX_TEXT_BYTES + 1 && max == MAX_TEXT_BYTES
                 ),
                 "analyze returned: {err}"
+            );
+        }
+    }
+
+    mod shared_call_state {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        const HEALTHY: &str = r#"{"status":"ok","initialized":true}"#;
+
+        /// A host whose calls wait for a release message. It counts the calls
+        /// that run at once and reports each call that reaches it.
+        struct HeldHost {
+            entered: mpsc::Sender<()>,
+            release: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+            running: Arc<AtomicUsize>,
+            most: Arc<AtomicUsize>,
+        }
+
+        impl BridgeHost for HeldHost {
+            fn call(
+                &mut self,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> Result<serde_json::Value, SemanticError> {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(now, Ordering::SeqCst);
+                self.entered.send(()).ok();
+                let release = self.release.lock().unwrap();
+                release.recv_timeout(Duration::from_secs(60)).ok();
+                drop(release);
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                Ok(serde_json::from_str(HEALTHY).unwrap())
+            }
+        }
+
+        struct Hosts {
+            entered: mpsc::Receiver<()>,
+            release: mpsc::Sender<()>,
+            most: Arc<AtomicUsize>,
+            make: Box<dyn Fn() -> Box<dyn BridgeHost>>,
+        }
+
+        fn held_hosts() -> Hosts {
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            let running = Arc::new(AtomicUsize::new(0));
+            let most = Arc::new(AtomicUsize::new(0));
+            let shared_most = Arc::clone(&most);
+            Hosts {
+                entered,
+                release,
+                most,
+                make: Box::new(move || {
+                    Box::new(HeldHost {
+                        entered: entered_tx.clone(),
+                        release: Arc::clone(&release_rx),
+                        running: Arc::clone(&running),
+                        most: Arc::clone(&shared_most),
+                    })
+                }),
+            }
+        }
+
+        /// A bridge value made after another one, as a restart makes it,
+        /// does not reach the runtime while the first value's call runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_bridge_value_waits_for_the_running_call() {
+            let hosts = held_hosts();
+            let state = Arc::new(CallState::default());
+            let first = Arc::new(SemanticBridge::with_host(
+                (hosts.make)(),
+                "",
+                Arc::clone(&state),
+            ));
+            let second = Arc::new(SemanticBridge::with_host(
+                (hosts.make)(),
+                "",
+                Arc::clone(&state),
+            ));
+
+            let first_call = tokio::spawn({
+                let first = Arc::clone(&first);
+                async move { first.ping().await }
+            });
+            hosts.entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(second.busy_for_secs().is_some(), "the busy time is shared");
+
+            let second_call = tokio::spawn({
+                let second = Arc::clone(&second);
+                async move { second.ping().await }
+            });
+            // The second call is queued on the shared gate. A wrong gate would
+            // let it reach its host in this time, a right one never does.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                hosts.entered.try_recv().is_err(),
+                "the second value reached the runtime while the first call ran"
+            );
+
+            hosts.release.send(()).unwrap();
+            hosts.release.send(()).unwrap();
+            first_call.await.unwrap().unwrap();
+            second_call.await.unwrap().unwrap();
+            assert_eq!(hosts.most.load(Ordering::SeqCst), 1);
+            assert!(first.answered() && second.answered());
+            assert_eq!(first.busy_for_secs(), None);
+        }
+
+        /// A timeout on one bridge value holds off the next value too, with no
+        /// stamp carried over by hand.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_timeout_on_one_bridge_value_holds_off_the_next() {
+            let hosts = held_hosts();
+            let state = Arc::new(CallState::default());
+            let first = SemanticBridge::with_host((hosts.make)(), "", Arc::clone(&state));
+            let err = first
+                .call_with_limits(
+                    "ping",
+                    serde_json::Value::Null,
+                    QUEUE_WAIT_LIMIT,
+                    Duration::from_millis(100),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SemanticError::Timeout(_)), "{err}");
+            assert!(!first.answered());
+
+            let second = SemanticBridge::with_host((hosts.make)(), "", Arc::clone(&state));
+            let err = second
+                .call_with_limits(
+                    "ping",
+                    serde_json::Value::Null,
+                    Duration::from_millis(100),
+                    DEFAULT_TIMEOUT,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SemanticError::Cooldown(_)), "{err}");
+            hosts.release.send(()).unwrap();
+            hosts.entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(
+                hosts.entered.try_recv().is_err(),
+                "only the call that timed out reached the runtime"
             );
         }
     }

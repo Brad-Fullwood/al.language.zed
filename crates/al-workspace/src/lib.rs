@@ -21,7 +21,7 @@ pub use dependency_sources::{
 pub use doctor::{doctor, DoctorReport, ProjectInfo, ToolchainInfo};
 pub use semantic_lifecycle::{
     ensure_builtins_loaded, ensure_error_codes_loaded, get_or_init_bridge, restart_bridge,
-    restart_bridge_if_current, set_builtins, shutdown_bridge,
+    restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
 pub use source_cache::{PackageKey, SourceSummaryCache};
@@ -415,6 +415,10 @@ pub enum CallGraphBuildError {
     State(#[from] WorkspaceStateError),
 }
 
+#[cfg(test)]
+pub(crate) type BridgeFactory =
+    Box<dyn Fn() -> Result<al_semantic::SemanticBridge, al_semantic::SemanticError> + Send + Sync>;
+
 /// ## Lock strategy
 ///
 /// Two RwLock flavors are used intentionally:
@@ -472,6 +476,9 @@ pub struct Workspace {
     pub error_codes: DashMap<String, String>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
     pub bridge_restart_count: std::sync::atomic::AtomicU32,
+    /// Builds the bridge value in tests instead of loading the runtime.
+    #[cfg(test)]
+    pub(crate) bridge_factory: std::sync::OnceLock<BridgeFactory>,
     /// One-shot guard for user-visible initialization failure notifications.
     pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
@@ -641,6 +648,8 @@ impl Workspace {
             builtins: std::sync::RwLock::new(Arc::new(Vec::new())),
             error_codes: DashMap::new(),
             bridge_restart_count: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            bridge_factory: std::sync::OnceLock::new(),
             semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
             package_info: std::sync::RwLock::new(Vec::new()),
             semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
