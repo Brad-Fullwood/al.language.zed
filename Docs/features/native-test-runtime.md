@@ -121,6 +121,8 @@ Instance methods that run locally:
   is converted to the declared key type, so `'abc'` is the key `ABC` of a
   `Dictionary of [Code[20], Integer]`. `Keys` returns a list of the key type and `Values` a list
   of the value type. The local runtime keeps the keys in insertion order. BC documents no order.
+  `Get(key, var value)` on a missing key returns false where its result is read and raises
+  `The given key was not present in the dictionary.` as a statement, as `Get(key)` does.
 - `List`, `Dictionary` and `TextBuilder` are references, as in AL: assigning one, or passing it
   without `var`, shares it. `GetRange(1, L.Count())` makes a copy of a list.
 - `TextBuilder`: `Append`, `AppendLine` (CRLF), `Length`, `ToText`, `Clear`, `Insert`, `Remove`,

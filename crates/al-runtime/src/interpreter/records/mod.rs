@@ -58,7 +58,7 @@ pub use validate::validate_relation;
 
 pub(crate) use collection_methods::{
     dict_lookup, dispatch_dict_method, dispatch_list_method, dispatch_text_method,
-    dispatch_textbuilder_method,
+    dispatch_textbuilder_method, DICTIONARY_KEY_NOT_FOUND,
 };
 pub use collection_methods::{
     supports_dict_method, supports_list_method, supports_text_method, supports_textbuilder_method,

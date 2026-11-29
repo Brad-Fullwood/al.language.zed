@@ -10,6 +10,11 @@ use crate::interpreter::value::{
 };
 use crate::interpreter::{error_info, eval_error};
 
+/// Business Central's error text for `Dictionary.Get` on a missing key, as a
+/// statement and in the one argument form (checks-A5.md round 4, D2-1, D2-3).
+pub(crate) const DICTIONARY_KEY_NOT_FOUND: &str =
+    "The given key was not present in the dictionary.";
+
 /// True if `method` is a `List of [T]` method implemented by the local runtime.
 pub fn supports_list_method(method: &str) -> bool {
     matches!(
@@ -962,7 +967,7 @@ pub(crate) fn dispatch_dict_method(
             [key] => match dict_key(key) {
                 Ok(key_text) => match entries.get(&key_text) {
                     Some((_, value)) => Eval::Normal(value.clone()),
-                    None => eval_error("Dictionary.Get: the key does not exist"),
+                    None => eval_error(DICTIONARY_KEY_NOT_FOUND),
                 },
                 Err(error) => crate::interpreter::unsupported_error(error),
             },

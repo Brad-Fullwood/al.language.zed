@@ -15,6 +15,8 @@ pub mod value;
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod optional_result_tests;
+#[cfg(test)]
 mod records_tests;
 #[cfg(test)]
 mod regression_tests;
