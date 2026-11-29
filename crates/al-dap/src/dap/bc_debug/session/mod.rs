@@ -53,6 +53,37 @@ mod transport;
 
 use transport::*;
 
+/// Value-free text for a log line about a frame that did not parse. A frame
+/// that parses as an object with a `type` field logs that type and its byte
+/// length, so arguments and targets stay out of the log. Any other frame keeps
+/// its first 200 characters. The result is capped at 500 characters.
+fn frame_excerpt(part: &str) -> String {
+    const EXCERPT_CHARS: usize = 200;
+    const MAX_CHARS: usize = 500;
+    let text = match serde_json::from_str::<serde_json::Value>(part) {
+        Ok(serde_json::Value::Object(map)) if map.contains_key("type") => {
+            format!("type={} length={}", map["type"], part.len())
+        }
+        _ if part.chars().count() > EXCERPT_CHARS => {
+            let head: String = part.chars().take(EXCERPT_CHARS).collect();
+            format!("{head}… ({} bytes)", part.len())
+        }
+        _ => part.to_string(),
+    };
+    text.chars().take(MAX_CHARS).collect()
+}
+
+/// The kind and position of a parse error. serde's own text can quote a
+/// value of the frame, such as `invalid type: string "..."`.
+fn parse_error_position(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
 async fn route_signalr_message(
     msg: SignalRMessage,
     event_tx: &mpsc::Sender<SignalRMessage>,
@@ -434,7 +465,11 @@ impl BcDebugSession {
                             return;
                         }
                     }
-                    Err(e) => warn!("Failed to parse coalesced SignalR message: {e}: {part}"),
+                    Err(e) => warn!(
+                        "Failed to parse coalesced SignalR message: {}: {}",
+                        parse_error_position(&e),
+                        frame_excerpt(&part)
+                    ),
                 }
             }
 
@@ -473,7 +508,11 @@ impl BcDebugSession {
                             }
                         }
                         Err(e) => {
-                            warn!("Failed to parse SignalR message: {e}: {part}");
+                            warn!(
+                                "Failed to parse SignalR message: {}: {}",
+                                parse_error_position(&e),
+                                frame_excerpt(part)
+                            );
                         }
                     }
                 }
@@ -1130,5 +1169,40 @@ mod disconnected_tests {
             .await
             .expect_err("a dropped connection cannot confirm StopDebugging");
         assert!(matches!(error, DapError::ConnectionFailed(_)), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod frame_excerpt_tests {
+    use super::frame_excerpt;
+
+    #[test]
+    fn frame_excerpt_keeps_no_variable_values() {
+        // The frame has no closing brace, so it does not parse and the
+        // 200-character cut applies. The value starts after character 250.
+        let part = format!(
+            "{{\"type\":1,\"pad\":\"{}\",\"arguments\":[{{\"Value\":\"SECRET\"}}]",
+            "p".repeat(250)
+        );
+        let excerpt = frame_excerpt(&part);
+        assert!(!excerpt.contains("SECRET"), "{excerpt}");
+        assert!(excerpt.chars().count() <= 500, "{excerpt}");
+    }
+
+    #[test]
+    fn parse_error_text_quotes_no_value() {
+        let error = serde_json::from_str::<u32>(r#""SECRET""#).unwrap_err();
+        assert!(error.to_string().contains("SECRET"));
+        let text = super::parse_error_position(&error);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("line 1"), "{text}");
+    }
+
+    #[test]
+    fn frame_excerpt_of_a_parsed_frame_names_the_type() {
+        let part = r#"{"type":1,"arguments":[{"Value":"SECRET"}]}"#;
+        let excerpt = frame_excerpt(part);
+        assert!(excerpt.contains("type=1"), "{excerpt}");
+        assert!(!excerpt.contains("SECRET"), "{excerpt}");
     }
 }

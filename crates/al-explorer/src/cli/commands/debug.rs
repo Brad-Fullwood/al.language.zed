@@ -185,25 +185,30 @@ pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
-            let params = serde_json::json!({"cmd": "stop", "forget": forget});
+            let params = stop_params(*forget);
             match request_checked(&mut client, "debug", Some(params)) {
                 Ok(result) => {
                     let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                     let stopped = debug_stop_actually_stopped(status);
-                    if json {
-                        print_json(&result);
-                    } else if status == "forgotten" {
-                        println!(
-                            "Debug session removed. Business Central may keep it until its own timeout."
-                        );
-                    } else if stopped {
-                        println!("Debug session stopped.");
-                    } else {
-                        println!("Debug stop: {}.", terminal_text(status));
-                    }
                     if stopped {
+                        if json {
+                            print_json(&result);
+                        } else if status == "forgotten" {
+                            println!(
+                                "Debug session removed. Business Central may keep it until its own timeout."
+                            );
+                        } else {
+                            println!("Debug session stopped.");
+                        }
                         ExitCode::SUCCESS
                     } else {
+                        let (stdout_json, stderr) = stop_failure_output(status, json);
+                        if let Some(object) = stdout_json {
+                            print_json(&object);
+                        }
+                        if let Some(line) = stderr {
+                            eprintln!("{line}");
+                        }
                         ExitCode::FAILURE
                     }
                 }
@@ -288,6 +293,25 @@ fn hotspots_text(spots: &[Value]) -> String {
 /// ("0 means the requested gate passed"), only the former should exit 0.
 fn debug_stop_actually_stopped(status: &str) -> bool {
     status == "stopped" || status == "forgotten"
+}
+
+/// The request `debug stop` sends to the daemon.
+fn stop_params(forget: bool) -> Value {
+    serde_json::json!({"cmd": "stop", "forget": forget})
+}
+
+/// Output for a `debug stop` answer that did not stop a session. With `--json`
+/// it is the error object for stdout. Otherwise it is the line for stderr.
+fn stop_failure_output(status: &str, json: bool) -> (Option<Value>, Option<String>) {
+    let message = format!("Debug stop: {}.", terminal_text(status));
+    if json {
+        (
+            Some(serde_json::json!({"error": message, "status": status})),
+            None,
+        )
+    } else {
+        (None, Some(message))
+    }
 }
 
 /// What `debug start` prints. The session is bound by opening `browserUrl`,
@@ -838,7 +862,7 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
 
 #[cfg(test)]
 mod debug_stop_exit_code_tests {
-    use super::debug_stop_actually_stopped;
+    use super::{debug_stop_actually_stopped, stop_failure_output, stop_params};
 
     #[test]
     fn stopped_status_is_success() {
@@ -858,6 +882,32 @@ mod debug_stop_exit_code_tests {
     #[test]
     fn unknown_status_is_not_success() {
         assert!(!debug_stop_actually_stopped("?"));
+    }
+
+    #[test]
+    fn stop_without_a_session_goes_to_stderr() {
+        let status = "no active debug session";
+        let (stdout, stderr) = stop_failure_output(status, false);
+        assert!(stdout.is_none(), "{stdout:?}");
+        let line = stderr.expect("a stderr line");
+        assert!(line.contains("no active debug session"), "{line}");
+        assert!(!debug_stop_actually_stopped(status));
+    }
+
+    #[test]
+    fn stop_without_a_session_has_an_error_key_in_json() {
+        let (stdout, stderr) = stop_failure_output("no active debug session", true);
+        assert!(stderr.is_none(), "{stderr:?}");
+        let object = stdout.expect("a JSON object for stdout");
+        let error = object["error"].as_str().expect("an error string");
+        assert!(error.contains("no active debug session"), "{error}");
+        assert_eq!(object["status"], "no active debug session");
+    }
+
+    #[test]
+    fn stop_sends_the_forget_flag() {
+        assert_eq!(stop_params(true)["forget"], true);
+        assert_eq!(stop_params(false)["forget"], false);
     }
 }
 
