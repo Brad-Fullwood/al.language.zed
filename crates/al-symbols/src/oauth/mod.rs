@@ -64,6 +64,48 @@ pub enum OAuthError {
     SignInRequired,
 }
 
+impl OAuthError {
+    /// The error for a log line. `Protocol` gives only the OAuth error code,
+    /// as its description can name the user. `Json` gives the parse error's
+    /// kind and position, as serde's text can quote a token.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::Protocol { error, .. } => format!("OAuth error: {error}"),
+            Self::Json(error) => json_error_position(error),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// The kind and position of a JSON parse error, with no text of the input.
+pub(crate) fn json_error_position(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
+#[cfg(test)]
+mod log_text_tests {
+    use super::OAuthError;
+
+    #[test]
+    fn log_text_keeps_the_code_and_drops_the_description() {
+        let error = OAuthError::Protocol {
+            error: "invalid_grant".to_string(),
+            description: "AADSTS50020: User account 'someone@example.com' is not in the tenant"
+                .to_string(),
+        };
+        assert_eq!(error.log_text(), "OAuth error: invalid_grant");
+        let parse = serde_json::from_str::<u32>(r#""eyJ0eXAiOiJKV1QiSECRET""#).unwrap_err();
+        let text = OAuthError::Json(parse).log_text();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("line 1"), "{text}");
+    }
+}
+
 /// Successful token response from the token endpoint.
 ///
 /// The `access_token`/`refresh_token` byte buffers are wiped from memory when

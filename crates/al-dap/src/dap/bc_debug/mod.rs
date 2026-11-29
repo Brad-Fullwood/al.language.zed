@@ -37,7 +37,6 @@ pub use position::{object_header_rows, object_line_shift};
 pub use rest::{get_metadata, get_web_endpoint, publish_app};
 pub use session::BcDebugSession;
 pub use session_config::{BcDebugConfig, BreakOnError, BreakOnRecordWrite};
-pub(crate) use wire::percent_encode_url;
 
 #[cfg(test)]
 pub(crate) use session::fake;

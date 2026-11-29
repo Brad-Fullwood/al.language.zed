@@ -67,7 +67,7 @@ restart/restart-frame, and step-back remain explicitly `false`.
 configuration phase, right after `initialized`) are queued per source rather than answered as
 permanently failed: the response reports `verified: false` with a "not started yet" message, and once
 the session starts each queued breakpoint is resolved/added on BC and a `breakpoint` event updates its
-verification (matched by `source.path` + `line`, since no BC id exists until then).
+verification. The queued response gives each breakpoint an id, and the `breakpoint` event sent after the session starts carries the same id.
 
 That capability boundary is based on the installed Microsoft AL 17.0.2273547 EditorServices protocol
 assembly and its live `HubBasedDebuggerService` contract, not on DAP type names alone. Its protocol

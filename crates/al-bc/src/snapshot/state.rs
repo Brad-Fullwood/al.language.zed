@@ -134,6 +134,12 @@ impl SessionStore {
         &self.dir
     }
 
+    /// Create the store folder private to the user, as [`SessionStore::save`]
+    /// does before it writes.
+    pub fn ensure_dir(&self) -> std::io::Result<()> {
+        create_private_dir(&self.dir)
+    }
+
     fn path_for(&self, context: &str) -> std::io::Result<PathBuf> {
         if !is_guid(context) || context.trim() != context {
             return Err(std::io::Error::new(
@@ -231,15 +237,18 @@ impl SessionStore {
     }
 }
 
+/// The store folder, private to the user. On Unix it is 0700 also when an
+/// earlier run left it at another mode, and a link or a folder another user
+/// can replace is refused (`al_types::private_dir::ensure_private_dir`).
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        al_types::private_dir::ensure_private_dir(dir, "the snapshot session store")
     }
-    builder.create(dir)
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +289,33 @@ mod tests {
             finished_at: None,
             profile: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_makes_an_existing_store_folder_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sessions");
+        std::fs::create_dir(&store_dir).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SessionStore::at(&store_dir)
+            .save(&record(CTX_A, 1))
+            .unwrap();
+        let mode = std::fs::metadata(&store_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode is {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_a_store_folder_that_is_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(SessionStore::at(&link).save(&record(CTX_A, 1)).is_err());
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
     }
 
     #[test]
