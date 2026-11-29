@@ -8800,3 +8800,88 @@ fn calcfields_then_modify_on_a_temporary_record_keeps_the_value() {
         Value::Text("7 0 0 17".into())
     );
 }
+
+const CALC_ROW_TABLE: &str = r#"table 50320 "Calc Row"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+        field(4; Txt; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Id) { Clustered = true; }
+    }
+}
+"#;
+
+const CALC_ROW_TESTS: &str = r#"codeunit 50321 "Calc Row Tests"
+{
+    procedure Plain(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Txt := 'kept';
+        T.CalcFields(Txt);
+        exit(T.Txt);
+    end;
+
+    procedure Qualified(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Txt := 'kept';
+        T.CalcFields(T.Txt);
+        exit(T.Txt);
+    end;
+
+    procedure QualifiedFilter(): Integer
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Id := 1;
+        T.Txt := 'a';
+        T.Insert();
+        T.Id := 2;
+        T.Txt := 'b';
+        T.Insert();
+        T.SetRange(T.Txt, 'b');
+        exit(T.Count());
+    end;
+
+    procedure Caught(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        asserterror T.CalcFields(Txt);
+        exit(GetLastErrorText());
+    end;
+}
+"#;
+
+/// checks-A5.md round 4, D3-1: CalcFields on a normal field raises an AL
+/// error, and asserterror catches it.
+#[test]
+fn calcfields_on_a_normal_field_raises_the_bc_error() {
+    let files = [
+        ("/ws/CalcRow.al", CALC_ROW_TABLE),
+        ("/ws/CalcRowTests.al", CALC_ROW_TESTS),
+    ];
+    let expected = "The Txt field in the Calc Row table must be a FlowField.";
+    for proc in ["Plain", "Qualified"] {
+        assert_eq!(
+            error_message(run(&files, "Calc Row Tests", proc, vec![])),
+            expected,
+            "{proc}"
+        );
+    }
+    assert_eq!(
+        ok(run(&files, "Calc Row Tests", "Caught", vec![])),
+        Value::Text(expected.into())
+    );
+    assert_eq!(
+        ok(run(&files, "Calc Row Tests", "QualifiedFilter", vec![])),
+        Value::Integer(1),
+        "a field argument written as Rec.Field"
+    );
+}

@@ -358,9 +358,10 @@ pub(super) fn dispatch_calcsums(
     Eval::Normal(Value::Empty)
 }
 
-/// `Rec.CalcFields(F1, F2, …)` — evaluate each named FlowField and store the
-/// result into the current buffer. Non-FlowField (or unparseable) args are
-/// ignored, matching BC's tolerance of explicitly-listed normal fields.
+/// `Rec.CalcFields(F1, F2, …)` evaluates each named FlowField and stores the
+/// result in the current buffer. A normal field raises the AL error BC raises
+/// (checks-A5.md round 4, D3), and a FlowField whose formula the local runtime
+/// cannot calculate gives the unsupported error.
 pub(super) fn dispatch_calcfields(
     table: &TableRef,
     handle: u64,
@@ -376,7 +377,7 @@ pub(super) fn dispatch_calcfields(
         Err(e) => return crate::interpreter::unsupported_error(e),
     };
     // Resolve each field name to its number + formula up front (one borrow).
-    let targets: Vec<(FieldNo, Option<super::table_meta::FlowDef>)> = {
+    let targets: Vec<(FieldNo, super::table_meta::FlowDef)> = {
         let store = ctx.records.get_mut(&key).expect("store just ensured");
         let mut targets = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -385,19 +386,21 @@ pub(super) fn dispatch_calcfields(
                 Ok(field_no) => field_no,
                 Err(error) => return eval_error(format!("CalcFields: {error}")),
             };
-            targets.push((field_no, store.flowfields.get(&field_no).cloned()));
+            let Some(formula) = store.flowfields.get(&field_no).cloned() else {
+                return eval_error(format!(
+                    "The {} field in the {} table must be a FlowField.",
+                    super::store::field_part(&name),
+                    store.record.table_name
+                ));
+            };
+            targets.push((field_no, formula));
         }
         targets
     };
     for (field_no, formula) in targets {
         let formula = match formula {
-            Some(Ok(formula)) => formula,
-            Some(Err(reason)) => return crate::interpreter::unsupported_error(reason),
-            None => {
-                return eval_error(format!(
-                    "CalcFields: field number {field_no} is not a supported FlowField"
-                ))
-            }
+            Ok(formula) => formula,
+            Err(reason) => return crate::interpreter::unsupported_error(reason),
         };
         match eval_flowfield(ctx, &key, handle, &formula) {
             Eval::Normal(v) => {

@@ -54,13 +54,27 @@ impl RecordStore {
     /// Resolve a field name through the parsed workspace schema.
     pub(super) fn resolve_field(&self, name: &str) -> Result<FieldNo, String> {
         let key = name.unquote_identifier().to_ascii_lowercase();
-        self.field_by_name.get(&key).copied().ok_or_else(|| {
-            format!(
-                "field '{}' is not declared on workspace table '{}'",
-                name.unquote_identifier(),
-                self.record.table_name
-            )
-        })
+        let qualified_field = || {
+            // `Rec.CalcFields(Rec.Balance)`: a field argument may name its
+            // record variable first.
+            let dot = unquoted_dot(name)?;
+            let field = name[dot + 1..]
+                .trim()
+                .unquote_identifier()
+                .to_ascii_lowercase();
+            self.field_by_name.get(&field).copied()
+        };
+        self.field_by_name
+            .get(&key)
+            .copied()
+            .or_else(qualified_field)
+            .ok_or_else(|| {
+                format!(
+                    "field '{}' is not declared on workspace table '{}'",
+                    name.unquote_identifier(),
+                    self.record.table_name
+                )
+            })
     }
 
     /// Take the view for `handle` out of the store, creating a fresh one for a
@@ -289,6 +303,30 @@ pub(crate) fn fork_record_for_by_value(ctx: &mut DispatchCtx, rv: &mut RecordVal
     }
     store.put_view(handle, view);
     rv.handle = Some(handle);
+}
+
+/// The field part of a field argument, `Txt` of `Rec.Txt`, unquoted.
+pub(super) fn field_part(name: &str) -> std::borrow::Cow<'_, str> {
+    match unquoted_dot(name) {
+        Some(dot) => name[dot + 1..].trim().unquote_identifier(),
+        None => name.unquote_identifier(),
+    }
+}
+
+/// The byte position of the first `.` outside double quotes in `name`, when
+/// text stands on both sides of it.
+fn unquoted_dot(name: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (i, c) in name.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => {
+                return (i > 0 && i + 1 < name.len()).then_some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
