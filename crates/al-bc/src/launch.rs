@@ -135,7 +135,10 @@ impl BcServerConfig {
     pub fn display_name(&self) -> String {
         match self.environment_type {
             EnvironmentType::OnPrem => {
-                let server = self.server.as_deref().unwrap_or("?");
+                let server = self
+                    .server
+                    .as_deref()
+                    .map_or_else(|| "?".to_string(), without_user_info);
                 let instance = self.server_instance.as_deref().unwrap_or("?");
                 format!("{}/{}", server, instance)
             }
@@ -360,6 +363,23 @@ fn has_user_info(server: &str) -> bool {
     authority.contains('@')
 }
 
+/// `server` with any user information in its authority replaced by `***`,
+/// for log lines and messages. A value with user information can hold a
+/// password.
+#[must_use]
+pub fn without_user_info(server: &str) -> String {
+    let (scheme, rest) = match server.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), server),
+    };
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}***{}{tail}", &authority[at..]),
+        None => server.to_string(),
+    }
+}
+
 /// The reason `server` is refused, or `None` when [`is_safe_http_server`] accepts it.
 #[must_use]
 pub fn server_refusal(server: &str) -> Option<&'static str> {
@@ -385,7 +405,7 @@ pub fn server_refusal(server: &str) -> Option<&'static str> {
 pub fn server_with_scheme(server: &str) -> Option<String> {
     let server = server.trim();
     if let Some(reason) = server_refusal(server) {
-        warn!(server = %server, "refusing to build a request URL: {reason}");
+        warn!(server = %without_user_info(server), "refusing to build a request URL: {reason}");
         return None;
     }
     // `is_safe_http_server` has already required the scheme, in any case, to
@@ -992,6 +1012,28 @@ mod tests {
         let mut cfg = onprem_config();
         cfg.server_instance = Some("..".to_string());
         assert!(cfg.dev_packages_url(&make_dep()).is_none());
+    }
+
+    #[test]
+    fn user_information_is_kept_out_of_log_text() {
+        assert_eq!(
+            without_user_info("http://admin@bc.corp.local:7049/BC"),
+            "http://***@bc.corp.local:7049/BC"
+        );
+        assert_eq!(without_user_info("bc.corp.local"), "bc.corp.local");
+        let config = BcServerConfig {
+            name: "on-prem".into(),
+            environment_type: EnvironmentType::OnPrem,
+            server: Some("http://admin@bc.corp.local".into()),
+            server_instance: Some("BC".into()),
+            port: None,
+            environment_name: None,
+            tenant: None,
+            authentication: AuthMethod::Windows,
+            accept_invalid_certs: false,
+            debug_args: serde_json::Value::Null,
+        };
+        assert_eq!(config.display_name(), "http://***@bc.corp.local/BC");
     }
 
     #[test]
