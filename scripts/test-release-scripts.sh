@@ -417,16 +417,44 @@ test_bash32_portability() {
     fi
 }
 
+# run_printed_checksum <label> <asset> <printed step> <PATH>
+# Runs the checksum line that al-bin.sh prints, in a directory with the archive and a
+# checksums.txt that also lists a second asset. The printed grep has to leave that line
+# out, or sha256sum -c fails on the file that is not there.
+run_printed_checksum() {
+    local label="$1" asset="$2" printed="$3" run_path="$4" fx
+    fx="$t/printed-checksum-${asset}"
+    assert_in_t "${fx}"
+    mkdir -p "${fx}"
+    printf 'archive bytes\n' > "${fx}/${asset}"
+    (cd "${fx}" && sha256sum "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
+    expect_exit 0 "${label}: printed checksum step passes"
+    expect_in stdout "${asset}: OK" "${label}: printed checksum step checks ${asset}"
+}
+
 # al-bin.sh prints the manual install steps when it finds no binaries. They name the
 # plugin's release tag, the asset for the platform uname reports and a checksum step.
 # A copy of the script runs with a stub uname, a PATH without al-explorer and a data
 # directory under $t, so nothing on this machine is found.
 test_plugin_manual_install() {
-    local dir="$t/plugin-manual" version case_os case_arch asset sum extract
+    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum
     assert_in_t "${dir}"
     mkdir -p "${dir}/plugin/scripts" "${dir}/stub" "${dir}/home"
     cp -p "${REPO}/plugin/scripts/al-bin.sh" "${dir}/plugin/scripts/al-bin.sh"
     version="v$(awk -F'"' '/^version = / { print $2; exit }' "${REPO}/extension.toml")"
+    # Stands in for shasum before 6.01: -a 256 works, --ignore-missing is an unknown option.
+    mkdir -p "${dir}/old-shasum"
+    cat > "${dir}/old-shasum/shasum" <<'STUB'
+#!/bin/sh
+for arg in "$@"; do
+    [ "${arg}" != --ignore-missing ] || { echo "Unknown option: ignore-missing" >&2; exit 1; }
+done
+[ "$1" != -a ] || shift 2
+exec sha256sum "$@"
+STUB
+    chmod 755 "${dir}/old-shasum/shasum"
     for case_os in "Linux x86_64 al-linux-x86_64.tar.gz sha256sum tar" \
         "Darwin arm64 al-macos-aarch64.tar.gz shasum tar" \
         "MINGW64_NT-10.0-19045 x86_64 al-windows-x86_64.zip sha256sum Expand-Archive"; do
@@ -440,12 +468,37 @@ test_plugin_manual_install() {
         expect_in stderr "releases/download/${version}/${asset}" "plugin manual install ${case_os}: names ${asset} of ${version}"
         expect_in stderr "releases/download/${version}/checksums.txt" "plugin manual install ${case_os}: downloads checksums.txt"
         expect_in stderr "${sum}" "plugin manual install ${case_os}: checks the archive with ${sum}"
-        expect_in stderr "-c checksums.txt --ignore-missing" "plugin manual install ${case_os}: checksum step"
+        want_sum="${sum}"
+        [ "${sum}" != shasum ] || want_sum="shasum -a 256"
+        expect_in stderr "grep -F -e \"  ${asset}\" -e \" *${asset}\" checksums.txt | ${want_sum} -c -" "plugin manual install ${case_os}: checksum step"
+        if grep -qF -- "--ignore-missing" <<< "${ERR}"; then
+            fail "plugin manual install ${case_os}: prints --ignore-missing: ${ERR}"
+        fi
+        pass "plugin manual install ${case_os}: no --ignore-missing"
+        printed="$(grep -F "checksums.txt | " <<< "${ERR}" | sed 's/^ *//' || true)"
+        [ -n "${printed}" ] || fail "plugin manual install ${case_os}: no checksum step printed: ${ERR}"
         expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
         if grep -qF "releases/latest" <<< "${ERR}"; then
             fail "plugin manual install ${case_os}: names releases/latest: ${ERR}"
         fi
         pass "plugin manual install ${case_os}: no releases/latest"
+        if grep -qF "command not found" <<< "${ERR}"; then
+            fail "plugin manual install ${case_os}: a printed step failed to run: ${ERR}"
+        fi
+        pass "plugin manual install ${case_os}: every step prints"
+        # Last, because run_printed_checksum calls run_cmd, which overwrites ERR.
+        if [ "${extract}" = tar ]; then
+            if [ "${sum}" = shasum ]; then
+                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:/usr/bin:/bin"
+                if command -v shasum >/dev/null 2>&1; then
+                    run_printed_checksum "plugin manual install ${case_os} with this machine's shasum" "${asset}" "${printed}" "$(dirname "$(command -v shasum)"):/usr/bin:/bin"
+                else
+                    echo "NOTE: no shasum on PATH, skipped the real shasum run for ${case_os}"
+                fi
+            else
+                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "/usr/bin:/bin"
+            fi
+        fi
     done
     # Under Git Bash, PowerShell gets the folder in its Windows form.
     cat > "${dir}/stub/cygpath" <<'STUB'
@@ -458,6 +511,22 @@ STUB
         bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
     expect_exit 127 "plugin manual install with cygpath: no binaries found"
     expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" "plugin manual install with cygpath: Expand-Archive gets the Windows path"
+    rm -f "${dir}/stub/cygpath"
+    # A single quote in the Windows path is doubled inside the PowerShell string.
+    cat > "${dir}/stub/cygpath" <<'STUB'
+#!/bin/sh
+[ "$1" = -w ] || exit 2
+printf '%s\n' 'C:\Users\O'\''Brien\al-bc\bin'
+STUB
+    chmod 755 "${dir}/stub/cygpath"
+    run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
+        bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
+    expect_exit 127 "plugin manual install with an apostrophe in the Windows path: no binaries found"
+    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\Users\\O''Brien\\al-bc\\bin'" "plugin manual install with an apostrophe: PowerShell doubles the quote"
+    if grep -qF "command not found" <<< "${ERR}"; then
+        fail "plugin manual install with an apostrophe: a printed step failed to run: ${ERR}"
+    fi
+    pass "plugin manual install with an apostrophe: every step prints"
     rm -f "${dir}/stub/cygpath"
 }
 
