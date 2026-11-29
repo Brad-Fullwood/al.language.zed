@@ -117,8 +117,9 @@ Restricted Mode, although Zed's dialog says Restricted Mode prevents MCP server 
 `al-explorer trust` records the project, the MCP server drops the project's privileged settings
 and names them in its log and in the `instructions` it hands the agent. At startup it reads the
 project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
-dotnet tool store. Only when neither has it does it run `which al` (`where al` on Windows) from
-`PATH`. It starts no other program at startup and runs no program or assembly the project names.
+dotnet tool store, then in the `PATH` folders, which it reads itself without starting a program.
+It skips a relative `PATH` entry and a toolchain inside the project folder. It starts no program at
+startup and runs no program or assembly the project names.
 The .NET bridge loads later, on a tool call that needs it, from the al-lsp install and the AL
 toolchain. A tool call that builds runs `alc` without the dropped settings.
 

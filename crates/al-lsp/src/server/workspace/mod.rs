@@ -101,13 +101,16 @@ pub(crate) async fn initialize_workspace(
     // find_toolchain() does sync filesystem traversal (PATH walk, ALTool
     // probe) which can take tens of ms — must run on a blocking thread so
     // we don't stall the tokio runtime during init.
-    let toolchain_result = tokio::task::spawn_blocking(crate::toolchain::find_toolchain)
-        .await
-        .unwrap_or_else(|join_err| {
-            Err(al_project::errors::DiscoveryError::Io(
-                std::io::Error::other(format!("find_toolchain task panicked: {join_err}")),
-            ))
-        });
+    let toolchain_root = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok());
+    let toolchain_result = tokio::task::spawn_blocking(move || {
+        al_project::toolchain::find_toolchain_for(toolchain_root.as_deref())
+    })
+    .await
+    .unwrap_or_else(|join_err| {
+        Err(al_project::errors::DiscoveryError::Io(
+            std::io::Error::other(format!("find_toolchain task panicked: {join_err}")),
+        ))
+    });
     if session_cancelled(&session) {
         return Ok(());
     }

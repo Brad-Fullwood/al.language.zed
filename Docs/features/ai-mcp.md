@@ -21,8 +21,9 @@ a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 At startup (`run_mcp`) the server applies [project trust](project-trust.md) before it reads the
 project: until `al-explorer trust` records the project, its privileged settings are dropped and
 named in the log and in the `instructions` the agent gets. It then indexes the AL files and symbol
-packages. The only program it may start at startup is `which al` (`where al` on Windows), when the
-toolchain is not in `AL_TOOL_PATH` or the dotnet tool store. Zed was seen to start this server
+packages. It starts no program at startup. The toolchain search reads `AL_TOOL_PATH`, the dotnet
+tool store and then the `PATH` folders itself. It skips a relative `PATH` entry and a toolchain
+inside the project folder, or inside the working folder when there is no project. Zed was seen to start this server
 and let it index the project while Zed still had the project in Restricted Mode.
 
 ### Concurrency and cancellation
