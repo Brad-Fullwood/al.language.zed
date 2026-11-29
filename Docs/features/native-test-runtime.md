@@ -362,7 +362,8 @@ tests from blocked server tests.
 - Workspace enum ordinals are exact. Dependency-only enum values route to live BC because package
   symbols do not provide executable source through the interpreter's source catalog.
 - Global functions outside `supports_global_builtin` route the test to live BC.
-  `Format` renders in the en-US culture the rest of the runtime uses (`MM/DD/YYYY`, `,` thousands).
+  `Format` renders as a language 1033 server does: a Date as `MM/DD/YY`, a Time as ` 1:30:01 PM`,
+  a Decimal with `,` thousands and an Integer without them.
   A picture component it does not know, or one that does not fit the value's type, fails with an
   error instead of being ignored.
 - `MaxStrLen` is exact for bounded `Text[N]` and `Code[N]` variables and parameters. Unbounded text
