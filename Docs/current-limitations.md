@@ -37,9 +37,14 @@ live in [ROADMAP.md](../ROADMAP.md).
   fallback representation actually returned.
 - The inline test run button appears only beside a test procedure whose name
   holds letters with their combining marks, digits, spaces, `_`, `-` and `.`,
-  inside the double quotes of a quoted name. The button hands the name to the "AL: Run Test" task, so a name
-  with any other character, such as `$`, `;` or a backtick, gets no button. Run
-  such a test from "AL: Run All Tests" or with `al-explorer test-run`.
+  inside the double quotes of a quoted name, and does not start with `-`. The
+  button hands the name to the "AL: Run Test" task, and Zed runs that task as one
+  command line through your shell (for example
+  `bash -i -c 'al-explorer test-run 50150 --method "Quoted Name"'`), so the shell
+  reads the name. The name rule keeps shell syntax out of that line, and a name
+  that starts with `-` would read as an option of `al-explorer`. A name with any
+  other character, such as `$`, `;` or a backtick, gets no button. Run such a test
+  from "AL: Run All Tests" or with `al-explorer test-run`.
 
 ## Native test runtime
 
@@ -81,6 +86,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   the `Not supported by the local runtime:` error.
 - `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay` needs the same client and returns the same
   error. `validate` and `diff` work offline.
+- The native runtime formats and reads text as a server session in language 1033 (English, United
+  States) does: `Format` gives a Date as `MM/DD/YY` and a Time as ` 1:30:01 PM`, and `Evaluate`
+  reads those forms. A test that asserts on such text for another language passes on a server
+  in that language and fails in the native run.
 
 ## Debugging and Business Central
 

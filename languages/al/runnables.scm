@@ -9,10 +9,11 @@
 ; $ZED_CUSTOM_method. Captures that start with an underscore are not exposed.
 ; AL attribute names are case insensitive, so the attribute match is too.
 ;
-; The task passes both captures to a command. A name gets a button only when
-; it holds letters with their combining marks, digits, spaces, "_", "-" and
-; ".", inside the double quotes of a quoted name, so a name with shell syntax
-; in it gets no button.
+; Zed runs the task as one command line through the user's shell, so the shell
+; reads the name. A name gets a button only when it holds letters with their
+; combining marks, digits, spaces, "_", "-" and ".", inside the double quotes
+; of a quoted name, and does not start with "-", so a name with shell syntax in
+; it gets no button and a name is never read as an option of --method.
 
 (object_declaration
   kind: (kw_codeunit)
@@ -24,5 +25,5 @@
         (#match? @_attr "(?i)^test$"))
       name: (name [(identifier) (quoted_identifier)] @run @method)))
   (#match? @codeunit "^[0-9]+$")
-  (#match? @method "^(\"[\\p{L}\\p{M}0-9 _.-]+\"|[\\p{L}\\p{M}0-9_.-]+)$")
+  (#match? @method "^(\"[\\p{L}\\p{M}0-9 _.][\\p{L}\\p{M}0-9 _.-]*\"|[\\p{L}\\p{M}0-9_.][\\p{L}\\p{M}0-9_.-]*)$")
   (#set! tag "al-test"))

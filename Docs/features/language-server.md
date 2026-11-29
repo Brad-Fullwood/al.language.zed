@@ -120,7 +120,7 @@ Handled in `server/commands.rs`:
 | `al.compile` | Build the project (`alc` when the toolchain is found, else the native emitter, `al.useOfficialCompiler` forces either) |
 | `al.applyRecommendedSettings` | Add the recommended AL settings that the Zed settings file (`~/.config/zed/settings.json` on Linux) does not set yet, keep the values it already sets, add `al-lsp` to the AL language servers, keep a `.bak` copy of the old file, and write through a symbolic link |
 
-On the first open of an AL project with no AL settings in Zed, the server asks once whether to add the recommended settings to Zed's settings file. Project diagnostics start while the question is open. When symbol packages are missing, the server asks whether to download them and starts project diagnostics after the answer.
+Zed starts the server only after you trust the project in Zed's Restricted Mode dialog ("Trust and Continue"). On the first open of an AL project with no AL settings in Zed, the server asks once whether to add the recommended settings to Zed's settings file. Project diagnostics start while the question is open. When symbol packages are missing, the server asks whether to download them and starts project diagnostics after the answer.
 
 ### CodeLens command IDs
 

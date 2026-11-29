@@ -28,7 +28,11 @@ LSP_BIN := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-lsp
 EXPLORER_BIN := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-explorer
 # The JSON messages of the semantic al-lsp build. install-files takes the
 # bridge directory from the al-semantic build script `out_dir` they name.
+# The messages also name the executables, so the install finds them when
+# cargo's output directory moves.
 INSTALL_BUILD_MESSAGES := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-lsp-build-messages.json
+# al-explorer's build messages, read the same way.
+EXPLORER_BUILD_MESSAGES := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-explorer-build-messages.json
 # al-explorer and the `al` alias for the terminal. al-lsp is copied here too
 # for terminal use, but the extension does not look here.
 INSTALL_DIR ?= $(HOME)/.local/bin
@@ -83,14 +87,14 @@ install-build:
 	@echo "=== Building al-lsp (semantic) and al-explorer, profile $(INSTALL_PROFILE) ==="
 	@mkdir -p "$(TARGET_DIR)/$(INSTALL_PROFILE)"
 	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic --message-format=json-render-diagnostics > "$(INSTALL_BUILD_MESSAGES)"
-	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer
+	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer --message-format=json-render-diagnostics > "$(EXPLORER_BUILD_MESSAGES)"
 
 # Fast refresh of the semantic al-lsp and al-explorer: rebuild, copy, verify.
 install-lsp:
 	@echo "=== Rebuild + reinstall semantic al-lsp and al-explorer ==="
 	@mkdir -p "$(TARGET_DIR)/$(INSTALL_PROFILE)"
 	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic --message-format=json-render-diagnostics > "$(INSTALL_BUILD_MESSAGES)"
-	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer
+	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer --message-format=json-render-diagnostics > "$(EXPLORER_BUILD_MESSAGES)"
 	@$(MAKE) --no-print-directory install-files
 	@echo "Restart the AL language server in Zed (or reopen the .al file) to load it."
 
@@ -100,6 +104,9 @@ install-lsp:
 # default and the semantic build, so a later workspace build can replace a
 # linked binary with the stub build. The bridge directory goes next to each
 # copy, and al-explorer next to the managed al-lsp, which looks for it there.
+#
+# The executables are the ones the build messages name. Without messages,
+# they are the files under the target directory.
 #
 # Each destination gets a staging directory beside it. The copies go there,
 # the staged al-lsp must answer `--version`, and only then is each file moved
@@ -114,9 +121,18 @@ install-lsp:
 # alone. Use `al-explorer` in scripts.
 install-files:
 	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
-	@test -x "$(LSP_BIN)" || { echo "ERROR: $(LSP_BIN) missing, run 'make install-build' first."; exit 1; }
-	@test -x "$(EXPLORER_BIN)" || { echo "ERROR: $(EXPLORER_BIN) missing, run 'make install-build' first."; exit 1; }
 	@set -e; \
+	 lsp="$(LSP_BIN)"; explorer="$(EXPLORER_BIN)"; \
+	 if [ -f "$(INSTALL_BUILD_MESSAGES)" ]; then \
+	   x=$$(grep '"reason":"compiler-artifact"' "$(INSTALL_BUILD_MESSAGES)" | grep '"kind":\["bin"\]' | grep '"name":"al-lsp"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1); \
+	   if [ -n "$$x" ]; then lsp="$$x"; fi; \
+	 fi; \
+	 if [ -f "$(EXPLORER_BUILD_MESSAGES)" ]; then \
+	   x=$$(grep '"reason":"compiler-artifact"' "$(EXPLORER_BUILD_MESSAGES)" | grep '"kind":\["bin"\]' | grep '"name":"al-explorer"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1); \
+	   if [ -n "$$x" ]; then explorer="$$x"; fi; \
+	 fi; \
+	 [ -x "$$lsp" ] || { echo "ERROR: $$lsp missing, run 'make install-build' first."; exit 1; }; \
+	 [ -x "$$explorer" ] || { echo "ERROR: $$explorer missing, run 'make install-build' first."; exit 1; }; \
 	 mkdir -p "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; \
 	 a="$(INSTALL_DIR)/al"; claim_alias=0; \
 	 if [ -L "$$a" ]; then \
@@ -142,8 +158,8 @@ install-files:
 	 for dest in "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; do \
 	   stage="$$dest/.al-install.tmp"; \
 	   rm -rf "$$stage"; mkdir -p "$$stage"; \
-	   cp -p "$(LSP_BIN)" "$$stage/al-lsp"; \
-	   cp -p "$(EXPLORER_BIN)" "$$stage/al-explorer"; \
+	   cp -p "$$lsp" "$$stage/al-lsp"; \
+	   cp -p "$$explorer" "$$stage/al-explorer"; \
 	   cp -rp "$$bdir" "$$stage/bridge"; \
 	   "$$stage/al-lsp" --version >/dev/null || { echo "ERROR: staged $$stage/al-lsp does not run"; exit 1; }; \
 	   rm -rf "$$dest/bridge"; mv "$$stage/bridge" "$$dest/bridge"; \
@@ -163,11 +179,11 @@ install-files:
 	 stamp=$$("$(INSTALL_DIR)/al-lsp" --version); \
 	 [ -n "$$stamp" ] || { echo "ERROR: $(INSTALL_DIR)/al-lsp --version failed"; exit 1; }; \
 	 managed=$$("$(ZED_WORK_DIR)/dev/al-lsp" --version); \
-	 built=$$("$(LSP_BIN)" --version); \
+	 built=$$("$$lsp" --version); \
 	 if [ "$$managed" != "$$stamp" ]; then \
 	   echo "ERROR: installed al-lsp reports '$$managed', expected '$$stamp'"; exit 1; fi; \
 	 if [ "$$built" != "$$stamp" ]; then \
-	   echo "ERROR: $(LSP_BIN) reports '$$built' but the copy reports '$$stamp'"; exit 1; fi; \
+	   echo "ERROR: $$lsp reports '$$built' but the copy reports '$$stamp'"; exit 1; fi; \
 	 printf '%s\n' "$$stamp" > "$(ZED_WORK_DIR)/dev/BUILD"
 
 # The extension work directory, for the banner of scripts/dev-watch.sh.
@@ -177,6 +193,8 @@ print-zed-work-dir:
 # The short status `install` ends with. The dotnet check uses the rule the
 # toolchain itself applies (crates/al-project/src/toolchain.rs dotnet_program):
 # $AL_DOTNET_PATH, else `dotnet` on PATH. It is not a second lookup.
+# The dev link check compares canonical paths (pwd -P), so a clone reached
+# through a symlinked folder matches.
 install-status:
 	@echo ""
 	@echo "al-lsp:       $(ZED_WORK_DIR)/dev/al-lsp  [$$(cat "$(ZED_WORK_DIR)/dev/BUILD")]"
@@ -189,7 +207,8 @@ install-status:
 	@link="$(ZED_EXT_DIR)/al"; \
 	 if [ -L "$$link" ]; then \
 	   dest=$$(readlink "$$link"); \
-	   if [ "$$dest" = "$(ROOT)" ]; then echo "dev ext link: $$dest"; \
+	   real=$$(cd "$$link" 2>/dev/null && pwd -P); here=$$(cd "$(ROOT)" && pwd -P); \
+	   if [ -n "$$real" ] && [ "$$real" = "$$here" ]; then echo "dev ext link: $$dest"; \
 	   else echo "dev ext link: $$dest, points at another clone, not $(ROOT)"; fi; \
 	 elif [ -e "$$link" ]; then echo "dev ext link: $$link is not a link to this clone"; \
 	 else echo "dev ext link: missing"; fi
