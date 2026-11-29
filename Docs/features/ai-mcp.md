@@ -24,7 +24,7 @@ a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 answered while a long call (a live-BC `al_testsnapshot`, a full `al_build`) runs, and a client can
 tell a busy server from a dead one. Responses are written under a single stdout lock and may
 therefore arrive out of request order, which JSON-RPC allows.
-At most 8 `tools/call` requests run at once. Later calls wait in arrival order for a free slot,
+At most 8 `tools/call` requests run at once. Later calls wait for a free slot,
 with no limit on how many wait. `ping` is answered and `notifications/cancelled` is handled while they wait,
 and a call cancelled while it waits does not start. A `tools/call` that reuses the `id` of a call
 that is still running is refused with error code `-32600`, and the running call goes on and can
@@ -47,7 +47,7 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 
 | MCP tool | Internal method | Parameters | What it does |
 | --- | --- | --- | --- |
-| `al_call` | selected at call time | `method` (string, required), `params` (object, default `{}`) | Call any method in the shared daemon catalog through one generic entry point. |
+| `al_call` | selected at call time | `method` (string, required), `params` (object, default `{}`) | Call any method in the daemon's method catalog through one generic entry point. |
 | `al_debug` | `debug` | `cmd` (required) plus command-specific debug parameters | Drive a persistent BC debug session: start, breakpoint, state, stack, locals/globals/expansion, evaluate, continue, step, history, and stop. |
 | `al_snapshot` | `snapshot` | `action` (required) plus action-specific parameters | Snapshot debugging of a BC environment, see [snapshot-debugging](./snapshot-debugging.md): `start` needs `breakOnNext` and takes optional snappoints, status, finish to save the zip under `.snapshots`, list the sessions, show the stops of a zip. Production needs `allowProduction`. |
 | `al_build` | `compile` | | Compile the project. Uses Microsoft's `alc` when the AL toolchain is found and the native emitter otherwise. `al.useOfficialCompiler` forces either. Returns success, diagnostics, `.app` path. |
@@ -107,7 +107,8 @@ reaches 10,000 steps ends with a step whose `edgeType` is `truncated`, and its p
 
 Microsoft exposes a similar AL tool surface for Copilot and agent integrations. This project keeps
 the familiar names for common operations and also exposes dead-code, SQL-pattern, entrypoint, event,
-and impact analysis. All tools dispatch through the shared daemon used by `al-explorer`.
+and impact analysis. The MCP server (`al-lsp mcp`) runs the daemon's dispatcher in its own process, with its own workspace index and call graph, so it does not share memory or an index with the editor's language server or with an `al-explorer` daemon.
+A session with the editor, the command line tool and an MCP client runs three al-lsp processes for one project: the language server, the daemon the command line starts, and the MCP server.
 
 ## Design
 
