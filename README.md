@@ -111,6 +111,17 @@ release), the same way as the two steps of the resolution order under
 [Zed Integration](#zed-integration). The MCP server speaks newline-delimited JSON-RPC over stdio and
 forwards tool calls into the same daemon dispatcher used by the CLI.
 
+Zed was seen to start `al-lsp mcp` and let it index the project while the project was still in
+Restricted Mode, although Zed's dialog says Restricted Mode prevents MCP server integrations.
+`al-lsp` applies its own [project trust](Docs/features/project-trust.md) there: until
+`al-explorer trust` records the project, the MCP server drops the project's privileged settings
+and names them in its log and in the `instructions` it hands the agent. At startup it reads the
+project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
+dotnet tool store. Only when neither has it does it run `which al` (`where al` on Windows) from
+`PATH`. It starts no other program at startup and runs no program or assembly the project names.
+The .NET bridge loads later, on a tool call that needs it, from the al-lsp install and the AL
+toolchain. A tool call that builds runs `alc` without the dropped settings.
+
 Current MCP tools:
 
 - `al_call` - invoke any method in the shared daemon tool catalog, so every daemon method is reachable from MCP.
@@ -468,6 +479,25 @@ Install Rust with rustup first, on every platform: Zed builds the extension from
 1. Run `git clone --recurse-submodules https://github.com/Brad-Fullwood/al.language.zed`.
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
 3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
+
+### First open of a project
+
+1. Zed opens a project it has not seen before in Restricted Mode, with the dialog "Unrecognized
+   Project" and the buttons "Stay in Restricted Mode" and "Trust and Continue". Zed starts no
+   language server in Restricted Mode, so `al-lsp` starts after you click "Trust and Continue".
+   This is Zed's own trust. The project's AL settings that can load code, run programs or receive
+   credentials stay off until you also run `al-explorer trust` (see
+   [Settings that need project trust](#settings-that-need-project-trust)).
+2. "AL toolchain not found: ALTool is not installed. Install it with: dotnet tool install --global
+   Microsoft.Dynamics.BusinessCentral.Development.Tools" means `al-lsp` found no Microsoft AL
+   compiler (`alc`). The editor keeps working, and builds use the native emitter in place of `alc`.
+   To build with `alc`, run that command and restart the language server.
+3. "AL project has N missing symbol packages. Download now?" means packages that `app.json`
+   depends on are not in the package folder (`.alpackages` unless `al.packageCachePath` names
+   another). "From NuGet" downloads them there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
+   them from that Business Central environment. Until the packages are there, references to them
+   stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
+   later. Project diagnostics start after the answer.
 
 `make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 2, and `zed: install dev extension` on that clone downloads `al-lsp` from that release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download.
 
