@@ -196,22 +196,15 @@ pub fn resolve_server_launch(
 
 /// Resolve the al-lsp launch arguments from the AL settings block.
 ///
-/// `al.useOfficialLsp: true` (flat, dotted, or nested under `"al"`) delegates
+/// `al.useOfficialLsp: true` (flat, dotted, or nested under `"al"` with or
+/// without the `al.` prefix) delegates
 /// the session to Microsoft's official AL Language Server via `al-lsp
 /// --official-lsp` (requires ALTool v17+ on the machine). Otherwise the
 /// built-in native server runs over stdio.
 ///
 /// `binary.arguments` is not a source here: see [`resolve_server_launch`].
 pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<String> {
-    let use_official = user_settings
-        .and_then(|s| {
-            s.get("useOfficialLsp")
-                .or_else(|| s.get("al.useOfficialLsp"))
-                .or_else(|| s.get("al").and_then(|al| al.get("useOfficialLsp")))
-        })
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if use_official {
+    if merged_bool(user_settings, "useOfficialLsp") {
         vec!["--official-lsp".to_string()]
     } else {
         vec!["--stdio".to_string()]
@@ -225,25 +218,26 @@ pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<Str
 ///
 /// 1. Default: the native BC debug adapter (`--dap`) - our own implementation
 ///    that speaks DAP and talks to BC over REST + SignalR directly.
-/// 2. `al.useOfficialDap: true` (flat, dotted, or nested under `"al"`)
-///    delegates to Microsoft's EditorServices.Host proxy (`--dap-legacy`).
+/// 2. `al.useOfficialDap: true` (flat, dotted, or nested under `"al"` with or
+///    without the `al.` prefix) delegates to Microsoft's EditorServices.Host proxy (`--dap-legacy`).
 ///
 /// There is no automatic fallback: if the native adapter fails it surfaces an
 /// error rather than silently switching to the Microsoft proxy.
 pub fn resolve_dap_backend_flag(user_settings: Option<&serde_json::Value>) -> &'static str {
-    let use_official = user_settings
-        .and_then(|s| {
-            s.get("useOfficialDap")
-                .or_else(|| s.get("al.useOfficialDap"))
-                .or_else(|| s.get("al").and_then(|al| al.get("useOfficialDap")))
-        })
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if use_official {
+    if merged_bool(user_settings, "useOfficialDap") {
         "--dap-legacy"
     } else {
         "--dap"
     }
+}
+
+/// The boolean `key` after the merge `apply_al_settings_to_config` applies, so
+/// every settings shape is read. A missing or non-boolean value is `false`.
+fn merged_bool(user_settings: Option<&serde_json::Value>, key: &str) -> bool {
+    user_settings
+        .map(|settings| merge_al_settings(&json!({}), settings))
+        .and_then(|merged| merged.get(key).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Resolve `al.dotnetPath` from every settings shape accepted by the extension,

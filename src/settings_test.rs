@@ -146,6 +146,7 @@ fn resolve_server_args_honors_use_official_lsp_in_all_shapes() {
         serde_json::json!({"useOfficialLsp": true}),
         serde_json::json!({"al.useOfficialLsp": true}),
         serde_json::json!({"al": {"useOfficialLsp": true}}),
+        serde_json::json!({"al": {"al.useOfficialLsp": true}}),
     ] {
         assert_eq!(
             crate::settings::resolve_server_args(Some(&shape)),
@@ -233,6 +234,7 @@ fn resolve_dap_backend_flag_honors_use_official_dap_in_all_shapes() {
         serde_json::json!({"useOfficialDap": true}),
         serde_json::json!({"al.useOfficialDap": true}),
         serde_json::json!({"al": {"useOfficialDap": true}}),
+        serde_json::json!({"al": {"al.useOfficialDap": true}}),
     ] {
         assert_eq!(
             crate::settings::resolve_dap_backend_flag(Some(&shape)),

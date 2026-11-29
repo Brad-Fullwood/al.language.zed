@@ -26,6 +26,9 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT)/target)
 INSTALL_PROFILE := editor
 LSP_BIN := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-lsp
 EXPLORER_BIN := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-explorer
+# The JSON messages of the semantic al-lsp build. install-files takes the
+# bridge directory from the al-semantic build script `out_dir` they name.
+INSTALL_BUILD_MESSAGES := $(TARGET_DIR)/$(INSTALL_PROFILE)/al-lsp-build-messages.json
 # al-explorer and the `al` alias for the terminal. al-lsp is copied here too
 # for terminal use, but the extension does not look here.
 INSTALL_DIR ?= $(HOME)/.local/bin
@@ -78,13 +81,15 @@ install: install-build wasm
 install-build:
 	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
 	@echo "=== Building al-lsp (semantic) and al-explorer, profile $(INSTALL_PROFILE) ==="
-	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic
+	@mkdir -p "$(TARGET_DIR)/$(INSTALL_PROFILE)"
+	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic --message-format=json-render-diagnostics > "$(INSTALL_BUILD_MESSAGES)"
 	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer
 
 # Fast refresh of the semantic al-lsp and al-explorer: rebuild, copy, verify.
 install-lsp:
 	@echo "=== Rebuild + reinstall semantic al-lsp and al-explorer ==="
-	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic
+	@mkdir -p "$(TARGET_DIR)/$(INSTALL_PROFILE)"
+	cargo build --profile $(INSTALL_PROFILE) -p al-lsp --bin al-lsp --features semantic --message-format=json-render-diagnostics > "$(INSTALL_BUILD_MESSAGES)"
 	cargo build --profile $(INSTALL_PROFILE) -p al-explorer --bin al-explorer
 	@$(MAKE) --no-print-directory install-files
 	@echo "Restart the AL language server in Zed (or reopen the .al file) to load it."
@@ -121,8 +126,19 @@ install-files:
 	 elif [ ! -e "$$a" ]; then claim_alias=1; \
 	 elif cmp -s "$$a" "$(INSTALL_DIR)/al-explorer"; then claim_alias=1; \
 	 fi; \
-	 bdir=$$(ls -dt "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge 2>/dev/null | head -1); \
- if [ -z "$$bdir" ]; then echo "ERROR: no semantic bridge under $(TARGET_DIR)/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge, run 'make install-build' first. Nothing was installed."; exit 1; fi; \
+	 bdir=""; \
+	 if [ -f "$(INSTALL_BUILD_MESSAGES)" ]; then \
+	   out=$$(grep '"reason":"build-script-executed"' "$(INSTALL_BUILD_MESSAGES)" | grep '"package_id":"path+file:[^"]*/crates/al-semantic#' | sed -n 's/.*"out_dir":"\([^"]*\)".*/\1/p' | tail -1); \
+	   if [ -n "$$out" ] && [ -d "$$out/bridge" ]; then bdir="$$out/bridge"; fi; \
+	 fi; \
+	 if [ -z "$$bdir" ]; then \
+	   n=0; \
+	   for d in "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge; do \
+	     if [ -d "$$d" ]; then n=$$((n + 1)); bdir="$$d"; fi; \
+	   done; \
+	   if [ "$$n" -gt 1 ]; then echo "ERROR: $$n semantic bridge builds under $(TARGET_DIR)/$(INSTALL_PROFILE)/build, and no al-lsp build messages in $(INSTALL_BUILD_MESSAGES) name one. Run 'make install-build' first. Nothing was installed."; exit 1; fi; \
+	 fi; \
+	 if [ -z "$$bdir" ]; then echo "ERROR: no semantic bridge under $(TARGET_DIR)/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge, run 'make install-build' first. Nothing was installed."; exit 1; fi; \
 	 for dest in "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; do \
 	   stage="$$dest/.al-install.tmp"; \
 	   rm -rf "$$stage"; mkdir -p "$$stage"; \
@@ -170,7 +186,13 @@ install-status:
 	@echo "dotnet:       $$("$${AL_DOTNET_PATH:-dotnet}" --version >/dev/null 2>&1 && echo yes || echo no)"
 	@echo "wasm:         $$([ -f "$(WASM_BIN)" ] && echo built || echo missing)"
 	@echo "grammar:      $$([ -f "$(ROOT)/grammars/al.wasm" ] && echo built || echo 'not built yet, Zed builds it when the dev extension installs')"
-	@echo "dev ext link: $$([ -e "$(ZED_EXT_DIR)/al" ] && echo present || echo missing)"
+	@link="$(ZED_EXT_DIR)/al"; \
+	 if [ -L "$$link" ]; then \
+	   dest=$$(readlink "$$link"); \
+	   if [ "$$dest" = "$(ROOT)" ]; then echo "dev ext link: $$dest"; \
+	   else echo "dev ext link: $$dest, points at another clone, not $(ROOT)"; fi; \
+	 elif [ -e "$$link" ]; then echo "dev ext link: $$link is not a link to this clone"; \
+	 else echo "dev ext link: missing"; fi
 	@echo ""
 	@echo "Left to do in Zed: run 'zed: install dev extension' and choose this clone, the first time and after each pull, so Zed loads the extension built from the same commit as al-lsp."
 

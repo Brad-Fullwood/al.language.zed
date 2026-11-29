@@ -792,9 +792,10 @@ fn cloud_debug_snippets_carry_a_tenant() {
 /// were removed and later restored (commit 3bc8a90e), and one of the two
 /// passages that describe them was left saying the package ships none, so a
 /// reader who stopped at the first section concluded the tasks did not exist.
-/// Tie both numbers to the file they describe.
+/// A count in the prose went stale the same way when a task was added, so the
+/// docs name the file and give no count.
 #[test]
-fn readme_task_count_matches_the_shipped_language_package() {
+fn docs_name_the_shipped_task_file_and_give_no_task_count() {
     let readme = include_str!("../README.md");
     let tasks: serde_json::Value = serde_json::from_str(include_str!("../languages/al/tasks.json"))
         .expect("languages/al/tasks.json must be valid JSON");
@@ -805,15 +806,36 @@ fn readme_task_count_matches_the_shipped_language_package() {
     assert!(
         !tasks.is_empty(),
         "languages/al/tasks.json is empty, so every README passage describing \
-         the shipped tasks needs rewriting, not just this count"
+         the shipped tasks needs rewriting"
     );
-    let claim = format!("ships {} static tasks", tasks.len());
-    assert!(
-        readme.contains(&claim),
-        "languages/al/tasks.json has {} tasks, but README.md does not say \
-         {claim:?}. Update the passage rather than leaving the two to drift.",
-        tasks.len()
-    );
+    let claim = "ships the tasks in `languages/al/tasks.json`";
+    assert!(readme.contains(claim), "README.md does not say {claim:?}");
+    for (name, text) in [
+        ("README.md", readme),
+        ("ROADMAP.md", include_str!("../ROADMAP.md")),
+        (
+            "Docs/features/cli-and-tui.md",
+            include_str!("../Docs/features/cli-and-tui.md"),
+        ),
+        (
+            "Docs/gaps-and-future-work.md",
+            include_str!("../Docs/gaps-and-future-work.md"),
+        ),
+    ] {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for window in words.windows(3) {
+            let counted = window[0].chars().all(|c| c.is_ascii_digit())
+                && (window[1].starts_with("tasks")
+                    || (matches!(window[1], "static" | "shipped")
+                        && window[2].starts_with("tasks")));
+            assert!(
+                !counted,
+                "{name} gives a task count ({:?}). Name `languages/al/tasks.json` \
+                 instead, so the text does not drift from the file.",
+                window.join(" ")
+            );
+        }
+    }
 
     // Every task runs `al-explorer`, which is why the README tells the reader
     // to put it on PATH. A task with another command would make that advice

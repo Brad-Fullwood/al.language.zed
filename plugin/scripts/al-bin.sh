@@ -149,7 +149,15 @@ if [ -z "$bin_dir" ]; then
 		log "     $sum_cmd -c checksums.txt --ignore-missing"
 		log "     mkdir -p \"$data_bin\""
 		case "$asset" in
-		*.zip) log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$data_bin'\"" ;;
+		*.zip)
+			# PowerShell reads an MSYS path such as /c/Users/me as C:\c\Users\me,
+			# so it gets the Windows form of the folder.
+			win_bin="$data_bin"
+			if command -v cygpath >/dev/null 2>&1; then
+				win_bin=$(cygpath -w "$data_bin")
+			fi
+			log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$win_bin'\""
+			;;
 		*) log "     tar -xzf $asset -C \"$data_bin\"" ;;
 		esac
 	else
