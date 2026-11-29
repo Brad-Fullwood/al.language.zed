@@ -175,19 +175,23 @@ impl SnapshotTestRunner for TestRunnerClient {
     }
 }
 
+/// Capture a snapshot on live BC with a test runner the caller connected
+/// through [`TestRunnerClient::connect`].
 pub async fn capture_live_snapshot(
     request: LiveSnapshotRequest,
+    runner: TestRunnerClient,
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError> {
     capture(
         &request,
         NativeDebugSession::start(request.debug.clone(), &request.access_token),
-        || Ok(TestRunnerClient),
+        move || Ok(runner),
     )
     .await
 }
 
-/// Run one capture. `start_debugger` is awaited only when the request has
-/// breakpoints. `connect_runner` is called once the breakpoints are set.
+/// Run one capture. When the request has breakpoints, `connect_runner` is
+/// called first and `start_debugger` is awaited only when it succeeds, so a
+/// runner that cannot connect starts no debug session.
 async fn capture<D, R>(
     request: &LiveSnapshotRequest,
     start_debugger: impl Future<Output = al_dap::dap::Result<D>>,
@@ -201,8 +205,9 @@ where
         return Err(SnapshotCaptureError::MissingBreakpoints);
     }
 
+    let client = connect_runner()?;
     let mut debug = start_debugger.await?;
-    let capture_result = capture_with_session(request, &mut debug, connect_runner).await;
+    let capture_result = capture_with_session(request, &mut debug, client).await;
     let shutdown_result = debug.stop().await;
     match (capture_result, shutdown_result) {
         (Ok(snapshot), Ok(())) => Ok(snapshot),
@@ -227,7 +232,7 @@ where
 async fn capture_with_session<D, R>(
     request: &LiveSnapshotRequest,
     debug: &mut D,
-    connect_runner: impl FnOnce() -> Result<R, TestRunnerError>,
+    client: R,
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError>
 where
     D: SnapshotDebugger,
@@ -274,7 +279,6 @@ where
         }
     }
 
-    let client = connect_runner()?;
     let test_run = client.run_codeunit(
         request.codeunit_id,
         &request.codeunit_name,
@@ -447,7 +451,7 @@ mod tests {
             breakpoints: Vec::new(),
             timeout: Duration::from_secs(1),
         };
-        let error = capture_live_snapshot(request)
+        let error = capture_live_snapshot(request, TestRunnerClient)
             .await
             .expect_err("empty breakpoints must fail");
         assert!(matches!(error, SnapshotCaptureError::MissingBreakpoints));
@@ -572,7 +576,6 @@ mod tests {
     struct Script {
         replies: HashMap<String, Vec<BreakpointInfo>>,
         polls: Vec<(DebugState, Option<(i32, i32)>)>,
-        connect_error: Option<TestRunnerError>,
         outcome: Option<Result<TestCodeunitResult, TestRunnerError>>,
         stop_error: Option<DapError>,
     }
@@ -583,7 +586,6 @@ mod tests {
         Script {
             replies: HashMap::new(),
             polls: Vec::new(),
-            connect_error: None,
             outcome: Some(Ok(result_for(&["Captures"]))),
             stop_error: None,
         }
@@ -607,14 +609,10 @@ mod tests {
                 polls_done,
                 calls: Rc::clone(&calls),
             };
-            let connect_error = self.connect_error;
             let connect_calls = Rc::clone(&calls);
             let result = capture(request, async { Ok(debugger) }, move || {
                 connect_calls.borrow_mut().push(Call::ConnectRunner);
-                match connect_error {
-                    Some(error) => Err(error),
-                    None => Ok(runner),
-                }
+                Ok(runner)
             })
             .await;
             (result, calls.take())
@@ -774,6 +772,7 @@ mod tests {
         assert_eq!(
             calls,
             vec![
+                Call::ConnectRunner,
                 Call::SetBreakpoints {
                     file: "A.al".to_string(),
                     lines: vec![(12, None), (10, Some("Count > 1".to_string()))],
@@ -784,7 +783,6 @@ mod tests {
                     lines: vec![(5, None)],
                     object: (5, 50101),
                 },
-                Call::ConnectRunner,
                 Call::RunCodeunit {
                     codeunit_id: 50100,
                     codeunit_name: "Snapshot Tests".to_string(),
@@ -1160,7 +1158,12 @@ mod tests {
                 ),
             };
             assert!(matched, "{reply:?}: expected {expected}, got {error:?}");
-            assert!(!calls.contains(&Call::ConnectRunner), "{reply:?}");
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| matches!(call, Call::RunCodeunit { .. })),
+                "{reply:?}"
+            );
             assert_eq!(calls.last(), Some(&Call::Stop), "{reply:?}");
         }
     }
@@ -1188,7 +1191,9 @@ mod tests {
             ),
             "got {error:?}"
         );
-        assert!(!calls.contains(&Call::ConnectRunner));
+        assert!(!calls
+            .iter()
+            .any(|call| matches!(call, Call::RunCodeunit { .. })));
     }
 
     /// A breakpoint whose ID is 1 and one whose ID is 4294967295, the
@@ -1245,8 +1250,8 @@ mod tests {
         assert_eq!(calls.last(), Some(&Call::Stop));
     }
 
-    /// A debug session that fails to start with "refused". The capture fails
-    /// with that `Debug` error and does not connect the runner.
+    /// A runner that connects, then a debug session that fails to start with
+    /// "refused". The capture fails with that `Debug` error.
     #[tokio::test]
     async fn a_debug_session_that_fails_to_start_is_reported() {
         let connected = Cell::new(false);
@@ -1255,7 +1260,11 @@ mod tests {
             async { Err::<FakeDebugger, _>(DapError::ConnectionFailed("refused".to_string())) },
             || {
                 connected.set(true);
-                Err::<FakeRunner, _>(TestRunnerError::MissingCredentials)
+                Ok(FakeRunner {
+                    outcome: RefCell::new(None),
+                    polls_done: Rc::new(Notify::new()),
+                    calls: CallLog::default(),
+                })
             },
         )
         .await;
@@ -1268,37 +1277,34 @@ mod tests {
             ),
             "got {error:?}"
         );
-        assert!(!connected.get(), "the runner must not connect");
+        assert!(connected.get(), "the runner connects first");
     }
 
-    /// A runner that fails to connect with `MissingCredentials` once the
-    /// breakpoints are set. The capture fails with that `Test` error, runs no
-    /// test and stops the session.
+    /// A runner that fails to connect with `LiveBcNotImplemented`, the error
+    /// `TestRunnerClient::connect` returns today. The capture fails with that
+    /// `Test` error and never starts the debug session, so no BC debugger is
+    /// attached for a test that cannot run.
     #[tokio::test]
-    async fn a_runner_that_fails_to_connect_still_stops_the_session() {
-        let request = request(vec![breakpoint("A.al", 10, 50100)]);
-        let (result, calls) = Script {
-            connect_error: Some(TestRunnerError::MissingCredentials),
-            ..script()
-        }
-        .run(&request)
+    async fn a_runner_that_fails_to_connect_starts_no_debug_session() {
+        let starts = Cell::new(0_u32);
+        let result = capture(
+            &request(vec![breakpoint("A.al", 10, 50100)]),
+            async {
+                starts.set(starts.get() + 1);
+                Err::<FakeDebugger, _>(DapError::ConnectionFailed("unused".to_string()))
+            },
+            TestRunnerClient::connect,
+        )
         .await;
         let error = result.expect_err("the runner did not connect");
         assert!(
             matches!(
                 error,
-                SnapshotCaptureError::Test(TestRunnerError::MissingCredentials)
+                SnapshotCaptureError::Test(TestRunnerError::LiveBcNotImplemented)
             ),
             "got {error:?}"
         );
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| matches!(call, Call::RunCodeunit { .. }))
-                .count(),
-            0
-        );
-        assert_eq!(calls.last(), Some(&Call::Stop));
+        assert_eq!(starts.get(), 0, "the debug session must not start");
     }
 
     /// One stop, then a run that fails with HTTP 500 "boom". The capture fails

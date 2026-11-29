@@ -480,6 +480,19 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         return rpc_error(id, error_codes::INVALID_PARAMS, &message);
     }
 
+    // Connect the test runner before asking for a token or attaching a
+    // debugger, so a run that cannot happen touches neither.
+    let runner = match al_test::test_runner::TestRunnerClient::connect() {
+        Ok(runner) => runner,
+        Err(error) => {
+            return rpc_error(
+                id,
+                error_codes::INTERNAL_ERROR,
+                &format!("snapshot capture failed: {error}"),
+            );
+        }
+    };
+
     // The launch configuration this token is about to be sent to ships in the
     // repository, so the authorisation inside `acquire_bc_token` is what stops
     // a cloned project from collecting the user's cached credential.
@@ -496,18 +509,21 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
     };
 
     let timeout = std::time::Duration::from_millis(timeout_ms);
-    let (mut snapshot, test_result) = match capture_live_snapshot(LiveSnapshotRequest {
-        server,
-        debug,
-        access_token,
-        codeunit_id,
-        codeunit_name,
-        method_name,
-        bc_version,
-        source_hash,
-        breakpoints,
-        timeout,
-    })
+    let (mut snapshot, test_result) = match capture_live_snapshot(
+        LiveSnapshotRequest {
+            server,
+            debug,
+            access_token,
+            codeunit_id,
+            codeunit_name,
+            method_name,
+            bc_version,
+            source_hash,
+            breakpoints,
+            timeout,
+        },
+        runner,
+    )
     .await
     {
         Ok(result) => result,

@@ -20,6 +20,13 @@ pub const LIVE_BC_SKIP_MESSAGE: &str = "Skipped: runs on live BC, which needs th
 pub struct TestRunnerClient;
 
 impl TestRunnerClient {
+    /// Connect to the TestRunnerHub. Always returns
+    /// [`TestRunnerError::LiveBcNotImplemented`], so a caller that connects
+    /// first fails before it starts a debug session or asks for a token.
+    pub fn connect() -> Result<Self, TestRunnerError> {
+        Err(TestRunnerError::LiveBcNotImplemented)
+    }
+
     /// Always returns [`TestRunnerError::LiveBcNotImplemented`].
     pub async fn run_codeunit(
         &self,
@@ -43,5 +50,13 @@ mod tests {
             .expect_err("no hub client exists yet");
         assert!(matches!(error, TestRunnerError::LiveBcNotImplemented));
         assert!(error.to_string().contains("TestRunnerHub"));
+    }
+
+    #[test]
+    fn connect_reports_not_implemented() {
+        let error = TestRunnerClient::connect()
+            .err()
+            .expect("no hub client exists yet");
+        assert!(matches!(error, TestRunnerError::LiveBcNotImplemented));
     }
 }
