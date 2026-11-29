@@ -265,7 +265,8 @@ fn package_binding_symbols(
 }
 
 /// How many times the package part of the binding pass has been built for
-/// `workspace`.
+/// `workspace`. For tests.
+#[doc(hidden)]
 #[must_use]
 pub fn package_binding_table_builds(workspace: &Workspace) -> usize {
     native_pass_cache(workspace)
