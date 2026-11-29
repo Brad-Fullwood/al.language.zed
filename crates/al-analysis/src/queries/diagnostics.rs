@@ -2231,7 +2231,7 @@ pub(super) mod tests {
             2,
             "{after:?}"
         );
-        assert!(copies <= 2, "texts copied: {copies}");
+        assert_eq!(copies, 0, "texts copied");
         assert_eq!(parses, 0, "files parsed");
         assert!(extractions <= 1, "files extracted: {extractions}");
         assert_eq!(computed, 1, "files whose facts were computed");
