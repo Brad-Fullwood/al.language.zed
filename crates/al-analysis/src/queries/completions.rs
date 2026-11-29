@@ -288,6 +288,9 @@ pub async fn completions_full(
         .await
     {
         Ok(v) => v,
+        // Another bridge call, such as a project analysis, holds the bridge:
+        // answer without it.
+        Err(al_semantic::SemanticError::Busy(_)) => return Ok(items),
         Err(e) => {
             tracing::debug!(error = %e, "completions_full: bridge error");
             let restart = matches!(

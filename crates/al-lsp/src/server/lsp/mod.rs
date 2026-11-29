@@ -1709,6 +1709,13 @@ impl LanguageServer for AlLsp {
         al_workspace::on_document_close(&self.workspace, &uri);
 
         if let Ok(path) = uri.to_file_path() {
+            if al_workspace::is_virtual_package_file(&path) {
+                // A package source file is not restored into the workspace
+                // file index from disk.
+                drop(generation);
+                diagnostics::publish_clear(&self.workspace, &self.client, uri).await;
+                return;
+            }
             let scope = self.workspace.config.read().await.diagnostics_scope;
             // Disk I/O can be slow or blocked by an external filesystem. Do
             // not freeze didOpen/didChange while restoring the saved source.

@@ -10,6 +10,9 @@ pub fn prepare_rename(
     uri: &Url,
     position: Position,
 ) -> Option<(Range, String)> {
+    if in_package_file(uri) {
+        return None;
+    }
     let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
 
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
@@ -21,10 +24,32 @@ pub fn prepare_rename(
     ) {
         return None;
     }
-    Some((
-        al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes()).into(),
-        clean_name.to_string(),
-    ))
+    let range: Range = al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes()).into();
+    let decl = decl_loc(workspace, uri, range.start).ok()?;
+    if !declared_in_workspace_source(workspace, &decl) {
+        return None;
+    }
+    Some((range, clean_name.to_string()))
+}
+
+/// Whether `uri` is a package object's source under the virtual file cache.
+fn in_package_file(uri: &Url) -> bool {
+    uri.to_file_path()
+        .is_ok_and(|path| al_workspace::is_virtual_package_file(&path))
+}
+
+/// Whether the declaration at `key` is in a workspace source file, which a
+/// rename can edit. A package object's declaration is in a file under the
+/// virtual file cache, or in no file.
+fn declared_in_workspace_source(workspace: &Workspace, key: &BindKey) -> bool {
+    let Ok(url) = Url::parse(&key.0) else {
+        return false;
+    };
+    let Ok(path) = url.to_file_path() else {
+        return false;
+    };
+    !al_workspace::is_virtual_package_file(&path)
+        && (workspace.file_index.get_content(&path).is_some() || workspace.documents.contains(&url))
 }
 
 /// Why a rename was refused or could not be computed.
@@ -56,6 +81,9 @@ pub fn rename(
         return Ok(None);
     };
     let new_name = &new_name;
+    if in_package_file(uri) {
+        return Ok(None);
+    }
 
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(None);
@@ -173,6 +201,11 @@ pub fn rename(
     // binder is the go-to-definition query: two positions bind to the same
     // symbol iff they resolve to the same declaration location.
     let cursor_decl = node_decl_loc(workspace, uri, node, source_bytes)?;
+    // A symbol declared in a package is not renamed: its declaration is read
+    // only, so renaming the uses would break the build.
+    if !declared_in_workspace_source(workspace, &cursor_decl) {
+        return Ok(None);
+    }
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = binding::DeclLocCache::new();
@@ -837,6 +870,104 @@ mod tests {
         open_doc(ws, uri, al_code);
         ws.file_index
             .add_file(uri.to_file_path().unwrap(), al_code.to_string());
+    }
+
+    fn add_package_objects(ws: &Workspace) {
+        ws.symbols.add_entries(&[
+            al_symbols::SymbolEntry {
+                kind: al_symbols::ObjectKind::Table,
+                id: 18,
+                name: "Customer".to_string(),
+                package: "Base Application".to_string(),
+                fields: vec![al_symbols::FieldSymbol {
+                    id: 2,
+                    name: "Name".to_string(),
+                    type_name: "Text[100]".to_string(),
+                    properties: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            al_symbols::SymbolEntry {
+                kind: al_symbols::ObjectKind::Codeunit,
+                id: 80,
+                name: "Sales-Post".to_string(),
+                package: "Base Application".to_string(),
+                methods: vec![al_symbols::MethodSymbol {
+                    name: "Run".to_string(),
+                    parameters: Vec::new(),
+                    return_type: None,
+                    attributes: Vec::new(),
+                    is_local: false,
+                }],
+                ..Default::default()
+            },
+        ]);
+    }
+
+    const USES_PACKAGE_OBJECTS: &str = r#"codeunit 50100 "Uses Packages"
+{
+    procedure Start()
+    var
+        Cust: Record Customer;
+        SalesPost: Codeunit "Sales-Post";
+    begin
+        Cust.Name := 'X';
+        SalesPost.Run();
+    end;
+}
+"#;
+
+    fn assert_not_renamed(line: u32, character: u32) {
+        let ws = Workspace::new();
+        add_package_objects(&ws);
+        let uri = test_uri();
+        open_and_index(&ws, &uri, USES_PACKAGE_OBJECTS);
+        let at = Position { line, character };
+        assert!(prepare_rename(&ws, &uri, at).is_none());
+        assert!(rename(&ws, &uri, at, "Renamed").is_none());
+    }
+
+    #[test]
+    fn a_field_of_a_package_table_is_not_renamed() {
+        // Line 7: `        Cust.Name := 'X';`, on `Name`.
+        assert_not_renamed(7, 14);
+    }
+
+    #[test]
+    fn a_procedure_of_a_package_codeunit_is_not_renamed() {
+        // Line 8: `        SalesPost.Run();`, on `Run`.
+        assert_not_renamed(8, 19);
+    }
+
+    #[test]
+    fn a_package_object_name_is_not_renamed() {
+        // Line 4: `        Cust: Record Customer;`, on `Customer`.
+        assert_not_renamed(4, 23);
+    }
+
+    #[test]
+    fn a_workspace_field_still_renames() {
+        let ws = Workspace::new();
+        let table = Url::parse("file:///test/src/MyTable.al").unwrap();
+        open_and_index(
+            &ws,
+            &table,
+            "table 50100 \"My Table\"\n{\n    fields\n    {\n        field(1; \"My Field\"; Integer) { }\n    }\n}\n",
+        );
+        let uri = test_uri();
+        open_and_index(
+            &ws,
+            &uri,
+            "codeunit 50101 \"Uses Table\"\n{\n    procedure Start()\n    var\n        Rec: Record \"My Table\";\n    begin\n        Rec.\"My Field\" := 1;\n    end;\n}\n",
+        );
+        // Line 6: `        Rec."My Field" := 1;`, on `"My Field"`.
+        let at = Position {
+            line: 6,
+            character: 14,
+        };
+        assert!(prepare_rename(&ws, &uri, at).is_some());
+        let edit = rename(&ws, &uri, at, "Your Field").expect("workspace field renames");
+        assert!(!edit.changes.is_empty());
     }
 
     fn byte_offset(source: &str, pos: Position) -> usize {

@@ -13,6 +13,8 @@ mod semantic_lifecycle;
 mod semantic_project;
 mod source_cache;
 mod test_results;
+mod virtual_documents;
+
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };
@@ -27,6 +29,7 @@ pub use test_results::{
     project_data_dir, prune_project_data_dirs, prune_project_data_dirs_under, PruneReport,
     TestResultStore,
 };
+pub use virtual_documents::is_virtual_package_file;
 
 use al_project::project::AlProject;
 use al_project::toolchain::AlToolchain;
@@ -1751,6 +1754,12 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     // Capture procedure names before re-indexing to distinguish topology
     // changes from body-only edits.
     let topology_change = if let Ok(path) = uri.to_file_path() {
+        if is_virtual_package_file(&path) {
+            // A package source file stays out of the workspace file index, so
+            // the workspace and its graphs are unchanged.
+            workspace.mark_generation_changed();
+            return;
+        }
         let previous_identity = file_object_identities(workspace, &path);
         let prev_procs: std::collections::HashSet<String> = workspace
             .file_index
@@ -2092,6 +2101,10 @@ fn forget_vanished_workspace_objects(workspace: &Workspace) {
 /// caller (`al-lsp`), which has access to config and transport concerns.
 pub fn on_document_close(workspace: &Workspace, uri: &url::Url) {
     if let Ok(path) = uri.to_file_path() {
+        if is_virtual_package_file(&path) {
+            // Not in the file index: closing it changes no workspace state.
+            return;
+        }
         let objects = workspace.file_index.object_infos_in(&path);
         if objects.is_empty() {
             workspace.symbols.invalidate_all_composed();

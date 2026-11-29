@@ -202,7 +202,7 @@ impl SymbolIndex {
         // relationship. Clear the small derived cache rather than serving a
         // stale view after hot symbol reload.
         self.composed_cache.clear();
-        self.note_mutation();
+        self.note_mutation_of(to_remove.iter().map(|(_, entry)| &**entry));
     }
 }
 

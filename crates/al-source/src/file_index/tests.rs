@@ -1686,3 +1686,65 @@ fn a_file_removed_after_its_read_changed_during_the_scan() {
         Err(ScanError::ChangedDuringScan { .. })
     ));
 }
+
+/// A file removed between its read and the check after it, during an
+/// incremental scan, is marked racy and does not fail the scan.
+#[test]
+fn a_file_removed_after_its_read_in_a_scan_does_not_fail_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("Gone.Codeunit.al");
+    fs::write(&file, "codeunit 50100 Gone\n{\n}\n").unwrap();
+    let index = FileIndex::new();
+    let delta = index
+        .incremental_scan_with(root, |path, metadata| {
+            read_stable_file_with(path, metadata, |path| {
+                let content = fs::read_to_string(path);
+                fs::remove_file(path).unwrap();
+                content
+            })
+        })
+        .expect("a removed file does not fail the scan");
+    assert!(delta.changed.is_empty());
+    assert!(index.racy.contains(&file));
+}
+
+/// A scan that stops on an inspect error keeps the old app owners, so the
+/// next scan still reports a file whose owning app changed.
+#[test]
+fn a_scan_stopped_by_an_inspect_error_keeps_the_owner_change_for_the_next_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("A.Codeunit.al");
+    fs::write(&file, "codeunit 50100 A\n{\n}\n").unwrap();
+    // Older than the racy window, so only the owner change can reread it.
+    let old = SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let index = FileIndex::new();
+    index.scan(root).unwrap();
+    assert_eq!(index.app_root_for(&file), None);
+
+    fs::write(
+        sub.join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000002","name":"sub"}"#,
+    )
+    .unwrap();
+    let result = index.incremental_scan_with(root, |path, _| {
+        Err(ScanError::InspectPath {
+            path: path.to_path_buf(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        })
+    });
+    assert!(result.is_err());
+
+    let delta = index.incremental_scan(root).unwrap();
+    assert_eq!(delta.changed, std::slice::from_ref(&file));
+    assert_eq!(index.app_root_for(&file), Some(sub));
+}

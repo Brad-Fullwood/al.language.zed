@@ -61,8 +61,8 @@ static SYMBOL_PACKAGE_DOCS: std::sync::LazyLock<
 /// The documentation map for one already-extracted symbol-package source file.
 ///
 /// `symbols` are the preprocessor symbols of the package's manifest. The cache
-/// keys on `generation` alone: it moves whenever a package reloads, which is
-/// when the symbols can change.
+/// keys on the package generation alone: it moves whenever a package reloads,
+/// which is when the symbols can change.
 fn proc_docs_for_file(path: &Path, generation: u64, symbols: &[String]) -> ProcDocs {
     {
         let cache = SYMBOL_PACKAGE_DOCS
@@ -133,7 +133,7 @@ fn manifest_symbols(
 /// Empty when the package ships none, and completion then shows no
 /// documentation.
 fn symbol_package_proc_docs(workspace: &Workspace, object_name: &str) -> Vec<ProcDocs> {
-    let generation = workspace.symbols.generation();
+    let generation = workspace.symbols.package_generation();
     workspace
         .symbols
         .get_by_name(object_name)

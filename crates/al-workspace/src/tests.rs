@@ -1664,4 +1664,29 @@ mod virtual_file_symbol_tests {
         on_document_change(&workspace, &uri, "codeunit 50100 Probe\n{\n}\n");
         assert!(workspace.documents.preprocessor_symbols(&uri).is_empty());
     }
+
+    /// Opening, editing and closing a package source file leaves no object
+    /// of it in the file index that workspace symbol search reads, or as a
+    /// workspace entry after a call graph build.
+    #[test]
+    fn an_opened_virtual_file_stays_out_of_the_workspace() {
+        let workspace = Workspace::new();
+        let uri = virtual_uri("Base Application");
+        let path = uri.to_file_path().unwrap();
+        let text = "table 18 Customer\n{\n    fields\n    {\n        field(1; Name; Text[100]) { }\n    }\n}\n";
+        workspace
+            .documents
+            .open(uri.clone(), text.to_string())
+            .unwrap();
+        on_document_change(&workspace, &uri, text);
+        on_document_change(&workspace, &uri, &text.replace("Name", "Name "));
+        assert!(workspace.documents.contains(&uri));
+        workspace.documents.close(&uri);
+        on_document_close(&workspace, &uri);
+
+        assert!(workspace.file_index.get_content(&path).is_none());
+        assert!(workspace.file_index.object_infos.is_empty());
+        drop(workspace.get_or_build_call_graph().unwrap());
+        assert!(workspace.symbols.get_by_name("Customer").is_empty());
+    }
 }
