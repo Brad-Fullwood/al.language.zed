@@ -514,8 +514,11 @@ pub fn build_verified_app_from_project_with_packages(
             .unwrap_or(f)
             .to_string_lossy()
             .replace('\\', "/");
-        let bytes = std::fs::read(f)
-            .map_err(|e| EmitError::Project(format!("reading {}: {e}", f.display())))?;
+        let bytes = crate::capped_read::read_regular_file_capped(
+            f,
+            al_source::file_index::MAX_AL_FILE_BYTES,
+            "source file",
+        )?;
         // A file saved as Windows-1252 (common in code ported from older NAV,
         // where captions carry accented characters) used to fail the whole
         // build with one ALN0000 on app.json, naming the wrong file and no
@@ -959,6 +962,54 @@ mod tests {
         let error = build_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z")
             .expect_err("path traversal must be rejected");
         assert!(error.to_string().contains("project-relative"));
+    }
+
+    /// A source file one byte over the source cap and a report layout one
+    /// byte over the resource cap each fail the build with an error naming
+    /// the file and the limit. The files are sparse, so the test writes no
+    /// data.
+    #[test]
+    fn a_source_or_resource_file_over_its_cap_is_refused() {
+        let app_json = r#"{ "id":"aaaaaaaa-1111-2222-3333-444444444444", "name":"Big",
+             "publisher":"P", "version":"1.0.0.0", "runtime":"15.0",
+             "idRanges":[{"from":50100,"to":50149}] }"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.json"), app_json).unwrap();
+        std::fs::File::create(dir.path().join("Big.al"))
+            .unwrap()
+            .set_len(al_source::file_index::MAX_AL_FILE_BYTES + 1)
+            .unwrap();
+        let error = build_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z")
+            .expect_err("a source over the cap");
+        let message = error.to_string();
+        assert!(
+            message.contains("source file")
+                && message.contains("Big.al")
+                && message.contains("larger than the limit of 52428800 bytes"),
+            "{message}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.json"), app_json).unwrap();
+        std::fs::write(
+            dir.path().join("Report.al"),
+            "report 50100 R { rendering { layout(L) { Type = RDLC; LayoutFile = 'Big.rdl'; } } }",
+        )
+        .unwrap();
+        std::fs::File::create(dir.path().join("Big.rdl"))
+            .unwrap()
+            .set_len(crate::capped_read::MAX_RESOURCE_FILE_BYTES + 1)
+            .unwrap();
+        let error = build_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z")
+            .expect_err("a layout over the cap");
+        let message = error.to_string();
+        assert!(
+            message.contains("report layout")
+                && message.contains("Big.rdl")
+                && message.contains("larger than the limit of 104857600 bytes"),
+            "{message}"
+        );
     }
 
     #[test]

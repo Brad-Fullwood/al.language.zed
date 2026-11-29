@@ -142,6 +142,7 @@ dependencies = [
 name = "al-emit"
 version = "0.1.0"
 dependencies = [
+ "al-source",
  "al-symbols",
  "al-syntax",
  "al-types",

@@ -162,7 +162,7 @@ and writes paths only inside the project it has loaded. See
 | Command | Flags | Purpose |
 | --- | --- | --- |
 | `tests` | | Discover `[Test]` codeunits/methods |
-| `test-run <id>` | `--name --method --config` | Run one codeunit/method using the selected native or live-BC backend |
+| `test-run <id>` | `--name --method --config` | Run one codeunit/method using the selected native or live-BC backend. Exits 1 when a test failed. When no selected test ran (each was skipped or none was found) it exits 4 and prints `No test ran: <reason of the first skip>` on stderr, and `--json` adds `noTestRan` and `noTestRanReason`. A run where some tests ran and some were skipped exits as before and shows the skipped count |
 | `test-run-all` | `--parallel --timeout-ms N --junit-out P --cobertura-out P --filter G --coverage` | Run all (router decides backend) |
 | `test-coverage` | | Qualified/transitive static coverage summary. A call to an overload that cannot be picked is listed in `unresolvedCalls` and not credited |
 | `test-classify` | | Routing decision per test |

@@ -295,18 +295,74 @@ pub(super) fn run_declaration(
     }
     match run_declaration_body(declaration, site, args, stack, ctx) {
         Eval::Normal(_) => Eval::Normal(Value::Boolean(true)),
-        Eval::Error(error)
-            if statement == Some(false)
-                && !matches!(
-                    error.error_type.as_deref(),
-                    Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
-                ) =>
-        {
+        Eval::Error(error) if statement == Some(false) && try_catches(&error) => {
             ctx.last_error = Some(error);
             Eval::Normal(Value::Boolean(false))
         }
         other => other,
     }
+}
+
+/// Whether a try method whose value is used catches `error`: timeout, cancel
+/// and local runtime gap errors always reach the caller.
+pub(crate) fn try_catches(error: &crate::interpreter::value::ErrorInfo) -> bool {
+    !matches!(
+        error.error_type.as_deref(),
+        Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
+    )
+}
+
+/// Whether a call of `procedure` on `receiver` (or on the calling object when
+/// `receiver` is `None`) runs a `[TryFunction]`: the target object declares
+/// the name and every declaration of it is a try method. The arguments are
+/// not known yet, so an overload is not chosen.
+pub(crate) fn calls_try_function(
+    receiver: Option<&str>,
+    procedure: &str,
+    stack: &ScopeStack,
+    ctx: &DispatchCtx,
+) -> bool {
+    let Some(target_object) = receiver
+        .map(str::to_string)
+        .or_else(|| stack.top().map(|frame| frame.object.clone()))
+    else {
+        return false;
+    };
+    let Some(path) = ctx
+        .source
+        .find_object_of_kind(&target_object, &["codeunit"])
+        .or_else(|| ctx.source.find_by_object_name(&target_object))
+    else {
+        return false;
+    };
+    let Some((text, tree)) = ctx.source.get_cached_parse(&path) else {
+        return false;
+    };
+    let source = text.as_bytes();
+    let root = object_declaration_named(tree.root_node(), source, &target_object)
+        .unwrap_or_else(|| tree.root_node());
+    let mut nodes = vec![root];
+    let mut found = false;
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "procedure_declaration" {
+            let named = node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source).ok())
+                .is_some_and(|name| name.unquote_identifier().eq_ignore_ascii_case(procedure));
+            if named {
+                if !super::events::is_try_function(node, source) {
+                    return false;
+                }
+                found = true;
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            nodes.push(child);
+        }
+    }
+    found
 }
 
 fn run_declaration_body(

@@ -15,25 +15,29 @@ use crate::interpreter::{error_info, eval_error};
 pub(crate) const DICTIONARY_KEY_NOT_FOUND: &str =
     "The given key was not present in the dictionary.";
 
+/// The `List of [T]` methods the dispatch runs, lower case.
+pub const LIST_METHODS: &[&str] = &[
+    "add",
+    "addrange",
+    "get",
+    "getrange",
+    "count",
+    "contains",
+    "indexof",
+    "lastindexof",
+    "insert",
+    "remove",
+    "removeat",
+    "removerange",
+    "reverse",
+    "set",
+];
+
 /// True if `method` is a `List of [T]` method implemented by the local runtime.
 pub fn supports_list_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "add"
-            | "addrange"
-            | "get"
-            | "getrange"
-            | "count"
-            | "contains"
-            | "indexof"
-            | "lastindexof"
-            | "insert"
-            | "remove"
-            | "removeat"
-            | "removerange"
-            | "reverse"
-            | "set"
-    )
+    LIST_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `List of [T]` method call on the list bound to `recv`. The
@@ -131,6 +135,10 @@ fn list_method_on(
                 items[range].to_vec(),
                 list.member_type(),
             ))),
+            // Server row list.getrange.out (builtins_server.txt).
+            Err(_) if matches!(args.as_slice(), [Value::Integer(_), Value::Integer(_)]) => {
+                eval_error(LIST_INVALID_ARGUMENT)
+            }
             Err(error) => eval_error(error),
         },
         "removerange" => match list_range("List.RemoveRange", &args, items.len()) {
@@ -167,6 +175,10 @@ fn list_method_on(
         },
         "get" => match list_index("List.Get", &args, items.len()) {
             Ok(index) => Eval::Normal(items[index].clone()),
+            // Server rows list.get.out and list.get.zero (builtins_server.txt).
+            Err(_) if matches!(args.as_slice(), [Value::Integer(_)]) => {
+                eval_error(LIST_INVALID_ARGUMENT)
+            }
             Err(error) => eval_error(error),
         },
         "contains" => eval_error("List.Contains expects exactly one value"),
@@ -311,6 +323,10 @@ fn adds_elements(list: &Collection<Vec<Value>>, other: &Collection<Vec<Value>>) 
     }
 }
 
+/// The text BC gives for a List index or range that is out of bounds
+/// (builtins_server.txt, rows list.get.out and list.getrange.out).
+const LIST_INVALID_ARGUMENT: &str = "An invalid argument was passed to a 'List' data type method.";
+
 /// The 0-based range `(index, count)` names in a list of `len` elements, for
 /// `GetRange` and `RemoveRange`. `GetRange`'s form with a `var` result runs
 /// live only.
@@ -346,28 +362,32 @@ fn list_index(method: &str, args: &[Value], len: usize) -> Result<usize, String>
     Ok(zero_based)
 }
 
+/// The `Text` and `Code` methods the dispatch runs, lower case.
+pub const TEXT_METHODS: &[&str] = &[
+    "contains",
+    "startswith",
+    "endswith",
+    "indexof",
+    "lastindexof",
+    "replace",
+    "split",
+    "trim",
+    "trimstart",
+    "trimend",
+    "tolower",
+    "toupper",
+    "substring",
+    "padleft",
+    "padright",
+    "remove",
+];
+
 /// True if `method` is a `Text`/`Code` instance method implemented by the
 /// local runtime (`s.Contains(...)`, `s.Split(...)`, …).
 pub fn supports_text_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "contains"
-            | "startswith"
-            | "endswith"
-            | "indexof"
-            | "lastindexof"
-            | "replace"
-            | "split"
-            | "trim"
-            | "trimstart"
-            | "trimend"
-            | "tolower"
-            | "toupper"
-            | "substring"
-            | "padleft"
-            | "padright"
-            | "remove"
-    )
+    TEXT_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `Text`/`Code` instance method on the string bound to `recv`.
@@ -407,27 +427,46 @@ pub(crate) fn dispatch_text_method(
             },
             _ => eval_error(format!("Text.{method} expects exactly one Text argument")),
         },
-        "indexof" | "lastindexof" => match args.as_slice() {
-            [needle] => match text_arg(needle) {
-                Some(needle) if needle.is_empty() => Eval::Normal(Value::Integer(0)),
-                Some(needle) => {
-                    let byte_pos = if lower == "indexof" {
-                        s.find(&needle)
-                    } else {
-                        s.rfind(&needle)
-                    };
-                    let result = byte_pos
-                        .map(|i| s[..i].chars().count() as i64 + 1)
-                        .unwrap_or(0);
-                    Eval::Normal(Value::Integer(result))
-                }
-                None => eval_error(format!(
+        // With a start (server rows text.indexof.start, text.lastindexof.start),
+        // IndexOf searches from that position on and LastIndexOf searches back
+        // from it, so the match ends at or before it.
+        "indexof" | "lastindexof" => {
+            let (needle, start) = match args.as_slice() {
+                [needle] => (needle, None),
+                [needle, Value::Integer(start)] => (needle, Some(*start)),
+                _ => return eval_error(format!("Text.{method} expects (Text[, Integer])")),
+            };
+            let Some(needle) = text_arg(needle) else {
+                return eval_error(format!(
                     "Text.{method} expects a Text argument, got {}",
                     needle.type_name()
-                )),
-            },
-            _ => eval_error(format!("Text.{method} expects exactly one Text argument")),
-        },
+                ));
+            };
+            if needle.is_empty() {
+                return Eval::Normal(Value::Integer(0));
+            }
+            let char_count = s.chars().count();
+            let byte_of = |chars: usize| s.char_indices().nth(chars).map_or(s.len(), |(at, _)| at);
+            let byte_pos = match start {
+                None if lower == "indexof" => s.find(&needle),
+                None => s.rfind(&needle),
+                Some(start) if start < 1 || start as usize > char_count => {
+                    return eval_error(format!(
+                        "Text.{method}: start position {start} is out of range for a \
+                         {char_count}-character string"
+                    ))
+                }
+                Some(start) if lower == "indexof" => {
+                    let from = byte_of(start as usize - 1);
+                    s[from..].find(&needle).map(|at| from + at)
+                }
+                Some(start) => s[..byte_of(start as usize)].rfind(&needle),
+            };
+            let result = byte_pos
+                .map(|i| s[..i].chars().count() as i64 + 1)
+                .unwrap_or(0);
+            Eval::Normal(Value::Integer(result))
+        }
         "replace" => match args.as_slice() {
             [old, new] => match (text_arg(old), text_arg(new)) {
                 (Some(old), Some(new)) if !old.is_empty() => {
@@ -442,6 +481,24 @@ pub(crate) fn dispatch_text_method(
             _ => eval_error("Text.Replace expects exactly two Text arguments"),
         },
         "split" => {
+            // Without separators the server splits on each whitespace
+            // character and keeps empty parts (rows text.split.none and
+            // text.split.none.double).
+            if args.is_empty() {
+                let parts: Vec<Value> = s
+                    .split(char::is_whitespace)
+                    .map(|part| Value::Text(part.to_string()))
+                    .collect();
+                if let Err(error) = check_collection_len("Text.Split", parts.len()) {
+                    return eval_error(error);
+                }
+                return Eval::Normal(Value::text_list(parts));
+            }
+            // A `List of [Text]` gives the separators (row text.split.list).
+            let args = match args.as_slice() {
+                [Value::List(list)] => list.snapshot(),
+                _ => args,
+            };
             let mut separators = Vec::with_capacity(args.len());
             for arg in &args {
                 match text_arg(arg) {
@@ -480,6 +537,24 @@ pub(crate) fn dispatch_text_method(
                 parts.into_iter().map(Value::Text).collect(),
             ))
         }
+        // TrimStart and TrimEnd take the characters to trim as one Text
+        // (rows text.trimstart.chars, text.trimend.chars).
+        "trimstart" | "trimend" if !args.is_empty() => {
+            let chars = match args.as_slice() {
+                [arg] => text_arg(arg),
+                _ => None,
+            };
+            let Some(chars) = chars else {
+                return eval_error(format!("Text.{method} expects (Text)"));
+            };
+            let set = |c: char| chars.contains(c);
+            let trimmed = if lower == "trimstart" {
+                s.trim_start_matches(set)
+            } else {
+                s.trim_end_matches(set)
+            };
+            Eval::Normal(Value::Text(trimmed.to_string()))
+        }
         "trim" | "trimstart" | "trimend" => {
             if !args.is_empty() {
                 return eval_error(format!("Text.{method} expects no arguments"));
@@ -510,7 +585,14 @@ pub(crate) fn dispatch_text_method(
                 _ => return eval_error("Text.Substring expects (Integer[, Integer])"),
             };
             let chars: Vec<char> = s.chars().collect();
-            if start < 1 || (start as usize) > chars.len() + 1 {
+            // Server row text.substring.zero: .NET receives the start minus one.
+            if start < 1 {
+                let index = start.saturating_sub(1);
+                return eval_error(format!(
+                    "startIndex ('{index}') must be a non-negative value. (Parameter 'startIndex')\r\nActual value was {index}."
+                ));
+            }
+            if (start as usize) > chars.len() + 1 {
                 return eval_error(format!(
                     "Text.Substring: start position {start} is out of range for a {}-character string",
                     chars.len()
@@ -522,14 +604,10 @@ pub(crate) fn dispatch_text_method(
                 Some(length) if length < 0 => {
                     eval_error("Text.Substring: length must be >= 0".to_string())
                 }
+                // A length past the end stops at the end (row
+                // text.substring.pastend).
                 Some(length) => {
-                    let end = zero + length as usize;
-                    if end > chars.len() {
-                        return eval_error(format!(
-                            "Text.Substring: start {start} plus length {length} exceeds the string length {}",
-                            chars.len()
-                        ));
-                    }
+                    let end = zero.saturating_add(length as usize).min(chars.len());
                     Eval::Normal(Value::Text(chars[zero..end].iter().collect()))
                 }
             }
@@ -576,11 +654,17 @@ pub(crate) fn dispatch_text_method(
                 [Value::Integer(start), Value::Integer(count)] => (*start, Some(*count)),
                 _ => return eval_error("Text.Remove expects (Integer[, Integer])"),
             };
-            if start < 1 || start as usize > chars.len() {
+            if start < 1 {
                 return eval_error(format!(
                     "Text.Remove: start position {start} is out of range for a {}-character string",
                     chars.len()
                 ));
+            }
+            // Server row text.remove.pastend (builtins_server.txt).
+            if start as usize > chars.len() {
+                return eval_error(
+                    "startIndex cannot be larger than length of string. (Parameter 'startIndex')",
+                );
             }
             let zero = start as usize - 1;
             let end = match count {
@@ -621,13 +705,24 @@ fn check_replace_size(operation: &str, text: &str, old: &str, new: &str) -> Resu
     check_text_size(operation, text.len().saturating_add(growth))
 }
 
+/// The `TextBuilder` methods the dispatch runs, lower case.
+pub const TEXTBUILDER_METHODS: &[&str] = &[
+    "append",
+    "appendline",
+    "length",
+    "totext",
+    "clear",
+    "insert",
+    "remove",
+    "replace",
+];
+
 /// True if `method` is a `TextBuilder` method implemented by the local
 /// runtime.
 pub fn supports_textbuilder_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "append" | "appendline" | "length" | "totext" | "clear" | "insert" | "remove" | "replace"
-    )
+    TEXTBUILDER_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `TextBuilder` method on the builder bound to `recv`, changing
@@ -756,6 +851,27 @@ pub(crate) fn dispatch_textbuilder_method(
             *text = text.replace(&old, &new);
             Eval::Normal(Value::Boolean(true))
         }
+        // Replace within `count` characters from `index` (row tb.replace.range).
+        ("replace", [old, new, Value::Integer(index), Value::Integer(count)]) => {
+            let (old, new) = (as_text(old), as_text(new));
+            if old.is_empty() {
+                return eval_error("TextBuilder.Replace: the old value cannot be empty");
+            }
+            let start = byte_at(text, *index);
+            let end = start.and_then(|_| byte_at(text, index.saturating_add(*count)));
+            let Some((start, end)) = start.zip(end).filter(|_| *count >= 0) else {
+                return eval_error(format!(
+                    "TextBuilder.Replace: {count} characters from {index} are out of range"
+                ));
+            };
+            let part = &text[start..end];
+            if let Err(error) = check_replace_size("TextBuilder.Replace", part, &old, &new) {
+                return eval_error(error);
+            }
+            let replaced = part.replace(&old, &new);
+            text.replace_range(start..end, &replaced);
+            Eval::Normal(Value::Boolean(true))
+        }
         _ => crate::interpreter::unsupported_error(format!(
             "TextBuilder.{method} with these arguments"
         )),
@@ -767,13 +883,24 @@ pub(crate) fn dispatch_textbuilder_method(
     result
 }
 
+/// The `Dictionary of [K, V]` methods the dispatch runs, lower case.
+pub const DICTIONARY_METHODS: &[&str] = &[
+    "add",
+    "get",
+    "set",
+    "containskey",
+    "remove",
+    "count",
+    "keys",
+    "values",
+];
+
 /// True if `method` is a `Dictionary of [K, V]` method implemented by the
 /// local runtime.
 pub fn supports_dict_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "add" | "get" | "set" | "containskey" | "remove" | "count" | "keys" | "values"
-    )
+    DICTIONARY_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// The value `recv` holds under `key`, for the two-argument
@@ -919,7 +1046,8 @@ pub(crate) fn dispatch_dict_method(
             [key, value] => match dict_key(key) {
                 Ok(key_text) => match entries.entry(key_text) {
                     indexmap::map::Entry::Occupied(_) => {
-                        eval_error("Dictionary.Add: the key already exists")
+                        // Server row dict.add.dup (builtins_server.txt).
+                        eval_error("An item with the same key has already been added.")
                     }
                     indexmap::map::Entry::Vacant(slot) => {
                         let bytes = entry_bytes(slot.key(), key, value);

@@ -230,10 +230,11 @@ fn apply_temporal_arithmetic(operator: &str, left: &Value, right: &Value) -> Opt
             },
         ),
         ("-", Value::Time(left), Value::Time(right)) => {
-            // BC: the difference of two Times is a Duration (milliseconds),
-            // not an Integer.
+            // Server row time.minus (builtins_server.txt): the difference of
+            // two Times is a number of milliseconds. Assigned to a Duration it
+            // becomes a Duration (row time.minus.duration).
             Some(match left.checked_sub(*right) {
-                Some(ms) => Eval::Normal(Value::Duration(ms)),
+                Some(ms) => Eval::Normal(Value::BigInteger(ms)),
                 None => Eval::Error(error_info("Time arithmetic overflow")),
             })
         }
@@ -287,7 +288,8 @@ fn checked_int(result: Option<i64>, big: bool) -> Eval {
         Some(n) if (i32::MIN as i64..=i32::MAX as i64).contains(&n) => {
             Eval::Normal(Value::Integer(n))
         }
-        _ => Eval::Error(error_info("integer overflow")),
+        // Server row int.overflow (builtins_server.txt).
+        _ => Eval::Error(error_info("Arithmetic operation resulted in an overflow.")),
     }
 }
 
@@ -311,7 +313,8 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
     if op == "/" {
         let (a, b) = (l.to_decimal(), r.to_decimal());
         if b == Decimal::ZERO {
-            return Eval::Error(error_info("division by zero"));
+            // Server row div.zero (builtins_server.txt).
+            return Eval::Error(error_info("Attempted to divide by zero."));
         }
         return checked_decimal(a.checked_div(b));
     }
@@ -324,7 +327,8 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
                 "*" => checked_int(a.checked_mul(b), big),
                 "div" => {
                     if b == 0 {
-                        Eval::Error(error_info("division by zero"))
+                        // Server row div.zero (builtins_server.txt).
+                        Eval::Error(error_info("Attempted to divide by zero."))
                     } else {
                         // i32::MIN / -1 (or i64::MIN / -1) overflows → error.
                         checked_int(a.checked_div(b), big)

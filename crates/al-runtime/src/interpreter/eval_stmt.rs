@@ -984,11 +984,27 @@ pub(crate) fn eval_call_parts(
                     elements,
                 } = match eval_call_args(args_node, source, stack, ctx) {
                     Ok(v) => v,
-                    Err(ArgsShort::Error(e)) => return Eval::Error(e),
+                    Err(ArgsShort::Error(e)) => {
+                        return try_argument_error(
+                            e,
+                            statement,
+                            Some(&object_name),
+                            &proc_name,
+                            stack,
+                            ctx,
+                        )
+                    }
                     Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
                 };
                 ctx.pending_instance = Some(instance);
-                let result = dispatch_call_scoped(Some(&object_name), &proc_name, args, stack, ctx);
+                let result = dispatch_call_scoped(
+                    Some(&object_name),
+                    &proc_name,
+                    args,
+                    statement,
+                    stack,
+                    ctx,
+                );
                 let written = apply_var_writebacks(args_node, &elements, source, stack, ctx);
                 return first_error(result, written);
             }
@@ -1001,12 +1017,13 @@ pub(crate) fn eval_call_parts(
         elements,
     } = match eval_call_args(args_node, source, stack, ctx) {
         Ok(v) => v,
-        Err(ArgsShort::Error(e)) => return Eval::Error(e),
+        Err(ArgsShort::Error(e)) => {
+            return try_argument_error(e, statement, receiver.as_deref(), &proc_name, stack, ctx)
+        }
         Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
     };
 
-    ctx.stmt_position = statement;
-    let result = dispatch_call_scoped(receiver.as_deref(), &proc_name, args, stack, ctx);
+    let result = dispatch_call_scoped(receiver.as_deref(), &proc_name, args, statement, stack, ctx);
     let written = apply_var_writebacks(args_node, &elements, source, stack, ctx);
     first_error(result, written)
 }
@@ -1140,6 +1157,31 @@ fn eval_args_opt(
     ctx: &mut DispatchCtx,
 ) -> Result<Vec<Value>, ArgsShort> {
     eval_call_args(args_node, source, stack, ctx).map(|args| args.values)
+}
+
+/// An error while evaluating the arguments of a call. Where the value of a
+/// try method call is used, the try method catches it: the call gives false
+/// and the error becomes the last error, and what the arguments wrote before
+/// the error stays (checks-A5.md round 5, S1-1, S1-2, S1-4, S1-5, S1-7, S1-8).
+/// As a statement the error reaches the caller (S1-3, S1-6).
+fn try_argument_error(
+    error: ErrorInfo,
+    statement: bool,
+    receiver: Option<&str>,
+    procedure: &str,
+    stack: &ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Eval {
+    if !statement
+        && crate::interpreter::dispatch::workspace_procedure::try_catches(&error)
+        && crate::interpreter::dispatch::workspace_procedure::calls_try_function(
+            receiver, procedure, stack, ctx,
+        )
+    {
+        ctx.last_error = Some(error);
+        return Eval::Normal(Value::Boolean(false));
+    }
+    Eval::Error(error)
 }
 
 /// Evaluate a call's arguments, keeping the element each `Name[index]`

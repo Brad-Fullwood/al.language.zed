@@ -28,40 +28,44 @@ use super::validate::{
     dispatch_validate, next_walks_snapshot, refresh_flow_filter_values,
 };
 
+/// The record methods the dispatch runs, lower case.
+pub const RECORD_METHODS: &[&str] = &[
+    "init",
+    "insert",
+    "modify",
+    "delete",
+    "get",
+    "setrange",
+    "setfilter",
+    "findset",
+    "findfirst",
+    "findlast",
+    "find",
+    "next",
+    "count",
+    "countapprox",
+    "isempty",
+    "reset",
+    "setcurrentkey",
+    "deleteall",
+    "calcfields",
+    "calcsums",
+    "modifyall",
+    "ascending",
+    "rename",
+    "testfield",
+    "validate",
+    "istemporary",
+];
+
 /// True if `method` is a record API method implemented by the local runtime.
 ///
 /// The test router consumes this same capability predicate so classification
 /// cannot drift from execution support.
 pub fn supports_record_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "init"
-            | "insert"
-            | "modify"
-            | "delete"
-            | "get"
-            | "setrange"
-            | "setfilter"
-            | "findset"
-            | "findfirst"
-            | "findlast"
-            | "find"
-            | "next"
-            | "count"
-            | "countapprox"
-            | "isempty"
-            | "reset"
-            | "setcurrentkey"
-            | "deleteall"
-            | "calcfields"
-            | "calcsums"
-            | "modifyall"
-            | "ascending"
-            | "rename"
-            | "testfield"
-            | "validate"
-            | "istemporary"
-    )
+    RECORD_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a record-API method call (`Rec.Method(args)`).
@@ -929,12 +933,18 @@ fn run_record_method(
             // Single left-to-right pass (shared with StrSubstNo): substituted
             // text is never re-scanned, so a value containing `%1` stays
             // literal and `%10` cannot be corrupted by the `%1` replacement.
+            // A placeholder type the filter cannot render is a local gap,
+            // while a filter grown past the text limit is a plain error.
+            let mut gap = None;
             let expr = match crate::interpreter::dispatch::substitute_placeholders_with(
                 &raw,
                 values.len() - 1,
-                |n| render_filter_value(&values[n]),
+                |n| render_filter_value(&values[n]).inspect_err(|error| gap = Some(error.clone())),
             ) {
                 Ok(expr) => expr,
+                Err(error) if gap.is_some() => {
+                    return crate::interpreter::unsupported_error(format!("SetFilter: {error}"))
+                }
                 Err(error) => return eval_error(format!("SetFilter: {error}")),
             };
             match store.record.set_filter_in(view, f, &expr) {

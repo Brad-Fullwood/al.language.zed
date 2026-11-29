@@ -45,17 +45,19 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
         [Value::Date(d), Value::Integer(w)] => (*d, *w),
         _ => return eval_error("Date2DMY expects (Date, Integer)"),
     };
+    // Server row date2dmy.zero (builtins_server.txt).
     if date == 0 {
-        return eval_error("Date2DMY is undefined for 0D");
+        return eval_error("The date is not valid.");
     }
     let (year, month, day) = crate::interpreter::value::ymd_from_al_days(date);
     let part = match what {
         1 => day,
         2 => month,
         3 => year,
+        // Server row date2dmy.bad (builtins_server.txt).
         other => {
             return eval_error(format!(
-                "Date2DMY: the what argument must be 1 (day), 2 (month) or 3 (year), got {other}"
+                "The value of DATE2DMY parameter 2 is outside of the permitted range. The current value is: {other}. The permitted range is: from 1 to 3."
             ))
         }
     };
@@ -91,24 +93,49 @@ pub(super) fn builtin_dmy2date(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
     let year = if args.len() >= 3 { parts[2] } else { work_year };
     match checked_al_date(year, month, day) {
         Some(date) => Eval::Normal(Value::Date(date)),
-        None => eval_error(format!(
-            "DMY2Date: {day}/{month}/{year} is not a valid date"
-        )),
+        None => dmy2date_error(year, month, day),
     }
 }
 
-/// Validate a year/month/day and convert it to the AL day carrier.
-fn checked_al_date(year: i64, month: i64, day: i64) -> Option<i64> {
-    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
+/// Server rows dmy2date.bad, dmy2date.day32 and dmy2date.month13 name the
+/// parameter that is out of range. A bad year keeps the older text, since no
+/// server row covers it.
+fn dmy2date_error(year: i64, month: i64, day: i64) -> Eval {
+    if (1..=9999).contains(&year) {
+        if !(1..=12).contains(&month) {
+            return eval_error(format!(
+                "The value of DMY2Date parameter 2 is outside of the permitted range. The current value is: {month}. The permitted range is: from 1 to 12."
+            ));
+        }
+        let max_day = days_in_month(year, month);
+        if !(1..=max_day).contains(&day) {
+            return eval_error(format!(
+                "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: {day}. The permitted range is: from 1 to {max_day}."
+            ));
+        }
     }
+    eval_error(format!(
+        "DMY2Date: {day}/{month}/{year} is not a valid date"
+    ))
+}
+
+/// Days in `month` of `year`. The caller checks that `month` is 1 to 12.
+fn days_in_month(year: i64, month: i64) -> i64 {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
+    match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 if leap => 29,
         _ => 28,
-    };
+    }
+}
+
+/// Validate a year/month/day and convert it to the AL day carrier.
+pub(super) fn checked_al_date(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
     if !(1..=max_day).contains(&day) {
         return None;
     }
@@ -233,8 +260,16 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
         [Value::Text(f) | Value::Code(f), Value::Date(d)] => (f.as_str(), *d),
         _ => return eval_error("CalcDate expects (Text[, Date])"),
     };
+    let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
+    // Server rows calcdate.undefined and calcdate.empty (builtins_server.txt).
     if date == 0 {
-        return eval_error("CalcDate is undefined for 0D");
+        return eval_error(format!(
+            "You cannot base a date calculation on an undefined date.\r\n\r\nDate: 0D\r\nFormula: \
+             {shown}."
+        ));
+    }
+    if formula.trim().is_empty() {
+        return Eval::Normal(Value::Date(date));
     }
     match calc_date(formula, date) {
         Ok(result) => Eval::Normal(Value::Date(result)),
@@ -253,6 +288,10 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
         DateFormulaError::NoNumber => eval_error(format!(
             "The date formula '{shown}' should include a number."
         )),
+        DateFormulaError::TooLarge => eval_error(format!(
+            "The date formula '{shown}' contains a number that is too large.\r\n\r\nThe number \
+             must be in the range 0 - 9999."
+        )),
         DateFormulaError::NoUnit => eval_error(format!(
             "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
              D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
@@ -266,8 +305,11 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
 
 enum DateFormulaError {
     Invalid(String),
-    /// A `C` with a letter that is no unit (`CX`).
+    /// A `C` with a letter that is no unit (`CX`), or a unit with neither
+    /// a number nor `C` (`D`, server row calcdate.d).
     NoNumber,
+    /// A number above 9999 (server row calcdate.big).
+    TooLarge,
     /// A number with a letter that is no unit (`1X`).
     NoUnit,
     Unsupported(&'static str),
@@ -320,14 +362,14 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         while index < chars.len() && chars[index].is_ascii_digit() {
             index += 1;
         }
+        let missing_number = start == index && !current;
         let count: i64 = if start == index {
             1
         } else {
-            chars[start..index]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0)
+            match chars[start..index].iter().collect::<String>().parse() {
+                Ok(count) if count <= 9999 => count,
+                _ => return Err(DateFormulaError::TooLarge),
+            }
         };
         let Some(&unit) = chars.get(index) else {
             return Err(DateFormulaError::Invalid(format!(
@@ -340,6 +382,9 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         }
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
+        }
+        if missing_number {
+            return Err(DateFormulaError::NoNumber);
         }
         let (year, month, _) = ymd_from_al_days(date);
         date = if current {

@@ -626,7 +626,7 @@ mod tests {
         enqueue(&[Value::Date(day)]);
         assert_eq!(
             assert_value(dequeue_text(&[])),
-            Value::Text("07/01/2024".to_string())
+            Value::Text("07/01/24".to_string())
         );
 
         // 2 hours 5 minutes.
@@ -639,7 +639,7 @@ mod tests {
         enqueue(&[Value::Time(13 * 3_600_000 + 30 * 60_000 + 1_000)]);
         assert_eq!(
             assert_value(dequeue_text(&[])),
-            Value::Text("13:30:01".to_string())
+            Value::Text(" 1:30:01 PM".to_string())
         );
     }
 
@@ -650,7 +650,7 @@ mod tests {
         enqueue(&[Value::Date(day)]);
         assert_eq!(
             assert_value(peek_text(&[Value::Integer(1)])),
-            Value::Text("07/01/2024".to_string())
+            Value::Text("07/01/24".to_string())
         );
     }
 

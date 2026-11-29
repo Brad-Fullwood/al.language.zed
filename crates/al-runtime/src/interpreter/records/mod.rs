@@ -49,7 +49,7 @@ pub(crate) use table_meta::{
 };
 
 pub(crate) use crud::dispatch_record_method;
-pub use crud::supports_record_method;
+pub use crud::{supports_record_method, RECORD_METHODS};
 
 pub(crate) use field_access::{
     declares_field, field_get, implicit_field_get, implicit_field_set, record_field_access,
@@ -64,6 +64,7 @@ pub(crate) use collection_methods::{
 };
 pub use collection_methods::{
     supports_dict_method, supports_list_method, supports_text_method, supports_textbuilder_method,
+    DICTIONARY_METHODS, LIST_METHODS, TEXTBUILDER_METHODS, TEXT_METHODS,
 };
 
 pub(crate) use helpers::default_for_structured;

@@ -211,10 +211,7 @@ pub(super) fn render_filter_value(v: &Value) -> Result<String, String> {
         Value::UndefinedTime => Ok("-1".to_string()),
         Value::Option { ordinal, .. } => Ok(ordinal.to_string()),
         Value::Char(c) => Ok(c.to_string()),
-        value => Err(format!(
-            "placeholder value type {} is not supported by the local record runtime",
-            value.type_name()
-        )),
+        value => Err(format!("a {} placeholder value", value.type_name())),
     }
 }
 

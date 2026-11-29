@@ -13,6 +13,8 @@ pub mod scope;
 pub mod value;
 
 #[cfg(test)]
+mod builtin_replay_tests;
+#[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
 mod gap_tests;
