@@ -324,8 +324,9 @@ fn eval_computation_chain(
     ) {
         Eval::Normal(Value::Boolean(value)) => value,
         Eval::Normal(other) => {
-            return Eval::Error(error_info(format!(
-                "conditional expression requires Boolean condition, got {}",
+            // The AL compiler refuses a condition of another type.
+            return Eval::Error(crate::interpreter::unsupported_info(format!(
+                "a conditional expression whose condition is of type {}",
                 other.type_name()
             )));
         }

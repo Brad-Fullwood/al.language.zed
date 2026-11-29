@@ -67,7 +67,8 @@ pub fn extract_translation_units(workspace: &Workspace) -> Vec<TranslationUnit> 
 ///
 /// Two passes: the first reads every object header, because the id root of an
 /// extension depends on the other extensions of the same target. The second
-/// scans each file for the units. Returns units in a deterministic order.
+/// scans each file for the units. Returns the units in the order the `.app`
+/// build writes them ([`al_emit::trans_unit_order_key`]).
 pub fn extract_translation_units_with(
     workspace: &Workspace,
     options: XliffOptions,
@@ -107,6 +108,7 @@ pub fn extract_translation_units_with(
         );
         false
     });
+    units.sort_by_key(|unit| al_emit::trans_unit_order_key(&unit.id));
 
     units
 }

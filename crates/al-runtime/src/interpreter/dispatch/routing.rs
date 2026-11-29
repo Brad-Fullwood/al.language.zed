@@ -320,13 +320,18 @@ pub(crate) fn dispatch_call_scoped(
         }
     }
 
-    let args =
+    // A `[TryFunction]` catches errors only where its value is used.
+    ctx.pending_call_statement = Some(statement);
+    let result =
         match super::table_code::dispatch_table_procedure(receiver, procedure, args, stack, ctx) {
-            Ok(result) => return result,
-            Err(args) => args,
+            Ok(result) => result,
+            Err(args) => {
+                ctx.pending_instance = instance;
+                dispatch_workspace_procedure(receiver, procedure, args, stack, ctx)
+            }
         };
-    ctx.pending_instance = instance;
-    dispatch_workspace_procedure(receiver, procedure, args, stack, ctx)
+    ctx.pending_call_statement = None;
+    result
 }
 
 /// The value `Clear` leaves in a variable that holds `value`: its type's
@@ -418,8 +423,8 @@ fn dispatch_stub_with_context(
             other => other,
         };
     }
-    eval_error(format!(
-        "stub member '{receiver}.{procedure}' is listed as context-aware but has no implementation"
+    crate::interpreter::unsupported_error(format!(
+        "the member '{receiver}.{procedure}', listed as context-aware with no implementation"
     ))
 }
 

@@ -105,8 +105,8 @@ pub(super) fn builtin_indexof(args: &[Value]) -> Eval {
 /// `MaxStrLen` requires declared type metadata that `Value` does not carry.
 pub(super) fn builtin_maxstrlen(args: &[Value]) -> Eval {
     match args {
-        [Value::Text(_)] | [Value::Code(_)] => eval_error(
-            "MaxStrLen is unavailable because the interpreter does not retain declared text lengths",
+        [Value::Text(_)] | [Value::Code(_)] => crate::interpreter::unsupported_error(
+            "MaxStrLen, as the declared text length is not kept",
         ),
         [v] => eval_error(format!(
             "MaxStrLen expects Text or Code, got {}",

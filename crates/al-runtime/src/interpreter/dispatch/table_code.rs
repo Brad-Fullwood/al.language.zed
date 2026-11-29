@@ -6,7 +6,6 @@
 
 use al_syntax::IdentifierText;
 
-use crate::interpreter::eval_error;
 use crate::interpreter::records::{
     find_table_object, object_name_of, parse_field_def, record_binding, section_body,
     sections_with_keyword, IMPLICIT_RECORD,
@@ -80,8 +79,9 @@ pub(crate) fn run_table_code(
         _ => find_code(object, source, code)?,
     };
     if ctx.recursion_depth >= MAX_RECURSION_DEPTH {
-        return Some(eval_error(format!(
-            "call depth of {MAX_RECURSION_DEPTH} exceeded in table '{}'",
+        return Some(crate::interpreter::unsupported_error(format!(
+            "a call depth above {MAX_RECURSION_DEPTH} (in table '{}'). Business Central runs \
+             deeper calls.",
             record.table_name
         )));
     }

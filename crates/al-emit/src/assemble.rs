@@ -204,6 +204,16 @@ fn base_object_kind(kind: ObjectKind) -> Option<&'static str> {
     }
 }
 
+/// The sort key of a trans-unit id, shared by the `.app` build and
+/// `xlf generate` so both write units in one order: the id with ASCII letters
+/// upper-cased, for a stable sort that ignores case. alc 18.1 orders its units
+/// by object type, then object name, then declaration (the `.g.xlf` files in
+/// `crates/al-analysis/tests/fixtures/xliff_alc`), which this key does not
+/// reproduce.
+pub fn trans_unit_order_key(id: &str) -> String {
+    id.to_ascii_uppercase()
+}
+
 /// One pending xliff item before id-ordering.
 struct XliffItem {
     id: String,
@@ -383,8 +393,7 @@ pub fn xliff_xml(objects: &[EmitObject], runtime_major: u32) -> Option<Vec<u8>> 
     if items.is_empty() {
         return None;
     }
-    // alc orders trans-units by id, ordinal-ignore-case (stable).
-    items.sort_by_key(|it| it.id.to_ascii_uppercase());
+    items.sort_by_key(|it| trans_unit_order_key(&it.id));
     let mut units = String::new();
     for it in &items {
         units.push_str(&trans_unit(
@@ -1335,6 +1344,14 @@ mod tests {
             name_hash("Default Caption"),
             name_hash("AdditionalSearchTerms")
         )));
+    }
+
+    #[test]
+    fn trans_unit_order_key_ignores_case() {
+        // A plain sort puts `B` (0x42) before `a` (0x61).
+        let mut ids = vec!["Table 2 - B", "Table 2 - a", "Page 1"];
+        ids.sort_by_key(|id| trans_unit_order_key(id));
+        assert_eq!(ids, ["Page 1", "Table 2 - a", "Table 2 - B"]);
     }
 
     #[test]

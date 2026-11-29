@@ -48,8 +48,10 @@ existing `.g.xlf`/language files stay compatible.
   the app.json `features` array) adds the units alc synthesizes for objects, actions and option fields
   without a caption. `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and
   `TranslationsWithNamespaces` are not honoured: locked text stays out, there is no `.lcg` file, and
-  the units have no namespace prefix. Two smaller limits: the unit order differs from alc's, and a
-  target written with a namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
+  the units have no namespace prefix. `xlf generate` orders the units by id, ignoring case, as the
+  `.g.xlf` inside the native `.app` build does. alc orders them by object type, object name and
+  declaration, so a file alc wrote lists the same units in another order. A target written with a
+  namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
 
   **Verified against alc 18.1.** `crates/al-analysis/tests/xliff_alc.rs` compares ids and
   `al-object-target` with the `.g.xlf` alc wrote for a synthetic project, for `TranslationFile` and

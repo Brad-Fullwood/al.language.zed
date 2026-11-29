@@ -32,8 +32,9 @@ discover [Test] tests ──► router classifies each test ──► backend ex
 The tree-walking interpreter executes tree-sitter AL trees on a thread with a 64 MiB stack. It caps
 call depth at 512 frames and statement and expression nesting at 2560 levels each. It checks for
 cancellation and the deadline at each loop iteration, and for cancellation at each element a
-comparison or a List search visits. A test that exceeds the call cap fails with a message saying
-the limit belongs to the local runner and suggesting a live BC run. One Text, Code or TextBuilder
+comparison or a List search visits. A test that exceeds a cap fails with a
+`Not supported by the local runtime:` error, which `asserterror` does not catch, and the call cap
+message suggests a live BC run. One Text, Code or TextBuilder
 value holds at most 64 MiB, and one List, Dictionary or array at most 1,000,000 elements. The
 Lists, Dictionaries, arrays, TextBuilders and JSON values of one test hold at most 256 MiB together:
 a List or Dictionary element counts 56 bytes and the bytes of the text it holds from when it is
@@ -51,6 +52,14 @@ values can be map keys. `Label` declarations bind to their text.
 `repeat until`, `case of`, normal and compound assignment, expression statements, `exit`, `break`,
 `continue`, and `asserterror`. The `for` loop variable can be a quoted name (`"My Index"`) or a name
 that is also a keyword (`Value`), as in `foreach`.
+
+**Try methods:** a call to a `[TryFunction]` procedure whose value is used (`if TryCheck() then`,
+`Ok := TryCheck()`, an argument or `exit(TryCheck())`) returns true when the procedure completes. An
+error inside it makes the call return false and sets the text `GetLastErrorText` returns. Database
+writes made before the error stay, and so do the values assigned to `var` parameters. A call that
+succeeds leaves the last error text as it was. Called as a statement, the error reaches the caller.
+An error of the local runtime itself (a timeout, a cancel, or AL it does not implement) is not
+caught.
 
 **Expressions (`interpreter/eval_expr/`):** literals (including Date/Time/BigInteger), identifiers
 (case-insensitive, and a quoted name such as `"Line No."` by its text inside the quotes), unary and
@@ -90,7 +99,7 @@ directions, where `'='` takes a midpoint away from zero as BC does, `Power`, `Ma
 D/W/M/Q/Y terms, C periods and month-end clamping, `WorkDate` with the session default of today),
 `Evaluate` (writes back to its `var` argument, returns false in an expression and raises as a
 statement), deterministic `Random`/`Randomize`, `Clear`, and `GetLastErrorText`/`ClearLastError`
-wired to `asserterror` capture. `Clear` sets a variable to its type's default. A codeunit variable
+wired to `asserterror` and try method capture. `Clear` sets a variable to its type's default. A codeunit variable
 gets a new instance, a JSON variable refers to a new empty node, and a record gets a new view with
 its fields, filters and table globals reset. The table's rows stay, and a temporary record's rows go
 with its old view. `supports_global_builtin` is the shared safe list: the test router sends bare
@@ -113,6 +122,8 @@ Instance methods that run locally:
   is converted to the declared key type, so `'abc'` is the key `ABC` of a
   `Dictionary of [Code[20], Integer]`. `Keys` returns a list of the key type and `Values` a list
   of the value type. The local runtime keeps the keys in insertion order. BC documents no order.
+  `Get(key, var value)` on a missing key returns false where its result is read and raises
+  `The given key was not present in the dictionary.` as a statement, as `Get(key)` does.
 - `List`, `Dictionary` and `TextBuilder` are references, as in AL: assigning one, or passing it
   without `var`, shares it. `GetRange(1, L.Count())` makes a copy of a list.
 - `TextBuilder`: `Append`, `AppendLine` (CRLF), `Length`, `ToText`, `Clear`, `Insert`, `Remove`,
@@ -166,8 +177,11 @@ Supported behavior:
   statement/expression semantics (a statement-position `Get`/`Find*` miss raises, `if Rec.Get`
   yields false, and `if Rec.Insert() then` takes the false branch on a duplicate key).
 - `Next` steps from the buffer. After `Get` it moves from the row `Get` loaded, in the current key
-  and under the current filters, also when that row is outside the filters. After a Find it steps
-  over rows deleted since, and a `Next` that cannot move returns 0 and leaves the buffer as it was.
+  and under the current filters, also when that row is outside the filters. In a loop it sees the
+  rows as they are now: a row another variable deletes or moves out of the filters is skipped, a
+  row inserted after the current place is visited, and after a Modify of a key field the step
+  starts from the row's new place. A `Next` that cannot move returns 0 and leaves the buffer as it
+  was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
   `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
   precedence.

@@ -63,9 +63,8 @@ pub fn eval_stmt(
     // inside the interpreter thread's stack when accounting for each frame's
     // locals + Node payload.
     if ctx.ast_depth >= MAX_AST_DEPTH {
-        return Eval::Error(error_info(format!(
-            "AST nesting depth exceeded (max {} levels) — likely a pathological or generated test source",
-            MAX_AST_DEPTH
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "statement nesting deeper than {MAX_AST_DEPTH} levels, counted over the whole call chain"
         )));
     }
     // Record the source line for dynamic coverage. Untaken branches never reach
@@ -177,8 +176,9 @@ fn eval_if(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Disp
     };
 
     if !matches!(cond, Value::Boolean(_)) {
-        return Eval::Error(error_info(format!(
-            "if condition must be Boolean, got {}",
+        // The AL compiler refuses a condition of another type.
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "an if condition of type {}",
             cond.type_name()
         )));
     }
@@ -900,7 +900,8 @@ pub(crate) fn eval_call_parts(
                     Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
                 };
                 // `Get(key, var value)` answers whether the key exists and
-                // writes the value to the caller's variable.
+                // writes the value to the caller's variable. As a statement a
+                // missing key raises (checks-A5.md round 4, D2-1).
                 if proc_name.eq_ignore_ascii_case("get") && args.len() == 2 {
                     return match records::dict_lookup(&recv, &args[0], stack) {
                         Ok(Some(value)) => {
@@ -909,8 +910,11 @@ pub(crate) fn eval_call_parts(
                             apply_var_writebacks(args_node, &elements, source, stack, ctx)
                                 .unwrap_or(Eval::Normal(Value::Boolean(true)))
                         }
+                        Ok(None) if statement => {
+                            crate::interpreter::eval_error(records::DICTIONARY_KEY_NOT_FOUND)
+                        }
                         Ok(None) => Eval::Normal(Value::Boolean(false)),
-                        Err(error) => crate::interpreter::eval_error(error),
+                        Err(error) => crate::interpreter::unsupported_error(error),
                     };
                 }
                 let result = records::dispatch_dict_method(&recv, &proc_name, args, stack, ctx);
@@ -1078,8 +1082,8 @@ fn write_var_argument(
         None => records::try_field_assign(node, source, &value, stack, ctx),
     };
     written.unwrap_or_else(|| {
-        eval_error(format!(
-            "the local runtime cannot write the var argument '{}' back",
+        crate::interpreter::unsupported_error(format!(
+            "writing the var argument '{}' back",
             node.utf8_text(source).unwrap_or_default().trim()
         ))
     })
@@ -1968,7 +1972,7 @@ mod tests {
                     _ => String::new(),
                 };
                 assert!(
-                    msg.contains("AST nesting depth exceeded"),
+                    msg.contains("statement nesting deeper than"),
                     "error message must name the depth cap, got: {msg}"
                 );
             })
@@ -2160,7 +2164,11 @@ mod tests {
         let (eval, _) = run_stmt("if 5 then x := 1;");
         assert!(eval.is_error(), "non-boolean IF condition must error");
         if let Eval::Error(e) = eval {
-            assert!(e.message.contains("must be Boolean"), "got: {}", e.message);
+            assert!(
+                e.message.contains("an if condition of type"),
+                "got: {}",
+                e.message
+            );
         }
     }
 

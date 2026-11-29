@@ -15,9 +15,15 @@ pub mod value;
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod gap_tests;
+#[cfg(test)]
+mod optional_result_tests;
+#[cfg(test)]
 mod records_tests;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod try_function_tests;
 
 pub use coverage::{Coverage, DynamicCoverageReport};
 pub use dispatch::{DispatchCtx, DispatchMode};

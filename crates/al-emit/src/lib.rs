@@ -22,7 +22,7 @@ pub mod symbol_reference;
 mod symbol_reference_tests;
 pub mod verification;
 
-pub use assemble::{assemble_app, SourceFile};
+pub use assemble::{assemble_app, trans_unit_order_key, SourceFile};
 pub use manifest::{AppManifest, Dependency, ResourceExposurePolicy};
 pub use method_id::{method_id, ParamSig};
 pub use package::{random_package_guid, write_app_package, EmitError};

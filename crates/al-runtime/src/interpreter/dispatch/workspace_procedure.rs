@@ -7,7 +7,9 @@
 
 use crate::interpreter::eval_error;
 use crate::interpreter::scope::{CallFrame, Eval, ScopeStack};
-use crate::interpreter::value::{ErrorInfo, Value};
+use crate::interpreter::value::{
+    ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
+};
 use al_syntax::IdentifierText;
 
 use super::frames::{
@@ -40,10 +42,9 @@ pub(super) fn dispatch_workspace_procedure(
     // inclusive upper bound on simultaneous frames — without this, one
     // extra frame slipped through (101 instead of the documented 100).
     if ctx.recursion_depth >= MAX_RECURSION_DEPTH {
-        return eval_error(format!(
-            "call depth of {MAX_RECURSION_DEPTH} exceeded at '{procedure}'. This is a limit of \
-             the local test runner, not of Business Central: re-run this test on live BC if the \
-             recursion is genuine."
+        return crate::interpreter::unsupported_error(format!(
+            "a call depth above {MAX_RECURSION_DEPTH} (at '{procedure}'). Business Central \
+             runs deeper calls, so re-run this test on live BC if the recursion is genuine."
         ));
     }
 
@@ -61,19 +62,21 @@ pub(super) fn dispatch_workspace_procedure(
         match path {
             Some(path) => vec![path],
             None => {
-                return eval_error(format!("object '{}' not found in workspace", target_object));
+                return crate::interpreter::unsupported_error(format!(
+                    "a call to object '{target_object}', which the workspace does not declare"
+                ));
             }
         }
     } else {
-        return eval_error(format!(
-            "procedure not found: workspace call '{procedure}' has no current object context"
+        return crate::interpreter::unsupported_error(format!(
+            "the call '{procedure}' outside an object (procedure not found)"
         ));
     };
 
     for path in &candidate_paths {
         let Some((text, tree)) = ctx.source.get_cached_parse(path) else {
-            return eval_error(format!(
-                "object source '{}' has no coherent cached parse",
+            return crate::interpreter::unsupported_error(format!(
+                "object source '{}' with no coherent cached parse",
                 path.display()
             ));
         };
@@ -90,8 +93,8 @@ pub(super) fn dispatch_workspace_procedure(
         let Some(object_name) =
             declared_object_name(root, source).or_else(|| ctx.source.object_name(path))
         else {
-            return eval_error(format!(
-                "object source '{}' has no indexed object identity",
+            return crate::interpreter::unsupported_error(format!(
+                "object source '{}' with no indexed object identity",
                 path.display()
             ));
         };
@@ -189,8 +192,8 @@ pub(super) fn dispatch_workspace_procedure(
         };
     }
 
-    eval_error(format!(
-        "procedure not found: {}{}",
+    crate::interpreter::unsupported_error(format!(
+        "a call to a procedure the workspace does not declare (procedure not found: {}{})",
         receiver.map(|r| format!("{r}.")).unwrap_or_default(),
         procedure
     ))
@@ -238,8 +241,9 @@ pub(super) fn choose_overload<'t>(
     }
     chosen.map(|(_, node)| node).ok_or_else(|| {
         let types: Vec<&str> = args.iter().map(Value::type_name).collect();
-        eval_error(format!(
-            "no overload of '{procedure}' takes these arguments ({})",
+        // The AL compiler refuses a call no overload takes.
+        crate::interpreter::unsupported_error(format!(
+            "a call no overload of '{procedure}' takes ({})",
             types.join(", ")
         ))
     })
@@ -270,7 +274,42 @@ pub(super) struct DeclarationSite<'t> {
 /// Bind `args` to the declaration's parameters, run its body and return what
 /// it yields. `ctx.var_writebacks` carries the final values of `var`
 /// parameters.
+///
+/// A `[TryFunction]` returns true when its body completes. Where its value is
+/// used, an AL error inside it is caught: the call returns false and the error
+/// becomes the last error. Database writes made before the error stay, `var`
+/// parameters keep what was assigned, and a call that succeeds leaves the last
+/// error as it was (checks-A5.md round 4, D1). As a statement, or where the
+/// call position is not known, the error reaches the caller. Timeout, cancel
+/// and local runtime gap errors are never caught.
 pub(super) fn run_declaration(
+    declaration: Declaration<'_>,
+    site: DeclarationSite<'_>,
+    args: Vec<Value>,
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Eval {
+    let statement = ctx.pending_call_statement.take();
+    if !super::events::is_try_function(declaration.node, site.source) {
+        return run_declaration_body(declaration, site, args, stack, ctx);
+    }
+    match run_declaration_body(declaration, site, args, stack, ctx) {
+        Eval::Normal(_) => Eval::Normal(Value::Boolean(true)),
+        Eval::Error(error)
+            if statement == Some(false)
+                && !matches!(
+                    error.error_type.as_deref(),
+                    Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
+                ) =>
+        {
+            ctx.last_error = Some(error);
+            Eval::Normal(Value::Boolean(false))
+        }
+        other => other,
+    }
+}
+
+fn run_declaration_body(
     declaration: Declaration<'_>,
     site: DeclarationSite<'_>,
     args: Vec<Value>,
@@ -292,8 +331,9 @@ pub(super) fn run_declaration(
     } = site;
 
     if args.len() != params.len() {
-        return eval_error(format!(
-            "procedure '{}' expects {} argument(s), got {}",
+        // The AL compiler refuses a call with another argument count.
+        return crate::interpreter::unsupported_error(format!(
+            "a call to procedure '{}', which expects {} argument(s), with {}",
             procedure,
             params.len(),
             args.len()
@@ -898,7 +938,7 @@ mod tests {
         let missing = dispatch_call(Some("Helper"), "Add", vec![Value::Integer(2)], &mut ctx);
         assert!(error_of(missing)
             .message
-            .contains("expects 2 argument(s), got 1"));
+            .contains("expects 2 argument(s), with 1"));
 
         let extra = dispatch_call(
             Some("Helper"),
@@ -908,7 +948,7 @@ mod tests {
         );
         assert!(error_of(extra)
             .message
-            .contains("expects 2 argument(s), got 3"));
+            .contains("expects 2 argument(s), with 3"));
     }
 
     #[test]
@@ -925,9 +965,13 @@ mod tests {
                 let result = dispatch_call(Some("Helper"), "Forever", vec![], &mut ctx);
                 let e = error_of(result);
                 assert!(
-                    e.message.contains("local test runner"),
+                    e.message.contains("a call depth above"),
                     "expected the message to name the runner limit, got: {}",
                     e.message
+                );
+                assert_eq!(
+                    e.error_type.as_deref(),
+                    Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED)
                 );
             })
             .expect("spawn recursion test thread")

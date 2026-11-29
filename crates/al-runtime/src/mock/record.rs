@@ -7,6 +7,7 @@
 //! This module does **not** wire into the interpreter's `Value::Record(handle)`
 //! semantics — the handle mapping is the interpreter's responsibility.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
@@ -194,6 +195,23 @@ impl SortKey {
     }
 }
 
+thread_local! {
+    /// Counts the row writes of every table on this thread. A FlowField filter
+    /// can read other tables, so `Next` compares this count, not a per-table
+    /// one. A run keeps its tables on the one interpreter thread.
+    static ROW_WRITES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of row writes made on this thread so far.
+fn row_writes() -> u64 {
+    ROW_WRITES.with(Cell::get)
+}
+
+/// Count one row write. Every change to `MockRecord::rows` calls this.
+fn note_row_write() {
+    ROW_WRITES.with(|count| count.set(count.get() + 1));
+}
+
 /// Per-record-variable state over a shared physical table: the row buffer,
 /// xRec snapshot, active filters, sort key, and iteration cursor.
 ///
@@ -212,6 +230,9 @@ pub struct RecordView {
     /// Filtered, sorted keys ready for iteration (built by FindFirst/FindSet).
     iter_set: Vec<PrimaryKey>,
     iter_pos: Option<usize>,
+    /// The [`row_writes`] count when `iter_set` was built. `Next` walks the
+    /// snapshot only while no row of any table has been written since.
+    iter_writes: u64,
     /// FlowFields calculated on this view by `CalcFields`. A FlowField outside
     /// this set reads as its type default (zero), as in BC before a calculation.
     calculated: BTreeSet<FieldNo>,
@@ -406,11 +427,13 @@ impl MockRecord {
     /// Replace this table's rows with a copy of the rows in `saved`. `asserterror`
     /// uses it to undo the writes its statement made.
     pub fn restore_rows_from(&mut self, saved: &MockRecord) {
+        note_row_write();
         self.rows.clone_from(&saved.rows);
     }
 
     /// Remove every row from this table.
     pub fn clear_rows(&mut self) {
+        note_row_write();
         self.rows.clear();
     }
 
@@ -582,6 +605,7 @@ impl MockRecord {
         if self.rows.contains_key(&key) {
             return Err(RecordError::DuplicateKey);
         }
+        note_row_write();
         self.rows.insert(key, view.current.clone());
         // BC behaviour: after Insert, xRec mirrors the inserted row (Rec).
         view.x_rec = view.current.clone();
@@ -605,6 +629,7 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         let old_row = self.rows.get_mut(&key).ok_or(RecordError::NotFound)?;
+        note_row_write();
         view.x_rec = old_row.clone();
         *old_row = view.current.clone();
         Ok(())
@@ -625,9 +650,10 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         self.rows.remove(&key).ok_or(RecordError::NotFound)?;
-        // Keep the cursor: in `if FindSet then repeat Delete until Next() = 0`
-        // the buffer still holds the deleted row's key, so `next_in` walks the
-        // snapshot from it and steps over every key no longer stored.
+        note_row_write();
+        // Keep the buffer: in `if FindSet then repeat Delete until Next() = 0`
+        // the buffer still holds the deleted row's key, so `next_in` steps
+        // from that key's place to the next stored row.
         Ok(())
     }
 
@@ -644,13 +670,9 @@ impl MockRecord {
     /// **Cross-view iteration asymmetry (deliberate).** Unlike
     /// [`Self::delete_in`], which preserves `iter_pos` so BC's canonical
     /// `if FindSet then repeat Delete until Next() = 0` loop keeps stepping,
-    /// `DeleteAll` clears *this* view's `iter_set`/`iter_pos` — the whole set
-    /// is gone, so there is nothing left to step through. Other views'
-    /// snapshots are **not** touched: a concurrently iterating record variable
-    /// keeps its `iter_set` and will step over the deleted keys the same way
-    /// it steps over rows removed by `delete_in`. Reaching into every view to
-    /// prune their snapshots would be both expensive and wrong — BC's own
-    /// cursors are likewise snapshots taken at `FindSet` time.
+    /// `DeleteAll` clears *this* view's `iter_set`/`iter_pos`, as the whole set
+    /// is gone. Another record variable iterating the table steps from its
+    /// buffer over the rows still stored, as after `delete_in`.
     pub fn delete_all_in(
         &mut self,
         view: &mut RecordView,
@@ -665,6 +687,7 @@ impl MockRecord {
             .filter(|(key, row)| row_matches_filters(view, key, row))
             .map(|(key, _)| key.clone())
             .collect();
+        note_row_write();
         for key in &doomed {
             self.rows.remove(key);
         }
@@ -743,6 +766,7 @@ impl MockRecord {
         if new_key != *old_key && self.rows.contains_key(&new_key) {
             return Err(RecordError::DuplicateKey);
         }
+        note_row_write();
         if let Some(old_row) = self.rows.remove(old_key) {
             view.x_rec = old_row;
         }
@@ -821,6 +845,7 @@ impl MockRecord {
 
     fn build_iter_set(&self, view: &mut RecordView) {
         view.iter_set = self.matching_keys_in(view);
+        view.iter_writes = row_writes();
     }
 
     /// The keys of the rows the view's filters select, in the order of its
@@ -975,6 +1000,31 @@ impl MockRecord {
         self.with_default_view(|table, view| table.find_in(view, which))
     }
 
+    /// The primary key the buffer holds, with unassigned fields read as their
+    /// type default.
+    fn buffer_key(&self, view: &RecordView) -> PrimaryKey {
+        self.primary_key_fields
+            .iter()
+            .map(|&f| {
+                cell_or_default(&view.current, &self.field_defaults, f)
+                    .map(normalize_key_value)
+                    .unwrap_or(Value::Empty)
+            })
+            .collect()
+    }
+
+    /// Whether `Next` can walk the snapshot the last Find or Next built: the
+    /// buffer is still the row it loaded and no row was written since. The
+    /// FlowField filter values then need no refresh before the step.
+    pub fn next_walks_snapshot(&self, view: &RecordView) -> bool {
+        view.iter_writes == row_writes() && self.on_cursor(view, &self.buffer_key(view))
+    }
+
+    fn on_cursor(&self, view: &RecordView, buffer_key: &PrimaryKey) -> bool {
+        view.iter_pos
+            .is_some_and(|pos| view.iter_set.get(pos) == Some(buffer_key))
+    }
+
     /// `NEXT(steps)`: move `steps` rows forward (or back for a negative count)
     /// in the view's order and return the number of rows actually moved.
     ///
@@ -982,41 +1032,31 @@ impl MockRecord {
     /// overshoots the end stops at the last row and reports the partial move.
     /// A move of 0 leaves the buffer as it was.
     ///
-    /// The step starts from the buffer. While the buffer is the row the last
-    /// Find or Next loaded, Next walks that snapshot and steps over rows
-    /// deleted since (checks-A5.md round 3, C4). After a `Get`, or any other
-    /// change of the buffer's key, Next steps from the buffer's place in the
-    /// view's order, also when that row is outside the filters (C3, C3b).
+    /// Next steps from the buffer's place in the view's current
+    /// key over the rows the filters select now, so a row another variable
+    /// moves out of the filters is skipped and a row inserted after the
+    /// current place is visited (checks-A5.md round 4, D4). After a Modify of
+    /// a key field the step starts from the row's new place (D5). After a
+    /// `Get`, or any other change of the buffer's key, the buffer row may lie
+    /// outside the filters (round 3, C3, C3b), and a row deleted since is
+    /// stepped over (C4). While nothing was written since the last Find or
+    /// Next, that step walks the snapshot it built, which gives the same rows.
     pub fn next_in(&self, view: &mut RecordView, steps: i32) -> Result<i32, RecordError> {
         if steps == 0 {
             return Ok(0);
         }
-        let buffer_key: PrimaryKey = self
-            .primary_key_fields
-            .iter()
-            .map(|&f| {
-                cell_or_default(&view.current, &self.field_defaults, f)
-                    .map(normalize_key_value)
-                    .unwrap_or(Value::Empty)
-            })
-            .collect();
+        let buffer_key = self.buffer_key(view);
         let forward = steps > 0;
         let wanted = steps.unsigned_abs() as usize;
-        let on_cursor = view
-            .iter_pos
-            .is_some_and(|pos| view.iter_set.get(pos) == Some(&buffer_key));
+        let on_cursor = view.iter_writes == row_writes() && self.on_cursor(view, &buffer_key);
 
         // The positions in `iter_set` Next may land on, nearest first.
         let candidates: Vec<usize> = if on_cursor {
             let pos = view.iter_pos.expect("on_cursor checked iter_pos");
-            let stored = |i: &usize| self.rows.contains_key(&view.iter_set[*i]);
             if forward {
-                (pos + 1..view.iter_set.len())
-                    .filter(stored)
-                    .take(wanted)
-                    .collect()
+                (pos + 1..view.iter_set.len()).take(wanted).collect()
             } else {
-                (0..pos).rev().filter(stored).take(wanted).collect()
+                (0..pos).rev().take(wanted).collect()
             }
         } else {
             self.build_iter_set(view);
@@ -1087,6 +1127,7 @@ impl MockRecord {
         if self.primary_key_fields().contains(&field) {
             return Err(RecordError::PrimaryKeyModifyAll(field));
         }
+        note_row_write();
         let mut changed = 0;
         for (key, row) in self.rows.iter_mut() {
             if row_matches_filters(view, key, row) {
@@ -1121,6 +1162,7 @@ impl MockRecord {
             .filter(|(_, row)| normalize_key_value(row.get(&field).unwrap_or(&default)) == old)
             .map(|(key, _)| key.clone())
             .collect();
+        note_row_write();
         if !self.primary_key_fields.contains(&field) {
             for key in &matching {
                 if let Some(row) = self.rows.get_mut(key) {

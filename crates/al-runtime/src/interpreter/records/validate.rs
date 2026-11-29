@@ -81,7 +81,7 @@ pub(super) fn dispatch_validate(
         .is_some_and(|default| *default == current);
     if !blank {
         if let Err(error) = check_table_relation(&table.name, &field_name, &current, ctx) {
-            return eval_error(error);
+            return error;
         }
     }
     let validate_event = |event: &str, stack: &mut ScopeStack, ctx: &mut DispatchCtx| {
@@ -177,26 +177,31 @@ pub fn validate_relation(
 
 /// BC's Validate refuses a value its field's `TableRelation` does not
 /// contain. Checks the value exists in the related workspace table, or
-/// says why that needs live BC (see [`validate_relation`]).
+/// says why that needs live BC (see [`validate_relation`]). A value the
+/// related table lacks is BC's error. A relation the local runtime cannot
+/// check is a local runtime gap.
 fn check_table_relation(
     table_name: &str,
     field_name: &str,
     value: &Value,
     ctx: &mut DispatchCtx,
-) -> Result<(), String> {
+) -> Result<(), Eval> {
+    let gap = |reason: String| crate::interpreter::unsupported_error(format!("Validate: {reason}"));
     let source = Arc::clone(&ctx.source);
-    let Some((target, target_field)) = validate_relation(&*source, table_name, field_name)
-        .map_err(|reason| format!("Validate: {reason}"))?
+    let Some((target, target_field)) =
+        validate_relation(&*source, table_name, field_name).map_err(gap)?
     else {
         return Ok(());
     };
-    let key = ensure_store(ctx, &TableRef::persistent(target.clone()))?;
+    let key = ensure_store(ctx, &TableRef::persistent(target.clone())).map_err(gap)?;
     let store = ctx.records.get(&key).expect("store just ensured");
     let related_field = match &target_field {
-        Some(name) => store.resolve_field(name)?,
+        Some(name) => store.resolve_field(name).map_err(gap)?,
         None => store.record.primary_key_fields()[0],
     };
-    let related_value = store.coerce_to_field(related_field, value.clone())?;
+    let related_value = store
+        .coerce_to_field(related_field, value.clone())
+        .map_err(eval_error)?;
     let mut view = store.record.new_view();
     store.record.set_range_in(
         &mut view,
@@ -205,10 +210,10 @@ fn check_table_relation(
         related_value,
     );
     if store.record.count_in(&view) == 0 {
-        return Err(format!(
+        return Err(eval_error(format!(
             "The field {field_name} of table {table_name} contains a value ({}) that cannot be found in the related table ({target}).",
             crate::interpreter::dispatch::render_value(value)
-        ));
+        )));
     }
     Ok(())
 }
@@ -358,9 +363,10 @@ pub(super) fn dispatch_calcsums(
     Eval::Normal(Value::Empty)
 }
 
-/// `Rec.CalcFields(F1, F2, …)` — evaluate each named FlowField and store the
-/// result into the current buffer. Non-FlowField (or unparseable) args are
-/// ignored, matching BC's tolerance of explicitly-listed normal fields.
+/// `Rec.CalcFields(F1, F2, …)` evaluates each named FlowField and stores the
+/// result in the current buffer. A normal field raises the AL error BC raises
+/// (checks-A5.md round 4, D3), and a FlowField whose formula the local runtime
+/// cannot calculate gives the unsupported error.
 pub(super) fn dispatch_calcfields(
     table: &TableRef,
     handle: u64,
@@ -376,7 +382,7 @@ pub(super) fn dispatch_calcfields(
         Err(e) => return crate::interpreter::unsupported_error(e),
     };
     // Resolve each field name to its number + formula up front (one borrow).
-    let targets: Vec<(FieldNo, Option<super::table_meta::FlowDef>)> = {
+    let targets: Vec<(FieldNo, super::table_meta::FlowDef)> = {
         let store = ctx.records.get_mut(&key).expect("store just ensured");
         let mut targets = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -385,19 +391,21 @@ pub(super) fn dispatch_calcfields(
                 Ok(field_no) => field_no,
                 Err(error) => return eval_error(format!("CalcFields: {error}")),
             };
-            targets.push((field_no, store.flowfields.get(&field_no).cloned()));
+            let Some(formula) = store.flowfields.get(&field_no).cloned() else {
+                return eval_error(format!(
+                    "The {} field in the {} table must be a FlowField.",
+                    super::store::field_part(&name),
+                    store.record.table_name
+                ));
+            };
+            targets.push((field_no, formula));
         }
         targets
     };
     for (field_no, formula) in targets {
         let formula = match formula {
-            Some(Ok(formula)) => formula,
-            Some(Err(reason)) => return crate::interpreter::unsupported_error(reason),
-            None => {
-                return eval_error(format!(
-                    "CalcFields: field number {field_no} is not a supported FlowField"
-                ))
-            }
+            Ok(formula) => formula,
+            Err(reason) => return crate::interpreter::unsupported_error(reason),
         };
         match eval_flowfield(ctx, &key, handle, &formula) {
             Eval::Normal(v) => {
@@ -430,6 +438,18 @@ pub(super) fn eval_flowfield(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FLOWFIELD_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of FlowField formulas evaluated on this thread, for tests that
+/// count the work a loop does.
+#[cfg(test)]
+pub(crate) fn flowfield_evaluations() -> usize {
+    FLOWFIELD_EVALUATIONS.with(std::cell::Cell::get)
+}
+
 /// Evaluate `formula` with each `FIELD(...)` value read by `field_value` from
 /// the calculating record's store `current_key`.
 fn eval_flowfield_with(
@@ -438,6 +458,8 @@ fn eval_flowfield_with(
     formula: &CalcFormula,
     field_value: impl Fn(&RecordStore, FieldNo) -> Value,
 ) -> Eval {
+    #[cfg(test)]
+    FLOWFIELD_EVALUATIONS.with(|count| count.set(count.get() + 1));
     // 1. Resolve any FIELD(...) references against the calculating record
     //    first, before borrowing the referenced store (they may be the same
     //    store for a self-referencing FlowField).
@@ -552,6 +574,17 @@ fn negate_flow_value(formula_type: &FormulaType, value: Value) -> Eval {
 /// round 3, C2). `FIELD(...)` values come from the row itself. With no filter
 /// on a FlowField the view keeps none. Returns the error of a formula the
 /// local runtime cannot calculate.
+/// Whether a `Next` on the view `handle` walks its snapshot and so reads no
+/// FlowField filter value.
+pub(super) fn next_walks_snapshot(ctx: &DispatchCtx, table: &TableRef, handle: u64) -> bool {
+    ctx.records.get(&table.key()).is_some_and(|store| {
+        store
+            .views
+            .get(&handle)
+            .is_some_and(|view| store.record.next_walks_snapshot(view))
+    })
+}
+
 pub(super) fn refresh_flow_filter_values(
     ctx: &mut DispatchCtx,
     table: &TableRef,

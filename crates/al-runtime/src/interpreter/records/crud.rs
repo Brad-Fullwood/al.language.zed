@@ -25,7 +25,7 @@ use super::relations::{RelationIndex, RenameCascade};
 use super::store::{ensure_store, records_disabled_error, records_enabled, RecordStore, TableRef};
 use super::validate::{
     dispatch_calcfields, dispatch_calcsums, dispatch_modifyall, dispatch_testfield,
-    dispatch_validate, refresh_flow_filter_values,
+    dispatch_validate, next_walks_snapshot, refresh_flow_filter_values,
 };
 
 /// True if `method` is a record API method implemented by the local runtime.
@@ -105,7 +105,10 @@ pub(crate) fn dispatch_record_method(
         "modifyall",
         "calcsums",
     ];
-    if READS_FILTERS.contains(&lower.as_str()) {
+    // A Next that walks the snapshot of the last Find or Next reads no filter.
+    if READS_FILTERS.contains(&lower.as_str())
+        && !(lower == "next" && next_walks_snapshot(ctx, table, handle))
+    {
         if let Err(error) = refresh_flow_filter_values(ctx, table, handle) {
             return error;
         }
