@@ -336,21 +336,14 @@ pub async fn run_dap_proxy(toolchain: &AlToolchain, project_root: &str) -> Resul
         .take()
         .ok_or_else(|| DapError::SpawnFailed("child stdout not available".to_string()))?;
 
-    // DAP protocol capture log — writes all messages to a file for reverse-engineering.
-    // If the file cannot be opened, log a warning and disable capture rather than panicking.
+    // DAP protocol capture log: every message goes to the file, for reverse
+    // engineering. If the file cannot be opened, capture is disabled.
     let capture_log: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> =
         std::env::var("AL_DAP_CAPTURE").ok().and_then(|path| {
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            match open_capture_log(std::path::Path::new(&path)) {
                 Ok(file) => Some(std::sync::Arc::new(std::sync::Mutex::new(file))),
                 Err(e) => {
-                    warn!(
-                        "AL_DAP_CAPTURE set but could not open '{}': {} — capture disabled",
-                        path, e
-                    );
+                    warn!("AL_DAP_CAPTURE set but could not open '{path}': {e}, capture disabled");
                     None
                 }
             }
@@ -758,6 +751,32 @@ fn object_rows(infos: &[al_source::file_index::CachedObjectInfo]) -> Vec<(usize,
         .collect()
 }
 
+/// Opens the `AL_DAP_CAPTURE` file for appending. The file holds variable
+/// values and server messages, so on Unix it is created 0600, an existing file
+/// is set to 0600, and a link or a file that is not a regular file is refused.
+fn open_capture_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the capture file is not a regular file",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
     al_dap::dap::bc_debug::object_line_shift(source, &object_rows(infos), index)
@@ -838,6 +857,35 @@ pub async fn editor_debug_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_capture_file_is_private_and_not_opened_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let fresh = dir.path().join("fresh.log");
+        open_capture_log(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let shared = dir.path().join("shared.log");
+        std::fs::write(&shared, "").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_capture_log(&shared).unwrap();
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "kept").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_capture_log(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
 
     /// `--dap` set every breakpoint of a file on the file's first object, so
     /// a breakpoint inside a codeunit declared after a table went to the
