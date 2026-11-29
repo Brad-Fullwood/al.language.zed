@@ -12,6 +12,7 @@
 
 pub mod assemble;
 pub mod binding;
+mod capped_read;
 pub mod manifest;
 pub mod method_id;
 pub mod package;

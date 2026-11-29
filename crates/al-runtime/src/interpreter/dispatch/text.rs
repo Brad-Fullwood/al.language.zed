@@ -30,8 +30,11 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
     };
     let len = match args.get(2) {
         Some(Value::Integer(n)) => {
+            // Server row copystr.neglen (builtins_server.txt).
             if *n < 0 {
-                return eval_error(format!("CopyStr: len must be >= 0, got {n}"));
+                return eval_error(format!(
+                    "The value of COPYSTR parameter 3 is outside of the permitted range. The current value is: {n}. The permitted range is: from 0 to 2,147,483,647."
+                ));
             }
             *n as usize
         }
@@ -43,8 +46,11 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
             ))
         }
     };
+    // Server rows copystr.zero, copystr.zero.var and copystr.zero.code (builtins_server.txt).
     if pos <= 0 {
-        return eval_error("CopyStr: position must be >= 1");
+        return eval_error(format!(
+            "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2048."
+        ));
     }
     let pos = pos as usize;
     let chars: Vec<char> = s.chars().collect();
@@ -135,9 +141,11 @@ pub(super) fn builtin_strpos(args: &[Value]) -> Eval {
     Eval::Normal(Value::Integer(result))
 }
 
-/// `DelChr(s [, where [, which]])` — delete characters. `where` is any
-/// combination of `<` (leading), `>` (trailing), `=` (everywhere); defaults
-/// follow BC: `where` = `'<'`, `which` = `' '` (space).
+/// `DelChr(s [, where [, which]])`: delete characters. `where` is any
+/// combination of `<` (leading), `>` (trailing) and `=` (everywhere), with
+/// `=` when it is left out, and `which` defaults to a space. An empty `where`
+/// or `which` deletes nothing, and `which` is case sensitive (checks-A5.md
+/// round 5, S2).
 pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
     let s = match args.first() {
         Some(Value::Text(s) | Value::Code(s)) => s.clone(),
@@ -148,7 +156,7 @@ pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
         return eval_error("DelChr expects 1 to 3 arguments");
     }
     let where_ = match args.get(1) {
-        None => "<".to_string(),
+        None => "=".to_string(),
         Some(Value::Text(w) | Value::Code(w)) => w.clone(),
         Some(v) => return eval_error(format!("DelChr: where must be Text, got {}", v.type_name())),
     };
@@ -157,10 +165,8 @@ pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
         Some(Value::Text(w) | Value::Code(w)) => w.chars().collect(),
         Some(v) => return eval_error(format!("DelChr: which must be Text, got {}", v.type_name())),
     };
-    if let Some(bad) = where_.chars().find(|c| !matches!(c, '<' | '>' | '=')) {
-        return eval_error(format!(
-            "DelChr: where must contain only '<', '>' or '=', got '{bad}'"
-        ));
+    if where_.chars().any(|c| !matches!(c, '<' | '>' | '=')) {
+        return eval_error("Incorrect use of the where parameter.");
     }
     let in_set = |c: char| which.contains(&c);
     let mut result: &str = &s;
@@ -189,11 +195,15 @@ pub(super) fn builtin_convertstr(args: &[Value]) -> Eval {
         }
         _ => return eval_error("ConvertStr expects (Text, Text, Text)"),
     };
+    // Server row convertstr.badlen (builtins_server.txt). The check runs before
+    // the shadowing below, which drops the strings the message names.
+    if from.chars().count() != to.chars().count() {
+        return eval_error(format!(
+            "ALConvertStr expects 2 strings in the conversion to be of equal length: Converting from {from} to {to}."
+        ));
+    }
     let from: Vec<char> = from.chars().collect();
     let to: Vec<char> = to.chars().collect();
-    if from.len() != to.len() {
-        return eval_error("ConvertStr: FromCharacters and ToCharacters must have the same length");
-    }
     let converted: String = s
         .chars()
         .map(|c| match from.iter().position(|f| *f == c) {
@@ -217,10 +227,21 @@ pub(super) fn builtin_padstr(args: &[Value]) -> Eval {
     }
     let fill = match args.get(2) {
         None => ' ',
-        Some(Value::Text(f) | Value::Code(f)) => match f.chars().next() {
-            Some(c) => c,
-            None => return eval_error("PadStr: fill character cannot be empty"),
-        },
+        Some(Value::Text(f) | Value::Code(f)) => {
+            let mut chars = f.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                (None, _) => return eval_error("PadStr: fill character cannot be empty"),
+                // Row padstr.longfill.
+                (Some(_), Some(_)) => {
+                    return eval_error(format!(
+                        "The value of PADSTR parameter 3 is outside of the permitted range. The \
+                         current value is: {}. The permitted range is: from 1 to 1.",
+                        f.chars().count()
+                    ))
+                }
+            }
+        }
         Some(v) => {
             return eval_error(format!(
                 "PadStr: fill character must be Text, got {}",
@@ -250,13 +271,15 @@ pub(super) fn builtin_selectstr(args: &[Value]) -> Eval {
         [Value::Integer(n), Value::Text(s) | Value::Code(s)] => (*n, s.as_str()),
         _ => return eval_error("SelectStr expects (Integer, Text)"),
     };
-    if index < 1 {
-        return eval_error("SelectStr: index must be >= 1");
-    }
-    match list.split(',').nth(index as usize - 1) {
+    // Server rows selectstr.zero and selectstr.out share one message (builtins_server.txt).
+    let part = index
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| list.split(',').nth(i));
+    match part {
         Some(part) => Eval::Normal(Value::Text(part.to_string())),
         None => eval_error(format!(
-            "SelectStr: index {index} is beyond the number of elements in '{list}'"
+            "The SELECTSTR comma-string {list} does not contain a value for index {index}."
         )),
     }
 }
@@ -309,8 +332,11 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
         }
         _ => return eval_error("DelStr expects (Text, Integer[, Integer])"),
     };
+    // Server row delstr.zero (builtins_server.txt).
     if pos < 1 {
-        return eval_error("DelStr: position must be >= 1");
+        return eval_error(format!(
+            "The value of DELSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2,147,483,647."
+        ));
     }
     let chars: Vec<char> = s.chars().collect();
     let start = usize::try_from(pos - 1)
@@ -330,25 +356,40 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
     })
 }
 
-/// `Evaluate(var x, text)`: the value `text` spells, of `x`'s type. The new
-/// value goes back to `x` through the call's var write-back; the result is
-/// whether it parsed. Formats are the invariant ones (`12.5`, `true`).
+/// `Evaluate(var x, text[, format])`: the value `text` spells, of `x`'s
+/// type. The new value goes back to `x` through the call's var write-back,
+/// and the result is whether it parsed. Format number 9 reads the XML forms.
 pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), Eval> {
-    let (target, raw) = match args {
-        [target, Value::Text(raw) | Value::Code(raw)] => (target, raw.as_str()),
-        [_, other] => {
+    let (target, raw, format) = match args {
+        [target, Value::Text(raw) | Value::Code(raw)] => (target, raw.as_str(), 0),
+        [target, Value::Text(raw) | Value::Code(raw), Value::Integer(format)] => {
+            (target, raw.as_str(), *format)
+        }
+        [_, other, ..] if !matches!(other, Value::Text(_) | Value::Code(_)) => {
             return Err(eval_error(format!(
                 "Evaluate expects Text as its second argument, got {}",
                 other.type_name()
             )))
         }
-        _ => return Err(eval_error("Evaluate expects (var Variable, Text)")),
+        _ => {
+            return Err(eval_error(
+                "Evaluate expects (var Variable, Text[, Integer])",
+            ))
+        }
     };
+    let xml = format == 9;
     let text = raw.trim();
-    // Numbers as Format shows them group thousands: `1,234.5`.
-    let number = text.replace(',', "");
+    // Numbers as Format shows them group thousands: `1,234.5`. The XML form
+    // has no separator (row evaluate.dec.xml.comma).
+    let number = if xml {
+        text.to_string()
+    } else {
+        text.replace(',', "")
+    };
     let parsed = match target {
-        Value::Integer(_) => number.parse::<i64>().ok().map(Value::Integer),
+        // Server row evaluate.int.overflow: a number past the Integer range
+        // does not evaluate.
+        Value::Integer(_) => number.parse::<i32>().ok().map(|n| Value::Integer(n.into())),
         Value::BigInteger(_) => number
             .trim_end_matches(['l', 'L'])
             .parse::<i64>()
@@ -365,6 +406,11 @@ pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), 
         },
         Value::Text(_) => Some(Value::Text(raw.to_string())),
         Value::Code(_) => Some(Value::Code(text.to_uppercase())),
+        Value::Date(_) => super::evaluate::parse_date(text, xml),
+        Value::Time(_) | Value::UndefinedTime => super::evaluate::parse_time(text, xml),
+        Value::DateTime(_) => super::evaluate::parse_datetime(text, xml),
+        Value::Duration(_) => super::evaluate::parse_duration(text),
+        Value::Guid(_) => super::evaluate::parse_guid(text),
         other => {
             return Err(crate::interpreter::unsupported_error(format!(
                 "Evaluate into {}",
@@ -581,15 +627,15 @@ mod tests {
             )),
             Value::Integer(0)
         );
-        // DelChr default: trim leading spaces only.
+        // DelChr default: delete the spaces everywhere (S2 row 15).
         assert_eq!(
             ok(dispatch_call(
                 None,
                 "DelChr",
-                vec![Value::Text("  x  ".into())],
+                vec![Value::Text("  a b  ".into())],
                 &mut ctx
             )),
-            Value::Text("x  ".into())
+            Value::Text("ab".into())
         );
         assert_eq!(
             ok(dispatch_call(
@@ -724,5 +770,58 @@ mod tests {
             )),
             Value::Text("X18446744073709551615".into())
         );
+    }
+
+    /// Input, Where, Which and the server result, or the error text.
+    type DelChrRow = (
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Result<&'static str, &'static str>,
+    );
+
+    /// Each S2 row of checks-A5.md round 5.
+    #[test]
+    fn delchr_follows_the_server_rows() {
+        let mut ctx = ctx();
+        let rows: [DelChrRow; 15] = [
+            ("  a b  ", None, None, Ok("ab")),
+            ("  a b  ", Some("="), None, Ok("ab")),
+            ("  a b  ", Some("<"), None, Ok("a b  ")),
+            ("  a b  ", Some(">"), None, Ok("  a b")),
+            ("  a b  ", Some("<>"), None, Ok("a b")),
+            ("aXbXc", Some("="), Some("X"), Ok("abc")),
+            ("XaXbX", Some("<>"), Some("X"), Ok("aXb")),
+            ("  a b  ", Some("="), Some(""), Ok("  a b  ")),
+            ("  a b  ", Some(""), None, Ok("  a b  ")),
+            (
+                "  a b  ",
+                Some("x"),
+                None,
+                Err("Incorrect use of the where parameter."),
+            ),
+            (
+                "  a b  ",
+                Some("<x"),
+                None,
+                Err("Incorrect use of the where parameter."),
+            ),
+            ("aXbxc", Some("="), Some("x"), Ok("aXbc")),
+            ("abcba", Some("="), Some("ab"), Ok("c")),
+            ("abcba", Some("<>"), Some("ab"), Ok("c")),
+            ("", Some("="), None, Ok("")),
+        ];
+        for (input, where_, which, expected) in rows {
+            let mut args = vec![Value::Text(input.into())];
+            args.extend(where_.map(|w| Value::Text(w.into())));
+            args.extend(which.map(|w| Value::Text(w.into())));
+            let got = match dispatch_call(None, "DelChr", args, &mut ctx) {
+                Eval::Normal(Value::Text(text)) => Ok(text),
+                Eval::Error(error) => Err(error.message),
+                other => panic!("DelChr gave {other:?}"),
+            };
+            let expected = expected.map(str::to_string).map_err(str::to_string);
+            assert_eq!(got, expected, "DelChr({input:?}, {where_:?}, {which:?})");
+        }
     }
 }

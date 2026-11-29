@@ -246,6 +246,22 @@ const TRY_PROBE: &str = r#"codeunit 50302 "Try Probe"
         exit('not caught');
     end;
 
+    procedure StatementCodeunitVariable(): Text
+    var
+        Other: Codeunit "Try Other";
+    begin
+        Other.TryFails();
+        exit('not raised');
+    end;
+
+    procedure StatementTableProcedure(): Text
+    var
+        R: Record "Try Row";
+    begin
+        R.TryCheck();
+        exit('not raised');
+    end;
+
     procedure ShapeGap(): Text
     begin
         if not TryGap() then
@@ -334,6 +350,26 @@ fn every_call_shape_of_a_try_method_follows_its_position() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A try method called as a statement lets its error reach the caller on
+/// every receiver, as D1-6 does for a procedure of the same object and S1-6 of
+/// checks-A5.md round 5 for a codeunit variable.
+#[test]
+fn a_try_method_called_as_a_statement_raises_on_every_receiver() {
+    let cases = [
+        ("Case6", "error: boom"),
+        ("StatementCodeunitVariable", "error: other"),
+        ("StatementTableProcedure", "error: row check"),
+    ];
+    let mut wrong = Vec::new();
+    for (proc, expected) in cases {
+        let got = text_of(proc);
+        if got != expected {
+            wrong.push(format!("{proc}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A try method does not catch AL the local runtime does not implement.
 #[test]
 fn a_try_method_does_not_catch_a_local_runtime_gap() {
@@ -341,4 +377,168 @@ fn a_try_method_does_not_catch_a_local_runtime_gap() {
         Eval::Error(e) => assert!(e.message.starts_with(UNSUPPORTED_PREFIX), "{}", e.message),
         other => panic!("expected the gap error, got {other:?}"),
     }
+}
+
+const ARG_HELPER: &str = r#"codeunit 50303 "Arg Helper"
+{
+    [TryFunction]
+    procedure TryNoop(X: Integer)
+    begin
+    end;
+
+    procedure Fails(): Integer
+    var
+        R: Record "Try Row";
+    begin
+        R.Init();
+        R.Id := 300;
+        R.Insert();
+        Error('arg boom');
+    end;
+}
+"#;
+
+const ARG_PROBE: &str = r#"codeunit 50304 "Arg Probe"
+{
+    var
+        G: Integer;
+
+    [TryFunction]
+    local procedure TryNoop(X: Integer)
+    begin
+    end;
+
+    [TryFunction]
+    local procedure TryNoop2(A: Integer; B: Integer)
+    begin
+    end;
+
+    local procedure Fails(): Integer
+    var
+        R: Record "Try Row";
+    begin
+        R.Init();
+        R.Id := 300;
+        R.Insert();
+        Error('arg boom');
+    end;
+
+    local procedure SetG(): Integer
+    begin
+        G := 5;
+        exit(0);
+    end;
+
+    local procedure Rows(): Text
+    var
+        R: Record "Try Row";
+    begin
+        exit(Format(R.Count()));
+    end;
+
+    procedure S1(): Text
+    begin
+        if not TryNoop(Fails()) then
+            exit('then [' + GetLastErrorText() + '] rows=' + Rows());
+        exit('else');
+    end;
+
+    procedure S2(): Text
+    var
+        Ok: Boolean;
+    begin
+        Ok := TryNoop(Fails());
+        exit(Format(Ok) + ' [' + GetLastErrorText() + '] rows=' + Rows());
+    end;
+
+    procedure S3(): Text
+    begin
+        TryNoop(Fails());
+        exit('not raised');
+    end;
+
+    procedure S4(): Text
+    var
+        Cu: Codeunit "Arg Helper";
+    begin
+        if not Cu.TryNoop(Cu.Fails()) then
+            exit('then [' + GetLastErrorText() + '] rows=' + Rows());
+        exit('else');
+    end;
+
+    procedure S5(): Text
+    var
+        Cu: Codeunit "Arg Helper";
+        Ok: Boolean;
+    begin
+        Ok := Cu.TryNoop(Cu.Fails());
+        exit(Format(Ok) + ' [' + GetLastErrorText() + '] rows=' + Rows());
+    end;
+
+    procedure S6(): Text
+    var
+        Cu: Codeunit "Arg Helper";
+    begin
+        Cu.TryNoop(Cu.Fails());
+        exit('not raised');
+    end;
+
+    procedure S7(): Text
+    var
+        Ok: Boolean;
+    begin
+        Ok := TryNoop2(SetG(), Fails());
+        exit(Format(Ok) + ' G=' + Format(G) + ' [' + GetLastErrorText() + ']');
+    end;
+
+    procedure S8(): Text
+    begin
+        if not TryNoop2(SetG(), Fails()) then
+            exit('then G=' + Format(G) + ' [' + GetLastErrorText() + ']');
+        exit('else');
+    end;
+}
+"#;
+
+fn run_arg_probe(proc: &str) -> String {
+    let ws = Arc::new(Workspace::new());
+    for (path, src) in [
+        ("/ws/TryRow.al", TRY_ROW_TABLE),
+        ("/ws/ArgHelper.al", ARG_HELPER),
+        ("/ws/ArgProbe.al", ARG_PROBE),
+    ] {
+        ws.file_index
+            .add_file(std::path::PathBuf::from(path), src.to_string());
+    }
+    let mut ctx = DispatchCtx::new_with_records(ws, Default::default());
+    match dispatch_call(Some("Arg Probe"), proc, vec![], &mut ctx) {
+        Eval::Normal(Value::Text(t)) | Eval::Exit(Value::Text(t)) => t,
+        Eval::Error(e) => format!("error: {}", e.message),
+        other => format!("{other:?}"),
+    }
+}
+
+/// An error in the arguments of a try method call, against S1 of
+/// checks-A5.md round 5: caught where the value is used, with the row the
+/// argument inserted and the global it set kept, and raised as a statement.
+#[test]
+fn a_try_method_catches_an_error_in_its_arguments_where_its_value_is_used() {
+    let cases = [
+        ("S1", "then [arg boom] rows=1"), // S1-1
+        ("S2", "No [arg boom] rows=1"),   // S1-2
+        ("S3", "error: arg boom"),        // S1-3
+        ("S4", "then [arg boom] rows=1"), // S1-4
+        ("S5", "No [arg boom] rows=1"),   // S1-5
+        ("S6", "error: arg boom"),        // S1-6
+        ("S7", "No G=5 [arg boom]"),      // S1-7
+        ("S8", "then G=5 [arg boom]"),    // S1-8
+    ];
+    let mut wrong = Vec::new();
+    for (proc, expected) in cases {
+        let got = run_arg_probe(proc);
+        if got != expected {
+            wrong.push(format!("{proc}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

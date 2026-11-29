@@ -20,6 +20,7 @@
 
 pub mod datetime;
 pub mod dialog;
+mod evaluate;
 pub mod events;
 pub mod frames;
 pub mod numeric;
@@ -35,7 +36,7 @@ pub mod workspace_procedure;
 pub(crate) mod test_support;
 
 pub use frames::{bind_object_globals, bind_procedure_locals};
-pub use routing::{dispatch_call, supports_global_builtin};
+pub use routing::{dispatch_call, supports_global_builtin, GLOBAL_BUILTINS};
 pub use workspace_procedure::object_declaration_named;
 
 pub(crate) use datetime::{clock_current_datetime, clock_time, clock_today};

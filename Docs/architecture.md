@@ -73,6 +73,7 @@ graph TD
   al_insight --> al_source
   al_insight --> al_syntax
   al_emit --> al_types
+  al_emit --> al_source
   al_emit --> al_symbols
   al_emit --> al_syntax
 

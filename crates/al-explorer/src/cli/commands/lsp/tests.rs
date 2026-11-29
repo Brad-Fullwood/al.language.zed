@@ -115,14 +115,19 @@ pub fn cmd_test_run(
     }
 
     match request_checked(&mut client, "tests.run", Some(params)) {
-        Ok(result) => {
+        Ok(mut result) => {
             let exit_code = match test_run_exit_code(&result) {
                 Ok(code) => code,
                 Err(error) => {
                     return report_error(&error, json);
                 }
             };
+            let no_test_ran = result.get("result").and_then(no_test_ran_reason);
+            if let Some(reason) = &no_test_ran {
+                eprintln!("{}", no_test_ran_line(reason));
+            }
             if json {
+                mark_no_test_ran(&mut result, no_test_ran.as_deref());
                 print_json(&result);
             } else {
                 if let Some(run) = result.get("result") {
@@ -176,9 +181,14 @@ fn test_run_text(run: &serde_json::Value) -> String {
     out
 }
 
+/// The exit code of a `test-run` that selected tests and ran none of them,
+/// because each was skipped or none was found.
+pub(crate) const NO_TEST_RAN_EXIT: u8 = 4;
+
+/// 1 when a test failed, [`NO_TEST_RAN_EXIT`] when no test ran, else 0.
 fn test_run_exit_code(result: &serde_json::Value) -> Result<ExitCode, String> {
-    let failed = result
-        .get("result")
+    let run = result.get("result");
+    let failed = run
         .and_then(|run| run.get("failed"))
         .and_then(|value| value.as_u64())
         .ok_or_else(|| {
@@ -186,8 +196,57 @@ fn test_run_exit_code(result: &serde_json::Value) -> Result<ExitCode, String> {
         })?;
     if failed > 0 {
         Ok(ExitCode::FAILURE)
+    } else if run.and_then(no_test_ran_reason).is_some() {
+        Ok(ExitCode::from(NO_TEST_RAN_EXIT))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// Why no test ran, when the codeunit result `run` has no passed and no
+/// failed test: the error text of the first skipped method, or that no
+/// method matched. `None` when a test ran.
+fn no_test_ran_reason(run: &serde_json::Value) -> Option<String> {
+    let count = |key: &str| run.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    if count("passed") + count("failed") > 0 {
+        return None;
+    }
+    let first_skip = run
+        .get("methods")
+        .and_then(|v| v.as_array())
+        .and_then(|methods| {
+            methods
+                .iter()
+                .find(|m| m.get("status").and_then(|v| v.as_str()) == Some("skip"))
+        })
+        .map(|m| {
+            m.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("the test was skipped")
+                .to_string()
+        });
+    Some(first_skip.unwrap_or_else(|| "no test matched the selection".to_string()))
+}
+
+/// The stderr line of a run where no test ran.
+fn no_test_ran_line(reason: &str) -> String {
+    format!("No test ran: {}", terminal_text(reason))
+}
+
+/// Add `noTestRan`, and `noTestRanReason` when no test ran, to the JSON
+/// answer of `test-run`.
+fn mark_no_test_ran(result: &mut serde_json::Value, reason: Option<&str>) {
+    if let Some(map) = result.as_object_mut() {
+        map.insert(
+            "noTestRan".to_string(),
+            serde_json::Value::Bool(reason.is_some()),
+        );
+        if let Some(reason) = reason {
+            map.insert(
+                "noTestRanReason".to_string(),
+                serde_json::Value::String(reason.to_string()),
+            );
+        }
     }
 }
 
@@ -522,7 +581,7 @@ mod exit_status_tests {
     #[test]
     fn single_test_run_fails_when_any_method_failed() {
         assert_eq!(
-            test_run_exit_code(&serde_json::json!({"result": {"failed": 0}})).unwrap(),
+            test_run_exit_code(&serde_json::json!({"result": {"passed": 1, "failed": 0}})).unwrap(),
             ExitCode::SUCCESS
         );
         assert_eq!(
@@ -530,6 +589,76 @@ mod exit_status_tests {
             ExitCode::FAILURE
         );
         assert!(test_run_exit_code(&serde_json::json!({"result": {}})).is_err());
+    }
+
+    const SKIP: &str = "Skipped: runs on live BC, which needs the TestRunnerHub client";
+
+    fn one_skipped() -> serde_json::Value {
+        serde_json::json!({"result": {
+            "name": "Live Tests", "total": 1, "passed": 0, "failed": 0, "skipped": 1,
+            "methods": [{"name": "Quoted Name", "status": "skip", "error": SKIP}],
+        }})
+    }
+
+    /// One selected test that is skipped: exit 4 and a stderr line with the
+    /// skip reason.
+    #[test]
+    fn a_run_where_the_one_test_is_skipped_exits_4() {
+        let result = one_skipped();
+        assert_eq!(
+            test_run_exit_code(&result).unwrap(),
+            ExitCode::from(NO_TEST_RAN_EXIT)
+        );
+        let reason = no_test_ran_reason(&result["result"]).expect("no test ran");
+        assert_eq!(no_test_ran_line(&reason), format!("No test ran: {SKIP}"));
+    }
+
+    /// A codeunit with no method that matched also ran nothing.
+    #[test]
+    fn a_run_with_no_matching_test_exits_4() {
+        let result = serde_json::json!({"result": {
+            "name": "Tests", "total": 0, "passed": 0, "failed": 0, "skipped": 0, "methods": [],
+        }});
+        assert_eq!(
+            test_run_exit_code(&result).unwrap(),
+            ExitCode::from(NO_TEST_RAN_EXIT)
+        );
+        assert_eq!(
+            no_test_ran_reason(&result["result"]).as_deref(),
+            Some("no test matched the selection")
+        );
+    }
+
+    /// One test passed and one was skipped: exit 0, and the text shows the
+    /// skipped count.
+    #[test]
+    fn a_mixed_run_keeps_exit_0() {
+        let result = serde_json::json!({"result": {
+            "name": "Tests", "total": 2, "passed": 1, "failed": 0, "skipped": 1,
+            "methods": [
+                {"name": "Local", "status": "pass"},
+                {"name": "Live", "status": "skip", "error": SKIP},
+            ],
+        }});
+        assert_eq!(test_run_exit_code(&result).unwrap(), ExitCode::SUCCESS);
+        assert!(no_test_ran_reason(&result["result"]).is_none());
+        assert!(test_run_text(&result["result"]).contains("1/2 passed, 0 failed, 1 skipped"));
+    }
+
+    /// The JSON answer carries the fact in `noTestRan` and the reason.
+    #[test]
+    fn the_json_answer_says_no_test_ran() {
+        let mut result = one_skipped();
+        let reason = no_test_ran_reason(&result["result"]);
+        mark_no_test_ran(&mut result, reason.as_deref());
+        assert_eq!(result["noTestRan"], serde_json::Value::Bool(true));
+        assert_eq!(result["noTestRanReason"], SKIP);
+        assert_eq!(result["result"]["skipped"], 1, "the run stays as it was");
+
+        let mut mixed = serde_json::json!({"result": {"passed": 1, "failed": 0}});
+        mark_no_test_ran(&mut mixed, None);
+        assert_eq!(mixed["noTestRan"], serde_json::Value::Bool(false));
+        assert!(mixed.get("noTestRanReason").is_none());
     }
 }
 

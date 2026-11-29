@@ -118,12 +118,14 @@ pub(crate) fn with_member_names(mut values: Vec<Value>, ctx: &DispatchCtx) -> Ve
     values
 }
 
+/// The methods on an enum value the dispatch runs, lower case.
+pub const ENUM_METHODS: &[&str] = &["asinteger", "names", "ordinals"];
+
 /// Enum instance methods the local runtime implements.
 pub fn supports_enum_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "asinteger" | "names" | "ordinals"
-    )
+    ENUM_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// `value.Method()` on an enum value.

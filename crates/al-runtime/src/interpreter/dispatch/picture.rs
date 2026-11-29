@@ -136,6 +136,9 @@ fn standard_picture(value: &Value, number: i64) -> Result<&'static str, String> 
         Value::Integer(_) | Value::BigInteger(_) | Value::Decimal(_)
     );
     match (numeric, number) {
+        // Server row format.int.default: an Integer or BigInteger shows no
+        // thousands separator in format 0.
+        (true, 0) if !matches!(value, Value::Decimal(_)) => Ok("<Sign><Integer><Decimals>"),
         (true, 0) => Ok("<Sign><Integer Thousand><Decimals>"),
         (true, 1) => Ok("<Sign><Integer><Decimals>"),
         (true, 2) => Ok("<Sign><Integer><Decimals>"),
@@ -245,6 +248,14 @@ pub(crate) fn render_picture(value: &Value, picture: &str) -> Result<String, Str
                     },
                 };
                 out.push_str(&rendered);
+            }
+            // Server row format.string.bool: `<Number>` of a Boolean is 1 or 0.
+            "number" if matches!(value, Value::Boolean(_)) => {
+                out.push(if matches!(value, Value::Boolean(true)) {
+                    '1'
+                } else {
+                    '0'
+                });
             }
             "sign" => {
                 let number = number_of(value, precision).ok_or_else(unsupported)?;

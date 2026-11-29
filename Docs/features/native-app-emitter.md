@@ -34,7 +34,8 @@ request-page control captions/ToolTips, page-action captions/ToolTips, and
 page-extension added-control captions/ToolTips and modified-control ToolTips at
 their runtime gates. The current self-contained and Base Application fixtures
 match `alc` byte-for-byte, including trans-unit IDs/order, object targets, notes,
-and metadata. Report-layout captions are intentionally not extracted because
+and metadata. The order alc uses for each XLIFF file is described under **Unit
+order** in `Docs/features/xliff-translation.md`. Report-layout captions are intentionally not extracted because
 current `alc` 17 omits them from XLIFF. Declared app logos and report layouts are
 copied byte-for-byte from validated project-relative paths. Loose files merely
 placed under `res/` are not copied. Current `alc` 17 evidence omitted the measured

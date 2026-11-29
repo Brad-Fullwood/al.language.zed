@@ -36,6 +36,22 @@ const GAP_TESTS: &str = r#"codeunit 50311 "Gap Tests"
         asserterror Forever();
     end;
 
+    procedure GuidFilterPlaceholder()
+    var
+        R: Record "Gap Row";
+        G: Guid;
+    begin
+        asserterror R.SetFilter(Id, '%1', G);
+    end;
+
+    procedure DurationInJson()
+    var
+        JV: JsonValue;
+        D: Duration;
+    begin
+        asserterror JV.SetValue(D);
+    end;
+
     procedure MissingObject()
     var
         Missing: Codeunit "Not In Workspace";
@@ -148,6 +164,8 @@ fn asserterror_does_not_catch_a_local_runtime_gap() {
         "CurrentWeekday",
         "JsonSlice",
         "RelationToMissingTable",
+        "GuidFilterPlaceholder",
+        "DurationInJson",
     ];
     let mut wrong = Vec::new();
     for site in sites {

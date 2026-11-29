@@ -44,7 +44,8 @@ pub fn dispatch_call(
     ctx: &mut DispatchCtx,
 ) -> Eval {
     let mut stack = ScopeStack::new();
-    dispatch_call_scoped(receiver, procedure, args, &mut stack, ctx)
+    let statement = std::mem::take(&mut ctx.stmt_position);
+    dispatch_call_scoped(receiver, procedure, args, statement, &mut stack, ctx)
 }
 
 /// Resolve a call against the active interpreter scope.
@@ -52,11 +53,14 @@ pub fn dispatch_call(
 /// Preserving the stack is required for same-codeunit procedure calls and test
 /// handlers to observe the codeunit's object-level globals. The public
 /// [`dispatch_call`] wrapper intentionally starts an empty scope for isolated
-/// builtin/stub tests.
+/// builtin/stub tests. `statement` says the call is a statement of its own,
+/// where a try method lets its error reach the caller. Every caller passes it,
+/// so no call path can lose it.
 pub(crate) fn dispatch_call_scoped(
     receiver: Option<&str>,
     procedure: &str,
     args: Vec<Value>,
+    statement: bool,
     stack: &mut ScopeStack,
     ctx: &mut DispatchCtx,
 ) -> Eval {
@@ -64,9 +68,8 @@ pub(crate) fn dispatch_call_scoped(
     // builtins and non-workspace calls (which never populate it) leave the
     // channel empty for the caller to observe.
     ctx.var_writebacks.clear();
-    // Statement position matters only to builtins that fail differently as a
-    // statement (Evaluate); take it so it never leaks into a callee's body.
-    let statement = std::mem::take(&mut ctx.stmt_position);
+    // The flag never leaks into a callee's body.
+    ctx.stmt_position = false;
     // The codeunit instance a variable's call is made on; only a workspace
     // procedure of that codeunit uses it, never a stub or builtin.
     let instance = ctx.pending_instance.take();
@@ -268,13 +271,14 @@ pub(crate) fn dispatch_call_scoped(
                         ctx.var_writebacks.push((0, value));
                         Eval::Normal(Value::Boolean(true))
                     }
-                    Ok(_) if statement => eval_error(format!(
-                        "Evaluate: '{}' is not a valid {}",
+                    // Server rows evaluate.int.bad.stmt, evaluate.int.decimal,
+                    // evaluate.bool.bad and evaluate.date.bad (builtins_server.txt).
+                    Ok(_) if statement => eval_error(super::evaluate::failure_text(
+                        &args[0],
                         match &args[1] {
                             Value::Text(t) | Value::Code(t) => t.as_str(),
                             _ => "",
                         },
-                        args[0].type_name()
                     )),
                     Ok(_) => Eval::Normal(Value::Boolean(false)),
                     Err(error) => error,
@@ -313,7 +317,8 @@ pub(crate) fn dispatch_call_scoped(
                         ctx.var_writebacks.push((0, value));
                         Eval::Normal(Value::Empty)
                     }
-                    Err(error) => eval_error(error),
+                    // `cleared` fails only on a type the runtime does not model.
+                    Err(error) => crate::interpreter::unsupported_error(error),
                 };
             }
             _ => {}
@@ -388,12 +393,7 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
                 .collect::<Result<_, _>>()?,
         ),
         Value::Null | Value::Empty => value.clone(),
-        other => {
-            return Err(format!(
-                "Clear: the local runtime does not clear a {} value",
-                other.type_name()
-            ))
-        }
+        other => return Err(format!("Clear of a {} value", other.type_name())),
     })
 }
 
@@ -428,6 +428,55 @@ fn dispatch_stub_with_context(
     ))
 }
 
+/// The global builtins the dispatch runs, lower case.
+pub const GLOBAL_BUILTINS: &[&str] = &[
+    "error",
+    "message",
+    "confirm",
+    "strmenu",
+    "hyperlink",
+    "strsubstno",
+    "format",
+    "strlen",
+    "copystr",
+    "lowercase",
+    "uppercase",
+    "indexof",
+    "maxstrlen",
+    "createdatetime",
+    "currentdatetime",
+    "today",
+    "time",
+    "abs",
+    "round",
+    "power",
+    "strpos",
+    "delchr",
+    "convertstr",
+    "padstr",
+    "selectstr",
+    "incstr",
+    "date2dmy",
+    "date2dwy",
+    "calcdate",
+    "delstr",
+    "maximum",
+    "minimum",
+    "arraylen",
+    "createguid",
+    "isnullguid",
+    "evaluate",
+    "dmy2date",
+    "dt2date",
+    "dt2time",
+    "workdate",
+    "random",
+    "randomize",
+    "getlasterrortext",
+    "clearlasterror",
+    "clear",
+];
+
 /// True when `name` is a global (receiver-less) builtin the interpreter
 /// implements natively — the single source of truth shared with the al-test
 /// router: bare global calls to any *other* name have no local implementation
@@ -435,54 +484,9 @@ fn dispatch_stub_with_context(
 /// `dispatch_call_scoped` (or the niladic identifier fallback in
 /// `eval_expr`); a unit test pins the agreement.
 pub fn supports_global_builtin(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "error"
-            | "message"
-            | "confirm"
-            | "strmenu"
-            | "hyperlink"
-            | "strsubstno"
-            | "format"
-            | "strlen"
-            | "copystr"
-            | "lowercase"
-            | "uppercase"
-            | "indexof"
-            | "maxstrlen"
-            | "createdatetime"
-            | "currentdatetime"
-            | "today"
-            | "time"
-            | "abs"
-            | "round"
-            | "power"
-            | "strpos"
-            | "delchr"
-            | "convertstr"
-            | "padstr"
-            | "selectstr"
-            | "incstr"
-            | "date2dmy"
-            | "date2dwy"
-            | "calcdate"
-            | "delstr"
-            | "maximum"
-            | "minimum"
-            | "arraylen"
-            | "createguid"
-            | "isnullguid"
-            | "evaluate"
-            | "dmy2date"
-            | "dt2date"
-            | "dt2time"
-            | "workdate"
-            | "random"
-            | "randomize"
-            | "getlasterrortext"
-            | "clearlasterror"
-            | "clear"
-    )
+    GLOBAL_BUILTINS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -494,6 +498,27 @@ mod tests {
     use crate::test_support::MockSource as Workspace;
 
     use crate::interpreter::dispatch::test_support::{ctx, error_of, ok};
+
+    /// Clear of a value the runtime does not model is a local gap, which
+    /// `asserterror` and try methods let through.
+    #[test]
+    fn clear_of_an_unmodelled_value_is_a_tagged_gap() {
+        let mut ctx = ctx();
+        let error = error_of(dispatch_call(
+            None,
+            "Clear",
+            vec![Value::ErrorInfo(Box::new(crate::interpreter::error_info(
+                "x",
+            )))],
+            &mut ctx,
+        ));
+        assert_eq!(
+            error.error_type.as_deref(),
+            Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED),
+            "{}",
+            error.message
+        );
+    }
 
     #[test]
     fn stub_routed_library_assert_are_equal() {

@@ -57,7 +57,10 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
         None => Decimal::new(1, 2), // 0.01, BC's default rounding precision
         Some(v) => match arg_decimal(v) {
             Some(p) if p > Decimal::ZERO => p,
-            Some(_) => return eval_error("Round: precision must be greater than zero"),
+            // Server row round.badprec (builtins_server.txt).
+            Some(p) => return eval_error(format!(
+                "The value of ROUND parameter 2 is outside of the permitted range. The current value is: {p}. The permitted range is: from 1 to 2,147,483,647."
+            )),
             None => {
                 return eval_error(format!(
                     "Round: precision must be numeric, got {}",
@@ -87,11 +90,8 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
         }
         "<" => quotient.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::ToZero),
         ">" => quotient.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::AwayFromZero),
-        other => {
-            return eval_error(format!(
-                "Round: direction must be '=', '<' or '>', got '{other}'"
-            ))
-        }
+        // Server row round.baddir (builtins_server.txt).
+        _ => return eval_error("The supplied value is not valid."),
     };
     match rounded.checked_mul(precision) {
         Some(result) => Eval::Normal(Value::Decimal(result.normalize())),

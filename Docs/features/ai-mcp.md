@@ -18,6 +18,13 @@ Standard MCP handshake: `initialize` (returns capabilities + serverInfo), `ping`
 looks up the tool, selects either the alias's mapped method or `al_call`'s requested method, builds
 a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 
+At startup (`run_mcp`) the server applies [project trust](project-trust.md) before it reads the
+project: until `al-explorer trust` records the project, its privileged settings are dropped and
+named in the log and in the `instructions` the agent gets. It then indexes the AL files and symbol
+packages. The only program it may start at startup is `which al` (`where al` on Windows), when the
+toolchain is not in `AL_TOOL_PATH` or the dotnet tool store. Zed was seen to start this server
+and let it index the project while Zed still had the project in Restricted Mode.
+
 ### Concurrency and cancellation
 
 `tools/call` is dispatched as its own task, so lifecycle traffic, `ping` above all, is still
@@ -54,7 +61,7 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | `al_downloadsymbols` | `downloadSymbols` | `source` (`nuget` or `server`, default `nuget`), `config` (launch configuration for `server`) | Download dependency symbol packages into `.alpackages`. |
 | `al_symbolsearch` | `search` | `query` (string), `limit` (number, default 50 through MCP), `summary` (default true: name, kind, id and package only, false adds every member) | Fuzzy-search symbols across workspace and packages. |
 | `al_getdiagnostics` | `lint` | `file` or `uri`, plus `text` for a file outside the project | Run diagnostics for an AL file. |
-| `al_runtests` | `tests.run_auto` | | Discover and run tests. Returns per-method classified/actual routing and reasons. Pure-logic and supported workspace-record tests run locally, while unsupported/platform-dependent tests are reported as skipped (live BC needs a TestRunnerHub client, not built yet). |
+| `al_runtests` | `tests.run_auto` | | Discover and run tests. Returns per-method classified/actual routing and reasons. Pure-logic and supported workspace-record tests run locally, while unsupported/platform-dependent tests are reported as skipped (live BC needs a TestRunnerHub client, not built yet). When no test passed or failed, `success` is false and `noTestRan` and `noTestRanReason` say why. |
 | `al_deadcode` | `deadCode` | | Find unused procedures, fields, and orphaned subscribers. |
 | `al_sqlscan` | `sqlPatterns` | | Detect SQL anti-patterns (FindFirst/Get/CalcFields in loops, unfiltered FindSet). |
 | `al_entrypoints` | `entrypoints` | `scope` (default `workspace`) | List procedures with no incoming calls. |

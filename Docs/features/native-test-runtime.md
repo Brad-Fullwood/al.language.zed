@@ -293,6 +293,20 @@ against the affected tests on both local interpreter tiers and run concurrently 
 ordering when `--parallel` is set. Every survivor carries a reason. Mutants with no locally runnable
 affected test are listed but not scored.
 
+## Builtins checked against a server
+
+`crates/al-runtime/tests/fixtures/builtins_server.txt` holds 374 results of builtin calls recorded
+on a Business Central server (platform 29.1, session language 1033, English United States). Each
+row is one AL procedure, its statements and the outcome: the text the procedure built, or the error
+text. `builtin_replay_tests.rs` runs every row through the interpreter and compares the outcome.
+Error codes are not compared, only the text.
+
+`crates/al-runtime/tests/fixtures/builtins_open.txt` lists the rows that still differ, each with the
+reason, and the builtins with no server row. The replay test fails on a row that differs and is not
+listed, on a listed row that now matches, and on a dispatched builtin with neither a row nor a
+listing. The rows were recorded in language 1033, so they say nothing about the Format and Evaluate
+results of another language.
+
 ## Microsoft comparison
 
 | Aspect | This project | Microsoft AL extension |
@@ -348,7 +362,8 @@ tests from blocked server tests.
 - Workspace enum ordinals are exact. Dependency-only enum values route to live BC because package
   symbols do not provide executable source through the interpreter's source catalog.
 - Global functions outside `supports_global_builtin` route the test to live BC.
-  `Format` renders in the en-US culture the rest of the runtime uses (`MM/DD/YYYY`, `,` thousands).
+  `Format` renders as a language 1033 server does: a Date as `MM/DD/YY`, a Time as ` 1:30:01 PM`,
+  a Decimal with `,` thousands and an Integer without them.
   A picture component it does not know, or one that does not fit the value's type, fails with an
   error instead of being ignored.
 - `MaxStrLen` is exact for bounded `Text[N]` and `Code[N]` variables and parameters. Unbounded text

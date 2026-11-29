@@ -146,7 +146,9 @@ if [ -z "$bin_dir" ]; then
 	if [ -n "$asset" ]; then
 		log "     curl -fLO $release_url/$asset"
 		log "     curl -fLO $release_url/checksums.txt"
-		log "     $sum_cmd -c checksums.txt --ignore-missing"
+		# Old shasum (Digest::SHA before 6.01) rejects --ignore-missing, so the step
+		# greps out the one asset line and checks only that.
+		log "     grep -F -e \"  $asset\" -e \" *$asset\" checksums.txt | $sum_cmd -c -"
 		log "     mkdir -p \"$data_bin\""
 		case "$asset" in
 		*.zip)
@@ -156,6 +158,9 @@ if [ -z "$bin_dir" ]; then
 			if command -v cygpath >/dev/null 2>&1; then
 				win_bin=$(cygpath -w "$data_bin")
 			fi
+			# A single quote in the path would end the PowerShell string early, so double it.
+			q="'"
+			win_bin=${win_bin//$q/$q$q}
 			log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$win_bin'\""
 			;;
 		*) log "     tar -xzf $asset -C \"$data_bin\"" ;;

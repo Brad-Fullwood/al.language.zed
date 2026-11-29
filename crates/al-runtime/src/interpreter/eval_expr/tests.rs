@@ -193,8 +193,8 @@ fn date_and_time_arithmetic_preserves_temporal_types() {
     );
     assert_eq!(
         ok(apply_binary("-", Value::Time(2_000), Value::Time(1_250))),
-        Value::Duration(750),
-        "Time - Time is a Duration in BC, not an Integer"
+        Value::BigInteger(750),
+        "server row time.minus: Time - Time is a number of milliseconds"
     );
     assert!(
         error_of(apply_binary("+", Value::Date(0), Value::Integer(1)))
@@ -314,7 +314,7 @@ fn slash_promotes_to_decimal() {
 #[test]
 fn divide_by_zero_is_error() {
     let e = error_of(apply_binary("/", Value::Integer(1), Value::Integer(0)));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
     let e = error_of(apply_binary("mod", Value::Integer(1), Value::Integer(0)));
     assert!(e.message.contains("modulo by zero"));
 }
@@ -550,13 +550,13 @@ fn mixed_integer_decimal_division_by_zero_is_error() {
         Value::Decimal(dec!(1.0)),
         Value::Integer(0),
     ));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
     let e = error_of(apply_binary(
         "/",
         Value::Integer(1),
         Value::Decimal(dec!(0.0)),
     ));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
 }
 
 #[test]
@@ -1000,7 +1000,7 @@ fn midnight_is_not_undefined_time() {
     );
     assert_eq!(
         ok(apply_binary("-", Value::Time(0), Value::Time(1_000))),
-        Value::Duration(-1_000)
+        Value::BigInteger(-1_000)
     );
 
     // Arithmetic on 0T is still an error.
@@ -1027,7 +1027,7 @@ fn undefined_time_formats_empty() {
     use crate::interpreter::dispatch::render::{render_value, render_value_xml};
     assert_eq!(render_value(&Value::UndefinedTime), "");
     assert_eq!(render_value_xml(&Value::UndefinedTime), "");
-    assert_eq!(render_value(&Value::Time(0)), "00:00:00");
+    assert_eq!(render_value(&Value::Time(0)), "12:00:00 AM");
 }
 
 #[test]

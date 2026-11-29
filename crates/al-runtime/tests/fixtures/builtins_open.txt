@@ -1,0 +1,78 @@
+# Open items of the builtin replay test (src/interpreter/builtin_replay_tests.rs).
+# differ TAB fixture row id TAB reason: the local runtime gives another result than the server.
+# no-server-row TAB family.method TAB reason: a builtin the dispatch knows with no row in builtins_server.txt.
+
+# Builtins with no row in builtins_server.txt.
+no-server-row	global.message	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.confirm	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.strmenu	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.hyperlink	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.indexof	no case in the first slice
+no-server-row	global.currentdatetime	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.today	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.time	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+no-server-row	global.createguid	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.workdate	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	record.init	record methods are left for a later slice
+no-server-row	record.insert	record methods are left for a later slice
+no-server-row	record.modify	record methods are left for a later slice
+no-server-row	record.delete	record methods are left for a later slice
+no-server-row	record.get	record methods are left for a later slice
+no-server-row	record.setrange	record methods are left for a later slice
+no-server-row	record.setfilter	record methods are left for a later slice
+no-server-row	record.findset	record methods are left for a later slice
+no-server-row	record.findfirst	record methods are left for a later slice
+no-server-row	record.findlast	record methods are left for a later slice
+no-server-row	record.find	record methods are left for a later slice
+no-server-row	record.next	record methods are left for a later slice
+no-server-row	record.count	record methods are left for a later slice
+no-server-row	record.countapprox	record methods are left for a later slice
+no-server-row	record.isempty	record methods are left for a later slice
+no-server-row	record.reset	record methods are left for a later slice
+no-server-row	record.setcurrentkey	record methods are left for a later slice
+no-server-row	record.deleteall	record methods are left for a later slice
+no-server-row	record.calcfields	record methods are left for a later slice
+no-server-row	record.calcsums	record methods are left for a later slice
+no-server-row	record.modifyall	record methods are left for a later slice
+no-server-row	record.ascending	record methods are left for a later slice
+no-server-row	record.rename	record methods are left for a later slice
+no-server-row	record.testfield	record methods are left for a later slice
+no-server-row	record.validate	record methods are left for a later slice
+no-server-row	record.istemporary	record methods are left for a later slice
+no-server-row	jsonobject.values	no case in the first slice
+no-server-row	jsonobject.getbiginteger	no case in the first slice
+no-server-row	jsonobject.getcode	no case in the first slice
+no-server-row	jsonarray.getinteger	no case in the first slice
+no-server-row	jsonarray.getbiginteger	no case in the first slice
+no-server-row	jsonarray.getdecimal	no case in the first slice
+no-server-row	jsonarray.getboolean	no case in the first slice
+no-server-row	jsonarray.getcode	no case in the first slice
+no-server-row	jsontoken.asarray	no case in the first slice
+
+# Fixture rows where the local runtime differs from the server.
+differ	maxstrlen.text	MaxStrLen of an unbounded Text is not implemented, the runtime keeps no declared length (server 2147483647)
+differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
+differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.99999999999999999
+differ	calcdate.datformula	the replay harness declares no DateFormula variable
+differ	format.dur.2	format 2 of a Duration is not implemented, the server gives "1 2 30 5"
+differ	format.opt.default	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.1	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.2	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.9	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.dateformula	the replay harness declares no DateFormula variable
+differ	format.enum	the replay harness declares no enum object, so the member caption is not known
+differ	format.enum.name	the replay harness declares no enum object, so the member ordinal is not known
+differ	evaluate.option.name	the replay harness declares no Option variable with members
+differ	evaluate.option.ordinal	the replay harness declares no Option variable with members
+differ	evaluate.option.bad	the replay harness declares no Option variable with members
+differ	evaluate.dateformula	the replay harness declares no DateFormula variable
+differ	evaluate.dateformula.bad	the replay harness declares no DateFormula variable
+differ	enum.asinteger	the replay harness declares no enum object, so the member ordinal is not known
+differ	enum.fromint	the replay harness declares no enum object, so Format shows the member name where the server shows its caption
+differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
+differ	json.value.asdate	JsonValue.AsDate is not implemented
+differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
