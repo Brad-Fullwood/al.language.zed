@@ -46,12 +46,14 @@ fn no_session(id: u64) -> Response {
 
 /// Runs the tenant guard on a cloud session before a follow-up reaches it.
 /// `start` checks the tenant once, but a later request can name another
-/// tenant, so each follow-up checks the session's own tenant again.
+/// tenant, so each follow-up checks the session's own tenant again. The
+/// purpose that passed at `start` is kept in the session's configuration
+/// (see [`keep_declared_purpose`]) and counts when the follow-up types none.
 fn guard_retained(config: &al_dap::dap::bc_debug::BcDebugConfig) -> Result<(), String> {
     if config.environment_type.eq_ignore_ascii_case("OnPrem") {
         return Ok(());
     }
-    al_bc::tenant_guard::guard_cloud_connection(
+    al_bc::tenant_guard::guard_kept_connection(
         Some(&config.tenant),
         config.tenant_purpose.as_deref(),
     )
@@ -62,6 +64,18 @@ fn guard_retained(config: &al_dap::dap::bc_debug::BcDebugConfig) -> Result<(), S
             refusal.0, config.tenant
         )
     })
+}
+
+/// The configuration a started session keeps: the purpose typed with the
+/// `start` request, which passed the guard, replaces the launch
+/// configuration's. Later requests on the session fall back to it.
+fn keep_declared_purpose(
+    mut config: al_dap::dap::bc_debug::BcDebugConfig,
+) -> al_dap::dap::bc_debug::BcDebugConfig {
+    if let Some(purpose) = al_bc::tenant_guard::declared_purpose() {
+        config.tenant_purpose = Some(purpose);
+    }
+    config
 }
 
 fn missing_cmd(id: u64, msg: &str) -> Response {
@@ -550,6 +564,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             Ok(token) => token,
             Err((code, message)) => return Response::error(id, code, message),
         };
+    let config = keep_declared_purpose(config);
 
     let onprem_web_base =
         if config.launch_browser && config.environment_type.eq_ignore_ascii_case("OnPrem") {
@@ -1147,16 +1162,14 @@ const FORGET_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Ends the debug session the daemon still holds when it shuts down, so
 /// Business Central does not keep it until its own timeout. Waits at most
 /// [`FORGET_STOP_TIMEOUT`] for the slot and the answer together, and only logs
-/// a failure.
+/// a failure. The stop is sent without the tenant guard: the session passed
+/// the guard at `start`, the shutdown is no request that types a tenant, and
+/// a tenant taken out of the registry since the start still gets its stop.
 pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
     let stop = async {
         let Some(mut session) = workspace.debug_session.lock().await.take() else {
             return;
         };
-        if let Err(message) = guard_retained(&session.config) {
-            tracing::warn!(%message, "daemon: debug session dropped without a stop");
-            return;
-        }
         if let Err(error) = session.stop().await {
             tracing::warn!(%error, "daemon: StopDebugging failed during shutdown");
         }
@@ -2709,6 +2722,99 @@ mod review_a2_tests {
             waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
             "{waited:?}"
         );
+    }
+
+    /// A cloud session on a made up tenant the registry does not list.
+    fn unlisted_cloud_config() -> al_dap::dap::bc_debug::BcDebugConfig {
+        al_dap::dap::bc_debug::BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            environment_name: Some("SANDBOX".into()),
+            tenant: "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716".into(),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        }
+    }
+
+    /// `debug stop --forget` on a session whose tenant the guard refuses
+    /// removes it and sends nothing to that tenant.
+    #[tokio::test]
+    async fn forget_on_an_unlisted_tenant_sends_no_request() {
+        use al_dap::native_debug::NativeDebugSession;
+        al_bc::tenant_guard::install_test_registry();
+        let ws = Workspace::new();
+        let (session, sent) =
+            NativeDebugSession::test_refusing_recorded_with_config(unlisted_cloud_config(), "x");
+        *ws.debug_session.lock().await = Some(session);
+
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": true})).await;
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+    }
+
+    /// The purpose typed with `start` is kept in the session's configuration.
+    /// Outside a request the launch configuration's purpose stays.
+    #[tokio::test]
+    async fn start_keeps_the_purpose_typed_with_it() {
+        use al_bc::tenant_guard::{scope_declaration, Declaration, TEST_CUSTOMER_TENANT};
+        let config = al_dap::dap::bc_debug::BcDebugConfig {
+            tenant: TEST_CUSTOMER_TENANT.into(),
+            tenant_purpose: Some("from launch.json".into()),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        };
+        let kept = scope_declaration(
+            Declaration {
+                tenant: Some(TEST_CUSTOMER_TENANT.into()),
+                purpose: Some("Order 42 does not post".into()),
+            },
+            async { keep_declared_purpose(config.clone()) },
+        )
+        .await;
+        assert_eq!(
+            kept.tenant_purpose.as_deref(),
+            Some("Order 42 does not post")
+        );
+        let outside = keep_declared_purpose(config);
+        assert_eq!(outside.tenant_purpose.as_deref(), Some("from launch.json"));
+    }
+
+    /// A follow-up request on a customer tenant session types the tenant and
+    /// no purpose: the purpose kept at `start` counts. The typed tenant must
+    /// still be the session's.
+    #[tokio::test]
+    async fn a_follow_up_uses_the_purpose_kept_at_start() {
+        use al_bc::tenant_guard::{scope_declaration, Declaration, TEST_CUSTOMER_TENANT};
+        al_bc::tenant_guard::install_test_registry();
+        let kept = al_dap::dap::bc_debug::BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: TEST_CUSTOMER_TENANT.into(),
+            tenant_purpose: Some("Order 42 does not post".into()),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        };
+        let without = al_dap::dap::bc_debug::BcDebugConfig {
+            tenant_purpose: None,
+            ..kept.clone()
+        };
+        let typed = |tenant: &str| Declaration {
+            tenant: Some(tenant.to_string()),
+            purpose: None,
+        };
+        let passes =
+            scope_declaration(typed(TEST_CUSTOMER_TENANT), async { guard_retained(&kept) }).await;
+        assert!(passes.is_ok(), "{passes:?}");
+        let refused = scope_declaration(typed(TEST_CUSTOMER_TENANT), async {
+            guard_retained(&without)
+        })
+        .await;
+        assert!(refused.is_err());
+        let other = scope_declaration(typed(al_bc::tenant_guard::TEST_DEMO_TENANT), async {
+            guard_retained(&kept)
+        })
+        .await;
+        assert!(other.is_err());
     }
 
     #[test]

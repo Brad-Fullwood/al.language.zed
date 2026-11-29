@@ -1062,14 +1062,30 @@ impl BcDebugSession {
     /// A session whose hub answers every call with the error completion
     /// `error`, for tests in other crates. Must be built inside a tokio runtime.
     pub fn test_refusing(connection_id: &str, error: &str) -> Self {
+        Self::test_refusing_recorded(connection_id, error).0
+    }
+
+    /// [`Self::test_refusing`] that also records the target of every call the
+    /// hub receives, in order.
+    pub fn test_refusing_recorded(
+        connection_id: &str,
+        error: &str,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
         let (session, _event_tx, completion_tx, _break_event_tx, mut ws_rx) =
             Self::test_wired(connection_id.to_string());
         let error = error.to_string();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&targets);
         tokio::spawn(async move {
             while let Some(frame) = ws_rx.recv().await {
-                let id = serde_json::from_str::<serde_json::Value>(&frame)
-                    .ok()
-                    .and_then(|v| v.get("invocationId")?.as_str().map(str::to_string));
+                let parsed = serde_json::from_str::<serde_json::Value>(&frame).ok();
+                if let Some(target) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("target")?.as_str().map(str::to_string))
+                {
+                    recorded.lock().unwrap().push(target);
+                }
+                let id = parsed.and_then(|v| v.get("invocationId")?.as_str().map(str::to_string));
                 let Some(id) = id else { continue };
                 let reply = SignalRMessage {
                     type_: 3,
@@ -1084,7 +1100,7 @@ impl BcDebugSession {
                 }
             }
         });
-        session
+        (session, targets)
     }
 
     /// A session whose hub reads every call and answers none, for tests of a
