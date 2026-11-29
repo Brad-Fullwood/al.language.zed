@@ -6,9 +6,8 @@
 //!
 //! - Line 1: a JSON object with the `Snapshot` header fields
 //!   (`run_id`, `codeunit_id`, `method_name`, `bc_version`, `source_hash`,
-//!   `captured_at`, and `samples: []` — samples field is ignored when reading
-//!   the header line).
-//! - Lines 2…N: one `Sample` JSON object per line.
+//!   `captured_at`) and `samples: []`. The header carries no samples.
+//! - Lines 2…N: one `Sample` JSON object per line, in arrival order.
 //!
 //! The format is plain JSON. Callers use `serialize_snapshot` and
 //! `deserialize_snapshot`, leaving storage and compression concerns outside
@@ -72,14 +71,17 @@ pub enum FormatError {
 
 /// Serialize a `Snapshot` to a byte vector in the line-delimited JSON format.
 ///
-/// Line 1: header JSON (all `Snapshot` fields, `samples` is included but ignored
-/// by `deserialize_snapshot` which reads samples from subsequent lines).
+/// Line 1: the header JSON, with `samples: []`.
 /// Lines 2…N: one `Sample` per line.
 pub fn serialize_snapshot(snap: &Snapshot) -> Result<Vec<u8>, FormatError> {
     validate_snapshot(snap)?;
     let mut out = Vec::new();
 
-    let header = serde_json::to_string(snap)?;
+    let header_only = Snapshot {
+        samples: Vec::new(),
+        ..snap.clone()
+    };
+    let header = serde_json::to_string(&header_only)?;
     out.extend_from_slice(header.as_bytes());
     out.push(b'\n');
 
@@ -104,8 +106,15 @@ pub fn deserialize_snapshot(bytes: &[u8]) -> Result<Snapshot, FormatError> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
 
     let header_line = lines.next().ok_or(FormatError::EmptyTrace)?;
-    let mut snap: Snapshot = serde_json::from_str(header_line)
-        .map_err(|e| FormatError::BadHeader(format!("{e}: {header_line}")))?;
+    let mut snap: Snapshot = serde_json::from_str(header_line).map_err(|e| {
+        let excerpt: String = header_line.chars().take(200).collect();
+        let more = if header_line.chars().count() > 200 {
+            "…"
+        } else {
+            ""
+        };
+        FormatError::BadHeader(format!("{e}: {excerpt}{more}"))
+    })?;
 
     // Remaining lines are samples.  If there are explicit sample lines,
     // they replace the embedded samples from the header.
@@ -361,5 +370,51 @@ mod tests {
         snap.source_hash.clear();
         let error = validate_snapshot(&snap).expect_err("empty source hash must fail");
         assert!(error.to_string().contains("source_hash"));
+    }
+
+    #[test]
+    fn header_line_carries_no_samples() {
+        let snap = make_snapshot();
+        let bytes = serialize_snapshot(&snap).expect("serialize failed");
+        let text = std::str::from_utf8(&bytes).expect("output is UTF-8");
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3, "one header line plus one line per sample");
+        let header: serde_json::Value = serde_json::from_str(lines[0]).expect("header is JSON");
+        let samples = &header["samples"];
+        assert!(
+            samples.is_null() || matches!(samples.as_array(), Some(items) if items.is_empty()),
+            "header must not carry samples, got {samples}"
+        );
+    }
+
+    #[test]
+    fn old_form_with_samples_in_the_header_loads_each_sample_once() {
+        let snap = make_snapshot();
+        let mut text = serde_json::to_string(&snap).expect("header serializes");
+        text.push('\n');
+        for sample in &snap.samples {
+            text.push_str(&serde_json::to_string(sample).expect("sample serializes"));
+            text.push('\n');
+        }
+        let recovered = deserialize_snapshot(text.as_bytes()).expect("old form loads");
+        assert_eq!(recovered.samples.len(), 2);
+        assert_eq!(recovered.samples, snap.samples);
+    }
+
+    #[test]
+    fn bad_header_error_is_capped() {
+        let line = format!("{{\"run_id\": {}", "x".repeat(5000));
+        let error = deserialize_snapshot(line.as_bytes()).expect_err("malformed header must fail");
+        match error {
+            FormatError::BadHeader(text) => {
+                assert!(
+                    text.chars().count() <= 200 + 120,
+                    "message is {} chars",
+                    text.chars().count()
+                );
+                assert!(!text.contains(&"x".repeat(300)));
+            }
+            other => panic!("expected BadHeader, got {other:?}"),
+        }
     }
 }
