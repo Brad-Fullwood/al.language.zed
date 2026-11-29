@@ -148,8 +148,17 @@ breakpoints in that file become snappoints in the real object. A symbol outline 
 when the package ships no source) has no real line numbers, so a breakpoint in it is refused.
 
 From the CLI or MCP, give the object form `<type>:<id or name>:<line>[?condition]`, for example
-`page:42:2530`, or a file form `<file>:<line>[?condition]`. Types are table, report, codeunit,
-xmlport, page, query, pageextension, tableextension and reportextension. Lines are 1-based.
+`page:42:2530` or `page:"Sales Order":2530`, or a file form `<file>:<line>[?condition]`. Types are
+table, report, codeunit, xmlport, page, query, pageextension, tableextension and reportextension.
+Lines are 1-based. A name with a space or a colon goes in double quotes. It is looked up in the
+workspace and its packages, and a name that matches no object or several objects is refused with the
+ids it found.
+
+The two forms count lines differently. In the file form the line is the file's line, as the editor
+shows it. In the object form the line is counted in the object's own unit, which is the line
+`snapshot show` and the snapshot's source print for that object. In a file with one object the two
+are the same. In a file with several objects, an object's unit starts on the line after the previous
+object closes, with the file's `using` and `namespace` lines in front.
 
 Line numbers must match the code the server runs. The adapter compares the BaseApp version of the
 environment (read through the Automation API) with the package the snappoint came from and with the

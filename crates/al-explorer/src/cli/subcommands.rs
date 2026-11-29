@@ -117,6 +117,9 @@ pub enum SnapshotCommands {
         #[arg(long)]
         config: Option<String>,
         /// Snappoint: `<type>:<id|name>:<line>[?condition]` or `<file>:<line>[?condition]`.
+        /// A name with a space or colon goes in double quotes. In the object
+        /// form the line is counted in the object's own unit, as `snapshot show`
+        /// prints it. In the file form it is the file's line.
         /// Repeat for several snappoints. Optional: the default SnapPoint
         /// verbosity also records a method context that holds an exception.
         #[arg(long = "snap")]

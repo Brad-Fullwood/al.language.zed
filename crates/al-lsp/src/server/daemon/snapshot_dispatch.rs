@@ -288,7 +288,7 @@ async fn start(workspace: &Workspace, params: &Value) -> Result<Value, Failure> 
         let spec =
             parse_snap_spec(text).map_err(|error| invalid(format!("snap `{text}`: {error}")))?;
         points.push(
-            resolve_snappoint(&workspace.file_index, &root, &spec)
+            resolve_snappoint(&workspace.file_index, &workspace.symbols, &root, &spec)
                 .map_err(|error| invalid(format!("snap `{text}`: {error}")))?,
         );
     }

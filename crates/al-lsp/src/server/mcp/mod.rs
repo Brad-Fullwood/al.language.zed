@@ -839,7 +839,7 @@ fn tools() -> &'static [ToolDef] {
                         "snaps": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based."
+                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based. A name with a space or colon goes in double quotes. In the object form the line is counted in the object's own unit, as `snapshot show` prints it. In the file form it is the file's line."
                         },
                         "breakOnNext": {
                             "type": "string",
