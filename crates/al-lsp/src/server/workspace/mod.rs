@@ -1642,6 +1642,8 @@ fn zed_has_al_settings() -> bool {
 pub(crate) struct AppliedSettings {
     /// The old file, copied byte for byte. `None` when there was no old file.
     pub(crate) backup: Option<PathBuf>,
+    /// True when `backup` already existed from an earlier apply. This apply kept it and wrote no new backup.
+    pub(crate) backup_kept: bool,
     /// Keys the recommendation set because the user had no value for them.
     pub(crate) added: Vec<String>,
     /// Keys where the user's value differs from the recommendation. The user's value stays.
@@ -1663,7 +1665,7 @@ pub(crate) fn apply_recommended_settings_at(
     path: &Path,
 ) -> Result<AppliedSettings, Box<dyn std::error::Error + Send + Sync>> {
     let settings_path = resolve_settings_target(path)?;
-    let (current, backup, mode) = if settings_path.exists() {
+    let (current, backup, backup_kept, mode) = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)?;
         let stripped = al_types::jsonc::strip_json_comments(&content);
         let current: serde_json::Value = serde_json::from_str(&stripped).map_err(|e| {
@@ -1683,11 +1685,17 @@ pub(crate) fn apply_recommended_settings_at(
         let mut name = settings_path.as_os_str().to_owned();
         name.push(".bak");
         let backup_path = PathBuf::from(name);
-        std::fs::write(&backup_path, content.as_bytes())?;
-        copy_file_mode(&mode, &backup_path)?;
-        (current, Some(backup_path), Some(mode))
+        // An earlier apply wrote this backup from the user's original file. A
+        // later apply sees the rewritten file without comments, so it must not
+        // replace the backup.
+        let backup_kept = std::fs::symlink_metadata(&backup_path).is_ok();
+        if !backup_kept {
+            std::fs::write(&backup_path, content.as_bytes())?;
+            copy_file_mode(&mode, &backup_path)?;
+        }
+        (current, Some(backup_path), backup_kept, Some(mode))
     } else {
-        (serde_json::json!({}), None, None)
+        (serde_json::json!({}), None, false, None)
     };
 
     let mut added = Vec::new();
@@ -1701,6 +1709,7 @@ pub(crate) fn apply_recommended_settings_at(
 
     Ok(AppliedSettings {
         backup,
+        backup_kept,
         added,
         kept,
     })
@@ -1765,7 +1774,14 @@ pub(crate) fn applied_settings_message(applied: &AppliedSettings) -> String {
         parts.push(format!("Kept your value for: {}.", applied.kept.join(", ")));
     }
     if let Some(backup) = &applied.backup {
-        parts.push(format!("The old settings.json is in {}.", backup.display()));
+        if applied.backup_kept {
+            parts.push(format!(
+                "The backup from the first apply at {} was kept.",
+                backup.display()
+            ));
+        } else {
+            parts.push(format!("The old settings.json is in {}.", backup.display()));
+        }
     }
     parts.join(" ")
 }
@@ -1980,6 +1996,22 @@ mod settings_tests {
         let backup = dir.path().join("settings.json.bak");
         assert_eq!(applied.backup, Some(backup.clone()));
         assert_eq!(std::fs::read(&backup).unwrap(), "{\"a\":1}".as_bytes());
+    }
+
+    #[test]
+    fn a_second_apply_keeps_the_first_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "// comment\n{\"a\":1}").unwrap();
+
+        apply_recommended_settings_at(&path).unwrap();
+        let second = apply_recommended_settings_at(&path).unwrap();
+
+        let backup = dir.path().join("settings.json.bak");
+        let text = std::fs::read_to_string(&backup).unwrap();
+        assert!(text.contains("// comment"), "backup is now: {text}");
+        assert!(second.backup_kept);
+        assert!(applied_settings_message(&second).contains("from the first apply"));
     }
 
     /// Keeps user values, adds missing keys, and puts al-lsp first in the language servers.
