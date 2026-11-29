@@ -727,18 +727,22 @@ fn native_workspace_diagnostics_impl(
     if al_project::cancel::cancelled() {
         return Vec::new();
     }
-    for finding in semantic_findings {
-        if !config.is_lint_rule_enabled(finding.code) {
-            continue;
-        }
-        let path = finding.file.as_deref().map_or_else(
-            || diagnostic_anchor_path(workspace, project_root),
-            std::path::PathBuf::from,
-        );
-        if only.is_some_and(|only| path != only) {
-            continue;
-        }
-        let location = native_finding_range(workspace, &path, &finding);
+    let findings: Vec<_> = semantic_findings
+        .into_iter()
+        .filter(|finding| config.is_lint_rule_enabled(finding.code))
+        .map(|finding| {
+            let path = finding.file.as_deref().map_or_else(
+                || diagnostic_anchor_path(workspace, project_root),
+                std::path::PathBuf::from,
+            );
+            (path, finding)
+        })
+        .filter(|(path, _)| only.is_none_or(|only| path == only))
+        .collect();
+    let entries = indexed_entries(workspace, findings.iter().map(|(path, _)| path));
+    let tables = line_tables(&entries);
+    for (path, finding) in findings {
+        let location = native_finding_range(workspace, &path, &finding, tables.get(&path));
         let severity = SyntaxDiagnosticSeverity::from(finding.severity);
         let (range, severity, message) = match location {
             Ok(range) => (range, severity, finding.message),
@@ -825,11 +829,14 @@ fn native_workspace_diagnostics_impl(
         }
         match super::arch_lint::arch_lint_in(workspace, &arch_config, only) {
             Ok(violations) => {
-                for violation in violations {
-                    let file = std::path::PathBuf::from(&violation.file);
-                    if only.is_some_and(|only| file != only) {
-                        continue;
-                    }
+                let violations: Vec<_> = violations
+                    .into_iter()
+                    .map(|violation| (std::path::PathBuf::from(&violation.file), violation))
+                    .filter(|(file, _)| only.is_none_or(|only| file == only))
+                    .collect();
+                let entries = indexed_entries(workspace, violations.iter().map(|(file, _)| file));
+                let tables = line_tables(&entries);
+                for (file, violation) in violations {
                     let Some(line) = violation.line.checked_sub(1) else {
                         diagnostics.push((
                             file,
@@ -840,8 +847,8 @@ fn native_workspace_diagnostics_impl(
                         ));
                         continue;
                     };
-                    let end_character = match workspace.file_index.cached_parse_entry(&file) {
-                        Some(entry) => match entry.0.lines().nth(line as usize) {
+                    let end_character = match tables.get(&file) {
+                        Some(lines) => match indexed_line(lines, line as usize) {
                             Some(source) => match u32::try_from(source.encode_utf16().count()) {
                                 Ok(length) => length,
                                 Err(_) => {
@@ -939,17 +946,74 @@ fn diagnostic_anchor_path(
         .unwrap_or_else(|| std::path::PathBuf::from("app.json"))
 }
 
+/// The indexed parse of each of `paths` that the parse cache holds, once per
+/// file.
+fn indexed_entries<'p>(
+    workspace: &Workspace,
+    paths: impl Iterator<Item = &'p std::path::PathBuf>,
+) -> std::collections::HashMap<std::path::PathBuf, std::sync::Arc<(String, tree_sitter::Tree)>> {
+    let mut entries = std::collections::HashMap::new();
+    for path in paths {
+        if entries.contains_key(path) {
+            continue;
+        }
+        if let Some(entry) = workspace.file_index.cached_parse_entry(path) {
+            entries.insert(path.clone(), entry);
+        }
+    }
+    entries
+}
+
+/// One line table per file of `entries`, so the ranges of many findings in
+/// one file scan its text once.
+fn line_tables(
+    entries: &std::collections::HashMap<
+        std::path::PathBuf,
+        std::sync::Arc<(String, tree_sitter::Tree)>,
+    >,
+) -> std::collections::HashMap<std::path::PathBuf, al_syntax::SourceLines<'_>> {
+    entries
+        .iter()
+        .map(|(path, entry)| {
+            #[cfg(test)]
+            tests::count_line_table();
+            (
+                path.clone(),
+                al_syntax::SourceLines::new(entry.0.as_bytes()),
+            )
+        })
+        .collect()
+}
+
+/// Line `row` of `lines` as `str::lines` gives it: without its `\n` or
+/// `\r\n`, and `None` past the last line. An empty text after the final
+/// newline is not a line.
+fn indexed_line<'a>(lines: &al_syntax::SourceLines<'a>, row: usize) -> Option<&'a str> {
+    lines.line_start(row)?;
+    if row + 1 == lines.len() && lines.line_bytes(row).is_empty() {
+        return None;
+    }
+    let line = lines.line(row);
+    if lines.line_bytes(row).ends_with(b"\r\n") {
+        return line.strip_suffix('\r');
+    }
+    Some(line)
+}
+
 /// Where a native finding is shown: the declaration of the object it is
 /// about. A file can declare several objects, so the finding's own object is
 /// looked up by kind and name; a finding that names no object of the file
 /// (a source or configuration error) falls back to the file's first object.
+///
+/// `lines` is the line table of the file's indexed parse, `None` when the
+/// file is not in the parse cache.
 fn native_finding_range(
     workspace: &Workspace,
     path: &std::path::Path,
     finding: &super::native_check::NativeFinding,
+    lines: Option<&al_syntax::SourceLines<'_>>,
 ) -> Result<crate::queries::Range, String> {
-    if let Some(entry) = workspace.file_index.cached_parse_entry(path) {
-        let text = &entry.0;
+    if let Some(lines) = lines {
         let info = workspace
             .file_index
             .object_info_named(path, &finding.object_name, Some(&finding.object_type))
@@ -966,10 +1030,7 @@ fn native_finding_range(
                     workspace.generation_revision()
                 )
             })?;
-        return Ok(ts_range_to_query_range(
-            info.range,
-            &al_syntax::SourceLines::new(text.as_bytes()),
-        ));
+        return Ok(ts_range_to_query_range(info.range, lines));
     }
 
     if path
@@ -2216,6 +2277,71 @@ pub(super) mod tests {
         .collect();
         assert!(codes.iter().any(|code| code == "AL0132"), "{codes:?}");
         assert!(!codes.iter().any(|code| code == "AL0118"), "{codes:?}");
+    }
+
+    /// The architecture end column reads a line from the table as
+    /// `str::lines` gives it.
+    #[test]
+    fn indexed_line_matches_str_lines() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "\n",
+            "a\r\nb",
+            "x\r\n\r\n",
+            "a\rb\n",
+            "a\r",
+            "é\nz",
+        ] {
+            let lines = al_syntax::SourceLines::new(text.as_bytes());
+            for row in 0..4 {
+                assert_eq!(
+                    indexed_line(&lines, row),
+                    text.lines().nth(row),
+                    "{text:?} {row}"
+                );
+            }
+        }
+    }
+
+    /// The ranges of many native findings in one file come from one line
+    /// table of that file.
+    #[test]
+    fn native_findings_in_one_file_share_one_line_table() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/proj/Dup.al"),
+            "table 50100 A\n{\n    fields\n    {\n        field(1; F1; Integer) { }\n        field(1; F2; Integer) { }\n        field(1; F3; Integer) { }\n    }\n}\n\ntable 50100 B\n{\n}\n".to_string(),
+        );
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/proj/Other.al"),
+            "codeunit 50101 C\n{\n}\n\ncodeunit 50101 D\n{\n}\n".to_string(),
+        );
+        let before = line_tables_built();
+        let native: Vec<_> =
+            native_workspace_diagnostics_impl(&ws, &AlConfig::default(), None, false, None)
+                .into_iter()
+                .filter(|(_, diagnostic)| diagnostic.code.starts_with("AL-NC"))
+                .collect();
+        let built = line_tables_built() - before;
+        let files: std::collections::HashSet<_> = native.iter().map(|(path, _)| path).collect();
+        assert!(native.len() > files.len(), "{native:?}");
+        assert_eq!(built, files.len(), "{native:?}");
+    }
+
+    thread_local! {
+        static LINE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Note one line table built for finding ranges on this thread.
+    pub(super) fn count_line_table() {
+        LINE_TABLES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn line_tables_built() -> usize {
+        LINE_TABLES.with(std::cell::Cell::get)
     }
 
     thread_local! {
