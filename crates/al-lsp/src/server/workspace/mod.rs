@@ -16,15 +16,21 @@ use tracing::{info, warn};
 use super::lsp::LspSessionState;
 use super::{diagnostics, AlServer, WorkspaceInitState};
 
-/// True while a settings prompt is open. One prompt at a time per process.
-static SETTINGS_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+/// Initialization state that belongs to one server, not to the process.
+#[derive(Debug, Default)]
+pub(crate) struct InitControls {
+    /// True while a settings prompt is open. One prompt at a time per server.
+    pub(crate) settings_prompt_open: Arc<AtomicBool>,
+    /// Held by each blocking source scan or package load, so at most one runs per server.
+    pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+}
 
-/// Clears `SETTINGS_PROMPT_OPEN` when dropped, so an aborted or panicking prompt task frees the flag.
-struct SettingsPromptGuard;
+/// Clears the prompt flag when dropped, so an aborted or panicking prompt task frees the flag.
+struct SettingsPromptGuard(Arc<AtomicBool>);
 
 impl Drop for SettingsPromptGuard {
     fn drop(&mut self) {
-        SETTINGS_PROMPT_OPEN.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -82,6 +88,7 @@ pub(crate) async fn initialize_workspace(
     root_uri: Option<Url>,
     init_state: Option<tokio::sync::watch::Sender<WorkspaceInitState>>,
     diagnostic_state: Option<diagnostics::DiagnosticPublicationState>,
+    controls: &InitControls,
 ) -> Result<(), WorkspaceInitError> {
     let session = diagnostic_state.as_ref().map(|state| state.session.clone());
     if session_cancelled(&session) {
@@ -169,7 +176,12 @@ pub(crate) async fn initialize_workspace(
             // workspace. A failed reindex must not publish new source files
             // alongside the previous package/project generation.
             let source_root = project.root.clone();
+            // Waits for a blocking scan or load of an earlier reindex to finish. The guard
+            // moves into the closure, so it is released when the closure returns, even if
+            // this task was aborted.
+            let build_lock = controls.index_build.clone().lock_owned().await;
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+                let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
                 staged.scan(&source_root).map(|count| (staged, count))
             })
@@ -209,10 +221,12 @@ pub(crate) async fn initialize_workspace(
             // doesn't strand the editor — but warm starts no longer race
             // package symbol load against the first hover/completion.
             let package_paths = project.packages.clone();
+            let build_lock = controls.index_build.clone().lock_owned().await;
             // One unreadable `.app` (an interrupted download) skips that
             // package only, as the daemon's start does in al-workspace.
             let (staged_symbols, loaded_packages, failures) =
                 match tokio::task::spawn_blocking(move || {
+                    let _build_lock = build_lock;
                     let staged = al_symbols::SymbolIndex::new();
                     let cache = al_symbols::cache::SymbolCache::default_location();
                     let (loaded, failures) =
@@ -344,7 +358,9 @@ pub(crate) async fn initialize_workspace(
                 .await;
 
             let source_root = workspace_root.clone();
+            let build_lock = controls.index_build.clone().lock_owned().await;
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+                let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
                 staged.scan(&source_root).map(|count| (staged, count))
             })
@@ -403,7 +419,7 @@ pub(crate) async fn initialize_workspace(
         .await;
 
     // The prompt is sent from its own task, so project diagnostics do not wait
-    // for the answer. `SETTINGS_PROMPT_OPEN` keeps one prompt open per process.
+    // for the answer. `controls.settings_prompt_open` keeps one prompt open per server.
     let should_prompt = tokio::task::spawn_blocking(settings_prompt_needed)
         .await
         .unwrap_or_else(|e| {
@@ -413,10 +429,10 @@ pub(crate) async fn initialize_workspace(
     if session_cancelled(&session) {
         return Ok(());
     }
-    if should_prompt && !SETTINGS_PROMPT_OPEN.swap(true, Ordering::AcqRel) {
+    if should_prompt && !controls.settings_prompt_open.swap(true, Ordering::AcqRel) {
         // Built before the spawn. A task dropped before its first poll never
         // runs its body, but the captured guard still drops and clears the flag.
-        let guard = SettingsPromptGuard;
+        let guard = SettingsPromptGuard(Arc::clone(&controls.settings_prompt_open));
         let client = client.clone();
         let session = session.clone();
         tokio::spawn(async move {

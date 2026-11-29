@@ -283,6 +283,9 @@ pub struct AlServer {
     /// actual failure reason instead of collapsing failed initialization into
     /// the same boolean as success.
     pub(crate) workspace_init_state: watch::Sender<WorkspaceInitState>,
+    /// Settings-prompt flag and build lock for this server's initialization.
+    /// Kept per server so two servers in one process do not share them.
+    pub(crate) init_controls: Arc<workspace::InitControls>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -374,6 +377,7 @@ impl AlServer {
             reindex_task: Mutex::new(None),
             init_done: AtomicBool::new(false),
             workspace_init_state,
+            init_controls: Arc::new(workspace::InitControls::default()),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -1279,6 +1283,7 @@ impl LanguageServer for AlLsp {
                 root_uri,
                 Some(init_state.clone()),
                 Some(diagnostic_state),
+                &server.init_controls,
             )
             .await
             {
