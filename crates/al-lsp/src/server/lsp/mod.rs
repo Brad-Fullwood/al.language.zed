@@ -289,6 +289,15 @@ pub struct AlServer {
     /// The trust fingerprint this server's configuration was gated at, and
     /// the probing stamp and analyzers its semantic passes reuse.
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
+    /// The cancel flag of the running code action request per document. A
+    /// newer request for the document sets the older one's, which stops its
+    /// Make Local caller scan.
+    pub(crate) code_action_cancels:
+        std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
+    /// Tests hold the code action producers here: two waits, one when they
+    /// start and one before they run.
+    #[cfg(test)]
+    pub(crate) code_action_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -382,6 +391,9 @@ impl AlServer {
             workspace_init_state,
             init_controls: Arc::new(workspace::InitControls::default()),
             trust_cache: Arc::default(),
+            code_action_cancels: std::sync::Mutex::default(),
+            #[cfg(test)]
+            code_action_hold: std::sync::Mutex::default(),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -2395,15 +2407,54 @@ impl LanguageServer for AlLsp {
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        let _generation = self.await_ready().await?;
-        let uri = &params.text_document.uri;
-        let range = params.range;
-        let diagnostics = &params.context.diagnostics;
-        // Honour the client's `only` filter: a request for `quickfix` must not
-        // come back with the `source` actions.
-        let only = params.context.only.as_ref();
+        // The producers read the document store and the file index, which
+        // need no generation guard. Make Local scans every indexed file, so
+        // holding the guard across it made a `didChange` wait for the scan and
+        // every later request wait behind that writer.
+        drop(self.await_ready().await?);
+        let CodeActionParams {
+            text_document,
+            range,
+            context,
+            ..
+        } = params;
+        let uri = text_document.uri;
+        let flag = al_project::cancel::CancelFlag::default();
+        if let Some(older) = self
+            .code_action_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(uri.clone(), flag.clone())
+        {
+            older.cancel();
+        }
+        let server = Arc::clone(&self.0);
         let start = std::time::Instant::now();
-        let result = handlers::handle_code_action(self, uri, range, diagnostics, only);
+        let task_uri = uri.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hold) = server.code_action_hold.lock().unwrap().clone() {
+                hold.wait();
+                hold.wait();
+            }
+            al_project::cancel::run_with(&flag, || {
+                // Honour the client's `only` filter: a request for `quickfix`
+                // must not come back with the `source` actions.
+                handlers::handle_code_action(
+                    &server,
+                    &task_uri,
+                    range,
+                    &context.diagnostics,
+                    context.only.as_ref(),
+                )
+            })
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "code action worker failed");
+            None
+        });
+        let uri = &uri;
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
         tracing::debug!(uri = %uri, actions = count, elapsed_us = elapsed.as_micros() as u64, "code_action");

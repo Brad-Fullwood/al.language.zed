@@ -17,6 +17,11 @@ fn external_caller_exists(workspace: &Workspace, current_uri: &Url, proc_name: &
     let current_path = current_uri.to_file_path().ok();
     let needle = proc_name.as_bytes();
     for entry in workspace.file_index.files.iter() {
+        // A newer request for the document took over. Counting a caller
+        // withholds the refactor, the safe answer for a result nobody reads.
+        if al_project::cancel::cancelled() {
+            return true;
+        }
         if current_path.as_ref().is_some_and(|p| entry.key() == p) {
             continue;
         }
@@ -286,6 +291,26 @@ mod tests {
             local_actions.is_empty(),
             "Should NOT offer when already local"
         );
+    }
+
+    /// A newer code action request for the document stops the caller scan,
+    /// which then withholds the refactor.
+    #[test]
+    fn a_cancelled_caller_scan_stops_and_withholds_make_local() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/MakeLocalCancelled.al").unwrap();
+        for index in 0..3 {
+            ws.file_index.add_file(
+                std::path::PathBuf::from(format!("/test/Other{index}.al")),
+                format!("codeunit {} Other{index} {{ }}", 50200 + index),
+            );
+        }
+        assert!(!external_caller_exists(&ws, &uri, "UniquelyNamedHelperABC"));
+        let flag = al_project::cancel::CancelFlag::default();
+        flag.cancel();
+        assert!(al_project::cancel::run_with(&flag, || {
+            external_caller_exists(&ws, &uri, "UniquelyNamedHelperABC")
+        }));
     }
 
     #[test]

@@ -257,3 +257,60 @@ async fn disabled_code_actions_offer_nothing_on_an_object_line() {
     server.workspace.config.write().await.enable_code_actions = false;
     assert!(request().is_none());
 }
+
+/// A code action request scanned every indexed file on a runtime worker while
+/// it held the generation read guard, so a `didChange` waited for the scan and
+/// every later request waited behind that writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_did_change_is_accepted_while_a_code_action_runs() {
+    let (service, _socket) = LspService::new(AlLsp::new);
+    let server = service.inner();
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let uri = Url::parse("file:///tmp/review_a2_held_action/Held.al").unwrap();
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), "codeunit 50100 Held { }".to_string(), 1)
+        .unwrap();
+    let hold = Arc::new(std::sync::Barrier::new(2));
+    *server.code_action_hold.lock().unwrap() = Some(Arc::clone(&hold));
+
+    let action = server.code_action(CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        context: CodeActionContext::default(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let change = async {
+        let started = Arc::clone(&hold);
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .unwrap();
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: "codeunit 50100 Held { procedure A() begin end; }".to_string(),
+                }],
+            }),
+        )
+        .await
+        .is_ok();
+        let release = Arc::clone(&hold);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        accepted
+    };
+    let (_, accepted) = tokio::join!(action, change);
+    assert!(accepted, "the didChange waited for the code action");
+}
