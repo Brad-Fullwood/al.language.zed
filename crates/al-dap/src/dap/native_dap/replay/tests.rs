@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::engine::{Engine, Pos, Step};
 use super::*;
 use crate::dap::native_dap::test_support::{run_request_on, test_state, TestState};
+use crate::dap::native_dap::ResolvedSource;
 
 fn span(line: u16) -> SourceSpan {
     SourceSpan {
@@ -28,6 +29,15 @@ fn id() -> ObjectId {
         object_type: ObjectType::CodeUnit,
         number: 50000,
     }
+}
+
+/// The recorded 0-based `line` of the probe codeunit.
+fn key(line: u16) -> Option<LineKey> {
+    Some(LineKey {
+        object_type: 5,
+        number: 50000,
+        line,
+    })
 }
 
 fn var(name: &str, value: &str) -> Variable {
@@ -207,7 +217,7 @@ fn user_breakpoints_stop_continue_once_per_occurrence() {
         ctx(1, "Main", &[], &[10, 11], &[]),
     ];
     let mut e = Engine::new(&ctxs);
-    let r = e.set_user_breakpoints("a.al", 5, 50000, &[12, 99]);
+    let r = e.set_user_breakpoints("a.al", &[key(11), key(98)]);
     assert!(r[0].verified);
     assert!(!r[1].verified);
     assert_eq!(at(e.start()), (0, 1));
@@ -224,7 +234,7 @@ fn a_breakpoint_set_late_ignores_statements_already_passed() {
     let mut e = Engine::new(&ctxs);
     e.start();
     e.next();
-    e.set_user_breakpoints("a.al", 5, 50000, &[11]);
+    e.set_user_breakpoints("a.al", &[key(10)]);
     // Line 10 was passed in context 0, so only context 1 is left.
     assert_eq!(at(e.cont()), (1, 0));
 }
@@ -1029,7 +1039,13 @@ fn pick(
     frame_sources::choose(
         a,
         &extracted(),
-        &|t, n| find(workspace, t, n),
+        &|t, n| {
+            find(workspace, t, n).map(|path| ResolvedSource {
+                path,
+                line_shift: 0,
+                header_rows: 0,
+            })
+        },
         &|t, n| find(package, t, n),
         &|_| Some(workspace_text.to_string()),
     )
@@ -1163,4 +1179,187 @@ fn same_zip_reuses_its_folder() {
     let again = sources::folder_name(Path::new("/a/snap.zip"), b"zip bytes");
     assert_eq!(once, again);
     assert_eq!(once.len(), "snap-".len() + 16, "{once}");
+}
+
+// ---------------------------------------------------------------------------
+// Two objects in one workspace file
+// ---------------------------------------------------------------------------
+
+/// Rows of `/ws/Snap.al`: First is rows 0-6, row 7 is blank, Second is rows
+/// 8-14. BC counts Second's lines from row 7, the row after First closes.
+const TWO_OBJECTS: &str = "codeunit 74610 First\n{\n    procedure A()\n    begin\n        x := 1;\n    end;\n}\n\ncodeunit 74611 Second\n{\n    procedure B()\n    begin\n        y := 2;\n    end;\n}\n";
+const SECOND_SHIFT: i64 = -7;
+const SNAP_FILE: &str = "/ws/Snap.al";
+
+fn codeunit(number: i32) -> ObjectId {
+    ObjectId {
+        object_type: ObjectType::CodeUnit,
+        number,
+    }
+}
+
+/// The unit of rows `from..to` of [`TWO_OBJECTS`] as the zip ships it, with
+/// CRLF line ends.
+fn zip_unit(from: usize, to: usize) -> String {
+    TWO_OBJECTS
+        .lines()
+        .skip(from)
+        .take(to - from)
+        .map(|l| format!("{l}\r\n"))
+        .collect()
+}
+
+/// First runs `x := 1` (row 4, recorded as 4). Second runs `y := 2` (row
+/// 12, recorded as 5 in its own unit). Both lines are snappoints.
+fn two_objects_archive() -> SnapshotArchive {
+    let mut first = ctx(0, "A", &[], &[4], &[4]);
+    first.id = codeunit(74610);
+    first.frames[0].id = first.id;
+    let mut second = ctx(1, "B", &[], &[5], &[5]);
+    second.id = codeunit(74611);
+    second.frames[0].id = second.id;
+    second.execution_span.start_time = 2000;
+    let mut sources = HashMap::new();
+    sources.insert((ObjectType::CodeUnit, 74610), zip_unit(0, 7));
+    sources.insert((ObjectType::CodeUnit, 74611), zip_unit(7, 15));
+    SnapshotArchive::from_parts(
+        FormatVersion {
+            major: 3,
+            minor: 0,
+            build: 0,
+            revision: 0,
+        },
+        vec![first, second],
+        sources,
+    )
+}
+
+fn snap_source(_t: i32, n: i32) -> Option<ResolvedSource> {
+    let line_shift = match n {
+        74610 => 0,
+        74611 => SECOND_SHIFT,
+        _ => return None,
+    };
+    Some(ResolvedSource {
+        path: PathBuf::from(SNAP_FILE),
+        line_shift,
+        header_rows: 0,
+    })
+}
+
+/// The object of a 1-based line of the workspace file: First up to line 8,
+/// Second from line 9.
+fn snap_object(path: &str, line: i64) -> Option<ResolvedObject> {
+    (path == SNAP_FILE).then(|| {
+        let (object_id, line_shift) = if line < 9 {
+            (74610, 0)
+        } else {
+            (74611, SECOND_SHIFT)
+        };
+        ResolvedObject {
+            object_type: 5,
+            object_id,
+            line_shift,
+        }
+    })
+}
+
+fn choose_two_objects(workspace_text: &str) -> frame_sources::FrameSources {
+    let a = two_objects_archive();
+    frame_sources::choose(&a, &HashMap::new(), &snap_source, &|_, _| None, &|_| {
+        Some(workspace_text.to_string())
+    })
+}
+
+fn two_objects_session() -> ReplaySession {
+    let chosen = choose_two_objects(TWO_OBJECTS);
+    ReplaySession::new(two_objects_archive(), chosen.files, PathBuf::from("/cache"))
+        .with_line_shifts(chosen.shifts)
+}
+
+#[test]
+fn a_stop_in_the_second_object_of_a_file_shows_its_file_line() {
+    let mut s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    let mut lines = Vec::new();
+    for command in ["configurationDone", "continue"] {
+        s.handle(&seq, 1, command, &json!({}), &no_resolve).unwrap();
+        let st = s
+            .handle(&seq, 2, "stackTrace", &json!({}), &no_resolve)
+            .unwrap()
+            .messages;
+        let frame = &st[0]["body"]["stackFrames"][0];
+        assert_eq!(frame["source"]["path"], SNAP_FILE);
+        lines.push((frame["line"].clone(), frame["endLine"].clone()));
+    }
+    // `x := 1` is file line 5, `y := 2` is file line 13.
+    assert_eq!(lines, vec![(json!(5), json!(5)), (json!(13), json!(13))]);
+}
+
+#[test]
+fn breakpoints_in_two_objects_of_one_file_are_both_verified() {
+    let mut s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    let m = s
+        .handle(
+            &seq,
+            1,
+            "setBreakpoints",
+            &json!({"source": {"path": SNAP_FILE}, "breakpoints": [{"line": 5}, {"line": 13}]}),
+            &snap_object,
+        )
+        .unwrap()
+        .messages;
+    let b = &m[0]["body"]["breakpoints"];
+    assert_eq!(b[0]["verified"], true, "{b}");
+    assert_eq!(b[1]["verified"], true, "{b}");
+    assert_eq!(b[1]["line"], 13);
+}
+
+#[test]
+fn snappoint_event_lines_are_file_lines_of_the_second_object() {
+    let s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    let e = s.snappoints_event(&seq);
+    let mut lines: Vec<(String, i64)> = e["body"]["breakpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["source"]["name"].as_str().unwrap().to_string(),
+                b["line"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    lines.sort();
+    // 0-based file rows: `x := 1` is row 4, `y := 2` is row 12.
+    assert_eq!(
+        lines,
+        vec![
+            ("CodeUnit%74610".to_string(), 4),
+            ("CodeUnit%74611".to_string(), 12)
+        ]
+    );
+}
+
+#[test]
+fn an_unchanged_file_with_two_objects_prints_no_warning() {
+    let same = choose_two_objects(TWO_OBJECTS);
+    assert!(
+        same.notices.iter().all(|n| !n.contains("differs")),
+        "{:?}",
+        same.notices
+    );
+    // A line added inside Second moves its lines: that warns for Second only.
+    let edited = TWO_OBJECTS.replace("        y := 2;\n", "        y := 2;\n        z := 3;\n");
+    let changed =
+        choose_two_objects(&edited.replace("    begin\n        y", "\n    begin\n        y"));
+    let warnings: Vec<_> = changed
+        .notices
+        .iter()
+        .filter(|n| n.contains("differs"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{:?}", changed.notices);
+    assert!(warnings[0].contains("CodeUnit 74611"), "{warnings:?}");
 }

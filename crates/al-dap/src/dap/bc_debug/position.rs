@@ -109,7 +109,27 @@ pub fn object_line_shift(source: &str, objects: &[(usize, usize)], index: usize)
     if objects.len() < 2 || index == 0 || index >= objects.len() {
         return 0;
     }
-    let first_start = source
+    let first_start = first_object_start(source, objects);
+    let this_start = objects[index - 1].1 + 1;
+    i64::try_from(first_start).unwrap_or(0) - i64::try_from(this_start).unwrap_or(0)
+}
+
+/// How many rows at the top of the file belong to the compilation unit of the
+/// object at `index`: the `using` and `namespace` header that every unit
+/// starts with. The unit is these rows followed by the file from row
+/// `header rows - shift` on, with the shift of [`object_line_shift`]. 0 when
+/// the shift is 0, as the unit then starts at the top of the file.
+pub fn object_header_rows(source: &str, objects: &[(usize, usize)], index: usize) -> usize {
+    if objects.len() < 2 || index == 0 || index >= objects.len() {
+        return 0;
+    }
+    first_object_start(source, objects)
+}
+
+/// The row at which the first object's leading trivia starts: the row after
+/// the last `using` or `namespace` line above it, or 0.
+fn first_object_start(source: &str, objects: &[(usize, usize)]) -> usize {
+    source
         .lines()
         .take(objects[0].0)
         .enumerate()
@@ -120,9 +140,7 @@ pub fn object_line_shift(source: &str, objects: &[(usize, usize)], index: usize)
         })
         .map(|(row, _)| row + 1)
         .last()
-        .unwrap_or(0);
-    let this_start = objects[index - 1].1 + 1;
-    i64::try_from(first_start).unwrap_or(0) - i64::try_from(this_start).unwrap_or(0)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

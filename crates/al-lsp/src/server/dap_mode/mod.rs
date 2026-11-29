@@ -701,8 +701,12 @@ pub fn native_dap_object_source(
             al_dap::dap::native_dap::kind_to_object_type(&info.kind) == object_type
                 && info.id == Some(i64::from(object_id))
         })?;
-    let line_shift = debugger_line_shift(file_index, &path, &info);
-    Some(al_dap::dap::native_dap::ResolvedSource { path, line_shift })
+    let (line_shift, header_rows) = debugger_unit(file_index, &path, &info);
+    Some(al_dap::dap::native_dap::ResolvedSource {
+        path,
+        line_shift,
+        header_rows,
+    })
 }
 
 /// BC's line for a file line differs by this much for `info`, an object of
@@ -715,29 +719,47 @@ pub fn debugger_line_shift(
     path: &Path,
     info: &al_source::file_index::CachedObjectInfo,
 ) -> i64 {
+    debugger_unit(file_index, path, info).0
+}
+
+/// The line shift of [`debugger_line_shift`] and the header rows of the
+/// object's compilation unit, see [`al_dap::dap::bc_debug::object_header_rows`].
+fn debugger_unit(
+    file_index: &al_source::file_index::FileIndex,
+    path: &Path,
+    info: &al_source::file_index::CachedObjectInfo,
+) -> (i64, usize) {
     let infos = file_index.object_infos_in(path);
     if infos.len() < 2 {
-        return 0;
+        return (0, 0);
     }
     let Some(index) = infos
         .iter()
         .position(|candidate| candidate.range.start_byte == info.range.start_byte)
     else {
-        return 0;
+        return (0, 0);
     };
     let source = file_index
         .get_content(path)
         .or_else(|| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
-    shift_for(&source, &infos, index)
+    let rows = object_rows(&infos);
+    (
+        al_dap::dap::bc_debug::object_line_shift(&source, &rows, index),
+        al_dap::dap::bc_debug::object_header_rows(&source, &rows, index),
+    )
 }
 
-fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
-    let rows: Vec<(usize, usize)> = infos
+fn object_rows(infos: &[al_source::file_index::CachedObjectInfo]) -> Vec<(usize, usize)> {
+    infos
         .iter()
         .map(|info| (info.range.start_point.row, info.range.end_point.row))
-        .collect();
-    al_dap::dap::bc_debug::object_line_shift(source, &rows, index)
+        .collect()
+}
+
+#[cfg(test)]
+fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
+    al_dap::dap::bc_debug::object_line_shift(source, &object_rows(infos), index)
 }
 
 /// The object a breakpoint on 1-based `line` of `path` belongs to.

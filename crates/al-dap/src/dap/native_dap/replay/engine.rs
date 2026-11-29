@@ -153,30 +153,24 @@ impl Engine {
         self.keys.get(pos.ctx)?.get(pos.line).copied()
     }
 
-    /// Replace the breakpoint lines of one source. `lines` are 1-based as the
-    /// client sends them and equal the 1-based frame lines of the stops.
+    /// Replace the breakpoint lines of one source. Each target is the
+    /// recorded line of one client line: its object and its 0-based line in
+    /// the object's unit, or `None` when the client line maps to no object.
     /// A line that was already set keeps its hit count. A new line does not
     /// stop at statements the walk has passed.
     pub fn set_user_breakpoints(
         &mut self,
         source: &str,
-        object_type: i8,
-        number: i32,
-        lines: &[i64],
+        targets: &[Option<LineKey>],
     ) -> Vec<UserBreakpoint> {
         let mut keys = Vec::new();
         let mut out = Vec::new();
-        for l in lines {
-            let key = u16::try_from(l - 1).ok().map(|line| LineKey {
-                object_type,
-                number,
-                line,
-            });
-            let Some(key) = key else {
+        for key in targets {
+            let Some(key) = *key else {
                 out.push(UserBreakpoint {
                     key: LineKey {
-                        object_type,
-                        number,
+                        object_type: 0,
+                        number: 0,
                         line: 0,
                     },
                     verified: false,

@@ -108,6 +108,9 @@ pub struct ResolvedSource {
     pub path: PathBuf,
     /// See [`ResolvedObject::line_shift`].
     pub line_shift: i64,
+    /// The header rows of the object's compilation unit, see
+    /// [`crate::dap::bc_debug::object_header_rows`]. 0 when `line_shift` is 0.
+    pub header_rows: usize,
 }
 
 const VARIABLE_HANDLE_BASE: i64 = 1 << 18;
