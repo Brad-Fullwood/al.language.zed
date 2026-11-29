@@ -1370,6 +1370,180 @@ codeunit 50100 "Local"
         }
     }
 
+    fn reuse_table(validate: &str) -> String {
+        format!(
+            r#"table 50102 "Reuse Table"
+{{
+    fields
+    {{
+        field(1; "Code"; Code[20])
+        {{
+            trigger OnValidate()
+            var
+                Helper: Codeunit "Helper";
+            begin
+{validate}
+            end;
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_page(validate: &str) -> String {
+        format!(
+            r#"page 50103 "Reuse Page"
+{{
+    SourceTable = "Reuse Table";
+
+    layout
+    {{
+        area(Content)
+        {{
+            field(CodeField; Rec."Code")
+            {{
+                trigger OnValidate()
+                var
+                    Helper: Codeunit "Helper";
+                begin
+{validate}
+                end;
+            }}
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_workspace_of(files: &[(&str, String)]) -> (Workspace, tempfile::TempDir) {
+        let ws = Workspace::new();
+        let package = install_dependency_source_package(
+            &ws,
+            &[("src/DependencyWriter.al", DEPENDENCY_WRITER)],
+        );
+        for (name, text) in files {
+            open_and_index(
+                &ws,
+                &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                text,
+            );
+        }
+        (ws, package)
+    }
+
+    /// Each kind of edit, made to a workspace that has built its graph, gives
+    /// the graphs and findings a build from nothing gives for the same files,
+    /// whether the build reuses the kept one or not.
+    #[test]
+    fn every_kind_of_edit_matches_a_fresh_build() {
+        let base = || -> Vec<(&'static str, String)> {
+            vec![
+                ("Caller", reuse_caller("        Helper.Run();")),
+                ("Helper", reuse_helper("procedure Run()")),
+                ("Table", reuse_table("                Helper.Run();")),
+                ("Page", reuse_page("                    Helper.Run();")),
+            ]
+        };
+        let caller_with_helper_type = |helper_type: &str| {
+            format!(
+                r#"codeunit 50100 "Caller"
+{{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit {helper_type};
+        Writer: Codeunit "Dependency Writer";
+    begin
+        Helper.Run();
+    end;
+}}"#
+            )
+        };
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            (
+                "two files edited before one build",
+                vec![
+                    (
+                        "Caller",
+                        reuse_caller("        Helper.Run();\n        Writer.WriteCustomer();"),
+                    ),
+                    ("Table", reuse_table("                Commit();")),
+                ],
+            ),
+            (
+                "a variable type change",
+                vec![("Caller", caller_with_helper_type("\"Dependency Writer\""))],
+            ),
+            (
+                "a table trigger body",
+                vec![(
+                    "Table",
+                    reuse_table("                Rec.Modify();\n                Helper.Other();"),
+                )],
+            ),
+            (
+                "a page field trigger body",
+                vec![(
+                    "Page",
+                    reuse_page("                    Rec.Modify();\n                    Commit();"),
+                )],
+            ),
+            (
+                "a preprocessor symbol toggle",
+                vec![(
+                    "Caller",
+                    reuse_caller("#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif"),
+                )],
+            ),
+            (
+                "an attribute change",
+                vec![("Helper", reuse_helper("[TryFunction]\n    procedure Run()"))],
+            ),
+            (
+                "a procedure added",
+                vec![(
+                    "Helper",
+                    reuse_helper("procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()"),
+                )],
+            ),
+            (
+                "a procedure removed",
+                vec![(
+                    "Helper",
+                    r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#
+                    .to_string(),
+                )],
+            ),
+            (
+                "a signature change",
+                vec![("Helper", reuse_helper("procedure Run(Value: Integer)"))],
+            ),
+        ];
+        for (case, edits) in cases {
+            let (ws, _package) = reuse_workspace_of(&base());
+            drop(graph_and_findings(&ws));
+            let mut files = base();
+            for (name, text) in &edits {
+                open_and_index(
+                    &ws,
+                    &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                    text,
+                );
+                for file in files.iter_mut().filter(|file| file.0 == *name) {
+                    file.1 = text.clone();
+                }
+            }
+            let edited = graph_and_findings(&ws);
+            let (fresh, _fresh_package) = reuse_workspace_of(&files);
+            assert_eq!(edited, graph_and_findings(&fresh), "{case}");
+        }
+    }
+
     /// A full build reads the workspace entries it writes, so a second full
     /// build in the same workspace gives what the first one gives.
     #[test]
