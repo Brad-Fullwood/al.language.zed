@@ -180,9 +180,36 @@ fn decode_scope_reference(reference: i64) -> Option<(i64, i64)> {
 /// is `""` when the client sent none.
 type BpRequest = (i64, String);
 
+/// The `setBreakpoints` requests queued for one source while no debug session
+/// exists yet, with the id the queued response gave each one. It reads as the
+/// list of requests.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PendingSource {
+    requests: Vec<BpRequest>,
+    ids: Vec<u64>,
+}
+
+impl std::ops::Deref for PendingSource {
+    type Target = [BpRequest];
+
+    fn deref(&self) -> &[BpRequest] {
+        &self.requests
+    }
+}
+
+impl PendingSource {
+    /// Gives each result the id the client already holds for that row, so a
+    /// `breakpoint` event updates the row the queued response created.
+    fn keep_client_ids(&self, results: &mut [serde_json::Value]) {
+        for (bp, id) in results.iter_mut().zip(&self.ids) {
+            bp["id"] = serde_json::json!(id);
+        }
+    }
+}
+
 /// `setBreakpoints` requests queued per source path while no debug session
 /// exists yet.
-type PendingBreakpoints = HashMap<String, Vec<BpRequest>>;
+type PendingBreakpoints = HashMap<String, PendingSource>;
 
 /// Decides whether a launch or attach may spend the user's Business Central
 /// credential on the server its configuration names. `Err` carries the

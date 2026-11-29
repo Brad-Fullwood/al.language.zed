@@ -359,7 +359,7 @@ where
                     None
                 };
                 let session_arc = Arc::new(debug_session);
-                *self.session.lock().await = Some(session_arc.clone());
+                self.replace_session(session_arc.clone()).await;
 
                 self.spawn_event_forwarder();
 
@@ -515,6 +515,19 @@ where
             Ok(Ok(())) => info!("Debug session stopped at adapter exit"),
             Ok(Err(error)) => debug!(%error, "StopDebugging at adapter exit failed"),
             Err(_) => debug!("StopDebugging at adapter exit did not answer in time"),
+        }
+    }
+
+    /// Stores a new session. A session already in the slot is stopped first,
+    /// waiting at most [`EXIT_STOP_TIMEOUT`].
+    async fn replace_session(&self, new: Arc<BcDebugSession>) {
+        let old = self.session.lock().await.replace(new);
+        if let Some(old) = old {
+            match tokio::time::timeout(EXIT_STOP_TIMEOUT, old.stop_debugging()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => debug!(%error, "StopDebugging of the replaced session failed"),
+                Err(_) => debug!("StopDebugging of the replaced session did not answer in time"),
+            }
         }
     }
 }
@@ -699,6 +712,26 @@ mod tests {
             waited >= EXIT_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
             "{waited:?}"
         );
+    }
+
+    /// A launch or attach while a session is held stops the held one. The
+    /// new session takes the slot.
+    #[tokio::test]
+    async fn a_second_session_stops_the_one_in_the_slot() {
+        let state = test_state();
+        let (first, first_fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        let (second, second_fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-2");
+        *state.session.lock().await = Some(Arc::new(first));
+        let second = Arc::new(second);
+
+        state.replace_session(second.clone()).await;
+
+        assert!(sent_stop(&first_fake), "{:?}", first_fake.sent_frames());
+        assert!(!sent_stop(&second_fake), "{:?}", second_fake.sent_frames());
+        assert!(Arc::ptr_eq(
+            state.session.lock().await.as_ref().unwrap(),
+            &second
+        ));
     }
 
     #[tokio::test]

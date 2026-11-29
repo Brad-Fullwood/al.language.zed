@@ -232,7 +232,7 @@ one continuous debugging session rather than isolated commands.
 | `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication and attach selectors. |
 | `breakpoint` | `file`, `line`, `condition?`, `objectType?`, `objectId?` | Replace the breakpoints for that file and return BC verification details. Object metadata is normally resolved from the workspace index. |
 | `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. |
-| `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. |
+| `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. `StatementSpan` lines are Business Central's zero-based lines inside the object. `fileLine` is the one-based line in the AL file that `state` shows. |
 | `variables` | `frameId?` | Return parsed locals for a stack frame (frame 0 by default). |
 | `globals` | `frameId?` | Return parsed globals for a stack frame. |
 | `expand` | `path`, `frameId?` | Expand a structured variable path in a stack frame. |
@@ -240,9 +240,9 @@ one continuous debugging session rather than isolated commands.
 | `continue` | | Resume execution. |
 | `step` | `stepType: over\|in\|out` | Resume with the selected BC step mode. |
 | `history` | `var?` | Return the bounded breakpoint-hit history, optionally filtered by variable name. |
-| `stop` | | Stop and terminate the BC debug session and clear it from the MCP workspace. |
+| `stop` | `forget?` | Stop and terminate the BC debug session and clear it from the MCP workspace. With `forget`, send one `StopDebugging`, wait at most 2 seconds and remove the session whatever Business Central answers. |
 
-Every follow-up `debug` command on a cloud session (`breakpoint`, `state`, `stack`, `variables`, `globals`, `expand`, `eval`, `continue`, `step`, `stop`) needs `--tenant` as `start` does. MCP callers pass `cliTenant` and `cliPurpose`. A refusal names the session's tenant. `start` is refused the same way while a cloud session on another tenant is open, and nothing is sent to either tenant. End that session first with `debug stop` and the session's own `--tenant`. When Business Central refuses `StopDebugging` or does not answer, the session is kept and `debug stop` can be run again. When the connection to Business Central is closed, the session is removed. `history` reads the hits kept on this machine and needs no `--tenant`.
+Every follow-up `debug` command on a cloud session (`breakpoint`, `state`, `stack`, `variables`, `globals`, `expand`, `eval`, `continue`, `step`, `stop`) needs `--tenant` as `start` does. MCP callers pass `cliTenant` and `cliPurpose`. A refusal names the session's tenant. `start` is refused the same way while a cloud session on another tenant is open, and nothing is sent to either tenant. End that session first with `debug stop` and the session's own `--tenant`. When Business Central refuses `StopDebugging` or does not answer, the session is kept and `debug stop` can be run again. `debug stop --forget` removes it without waiting more than 2 seconds for Business Central. It needs no `--tenant`: when the tenant check refuses, the session is removed and nothing is sent. When the connection to Business Central is closed, the session is removed. A daemon that shuts down with a session open sends `StopDebugging` and waits at most 2 seconds. `history` reads the hits kept on this machine and needs no `--tenant`.
 
 A typical client loop is `start` → `breakpoint` → poll `state` until paused → inspect `stack`
 and `variables`/`globals` → `eval` and/or `step` → `continue` → `stop`. All results use MCP's normal

@@ -493,105 +493,82 @@ async fn run() {
         let authorize_root = PathBuf::from(&project_root);
         let auth_root = PathBuf::from(&project_root);
 
-        if let Err(e) = al_dap::dap::native_dap::run_native_dap(
-            &project_root,
-            std::sync::Arc::new(move |config: &al_dap::dap::bc_debug::BcDebugConfig| {
-                al_lsp::server::dap_mode::authorize_debug_scenario(&authorize_root, config)
-            }),
-            move |tenant| {
-                let auth_root = auth_root.clone();
-                async move {
-                    match al_bc::http_auth::access_token_for_tenant(Some(&tenant))
-                        .map_err(|e| e.to_string())?
-                    {
-                        Some(token) => Ok(token),
-                        None => {
-                            let client = reqwest::Client::new();
-                            let settings = al_symbols::oauth::AuthSettings::for_project_root(
-                                &auth_root, &tenant,
-                            )
-                            .map_err(|e| format!("Invalid entraIdAuthentication: {e}"))?;
-                            al_symbols::oauth::acquire_token_with_settings(
-                                &client,
-                                &tenant,
-                                &settings,
-                                al_symbols::oauth::SignInMode::Auto,
-                                |msg| {
-                                    // stderr, so the device code shows in the editor's
-                                    // adapter log (stdout carries the DAP stream).
-                                    al_symbols::oauth::announce(msg);
-                                },
-                            )
-                            .await
-                            .map_err(|e| e.to_string())
-                        }
+        if let Err(e) =
+            al_dap::dap::native_dap::run_native_dap(
+                &project_root,
+                std::sync::Arc::new(move |config: &al_dap::dap::bc_debug::BcDebugConfig| {
+                    al_lsp::server::dap_mode::authorize_debug_scenario(&authorize_root, config)
+                }),
+                move |tenant| {
+                    let auth_root = auth_root.clone();
+                    async move {
+                        al_lsp::server::dap_mode::editor_debug_token(&auth_root, &tenant).await
                     }
-                }
-            },
-            move |file_path, line| {
-                al_lsp::server::dap_mode::native_dap_object_at_line(
-                    &fi,
-                    std::path::Path::new(file_path),
-                    line,
-                )
-            },
-            move |object_type, object_id| {
-                al_lsp::server::dap_mode::native_dap_object_source(&fi2, object_type, object_id)
-            },
-            al_lsp::server::dap_mode::package_source::resolver(&snap_root),
-            |project_root: PathBuf| async move {
-                // Native DAP is a separate process, so it cannot borrow the
-                // LSP workspace lock.  Load the persisted project policy here
-                // and still delegate artifact choice, timeout/cancellation,
-                // diagnostics, and handoff to `al_compile::build`.
-                let (config, project) =
-                    al_lsp::server::dap_mode::package_source::load_dap_project(&project_root)?;
-                let found = al_lsp::toolchain::find_toolchain();
-                let backend = al_compile::BuildBackend::from_use_official_compiler(
-                    config.use_official_compiler,
-                    found.is_ok(),
-                );
-                if al_compile::BuildBackend::is_auto_fallback(
-                    config.use_official_compiler,
-                    found.is_ok(),
-                ) {
-                    tracing::info!("{}", al_compile::BuildBackend::NATIVE_FALLBACK_NOTE);
-                }
-                let toolchain = if backend == al_compile::BuildBackend::Alc {
-                    Some(found.map_err(|error| error.to_string())?)
-                } else {
-                    None
-                };
-                let analyzers = config.effective_code_analyzers(&project_root);
-                let result = al_compile::build(al_compile::BuildRequest {
-                    project_root: &project_root,
-                    backend,
-                    toolchain: toolchain.as_ref(),
-                    dependency_packages: Some(project.packages.as_slice()),
-                    package_cache: Some(project.packages_dir.as_path()),
-                    analyzers: Some(analyzers.as_slice()),
-                    config: al_compile::CompilationConfigOptions::from(&config),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-                if result.success {
-                    Ok(result.output)
-                } else {
-                    Err(result.output)
-                }
-            },
-            |project_root: &std::path::Path| {
-                al_compile::find_app_file(project_root).map_err(|error| error.to_string())
-            },
-            // Next to the `symbols` folder of the virtual source cache.
-            al_symbols::virtual_file::cache_dir().with_file_name("snapshot-sources"),
-            std::sync::Arc::new(move |path: &str, line| {
-                al_lsp::server::dap_mode::snappoints::capture_snappoint(
-                    &fi3, &snap_root, path, line,
-                )
-            }),
-        )
-        .await
+                },
+                move |file_path, line| {
+                    al_lsp::server::dap_mode::native_dap_object_at_line(
+                        &fi,
+                        std::path::Path::new(file_path),
+                        line,
+                    )
+                },
+                move |object_type, object_id| {
+                    al_lsp::server::dap_mode::native_dap_object_source(&fi2, object_type, object_id)
+                },
+                al_lsp::server::dap_mode::package_source::resolver(&snap_root),
+                |project_root: PathBuf| async move {
+                    // Native DAP is a separate process, so it cannot borrow the
+                    // LSP workspace lock.  Load the persisted project policy here
+                    // and still delegate artifact choice, timeout/cancellation,
+                    // diagnostics, and handoff to `al_compile::build`.
+                    let (config, project) =
+                        al_lsp::server::dap_mode::package_source::load_dap_project(&project_root)?;
+                    let found = al_lsp::toolchain::find_toolchain();
+                    let backend = al_compile::BuildBackend::from_use_official_compiler(
+                        config.use_official_compiler,
+                        found.is_ok(),
+                    );
+                    if al_compile::BuildBackend::is_auto_fallback(
+                        config.use_official_compiler,
+                        found.is_ok(),
+                    ) {
+                        tracing::info!("{}", al_compile::BuildBackend::NATIVE_FALLBACK_NOTE);
+                    }
+                    let toolchain = if backend == al_compile::BuildBackend::Alc {
+                        Some(found.map_err(|error| error.to_string())?)
+                    } else {
+                        None
+                    };
+                    let analyzers = config.effective_code_analyzers(&project_root);
+                    let result = al_compile::build(al_compile::BuildRequest {
+                        project_root: &project_root,
+                        backend,
+                        toolchain: toolchain.as_ref(),
+                        dependency_packages: Some(project.packages.as_slice()),
+                        package_cache: Some(project.packages_dir.as_path()),
+                        analyzers: Some(analyzers.as_slice()),
+                        config: al_compile::CompilationConfigOptions::from(&config),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    if result.success {
+                        Ok(result.output)
+                    } else {
+                        Err(result.output)
+                    }
+                },
+                |project_root: &std::path::Path| {
+                    al_compile::find_app_file(project_root).map_err(|error| error.to_string())
+                },
+                // Next to the `symbols` folder of the virtual source cache.
+                al_symbols::virtual_file::cache_dir().with_file_name("snapshot-sources"),
+                std::sync::Arc::new(move |path: &str, line| {
+                    al_lsp::server::dap_mode::snappoints::capture_snappoint(
+                        &fi3, &snap_root, path, line,
+                    )
+                }),
+            )
+            .await
         {
             tracing::error!(error = %e, "Native DAP run failed");
             std::process::exit(1);

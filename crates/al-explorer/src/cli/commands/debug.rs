@@ -180,18 +180,22 @@ pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
                 Err(e) => report_error(&e, json),
             }
         }
-        DebugCommands::Stop => {
+        DebugCommands::Stop { forget } => {
             let mut client = match connect(None) {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
-            let params = serde_json::json!({"cmd": "stop"});
+            let params = serde_json::json!({"cmd": "stop", "forget": forget});
             match request_checked(&mut client, "debug", Some(params)) {
                 Ok(result) => {
                     let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                     let stopped = debug_stop_actually_stopped(status);
                     if json {
                         print_json(&result);
+                    } else if status == "forgotten" {
+                        println!(
+                            "Debug session removed. Business Central may keep it until its own timeout."
+                        );
                     } else if stopped {
                         println!("Debug session stopped.");
                     } else {
@@ -283,7 +287,7 @@ fn hotspots_text(spots: &[Value]) -> String {
 /// nothing to stop. Per `Docs/reference/cli-commands.md`'s exit contract
 /// ("0 means the requested gate passed"), only the former should exit 0.
 fn debug_stop_actually_stopped(status: &str) -> bool {
-    status == "stopped"
+    status == "stopped" || status == "forgotten"
 }
 
 /// What `debug start` prints. The session is bound by opening `browserUrl`,
@@ -839,6 +843,11 @@ mod debug_stop_exit_code_tests {
     #[test]
     fn stopped_status_is_success() {
         assert!(debug_stop_actually_stopped("stopped"));
+    }
+
+    #[test]
+    fn forgotten_status_is_success() {
+        assert!(debug_stop_actually_stopped("forgotten"));
     }
 
     #[test]
