@@ -192,13 +192,15 @@ impl SymbolIndex {
         self.next_id.store(0, std::sync::atomic::Ordering::Relaxed);
         self.app_paths.clear();
         self.source_path_cache.clear();
-        self.composed_cache.clear();
+        self.clear_composed();
 
         let arcs: Vec<Arc<SymbolEntry>> = entries
             .into_iter()
             .map(|(_, entry)| self.add_arc(entry.arc, entry.package_key))
             .collect();
         self.update_sorted_names_after_add(&arcs, false);
+        // A view composed between the clear above and the inserts lacks them.
+        self.clear_composed();
         for (key, value) in app_paths {
             self.app_paths.insert(key, value);
         }

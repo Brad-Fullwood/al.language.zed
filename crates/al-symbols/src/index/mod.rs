@@ -88,6 +88,11 @@ pub struct SymbolIndex {
     app_paths: DashMap<String, AppPathRecord>,
     source_path_cache: DashMap<(String, ObjectKind, i32), String>,
     composed_cache: DashMap<(ObjectKind, String), Arc<crate::model::ComposedObject>>,
+    /// Moved by every invalidation of `composed_cache`, after the entry
+    /// writes it follows. A view composed while the counter moved was read
+    /// from entries that changed, so it is returned and not stored.
+    /// `mutation` moves after the invalidation, so it cannot serve here.
+    composed_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic counter bumped on every entry addition/removal; used to
     /// invalidate derived caches (currently the event catalog) cheaply.
     mutation: std::sync::atomic::AtomicU64,
@@ -173,6 +178,7 @@ impl SymbolIndex {
             app_paths: DashMap::new(),
             source_path_cache: DashMap::new(),
             composed_cache: DashMap::new(),
+            composed_epoch: std::sync::atomic::AtomicU64::new(0),
             mutation: std::sync::atomic::AtomicU64::new(0),
             package_mutation: std::sync::atomic::AtomicU64::new(0),
             event_catalog: std::sync::RwLock::new(None),
