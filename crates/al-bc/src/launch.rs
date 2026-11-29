@@ -76,7 +76,7 @@ impl BcServerConfig {
             EnvironmentType::OnPrem => {
                 let base =
                     onprem_origin(self.server.as_deref()?, self.port, DEFAULT_ONPREM_DEV_PORT)?;
-                let instance = self.server_instance.as_deref()?;
+                let instance = instance_segment(self.server_instance.as_deref()?)?;
                 let tenant_param = self
                     .tenant
                     .as_deref()
@@ -84,10 +84,7 @@ impl BcServerConfig {
                     .unwrap_or_default();
                 Some(format!(
                     "{}/{}/dev/packages?{}{}",
-                    base,
-                    urlencoding::encode(instance),
-                    query,
-                    tenant_param
+                    base, instance, query, tenant_param
                 ))
             }
             EnvironmentType::Sandbox | EnvironmentType::Production => {
@@ -314,9 +311,12 @@ const MAX_LAUNCH_FILE_BYTES: u64 = 1_048_576;
 /// that URL would be handed unchanged to the BC HTTP client. Restrict to
 /// http(s):// (the only two schemes the BC dev API uses) or bare hostnames
 /// (e.g. `localhost`, which [`server_with_scheme`] reads as https).
+///
+/// A `server` whose authority holds `@` is refused: `https://bc.corp.local@other.example`
+/// sends every request to `other.example`, and [`USER_INFO_REFUSAL`] says so.
 pub fn is_safe_http_server(server: &str) -> bool {
     let s = server.trim();
-    if s.is_empty() {
+    if s.is_empty() || has_user_info(s) {
         return false;
     }
     if let Some((scheme, _)) = s.split_once("://") {
@@ -334,6 +334,44 @@ pub fn is_safe_http_server(server: &str) -> bool {
     }
 }
 
+/// `serverInstance` as one percent encoded path segment, or `None` for an
+/// empty value, `.` or `..`. `url::Url` reads a `..` segment, encoded or not,
+/// as a step up the path, so those are refused instead of encoded.
+#[must_use]
+pub fn instance_segment(instance: &str) -> Option<String> {
+    let instance = instance.trim();
+    if instance.is_empty() || instance == "." || instance == ".." {
+        warn!(%instance, "refusing a serverInstance that is empty, `.` or `..`");
+        return None;
+    }
+    Some(urlencoding::encode(instance).into_owned())
+}
+
+/// Why an on-premises `server` holding user information is refused.
+pub const USER_INFO_REFUSAL: &str = "the `server` value holds user information (text before an \
+     `@` in the host part), so requests would go to the host after the `@`. Write the server as \
+     `https://host` with no `@`";
+
+/// True when the authority of `server` (the text after `://`, or the whole
+/// value for a bare host, up to the first `/`, `\\`, `?` or `#`) holds `@`.
+fn has_user_info(server: &str) -> bool {
+    let rest = server.split_once("://").map_or(server, |(_, rest)| rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+/// The reason `server` is refused, or `None` when [`is_safe_http_server`] accepts it.
+#[must_use]
+pub fn server_refusal(server: &str) -> Option<&'static str> {
+    if is_safe_http_server(server) {
+        None
+    } else if has_user_info(server.trim()) {
+        Some(USER_INFO_REFUSAL)
+    } else {
+        Some("the `server` value must be http(s):// or a bare host")
+    }
+}
+
 /// `server` with a scheme, or `None` when it is not an acceptable BC server.
 ///
 /// A bare host is `https`. Every request builder and the credential
@@ -346,11 +384,8 @@ pub fn is_safe_http_server(server: &str) -> bool {
 /// also needs `AL_ALLOW_INSECURE_BC_HTTP=1`.
 pub fn server_with_scheme(server: &str) -> Option<String> {
     let server = server.trim();
-    if !is_safe_http_server(server) {
-        warn!(
-            server = %server,
-            "BC server URL must be http(s):// or a bare host; refusing to build a request URL"
-        );
+    if let Some(reason) = server_refusal(server) {
+        warn!(server = %server, "refusing to build a request URL: {reason}");
         return None;
     }
     // `is_safe_http_server` has already required the scheme, in any case, to
@@ -936,6 +971,45 @@ mod tests {
         assert!(!is_safe_http_server("ftp://example.com"));
         assert!(!is_safe_http_server(""));
         assert!(!is_safe_http_server("   "));
+    }
+
+    #[test]
+    fn server_instance_is_one_path_segment() {
+        let base = "https://bc.corp.local:7049";
+        for instance in ["a/b", "a?b", "a#b", "../admin", "BC 240"] {
+            let segment = instance_segment(instance).expect(instance);
+            let url = url::Url::parse(&format!("{base}/{segment}/dev/packages")).unwrap();
+            assert_eq!(url.host_str(), Some("bc.corp.local"), "{instance}");
+            assert_eq!(url.query(), None, "{instance}");
+            assert_eq!(url.fragment(), None, "{instance}");
+            let segments: Vec<&str> = url.path_segments().unwrap().collect();
+            assert_eq!(segments.len(), 3, "{instance}: {url}");
+            assert_eq!(segments[1..], ["dev", "packages"], "{instance}: {url}");
+        }
+        for instance in ["", " ", ".", ".."] {
+            assert_eq!(instance_segment(instance), None, "{instance:?}");
+        }
+        let mut cfg = onprem_config();
+        cfg.server_instance = Some("..".to_string());
+        assert!(cfg.dev_packages_url(&make_dep()).is_none());
+    }
+
+    #[test]
+    fn server_with_user_information_is_refused() {
+        for server in [
+            "https://bc.corp.local@other.example",
+            "http://admin@bc.corp.local",
+            "bc.corp.local@other.example",
+            "bc.corp.local@other.example:7049",
+        ] {
+            assert!(!is_safe_http_server(server), "{server}");
+            assert_eq!(server_refusal(server), Some(USER_INFO_REFUSAL), "{server}");
+            assert_eq!(server_with_scheme(server), None, "{server}");
+            assert_eq!(onprem_origin(server, None, 7049), None, "{server}");
+        }
+        // An `@` after the host part is not user information.
+        assert!(is_safe_http_server("https://bc.corp.local/BC?x=a@b"));
+        assert_eq!(server_refusal("https://bc.corp.local"), None);
     }
 
     fn make_dep() -> AppDependency {

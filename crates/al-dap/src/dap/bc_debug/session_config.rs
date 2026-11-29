@@ -414,6 +414,20 @@ impl BcDebugConfig {
                 self.environment_type
             ));
         }
+        if self.environment_type.eq_ignore_ascii_case("OnPrem") {
+            if let Some(reason) = self
+                .server
+                .as_deref()
+                .and_then(al_bc::launch::server_refusal)
+            {
+                return Err(format!("{reason}."));
+            }
+            if al_bc::launch::instance_segment(self.server_instance.as_deref().unwrap_or("BC"))
+                .is_none()
+            {
+                return Err("serverInstance must be a name, not empty, `.` or `..`".to_string());
+            }
+        }
         if !matches!(
             self.startup_object_type.to_ascii_lowercase().as_str(),
             "page" | "table" | "report" | "query"
@@ -483,10 +497,15 @@ impl BcDebugConfig {
         // debugger listens on its own port. onprem_origin applies the scheme
         // rule the credential authorisation uses.
         let server = self.server.as_deref().unwrap_or("http://localhost");
-        let origin = al_bc::launch::onprem_origin(server, Some(port), port)
-            .unwrap_or_else(|| al_bc::bc_client::REJECTED_SERVER_BASE_URL.to_string());
-        let instance = self.server_instance.as_deref().unwrap_or("BC");
-        format!("{origin}/{instance}")
+        let instance =
+            al_bc::launch::instance_segment(self.server_instance.as_deref().unwrap_or("BC"));
+        match (
+            al_bc::launch::onprem_origin(server, Some(port), port),
+            instance,
+        ) {
+            (Some(origin), Some(instance)) => format!("{origin}/{instance}"),
+            _ => al_bc::bc_client::REJECTED_SERVER_BASE_URL.to_string(),
+        }
     }
 
     pub fn base_url(&self) -> String {
@@ -793,6 +812,49 @@ mod tests {
         assert_eq!(cfg.startup_object_type, def.startup_object_type);
         assert_eq!(cfg.startup_object_id, def.startup_object_id);
         assert_eq!(cfg.accept_invalid_certs, def.accept_invalid_certs);
+    }
+
+    #[test]
+    fn onprem_server_with_user_information_is_refused_by_name() {
+        let cfg = BcDebugConfig::from_dap_args(&serde_json::json!({
+            "server": "https://bc.corp.local@other.example",
+            "environmentType": "OnPrem",
+            "authentication": "AAD",
+        }));
+        let error = cfg
+            .validate_native()
+            .expect_err("an @ in the server is refused");
+        assert!(error.contains("user information"), "{error}");
+        assert!(cfg
+            .base_url()
+            .starts_with(al_bc::bc_client::REJECTED_SERVER_BASE_URL));
+    }
+
+    #[test]
+    fn onprem_server_instance_stays_one_segment() {
+        for (instance, refused) in [("a/b?c#d", false), ("..", true), (".", true)] {
+            let cfg = BcDebugConfig::from_dap_args(&serde_json::json!({
+                "server": "https://bc.corp.local",
+                "serverInstance": instance,
+                "environmentType": "OnPrem",
+                "authentication": "AAD",
+            }));
+            let base = cfg.base_url();
+            if refused {
+                assert!(cfg.validate_native().is_err(), "{instance}");
+                assert!(
+                    base.starts_with(al_bc::bc_client::REJECTED_SERVER_BASE_URL),
+                    "{base}"
+                );
+                continue;
+            }
+            let url = url::Url::parse(&base).unwrap();
+            assert_eq!(url.host_str(), Some("bc.corp.local"), "{base}");
+            assert_eq!(url.query(), None, "{base}");
+            assert_eq!(url.fragment(), None, "{base}");
+            let segments: Vec<&str> = url.path_segments().unwrap().collect();
+            assert_eq!(segments, ["a%2Fb%3Fc%23d", "dev"], "{base}");
+        }
     }
 
     #[test]
