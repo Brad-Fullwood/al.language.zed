@@ -1483,3 +1483,37 @@ fn a_stop_in_the_second_object_after_header_rows_shows_its_file_line() {
     // 1-based file lines: `x := 1` is line 8, `y := 2` is line 16.
     assert_eq!(lines, vec![(json!(8), json!(8)), (json!(16), json!(16))]);
 }
+
+#[test]
+fn breakpoints_queued_before_a_replay_launch_get_events_with_their_ids() {
+    let mut s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    let mut pending = HashMap::new();
+    pending.insert(
+        SNAP_FILE.to_string(),
+        crate::dap::native_dap::PendingSource {
+            requests: vec![(5, String::new()), (13, String::new())],
+            ids: vec![901, 902],
+        },
+    );
+    let events = queued_breakpoint_events(&mut s, pending, &snap_object, &seq);
+    let rows: Vec<(String, i64, bool, i64)> = events
+        .iter()
+        .map(|e| {
+            (
+                e["event"].as_str().unwrap().to_string(),
+                e["body"]["breakpoint"]["id"].as_i64().unwrap(),
+                e["body"]["breakpoint"]["verified"].as_bool().unwrap(),
+                e["body"]["breakpoint"]["line"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("breakpoint".to_string(), 901, true, 5),
+            ("breakpoint".to_string(), 902, true, 13)
+        ]
+    );
+    assert!(events.iter().all(|e| e["body"]["reason"] == "changed"));
+}
