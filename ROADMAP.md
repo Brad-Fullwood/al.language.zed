@@ -57,9 +57,9 @@ hide implementation or verification work this project can do.
   first match in this order: `dev/al-lsp` in the extension's work directory
   (written by `make install`), the session cache, then the GitHub release tagged
   with the extension's version. `PATH` is not consulted. The language package
-  ships 42 tasks and inline runnables that run `al-explorer`, which has to be on
-  `PATH` because stable Zed task definitions cannot address a binary in the
-  extension's work directory.
+  ships the tasks in `languages/al/tasks.json` and inline runnables that run
+  `al-explorer`, which has to be on `PATH` because stable Zed task definitions
+  cannot address a binary in the extension's work directory.
 
 ### Debugging and test execution
 
