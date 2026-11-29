@@ -32,6 +32,8 @@ mod relations;
 mod store;
 mod table_meta;
 mod validate;
+#[cfg(test)]
+pub(crate) use validate::flowfield_evaluations;
 
 #[cfg(test)]
 mod r13_tests;

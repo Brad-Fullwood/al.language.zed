@@ -176,8 +176,11 @@ Supported behavior:
   statement/expression semantics (a statement-position `Get`/`Find*` miss raises, `if Rec.Get`
   yields false, and `if Rec.Insert() then` takes the false branch on a duplicate key).
 - `Next` steps from the buffer. After `Get` it moves from the row `Get` loaded, in the current key
-  and under the current filters, also when that row is outside the filters. After a Find it steps
-  over rows deleted since, and a `Next` that cannot move returns 0 and leaves the buffer as it was.
+  and under the current filters, also when that row is outside the filters. In a loop it sees the
+  rows as they are now: a row another variable deletes or moves out of the filters is skipped, a
+  row inserted after the current place is visited, and after a Modify of a key field the step
+  starts from the row's new place. A `Next` that cannot move returns 0 and leaves the buffer as it
+  was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
   `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
   precedence.

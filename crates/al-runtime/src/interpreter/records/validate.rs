@@ -433,6 +433,18 @@ pub(super) fn eval_flowfield(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FLOWFIELD_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of FlowField formulas evaluated on this thread, for tests that
+/// count the work a loop does.
+#[cfg(test)]
+pub(crate) fn flowfield_evaluations() -> usize {
+    FLOWFIELD_EVALUATIONS.with(std::cell::Cell::get)
+}
+
 /// Evaluate `formula` with each `FIELD(...)` value read by `field_value` from
 /// the calculating record's store `current_key`.
 fn eval_flowfield_with(
@@ -441,6 +453,8 @@ fn eval_flowfield_with(
     formula: &CalcFormula,
     field_value: impl Fn(&RecordStore, FieldNo) -> Value,
 ) -> Eval {
+    #[cfg(test)]
+    FLOWFIELD_EVALUATIONS.with(|count| count.set(count.get() + 1));
     // 1. Resolve any FIELD(...) references against the calculating record
     //    first, before borrowing the referenced store (they may be the same
     //    store for a self-referencing FlowField).
@@ -555,6 +569,17 @@ fn negate_flow_value(formula_type: &FormulaType, value: Value) -> Eval {
 /// round 3, C2). `FIELD(...)` values come from the row itself. With no filter
 /// on a FlowField the view keeps none. Returns the error of a formula the
 /// local runtime cannot calculate.
+/// Whether a `Next` on the view `handle` walks its snapshot and so reads no
+/// FlowField filter value.
+pub(super) fn next_walks_snapshot(ctx: &DispatchCtx, table: &TableRef, handle: u64) -> bool {
+    ctx.records.get(&table.key()).is_some_and(|store| {
+        store
+            .views
+            .get(&handle)
+            .is_some_and(|view| store.record.next_walks_snapshot(view))
+    })
+}
+
 pub(super) fn refresh_flow_filter_values(
     ctx: &mut DispatchCtx,
     table: &TableRef,

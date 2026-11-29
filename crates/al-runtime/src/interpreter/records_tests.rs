@@ -8518,6 +8518,201 @@ fn next_steps_from_the_buffer_as_bc_does() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+const LIVE_NEXT_TESTS: &str = r#"codeunit 50195 "Live Next Tests"
+{
+    local procedure Add(Id: Integer; Amount: Decimal)
+    var
+        R: Record "Find Row";
+    begin
+        R.Id := Id;
+        R.Amount := Amount;
+        R.Insert();
+    end;
+
+    procedure OtherVariable(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        R2: Record "Find Row";
+        Out: Text;
+        N: Integer;
+    begin
+        Add(1, 1);
+        Add(2, 1);
+        if CaseNo <> 3 then
+            Add(3, 1);
+        Add(4, 1);
+        R.SetRange(Amount, 1);
+        if R.FindSet() then
+            repeat
+                Out += Format(R.Id);
+                if R.Id = 1 then
+                    case CaseNo of
+                        1, 2:
+                            begin
+                                if CaseNo = 1 then R2.Get(2) else R2.Get(4);
+                                R2.Amount := 0;
+                                R2.Modify();
+                            end;
+                        3:
+                            begin
+                                R2.Id := 3;
+                                R2.Amount := 1;
+                                R2.Insert();
+                                R2.Id := 9;
+                                R2.Insert();
+                            end;
+                    end;
+                N += 1;
+            until (R.Next() = 0) or (N >= 30);
+        exit(Out);
+    end;
+
+    local procedure KeyLoop(var R: Record "Find Row"; Lock: Boolean): Text
+    var
+        Out: Text;
+        N: Integer;
+    begin
+        R.Id := 1;
+        R.Amount := 1;
+        R.Insert();
+        R.Id := 2;
+        R.Amount := 2;
+        R.Insert();
+        R.Id := 3;
+        R.Amount := 3;
+        R.Insert();
+        R.Reset();
+        R.SetCurrentKey(Amount);
+        R.FindSet(Lock);
+        repeat
+            Out += Format(R.Id) + '(' + Format(R.Amount) + ')';
+            R.Amount += 10;
+            R.Modify();
+            N += 1;
+        until (R.Next() = 0) or (N >= 30);
+        Out := Format(N) + ' ' + Out + ' ';
+        R.Reset();
+        R.FindSet();
+        repeat
+            Out += Format(R.Id) + '(' + Format(R.Amount) + ')';
+        until R.Next() = 0;
+        exit(Out);
+    end;
+
+    procedure SortKeyModify(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        T: Record "Find Row" temporary;
+    begin
+        case CaseNo of
+            1: exit(KeyLoop(R, false));
+            2: exit(KeyLoop(R, true));
+            3: exit(KeyLoop(T, false));
+            4: exit(KeyLoop(T, true));
+        end;
+    end;
+}
+"#;
+
+fn run_live_next(proc: &str, case_no: i64) -> String {
+    let got = run(
+        &[
+            ("/ws/FindRow.al", FIND_ROW_TABLE),
+            ("/ws/LiveNextTests.al", LIVE_NEXT_TESTS),
+        ],
+        "Live Next Tests",
+        proc,
+        vec![Value::Integer(case_no)],
+    );
+    match got {
+        Eval::Normal(Value::Text(t)) | Eval::Exit(Value::Text(t)) => t,
+        Eval::Error(e) => format!("error: {}", e.message),
+        other => format!("{other:?}"),
+    }
+}
+
+/// checks-A5.md round 4, D4 (normal table): rows another variable changes
+/// during a FindSet loop. A row moved out of the filter is skipped and a row
+/// inserted after the current place is visited. The temporary rows of D4 need
+/// `Record.Copy` with a shared table, which the local runtime lacks.
+#[test]
+fn next_sees_rows_another_variable_changes_as_bc_does() {
+    let cases = [(1, "134"), (2, "123"), (3, "12349")];
+    let mut wrong = Vec::new();
+    for (case_no, expected) in cases {
+        let got = run_live_next("OtherVariable", case_no);
+        if got != expected {
+            wrong.push(format!("D4-{case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// checks-A5.md round 4, D5-1 to D5-4: a Modify of the sort key field during
+/// a loop moves the row to its new place in the key, after which no row
+/// follows. Normal and temporary, `FindSet()` and `FindSet(true)`.
+#[test]
+fn next_after_a_sort_key_modify_steps_from_the_new_place_as_bc_does() {
+    let mut wrong = Vec::new();
+    for case_no in 1..=4 {
+        let got = run_live_next("SortKeyModify", case_no);
+        let expected = "1 1(1) 1(11)2(2)3(3)";
+        if got != expected {
+            wrong.push(format!("D5-{case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const FLOW_LOOP_TESTS: &str = r#"codeunit 50196 "Flow Loop Tests"
+{
+    procedure Loop(): Integer
+    var
+        H: Record "Flow Head";
+        Line: Record "Flow Line";
+        I: Integer;
+        N: Integer;
+    begin
+        for I := 1 to 50 do begin
+            H.Code := Format(1000 + I);
+            H.Insert();
+            Line."Entry No." := I;
+            Line."Head Code" := H.Code;
+            Line.Amount := 1;
+            Line.Insert();
+        end;
+        H.Reset();
+        H.SetFilter(Balance, '>0');
+        if H.FindSet() then
+            repeat
+                N += 1;
+            until H.Next() = 0;
+        exit(N);
+    end;
+}
+"#;
+
+/// A `Next` that walks the FindSet snapshot evaluates no FlowField filter: a
+/// loop over 50 heads filtered on a FlowField evaluates the formula once per
+/// head, for the FindSet.
+#[test]
+fn a_flowfield_filter_loop_evaluates_each_formula_once() {
+    let before = crate::interpreter::records::flowfield_evaluations();
+    let visited = ok(run(
+        &[
+            ("/ws/FlowHead.al", FLOW_HEAD_TABLE),
+            ("/ws/FlowLine.al", FLOW_LINE_TABLE),
+            ("/ws/FlowLoopTests.al", FLOW_LOOP_TESTS),
+        ],
+        "Flow Loop Tests",
+        "Loop",
+        vec![],
+    ));
+    let evaluations = crate::interpreter::records::flowfield_evaluations() - before;
+    assert_eq!(visited, Value::Integer(50));
+    assert_eq!(evaluations, 50);
+}
+
 /// The probe tables of checks-A5.md round 3, C2: lines A 60, A 40, B 5 and
 /// heads A, B, C.
 const FLOW_HEAD_TABLE: &str = r#"table 50192 "Flow Head"
