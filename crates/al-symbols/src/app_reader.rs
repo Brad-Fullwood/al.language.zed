@@ -65,7 +65,7 @@ pub fn read_app_bytes(data: &[u8]) -> Result<SymbolPackage, AppReaderError> {
         return Err(AppReaderError::NotNavx);
     }
 
-    reject_oversized_directory(read_zip_trailer(data).as_ref())?;
+    reject_oversized_archive(data, &mut Cursor::new(data))?;
     // The trailer says where the archive starts. When it does not add up, hand
     // the whole buffer to the zip reader, which infers a prefix the same way
     // `read_app_file` relies on, so both paths accept the same packages.
@@ -73,6 +73,80 @@ pub fn read_app_bytes(data: &[u8]) -> Result<SymbolPackage, AppReaderError> {
 
     let cursor = Cursor::new(&data[zip_offset..]);
     read_archive(ZipArchive::new(cursor)?)
+}
+
+/// Refuse an archive whose central directory is larger than the entry limit,
+/// before the zip reader parses it. `tail` holds at least the last
+/// [`EOCD_SEARCH_WINDOW`] bytes of the archive that `reader` reads.
+///
+/// The trailer gives the count of the last end record. When an end record in
+/// the tail carries zip64 markers, the zip reader may choose another zip64
+/// record than the trailer read, and parse its count. Each entry it parses
+/// starts with a central header signature, so the count of those signatures
+/// bounds what it can parse. `read_archive` checks `len()`, which counts
+/// unique names and so misses entries that share one name.
+pub(crate) fn reject_oversized_archive<R: Read + Seek>(
+    tail: &[u8],
+    reader: &mut R,
+) -> Result<(), AppReaderError> {
+    reject_oversized_directory(read_zip_trailer(tail).as_ref())?;
+    if !tail_may_be_zip64(tail) {
+        return Ok(());
+    }
+    reader.rewind()?;
+    let headers = count_central_headers(reader, MAX_ARCHIVE_ENTRIES + 1)?;
+    reader.rewind()?;
+    if headers > MAX_ARCHIVE_ENTRIES {
+        return Err(AppReaderError::TooManyEntries(headers));
+    }
+    Ok(())
+}
+
+/// The span at the end of an archive in which the zip reader looks for end
+/// records: the 22 byte record, a 4 byte signature and a 64 KiB comment, as
+/// `ZipArchive::get_metadata` in zip 9 sets it.
+const EOCD_SEARCH_WINDOW: usize = EOCD_MIN_LEN + 4 + (1 << 16);
+
+/// Whether an end record in the last [`EOCD_SEARCH_WINDOW`] bytes of `tail`
+/// carries a zip64 marker in a count, size or offset field.
+fn tail_may_be_zip64(tail: &[u8]) -> bool {
+    let floor = tail.len().saturating_sub(EOCD_SEARCH_WINDOW);
+    let Some(last) = tail.len().checked_sub(EOCD_MIN_LEN) else {
+        return false;
+    };
+    (floor..=last).any(|pos| {
+        &tail[pos..pos + 4] == EOCD_SIGNATURE
+            && (read_u16(tail, pos + 8) == u16::MAX as u64
+                || read_u16(tail, pos + 10) == u16::MAX as u64
+                || read_u32(tail, pos + 12) == u32::MAX as u64
+                || read_u32(tail, pos + 16) == u32::MAX as u64)
+    })
+}
+
+/// The number of central header signatures `reader` yields, counted up to
+/// `limit`.
+fn count_central_headers<R: Read>(reader: &mut R, limit: usize) -> std::io::Result<usize> {
+    let mut count = 0;
+    let mut buffer = vec![0u8; 1 << 16];
+    // The last three bytes of the previous read, so a signature split across
+    // two reads is counted.
+    let mut carry = 0;
+    loop {
+        let read = reader.read(&mut buffer[carry..])?;
+        if read == 0 {
+            return Ok(count);
+        }
+        let filled = carry + read;
+        count += buffer[..filled]
+            .windows(4)
+            .filter(|window| *window == CENTRAL_DIRECTORY_SIGNATURE)
+            .count();
+        if count >= limit {
+            return Ok(count);
+        }
+        carry = filled.min(3);
+        buffer.copy_within(filled - carry..filled, 0);
+    }
 }
 
 /// Refuse a central directory larger than the entry limit before anything
@@ -86,18 +160,23 @@ fn reject_oversized_directory(trailer: Option<&ZipTrailer>) -> Result<(), AppRea
     }
 }
 
-/// Read the tail of `file` and parse the archive trailer from it.
+/// Read the tail of `file` and refuse an oversized directory from it with
+/// [`reject_oversized_archive`].
 ///
-/// The end-of-central-directory record is within 64 KiB of the end, so this
-/// costs one seek and one small read rather than a full parse.
-fn read_trailer_from_file(file: &mut std::fs::File, size: u64) -> Option<ZipTrailer> {
-    let tail_len = size.min((EOCD_MIN_LEN + MAX_EOCD_COMMENT + ZIP64_EOCD_MIN_LEN) as u64);
-    file.seek(std::io::SeekFrom::End(-(tail_len as i64))).ok()?;
+/// The end records are within 64 KiB of the end, so this costs one seek and
+/// one small read, and a scan of the file only when the tail has zip64
+/// markers. A tail that cannot be read is left to the zip reader.
+fn reject_oversized_file(file: &mut std::fs::File, size: u64) -> Result<(), AppReaderError> {
+    let tail_len = size.min((EOCD_SEARCH_WINDOW + ZIP64_EOCD_MIN_LEN) as u64);
     let mut tail = vec![0u8; tail_len as usize];
-    file.read_exact(&mut tail).ok()?;
-    let trailer = read_zip_trailer(&tail);
-    file.rewind().ok()?;
-    trailer
+    let read = file
+        .seek(std::io::SeekFrom::End(-(tail_len as i64)))
+        .and_then(|_| file.read_exact(&mut tail));
+    file.rewind()?;
+    if read.is_err() {
+        return Ok(());
+    }
+    reject_oversized_archive(&tail, file)
 }
 
 pub fn read_app_file(path: &std::path::Path) -> Result<SymbolPackage, AppReaderError> {
@@ -115,7 +194,7 @@ pub fn read_app_file(path: &std::path::Path) -> Result<SymbolPackage, AppReaderE
         return Err(AppReaderError::NotNavx);
     }
     file.rewind()?;
-    reject_oversized_directory(read_trailer_from_file(&mut file, file_size).as_ref())?;
+    reject_oversized_file(&mut file, file_size)?;
     read_archive(ZipArchive::new(file)?)
 }
 
@@ -176,7 +255,7 @@ pub fn read_app_manifest_file(path: &std::path::Path) -> Result<NavxManifest, Ap
         return Err(AppReaderError::NotNavx);
     }
     file.rewind()?;
-    reject_oversized_directory(read_trailer_from_file(&mut file, file_size).as_ref())?;
+    reject_oversized_file(&mut file, file_size)?;
     // zip supports self-extracting/prefixed archives and infers the NAVX
     // prefix from the central directory, so dependency checks can read only
     // the small manifest entry instead of allocating the entire .app.
@@ -765,6 +844,116 @@ mod tests {
         data.splice(eocd_at..eocd_at, zip64);
 
         assert!(find_zip_offset(&data).is_none());
+    }
+
+    /// A NAVX package whose archive holds `count` central headers named by
+    /// `name`, and two zip64 end records. The locator points at the first,
+    /// which claims `count` entries, and the zip reader takes it. The second
+    /// sits just before the locator and claims one entry, and the trailer
+    /// reads that one.
+    fn app_with_two_zip64_records(count: usize, name: impl Fn(usize) -> String) -> Vec<u8> {
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&[0u8; 22]);
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&[0u8; 2]);
+        zip.extend_from_slice(b"a");
+        let cd_offset = zip.len() as u64;
+        for i in 0..count {
+            let name = name(i);
+            zip.extend_from_slice(CENTRAL_DIRECTORY_SIGNATURE);
+            zip.extend_from_slice(&[0u8; 24]);
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&[0u8; 16]);
+            zip.extend_from_slice(name.as_bytes());
+        }
+        let cd_size = zip.len() as u64 - cd_offset;
+        let zip64_record = |entries: u64, extensible: &[u8]| {
+            let mut record = Vec::new();
+            record.extend_from_slice(ZIP64_EOCD_SIGNATURE);
+            record.extend_from_slice(&(44 + extensible.len() as u64).to_le_bytes());
+            record.extend_from_slice(&45u16.to_le_bytes());
+            record.extend_from_slice(&45u16.to_le_bytes());
+            record.extend_from_slice(&[0u8; 8]);
+            record.extend_from_slice(&entries.to_le_bytes());
+            record.extend_from_slice(&entries.to_le_bytes());
+            record.extend_from_slice(&cd_size.to_le_bytes());
+            record.extend_from_slice(&cd_offset.to_le_bytes());
+            record.extend_from_slice(extensible);
+            record
+        };
+        // The zip reader wants the record it takes to end at the locator, so
+        // the second record is the extensible data of the first.
+        let first = zip.len() as u64;
+        zip.extend(zip64_record(count as u64, &zip64_record(1, &[])));
+        zip.extend_from_slice(b"PK\x06\x07");
+        zip.extend_from_slice(&[0u8; 4]);
+        zip.extend_from_slice(&first.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(EOCD_SIGNATURE);
+        zip.extend_from_slice(&[0u8; 4]);
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&[0u8; 2]);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"NAVX");
+        data.extend_from_slice(&[0u8; 36]);
+        data.extend(zip);
+        data
+    }
+
+    /// The zip reader parses the count of the zip64 record the locator
+    /// points at, which the trailer does not read. With every entry under one
+    /// name, `len()` after the parse stays at one, so the count of central
+    /// headers is what refuses the archive.
+    #[test]
+    fn a_zip64_record_the_trailer_does_not_read_is_counted_before_the_parse() {
+        let count = MAX_ARCHIVE_ENTRIES + 1;
+        let distinct = app_with_two_zip64_records(count, |i| format!("f{i}"));
+        assert_eq!(read_zip_trailer(&distinct).unwrap().entries, 1);
+        let parsed = ZipArchive::new(Cursor::new(&distinct[40..])).unwrap();
+        assert_eq!(parsed.len(), count, "the zip reader takes the first record");
+
+        let one_name = app_with_two_zip64_records(count, |_| "a".to_string());
+        assert!(matches!(
+            read_app_bytes(&one_name),
+            Err(AppReaderError::TooManyEntries(_))
+        ));
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&one_name).unwrap();
+        file.flush().unwrap();
+        for result in [
+            read_app_file(file.path()).map(|_| ()),
+            read_app_manifest_file(file.path()).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(AppReaderError::TooManyEntries(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// A zip64 package with entries under the limit still opens.
+    #[test]
+    fn a_zip64_package_under_the_entry_limit_is_not_refused() {
+        let data = app_with_two_zip64_records(3, |i| format!("f{i}"));
+        assert!(tail_may_be_zip64(&data));
+        assert!(reject_oversized_archive(&data, &mut Cursor::new(&data)).is_ok());
+    }
+
+    /// A signature split across two reads is counted once.
+    #[test]
+    fn central_headers_split_across_reads_are_counted() {
+        let mut data = vec![0u8; (1 << 16) - 2];
+        data.extend_from_slice(CENTRAL_DIRECTORY_SIGNATURE);
+        data.extend_from_slice(CENTRAL_DIRECTORY_SIGNATURE);
+        assert_eq!(
+            count_central_headers(&mut Cursor::new(&data), 10).unwrap(),
+            2
+        );
     }
 
     /// A package built from many source files carries one archive entry per

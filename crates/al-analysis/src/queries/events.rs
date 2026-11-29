@@ -90,22 +90,26 @@ fn clean_name(name: &str) -> String {
     al_syntax::clean_attr_arg(name)
 }
 
+/// Whether `haystack` contains `needle` ignoring ASCII case, without making a
+/// lowercase copy of `haystack`. `needle` must not be empty.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Every event subscriber in the workspace's files, by the (object, event)
 /// it handles in lower case, each with the name of its procedure. Files
 /// without the word `EventSubscriber` are not parsed.
 pub fn workspace_subscribers(
     workspace: &Workspace,
 ) -> std::collections::HashMap<(String, String), Vec<Location>> {
+    // The iterator holds a shard of the map, so the work runs after it.
     let candidates: Vec<std::path::PathBuf> = workspace
         .file_index
         .files
         .iter()
-        .filter(|entry| {
-            entry
-                .value()
-                .to_ascii_lowercase()
-                .contains("eventsubscriber")
-        })
         .map(|entry| entry.key().clone())
         .collect();
     let mut subscribers: std::collections::HashMap<(String, String), Vec<Location>> =
@@ -114,6 +118,9 @@ pub fn workspace_subscribers(
         let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
             continue;
         };
+        if !contains_ignore_ascii_case(&entry.0, "eventsubscriber") {
+            continue;
+        }
         let (text, tree) = (entry.0.as_str(), &entry.1);
         let Ok(uri) = Url::from_file_path(&path) else {
             continue;

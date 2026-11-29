@@ -13,7 +13,7 @@ real output (or inspect the screenshot), not just an exit code.
 | tree-sitter grammar or generator | Grammar crate/generator tests, fixture build, and `tree-sitter-al/tests/run_repo_tests.sh` |
 | `languages/al/*.scm`, `extension.toml`, language-server wiring, in-editor behavior | GUI e2e: `crates/al-test-harness/editor-e2e/drive.sh`, then **open the screenshot** |
 | Native `.app` emit / `alc` / live semantic bridge | env-gated harness tests with `AL_TOOL_PATH=…` (see below) |
-| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The DAP attach and live test run steps are reported as SKIP until the TestRunnerHub client exists, see `testing-01-live-bc-dev-tests-endpoint-invented.md` |
+| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The DAP attach and live test run steps are reported as SKIP until the TestRunnerHub client exists |
 | Generated artifacts (`languages/al`, grammar, themes) | `make repro-artifacts` (and `scripts/check-release-hygiene.sh`) |
 | Anything you intend to release | `make release-dryrun` |
 
@@ -266,8 +266,7 @@ to capture and sample.
    TestRunnerHub client as step 3, so the step reports SKIP with the testing-01
    reason. `AL_LIVE_BC_TRY_DAP=1` runs it.
 3. **live test run**: SKIP with the testing-01 reason, because running the
-   test needs a client for BC's SignalR TestRunnerHub, which is not built yet
-   (`testing-01-live-bc-dev-tests-endpoint-invented.md`).
+   test needs a client for BC's SignalR TestRunnerHub, which is not built yet.
 4. **snapshot debugging** (`snapshotdebugger/attach|status|finish`): start with
    `--break-on-next WebServiceClient` and a snappoint on the fixture API page,
    read the API to trigger it, finish, and run `snapshot show` on the zip.

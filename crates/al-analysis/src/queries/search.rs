@@ -75,9 +75,15 @@ pub fn workspace_search(
     // `object_infos`, not `object_info`: the singular map holds the first
     // declaration of each file, so the second and later objects of a
     // multi-object file were not findable by `workspace/symbol` at all.
-    for entry in workspace.file_index.object_infos.iter() {
-        let file_path = entry.key();
-        for info in entry.value() {
+    // The iterator holds a shard of the map, so the work runs after it.
+    let rows: Vec<_> = workspace
+        .file_index
+        .object_infos
+        .iter()
+        .map(|entry| (entry.key().clone(), entry.value().clone()))
+        .collect();
+    for (file_path, infos) in rows {
+        for info in &infos {
             let Some(rank) = match_rank(&info.name, &query_lower) else {
                 continue;
             };

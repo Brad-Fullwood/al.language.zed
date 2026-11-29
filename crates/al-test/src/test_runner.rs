@@ -4,8 +4,7 @@
 //! (`Initialize`, `RunTests`, then `TestStarted`/`TestCompleted` callbacks).
 //! This crate has no client for that hub yet. An earlier version of this
 //! module posted to a `tests/{codeunit}/run` route under `{base}/dev`, which BC answers
-//! with 404 like any unknown path. See
-//! `testing-01-live-bc-dev-tests-endpoint-invented.md` in the audit findings.
+//! with 404 like any unknown path.
 //!
 //! Standard route checked: the debugger's SignalR transport in `al-dap` is the
 //! piece to reuse when the hub client is written, and another change owns it.
