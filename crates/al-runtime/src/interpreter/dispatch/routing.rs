@@ -316,7 +316,8 @@ pub(crate) fn dispatch_call_scoped(
                         ctx.var_writebacks.push((0, value));
                         Eval::Normal(Value::Empty)
                     }
-                    Err(error) => eval_error(error),
+                    // `cleared` fails only on a type the runtime does not model.
+                    Err(error) => crate::interpreter::unsupported_error(error),
                 };
             }
             _ => {}
@@ -391,12 +392,7 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
                 .collect::<Result<_, _>>()?,
         ),
         Value::Null | Value::Empty => value.clone(),
-        other => {
-            return Err(format!(
-                "Clear: the local runtime does not clear a {} value",
-                other.type_name()
-            ))
-        }
+        other => return Err(format!("Clear of a {} value", other.type_name())),
     })
 }
 
@@ -501,6 +497,27 @@ mod tests {
     use crate::test_support::MockSource as Workspace;
 
     use crate::interpreter::dispatch::test_support::{ctx, error_of, ok};
+
+    /// Clear of a value the runtime does not model is a local gap, which
+    /// `asserterror` and try methods let through.
+    #[test]
+    fn clear_of_an_unmodelled_value_is_a_tagged_gap() {
+        let mut ctx = ctx();
+        let error = error_of(dispatch_call(
+            None,
+            "Clear",
+            vec![Value::ErrorInfo(Box::new(crate::interpreter::error_info(
+                "x",
+            )))],
+            &mut ctx,
+        ));
+        assert_eq!(
+            error.error_type.as_deref(),
+            Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED),
+            "{}",
+            error.message
+        );
+    }
 
     #[test]
     fn stub_routed_library_assert_are_equal() {

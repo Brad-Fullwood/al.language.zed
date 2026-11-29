@@ -933,12 +933,18 @@ fn run_record_method(
             // Single left-to-right pass (shared with StrSubstNo): substituted
             // text is never re-scanned, so a value containing `%1` stays
             // literal and `%10` cannot be corrupted by the `%1` replacement.
+            // A placeholder type the filter cannot render is a local gap,
+            // while a filter grown past the text limit is a plain error.
+            let mut gap = None;
             let expr = match crate::interpreter::dispatch::substitute_placeholders_with(
                 &raw,
                 values.len() - 1,
-                |n| render_filter_value(&values[n]),
+                |n| render_filter_value(&values[n]).inspect_err(|error| gap = Some(error.clone())),
             ) {
                 Ok(expr) => expr,
+                Err(error) if gap.is_some() => {
+                    return crate::interpreter::unsupported_error(format!("SetFilter: {error}"))
+                }
                 Err(error) => return eval_error(format!("SetFilter: {error}")),
             };
             match store.record.set_filter_in(view, f, &expr) {

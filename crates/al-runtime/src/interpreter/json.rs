@@ -192,7 +192,7 @@ impl JsonArena {
     /// container itself or a node that holds it (`JA.Add(JA)`): attaching
     /// either would make a cycle, which `WriteTo` and the next copy would
     /// follow until the stack overflowed.
-    fn child_for(&mut self, parent: usize, value: &Value) -> Result<usize, String> {
+    fn child_for(&mut self, parent: usize, value: &Value) -> Result<usize, JsonError> {
         let id = match value {
             Value::Json(JsonRef {
                 handle: Some(handle),
@@ -782,7 +782,7 @@ fn fresh_id() -> usize {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn scalar_of(value: &Value) -> Result<Scalar, String> {
+fn scalar_of(value: &Value) -> Result<Scalar, JsonError> {
     Ok(match value {
         Value::Null | Value::Empty => Scalar::Null,
         Value::Boolean(b) => Scalar::Bool(*b),
@@ -797,10 +797,10 @@ fn scalar_of(value: &Value) -> Result<Scalar, String> {
             Scalar::Text(crate::interpreter::dispatch::render_value_xml(value))
         }
         other => {
-            return Err(format!(
-                "a {} cannot be stored in JSON by the local runtime",
+            return Err(JsonError::Unsupported(format!(
+                "storing a {} in JSON",
                 other.type_name()
-            ))
+            )))
         }
     })
 }
@@ -969,7 +969,7 @@ fn default_for_getter(as_type: &str) -> Option<Value> {
 }
 
 /// `value.AsInteger()` and the typed getters: the scalar converted to `as`.
-fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, String> {
+fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
     let number = |scalar: &Scalar| match scalar {
         Scalar::Number(n) => Ok(*n),
         other => Err(format!("the JSON value {other:?} is not a number")),
@@ -979,7 +979,7 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, String> {
             Scalar::Text(t) => t.clone(),
             Scalar::Number(n) => n.normalize().to_string(),
             Scalar::Bool(b) => b.to_string(),
-            Scalar::Null => return Err("the JSON value is null".to_string()),
+            Scalar::Null => return Err("the JSON value is null".into()),
         }),
         "code" => match scalar_as(scalar, "text")? {
             Value::Text(text) => Value::Code(text.to_uppercase()),
@@ -991,7 +991,9 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, String> {
                 .trunc()
                 .to_i64()
                 .filter(|_| n.fract().is_zero())
-                .ok_or_else(|| format!("the JSON value {n} is not an Integer"))?;
+                .ok_or_else(|| {
+                    JsonError::Invalid(format!("the JSON value {n} is not an Integer"))
+                })?;
             if as_type == "integer" {
                 Value::Integer(whole)
             } else {
@@ -1001,9 +1003,13 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, String> {
         "decimal" => Value::Decimal(number(scalar)?),
         "boolean" => match scalar {
             Scalar::Bool(b) => Value::Boolean(*b),
-            other => return Err(format!("the JSON value {other:?} is not a Boolean")),
+            other => return Err(format!("the JSON value {other:?} is not a Boolean").into()),
         },
-        other => return Err(format!("unsupported JSON conversion to {other}")),
+        other => {
+            return Err(JsonError::Unsupported(format!(
+                "the JSON conversion to {other}"
+            )))
+        }
     })
 }
 
