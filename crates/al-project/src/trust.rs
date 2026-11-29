@@ -1423,6 +1423,8 @@ fn hashed_bytes_budget() -> u64 {
 /// Why a tree cannot be hashed.
 #[derive(Clone)]
 enum Unhashable {
+    /// The work that asked for the walk was cancelled. Its result is not used.
+    Cancelled,
     /// The walk of this directory passed `MAX_HASHED_ENTRIES`.
     TooManyEntries(PathBuf),
     /// This file, or the files of this directory together, hold more than
@@ -1442,6 +1444,7 @@ enum Unhashable {
 impl Unhashable {
     fn describe(&self, root: &Path) -> String {
         match self {
+            Unhashable::Cancelled => "the walk was cancelled".to_string(),
             Unhashable::TooManyEntries(directory) => format!(
                 "{} holds more than {MAX_HASHED_ENTRIES} entries",
                 shown_within(directory, root)
@@ -1713,6 +1716,9 @@ fn collect_files(
             continue;
         };
         for entry in entries.flatten() {
+            if crate::cancel::cancelled() {
+                return Err(Unhashable::Cancelled);
+            }
             inspected += 1;
             *decision_inspected += 1;
             if inspected > MAX_HASHED_ENTRIES {
@@ -2703,5 +2709,30 @@ mod check_transport_tests {
     fn check_transport_allows_loopback_http() {
         let target = BcTarget::from_debug("OnPrem", Some("http://localhost"), 7049);
         check_transport(&target, CredentialKind::Bearer).expect("loopback http is allowed");
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    /// A walk whose requester was cancelled stops before it reads the next
+    /// entry, so an aborted editor pass does not stat a whole probing tree.
+    #[test]
+    fn a_cancelled_walk_stops_before_the_next_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("Helper{index}.dll")), b"x").unwrap();
+        }
+        let flag = crate::cancel::CancelFlag::default();
+        flag.cancel();
+        let mut files = Vec::new();
+        let mut inspected = 0;
+        let result = crate::cancel::run_with(&flag, || {
+            collect_files(dir.path(), true, &mut files, &mut inspected)
+        });
+        assert!(matches!(result, Err(Unhashable::Cancelled)));
+        assert_eq!(inspected, 0);
+        assert!(files.is_empty());
     }
 }

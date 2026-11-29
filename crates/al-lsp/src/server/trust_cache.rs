@@ -86,7 +86,9 @@ impl TrustCache {
         let settings = al_project::trust::settings_stamp(root);
         let probing = self.probing_stamp(root);
         let fingerprint = al_project::trust::combine_fingerprint(settings, probing);
-        self.current.store(fingerprint, Ordering::Relaxed);
+        if !al_project::cancel::cancelled() {
+            self.current.store(fingerprint, Ordering::Relaxed);
+        }
         fingerprint
     }
 
@@ -103,6 +105,10 @@ impl TrustCache {
         }
         let stamp = al_project::trust::probing_stamp(root);
         self.probing_walks.fetch_add(1, Ordering::Relaxed);
+        // A cancelled walk stopped part way and its stamp is not kept.
+        if al_project::cancel::cancelled() {
+            return stamp;
+        }
         *lock(&self.probing) = Some(ProbingEntry {
             root: root.to_path_buf(),
             stamp,

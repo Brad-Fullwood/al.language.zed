@@ -7,6 +7,7 @@
 //! only place in the crate that imports `tower_lsp::lsp_types::*` (the
 //! transport-boundary coding rule).
 
+mod cancel;
 mod commands;
 mod completions;
 pub mod daemon;

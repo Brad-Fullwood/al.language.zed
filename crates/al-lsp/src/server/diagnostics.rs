@@ -215,7 +215,7 @@ async fn native_diagnostics_of(
     // editor sends right after an open.
     let workspace = Arc::clone(workspace);
     let uri = uri.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::server::cancel::spawn_blocking(move || {
         use al_analysis::queries::diagnostics as native;
         let root = project_root.as_deref();
         match pass {
@@ -837,7 +837,7 @@ async fn schedule_transaction_refresh(
     if let Some(old) = tasks.remove(uri) {
         old.abort();
     }
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
         tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
         if session.is_cancelled()
             || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
@@ -886,7 +886,7 @@ async fn schedule_transaction_refresh(
             native,
         )
         .await;
-    });
+    }));
     tasks.insert(uri.clone(), handle);
 }
 
@@ -1034,6 +1034,11 @@ async fn run_semantic_analysis(
         Err(error) => return Some(vec![semantic_pipeline_diagnostic(error)]),
     };
 
+    // An aborted pass makes no bridge call: the call would run to the end in
+    // the runtime for a result nobody reads.
+    if crate::server::cancel::is_cancelled() {
+        return None;
+    }
     let guard = match server.get_or_init_bridge().await {
         Some(g) => g,
         None => return None,

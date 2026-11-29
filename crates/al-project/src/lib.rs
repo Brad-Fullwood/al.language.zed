@@ -2,6 +2,7 @@
 //! shared project-level errors.
 
 pub mod analyzers;
+pub mod cancel;
 pub mod config;
 pub mod errors;
 pub mod project;

@@ -191,7 +191,7 @@ impl AlLsp {
 
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
-        let handle = tokio::spawn(async move {
+        let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
             tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
             if server.session.is_cancelled() {
                 return;
@@ -205,7 +205,7 @@ impl AlLsp {
                 return;
             };
             diagnostics::publish_diagnostics(&server, &uri, text, version).await;
-        });
+        }));
 
         guard.insert(uri_key, handle);
     }
@@ -851,7 +851,7 @@ impl SessionGate {
 
     /// [`SessionGate::read`] on a blocking thread.
     async fn read_off_runtime(root_uri: Option<Url>) -> Self {
-        tokio::task::spawn_blocking(move || Self::read(root_uri.as_ref()))
+        crate::server::cancel::spawn_blocking(move || Self::read(root_uri.as_ref()))
             .await
             .unwrap_or_else(|error| Self {
                 root: None,
@@ -965,16 +965,17 @@ impl AlServer {
         // The fingerprint runs on the blocking pool. A failed worker counts as
         // changed, so the trust evaluation below runs.
         let cache = Arc::clone(&self.trust_cache);
-        let unchanged =
-            match tokio::task::spawn_blocking(move || cache.gated() == cache.fingerprint(&root))
-                .await
-            {
-                Ok(unchanged) => unchanged,
-                Err(error) => {
-                    tracing::warn!(%error, "trust inputs check worker failed");
-                    false
-                }
-            };
+        let unchanged = match crate::server::cancel::spawn_blocking(move || {
+            cache.gated() == cache.fingerprint(&root)
+        })
+        .await
+        {
+            Ok(unchanged) => unchanged,
+            Err(error) => {
+                tracing::warn!(%error, "trust inputs check worker failed");
+                false
+            }
+        };
         if unchanged {
             return;
         }
@@ -1028,7 +1029,7 @@ impl AlServer {
         if let Some(result) = self.trust_cache.analyzers(&key) {
             return result;
         }
-        let resolved = tokio::task::spawn_blocking(move || {
+        let resolved = crate::server::cancel::spawn_blocking(move || {
             diagnostics::resolve_semantic_analyzer_entries_reporting(
                 &configured,
                 &project_root,

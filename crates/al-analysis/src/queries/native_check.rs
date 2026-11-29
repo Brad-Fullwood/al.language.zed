@@ -225,6 +225,7 @@ fn collect_objects(sources: &[crate::workspace_sources::WorkspaceSource]) -> Vec
     // the wrong object.
     sources
         .iter()
+        .take_while(|_| !al_project::cancel::cancelled())
         .flat_map(|source| {
             let bytes = source.text.as_bytes();
             source
