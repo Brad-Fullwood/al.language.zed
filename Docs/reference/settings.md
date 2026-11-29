@@ -132,9 +132,11 @@ BC credentials (secrets, prefer OAuth/keyring): `BC_CLIENT_ID`, canonical `BC_AC
 (`BC_TOKEN` is a compatibility alias), and `BC_USERNAME`/`BC_PASSWORD`. When both bearer-token
 variables are set they must match. A blank, non-UTF-8, or conflicting override is rejected before
 network access. A token whose `tid` claim names another tenant than the request's tenant GUID is
-refused before network access too, with both tenant ids in the message. The claim is read without
-a signature check. A token that is not a JWT, or a tenant given as `common` or a domain name, is
-sent unchecked. The editor debug adapter applies the same check.
+refused before network access too, with both tenant ids in the message. The check covers a token
+from these variables and a token the CLI or an MCP client sends with a `debug` or `snapshot`
+request. The claim is read without a signature check. A token that is not a JWT, or a tenant given
+as `common` or a domain name, is sent unchecked. The editor debug adapter applies the same check. A
+token from the sign-in cache is stored per tenant and used only for the tenant it was stored for.
 
 ## Recommended settings prompt
 

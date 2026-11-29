@@ -212,6 +212,24 @@ async fn production_is_refused_unless_allowed() {
     assert!(!env.store.exists());
 }
 
+/// A request token for another tenant is refused before any request, as a
+/// token from the environment is.
+#[tokio::test]
+async fn start_refuses_a_request_token_for_another_tenant() {
+    let env = env_with("Sandbox").await;
+    let other_tenant = "99999999-8888-4777-8666-555555555555";
+    let mut params = start_params();
+    params["accessToken"] = json!(al_bc::http_auth::test_jwt(&json!({ "tid": other_tenant })));
+    let (code, message) = err(&env, params).await;
+    assert_eq!(code, error_codes::INVALID_PARAMS);
+    assert!(
+        message.contains(other_tenant) && message.contains(CDX_TENANT),
+        "{message}"
+    );
+    assert!(requests(&env).await.is_empty());
+    assert!(!env.store.exists());
+}
+
 #[tokio::test]
 async fn status_reports_seconds_since_started_and_the_eight_minute_warning() {
     let env = env().await;

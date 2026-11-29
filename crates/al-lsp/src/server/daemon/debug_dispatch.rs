@@ -374,6 +374,12 @@ pub(super) async fn acquire_bc_token(
             config.tenant_purpose.as_deref(),
         )
         .map_err(|refusal| (error_codes::INVALID_PARAMS, refusal.0))?;
+        // A token the request carries gets the tenant check a token from the
+        // environment gets in access_token_for_tenant.
+        if !supplied.is_empty() {
+            al_bc::http_auth::check_token_tenant(supplied, &config.tenant)
+                .map_err(|error| (error_codes::INVALID_PARAMS, error.to_string()))?;
+        }
     }
     let spends_cached_credential = supplied.is_empty() && debug_uses_oauth(config);
     if spends_cached_credential || config.accept_invalid_certs {
@@ -1600,6 +1606,35 @@ mod acquire_bc_token_tests {
         .await
         .expect("a fixed Microsoft endpoint is always authorised");
         assert_eq!(token, "caller-token");
+    }
+
+    /// A token the request carries gets the tenant check a token from the
+    /// environment gets, before anything is sent.
+    #[tokio::test]
+    async fn a_supplied_token_for_another_tenant_is_refused() {
+        let (_dir, workspace) = untrusted_project();
+        let tenant = al_bc::tenant_guard::install_test_registry().to_string();
+        let other_tenant = "99999999-8888-4777-8666-555555555555";
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".to_string(),
+            environment_name: Some("SANDBOX".to_string()),
+            tenant: tenant.clone(),
+            ..BcDebugConfig::default()
+        };
+        let token = al_bc::http_auth::test_jwt(&serde_json::json!({ "tid": other_tenant }));
+        let (code, message) = acquire_bc_token(
+            &workspace,
+            &config,
+            &token,
+            al_project::trust::TargetSource::Repository,
+        )
+        .await
+        .expect_err("a token for another tenant is refused");
+        assert_eq!(code, al_protocol::jsonrpc::error_codes::INVALID_PARAMS);
+        assert!(
+            message.contains(other_tenant) && message.contains(&tenant),
+            "{message}"
+        );
     }
 
     fn request_credentials() -> al_bc::http_auth::Credentials {

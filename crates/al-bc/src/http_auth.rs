@@ -10,7 +10,7 @@ pub enum AccessTokenEnvError {
     #[error("BC_ACCESS_TOKEN and BC_TOKEN are both set to different values")]
     Conflict,
     #[error(
-        "the access token from BC_ACCESS_TOKEN or BC_TOKEN is for tenant {token_tenant}, but this request is for tenant {requested_tenant}. No request was sent"
+        "the access token is for tenant {token_tenant}, but this request is for tenant {requested_tenant}. No request was sent"
     )]
     TenantMismatch {
         token_tenant: String,
