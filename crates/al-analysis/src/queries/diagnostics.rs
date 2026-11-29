@@ -186,15 +186,21 @@ pub fn workspace_syntax_diagnostics_at_root(
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
-    let sources = crate::workspace_sources::coherent_snapshot(workspace)
+    let files = crate::workspace_sources::coherent_entries(workspace)
         .map_err(super::WorkspaceQueryError::from)?;
-    super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, sources.len());
-    let mut results: Vec<_> = sources
+    // A file's parse errors and lint findings read its text and tree alone,
+    // which the per file key holds. They are kept with every lint rule on,
+    // and the configuration picks the rules on each read.
+    let cache = native_pass_cache(workspace);
+    let found = super::pass_rows::per_file(&cache.syntax, (), &files, |file| {
+        super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, 1);
+        Ok::<_, std::convert::Infallible>(all_diagnostics_from_tree(&file.entry.1, &file.entry.0))
+    })
+    .unwrap_or_else(|never| match never {});
+    let mut results: Vec<_> = files
         .into_iter()
-        .map(|source| {
-            let diags = collect_diagnostics_from_tree(&source.tree, &source.text, config);
-            (source.path, diags)
-        })
+        .zip(found)
+        .map(|(file, diagnostics)| (file.path, enabled_diagnostics(&diagnostics, config)))
         .collect();
 
     let mut native_by_file: std::collections::HashMap<std::path::PathBuf, Vec<SyntaxDiagnostic>> =
@@ -439,6 +445,9 @@ pub(super) struct NativePassCache {
     pub(super) work: super::pass_rows::WorkCounts,
     /// The transaction effects of each workspace file. See
     /// `compute_transaction_lints`.
+    /// The parse errors and lint findings of each file, every rule on. See
+    /// [`workspace_syntax_diagnostics_at_root`].
+    pub(super) syntax: std::sync::Mutex<super::pass_rows::PerFile<(), Vec<SyntaxDiagnostic>>>,
     pub(super) effects: std::sync::Mutex<
         super::pass_rows::PerFile<
             super::pass_rows::Same<al_insight::graph::InsightGraph>,
@@ -1113,6 +1122,24 @@ fn collect_diagnostics_from_tree(
     text: &str,
     config: &AlConfig,
 ) -> Vec<SyntaxDiagnostic> {
+    enabled_diagnostics(&all_diagnostics_from_tree(tree, text), config)
+}
+
+/// The findings of `diagnostics` whose rule `config` enables: every parse
+/// error, and the lint findings of the enabled rules, in order.
+fn enabled_diagnostics(
+    diagnostics: &[SyntaxDiagnostic],
+    config: &AlConfig,
+) -> Vec<SyntaxDiagnostic> {
+    diagnostics
+        .iter()
+        .filter(|found| found.source != "al-lint" || config.is_lint_rule_enabled(&found.code))
+        .cloned()
+        .collect()
+}
+
+/// [`collect_diagnostics_from_tree`] with every lint rule enabled.
+fn all_diagnostics_from_tree(tree: &tree_sitter::Tree, text: &str) -> Vec<SyntaxDiagnostic> {
     let mut diags = Vec::new();
 
     let lines = al_syntax::SourceLines::new(text.as_bytes());
@@ -1129,9 +1156,6 @@ fn collect_diagnostics_from_tree(
     }
 
     for lint in al_syntax::lint(tree, text) {
-        if !config.is_lint_rule_enabled(&lint.code) {
-            continue;
-        }
         let severity = match lint.severity {
             al_syntax::LintSeverity::Error => SyntaxDiagnosticSeverity::Error,
             al_syntax::LintSeverity::Warning => SyntaxDiagnosticSeverity::Warning,

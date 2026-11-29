@@ -209,6 +209,41 @@ pub(crate) fn coherent_snapshot(
     Ok(sources)
 }
 
+/// [`coherent_snapshot`] as the parse entries the file index holds, one per
+/// indexed file, in path order, without copying a text or a tree. Each entry
+/// is a file's text and tree as one value.
+pub(crate) fn coherent_entries(
+    workspace: &Workspace,
+) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
+    let revision = workspace.generation_revision();
+    let mut paths = workspace
+        .file_index
+        .files
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    paths.dedup();
+
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let entry = workspace
+            .file_index
+            .cached_parse_entry(&path)
+            .ok_or_else(|| WorkspaceSourceError::MissingCachedParse { path: path.clone() })?;
+        entries.push(al_workspace::IndexedFile {
+            path,
+            entry,
+            objects: Vec::new(),
+        });
+    }
+
+    if workspace.generation_revision() != revision {
+        return Err(WorkspaceSourceError::GenerationChanged);
+    }
+    Ok(entries)
+}
+
 fn validate_object_source(
     source: CoherentWorkspaceSource,
 ) -> Result<WorkspaceSource, WorkspaceSourceError> {

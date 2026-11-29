@@ -580,6 +580,7 @@ fn typing_cost(after: &str) -> (PassWork, PassWork) {
 fn assert_reads_at_most_two(case: &str, paused: PassWork) {
     assert!(paused.call_sites <= 2, "{case}: call sites of {paused:?}");
     assert!(paused.effects <= 2, "{case}: effects of {paused:?}");
+    assert!(paused.syntax <= 2, "{case}: syntax of {paused:?}");
 }
 
 /// A 60 character statement typed into a body, then a pause, reads the
@@ -659,4 +660,39 @@ fn a_declaration_edit_reuses_the_kept_build_only_when_the_declarations_match() {
     pause(&ws, "Helper");
     assert_eq!(reused(), start, "a package load after the edit");
     assert_eq!(results(&ws), fresh_results(&base_files()));
+}
+
+/// The kept syntax findings follow the lint rules of each request: a rule
+/// turned off drops its findings, and turned on again brings them back.
+#[test]
+fn the_kept_syntax_findings_follow_the_lint_rules_of_each_request() {
+    let (ws, _package) = workspace_of(&base_files());
+    let lint_codes = |config: &AlConfig| -> Vec<String> {
+        let mut codes: Vec<String> = workspace_syntax_diagnostics_at_root(&ws, config, None)
+            .unwrap()
+            .into_iter()
+            .flat_map(|(_, found)| found)
+            .filter(|found| found.source == "al-lint")
+            .map(|found| found.code)
+            .collect();
+        codes.sort();
+        codes
+    };
+    let all = lint_codes(&AlConfig::default());
+    let off = all
+        .first()
+        .expect("the base files have a lint finding")
+        .clone();
+    let mut config = AlConfig::default();
+    config.native_lint_rules.insert(off.clone(), false);
+    let fewer = lint_codes(&config);
+    assert!(!fewer.contains(&off), "{off} still reported");
+    assert_eq!(
+        fewer,
+        all.iter()
+            .filter(|code| **code != off)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(lint_codes(&AlConfig::default()), all);
 }
