@@ -65,7 +65,8 @@ repository is committed and pushed before the superproject pointer moves.
 
 ## Continuation after usage limits
 
-The interactive session paces itself with `/loop`. `scripts/campaign/watchdog.sh` runs as a
+The interactive session paced itself with `/loop`. `scripts/campaign/watchdog.sh` (removed from
+the tree after the campaign closed, it is in git history) ran as a
 systemd user timer. When `.campaign/heartbeat` is older than 30 minutes it starts a headless
 `claude -p` session with the resume prompt, first on Fable, then on Opus if Fable is
 limited. A `PostToolUse` hook touches the heartbeat on every tool call, so a stale heartbeat

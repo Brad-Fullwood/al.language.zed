@@ -5,7 +5,7 @@
 natively. Tests that need platform behavior are classified `liveBc` and reported as skipped.
 
 A native AL interpreter runs a supported subset of AL test codeunits with no .NET runtime and no
-live Business Central server. Tests that need platform semantics are routed to `liveBc`. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet (see testing-01-live-bc-dev-tests-endpoint-invented.md).
+live Business Central server. Tests that need platform semantics are routed to `liveBc`. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet.
 
 ## Pipeline
 
@@ -20,8 +20,7 @@ discover [Test] tests ──► router classifies each test ──► backend ex
 - **LiveBc** classifies HTTP/UI/report/session/transaction/package-table and other platform tests. They are reported as
   skipped with the message `Skipped: runs on live BC, which needs the TestRunnerHub client (not implemented yet, see
   Docs/features/native-test-runtime.md)`. Skipped tests do not fail a run. BC runs tests through the SignalR hub
-  `{base}/dev/TestRunnerHub`, and this project has no client for it yet
-  (`testing-01-live-bc-dev-tests-endpoint-invented.md`). An earlier version called a `tests/{codeunit}/run` route under `/dev` that BC does not have.
+  `{base}/dev/TestRunnerHub`, and this project has no client for it yet. An earlier version called a `tests/{codeunit}/run` route under `/dev` that BC does not have.
 - **Snapshot** is meant to record breakpoint-sampled state from a live BC test run. The capture and replay steps that
   start the test run need the same missing TestRunnerHub client and return a "not implemented" error. Replay resolves
   the recorded indexed test method. Validation and file-to-file diff remain
@@ -384,5 +383,5 @@ remain in local runs are listed in [current limitations](../current-limitations.
 
 `make live-bc-contracts` checks publish and the DAP control loop against a tenant and environment you supply.
 Its test-run and snapshot steps cannot pass until the TestRunnerHub client exists, because they start the test through
-the client that is not built (`testing-01-live-bc-dev-tests-endpoint-invented.md`). Its harness test is marked ignored, so a plain `cargo test` run does not
+the client that is not built. Its harness test is marked ignored, so a plain `cargo test` run does not
 count it as a pass.

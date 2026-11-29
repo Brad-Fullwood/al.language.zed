@@ -1,8 +1,7 @@
 //! Live BC backend: classified, reported as skipped, not run.
 //!
 //! BC runs tests through the SignalR hub `{base}/dev/TestRunnerHub`, and this
-//! crate has no client for it yet (see [`crate::test_runner`] and the finding
-//! `testing-01-live-bc-dev-tests-endpoint-invented.md`). `LiveBcMode` keeps the
+//! crate has no client for it yet (see [`crate::test_runner`]). `LiveBcMode` keeps the
 //! `liveBc` routing path alive and reports every test routed to it as skipped
 //! with [`LIVE_BC_SKIP_MESSAGE`], so a run that mixes local and live tests still
 //! runs the local ones and does not fail on the live ones. It makes no network

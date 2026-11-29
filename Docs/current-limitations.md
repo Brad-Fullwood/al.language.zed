@@ -52,7 +52,7 @@ live in [ROADMAP.md](../ROADMAP.md).
   triggers and procedures, and workspace event subscribers. Transactions,
   permissions, locking, `RecordRef`/`FieldRef`, package-only table schemas, manual
   event subscriptions, UI, HTTP, reports, sessions, and other platform behavior
-  route to `liveBc`, where they are reported as skipped. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet (see testing-01-live-bc-dev-tests-endpoint-invented.md).
+  route to `liveBc`, where they are reported as skipped. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet.
 - Routing remains conservative, but production classification now walks resolved syntax bodies
   across the transitive call/event graph and includes lifecycle, configured handlers, and
   codeunit-shared state. The enforced runtime capability boundary still prevents a missed record
