@@ -359,10 +359,13 @@ where
                     None
                 };
                 let session_arc = Arc::new(debug_session);
-                self.replace_session(session_arc.clone()).await;
+                let stop_problem = self.replace_session(session_arc.clone()).await;
 
                 self.spawn_event_forwarder();
 
+                if let Some(problem) = stop_problem {
+                    self.emit_output(out, "console", &problem).await?;
+                }
                 self.emit_output(out, "console", "Debug session started.\r\n")
                     .await?;
 
@@ -519,14 +522,36 @@ where
     }
 
     /// Stores a new session. A session already in the slot is stopped first,
-    /// waiting at most [`EXIT_STOP_TIMEOUT`].
-    async fn replace_session(&self, new: Arc<BcDebugSession>) {
-        let old = self.session.lock().await.replace(new);
-        if let Some(old) = old {
-            match tokio::time::timeout(EXIT_STOP_TIMEOUT, old.stop_debugging()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => debug!(%error, "StopDebugging of the replaced session failed"),
-                Err(_) => debug!("StopDebugging of the replaced session did not answer in time"),
+    /// waiting at most [`EXIT_STOP_TIMEOUT`]. Its breakpoint ids belong to
+    /// the old session, so they are dropped, and the requests armed in it
+    /// wait in the pending map for the new session, unless the client sent a
+    /// newer request for that source. Returns the text to show the user when
+    /// the old session did not stop.
+    async fn replace_session(&self, new: Arc<BcDebugSession>) -> Option<String> {
+        let old = self.session.lock().await.replace(new)?;
+        self.breakpoints.lock().await.clear();
+        let known = std::mem::take(&mut *self.known_breakpoints.lock().await);
+        {
+            let mut pending = self.pending_breakpoints.lock().await;
+            for (path, requests) in known {
+                pending.entry(path).or_insert(requests);
+            }
+        }
+        match tokio::time::timeout(EXIT_STOP_TIMEOUT, old.stop_debugging()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                debug!(%error, "StopDebugging of the replaced session failed");
+                Some(
+                    "The previous debug session did not stop. Business Central can still hold it and its breakpoints.\r\n"
+                        .to_string(),
+                )
+            }
+            Err(_) => {
+                debug!("StopDebugging of the replaced session did not answer in time");
+                Some(
+                    "The previous debug session did not answer the stop request. Business Central can still hold it and its breakpoints.\r\n"
+                        .to_string(),
+                )
             }
         }
     }
@@ -585,7 +610,7 @@ mod tests {
     use crate::dap::framing::read_dap_body;
 
     use super::super::test_support::*;
-    use super::super::VariableHandleStore;
+    use super::super::{PendingSource, VariableHandleStore};
 
     #[tokio::test]
     async fn initialize_reports_capabilities_and_initialized_event() {
@@ -734,6 +759,164 @@ mod tests {
         ));
     }
 
+    /// Frames a handler wrote into `client`, read back from `server`.
+    async fn frames_written(
+        client: tokio::io::DuplexStream,
+        server: tokio::io::DuplexStream,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::AsyncWriteExt;
+        let mut client = client;
+        client.shutdown().await.unwrap();
+        drop(client);
+        let mut reader = tokio::io::BufReader::new(server);
+        let mut frames = Vec::new();
+        while let Ok(body) = read_dap_body(&mut reader).await {
+            frames.push(serde_json::from_slice(&body).expect("DAP JSON"));
+        }
+        frames
+    }
+
+    /// The breakpoints armed in a session are armed again in the session
+    /// that replaces it, and the events carry the ids the client holds. The
+    /// old session's breakpoint id is not sent to the new one.
+    #[tokio::test]
+    async fn a_new_session_arms_the_breakpoints_of_the_session_it_replaces() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        use crate::dap::bc_debug::test_fixtures::breakpoint_definition;
+        let mut state = test_state();
+        state.resolve_object = resolve_foo_al;
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_ok("AddBreakpoint", breakpoint_definition(501));
+        first_fake.reply_ok("StopDebugging", serde_json::Value::Null);
+        *state.session.lock().await = Some(Arc::new(first));
+        let (_, frames) = run_request_on(
+            &state,
+            "setBreakpoints",
+            serde_json::json!({
+                "source": {"path": "/proj/src/Foo.al"},
+                "breakpoints": [{"line": 10}, {"line": 20}],
+            }),
+        )
+        .await;
+        let rows = frames[0]["body"]["breakpoints"].as_array().unwrap().clone();
+        let row_ids: Vec<u64> = rows.iter().map(|b| b["id"].as_u64().unwrap()).collect();
+        // The second row was refused by the first session but still has an id.
+        assert_eq!(rows[1]["verified"], false, "{rows:?}");
+
+        let (second, second_fake) = FakeBc::start("conn-2");
+        second_fake.reply_ok("AddBreakpoint", breakpoint_definition(777));
+        second_fake.reply_ok("AddBreakpoint", breakpoint_definition(778));
+        let second = Arc::new(second);
+        assert_eq!(state.replace_session(second.clone()).await, None);
+        assert!(state.breakpoints.lock().await.is_empty());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        state
+            .apply_pending_breakpoints(&second, &mut client)
+            .await
+            .unwrap();
+        let events = frames_written(client, server).await;
+        let ids: Vec<u64> = events
+            .iter()
+            .map(|e| e["body"]["breakpoint"]["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, row_ids, "{events:?}");
+        assert!(events
+            .iter()
+            .all(|e| e["body"]["breakpoint"]["verified"] == true));
+        let targets: Vec<String> = second_fake
+            .sent_frames()
+            .iter()
+            .filter_map(|f| f["target"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            targets.iter().filter(|t| *t == "AddBreakpoint").count(),
+            2,
+            "{targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t == "RemoveBreakpoint"),
+            "{targets:?}"
+        );
+        assert_eq!(
+            state
+                .breakpoints
+                .lock()
+                .await
+                .get("/proj/src/Foo.al")
+                .cloned(),
+            Some(vec![777, 778])
+        );
+    }
+
+    /// A request the client sent while the new session was starting is newer
+    /// than the one armed in the old session, so it is the one kept.
+    #[tokio::test]
+    async fn a_newer_pending_request_wins_over_the_old_session_request() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        use crate::dap::bc_debug::test_fixtures::breakpoint_definition;
+        let mut state = test_state();
+        state.resolve_object = resolve_foo_al;
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_ok("AddBreakpoint", breakpoint_definition(501));
+        first_fake.reply_ok("StopDebugging", serde_json::Value::Null);
+        *state.session.lock().await = Some(Arc::new(first));
+        run_request_on(
+            &state,
+            "setBreakpoints",
+            serde_json::json!({"source": {"path": "/proj/src/Foo.al"}, "breakpoints": [{"line": 10}]}),
+        )
+        .await;
+        state.pending_breakpoints.lock().await.insert(
+            "/proj/src/Foo.al".to_string(),
+            PendingSource {
+                requests: vec![(30, String::new())],
+                ids: vec![9],
+            },
+        );
+        let (second, _second_fake) = FakeBc::start("conn-2");
+        state.replace_session(Arc::new(second)).await;
+        let pending = state.pending_breakpoints.lock().await;
+        assert_eq!(
+            pending.get("/proj/src/Foo.al").map(|p| p.to_vec()),
+            Some(vec![(30, String::new())])
+        );
+    }
+
+    /// A stop the old session refuses or does not answer is told to the
+    /// user, as that session can still hold breakpoints in BC.
+    #[tokio::test]
+    async fn a_failed_stop_of_the_replaced_session_is_reported() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        let state = test_state();
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_err("StopDebugging", "refused");
+        *state.session.lock().await = Some(Arc::new(first));
+        let (second, _) = FakeBc::start("conn-2");
+        let refused = state.replace_session(Arc::new(second)).await;
+        assert!(
+            refused
+                .as_deref()
+                .unwrap_or_default()
+                .contains("did not stop"),
+            "{refused:?}"
+        );
+
+        let (silent_old, silent_fake) = FakeBc::start("conn-3");
+        silent_fake.reply_never("StopDebugging");
+        *state.session.lock().await = Some(Arc::new(silent_old));
+        let (fourth, _) = FakeBc::start("conn-4");
+        let silent = state.replace_session(Arc::new(fourth)).await;
+        assert!(
+            silent
+                .as_deref()
+                .unwrap_or_default()
+                .contains("did not answer"),
+            "{silent:?}"
+        );
+    }
+
     #[tokio::test]
     async fn configuration_done_makes_one_call_and_acks() {
         let state = test_state();
@@ -854,6 +1037,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),
@@ -953,6 +1137,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),
