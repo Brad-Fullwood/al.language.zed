@@ -528,8 +528,9 @@ async fn patch_outgoing(
         Ok(v) => v,
         Err(e) => {
             tracing::debug!(
-                "patch_outgoing: cannot parse DAP body (len={} bytes), passing through raw: {e}",
-                body.len()
+                "patch_outgoing: cannot parse DAP body (len={} bytes), passing through raw: {}",
+                body.len(),
+                al_dap::dap::json_error_position(&e)
             );
             return body.to_vec();
         }
@@ -604,7 +605,7 @@ fn patch_launch_args(args: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(val) = args.get("breakOnError").cloned() {
         if let Some(s) = val.as_str() {
             let patched = !s.eq_ignore_ascii_case("none");
-            debug!("Patched breakOnError: {s:?} → {patched}");
+            debug!("Patched breakOnError to {patched}");
             args.insert("breakOnError".to_string(), serde_json::Value::Bool(patched));
         }
     }
@@ -612,7 +613,7 @@ fn patch_launch_args(args: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(val) = args.get("breakOnRecordWrite").cloned() {
         if let Some(s) = val.as_str() {
             let patched = !s.eq_ignore_ascii_case("none");
-            debug!("Patched breakOnRecordWrite: {s:?} → {patched}");
+            debug!("Patched breakOnRecordWrite to {patched}");
             args.insert(
                 "breakOnRecordWrite".to_string(),
                 serde_json::Value::Bool(patched),

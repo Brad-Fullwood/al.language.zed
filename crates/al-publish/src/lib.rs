@@ -230,7 +230,15 @@ fn record_upload(
     let (success, message) = match result {
         Ok(()) => (true, "BC accepted the package".to_string()),
         Err(e) => {
-            warn!(error = %e, "Extension upload failed");
+            // The server variants hold BC's answer body, which stays out of the
+            // log. The user gets it in the step message.
+            match &e {
+                al_bc::bc_client::BcClientError::AuthenticationFailed { status, .. }
+                | al_bc::bc_client::BcClientError::ServerError { status, .. } => {
+                    warn!(status, "Extension upload failed");
+                }
+                other => warn!(error = %other, "Extension upload failed"),
+            }
             (false, e.to_string())
         }
     };

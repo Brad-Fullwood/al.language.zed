@@ -103,7 +103,7 @@ fn read_cached_token(path: &PathBuf, tenant: &str, migrate: bool) -> Option<Cach
         match serde_json::from_str::<CachedToken>(&json) {
             Ok(tok) => return Some(tok),
             Err(e) => {
-                tracing::warn!(tenant, error = %e, "OAuth keyring token corrupt — ignoring");
+                tracing::warn!(tenant, error = %super::json_error_position(&e), "OAuth keyring token corrupt — ignoring");
             }
         }
     }
@@ -137,7 +137,7 @@ fn read_cached_token(path: &PathBuf, tenant: &str, migrate: bool) -> Option<Cach
         Err(e) => {
             tracing::warn!(
                 path = %path.display(),
-                error = %e,
+                error = %super::json_error_position(&e),
                 "OAuth token cache: JSON deserialize failed — re-authentication will be required"
             );
             return None;
