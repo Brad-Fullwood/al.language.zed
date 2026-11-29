@@ -4,7 +4,9 @@ Settings for the AL extension and `al-lsp`.
 [`examples/zed-settings.jsonc`](../../examples/zed-settings.jsonc) is a template to copy.
 
 Settings live under `lsp.al-lsp.settings` in Zed's `settings.json` (or `.zed/settings.json`). Keys may
-be flat, dotted (`"al.enableCodeAnalysis"`, recommended), or nested under an `"al"` object. The
+be flat, dotted (`"al.enableCodeAnalysis"`, recommended), or nested under an `"al"` object. When
+one key is set in several shapes, the flat key wins, then the dotted key, then the nested `<key>`,
+then the nested `al.<key>`, whatever their order in the file. The
 machine-readable schema is [`schemas/settings.json`](../../schemas/settings.json), and a repository
 test checks that it lists the keys the server reads.
 
@@ -90,7 +92,8 @@ setting for it.
 | `al.useOfficialDap` | boolean | `false` | ✅ use Microsoft `EditorServices.Host` (extension-side toggle) |
 
 > `al.useOfficialLsp` / `al.useOfficialDap` are extension-side launch toggles (resolved in
-> `src/settings.rs`), stripped before settings are forwarded to the server.
+> `src/settings.rs`), stripped before settings are forwarded to the server. They are read from
+> `lsp.al-lsp.settings` only. Written in `initialization_options` they have no effect.
 
 ## Environment variables
 

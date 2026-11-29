@@ -159,6 +159,34 @@ fn resolve_server_args_honors_use_official_lsp_in_all_shapes() {
         crate::settings::resolve_server_args(Some(&off)),
         vec!["--stdio".to_string()]
     );
+    // Precedence when the shapes disagree, whatever the order in the file:
+    // nested `al.<key>` < nested `<key>` < top `al.<key>` < top `<key>`.
+    for (shape, want) in [
+        (
+            serde_json::json!({"useOfficialLsp": false, "al.useOfficialLsp": true,
+                "al": {"useOfficialLsp": true, "al.useOfficialLsp": true}}),
+            "--stdio",
+        ),
+        (
+            serde_json::json!({"useOfficialLsp": true, "al.useOfficialLsp": false,
+                "al": {"useOfficialLsp": false, "al.useOfficialLsp": false}}),
+            "--official-lsp",
+        ),
+        (
+            serde_json::json!({"al.useOfficialLsp": false, "al": {"useOfficialLsp": true}}),
+            "--stdio",
+        ),
+        (
+            serde_json::json!({"al": {"useOfficialLsp": false, "al.useOfficialLsp": true}}),
+            "--stdio",
+        ),
+    ] {
+        assert_eq!(
+            crate::settings::resolve_server_args(Some(&shape)),
+            vec![want.to_string()],
+            "shape: {shape}"
+        );
+    }
 }
 
 /// The decision the extension hands Zed, not the helper that informs it.
@@ -248,6 +276,34 @@ fn resolve_dap_backend_flag_honors_use_official_dap_in_all_shapes() {
         crate::settings::resolve_dap_backend_flag(Some(&off)),
         "--dap"
     );
+    // Precedence when the shapes disagree, whatever the order in the file:
+    // nested `al.<key>` < nested `<key>` < top `al.<key>` < top `<key>`.
+    for (shape, want) in [
+        (
+            serde_json::json!({"useOfficialDap": false, "al.useOfficialDap": true,
+                "al": {"useOfficialDap": true, "al.useOfficialDap": true}}),
+            "--dap",
+        ),
+        (
+            serde_json::json!({"useOfficialDap": true, "al.useOfficialDap": false,
+                "al": {"useOfficialDap": false, "al.useOfficialDap": false}}),
+            "--dap-legacy",
+        ),
+        (
+            serde_json::json!({"al.useOfficialDap": false, "al": {"useOfficialDap": true}}),
+            "--dap",
+        ),
+        (
+            serde_json::json!({"al": {"useOfficialDap": false, "al.useOfficialDap": true}}),
+            "--dap",
+        ),
+    ] {
+        assert_eq!(
+            crate::settings::resolve_dap_backend_flag(Some(&shape)),
+            want,
+            "shape: {shape}"
+        );
+    }
 }
 
 #[test]

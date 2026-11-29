@@ -463,7 +463,7 @@ Release-critical invariants:
 
 Install from source. The extension is not listed in Zed's extension gallery yet.
 
-Install Rust with rustup first, on every platform: Zed builds the extension from the clone. On Linux and macOS, `make install` also needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the .NET 8 SDK.
+Install Rust with rustup first, on every platform: Zed builds the extension from the clone. On Linux and macOS, `make install` also needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the .NET 8 SDK. `git`, GNU `make` and a C compiler and linker (gcc or clang on Linux, the Xcode Command Line Tools on macOS) are needed too. On Windows, rustup's default MSVC toolchain needs the Visual Studio C++ Build Tools, which rustup's installer offers.
 
 1. Run `git clone --recurse-submodules https://github.com/Brad-Fullwood/al.language.zed`.
 2. In the clone, run `make install`. It copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
@@ -531,7 +531,7 @@ Common AL settings:
 ```
 
 `al.useOfficialLsp` replaces `al-lsp` with altool's `launchlspserver` (altool v17 or later). It is not the server VS Code runs. It gives hover, go to definition, references, rename, formatting and completion, and no diagnostics, code actions, code lens or inlay hints. By default the extension runs
-this project's native `al-lsp`. Set `AL_DOTNET_PATH` to select a specific executable
+this project's native `al-lsp`. The extension reads `al.useOfficialLsp` and `al.useOfficialDap` from `lsp.al-lsp.settings` only, and when one is set in several shapes the flat key wins (see [Settings Reference](Docs/reference/settings.md)). Set `AL_DOTNET_PATH` to select a specific executable
 for Microsoft .NET-hosted AL tools. Otherwise the toolchain resolves `dotnet` from `PATH`.
 
 The [settings reference](Docs/reference/settings.md) lists each setting with its type, default, and
@@ -583,7 +583,9 @@ the required grammar-first publishing workflow.
 
 Prerequisites:
 
-- Rust stable.
+- Rust stable, with a C compiler and linker (gcc or clang on Linux, the Xcode Command Line Tools on
+  macOS, the Visual Studio C++ Build Tools on Windows).
+- `git` and GNU `make`.
 - `wasm32-wasip2` target (Zed loads the Rust extension as a WebAssembly
   component. A Preview 1 core module is invalid).
 - .NET SDK 8.0.
