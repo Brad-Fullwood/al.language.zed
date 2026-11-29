@@ -150,6 +150,77 @@ else
   fail "two bridge builds and no build messages, nothing installed" "exit $rc: $out"
 fi
 
+# Build messages name executables outside the target dir. Those are installed,
+# not the stale copies under the target dir.
+reset_tree
+mkdir -p "$t/elsewhere"
+stub "$target_dir/editor/al-lsp" 'echo "al-lsp 0.4.0 (stale)"'
+stub "$target_dir/editor/al-explorer" 'echo "al-explorer stale"'
+stub "$t/elsewhere/al-lsp" 'echo "al-lsp 0.5.0 (test)"'
+stub "$t/elsewhere/al-explorer" 'echo "al-explorer test"'
+printf '%s\n' \
+  "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/al/crates/al-lsp#0.5.0\",\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"al-lsp\"},\"executable\":\"$t/elsewhere/al-lsp\"}" \
+  > "$target_dir/editor/al-lsp-build-messages.json"
+printf '%s\n' \
+  "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/al/crates/al-explorer#0.5.0\",\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"al-explorer\"},\"executable\":\"$t/elsewhere/al-explorer\"}" \
+  > "$target_dir/editor/al-explorer-build-messages.json"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$work_dir/dev/BUILD")" = "al-lsp 0.5.0 (test)" ] \
+  && cmp -s "$work_dir/dev/al-lsp" "$t/elsewhere/al-lsp" \
+  && cmp -s "$work_dir/dev/al-explorer" "$t/elsewhere/al-explorer"; then
+  pass "build messages name executables outside the target dir, those are installed"
+else
+  fail "build messages name executables outside the target dir, those are installed" "exit $rc: $out"
+fi
+
+# A cargo target triple moves the output into <triple>/editor. The messages name
+# that build, and it is installed. The Makefile does not read CARGO_BUILD_TARGET,
+# so this case feeds the messages such a build writes.
+reset_tree
+triple="$target_dir/x86_64-unknown-linux-gnu/editor"
+mkdir -p "$triple/build/al-semantic-z/out/bridge"
+echo "bridge triple" > "$triple/build/al-semantic-z/out/bridge/AlBridge.dll"
+stub "$triple/al-lsp" 'echo "al-lsp 0.5.0 (test)"'
+stub "$triple/al-explorer" 'echo "al-explorer test"'
+stub "$target_dir/editor/al-lsp" 'echo "al-lsp 0.4.0 (stale)"'
+stub "$target_dir/editor/al-explorer" 'echo "al-explorer stale"'
+printf '%s\n' \
+  "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/al/crates/al-lsp#0.5.0\",\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"al-lsp\"},\"executable\":\"$triple/al-lsp\"}" \
+  "{\"reason\":\"build-script-executed\",\"package_id\":\"path+file:///src/al/crates/al-semantic#0.5.0\",\"linked_libs\":[],\"env\":[],\"out_dir\":\"$triple/build/al-semantic-z/out\"}" \
+  > "$target_dir/editor/al-lsp-build-messages.json"
+printf '%s\n' \
+  "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/al/crates/al-explorer#0.5.0\",\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"al-explorer\"},\"executable\":\"$triple/al-explorer\"}" \
+  > "$target_dir/editor/al-explorer-build-messages.json"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$work_dir/dev/BUILD")" = "al-lsp 0.5.0 (test)" ] \
+  && [ "$(cat "$work_dir/dev/bridge/AlBridge.dll")" = "bridge triple" ] \
+  && cmp -s "$work_dir/dev/al-lsp" "$triple/al-lsp" \
+  && cmp -s "$work_dir/dev/al-explorer" "$triple/al-explorer"; then
+  pass "CARGO_BUILD_TARGET set, the triple directory build is installed"
+else
+  fail "CARGO_BUILD_TARGET set, the triple directory build is installed" "exit $rc: $out"
+fi
+
+# The build messages name an executable that is not there: nothing is installed.
+reset_tree
+mkdir -p "$work_dir/dev"
+printf 'old' > "$work_dir/dev/al-lsp"
+printf '%s\n' \
+  "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///src/al/crates/al-lsp#0.5.0\",\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"al-lsp\"},\"executable\":\"$t/gone/al-lsp\"}" \
+  > "$target_dir/editor/al-lsp-build-messages.json"
+before=$(snapshot_work)
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+after=$(snapshot_work)
+if [ "$rc" -ne 0 ] && grep -qF "missing, run 'make install-build' first" <<<"$out" \
+  && [ -n "$before" ] && [ "$before" = "$after" ] && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "build messages name a missing executable, nothing installed"
+else
+  fail "build messages name a missing executable, nothing installed" "exit $rc: $out"
+fi
+
 # install-status names the clone the dev extension link points at.
 reset_tree
 rc=0
@@ -168,6 +239,32 @@ if [ "$rc" -eq 0 ] && grep -qF "dev ext link: $t/other-clone, points at another 
   pass "install-status: link to another clone"
 else
   fail "install-status: link to another clone" "exit $rc: $status"
+fi
+
+# The dev link is a symlink to this clone under another path. Both sides are
+# compared as canonical paths, so the status names this clone.
+reset_tree
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+mkdir -p "$t/links"
+ln -sfn "$repo" "$t/links/clone"
+ln -sfn "$t/links/clone" "$ext_dir/al"
+status=$(run_make "$repo" -s install-status 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && grep -qxF "dev ext link: $t/links/clone" <<<"$status"; then
+  pass "install-status: clone reached through a symlink"
+else
+  fail "install-status: clone reached through a symlink" "exit $rc: $out $status"
+fi
+
+# A relative dev link resolves from the folder that holds it, not from make's
+# working directory.
+rc=0
+ln -sfn ../links/clone "$ext_dir/al"
+status=$(run_make "$repo" -s install-status 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && grep -qxF "dev ext link: ../links/clone" <<<"$status"; then
+  pass "install-status: relative link to this clone"
+else
+  fail "install-status: relative link to this clone" "exit $rc: $status"
 fi
 
 # An alias that is not ours is left alone.
@@ -221,6 +318,15 @@ if [ "$rc" -eq 0 ] && [ -n "$cargo_last" ] && [ -n "$files_guard" ] \
   pass "make -n install: cargo builds before install-files"
 else
   fail "make -n install: cargo builds before install-files" "exit $rc, last cargo line $cargo_last, install-files guard line $files_guard: $out"
+fi
+
+# install-build writes the al-explorer build messages, which install-files reads.
+rc=0
+out=$(run_make "$repo" -n install-build 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF -- "-p al-explorer --bin al-explorer --message-format=json-render-diagnostics > \"$target_dir/editor/al-explorer-build-messages.json\"" <<<"$out"; then
+  pass "install-build writes the al-explorer build messages"
+else
+  fail "install-build writes the al-explorer build messages" "exit $rc: $out"
 fi
 
 # repro-artifacts refuses to regenerate over uncommitted changes in languages/.
