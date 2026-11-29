@@ -115,6 +115,7 @@ fn open_archive(data: &[u8]) -> Result<(usize, AppArchive<'_>), AppReaderError> 
     if &data[0..4] != NAVX_MAGIC {
         return Err(AppReaderError::NotNavx);
     }
+    super::app_reader::reject_oversized_archive(data, &mut Cursor::new(data))?;
     let offset = find_zip_offset(data).ok_or(AppReaderError::NoZipSignature)?;
     let archive = ZipArchive::new(Cursor::new(&data[offset..]))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {

@@ -1460,9 +1460,13 @@ codeunit 50100 "Local"
 }}"#
             )
         };
-        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        // Each case with the number of reused builds its edit gives: 1 for an
+        // edit inside bodies, 0 for an edit to a declaration.
+        type Case = (&'static str, u64, Vec<(&'static str, String)>);
+        let cases: Vec<Case> = vec![
             (
                 "two files edited before one build",
+                1,
                 vec![
                     (
                         "Caller",
@@ -1473,10 +1477,12 @@ codeunit 50100 "Local"
             ),
             (
                 "a variable type change",
+                1,
                 vec![("Caller", caller_with_helper_type("\"Dependency Writer\""))],
             ),
             (
                 "a table trigger body",
+                1,
                 vec![(
                     "Table",
                     reuse_table("                Rec.Modify();\n                Helper.Other();"),
@@ -1484,6 +1490,7 @@ codeunit 50100 "Local"
             ),
             (
                 "a page field trigger body",
+                1,
                 vec![(
                     "Page",
                     reuse_page("                    Rec.Modify();\n                    Commit();"),
@@ -1491,6 +1498,7 @@ codeunit 50100 "Local"
             ),
             (
                 "a preprocessor branch edited in a body",
+                1,
                 vec![(
                     "Caller",
                     reuse_caller("#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif"),
@@ -1498,10 +1506,12 @@ codeunit 50100 "Local"
             ),
             (
                 "an attribute change",
+                0,
                 vec![("Helper", reuse_helper("[TryFunction]\n    procedure Run()"))],
             ),
             (
                 "a procedure added",
+                0,
                 vec![(
                     "Helper",
                     reuse_helper("procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()"),
@@ -1509,6 +1519,7 @@ codeunit 50100 "Local"
             ),
             (
                 "a procedure removed",
+                0,
                 vec![(
                     "Helper",
                     r#"codeunit 50101 "Helper"
@@ -1522,10 +1533,11 @@ codeunit 50100 "Local"
             ),
             (
                 "a signature change",
+                0,
                 vec![("Helper", reuse_helper("procedure Run(Value: Integer)"))],
             ),
         ];
-        for (case, edits) in cases {
+        for (case, reuses, edits) in cases {
             let (ws, _package) = reuse_workspace_of(&base());
             drop(graph_and_findings(&ws));
             let mut files = base();
@@ -1539,10 +1551,72 @@ codeunit 50100 "Local"
                     file.1 = text.clone();
                 }
             }
+            let reused = ws.call_graph_reuse_counts().0;
             let edited = graph_and_findings(&ws);
+            assert_eq!(ws.call_graph_reuse_counts().0, reused + reuses, "{case}");
             let (fresh, _fresh_package) = reuse_workspace_of(&files);
             assert_eq!(edited, graph_and_findings(&fresh), "{case}");
         }
+    }
+
+    /// The text typed into the body of `Caller` one character at a time, as
+    /// the states an editor sends. The middle states hold an open string and
+    /// an open parenthesis, which do not parse.
+    fn typed_states() -> Vec<String> {
+        let typed = "Message('ab');";
+        (1..=typed.len())
+            .map(|end| reuse_caller(&format!("        Helper.Run();\n        {}", &typed[..end])))
+            .collect()
+    }
+
+    /// A build after each typed character reuses the kept build, also while
+    /// the string or the parenthesis is open: the procedure set and the
+    /// declarations of the file stay the same in every state.
+    #[test]
+    fn typed_body_edit_with_a_build_after_each_character() {
+        let (ws, _package) = reuse_workspace_of(&[
+            ("Caller", reuse_caller("        Helper.Run();")),
+            ("Helper", reuse_helper("procedure Run()")),
+        ]);
+        drop(graph_and_findings(&ws));
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let mut outcomes = Vec::new();
+        let mut last = None;
+        for text in typed_states() {
+            open_and_index(&ws, &caller, &text);
+            let reused = ws.call_graph_reuse_counts().0;
+            last = Some(graph_and_findings(&ws));
+            outcomes.push(ws.call_graph_reuse_counts().0 > reused);
+        }
+        assert_eq!(outcomes, vec![true; typed_states().len()]);
+        let (fresh, _fresh_package) = reuse_workspace_of(&[
+            ("Caller", typed_states().pop().unwrap()),
+            ("Helper", reuse_helper("procedure Run()")),
+        ]);
+        assert_eq!(last.unwrap(), graph_and_findings(&fresh));
+    }
+
+    /// Every typed character indexed, then one build at the end, which reuses
+    /// the kept build.
+    #[test]
+    fn typed_body_edit_with_one_build_at_the_end() {
+        let (ws, _package) = reuse_workspace_of(&[
+            ("Caller", reuse_caller("        Helper.Run();")),
+            ("Helper", reuse_helper("procedure Run()")),
+        ]);
+        drop(graph_and_findings(&ws));
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        for text in typed_states() {
+            open_and_index(&ws, &caller, &text);
+        }
+        let reused = ws.call_graph_reuse_counts().0;
+        let edited = graph_and_findings(&ws);
+        assert_eq!(ws.call_graph_reuse_counts().0, reused + 1);
+        let (fresh, _fresh_package) = reuse_workspace_of(&[
+            ("Caller", typed_states().pop().unwrap()),
+            ("Helper", reuse_helper("procedure Run()")),
+        ]);
+        assert_eq!(edited, graph_and_findings(&fresh));
     }
 
     /// A change to `preprocessorSymbols` in app.json reparses files whose text
