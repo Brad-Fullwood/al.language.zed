@@ -7,8 +7,8 @@
 //! This module does **not** wire into the interpreter's `Value::Record(handle)`
 //! semantics — the handle mapping is the interpreter's responsibility.
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use thiserror::Error;
 
 use crate::interpreter::value::{Decimal, Value};
@@ -207,9 +207,53 @@ fn row_writes() -> u64 {
     ROW_WRITES.with(Cell::get)
 }
 
-/// Count one row write. Every change to `MockRecord::rows` calls this.
+/// Count one row write. Every change to `MockRecord::rows` calls this or
+/// [`note_modify`].
 fn note_row_write() {
-    ROW_WRITES.with(|count| count.set(count.get() + 1));
+    log_write(None);
+}
+
+/// Count a Modify of one row of table `table_id` that changed `fields`.
+fn note_modify(table_id: i32, fields: Vec<FieldNo>) {
+    log_write(Some(ModifyWrite { table_id, fields }));
+}
+
+fn log_write(modify: Option<ModifyWrite>) {
+    let number = ROW_WRITES.with(|count| {
+        count.set(count.get() + 1);
+        count.get()
+    });
+    WRITE_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        if log.len() == WRITE_LOG_CAP {
+            log.pop_front();
+        }
+        log.push_back((number, modify));
+    });
+}
+
+/// How many of the latest row writes [`WRITE_LOG`] keeps. A loop with one
+/// Modify per `Next` needs one entry, so a few dozen covers loops that write
+/// several rows per pass.
+const WRITE_LOG_CAP: usize = 64;
+
+/// A Modify in the write log: the table and the fields whose value changed.
+struct ModifyWrite {
+    table_id: i32,
+    fields: Vec<FieldNo>,
+}
+
+thread_local! {
+    /// The latest row writes on this thread with their [`row_writes`] number,
+    /// oldest first. `None` is any write other than a Modify.
+    static WRITE_LOG: RefCell<VecDeque<(u64, Option<ModifyWrite>)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times `build_iter_set` ran on this thread.
+    static ITER_SET_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Per-record-variable state over a shared physical table: the row buffer,
@@ -230,8 +274,9 @@ pub struct RecordView {
     /// Filtered, sorted keys ready for iteration (built by FindFirst/FindSet).
     iter_set: Vec<PrimaryKey>,
     iter_pos: Option<usize>,
-    /// The [`row_writes`] count when `iter_set` was built. `Next` walks the
-    /// snapshot only while no row of any table has been written since.
+    /// The [`row_writes`] count when `iter_set` was built or last checked.
+    /// `Next` walks the snapshot while the writes since leave it as it was
+    /// (`MockRecord::snapshot_holds`).
     iter_writes: u64,
     /// FlowFields calculated on this view by `CalcFields`. A FlowField outside
     /// this set reads as its type default (zero), as in BC before a calculation.
@@ -629,7 +674,15 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         let old_row = self.rows.get_mut(&key).ok_or(RecordError::NotFound)?;
-        note_row_write();
+        let changed = old_row
+            .keys()
+            .chain(view.current.keys())
+            .copied()
+            .collect::<BTreeSet<FieldNo>>()
+            .into_iter()
+            .filter(|field| old_row.get(field) != view.current.get(field))
+            .collect();
+        note_modify(self.table_id, changed);
         view.x_rec = old_row.clone();
         *old_row = view.current.clone();
         Ok(())
@@ -844,8 +897,47 @@ impl MockRecord {
     }
 
     fn build_iter_set(&self, view: &mut RecordView) {
+        #[cfg(test)]
+        ITER_SET_BUILDS.with(|count| count.set(count.get() + 1));
         view.iter_set = self.matching_keys_in(view);
         view.iter_writes = row_writes();
+    }
+
+    /// Whether the rows and order of the view's last built set still hold.
+    ///
+    /// True when nothing was written since, and also when every write since
+    /// is a Modify of this table that changed no field of the sort key, the
+    /// primary key or a filter, and the view has no FlowField filter. Such a
+    /// Modify moves no row in or out of the set and changes no row's place.
+    /// The write log keeps [`WRITE_LOG_CAP`] writes, so after more than that
+    /// the set is rebuilt.
+    fn snapshot_holds(&self, view: &RecordView) -> bool {
+        let now = row_writes();
+        if view.iter_writes == now {
+            return true;
+        }
+        if view.flow_filter_values.is_some() {
+            return false;
+        }
+        WRITE_LOG.with(|log| {
+            let log = log.borrow();
+            let since: Vec<_> = log
+                .iter()
+                .filter(|(number, _)| *number > view.iter_writes)
+                .collect();
+            let all_logged = u64::try_from(since.len()).ok() == Some(now - view.iter_writes);
+            all_logged
+                && since.iter().all(|(_, write)| {
+                    write.as_ref().is_some_and(|modify| {
+                        modify.table_id == self.table_id
+                            && modify.fields.iter().all(|field| {
+                                !view.sort_key.fields.contains(field)
+                                    && !self.primary_key_fields.contains(field)
+                                    && !view.filters.contains_key(field)
+                            })
+                    })
+                })
+        })
     }
 
     /// The keys of the rows the view's filters select, in the order of its
@@ -1017,7 +1109,7 @@ impl MockRecord {
     /// buffer is still the row it loaded and no row was written since. The
     /// FlowField filter values then need no refresh before the step.
     pub fn next_walks_snapshot(&self, view: &RecordView) -> bool {
-        view.iter_writes == row_writes() && self.on_cursor(view, &self.buffer_key(view))
+        self.snapshot_holds(view) && self.on_cursor(view, &self.buffer_key(view))
     }
 
     fn on_cursor(&self, view: &RecordView, buffer_key: &PrimaryKey) -> bool {
@@ -1040,7 +1132,8 @@ impl MockRecord {
     /// `Get`, or any other change of the buffer's key, the buffer row may lie
     /// outside the filters (round 3, C3, C3b), and a row deleted since is
     /// stepped over (C4). While nothing was written since the last Find or
-    /// Next, that step walks the snapshot it built, which gives the same rows.
+    /// Next, or only Modifies that leave the set as it was (`snapshot_holds`),
+    /// that step walks the snapshot it built, which gives the same rows.
     pub fn next_in(&self, view: &mut RecordView, steps: i32) -> Result<i32, RecordError> {
         if steps == 0 {
             return Ok(0);
@@ -1048,7 +1141,11 @@ impl MockRecord {
         let buffer_key = self.buffer_key(view);
         let forward = steps > 0;
         let wanted = steps.unsigned_abs() as usize;
-        let on_cursor = view.iter_writes == row_writes() && self.on_cursor(view, &buffer_key);
+        let on_cursor = self.snapshot_holds(view) && self.on_cursor(view, &buffer_key);
+        if on_cursor {
+            // The writes since were checked, so the next check starts here.
+            view.iter_writes = row_writes();
+        }
 
         // The positions in `iter_set` Next may land on, nearest first.
         let candidates: Vec<usize> = if on_cursor {
@@ -2203,6 +2300,60 @@ mod tests {
             "Next overshoot lands on the last row"
         );
         assert_eq!(rec.next(1).unwrap(), 0);
+    }
+
+    fn iter_set_builds() -> u64 {
+        ITER_SET_BUILDS.with(Cell::get)
+    }
+
+    /// 200 rows walked with one Modify of a field outside the key per pass.
+    /// The set is built once, by FindSet, and every row is visited once.
+    #[test]
+    fn a_modify_outside_the_key_and_filters_keeps_the_next_snapshot() {
+        let mut rec = make_table();
+        for i in 1i64..=200 {
+            insert_row(&mut rec, i, "r");
+        }
+        let before = iter_set_builds();
+        assert!(rec.find_set().unwrap());
+        let mut visited = Vec::new();
+        loop {
+            let Some(Value::Integer(no)) = rec.field_get(1).cloned() else {
+                panic!("the buffer holds no row number");
+            };
+            visited.push(no);
+            rec.field_set(2, Value::Text(format!("done {no}")));
+            rec.modify(false).unwrap();
+            if rec.next(1).unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(visited, (1..=200).collect::<Vec<i64>>());
+        assert_eq!(iter_set_builds() - before, 1, "only FindSet builds the set");
+    }
+
+    /// The same loop with a filter on the modified field. The Modify can move
+    /// a row out of the filter, so each Next rebuilds the set.
+    #[test]
+    fn a_modify_of_a_filter_field_rebuilds_the_next_set() {
+        let mut rec = make_table();
+        for i in 1i64..=5 {
+            insert_row(&mut rec, i, "r");
+        }
+        rec.set_filter(2, "r|done").unwrap();
+        let before = iter_set_builds();
+        assert!(rec.find_set().unwrap());
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            rec.field_set(2, Value::Text("done".to_string()));
+            rec.modify(false).unwrap();
+            if rec.next(1).unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(passes, 5);
+        assert_eq!(iter_set_builds() - before, 1 + 5, "FindSet, then each Next");
     }
 
     #[test]
