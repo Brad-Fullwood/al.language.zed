@@ -200,6 +200,7 @@ graph TD
   al_explorer --> al_project
   al_explorer --> al_compile
   al_explorer --> al_symbols
+  al_explorer --> al_syntax
 
   zed_al -.->|spawns al-lsp at runtime| al_lsp
   al_test_harness --> al_protocol
