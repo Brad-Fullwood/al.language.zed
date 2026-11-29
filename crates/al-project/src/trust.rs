@@ -841,9 +841,29 @@ pub fn deny_privileged(config: &mut AlConfig) {
 /// settings files, and one `stat` per file under each probing path the
 /// repository sets, at most `MAX_HASHED_ENTRIES` for all of them together, so
 /// it can run per request. A change in any of them means the decision has to
-/// be made again.
+/// be made again. It is [`settings_stamp`] and [`probing_stamp`] combined by
+/// [`combine_fingerprint`].
 #[must_use]
 pub fn inputs_fingerprint(project_root: &Path) -> u64 {
+    combine_fingerprint(settings_stamp(project_root), probing_stamp(project_root))
+}
+
+/// [`inputs_fingerprint`] from its two parts, so a caller that keeps the
+/// probing part for a while gets the same value as a full computation.
+#[must_use]
+pub fn combine_fingerprint(settings: u64, probing: u64) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(settings.to_le_bytes());
+    hasher.update(probing.to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
+/// The part of [`inputs_fingerprint`] that takes at most seven `stat` calls:
+/// the trust store, the user settings file, the two editor settings files,
+/// the two launch files, and the `dotnet` host when `AL_DOTNET_PATH` is set.
+#[must_use]
+pub fn settings_stamp(project_root: &Path) -> u64 {
     let mut hasher = Sha256::new();
     let mut stamp = |path: Option<PathBuf>| {
         let Some(path) = path else {
@@ -883,14 +903,24 @@ pub fn inputs_fingerprint(project_root: &Path) -> u64 {
             }
         }),
     );
-    // The record hashes the tree under each probing path the repository sets,
-    // and a running daemon hands that path to `alc`. A pull that changes a
-    // file there changes no settings file, so the tree is stamped too.
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
+/// The part of [`inputs_fingerprint`] that reads the settings files for the
+/// probing paths the repository sets and takes a `stat` of each file under
+/// them, at most `MAX_HASHED_ENTRIES` in all.
+///
+/// The record hashes the tree under each probing path the repository sets,
+/// and a running daemon hands that path to `alc`. A pull that changes a file
+/// there changes no settings file, so the tree is stamped too.
+#[must_use]
+pub fn probing_stamp(project_root: &Path) -> u64 {
+    let mut hasher = Sha256::new();
     let mut inspected = 0;
     for path in repository_probing_paths(project_root) {
         stamp_probing_tree(&mut hasher, project_root, &path, &mut inspected);
     }
-
     let digest = hasher.finalize();
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
 }

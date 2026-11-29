@@ -1021,23 +1021,17 @@ async fn run_semantic_analysis(
 
     // The bridge starts from this toolchain, so without one there is no pass.
     let toolchain = server.workspace.toolchain.read().await.clone()?;
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &project_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            project_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
-        Ok(Err(error)) => return Some(vec![semantic_pipeline_diagnostic(error)]),
-        Err(error) => {
-            return Some(vec![semantic_pipeline_diagnostic(format!(
-                "analyzer discovery worker failed: {error}"
-            ))]);
-        }
+        Ok(analyzers) => analyzers,
+        Err(error) => return Some(vec![semantic_pipeline_diagnostic(error)]),
     };
 
     let guard = match server.get_or_init_bridge().await {
@@ -1254,19 +1248,18 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     let configured_analyzers = analyzer_config.effective_code_analyzers(&root);
     let package_cache = configured_package_cache.unwrap_or_else(|| project.packages_dir.clone());
     let analyzer_root = root.clone();
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &analyzer_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            analyzer_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
+        Ok(analyzers) => analyzers,
         // The per-file pass reports a broken analyzer setting on the file.
-        _ => return,
+        Err(_) => return,
     };
 
     // Open buffers go with the request. Their versions decide afterwards which
@@ -1411,15 +1404,34 @@ fn project_result_is_current(started: Option<i32>, now: Option<i32>) -> bool {
     started == now
 }
 
+#[cfg(test)]
 fn resolve_semantic_analyzer_entries(
     configured: &[String],
     project_root: &Path,
     assembly_probing_paths: &[PathBuf],
     toolchain: &al_project::toolchain::AnalyzerPaths,
 ) -> Result<Vec<String>, String> {
+    resolve_semantic_analyzer_entries_reporting(
+        configured,
+        project_root,
+        assembly_probing_paths,
+        toolchain,
+    )
+    .0
+}
+
+/// The analyzer paths for `configured`, and whether the search made the
+/// trust decision (a read of the repository's settings files and a hash of
+/// its analyzer folders).
+pub(crate) fn resolve_semantic_analyzer_entries_reporting(
+    configured: &[String],
+    project_root: &Path,
+    assembly_probing_paths: &[PathBuf],
+    toolchain: &al_project::toolchain::AnalyzerPaths,
+) -> (Result<Vec<String>, String>, bool) {
     let search =
         al_project::analyzers::CustomAnalyzerSearch::new(project_root, assembly_probing_paths);
-    configured
+    let result = configured
         .iter()
         .map(|entry| {
             // The bridge gets absolute paths only. A built-in name is the
@@ -1447,7 +1459,8 @@ fn resolve_semantic_analyzer_entries(
                     )
                 })
         })
-        .collect()
+        .collect();
+    (result, search.made_decision())
 }
 
 fn semantic_pipeline_diagnostic(message: String) -> Diagnostic {

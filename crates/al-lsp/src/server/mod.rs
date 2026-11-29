@@ -18,6 +18,7 @@ pub mod handlers;
 pub mod hover;
 pub mod lsp;
 pub mod mcp;
+mod trust_cache;
 pub mod workspace;
 
 pub(crate) use lsp::WorkspaceInitState;
