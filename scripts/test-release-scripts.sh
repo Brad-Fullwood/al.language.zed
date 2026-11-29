@@ -432,6 +432,21 @@ run_printed_checksum() {
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_exit 0 "${label}: printed checksum step passes"
     expect_in stdout "${asset}: OK" "${label}: printed checksum step checks ${asset}"
+    # The step has to stop on each of these, also with a checksum tool that accepts an
+    # empty list (the old shasum stub does).
+    printf 'other bytes\n' > "${fx}/${asset}"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
+    expect_nonzero "${label}: printed checksum step refuses a changed archive"
+    rm -f "${fx}/${asset}"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
+    expect_nonzero "${label}: printed checksum step refuses a missing archive"
+    printf 'archive bytes\n' > "${fx}/${asset}"
+    printf '%064d  %s\n' 0 al-other-platform.tar.gz > "${fx}/checksums.txt"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
+    expect_nonzero "${label}: printed checksum step refuses a checksums.txt without the asset"
 }
 
 # al-bin.sh prints the manual install steps when it finds no binaries. They name the
@@ -452,6 +467,10 @@ for arg in "$@"; do
     [ "${arg}" != --ignore-missing ] || { echo "Unknown option: ignore-missing" >&2; exit 1; }
 done
 [ "$1" != -a ] || shift 2
+# Accepts a list with no line, the lenient case the printed step has to survive.
+for arg in "$@"; do
+    [ ! -f "${arg}" ] || [ -s "${arg}" ] || exit 0
+done
 exec sha256sum "$@"
 STUB
     chmod 755 "${dir}/old-shasum/shasum"
@@ -470,12 +489,12 @@ STUB
         expect_in stderr "${sum}" "plugin manual install ${case_os}: checks the archive with ${sum}"
         want_sum="${sum}"
         [ "${sum}" != shasum ] || want_sum="shasum -a 256"
-        expect_in stderr "grep -F -e \"  ${asset}\" -e \" *${asset}\" checksums.txt | ${want_sum} -c -" "plugin manual install ${case_os}: checksum step"
+        expect_in stderr "grep -F -e \"  ${asset}\" -e \" *${asset}\" checksums.txt > ${asset}.sha256 && ${want_sum} -c ${asset}.sha256" "plugin manual install ${case_os}: checksum step"
         if grep -qF -- "--ignore-missing" <<< "${ERR}"; then
             fail "plugin manual install ${case_os}: prints --ignore-missing: ${ERR}"
         fi
         pass "plugin manual install ${case_os}: no --ignore-missing"
-        printed="$(grep -F "checksums.txt | " <<< "${ERR}" | sed 's/^ *//' || true)"
+        printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
         [ -n "${printed}" ] || fail "plugin manual install ${case_os}: no checksum step printed: ${ERR}"
         expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
         if grep -qF "releases/latest" <<< "${ERR}"; then

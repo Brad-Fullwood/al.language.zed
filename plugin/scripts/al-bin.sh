@@ -147,8 +147,10 @@ if [ -z "$bin_dir" ]; then
 		log "     curl -fLO $release_url/$asset"
 		log "     curl -fLO $release_url/checksums.txt"
 		# Old shasum (Digest::SHA before 6.01) rejects --ignore-missing, so the step
-		# greps out the one asset line and checks only that.
-		log "     grep -F -e \"  $asset\" -e \" *$asset\" checksums.txt | $sum_cmd -c -"
+		# greps out the one asset line and checks only that. The && stops the step
+		# when checksums.txt has no line for the asset, whatever the checksum tool
+		# does with an empty list.
+		log "     grep -F -e \"  $asset\" -e \" *$asset\" checksums.txt > $asset.sha256 && $sum_cmd -c $asset.sha256"
 		log "     mkdir -p \"$data_bin\""
 		case "$asset" in
 		*.zip)
