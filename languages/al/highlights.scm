@@ -68,7 +68,6 @@
 (kw_procedure) @keyword.function
 (kw_trigger) @keyword.function
 
-(kw_indataset) @keyword.modifier
 (kw_internal) @keyword.modifier
 (kw_local) @keyword.modifier
 (kw_protected) @keyword.modifier
@@ -87,7 +86,6 @@
 (kw_permissionsetextension) @keyword
 (kw_profile) @keyword
 (kw_profileextension) @keyword
-(kw_program) @keyword
 (kw_reportextension) @keyword
 (kw_tableextension) @keyword
 (kw_value) @keyword
