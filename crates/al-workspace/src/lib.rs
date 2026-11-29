@@ -1207,7 +1207,8 @@ impl Workspace {
     /// looked uncalled. Holding `call_graph_build_lock` keeps a rebuild from
     /// publishing a new graph while this fills in the current one; the lock
     /// order (build lock, then graph locks) is the builder's own.
-    /// Already-resolved procedures are skipped, so repeat calls are cheap.
+    /// A graph this call completed returns at once: every invalidation
+    /// replaces the cached graph, and a new graph starts incomplete.
     pub fn complete_workspace_call_edges(&self) -> Result<(), CallGraphBuildError> {
         drop(self.get_or_build_call_graph()?);
         let _build_lock = self
@@ -1230,6 +1231,9 @@ impl Workspace {
         let Some(call_graph) = guard.as_mut() else {
             return Ok(());
         };
+        if call_graph.workspace_edges_complete() {
+            return Ok(());
+        }
         let mut resolve = || {
             al_insight::calls::resolve_all_workspace_call_edges(
                 &self.file_index,
@@ -1244,6 +1248,7 @@ impl Workspace {
             }
             _ => resolve(),
         }?;
+        call_graph.mark_workspace_edges_complete();
         Ok(())
     }
 

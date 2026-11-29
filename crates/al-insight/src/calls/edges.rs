@@ -884,6 +884,7 @@ pub fn resolve_all_workspace_call_edges(
     let mut resolved = 0;
 
     for (path, info) in indexed_objects(file_index) {
+        call_graph.note_object_walked();
         let (source, tree) = indexed_parse(file_index, &path)?;
         let ok = indexed_object_kind(&path, &info)?;
         let node = object_node(&tree, &info);

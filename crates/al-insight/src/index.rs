@@ -124,6 +124,12 @@ pub struct CallGraph {
     resolution: HashMap<NodeId, EdgeResolutionState>,
     /// The changes made since [`CallGraph::start_recording`], when recording.
     recording: Option<Vec<CallGraphChange>>,
+    /// Set by the owner of a graph once a resolution walk over its file index
+    /// resolved every workspace procedure, and cleared by any change that can
+    /// leave one unresolved. A new graph starts without it.
+    workspace_edges_complete: bool,
+    /// Workspace objects that resolution walk read. For tests.
+    objects_walked: usize,
 }
 
 /// One change to a [`CallGraph`]: an edge inserted (a duplicate is not one)
@@ -363,6 +369,7 @@ impl CallGraph {
             }
         }
         self.resolution.remove(&node);
+        self.workspace_edges_complete = false;
     }
 
     pub fn node_id_for(graph: &InsightGraph, key: &NodeKey) -> Option<NodeId> {
@@ -443,6 +450,33 @@ impl CallGraph {
 
     pub fn register_node(&mut self, id: NodeId, info: NodeInfo) {
         Arc::make_mut(&mut self.nodes).insert(id, info);
+        self.workspace_edges_complete = false;
+    }
+
+    /// Whether [`Self::mark_workspace_edges_complete`] was called with no
+    /// change since that can leave a procedure unresolved.
+    pub fn workspace_edges_complete(&self) -> bool {
+        self.workspace_edges_complete
+    }
+
+    /// Record that a resolution walk with
+    /// [`crate::calls::resolve_all_workspace_call_edges`] over the file index
+    /// this graph was built from resolved every workspace procedure. Only the
+    /// owner of that file index can say so: the walk over another index on the
+    /// same graph adds edges this flag does not cover.
+    pub fn mark_workspace_edges_complete(&mut self) {
+        self.workspace_edges_complete = true;
+    }
+
+    /// How many workspace objects the resolution walks over this graph have
+    /// read. For tests.
+    #[doc(hidden)]
+    pub fn objects_walked(&self) -> usize {
+        self.objects_walked
+    }
+
+    pub(crate) fn note_object_walked(&mut self) {
+        self.objects_walked += 1;
     }
 
     pub fn resolution_state(&self, node: NodeId) -> EdgeResolutionState {
@@ -455,6 +489,9 @@ impl CallGraph {
     pub fn set_resolution_state(&mut self, node: NodeId, state: EdgeResolutionState) {
         if let Some(recording) = self.recording.as_mut() {
             recording.push(CallGraphChange::State(node, state));
+        }
+        if state != EdgeResolutionState::Resolved {
+            self.workspace_edges_complete = false;
         }
         self.resolution.insert(node, state);
     }
@@ -938,5 +975,24 @@ mod tests {
         // Multiple seeds union their ancestors without double-counting.
         let reach_both = cg.reachable_callers([h, u]);
         assert_eq!(reach_both.len(), 4);
+    }
+
+    /// A change that can leave a procedure unresolved clears the mark that
+    /// the workspace edges are complete.
+    #[test]
+    fn a_change_that_unresolves_a_procedure_clears_the_complete_mark() {
+        let mut graph = CallGraph::new();
+        assert!(
+            !graph.workspace_edges_complete(),
+            "a new graph starts incomplete"
+        );
+        graph.mark_workspace_edges_complete();
+        graph.set_resolution_state(NodeId(1), EdgeResolutionState::Resolved);
+        assert!(graph.workspace_edges_complete());
+        graph.set_resolution_state(NodeId(1), EdgeResolutionState::Unresolved);
+        assert!(!graph.workspace_edges_complete());
+        graph.mark_workspace_edges_complete();
+        graph.remove_edges_from(NodeId(1));
+        assert!(!graph.workspace_edges_complete());
     }
 }

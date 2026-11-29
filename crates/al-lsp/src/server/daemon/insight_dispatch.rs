@@ -851,8 +851,9 @@ mod tests {
     /// `trace` waits for the dependency AL source index, which takes about a
     /// minute on Base Application and only starts when a query first needs it.
     /// Once that index exists the traversal itself is bounded by the event's
-    /// own subscriber fan-out, not by the graph size, which is what this
-    /// asserts: a graph with a thousand unrelated events costs the same as one
+    /// own subscriber fan-out, not by the graph size. The first `trace` on a
+    /// graph resolves the edges of every workspace object once; a repeat
+    /// reads no object, on a graph of a thousand unrelated events as on one
     /// with a handful.
     #[test]
     fn trace_cost_follows_the_event_not_the_graph_size() {
@@ -871,41 +872,29 @@ mod tests {
                     ),
                 );
             }
-            // Pay the graph build before timing the query. The guard is
-            // dropped at the end of this statement, which is what lets the
-            // workspace be returned.
-            drop(ws.get_or_build_call_graph().expect("graph builds"));
             ws
         }
+        fn objects_walked(ws: &Workspace) -> usize {
+            let (_, graph) = ws.get_or_build_call_graph().expect("graph builds");
+            graph.as_ref().map_or(0, |graph| graph.objects_walked())
+        }
 
-        let small = workspace_with_events(4);
-        let large = workspace_with_events(1_000);
         let params = serde_json::json!({ "event": "OnTargetEvent" });
-
-        // The fastest of five calls: on a loaded machine one call can lose
-        // its time slice for longer than the margin below, and a walk of the
-        // whole graph would slow every call, the fastest one included.
-        let time = |ws: &Workspace| {
-            (0..5)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let response = dispatch_trace(ws, 60, &params);
-                    assert!(response.error.is_none(), "{:?}", response.error);
-                    start.elapsed()
-                })
-                .min()
-                .expect("five timed calls")
-        };
-        let small_elapsed = time(&small);
-        let large_elapsed = time(&large);
-
-        // Generous headroom: the point is that the cost does not scale with
-        // the 250x larger graph, not a precise ratio on a shared runner.
-        assert!(
-            large_elapsed < small_elapsed + std::time::Duration::from_millis(250),
-            "trace on a 1000-event graph took {large_elapsed:?} against {small_elapsed:?} on a \
-             4-event graph; a per-call whole-graph walk would show up here"
-        );
+        for unrelated in [4, 1_000] {
+            let ws = workspace_with_events(unrelated);
+            let mut walked = Vec::new();
+            for _ in 0..3 {
+                let response = dispatch_trace(&ws, 60, &params);
+                assert!(response.error.is_none(), "{:?}", response.error);
+                walked.push(objects_walked(&ws));
+            }
+            assert_eq!(
+                walked,
+                vec![unrelated + 1; 3],
+                "objects read by the first and the repeat traces on a graph of {} objects",
+                unrelated + 1
+            );
+        }
     }
 
     /// A cold call-graph build is 86 s on a project with Base Application
