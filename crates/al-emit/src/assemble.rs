@@ -943,9 +943,11 @@ fn read_project_resource(
         )));
     }
     let archive_relative = relative.to_string_lossy().replace('\\', "/");
-    let content = std::fs::read(&resolved).map_err(|error| {
-        EmitError::Project(format!("reading {kind} {}: {error}", resolved.display()))
-    })?;
+    let content = crate::capped_read::read_regular_file_capped(
+        &resolved,
+        crate::capped_read::MAX_RESOURCE_FILE_BYTES,
+        kind,
+    )?;
     Ok((archive_relative, content))
 }
 

@@ -7,6 +7,7 @@ description = "Native AL .app (Business Central) package emitter — reproduces 
 repository.workspace = true
 [dependencies]
 al-types = { path = "../al-types", version = "0.1.0" }
+al-source = { path = "../al-source", version = "0.1.0" }
 al-symbols = { path = "../al-symbols", version = "0.1.0" }
 al-syntax = { path = "../al-syntax", version = "0.1.0" }
 serde = { workspace = true }
