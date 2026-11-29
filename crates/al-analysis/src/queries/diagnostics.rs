@@ -312,7 +312,13 @@ fn native_binding_diagnostics(
     let files: Vec<_> = facts
         .files
         .iter()
-        .filter(|(path, file)| file.indexed && only.is_none_or(|only| path.as_path() == only))
+        .filter(|(path, _)| {
+            only.is_none_or(|only| path.as_path() == only)
+                && workspace
+                    .file_index
+                    .object_infos
+                    .contains_key(path.as_path())
+        })
         .map(|(path, file)| (path.clone(), file.text(), file.tree()))
         .collect();
     super::pass_rows::note(workspace, super::pass_rows::Work::Bound, files.len());
@@ -725,18 +731,22 @@ fn native_workspace_diagnostics_impl(
     if al_project::cancel::cancelled() {
         return Vec::new();
     }
-    for finding in semantic_findings {
-        if !config.is_lint_rule_enabled(finding.code) {
-            continue;
-        }
-        let path = finding.file.as_deref().map_or_else(
-            || diagnostic_anchor_path(workspace, project_root),
-            std::path::PathBuf::from,
-        );
-        if only.is_some_and(|only| path != only) {
-            continue;
-        }
-        let location = native_finding_range(workspace, &path, &finding);
+    let findings: Vec<_> = semantic_findings
+        .into_iter()
+        .filter(|finding| config.is_lint_rule_enabled(finding.code))
+        .map(|finding| {
+            let path = finding.file.as_deref().map_or_else(
+                || diagnostic_anchor_path(workspace, project_root),
+                std::path::PathBuf::from,
+            );
+            (path, finding)
+        })
+        .filter(|(path, _)| only.is_none_or(|only| path == only))
+        .collect();
+    let entries = indexed_entries(workspace, findings.iter().map(|(path, _)| path));
+    let tables = line_tables(&entries);
+    for (path, finding) in findings {
+        let location = native_finding_range(workspace, &path, &finding, tables.get(&path));
         let severity = SyntaxDiagnosticSeverity::from(finding.severity);
         let (range, severity, message) = match location {
             Ok(range) => (range, severity, finding.message),
@@ -823,11 +833,14 @@ fn native_workspace_diagnostics_impl(
         }
         match super::arch_lint::arch_lint_in(workspace, &arch_config, only) {
             Ok(violations) => {
-                for violation in violations {
-                    let file = std::path::PathBuf::from(&violation.file);
-                    if only.is_some_and(|only| file != only) {
-                        continue;
-                    }
+                let violations: Vec<_> = violations
+                    .into_iter()
+                    .map(|violation| (std::path::PathBuf::from(&violation.file), violation))
+                    .filter(|(file, _)| only.is_none_or(|only| file == only))
+                    .collect();
+                let entries = indexed_entries(workspace, violations.iter().map(|(file, _)| file));
+                let tables = line_tables(&entries);
+                for (file, violation) in violations {
                     let Some(line) = violation.line.checked_sub(1) else {
                         diagnostics.push((
                             file,
@@ -838,8 +851,8 @@ fn native_workspace_diagnostics_impl(
                         ));
                         continue;
                     };
-                    let end_character = match workspace.file_index.cached_parse_entry(&file) {
-                        Some(entry) => match entry.0.lines().nth(line as usize) {
+                    let end_character = match tables.get(&file) {
+                        Some(lines) => match indexed_line(lines, line as usize) {
                             Some(source) => match u32::try_from(source.encode_utf16().count()) {
                                 Ok(length) => length,
                                 Err(_) => {
@@ -937,17 +950,74 @@ fn diagnostic_anchor_path(
         .unwrap_or_else(|| std::path::PathBuf::from("app.json"))
 }
 
+/// The indexed parse of each of `paths` that the parse cache holds, once per
+/// file.
+fn indexed_entries<'p>(
+    workspace: &Workspace,
+    paths: impl Iterator<Item = &'p std::path::PathBuf>,
+) -> std::collections::HashMap<std::path::PathBuf, std::sync::Arc<(String, tree_sitter::Tree)>> {
+    let mut entries = std::collections::HashMap::new();
+    for path in paths {
+        if entries.contains_key(path) {
+            continue;
+        }
+        if let Some(entry) = workspace.file_index.cached_parse_entry(path) {
+            entries.insert(path.clone(), entry);
+        }
+    }
+    entries
+}
+
+/// One line table per file of `entries`, so the ranges of many findings in
+/// one file scan its text once.
+fn line_tables(
+    entries: &std::collections::HashMap<
+        std::path::PathBuf,
+        std::sync::Arc<(String, tree_sitter::Tree)>,
+    >,
+) -> std::collections::HashMap<std::path::PathBuf, al_syntax::SourceLines<'_>> {
+    entries
+        .iter()
+        .map(|(path, entry)| {
+            #[cfg(test)]
+            tests::count_line_table();
+            (
+                path.clone(),
+                al_syntax::SourceLines::new(entry.0.as_bytes()),
+            )
+        })
+        .collect()
+}
+
+/// Line `row` of `lines` as `str::lines` gives it: without its `\n` or
+/// `\r\n`, and `None` past the last line. An empty text after the final
+/// newline is not a line.
+fn indexed_line<'a>(lines: &al_syntax::SourceLines<'a>, row: usize) -> Option<&'a str> {
+    lines.line_start(row)?;
+    if row + 1 == lines.len() && lines.line_bytes(row).is_empty() {
+        return None;
+    }
+    let line = lines.line(row);
+    if lines.line_bytes(row).ends_with(b"\r\n") {
+        return line.strip_suffix('\r');
+    }
+    Some(line)
+}
+
 /// Where a native finding is shown: the declaration of the object it is
 /// about. A file can declare several objects, so the finding's own object is
 /// looked up by kind and name; a finding that names no object of the file
 /// (a source or configuration error) falls back to the file's first object.
+///
+/// `lines` is the line table of the file's indexed parse, `None` when the
+/// file is not in the parse cache.
 fn native_finding_range(
     workspace: &Workspace,
     path: &std::path::Path,
     finding: &super::native_check::NativeFinding,
+    lines: Option<&al_syntax::SourceLines<'_>>,
 ) -> Result<crate::queries::Range, String> {
-    if let Some(entry) = workspace.file_index.cached_parse_entry(path) {
-        let text = &entry.0;
+    if let Some(lines) = lines {
         let info = workspace
             .file_index
             .object_info_named(path, &finding.object_name, Some(&finding.object_type))
@@ -964,10 +1034,7 @@ fn native_finding_range(
                     workspace.generation_revision()
                 )
             })?;
-        return Ok(ts_range_to_query_range(
-            info.range,
-            &al_syntax::SourceLines::new(text.as_bytes()),
-        ));
+        return Ok(ts_range_to_query_range(info.range, lines));
     }
 
     if path
@@ -1903,6 +1970,384 @@ pub(super) mod tests {
         );
     }
 
+    /// One loaded package: table `Customer` and codeunit `Pkg Legacy` with an
+    /// obsolete `Gone` and an obsolete `OldMethod`. AL-NC005 needs a package.
+    fn add_test_package(ws: &Workspace) {
+        let obsolete = |name: &str| al_symbols::MethodSymbol {
+            name: name.to_string(),
+            parameters: Vec::new(),
+            return_type: None,
+            attributes: vec![al_symbols::AttributeSymbol {
+                name: "Obsolete".to_string(),
+                arguments: vec!["'Package gone'".to_string(), "'24.0'".to_string()],
+            }],
+            is_local: false,
+        };
+        ws.symbols.add_entries(&[
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::ObjectKind::Table,
+                id: 18,
+                name: "Customer".to_string(),
+                package: "Base Application".to_string(),
+                ..Default::default()
+            },
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::ObjectKind::Codeunit,
+                id: 70,
+                name: "Pkg Legacy".to_string(),
+                package: "Base Application".to_string(),
+                methods: vec![obsolete("Gone"), obsolete("OldMethod")],
+                ..Default::default()
+            },
+        ]);
+    }
+
+    fn codes_in(diagnostics: &[SyntaxDiagnostic]) -> Vec<String> {
+        diagnostics.iter().map(|d| d.code.clone()).collect()
+    }
+
+    const BASE_FOO: &str =
+        "table 50100 Foo\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n    }\n}\n";
+    const BASE_BAR: &str =
+        "table 50100 Bar\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n    }\n}\n";
+    const FOO_EXT: &str = "tableextension 50101 FooExt extends Foo\n{\n}\n";
+
+    /// A workspace with `Foo` and `FooExt`, the call graph built, and `Foo`
+    /// then renamed to `Bar`.
+    fn renamed_base_after_a_build() -> (Workspace, Url) {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let table = Url::parse("file:///proj/Foo.al").unwrap();
+        let ext = Url::parse("file:///proj/FooExt.al").unwrap();
+        open_and_index(&ws, &table, BASE_FOO);
+        open_and_index(&ws, &ext, FOO_EXT);
+        let config = AlConfig::default();
+        let before = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(!before.iter().any(|code| code == "AL-NC005"), "{before:?}");
+        drop(ws.get_or_build_call_graph().unwrap());
+        open_and_index(&ws, &table, BASE_BAR);
+        (ws, ext)
+    }
+
+    /// With the transaction rules off no pass builds the graph again, and
+    /// the fast pass reports the extension of the renamed table.
+    #[test]
+    fn a_renamed_base_table_is_reported_on_its_extension_in_the_fast_pass() {
+        let (ws, ext) = renamed_base_after_a_build();
+        let mut config = AlConfig::default();
+        for code in ["AL-NL003", "AL-NL004"] {
+            config.native_lint_rules.insert(code.to_string(), false);
+        }
+        let codes = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(codes.iter().any(|code| code == "AL-NC005"), "{codes:?}");
+    }
+
+    /// The workspace pass computes the object checks before its own
+    /// transaction step, which builds the graph again.
+    #[test]
+    fn a_renamed_base_table_is_reported_by_the_workspace_pass_before_its_transaction_step() {
+        let (ws, ext) = renamed_base_after_a_build();
+        let config = AlConfig::default();
+        let path = ext.to_file_path().unwrap();
+        let codes: Vec<String> = native_workspace_diagnostics_at_root(&ws, &config, None)
+            .into_iter()
+            .filter(|(file, _)| *file == path)
+            .map(|(_, diagnostic)| diagnostic.code)
+            .collect();
+        assert!(codes.iter().any(|code| code == "AL-NC005"), "{codes:?}");
+        let fast = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(fast.iter().any(|code| code == "AL-NC005"), "{fast:?}");
+    }
+
+    /// A base table whose file has a syntax error is still the target of its
+    /// extension, before and after a call graph build.
+    #[test]
+    fn a_syntax_error_in_the_base_table_gives_no_dangling_extension() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let table = Url::parse("file:///proj/Foo.al").unwrap();
+        let ext = Url::parse("file:///proj/FooExt.al").unwrap();
+        open_and_index(&ws, &table, BASE_FOO);
+        open_and_index(&ws, &ext, FOO_EXT);
+        let config = AlConfig::default();
+        let broken = "table 50100 Foo\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n        field(2; \"Name\"; Text[\n    }\n}\n";
+        for build in [false, true] {
+            if build {
+                open_and_index(&ws, &table, BASE_FOO);
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            open_and_index(&ws, &table, broken);
+            let table_codes =
+                codes_in(&syntax_diagnostics_fast_at_root(&ws, &table, &config, None));
+            assert!(
+                ws.file_index
+                    .cached_parse_entry(&table.to_file_path().unwrap())
+                    .unwrap()
+                    .1
+                    .root_node()
+                    .has_error(),
+                "the table text must not parse: {table_codes:?}"
+            );
+            let codes = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+            assert!(
+                !codes.iter().any(|code| code == "AL-NC005"),
+                "build {build}: {codes:?}"
+            );
+        }
+    }
+
+    const LEGACY_OBSOLETE: &str = "codeunit 50100 Legacy\n{\n    [Obsolete('Use NewMethod', '25.0')]\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+    const LEGACY_ACTIVE: &str =
+        "codeunit 50100 Legacy\n{\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+    const LEGACY_CALLER: &str = "codeunit 50102 Caller\n{\n    trigger OnRun()\n    var\n        L: Codeunit Legacy;\n    begin\n        L.OldMethod();\n    end;\n}\n";
+
+    /// `[Obsolete]` removed from a workspace procedure after a call graph
+    /// build: the call bound to it stops being reported, although a package
+    /// procedure of the same name is still obsolete.
+    #[test]
+    fn an_obsolete_attribute_removed_after_a_build_leaves_the_caller() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let legacy = Url::parse("file:///proj/Legacy.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(&ws, &legacy, LEGACY_OBSOLETE);
+        open_and_index(&ws, &caller, LEGACY_CALLER);
+        let config = AlConfig::default();
+        let nl008 = |ws: &Workspace| {
+            codes_in(&syntax_diagnostics_fast_at_root(ws, &caller, &config, None))
+                .into_iter()
+                .filter(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE)
+                .count()
+        };
+        drop(ws.get_or_build_call_graph().unwrap());
+        assert_eq!(nl008(&ws), 1);
+        open_and_index(&ws, &legacy, LEGACY_ACTIVE);
+        assert_eq!(nl008(&ws), 0);
+        // And back: added after the build, the call is reported again.
+        drop(ws.get_or_build_call_graph().unwrap());
+        open_and_index(&ws, &legacy, LEGACY_OBSOLETE);
+        assert_eq!(nl008(&ws), 1);
+    }
+
+    /// A syntax error in the file of the active overload keeps its
+    /// declaration, so the unqualified call is not reported.
+    #[test]
+    fn a_syntax_error_in_the_active_overload_file_gives_no_new_obsolete_call() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let first = Url::parse("file:///proj/A.al").unwrap();
+        let second = Url::parse("file:///proj/B.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(&ws, &first, "codeunit 50100 A\n{\n    [Obsolete('Gone', '25.0')]\n    procedure Shared()\n    begin\n    end;\n}\n");
+        let active = "codeunit 50101 B\n{\n    procedure Shared()\n    begin\n    end;\n\n    procedure Other()\n    begin\n    end;\n}\n";
+        let broken = "codeunit 50101 B\n{\n    procedure Shared()\n    begin\n    end;\n\n    procedure Other()\n    var\n        Value: Integer;\n    begin\n        Value := ;\n    end;\n}\n";
+        open_and_index(&ws, &second, active);
+        open_and_index(&ws, &caller, "codeunit 50102 Caller\n{\n    trigger OnRun()\n    begin\n        Shared();\n    end;\n}\n");
+        let config = AlConfig::default();
+        let nl008 = |ws: &Workspace| {
+            codes_in(&syntax_diagnostics_fast_at_root(ws, &caller, &config, None))
+                .into_iter()
+                .filter(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE)
+                .count()
+        };
+        assert_eq!(nl008(&ws), 0);
+        for build in [false, true] {
+            if build {
+                open_and_index(&ws, &second, active);
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            open_and_index(&ws, &second, broken);
+            assert_eq!(nl008(&ws), 0, "build {build}");
+        }
+    }
+
+    /// Package objects are still targets and package `[Obsolete]`
+    /// procedures still warn, before and after a call graph build.
+    #[test]
+    fn package_targets_and_package_obsolete_procedures_still_count() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let ext = Url::parse("file:///proj/CustExt.al").unwrap();
+        let missing = Url::parse("file:///proj/MissingExt.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(
+            &ws,
+            &ext,
+            "tableextension 50101 CustExt extends Customer\n{\n}\n",
+        );
+        open_and_index(
+            &ws,
+            &missing,
+            "tableextension 50103 MissingExt extends Nowhere\n{\n}\n",
+        );
+        open_and_index(&ws, &caller, "codeunit 50102 Caller\n{\n    trigger OnRun()\n    var\n        P: Codeunit \"Pkg Legacy\";\n    begin\n        P.Gone();\n    end;\n}\n");
+        let config = AlConfig::default();
+        for build in [false, true] {
+            if build {
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            let codes =
+                |uri: &Url| codes_in(&syntax_diagnostics_fast_at_root(&ws, uri, &config, None));
+            assert!(
+                !codes(&ext).iter().any(|code| code == "AL-NC005"),
+                "build {build}"
+            );
+            assert!(
+                codes(&missing).iter().any(|code| code == "AL-NC005"),
+                "build {build}"
+            );
+            assert!(
+                codes(&caller)
+                    .iter()
+                    .any(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE),
+                "build {build}"
+            );
+        }
+    }
+
+    /// A re-index does not wait for the facts walk: the walk is held inside
+    /// the extraction of one file while another thread indexes that file.
+    #[test]
+    fn a_reindex_does_not_wait_for_the_facts_walk() {
+        use std::sync::{mpsc, Arc, Barrier};
+        let ws = Workspace::new();
+        let held = std::path::PathBuf::from("/facts-walk-hold/Held.al");
+        for index in 0..20 {
+            ws.file_index.add_file(
+                std::path::PathBuf::from(format!("/facts-walk-hold/F{index}.al")),
+                format!("codeunit {} C{index} {{ }}", 50000 + index),
+            );
+        }
+        ws.file_index
+            .add_file(held.clone(), "codeunit 50100 Held { }".to_string());
+        let (reached, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        super::super::native_facts::hold::set(held.clone(), reached.clone(), release.clone());
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| super::super::native_facts::facts(&ws).files.len());
+            reached.wait();
+            let (done, finished) = mpsc::channel();
+            let writer = {
+                let (ws, held) = (&ws, held.clone());
+                scope.spawn(move || {
+                    ws.file_index.add_file(
+                        held,
+                        "codeunit 50100 Held { procedure P() begin end; }".to_string(),
+                    );
+                    done.send(()).unwrap();
+                })
+            };
+            let wrote = finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .is_ok();
+            release.wait();
+            writer.join().unwrap();
+            assert!(wrote, "the re-index waited for the facts walk");
+            // The held file was re-indexed during its extraction, so the
+            // walk leaves its facts to the next pass.
+            assert_eq!(walk.join().unwrap(), 20);
+        });
+        let facts = super::super::native_facts::facts(&ws);
+        assert_eq!(facts.files.len(), 21);
+        assert_eq!(facts.files[&held].procedure_names, ["p"]);
+    }
+
+    /// Facts stored while a file had no object row bind its table once the
+    /// row is there.
+    #[test]
+    fn facts_stored_before_the_object_row_bind_the_table_once_it_is_added() {
+        let ws = Workspace::new();
+        let table = std::path::PathBuf::from("/proj/Buffer.al");
+        let caller = std::path::PathBuf::from("/proj/Caller.al");
+        ws.file_index.add_file(
+            table.clone(),
+            "table 50100 Buffer\n{\n    fields\n    {\n        field(1; \"Code\"; Code[20]) { }\n    }\n}\n".to_string(),
+        );
+        ws.file_index.add_file(
+            caller.clone(),
+            "codeunit 50101 Caller\n{\n    trigger OnRun()\n    var\n        Buffer: Record Buffer;\n    begin\n        Buffer.\"Missing\" := '';\n    end;\n}\n".to_string(),
+        );
+        let (_, row) = ws.file_index.object_infos.remove(&table).unwrap();
+        drop(super::super::native_facts::facts(&ws));
+        ws.file_index.object_infos.insert(table.clone(), row);
+        let codes: Vec<String> = native_workspace_diagnostics_impl(
+            &ws,
+            &AlConfig::default(),
+            None,
+            false,
+            Some(&caller),
+        )
+        .into_iter()
+        .map(|(_, diagnostic)| diagnostic.code)
+        .collect();
+        assert!(codes.iter().any(|code| code == "AL0132"), "{codes:?}");
+        assert!(!codes.iter().any(|code| code == "AL0118"), "{codes:?}");
+    }
+
+    /// The architecture end column reads a line from the table as
+    /// `str::lines` gives it.
+    #[test]
+    fn indexed_line_matches_str_lines() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "\n",
+            "a\r\nb",
+            "x\r\n\r\n",
+            "a\rb\n",
+            "a\r",
+            "é\nz",
+        ] {
+            let lines = al_syntax::SourceLines::new(text.as_bytes());
+            for row in 0..4 {
+                assert_eq!(
+                    indexed_line(&lines, row),
+                    text.lines().nth(row),
+                    "{text:?} {row}"
+                );
+            }
+        }
+    }
+
+    /// The ranges of many native findings in one file come from one line
+    /// table of that file.
+    #[test]
+    fn native_findings_in_one_file_share_one_line_table() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/proj/Dup.al"),
+            "table 50100 A\n{\n    fields\n    {\n        field(1; F1; Integer) { }\n        field(1; F2; Integer) { }\n        field(1; F3; Integer) { }\n    }\n}\n\ntable 50100 B\n{\n}\n".to_string(),
+        );
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/proj/Other.al"),
+            "codeunit 50101 C\n{\n}\n\ncodeunit 50101 D\n{\n}\n".to_string(),
+        );
+        let before = line_tables_built();
+        let native: Vec<_> =
+            native_workspace_diagnostics_impl(&ws, &AlConfig::default(), None, false, None)
+                .into_iter()
+                .filter(|(_, diagnostic)| diagnostic.code.starts_with("AL-NC"))
+                .collect();
+        let built = line_tables_built() - before;
+        let files: std::collections::HashSet<_> = native.iter().map(|(path, _)| path).collect();
+        assert!(native.len() > files.len(), "{native:?}");
+        assert_eq!(built, files.len(), "{native:?}");
+    }
+
+    thread_local! {
+        static LINE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Note one line table built for finding ranges on this thread.
+    pub(super) fn count_line_table() {
+        LINE_TABLES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn line_tables_built() -> usize {
+        LINE_TABLES.with(std::cell::Cell::get)
+    }
+
     thread_local! {
         static EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1971,7 +2416,7 @@ pub(super) mod tests {
             2,
             "{after:?}"
         );
-        assert!(copies <= 2, "texts copied: {copies}");
+        assert_eq!(copies, 0, "texts copied");
         assert_eq!(parses, 0, "files parsed");
         assert!(extractions <= 1, "files extracted: {extractions}");
         assert_eq!(computed, 1, "files whose facts were computed");

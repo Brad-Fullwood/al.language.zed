@@ -89,16 +89,22 @@ pub(crate) fn handle_rename(
     )))
 }
 
+/// The range and placeholder of a symbol that can be renamed. `Err` carries
+/// the reason a named symbol cannot be renamed, for the client to show.
 pub(crate) fn handle_prepare_rename(
     server: &AlServer,
     uri: &Url,
     position: Position,
-) -> Option<PrepareRenameResponse> {
+) -> Result<Option<PrepareRenameResponse>, String> {
     let core_pos = position.into();
-    let (range, placeholder) =
-        al_analysis::queries::rename::prepare_rename(&server.workspace, uri, core_pos)?;
-    Some(PrepareRenameResponse::RangeWithPlaceholder {
+    let Some((range, placeholder)) =
+        al_analysis::queries::rename::prepare_rename_checked(&server.workspace, uri, core_pos)
+            .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: range.into(),
         placeholder,
-    })
+    }))
 }

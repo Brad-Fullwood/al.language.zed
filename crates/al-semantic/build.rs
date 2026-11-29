@@ -13,8 +13,10 @@ fn main() {
 /// at runtime through the OUT_DIR path baked in at compile time. A release
 /// build does not keep that path (see `build_output_dir` in src/host.rs) and
 /// finds the bridge in bridge/ beside the executable or in AL_BRIDGE_DIR, so a
-/// release build run from a checkout needs AL_BRIDGE_DIR set to
-/// target/release/build/al-semantic-*/out/bridge.
+/// release build run from a checkout needs AL_BRIDGE_DIR set to that folder:
+/// target/release/build/al-semantic-<hash>/out/bridge, or
+/// target/release/build/al-semantic/<hash>/out/bridge with the build folder
+/// layout of newer cargo.
 fn build_semantic_bridge() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let bridge_dir = manifest_dir.join("bridge");
