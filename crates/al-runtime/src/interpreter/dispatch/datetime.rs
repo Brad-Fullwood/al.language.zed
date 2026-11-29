@@ -131,7 +131,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 /// Validate a year/month/day and convert it to the AL day carrier.
-fn checked_al_date(year: i64, month: i64, day: i64) -> Option<i64> {
+pub(super) fn checked_al_date(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }

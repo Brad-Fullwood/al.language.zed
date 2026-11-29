@@ -201,7 +201,9 @@ pub(crate) fn render_value_xml(v: &Value) -> String {
     }
 }
 
-/// Render a milliseconds-since-midnight carrier as `HH:MM:SS[.fff]`.
+/// Render a milliseconds-since-midnight carrier as the XML `HH:MM:SS[.f]`,
+/// the fraction without trailing zeros (server row evaluate.time.xml gives
+/// `13:30:01.5`).
 fn render_time_ms(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
@@ -209,7 +211,8 @@ fn render_time_ms(ms: i64) -> String {
     if millis == 0 {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
-        format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+        let fraction = format!("{millis:03}");
+        format!("{h:02}:{m:02}:{s:02}.{}", fraction.trim_end_matches('0'))
     }
 }
 

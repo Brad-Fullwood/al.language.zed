@@ -63,32 +63,14 @@ differ	format.opt.default	the replay harness declares no Option variable with me
 differ	format.opt.1	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
 differ	format.opt.2	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
 differ	format.opt.9	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
-differ	format.guid	Evaluate into a Guid is not implemented
-differ	format.guid9	Evaluate into a Guid is not implemented
 differ	format.dateformula	the replay harness declares no DateFormula variable
 differ	format.enum	the replay harness declares no enum object, so the member caption is not known
 differ	format.enum.name	the replay harness declares no enum object, so the member ordinal is not known
-differ	evaluate.int.overflow	the server raises an error and the local runtime does not
-differ	evaluate.dec.xml	the local runtime raises an error and the server does not
-differ	evaluate.dec.xml.comma	the error text differs from the server
-differ	evaluate.date.us	the local runtime does not support this
-differ	evaluate.date.iso	the local runtime does not support this
-differ	evaluate.date.xml	the local runtime raises an error and the server does not
-differ	evaluate.date.digits	the local runtime does not support this
-differ	evaluate.date.bad	the error text differs from the server
-differ	evaluate.date.empty	the local runtime does not support this
-differ	evaluate.time	the local runtime does not support this
-differ	evaluate.time.ampm	the local runtime does not support this
-differ	evaluate.time.xml	the local runtime raises an error and the server does not
-differ	evaluate.datetime.xml	the local runtime raises an error and the server does not
-differ	evaluate.duration	the local runtime does not support this
 differ	evaluate.option.name	the local runtime does not support this
 differ	evaluate.option.ordinal	the local runtime does not support this
 differ	evaluate.option.bad	the error text differs from the server
-differ	evaluate.guid	the local runtime does not support this
 differ	evaluate.dateformula	the local runtime does not support this
 differ	evaluate.dateformula.bad	the error text differs from the server
-differ	isnullguid.set	the local runtime does not support this
 differ	tb.appendline	the local runtime does not support this
 differ	enum.asinteger	the local runtime does not support this
 differ	enum.fromint	the result differs from the server

@@ -20,6 +20,7 @@
 
 pub mod datetime;
 pub mod dialog;
+mod evaluate;
 pub mod events;
 pub mod frames;
 pub mod numeric;

@@ -356,25 +356,40 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
     })
 }
 
-/// `Evaluate(var x, text)`: the value `text` spells, of `x`'s type. The new
-/// value goes back to `x` through the call's var write-back; the result is
-/// whether it parsed. Formats are the invariant ones (`12.5`, `true`).
+/// `Evaluate(var x, text[, format])`: the value `text` spells, of `x`'s
+/// type. The new value goes back to `x` through the call's var write-back,
+/// and the result is whether it parsed. Format number 9 reads the XML forms.
 pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), Eval> {
-    let (target, raw) = match args {
-        [target, Value::Text(raw) | Value::Code(raw)] => (target, raw.as_str()),
-        [_, other] => {
+    let (target, raw, format) = match args {
+        [target, Value::Text(raw) | Value::Code(raw)] => (target, raw.as_str(), 0),
+        [target, Value::Text(raw) | Value::Code(raw), Value::Integer(format)] => {
+            (target, raw.as_str(), *format)
+        }
+        [_, other, ..] if !matches!(other, Value::Text(_) | Value::Code(_)) => {
             return Err(eval_error(format!(
                 "Evaluate expects Text as its second argument, got {}",
                 other.type_name()
             )))
         }
-        _ => return Err(eval_error("Evaluate expects (var Variable, Text)")),
+        _ => {
+            return Err(eval_error(
+                "Evaluate expects (var Variable, Text[, Integer])",
+            ))
+        }
     };
+    let xml = format == 9;
     let text = raw.trim();
-    // Numbers as Format shows them group thousands: `1,234.5`.
-    let number = text.replace(',', "");
+    // Numbers as Format shows them group thousands: `1,234.5`. The XML form
+    // has no separator (row evaluate.dec.xml.comma).
+    let number = if xml {
+        text.to_string()
+    } else {
+        text.replace(',', "")
+    };
     let parsed = match target {
-        Value::Integer(_) => number.parse::<i64>().ok().map(Value::Integer),
+        // Server row evaluate.int.overflow: a number past the Integer range
+        // does not evaluate.
+        Value::Integer(_) => number.parse::<i32>().ok().map(|n| Value::Integer(n.into())),
         Value::BigInteger(_) => number
             .trim_end_matches(['l', 'L'])
             .parse::<i64>()
@@ -391,6 +406,11 @@ pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), 
         },
         Value::Text(_) => Some(Value::Text(raw.to_string())),
         Value::Code(_) => Some(Value::Code(text.to_uppercase())),
+        Value::Date(_) => super::evaluate::parse_date(text, xml),
+        Value::Time(_) | Value::UndefinedTime => super::evaluate::parse_time(text, xml),
+        Value::DateTime(_) => super::evaluate::parse_datetime(text, xml),
+        Value::Duration(_) => super::evaluate::parse_duration(text),
+        Value::Guid(_) => super::evaluate::parse_guid(text),
         other => {
             return Err(crate::interpreter::unsupported_error(format!(
                 "Evaluate into {}",
