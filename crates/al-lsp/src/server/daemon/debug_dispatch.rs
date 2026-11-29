@@ -2651,6 +2651,33 @@ mod review_a2_tests {
         assert!(ws.debug_session.lock().await.is_none());
     }
 
+    /// On a cloud tenant the registry lists, the shutdown runs outside any
+    /// request, so the guard checks the session's own tenant and the stop is
+    /// sent: the silent hub holds it until the timeout.
+    #[tokio::test]
+    async fn shutdown_sends_the_stop_for_a_listed_cloud_tenant() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            environment_name: Some("SANDBOX".into()),
+            tenant: al_bc::tenant_guard::install_test_registry().to_string(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT,
+            "the stop was not sent: {waited:?}"
+        );
+    }
+
     /// The shutdown stop waits at most [`FORGET_STOP_TIMEOUT`], for a hub that
     /// never answers and for a slot another request holds.
     #[tokio::test]
