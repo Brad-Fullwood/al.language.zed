@@ -3,7 +3,7 @@ use super::types::{
 };
 use tree_sitter::{Node, Tree};
 
-use super::{byte_col_to_utf16_col, get_source_line, traversal::walk_tree};
+use super::{byte_col_to_utf16_col, traversal::walk_tree, SourceLines};
 
 /// Extract folding ranges from a parsed tree.
 ///
@@ -19,10 +19,11 @@ use super::{byte_col_to_utf16_col, get_source_line, traversal::walk_tree};
 pub fn extract_folding_ranges(tree: &Tree, text: &str) -> Vec<FoldingRange> {
     let root = tree.root_node();
     let source = text.as_bytes();
+    let line_index = SourceLines::new(source);
     let mut ranges = Vec::new();
 
-    extract_structural_ranges(root, source, &mut ranges);
-    extract_region_ranges(root, source, &mut ranges);
+    extract_structural_ranges(root, &line_index, &mut ranges);
+    extract_region_ranges(root, source, &line_index, &mut ranges);
     extract_comment_block_ranges(text, &mut ranges);
 
     ranges
@@ -58,7 +59,12 @@ fn directive_region_kind(text: &str) -> Option<RegionMarker> {
 /// Fold `#region … #endregion` preprocessor blocks. `directive` nodes span the
 /// whole `#…` line; they are paired with a stack so nested regions fold
 /// independently and unmatched markers are ignored.
-fn extract_region_ranges(root: Node, source: &[u8], ranges: &mut Vec<FoldingRange>) {
+fn extract_region_ranges(
+    root: Node,
+    source: &[u8],
+    line_index: &SourceLines<'_>,
+    ranges: &mut Vec<FoldingRange>,
+) {
     // Collect region markers as owned data — `walk_tree` hands the closure a
     // node that does not outlive the call, so `Node`s cannot be stored.
     struct Marker {
@@ -98,8 +104,8 @@ fn extract_region_ranges(root: Node, source: &[u8], ranges: &mut Vec<FoldingRang
             RegionMarker::End => {
                 if let Some((start_row, start_col)) = open.pop() {
                     if start_row < marker.end_row {
-                        let start_line_str = get_source_line(source, start_row);
-                        let end_line_str = get_source_line(source, marker.end_row);
+                        let start_line_str = line_index.line(start_row);
+                        let end_line_str = line_index.line(marker.end_row);
                         ranges.push(FoldingRange {
                             start_line: start_row as u32,
                             start_character: Some(byte_col_to_utf16_col(start_line_str, start_col)),
@@ -117,7 +123,11 @@ fn extract_region_ranges(root: Node, source: &[u8], ranges: &mut Vec<FoldingRang
     }
 }
 
-fn extract_structural_ranges(root: Node, source: &[u8], ranges: &mut Vec<FoldingRange>) {
+fn extract_structural_ranges(
+    root: Node,
+    line_index: &SourceLines<'_>,
+    ranges: &mut Vec<FoldingRange>,
+) {
     walk_tree(root, &mut |node| {
         match node.kind() {
             // Object bodies (`{ ... }`) fold via the `object_body` arm below,
@@ -146,7 +156,7 @@ fn extract_structural_ranges(root: Node, source: &[u8], ranges: &mut Vec<Folding
             | "enum_value_declaration"
                 if node.start_position().row < node.end_position().row =>
             {
-                add_range(node, FoldingRangeKind::Region, source, ranges);
+                add_range(node, FoldingRangeKind::Region, line_index, ranges);
             }
 
             "comment" => {
@@ -154,8 +164,8 @@ fn extract_structural_ranges(root: Node, source: &[u8], ranges: &mut Vec<Folding
                 let end = node.end_position();
                 // Only fold multi-line block comments (/* ... */)
                 if start.row < end.row {
-                    let start_line_str = get_source_line(source, start.row);
-                    let end_line_str = get_source_line(source, end.row);
+                    let start_line_str = line_index.line(start.row);
+                    let end_line_str = line_index.line(end.row);
                     ranges.push(FoldingRange {
                         start_line: start.row as u32,
                         start_character: Some(byte_col_to_utf16_col(start_line_str, start.column)),
@@ -171,14 +181,19 @@ fn extract_structural_ranges(root: Node, source: &[u8], ranges: &mut Vec<Folding
     });
 }
 
-fn add_range(node: Node, kind: FoldingRangeKind, source: &[u8], ranges: &mut Vec<FoldingRange>) {
+fn add_range(
+    node: Node,
+    kind: FoldingRangeKind,
+    line_index: &SourceLines<'_>,
+    ranges: &mut Vec<FoldingRange>,
+) {
     let start = node.start_position();
     let end = node.end_position();
-    let start_line_str = get_source_line(source, start.row);
+    let start_line_str = line_index.line(start.row);
     let end_line_str = if end.row == start.row {
         start_line_str
     } else {
-        get_source_line(source, end.row)
+        line_index.line(end.row)
     };
     ranges.push(FoldingRange {
         start_line: start.row as u32,
