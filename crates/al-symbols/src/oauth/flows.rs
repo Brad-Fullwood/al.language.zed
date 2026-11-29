@@ -367,16 +367,15 @@ pub(super) async fn device_code_flow(
     let token_url = auth.url(tenant, "token");
     let scope = auth.scope_string();
 
-    let dc: DeviceCodeResponse = client
+    let resp = client
         .post(&device_url)
         .form(&[
             ("client_id", auth.client_id.as_str()),
             ("scope", scope.as_str()),
         ])
         .send()
-        .await?
-        .json()
         .await?;
+    let dc = read_device_code_response(resp).await?;
 
     // The prompt claims an opened window only when the opener started.
     let opened = open_window && {
@@ -506,6 +505,33 @@ pub(super) fn parse_token_error<T>(body: &str) -> Result<T, OAuthError> {
         error: err.error,
         description: err.error_description,
     })
+}
+
+/// The devicecode answer, or the Entra error it carries. A 400 holds the
+/// AADSTS code in `error_description`.
+async fn read_device_code_response(
+    resp: reqwest::Response,
+) -> Result<DeviceCodeResponse, OAuthError> {
+    if resp.status().is_success() {
+        return Ok(resp.json().await?);
+    }
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    match serde_json::from_str::<TokenErrorResponse>(&body) {
+        Ok(e) => Err(OAuthError::Protocol {
+            error: e.error,
+            description: e.error_description,
+        }),
+        // error_for_status() drops the body, and parse_token_error() labels a
+        // non-JSON body "unknown", so the status and a capped body are kept here.
+        Err(_) => {
+            let first_200: String = body.chars().take(200).collect();
+            Err(OAuthError::Protocol {
+                error: format!("HTTP {}", status.as_u16()),
+                description: al_bc::bc_client::sanitize_error_body(&first_200),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -704,6 +730,85 @@ mod tests {
             }
             other => panic!("expected Protocol error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn device_code_error_keeps_the_entra_description() {
+        // Entra answers a bad app id with HTTP 400 and an OAuth error body. The
+        // AADSTS text reaches the caller.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":"unauthorized_client","error_description":"AADSTS700016: Application with identifier 'x' was not found in the directory"}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { error, description }) => {
+                assert_eq!(error, "unauthorized_client");
+                assert!(description.contains("AADSTS700016"), "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn device_code_error_without_json_names_the_status() {
+        // A non-JSON error page keeps the status code and a capped body prefix.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = format!("<html>{}", "x".repeat(300));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { error, description }) => {
+                assert_eq!(error, "HTTP 500");
+                assert!(description.starts_with("<html>"), "{description}");
+                assert!(description.chars().count() <= 200, "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn device_code_success_still_decodes() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"device_code":"d","user_code":"U","verification_uri":"https://login.microsoft.com/device","expires_in":900,"interval":5}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        let dc = read_device_code_response(resp).await.expect("success body");
+        assert_eq!(dc.user_code, "U");
     }
 
     #[tokio::test]
