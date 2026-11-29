@@ -447,6 +447,18 @@ test_plugin_manual_install() {
         fi
         pass "plugin manual install ${case_os}: no releases/latest"
     done
+    # Under Git Bash, PowerShell gets the folder in its Windows form.
+    cat > "${dir}/stub/cygpath" <<'STUB'
+#!/bin/sh
+[ "$1" = -w ] || exit 2
+printf '%s\n' 'C:\fake\al-bc\bin'
+STUB
+    chmod 755 "${dir}/stub/cygpath"
+    run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
+        bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
+    expect_exit 127 "plugin manual install with cygpath: no binaries found"
+    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" "plugin manual install with cygpath: Expand-Archive gets the Windows path"
+    rm -f "${dir}/stub/cygpath"
 }
 
 main() {
