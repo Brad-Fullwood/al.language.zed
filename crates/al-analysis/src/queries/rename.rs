@@ -240,8 +240,14 @@ pub fn rename(
     }
 
     let current_path = uri.to_file_path().ok();
-    for entry in workspace.file_index.files.iter() {
-        let file_path = entry.key().clone();
+    // The iterator holds a shard of the map, so the work runs after it.
+    let paths: Vec<std::path::PathBuf> = workspace
+        .file_index
+        .files
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    for file_path in paths {
         if current_path.as_ref() == Some(&file_path) {
             continue;
         }
