@@ -1444,9 +1444,19 @@ async fn ping_is_answered_while_eight_calls_wait() {
 async fn a_call_cancelled_while_it_waits_never_answers() {
     let workspace = ws();
     let guard = workspace.project.write().await;
-    let mut pipe = start_server(Arc::clone(&workspace), permits(1));
+    let call_permits = permits(1);
+    let mut pipe = start_server(Arc::clone(&workspace), Arc::clone(&call_permits));
     handshake(&mut pipe).await;
     send(&mut pipe.input, status_call(1)).await;
+    // Call 2 must be the one that waits, so wait until call 1 holds the permit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while call_permits.available_permits() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "call 1 never took the only permit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     send(&mut pipe.input, status_call(2)).await;
     send(&mut pipe.input, cancelled(2)).await;
     // The reader handles messages in order. This answer shows the cancel was
