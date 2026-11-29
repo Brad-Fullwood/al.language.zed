@@ -117,6 +117,8 @@ fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
     use crate::interpreter::value::{ymd_from_al_days, MS_PER_DAY};
     let text = match (value, number) {
         (Value::Boolean(_) | Value::Duration(_), 1) => render_value(value),
+        // Server row tb.appendline: formats 1 and 2 of a Char are the character.
+        (Value::Char(_), 1 | 2) => render_value(value),
         (Value::Boolean(b), 2) => if *b { "1" } else { "0" }.to_string(),
         (Value::Date(0) | Value::UndefinedTime | Value::DateTime(0), 1 | 2) => String::new(),
         (Value::Date(_) | Value::Time(_), 1) => render_value(value),

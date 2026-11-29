@@ -71,7 +71,6 @@ differ	evaluate.option.ordinal	the replay harness declares no Option variable wi
 differ	evaluate.option.bad	the replay harness declares no Option variable with members
 differ	evaluate.dateformula	the replay harness declares no DateFormula variable
 differ	evaluate.dateformula.bad	the replay harness declares no DateFormula variable
-differ	tb.appendline	Format number 2 of a Char (its character code) is not implemented
 differ	enum.asinteger	the replay harness declares no enum object, so the member ordinal is not known
 differ	enum.fromint	the replay harness declares no enum object, so Format shows the member name where the server shows its caption
 differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
