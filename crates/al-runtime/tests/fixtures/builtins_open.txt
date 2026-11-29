@@ -54,41 +54,20 @@ no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
-differ	strsubstno.date	the result differs from the server
 differ	maxstrlen.text	the local runtime does not support this
 differ	power.frac	the result differs from the server
 differ	decimal.precision	the result differs from the server
-differ	date2dmy.year	the result differs from the server
-differ	date2dwy.year	the result differs from the server
 differ	calcdate.datformula	the local runtime does not support this
-differ	time.minus	the difference is right, Format groups thousands of a number where the server does not (row format.int.default)
-differ	format.int.default	the result differs from the server
-differ	format.date.default	the result differs from the server
-differ	format.date.1	the local runtime does not support this
-differ	format.date.2	the local runtime does not support this
-differ	format.time.default	the result differs from the server
-differ	format.time.1	the local runtime does not support this
-differ	format.time.2	the local runtime does not support this
-differ	format.datetime.default	the result differs from the server
-differ	format.datetime.1	the local runtime does not support this
-differ	format.datetime.2	the local runtime does not support this
-differ	format.bool.1	the local runtime does not support this
-differ	format.bool.2	the local runtime does not support this
-differ	format.bigint.default	the result differs from the server
 differ	format.dur.2	format 2 of a Duration is not implemented, the server gives "1 2 30 5"
-differ	format.opt.default	the local runtime does not support this
-differ	format.opt.1	the local runtime does not support this
-differ	format.opt.2	the local runtime does not support this
-differ	format.opt.9	the local runtime does not support this
-differ	format.int.length	the result differs from the server
-differ	format.neglength	the result differs from the server
-differ	format.string.bool	the local runtime does not support this
-differ	format.guid	the local runtime does not support this
-differ	format.guid9	the local runtime does not support this
-differ	format.dateformula	the local runtime does not support this
-differ	format.enum	the local runtime does not support this
-differ	format.enum.name	the local runtime does not support this
-differ	evaluate.int.thousands	the result differs from the server
+differ	format.opt.default	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.1	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.2	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.opt.9	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
+differ	format.guid	Evaluate into a Guid is not implemented
+differ	format.guid9	Evaluate into a Guid is not implemented
+differ	format.dateformula	the replay harness declares no DateFormula variable
+differ	format.enum	the replay harness declares no enum object, so the member caption is not known
+differ	format.enum.name	the replay harness declares no enum object, so the member ordinal is not known
 differ	evaluate.int.overflow	the server raises an error and the local runtime does not
 differ	evaluate.dec.xml	the local runtime raises an error and the server does not
 differ	evaluate.dec.xml.comma	the error text differs from the server
@@ -107,7 +86,6 @@ differ	evaluate.option.name	the local runtime does not support this
 differ	evaluate.option.ordinal	the local runtime does not support this
 differ	evaluate.option.bad	the error text differs from the server
 differ	evaluate.guid	the local runtime does not support this
-differ	evaluate.bigint	the result differs from the server
 differ	evaluate.dateformula	the local runtime does not support this
 differ	evaluate.dateformula.bad	the error text differs from the server
 differ	isnullguid.set	the local runtime does not support this
@@ -115,12 +93,5 @@ differ	tb.appendline	the local runtime does not support this
 differ	enum.asinteger	the local runtime does not support this
 differ	enum.fromint	the result differs from the server
 differ	json.array.indexof	the result differs from the server
-differ	json.value.asbiginteger	the result differs from the server
 differ	json.value.asdate	the local runtime does not support this
 differ	json.decimal.writeto	the result differs from the server
-differ	format.len.text.neg	the result differs from the server
-differ	format.len.dec	the result differs from the server
-differ	format.len.date	the result differs from the server
-differ	format.len.int.format	the result differs from the server
-differ	strsubstno.int	the result differs from the server
-differ	error.int	the error text differs from the server

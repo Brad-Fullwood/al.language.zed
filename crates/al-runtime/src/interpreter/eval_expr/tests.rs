@@ -1027,7 +1027,7 @@ fn undefined_time_formats_empty() {
     use crate::interpreter::dispatch::render::{render_value, render_value_xml};
     assert_eq!(render_value(&Value::UndefinedTime), "");
     assert_eq!(render_value_xml(&Value::UndefinedTime), "");
-    assert_eq!(render_value(&Value::Time(0)), "00:00:00");
+    assert_eq!(render_value(&Value::Time(0)), "12:00:00 AM");
 }
 
 #[test]

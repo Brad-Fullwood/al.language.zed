@@ -23,12 +23,15 @@ pub(super) fn builtin_strsubstno(args: &[Value]) -> Eval {
 
 /// `Format(value[, length[, format]])` — convert a value to Text.
 ///
-/// The default (format number 0) and XML (format number 9) renderings are
-/// implemented; any other format number or a custom `<...>` format string is
-/// an explicit error rather than a silently ignored argument. `length`
-/// follows BC: positive → exactly `length` characters (right-padded or
-/// truncated), negative → right-justified in `abs(length)` characters, 0 →
-/// unconstrained.
+/// Format numbers 0, 1, 2 and 9 and picture strings are implemented. A
+/// format the runtime does not know is an explicit error.
+///
+/// `length` follows the server rows of builtins_server.txt (format.len.*,
+/// format.int.length, format.neglength): a positive length keeps the first
+/// `length` characters and pads to `length`, on the left for a number, Date,
+/// Time or DateTime and on the right for anything else. A negative length
+/// keeps the first `abs(length)` characters and adds no padding. 0 leaves the
+/// text as it is.
 pub(super) fn builtin_format(args: &[Value]) -> Eval {
     let Some(value) = args.first() else {
         return eval_error("Format() requires at least 1 argument");
@@ -39,11 +42,14 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
     let rendered = match args.get(2) {
         None | Some(Value::Integer(0)) => render_value(value),
         Some(Value::Integer(9)) => render_value_xml(value),
-        // Server row format.dur.1: format 1 of a Duration is the default text.
-        Some(Value::Integer(1)) if matches!(value, Value::Duration(_)) => render_value(value),
-        Some(Value::Integer(n)) => match super::picture::render_standard(value, *n) {
-            Ok(text) => text,
-            Err(error) => return crate::interpreter::unsupported_error(format!("Format: {error}")),
+        Some(Value::Integer(n)) => match render_standard_by_type(value, *n) {
+            Some(text) => text,
+            None => match super::picture::render_standard(value, *n) {
+                Ok(text) => text,
+                Err(error) => {
+                    return crate::interpreter::unsupported_error(format!("Format: {error}"))
+                }
+            },
         },
         Some(Value::Text(s)) | Some(Value::Code(s)) if s.is_empty() => render_value(value),
         Some(Value::Text(s)) | Some(Value::Code(s)) => {
@@ -80,17 +86,94 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
         return eval_error(message);
     }
     let mut chars: Vec<char> = rendered.chars().collect();
-    if chars.len() > width {
+    if chars.len() >= width || length < 0 {
         chars.truncate(width);
         return Eval::Normal(Value::Text(chars.into_iter().collect()));
     }
     let padding = std::iter::repeat_n(' ', width - chars.len());
-    let text: String = if length > 0 {
-        chars.into_iter().chain(padding).collect()
-    } else {
+    let right_aligned = matches!(
+        value,
+        Value::Integer(_)
+            | Value::BigInteger(_)
+            | Value::Decimal(_)
+            | Value::Date(_)
+            | Value::Time(_)
+            | Value::UndefinedTime
+            | Value::DateTime(_)
+    );
+    let text: String = if right_aligned {
         padding.chain(chars).collect()
+    } else {
+        chars.into_iter().chain(padding).collect()
     };
     Eval::Normal(Value::Text(text))
+}
+
+/// Format numbers 1 and 2 of the types whose text is not built from a number
+/// picture, from the server rows format.bool.*, format.date.*, format.time.*,
+/// format.datetime.* and format.dur.1 (builtins_server.txt, language 1033).
+/// `None` hands the value to the number pictures.
+fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
+    use crate::interpreter::value::{ymd_from_al_days, MS_PER_DAY};
+    let text = match (value, number) {
+        (Value::Boolean(_) | Value::Duration(_), 1) => render_value(value),
+        (Value::Boolean(b), 2) => if *b { "1" } else { "0" }.to_string(),
+        (Value::Date(0) | Value::UndefinedTime | Value::DateTime(0), 1 | 2) => String::new(),
+        (Value::Date(_) | Value::Time(_), 1) => render_value(value),
+        (Value::Date(d), 2) => {
+            let (y, m, day) = ymd_from_al_days(*d);
+            format!("{m:02}{day:02}{:02}D", y.rem_euclid(100))
+        }
+        (Value::Time(t), 2) => {
+            let seconds = t.div_euclid(1000);
+            let (h, m, s) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
+            format!("{h:02}{m:02}{s:02}T")
+        }
+        (Value::DateTime(dt), 1) => {
+            let date = render_date_short(dt.div_euclid(MS_PER_DAY));
+            format!(
+                "{date} {}",
+                render_clock(dt.rem_euclid(MS_PER_DAY), true, true)
+            )
+        }
+        (Value::DateTime(_), 2) => render_value(value),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// A date as `MM/DD/YY` (server rows format.date.default, strsubstno.date).
+fn render_date_short(days: i64) -> String {
+    let (y, m, day) = crate::interpreter::value::ymd_from_al_days(days);
+    format!("{m:02}/{day:02}/{:02}", y.rem_euclid(100))
+}
+
+/// A milliseconds carrier as a 12 hour clock with AM or PM. `zero_pad_hour`
+/// gives `01:30` (DateTime rows) where a Time shows ` 1:30` (row
+/// format.time.default). No server row covers milliseconds, so they show as
+/// `.fff` after the seconds when the value has them.
+fn render_clock(ms: i64, with_seconds: bool, zero_pad_hour: bool) -> String {
+    let seconds = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let (h, m, s) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
+    let (hour, suffix) = match h {
+        0 => (12, "AM"),
+        1..=11 => (h, "AM"),
+        12 => (12, "PM"),
+        _ => (h - 12, "PM"),
+    };
+    let mut text = if zero_pad_hour {
+        format!("{hour:02}:{m:02}")
+    } else {
+        format!("{hour:>2}:{m:02}")
+    };
+    if with_seconds {
+        text.push_str(&format!(":{s:02}"));
+        if millis != 0 {
+            text.push_str(&format!(".{millis:03}"));
+        }
+    }
+    format!("{text} {suffix}")
 }
 
 /// Render a value with Format's XML format (format number 9).
@@ -138,15 +221,10 @@ fn render_time_ms(ms: i64) -> String {
 /// BC.
 pub(crate) fn render_value(v: &Value) -> String {
     match v {
-        // BC's standard format 0 for numbers groups thousands:
-        // `<Sign><Integer Thousand><Decimals>`.
-        Value::Integer(n) | Value::BigInteger(n) => {
-            let sign = if *n < 0 { "-" } else { "" };
-            format!(
-                "{sign}{}",
-                super::picture::group_thousands(&n.unsigned_abs().to_string())
-            )
-        }
+        // Server rows format.int.default, format.bigint.default and
+        // strsubstno.int: an Integer or BigInteger shows no thousands
+        // separator. A Decimal does (row strsubstno.decimal.million).
+        Value::Integer(n) | Value::BigInteger(n) => n.to_string(),
         Value::Decimal(n) => {
             let text = n.normalize().to_string();
             let (sign, digits) = match text.strip_prefix('-') {
@@ -166,17 +244,18 @@ pub(crate) fn render_value(v: &Value) -> String {
         Value::Text(s) | Value::Code(s) => s.clone(),
         Value::TextBuilder(s) => s.snapshot(),
         Value::Date(0) | Value::UndefinedTime | Value::DateTime(0) => String::new(),
-        Value::Date(d) => {
-            let (y, m, day) = crate::interpreter::value::ymd_from_al_days(*d);
-            format!("{m:02}/{day:02}/{y:04}")
-        }
-        Value::Time(t) => render_time_ms(*t),
+        Value::Date(d) => render_date_short(*d),
+        // Server row format.time.default: ` 1:30:01 PM`.
+        Value::Time(t) => render_clock(*t, true, false),
+        // Server row format.datetime.default: `01/05/26 01:30 PM`.
         Value::DateTime(dt) => {
-            let (y, m, day) = crate::interpreter::value::ymd_from_al_days(
-                dt.div_euclid(crate::interpreter::value::MS_PER_DAY),
-            );
-            let time = render_time_ms(dt.rem_euclid(crate::interpreter::value::MS_PER_DAY));
-            format!("{m:02}/{day:02}/{y:04} {time}")
+            let day = dt.div_euclid(crate::interpreter::value::MS_PER_DAY);
+            let ms = dt.rem_euclid(crate::interpreter::value::MS_PER_DAY);
+            format!(
+                "{} {}",
+                render_date_short(day),
+                render_clock(ms, false, true)
+            )
         }
         Value::Duration(d) => render_duration(*d),
         Value::Guid(g) => g.clone(),
@@ -380,7 +459,7 @@ mod tests {
                 vec![Value::Date(date)],
                 &mut ctx
             )),
-            Value::Text("01/31/2024".into())
+            Value::Text("01/31/24".into())
         );
         assert_eq!(
             ok(dispatch_call(
@@ -399,7 +478,7 @@ mod tests {
                 vec![Value::Time(6 * 3_600_000 + 30 * 60_000)],
                 &mut ctx
             )),
-            Value::Text("06:30:00".into())
+            Value::Text(" 6:30:00 AM".into())
         );
         // StrSubstNo renders through the same path.
         assert_eq!(
@@ -409,7 +488,7 @@ mod tests {
                 vec![Value::Text("on %1".into()), Value::Date(date)],
                 &mut ctx
             )),
-            Value::Text("on 01/31/2024".into())
+            Value::Text("on 01/31/24".into())
         );
     }
 
@@ -423,8 +502,8 @@ mod tests {
                 vec![Value::Integer(42), Value::Integer(5)],
                 &mut ctx
             )),
-            Value::Text("42   ".into()),
-            "positive length pads on the right"
+            Value::Text("   42".into()),
+            "server row format.int.length: a positive length right-aligns a number"
         );
         assert_eq!(
             ok(dispatch_call(
@@ -433,8 +512,8 @@ mod tests {
                 vec![Value::Integer(42), Value::Integer(-5)],
                 &mut ctx
             )),
-            Value::Text("   42".into()),
-            "negative length right-justifies"
+            Value::Text("42".into()),
+            "server row format.neglength: a negative length adds no padding"
         );
         let date = crate::interpreter::value::al_days_from_ymd(2024, 1, 31);
         assert_eq!(
@@ -468,8 +547,8 @@ mod tests {
                 vec![Value::Integer(-1234567)],
                 &mut ctx
             )),
-            Value::Text("-1,234,567".into()),
-            "the standard format groups thousands"
+            Value::Text("-1234567".into()),
+            "server row format.int.default: an Integer shows no thousands separator"
         );
         assert_eq!(
             ok(dispatch_call(

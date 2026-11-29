@@ -357,7 +357,7 @@ mod tests {
                 Value::Date(july_first + 1),
                 Value::Text("date".into()),
             ]),
-            "07/01/2024",
+            "07/01/24",
         );
         assert_fail_contains(
             are_equal(&[Value::Time(45_296_000), Value::Time(0)]),
