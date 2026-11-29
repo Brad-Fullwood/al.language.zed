@@ -2565,8 +2565,28 @@ impl LanguageServer for AlLsp {
         let position = params.text_document_position.position;
         let new_name = params.new_name.clone();
         let start = std::time::Instant::now();
-        let result = definition::handle_rename(self, uri, position, params.new_name)
-            .map_err(internal_error)?;
+        let result = match definition::handle_rename(self, uri, position, params.new_name) {
+            Ok(result) => result,
+            // A refusal (a collision, an interface method) is the user's to
+            // act on, like a refusal of prepare_rename. Only a workspace state
+            // error is internal. The message is a string here, so the same
+            // rename is asked again for the kind of error.
+            Err(message) => {
+                return Err(
+                    match al_analysis::queries::rename::rename(
+                        &self.workspace,
+                        uri,
+                        position.into(),
+                        &new_name,
+                    ) {
+                        Err(al_analysis::queries::rename::RenameError::State(_)) | Ok(_) => {
+                            internal_error(message)
+                        }
+                        Err(_) => tower_lsp::jsonrpc::Error::invalid_params(message),
+                    },
+                )
+            }
+        };
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, new_name = %new_name, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "rename");
         Ok(result)

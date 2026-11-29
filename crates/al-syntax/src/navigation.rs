@@ -205,26 +205,30 @@ pub fn find_procedure_at(tree: &Tree, text: &str, pos: Position) -> Option<Proce
 
     let mut current = node;
     loop {
-        if current.kind() == "procedure_declaration" || current.kind() == "trigger_declaration" {
-            let name = current
-                .child_by_field_name("name")
-                .and_then(|n| crate::node_text_clean(n, source))
-                .unwrap_or_default();
-
-            let parameters = extract_parameters(current, source);
-            let return_type = extract_return_type(current, source);
-            let is_local = check_is_local(current, source);
-
-            return Some(ProcedureInfo {
-                name,
-                range: current.range(),
-                parameters,
-                return_type,
-                is_local,
-            });
+        if let Some(info) = procedure_info(current, source) {
+            return Some(info);
         }
         current = current.parent()?;
     }
+}
+
+/// The [`ProcedureInfo`] of a `procedure_declaration` or
+/// `trigger_declaration` node, `None` for any other node.
+pub fn procedure_info(node: Node, source: &[u8]) -> Option<ProcedureInfo> {
+    if !matches!(node.kind(), "procedure_declaration" | "trigger_declaration") {
+        return None;
+    }
+    let name = node
+        .child_by_field_name("name")
+        .and_then(|n| crate::node_text_clean(n, source))
+        .unwrap_or_default();
+    Some(ProcedureInfo {
+        name,
+        range: node.range(),
+        parameters: extract_parameters(node, source),
+        return_type: extract_return_type(node, source),
+        is_local: check_is_local(node, source),
+    })
 }
 
 pub fn find_variable_references(tree: &Tree, text: &str, name: &str) -> Vec<tree_sitter::Range> {
