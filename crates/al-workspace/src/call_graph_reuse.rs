@@ -89,6 +89,22 @@ impl CallGraphReuse {
             EditedFiles::Known(HashSet::new()),
         )
     }
+
+    /// Put back the edits a failed build took. An unknown set stays unknown,
+    /// and the kept build goes, as in an invalidation that names no files.
+    fn restore_edited(&self, taken: EditedFiles) {
+        match taken {
+            EditedFiles::Known(paths) => {
+                for path in &paths {
+                    self.note_edit(path);
+                }
+            }
+            EditedFiles::Unknown => {
+                self.note_unknown_edit();
+                self.forget();
+            }
+        }
+    }
 }
 
 /// A call graph and the insight graph it was built from.
@@ -193,9 +209,16 @@ impl Workspace {
         &self,
         dependency_files: &[SummarizedFile<'_>],
     ) -> Result<(BuiltGraphs, FullBuildRecord), CallGraphBuildError> {
-        // Edits from here on are checked by the next build.
-        drop(self.call_graph_reuse.take_edited());
-        let objects = al_insight::calls::collect_workspace_objects(&self.file_index)?;
+        // Edits from here on are checked by the next build. A build that
+        // fails puts them back, so the build after it still checks them.
+        let taken = self.call_graph_reuse.take_edited();
+        let objects = match al_insight::calls::collect_workspace_objects(&self.file_index) {
+            Ok(objects) => objects,
+            Err(error) => {
+                self.call_graph_reuse.restore_edited(taken);
+                return Err(error.into());
+            }
+        };
         al_insight::calls::write_workspace_entries(&self.symbols, &objects);
         let symbols_generation = self.symbols.generation();
         let mut fingerprints: HashMap<PathBuf, Vec<u8>> = HashMap::new();
@@ -366,4 +389,38 @@ pub(crate) struct FullBuildRecord {
     fingerprints: HashMap<PathBuf, Vec<u8>>,
     nodes: NodeTable,
     high_fanout: Option<Arc<SummaryEdges>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_full_build_keeps_the_edited_paths() {
+        let workspace = Workspace::new();
+        let real = PathBuf::from("/ws/Real.al");
+        let missing = PathBuf::from("/ws/Missing.al");
+        workspace
+            .file_index
+            .add_file(real.clone(), "codeunit 50000 Real {}".to_string());
+        // The object of the parsed file, with no parse behind it: collecting
+        // the workspace objects fails on it.
+        let infos = workspace
+            .file_index
+            .object_infos
+            .get(&real)
+            .expect("the parsed file has its object")
+            .value()
+            .clone();
+        workspace.file_index.object_infos.insert(missing.clone(), infos);
+
+        drop(workspace.call_graph_reuse.take_edited());
+        workspace.call_graph_reuse.note_edit(&missing);
+        assert!(workspace.full_call_graph_build(&[]).is_err());
+
+        let EditedFiles::Known(paths) = workspace.call_graph_reuse.take_edited() else {
+            panic!("the failed build left the edits unknown");
+        };
+        assert!(paths.contains(&missing), "the failed build dropped {missing:?}");
+    }
 }
