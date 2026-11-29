@@ -27,6 +27,9 @@ use crate::workspace_sources::{WorkspaceObjectDeclaration, WorkspaceSourceError}
 
 type ParseEntry = Arc<(String, tree_sitter::Tree)>;
 
+/// `(kind, lowercase name, methods)` of one object.
+pub(crate) type ObjectMethods = (ObjectKind, String, Vec<al_symbols::MethodSymbol>);
+
 /// What the native rules read from one parsed file.
 pub(crate) struct FileFacts {
     entry: ParseEntry,
@@ -35,11 +38,21 @@ pub(crate) struct FileFacts {
     /// objects leave such a file out, as `workspace_sources::snapshot` does.
     pub objects: Option<Vec<WorkspaceObjectDeclaration>>,
     pub records: Vec<super::native_check::ObjectRecord>,
-    /// The lowercase names of the procedures and events the file declares.
+    /// `(kind keyword, lowercase name)` of each base object the tree
+    /// declares, also when `objects` is `None`, so an object whose file has
+    /// a syntax error is still a target of its extensions.
+    pub declared_objects: Vec<(String, String)>,
+    /// The lowercase names of the procedures and events the file declares,
+    /// also when `objects` is `None`.
     pub procedure_names: Vec<String>,
     /// `(lowercase name, reason, tag)` of each procedure the file marks
-    /// obsolete.
+    /// obsolete, also when `objects` is `None`.
     pub obsolete_procedures: Vec<(String, Option<String>, Option<String>)>,
+    /// The methods of each object the file declares, for binding a call to
+    /// the current declarations of a workspace object.
+    pub object_methods: Vec<ObjectMethods>,
+    /// `object_methods` as JSON, to tell whether a new parse changed them.
+    methods_json: String,
     /// Whether the file index holds object metadata for the file. The
     /// binding pass reads and binds only those files.
     pub indexed: bool,
@@ -69,12 +82,15 @@ pub(crate) struct Facts {
     pub error: Option<WorkspaceSourceError>,
     /// Moves when the object records of any file change.
     pub records_version: u64,
-    /// Moves when the procedure declarations of any file change.
+    /// Moves when the procedure declarations or the methods of any file
+    /// change.
     pub obsolete_version: u64,
     /// Moves when the tables of any file change.
     pub tables_version: u64,
-    /// [`al_symbols::SymbolIndex::generation`], read before the walk.
-    pub symbols_generation: u64,
+    /// [`al_symbols::SymbolIndex::package_generation`], read before the
+    /// walk. The rules read only package entries from the symbol index: its
+    /// workspace entries change on a call graph build, not on an edit.
+    pub package_generation: u64,
 }
 
 #[derive(Default)]
@@ -116,7 +132,7 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
     let cache = &cache.facts;
     // Read before the entries, so a change during the walk leaves a key that
     // is older than what was read and the next pass computes again.
-    let symbols_generation = workspace.symbols.generation();
+    let package_generation = workspace.symbols.package_generation();
     let revision = workspace.generation_revision();
     let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -163,10 +179,12 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
         for (path, new) in changed {
             match files.get(&path) {
                 Some(old) => {
-                    records |= old.records != new.records;
+                    records |=
+                        old.records != new.records || old.declared_objects != new.declared_objects;
                     obsolete |= old.objects.is_some() != new.objects.is_some()
                         || old.procedure_names != new.procedure_names
-                        || old.obsolete_procedures != new.obsolete_procedures;
+                        || old.obsolete_procedures != new.obsolete_procedures
+                        || old.methods_json != new.methods_json;
                     tables |= old.indexed != new.indexed || old.tables_json != new.tables_json;
                 }
                 None => (records, obsolete, tables) = (true, true, true),
@@ -200,7 +218,7 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
         records_version: state.records_version,
         obsolete_version: state.obsolete_version,
         tables_version: state.tables_version,
-        symbols_generation,
+        package_generation,
     }
 }
 
@@ -234,21 +252,36 @@ fn entry_facts(
             None
         }
     };
-    let (records, procedure_names, obsolete_procedures) = match &objects {
-        Some(objects) => (
-            super::native_check::object_records(path, text, tree, objects),
-            super::obsolete_usage::declared_procedure_names(tree, text),
-            super::obsolescence::obsolete_procedures_in_file(path, text, tree),
-        ),
-        None => (Vec::new(), Vec::new(), Vec::new()),
+    let records = match &objects {
+        Some(objects) => super::native_check::object_records(path, text, tree, objects),
+        None => Vec::new(),
     };
-    let indexed = workspace.file_index.object_infos.contains_key(path);
-    let tables: Vec<SymbolEntry> = if indexed {
-        #[cfg(test)]
-        super::diagnostics::tests::note_extracted();
+    let declared_objects = al_syntax::find_object_declarations(tree, text)
+        .into_iter()
+        .filter_map(|info| {
+            let kind = info.kind.parse::<ObjectKind>().ok()?;
+            (!kind.is_extension())
+                .then(|| (kind.al_keyword().to_string(), info.name.to_lowercase()))
+        })
+        .collect();
+    let procedure_names = super::obsolete_usage::declared_procedure_names(tree, text);
+    let obsolete_procedures = super::obsolescence::obsolete_procedures_in_file(path, text, tree);
+    #[cfg(test)]
+    super::diagnostics::tests::note_extracted();
+    let entries: Vec<SymbolEntry> =
         al_emit::extract_objects_from_tree(text, &path.to_string_lossy(), tree)
             .into_iter()
             .map(|object| object.entry)
+            .collect();
+    let object_methods: Vec<ObjectMethods> = entries
+        .iter()
+        .map(|entry| (entry.kind, entry.name.to_lowercase(), entry.methods.clone()))
+        .collect();
+    let methods_json = serde_json::to_string(&object_methods).unwrap_or_default();
+    let indexed = workspace.file_index.object_infos.contains_key(path);
+    let tables: Vec<SymbolEntry> = if indexed {
+        entries
+            .into_iter()
             .filter(|entry| matches!(entry.kind, ObjectKind::Table | ObjectKind::TableExtension))
             .collect()
     } else {
@@ -259,8 +292,11 @@ fn entry_facts(
         entry,
         objects,
         records,
+        declared_objects,
         procedure_names,
         obsolete_procedures,
+        object_methods,
+        methods_json,
         indexed,
         tables,
         tables_json,

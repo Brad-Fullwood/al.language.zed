@@ -176,7 +176,7 @@ pub fn native_semantic_checks(
         .all(|stamp| stamp.as_ref().is_none_or(|stamp| stamp.is_stable()));
     let key = (
         facts.records_version,
-        facts.symbols_generation,
+        facts.package_generation,
         project_root.map(Path::to_path_buf),
         app_json,
         cop_json,
@@ -190,11 +190,16 @@ pub fn native_semantic_checks(
         let pkg_targets = super::native_facts::memo(
             workspace,
             "package targets",
-            facts.symbols_generation,
+            facts.package_generation,
             true,
             || package_targets(workspace),
         );
-        checks_over(&objects, &pkg_targets, project_root)
+        let declared: HashSet<(String, String)> = facts
+            .files
+            .values()
+            .flat_map(|file| file.declared_objects.iter().cloned())
+            .collect();
+        checks_over(&objects, &pkg_targets, &declared, project_root)
     });
     findings.as_ref().clone()
 }
@@ -203,6 +208,7 @@ pub fn native_semantic_checks(
 fn checks_over(
     objects: &[ObjectRecord],
     pkg_targets: &HashSet<(String, String)>,
+    declared: &HashSet<(String, String)>,
     project_root: Option<&Path>,
 ) -> Vec<NativeFinding> {
     let mut config_findings = Vec::new();
@@ -226,7 +232,7 @@ fn checks_over(
 
     let mut findings = check_objects(objects, &id_ranges);
     findings.extend(affix_findings(objects, &affixes));
-    findings.extend(dangling_extension_findings(objects, pkg_targets));
+    findings.extend(dangling_extension_findings(objects, pkg_targets, declared));
     findings.extend(duplicate_member_id_findings(objects));
     findings.extend(config_findings);
     sort_findings(&mut findings);
@@ -291,13 +297,20 @@ pub(crate) fn object_records(
 
 /// Build the `(kind_keyword, lowercase_name)` set of every non-synthetic object
 /// available in loaded packages (`.alpackages`). Used by AL-NC005 to resolve an
-/// extension's base target against dependencies, not just the workspace.
+/// extension's base target against dependencies.
+///
+/// The `workspace` entries of the symbol index are left out: only a call
+/// graph build rewrites them, so after a rename or a deleted file they still
+/// named the old object and hid AL-NC005. The workspace side comes from the
+/// facts of each file.
 fn package_targets(workspace: &Workspace) -> HashSet<(String, String)> {
     workspace
         .symbols
         .all_entries()
         .iter()
-        .filter(|e| !e.synthetic)
+        .filter(|e| {
+            !e.synthetic && !al_symbols::source_availability::is_workspace_package(&e.package)
+        })
         .map(|e| (e.kind.al_keyword().to_string(), e.name.to_lowercase()))
         .collect()
 }
@@ -611,15 +624,20 @@ fn affix_findings(objects: &[ObjectRecord], rules: &AffixRules) -> Vec<NativeFin
 /// dependencies (`.alpackages`), and without them every extension would falsely
 /// look dangling. Matching is by `(base_kind, name)` so the right *kind* of
 /// object must exist, not merely the name.
+///
+/// `declared` holds the `(kind_keyword, lowercase_name)` of every object the
+/// workspace files declare, including files with a syntax error, which have
+/// no records: a base table being edited is still a target.
 fn dangling_extension_findings(
     objects: &[ObjectRecord],
     package_targets: &HashSet<(String, String)>,
+    declared: &HashSet<(String, String)>,
 ) -> Vec<NativeFinding> {
     if package_targets.is_empty() {
         return Vec::new();
     }
     // Base (non-extension) objects declared in the workspace itself.
-    let mut workspace_bases: HashSet<(String, String)> = HashSet::new();
+    let mut workspace_bases: HashSet<(String, String)> = declared.clone();
     for o in objects {
         if let Ok(kind) = o.object_type.parse::<ObjectKind>() {
             if !kind.is_extension() {
@@ -1273,7 +1291,8 @@ table 50101 "Ship Line"
             "/p/Ext.al",
         )];
         // Packages are loaded (non-empty) but do not contain the target.
-        let findings = dangling_extension_findings(&objects, &pkg(&[("table", "Customer")]));
+        let findings =
+            dangling_extension_findings(&objects, &pkg(&[("table", "Customer")]), &HashSet::new());
         let de: Vec<_> = findings
             .iter()
             .filter(|f| f.code == DANGLING_EXTENSION)
@@ -1294,7 +1313,8 @@ table 50101 "Ship Line"
             "Customer",
             "/p/Ext.al",
         )];
-        let findings = dangling_extension_findings(&objects, &pkg(&[("table", "Customer")]));
+        let findings =
+            dangling_extension_findings(&objects, &pkg(&[("table", "Customer")]), &HashSet::new());
         assert!(
             !codes(&findings).contains(&DANGLING_EXTENSION),
             "{findings:?}"
@@ -1316,7 +1336,8 @@ table 50101 "Ship Line"
             ),
         ];
         // Some unrelated package is loaded so the check is active.
-        let findings = dangling_extension_findings(&objects, &pkg(&[("codeunit", "Foo")]));
+        let findings =
+            dangling_extension_findings(&objects, &pkg(&[("codeunit", "Foo")]), &HashSet::new());
         assert!(
             !codes(&findings).contains(&DANGLING_EXTENSION),
             "{findings:?}"
@@ -1334,7 +1355,8 @@ table 50101 "Ship Line"
             "Customer",
             "/p/Ext.al",
         )];
-        let findings = dangling_extension_findings(&objects, &pkg(&[("page", "Customer")]));
+        let findings =
+            dangling_extension_findings(&objects, &pkg(&[("page", "Customer")]), &HashSet::new());
         assert!(
             codes(&findings).contains(&DANGLING_EXTENSION),
             "{findings:?}"
@@ -1352,7 +1374,7 @@ table 50101 "Ship Line"
             "Customer",
             "/p/Ext.al",
         )];
-        let findings = dangling_extension_findings(&objects, &HashSet::new());
+        let findings = dangling_extension_findings(&objects, &HashSet::new(), &HashSet::new());
         assert!(findings.is_empty(), "{findings:?}");
     }
 
@@ -1485,13 +1507,14 @@ table 50101 "Ship Line"
         );
         // Target absent from packages → dangling; present → clean.
         assert!(
-            dangling_extension_findings(&objects, &pkg(&[("table", "Other")]))
+            dangling_extension_findings(&objects, &pkg(&[("table", "Other")]), &HashSet::new())
                 .iter()
                 .any(|f| f.code == DANGLING_EXTENSION),
             "missing target should be dangling"
         );
         assert!(
-            dangling_extension_findings(&objects, &pkg(&[("table", "Customer")])).is_empty(),
+            dangling_extension_findings(&objects, &pkg(&[("table", "Customer")]), &HashSet::new())
+                .is_empty(),
             "resolved target should be clean"
         );
     }

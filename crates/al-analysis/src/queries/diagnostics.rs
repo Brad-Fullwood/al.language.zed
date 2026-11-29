@@ -1844,6 +1844,241 @@ pub(super) mod tests {
         );
     }
 
+    /// One loaded package: table `Customer` and codeunit `Pkg Legacy` with an
+    /// obsolete `Gone` and an obsolete `OldMethod`. AL-NC005 needs a package.
+    fn add_test_package(ws: &Workspace) {
+        let obsolete = |name: &str| al_symbols::MethodSymbol {
+            name: name.to_string(),
+            parameters: Vec::new(),
+            return_type: None,
+            attributes: vec![al_symbols::AttributeSymbol {
+                name: "Obsolete".to_string(),
+                arguments: vec!["'Package gone'".to_string(), "'24.0'".to_string()],
+            }],
+            is_local: false,
+        };
+        ws.symbols.add_entries(&[
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::ObjectKind::Table,
+                id: 18,
+                name: "Customer".to_string(),
+                package: "Base Application".to_string(),
+                ..Default::default()
+            },
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::ObjectKind::Codeunit,
+                id: 70,
+                name: "Pkg Legacy".to_string(),
+                package: "Base Application".to_string(),
+                methods: vec![obsolete("Gone"), obsolete("OldMethod")],
+                ..Default::default()
+            },
+        ]);
+    }
+
+    fn codes_in(diagnostics: &[SyntaxDiagnostic]) -> Vec<String> {
+        diagnostics.iter().map(|d| d.code.clone()).collect()
+    }
+
+    const BASE_FOO: &str =
+        "table 50100 Foo\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n    }\n}\n";
+    const BASE_BAR: &str =
+        "table 50100 Bar\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n    }\n}\n";
+    const FOO_EXT: &str = "tableextension 50101 FooExt extends Foo\n{\n}\n";
+
+    /// A workspace with `Foo` and `FooExt`, the call graph built, and `Foo`
+    /// then renamed to `Bar`.
+    fn renamed_base_after_a_build() -> (Workspace, Url) {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let table = Url::parse("file:///proj/Foo.al").unwrap();
+        let ext = Url::parse("file:///proj/FooExt.al").unwrap();
+        open_and_index(&ws, &table, BASE_FOO);
+        open_and_index(&ws, &ext, FOO_EXT);
+        let config = AlConfig::default();
+        let before = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(!before.iter().any(|code| code == "AL-NC005"), "{before:?}");
+        drop(ws.get_or_build_call_graph().unwrap());
+        open_and_index(&ws, &table, BASE_BAR);
+        (ws, ext)
+    }
+
+    /// With the transaction rules off no pass builds the graph again, and
+    /// the fast pass reports the extension of the renamed table.
+    #[test]
+    fn a_renamed_base_table_is_reported_on_its_extension_in_the_fast_pass() {
+        let (ws, ext) = renamed_base_after_a_build();
+        let mut config = AlConfig::default();
+        for code in ["AL-NL003", "AL-NL004"] {
+            config.native_lint_rules.insert(code.to_string(), false);
+        }
+        let codes = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(codes.iter().any(|code| code == "AL-NC005"), "{codes:?}");
+    }
+
+    /// The workspace pass computes the object checks before its own
+    /// transaction step, which builds the graph again.
+    #[test]
+    fn a_renamed_base_table_is_reported_by_the_workspace_pass_before_its_transaction_step() {
+        let (ws, ext) = renamed_base_after_a_build();
+        let config = AlConfig::default();
+        let path = ext.to_file_path().unwrap();
+        let codes: Vec<String> = native_workspace_diagnostics_at_root(&ws, &config, None)
+            .into_iter()
+            .filter(|(file, _)| *file == path)
+            .map(|(_, diagnostic)| diagnostic.code)
+            .collect();
+        assert!(codes.iter().any(|code| code == "AL-NC005"), "{codes:?}");
+        let fast = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+        assert!(fast.iter().any(|code| code == "AL-NC005"), "{fast:?}");
+    }
+
+    /// A base table whose file has a syntax error is still the target of its
+    /// extension, before and after a call graph build.
+    #[test]
+    fn a_syntax_error_in_the_base_table_gives_no_dangling_extension() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let table = Url::parse("file:///proj/Foo.al").unwrap();
+        let ext = Url::parse("file:///proj/FooExt.al").unwrap();
+        open_and_index(&ws, &table, BASE_FOO);
+        open_and_index(&ws, &ext, FOO_EXT);
+        let config = AlConfig::default();
+        let broken = "table 50100 Foo\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n        field(2; \"Name\"; Text[\n    }\n}\n";
+        for build in [false, true] {
+            if build {
+                open_and_index(&ws, &table, BASE_FOO);
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            open_and_index(&ws, &table, broken);
+            let table_codes =
+                codes_in(&syntax_diagnostics_fast_at_root(&ws, &table, &config, None));
+            assert!(
+                ws.file_index
+                    .cached_parse_entry(&table.to_file_path().unwrap())
+                    .unwrap()
+                    .1
+                    .root_node()
+                    .has_error(),
+                "the table text must not parse: {table_codes:?}"
+            );
+            let codes = codes_in(&syntax_diagnostics_fast_at_root(&ws, &ext, &config, None));
+            assert!(
+                !codes.iter().any(|code| code == "AL-NC005"),
+                "build {build}: {codes:?}"
+            );
+        }
+    }
+
+    const LEGACY_OBSOLETE: &str = "codeunit 50100 Legacy\n{\n    [Obsolete('Use NewMethod', '25.0')]\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+    const LEGACY_ACTIVE: &str =
+        "codeunit 50100 Legacy\n{\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+    const LEGACY_CALLER: &str = "codeunit 50102 Caller\n{\n    trigger OnRun()\n    var\n        L: Codeunit Legacy;\n    begin\n        L.OldMethod();\n    end;\n}\n";
+
+    /// `[Obsolete]` removed from a workspace procedure after a call graph
+    /// build: the call bound to it stops being reported, although a package
+    /// procedure of the same name is still obsolete.
+    #[test]
+    fn an_obsolete_attribute_removed_after_a_build_leaves_the_caller() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let legacy = Url::parse("file:///proj/Legacy.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(&ws, &legacy, LEGACY_OBSOLETE);
+        open_and_index(&ws, &caller, LEGACY_CALLER);
+        let config = AlConfig::default();
+        let nl008 = |ws: &Workspace| {
+            codes_in(&syntax_diagnostics_fast_at_root(ws, &caller, &config, None))
+                .into_iter()
+                .filter(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE)
+                .count()
+        };
+        drop(ws.get_or_build_call_graph().unwrap());
+        assert_eq!(nl008(&ws), 1);
+        open_and_index(&ws, &legacy, LEGACY_ACTIVE);
+        assert_eq!(nl008(&ws), 0);
+        // And back: added after the build, the call is reported again.
+        drop(ws.get_or_build_call_graph().unwrap());
+        open_and_index(&ws, &legacy, LEGACY_OBSOLETE);
+        assert_eq!(nl008(&ws), 1);
+    }
+
+    /// A syntax error in the file of the active overload keeps its
+    /// declaration, so the unqualified call is not reported.
+    #[test]
+    fn a_syntax_error_in_the_active_overload_file_gives_no_new_obsolete_call() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let first = Url::parse("file:///proj/A.al").unwrap();
+        let second = Url::parse("file:///proj/B.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(&ws, &first, "codeunit 50100 A\n{\n    [Obsolete('Gone', '25.0')]\n    procedure Shared()\n    begin\n    end;\n}\n");
+        let active = "codeunit 50101 B\n{\n    procedure Shared()\n    begin\n    end;\n\n    procedure Other()\n    begin\n    end;\n}\n";
+        let broken = "codeunit 50101 B\n{\n    procedure Shared()\n    begin\n    end;\n\n    procedure Other()\n    var\n        Value: Integer;\n    begin\n        Value := ;\n    end;\n}\n";
+        open_and_index(&ws, &second, active);
+        open_and_index(&ws, &caller, "codeunit 50102 Caller\n{\n    trigger OnRun()\n    begin\n        Shared();\n    end;\n}\n");
+        let config = AlConfig::default();
+        let nl008 = |ws: &Workspace| {
+            codes_in(&syntax_diagnostics_fast_at_root(ws, &caller, &config, None))
+                .into_iter()
+                .filter(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE)
+                .count()
+        };
+        assert_eq!(nl008(&ws), 0);
+        for build in [false, true] {
+            if build {
+                open_and_index(&ws, &second, active);
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            open_and_index(&ws, &second, broken);
+            assert_eq!(nl008(&ws), 0, "build {build}");
+        }
+    }
+
+    /// Package objects are still targets and package `[Obsolete]`
+    /// procedures still warn, before and after a call graph build.
+    #[test]
+    fn package_targets_and_package_obsolete_procedures_still_count() {
+        let ws = Workspace::new();
+        add_test_package(&ws);
+        let ext = Url::parse("file:///proj/CustExt.al").unwrap();
+        let missing = Url::parse("file:///proj/MissingExt.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        open_and_index(
+            &ws,
+            &ext,
+            "tableextension 50101 CustExt extends Customer\n{\n}\n",
+        );
+        open_and_index(
+            &ws,
+            &missing,
+            "tableextension 50103 MissingExt extends Nowhere\n{\n}\n",
+        );
+        open_and_index(&ws, &caller, "codeunit 50102 Caller\n{\n    trigger OnRun()\n    var\n        P: Codeunit \"Pkg Legacy\";\n    begin\n        P.Gone();\n    end;\n}\n");
+        let config = AlConfig::default();
+        for build in [false, true] {
+            if build {
+                drop(ws.get_or_build_call_graph().unwrap());
+            }
+            let codes =
+                |uri: &Url| codes_in(&syntax_diagnostics_fast_at_root(&ws, uri, &config, None));
+            assert!(
+                !codes(&ext).iter().any(|code| code == "AL-NC005"),
+                "build {build}"
+            );
+            assert!(
+                codes(&missing).iter().any(|code| code == "AL-NC005"),
+                "build {build}"
+            );
+            assert!(
+                codes(&caller)
+                    .iter()
+                    .any(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE),
+                "build {build}"
+            );
+        }
+    }
+
     thread_local! {
         static EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }

@@ -51,7 +51,7 @@ pub fn obsolete_usages_in(
     if let Some(error) = facts.error.take() {
         return Err(error.into());
     }
-    let key = (facts.obsolete_version, facts.symbols_generation);
+    let key = (facts.obsolete_version, facts.package_generation);
     let names = super::native_facts::memo(workspace, "obsolete names", key, true, || {
         obsolete_names(workspace, &facts)
     });
@@ -59,6 +59,13 @@ pub fn obsolete_usages_in(
     if partly_obsolete.is_empty() {
         return Ok(Vec::new());
     }
+    let workspace_methods = super::native_facts::memo(
+        workspace,
+        "workspace methods",
+        facts.obsolete_version,
+        true,
+        || workspace_methods(&facts),
+    );
 
     let sources = facts
         .files
@@ -72,7 +79,15 @@ pub fn obsolete_usages_in(
             if !partly_obsolete.contains(&name) {
                 continue;
             }
-            let bound = bound_call(workspace, &resolver, tree, text, &range, &name);
+            let bound = bound_call(
+                workspace,
+                &workspace_methods,
+                &resolver,
+                tree,
+                text,
+                &range,
+                &name,
+            );
             let summary = match &bound {
                 Some(Binding::Obsolete(summary)) => summary,
                 Some(Binding::Active) => continue,
@@ -111,7 +126,10 @@ pub fn obsolete_usages_in(
 
 /// The names whose every definition is obsolete, with what the definitions
 /// say, and the names with at least one obsolete definition. Definitions come
-/// from every validated source file and every symbol entry.
+/// from every source file, also one with a syntax error, and from the package
+/// entries of the symbol index. Its `workspace` entries are left out: only a
+/// call graph build rewrites them, so after an edit they kept a removed
+/// `[Obsolete]` and the old procedure names.
 type ObsoleteNames = (
     HashMap<String, DefinitionSummary>,
     std::collections::HashSet<String>,
@@ -119,13 +137,12 @@ type ObsoleteNames = (
 
 fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> ObsoleteNames {
     let mut definitions: HashMap<String, DefinitionSummary> = HashMap::new();
-    let valid = || facts.files.values().filter(|file| file.objects.is_some());
-    for file in valid() {
+    for file in facts.files.values() {
         for name in &file.procedure_names {
             definitions.entry(name.clone()).or_default().total += 1;
         }
     }
-    for file in valid() {
+    for file in facts.files.values() {
         for (name, reason, tag) in &file.obsolete_procedures {
             let summary = definitions.entry(name.clone()).or_default();
             summary.obsolete += 1;
@@ -135,6 +152,9 @@ fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> 
     }
 
     for object in workspace.symbols.all_entries() {
+        if al_symbols::source_availability::is_workspace_package(&object.package) {
+            continue;
+        }
         for method in &object.methods {
             let summary = definitions
                 .entry(method.name.to_ascii_lowercase())
@@ -204,8 +224,30 @@ enum Binding {
 /// Judge a `Receiver.Method(args)` call against the overloads of the package
 /// object `Receiver` is declared as. `None` when the receiver is not a plain
 /// variable of a known package object that has a method of this name.
+/// The methods of each workspace object, by kind and lowercase name, from
+/// the current facts.
+type WorkspaceMethods = HashMap<(al_symbols::ObjectKind, String), Vec<al_symbols::MethodSymbol>>;
+
+fn workspace_methods(facts: &super::native_facts::Facts) -> WorkspaceMethods {
+    let mut methods = WorkspaceMethods::new();
+    for file in facts.files.values() {
+        for (kind, name, object_methods) in &file.object_methods {
+            methods
+                .entry((*kind, name.clone()))
+                .or_default()
+                .extend(object_methods.iter().cloned());
+        }
+    }
+    methods
+}
+
+/// Binds a call on a typed receiver to the overloads of the receiver's
+/// object: a package object's from the symbol index, a workspace object's
+/// from the current facts. The index's own `workspace` entries change only
+/// on a call graph build, so after an edit they kept a removed `[Obsolete]`.
 fn bound_call(
     workspace: &Workspace,
+    workspace_methods: &WorkspaceMethods,
     resolver: &al_syntax::TypeResolver<'_>,
     tree: &tree_sitter::Tree,
     text: &str,
@@ -240,19 +282,26 @@ fn bound_call(
         })
         .unwrap_or_default();
 
-    let overloads: Vec<al_symbols::MethodSymbol> = workspace
+    let package_methods: Vec<al_symbols::MethodSymbol> = workspace
         .symbols
         .get_by_name(object_name)
         .into_iter()
-        .filter(|entry| entry.kind == object_kind)
-        .flat_map(|entry| {
-            entry
-                .methods
-                .iter()
-                .filter(|method| method.name.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect::<Vec<_>>()
+        .filter(|entry| {
+            entry.kind == object_kind
+                && !al_symbols::source_availability::is_workspace_package(&entry.package)
         })
+        .flat_map(|entry| entry.methods.clone())
+        .collect();
+    let overloads: Vec<al_symbols::MethodSymbol> = package_methods
+        .iter()
+        .chain(
+            workspace_methods
+                .get(&(object_kind, object_name.to_lowercase()))
+                .into_iter()
+                .flatten(),
+        )
+        .filter(|method| method.name.eq_ignore_ascii_case(name))
+        .cloned()
         .collect();
     if overloads.is_empty() {
         return None;
