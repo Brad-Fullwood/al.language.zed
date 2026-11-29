@@ -37,9 +37,14 @@ live in [ROADMAP.md](../ROADMAP.md).
   fallback representation actually returned.
 - The inline test run button appears only beside a test procedure whose name
   holds letters with their combining marks, digits, spaces, `_`, `-` and `.`,
-  inside the double quotes of a quoted name. The button hands the name to the "AL: Run Test" task, so a name
-  with any other character, such as `$`, `;` or a backtick, gets no button. Run
-  such a test from "AL: Run All Tests" or with `al-explorer test-run`.
+  inside the double quotes of a quoted name, and does not start with `-`. The
+  button hands the name to the "AL: Run Test" task, and Zed runs that task as one
+  command line through your shell (for example
+  `bash -i -c 'al-explorer test-run 50150 --method "Quoted Name"'`), so the shell
+  reads the name. The name rule keeps shell syntax out of that line, and a name
+  that starts with `-` would read as an option of `al-explorer`. A name with any
+  other character, such as `$`, `;` or a backtick, gets no button. Run such a test
+  from "AL: Run All Tests" or with `al-explorer test-run`.
 
 ## Native test runtime
 
