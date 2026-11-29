@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use super::engine::{Engine, Pos, Step};
 use super::*;
+use crate::dap::bc_debug::{object_header_rows, object_line_shift};
 use crate::dap::native_dap::test_support::{run_request_on, test_state, TestState};
 use crate::dap::native_dap::ResolvedSource;
 
@@ -1362,4 +1363,123 @@ fn an_unchanged_file_with_two_objects_prints_no_warning() {
         .collect();
     assert_eq!(warnings.len(), 1, "{:?}", changed.notices);
     assert!(warnings[0].contains("CodeUnit 74611"), "{warnings:?}");
+}
+
+/// A namespace and a using header, then two codeunits. Row 2 starts the
+/// first object's leading trivia and row 10 starts the second's.
+const HEADER_FILE: &str = concat!(
+    "namespace Demo.Header;\n",
+    "using System.Utilities;\n",
+    "\n",
+    "codeunit 74620 HFirst\n",
+    "{\n",
+    "    procedure A()\n",
+    "    begin\n",
+    "        x := 1;\n",
+    "    end;\n",
+    "}\n",
+    "\n",
+    "codeunit 74621 HSecond\n",
+    "{\n",
+    "    procedure B()\n",
+    "    begin\n",
+    "        y := 2;\n",
+    "    end;\n",
+    "}\n",
+);
+/// First and last zero-based row of each object of [`HEADER_FILE`].
+const HEADER_OBJECTS: &[(usize, usize)] = &[(3, 9), (11, 17)];
+const HEADER_WS_FILE: &str = "/ws/Header.al";
+
+/// The rows of [`HEADER_FILE`] as the zip ships them, with CRLF line ends.
+fn header_zip(rows: impl IntoIterator<Item = usize>) -> String {
+    let lines: Vec<&str> = HEADER_FILE.lines().collect();
+    rows.into_iter()
+        .map(|r| format!("{}\r\n", lines[r]))
+        .collect()
+}
+
+/// First runs `x := 1` at file row 7, which is unit row 7 because HFirst's
+/// unit is the whole file. Second runs `y := 2`, unit row 7 of its own unit.
+fn header_archive() -> SnapshotArchive {
+    let mut first = ctx(0, "A", &[], &[7], &[7]);
+    first.id = codeunit(74620);
+    first.frames[0].id = first.id;
+    let mut second = ctx(1, "B", &[], &[7], &[7]);
+    second.id = codeunit(74621);
+    second.frames[0].id = second.id;
+    second.execution_span.start_time = 2000;
+    let mut sources = HashMap::new();
+    sources.insert((ObjectType::CodeUnit, 74620), header_zip(0..10));
+    sources.insert(
+        (ObjectType::CodeUnit, 74621),
+        header_zip((0..2).chain(10..18)),
+    );
+    SnapshotArchive::from_parts(
+        FormatVersion {
+            major: 3,
+            minor: 0,
+            build: 0,
+            revision: 0,
+        },
+        vec![first, second],
+        sources,
+    )
+}
+
+fn header_source(_t: i32, n: i32) -> Option<ResolvedSource> {
+    let index = match n {
+        74620 => 0,
+        74621 => 1,
+        _ => return None,
+    };
+    Some(ResolvedSource {
+        path: PathBuf::from(HEADER_WS_FILE),
+        line_shift: object_line_shift(HEADER_FILE, HEADER_OBJECTS, index),
+        header_rows: object_header_rows(HEADER_FILE, HEADER_OBJECTS, index),
+    })
+}
+
+fn choose_header_file() -> frame_sources::FrameSources {
+    frame_sources::choose(
+        &header_archive(),
+        &HashMap::new(),
+        &header_source,
+        &|_, _| None,
+        &|_| Some(HEADER_FILE.to_string()),
+    )
+}
+
+#[test]
+fn an_unchanged_file_with_header_rows_prints_no_warning() {
+    let chosen = choose_header_file();
+    assert!(
+        chosen.notices.iter().all(|n| !n.contains("differs")),
+        "{:?}",
+        chosen.notices
+    );
+    assert_eq!(object_header_rows(HEADER_FILE, HEADER_OBJECTS, 1), 2);
+}
+
+#[test]
+fn a_stop_in_the_second_object_after_header_rows_shows_its_file_line() {
+    // Unit row 7 of HSecond is file row 15 plus the shift of that object.
+    assert_eq!(15 + object_line_shift(HEADER_FILE, HEADER_OBJECTS, 1), 7);
+    let chosen = choose_header_file();
+    let mut s = ReplaySession::new(header_archive(), chosen.files, PathBuf::from("/cache"))
+        .with_line_shifts(chosen.shifts);
+    let seq = AtomicU64::new(1);
+    let mut lines = Vec::new();
+    for command in ["configurationDone", "continue"] {
+        s.handle(&seq, 1, command, &json!({}), &no_resolve).unwrap();
+        let st = s
+            .handle(&seq, 2, "stackTrace", &json!({}), &no_resolve)
+            .unwrap()
+            .messages;
+        let frame = &st[0]["body"]["stackFrames"][0];
+        assert_eq!(frame["source"]["path"], HEADER_WS_FILE);
+        lines.push((frame["line"].clone(), frame["endLine"].clone()));
+    }
+    // 1-based file lines: `x := 1` is line 8, `y := 2` is line 16.
+    assert_eq!(lines, vec![(json!(8), json!(8)), (json!(16), json!(16))]);
 }
