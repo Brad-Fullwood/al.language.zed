@@ -35,6 +35,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   generated public-API outlines, and identity-only metadata. Generated outlines
   are not original package source, and extraction failures are reported as the
   fallback representation actually returned.
+- The inline test run button appears only beside a test procedure whose name
+  holds letters, digits, spaces, `_`, `-` and `.`, inside the double quotes of a
+  quoted name. The button hands the name to the "AL: Run Test" task, so a name
+  with any other character, such as `$`, `;` or a backtick, gets no button. Run
+  such a test from "AL: Run All Tests" or with `al-explorer test-run`.
 
 ## Native test runtime
 

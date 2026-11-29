@@ -48,6 +48,66 @@ codeunit 50101 "Second Tests"
     begin
     end;
 }
+
+codeunit 50102 "Attribute Shapes"
+{
+    Subtype = Test;
+    TestPermissions = Disabled;
+
+    [Test]
+    [TestPermissions(TestPermissions::Restrictive)]
+    procedure TestThenPermissions()
+    begin
+    end;
+
+    [TestPermissions(TestPermissions::Restrictive)]
+    [Test]
+    procedure PermissionsThenTest()
+    begin
+    end;
+
+    [TestPermissions(TestPermissions::Restrictive)]
+    procedure PermissionsAlone()
+    begin
+    end;
+
+    [Test]
+    [HandlerFunctions('ConfirmHandler')]
+    procedure TestThenHandler()
+    begin
+    end;
+
+    [HandlerFunctions('ConfirmHandler')]
+    [Test]
+    procedure HandlerThenTest()
+    begin
+    end;
+}
+
+codeunit 50103 "Names"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure "Pay `touch x`"()
+    begin
+    end;
+
+    [Test]
+    procedure "Cost $HOME"()
+    begin
+    end;
+
+    [Test]
+    procedure "One; Two"()
+    begin
+    end;
+
+    [Test]
+    procedure "Zahlung Prüfen 2.0-a_b"()
+    begin
+    end;
+}
 "#;
 
 fn runnables_source() -> String {
@@ -108,7 +168,11 @@ fn each_test_procedure_gets_one_runnable_with_its_codeunit_and_method() {
         ("50100", "PlainName"),
         ("50101", "LowerCase"),
         ("50101", "\"Quoted Name\""),
-        ("50101", "WithHandler"),
+        ("50102", "TestThenPermissions"),
+        ("50102", "PermissionsThenTest"),
+        ("50102", "TestThenHandler"),
+        ("50102", "HandlerThenTest"),
+        ("50103", "\"Zahlung Prüfen 2.0-a_b\""),
     ]
     .into_iter()
     .map(|(c, m)| (c.to_string(), m.to_string()))
