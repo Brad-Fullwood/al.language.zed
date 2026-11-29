@@ -561,14 +561,18 @@ impl FileIndex {
         let mut staged = Vec::new();
 
         // The owner each indexed file was parsed with is only recorded in the
-        // directory memo. Read it before the memo is cleared, so the loop below
-        // sees an `app.json` added, removed or moved since the last scan.
+        // directory memo. The loop below finds the owners on disk in a new
+        // memo, so it sees an `app.json` added, removed or moved since the
+        // last scan. The new memo replaces the old one only when the loop
+        // succeeds: a failed scan keeps the old owners, so the next scan sees
+        // the change again.
         let previous_owner: std::collections::HashMap<PathBuf, Option<PathBuf>> = self
             .file_metadata
             .iter()
             .map(|entry| (entry.key().clone(), self.app_root_for(entry.key())))
             .collect();
-        self.dir_app_root.clear();
+        let mut fresh_roots: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+            std::collections::HashMap::new();
         // An app whose `app.json` is gone reads as no app again.
         self.apps
             .retain(|app_root, _| app_root.join("app.json").is_file());
@@ -598,7 +602,7 @@ impl FileIndex {
         }
 
         for (path, current_meta) in &metadata {
-            let owner = self.app_root_for(path);
+            let owner = app_root_in(&mut fresh_roots, path);
             let owner_changed = previous_owner
                 .get(path)
                 .is_some_and(|previous| *previous != owner);
@@ -639,6 +643,10 @@ impl FileIndex {
 
         // Discovery and every changed-file read completed successfully. Only
         // now publish the new generation and evict deleted paths.
+        self.dir_app_root.clear();
+        for (dir, found) in fresh_roots {
+            self.dir_app_root.insert(dir, found);
+        }
         for (app_root, identity) in fresh_apps {
             self.apps.insert(app_root, identity);
         }
@@ -983,22 +991,9 @@ impl FileIndex {
     /// `app.json`. Memoized per directory.
     pub fn app_root_for(&self, file: &Path) -> Option<PathBuf> {
         let start = file.parent()?;
-        if let Some(cached) = self.dir_app_root.get(start) {
-            return cached.value().clone();
-        }
-        let mut visited = Vec::new();
-        let mut found = None;
-        for dir in start.ancestors() {
-            if let Some(cached) = self.dir_app_root.get(dir) {
-                found = cached.value().clone();
-                break;
-            }
-            visited.push(dir.to_path_buf());
-            if dir.join("app.json").is_file() {
-                found = Some(dir.to_path_buf());
-                break;
-            }
-        }
+        let (found, visited) = walk_to_app_root(start, |dir| {
+            self.dir_app_root.get(dir).map(|c| c.value().clone())
+        });
         for dir in visited {
             self.dir_app_root.insert(dir, found.clone());
         }
@@ -1379,8 +1374,50 @@ fn strict_metadata_for_paths(
     Ok(result)
 }
 
+/// [`FileIndex::app_root_for`] on a memo of the caller's.
+fn app_root_in(
+    memo: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    file: &Path,
+) -> Option<PathBuf> {
+    let start = file.parent()?;
+    let (found, visited) = walk_to_app_root(start, |dir| memo.get(dir).cloned());
+    for dir in visited {
+        memo.insert(dir, found.clone());
+    }
+    found
+}
+
+/// The nearest ancestor of `start` holding an `app.json`, and the directories
+/// walked to find it that the memo did not answer. `cached` reads the memo.
+fn walk_to_app_root(
+    start: &Path,
+    cached: impl Fn(&Path) -> Option<Option<PathBuf>>,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut visited = Vec::new();
+    for dir in start.ancestors() {
+        if let Some(found) = cached(dir) {
+            return (found, visited);
+        }
+        visited.push(dir.to_path_buf());
+        if dir.join("app.json").is_file() {
+            return (Some(dir.to_path_buf()), visited);
+        }
+    }
+    (None, visited)
+}
+
 fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, ScanError> {
-    let content = std::fs::read_to_string(path).map_err(|source| ScanError::ReadFile {
+    read_stable_file_with(path, expected, |path: &Path| std::fs::read_to_string(path))
+}
+
+/// [`read_stable_file`] with the read itself supplied, so a test can change
+/// the file between the read and the check after it.
+fn read_stable_file_with(
+    path: &Path,
+    expected: &FileMetadata,
+    read: impl Fn(&Path) -> std::io::Result<String>,
+) -> Result<String, ScanError> {
+    let content = read(path).map_err(|source| ScanError::ReadFile {
         path: path.to_path_buf(),
         source,
     })?;
