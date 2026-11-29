@@ -30,6 +30,7 @@ pub(crate) mod native_facts;
 pub mod obsolescence;
 pub mod obsolete_usage;
 pub mod package_diff;
+pub mod pass_rows;
 pub mod profiler_hints;
 pub mod references;
 pub mod rename;
@@ -385,6 +386,9 @@ impl From<Range> for al_syntax::types::SyntaxRange {
         }
     }
 }
+
+#[cfg(test)]
+mod load_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // From<Syntax*> impls follow (relocated in extraction)

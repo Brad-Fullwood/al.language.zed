@@ -188,6 +188,7 @@ pub fn workspace_syntax_diagnostics_at_root(
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
     let sources = crate::workspace_sources::coherent_snapshot(workspace)
         .map_err(super::WorkspaceQueryError::from)?;
+    super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, sources.len());
     let mut results: Vec<_> = sources
         .into_iter()
         .map(|source| {
@@ -314,6 +315,7 @@ fn native_binding_diagnostics(
         .filter(|(path, file)| file.indexed && only.is_none_or(|only| path.as_path() == only))
         .map(|(path, file)| (path.clone(), file.text(), file.tree()))
         .collect();
+    super::pass_rows::note(workspace, super::pass_rows::Work::Bound, files.len());
     let mut out = Vec::new();
     for (path, source, tree) in &files {
         if al_project::cancel::cancelled() {
@@ -427,6 +429,8 @@ pub(super) struct NativePassCache {
     binding_package_builds: std::sync::atomic::AtomicUsize,
     /// The per-file facts of the native rules and their stored results.
     pub(super) facts: super::native_facts::FactsCache,
+    /// The files each part of the project passes read.
+    pub(super) work: super::pass_rows::WorkCounts,
 }
 
 /// Run a workspace-wide pass once per stamp. Publishing diagnostics for N

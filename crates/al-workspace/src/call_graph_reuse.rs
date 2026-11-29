@@ -53,6 +53,8 @@ pub(crate) struct CallGraphReuse {
     edited: Mutex<EditedFiles>,
     reused_builds: AtomicU64,
     summary_replays: AtomicU64,
+    /// Files whose call sites a build read, across builds. For tests.
+    call_site_files: AtomicU64,
 }
 
 impl Default for CallGraphReuse {
@@ -62,6 +64,7 @@ impl Default for CallGraphReuse {
             edited: Mutex::new(EditedFiles::Unknown),
             reused_builds: AtomicU64::new(0),
             summary_replays: AtomicU64::new(0),
+            call_site_files: AtomicU64::new(0),
         }
     }
 }
@@ -159,6 +162,7 @@ impl Workspace {
         };
 
         let mut call_graph = CallGraph::with_node_table(&nodes, &insight);
+        self.note_call_site_files(self.file_index.object_infos.len());
         al_insight::calls::populate_workspace_call_edges(
             &self.file_index,
             &self.symbols,
@@ -238,6 +242,7 @@ impl Workspace {
 
         let mut call_graph = CallGraph::build_from_insight(&insight);
         let nodes = call_graph.node_table();
+        self.note_call_site_files(self.file_index.object_infos.len());
         al_insight::calls::populate_workspace_call_edges(
             &self.file_index,
             &self.symbols,
@@ -363,6 +368,23 @@ impl Workspace {
                 .summary_replays
                 .load(Ordering::Relaxed),
         )
+    }
+
+    /// Count `files` whose call sites a build or a pass read.
+    #[doc(hidden)]
+    pub fn note_call_site_files(&self, files: usize) {
+        self.call_graph_reuse
+            .call_site_files
+            .fetch_add(files as u64, Ordering::Relaxed);
+    }
+
+    /// How many files have had their call sites read, across the call graph
+    /// builds and the transaction passes of this workspace. For tests.
+    #[doc(hidden)]
+    pub fn call_site_files_read(&self) -> u64 {
+        self.call_graph_reuse
+            .call_site_files
+            .load(Ordering::Relaxed)
     }
 
     /// Bytes held by the recorded dependency summary passes of the kept

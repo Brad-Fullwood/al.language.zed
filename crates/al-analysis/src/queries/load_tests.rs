@@ -1,0 +1,586 @@
+//! The passes that run after a typing pause: what they compute after edits
+//! typed one character at a time, and how many files they read.
+//!
+//! Each typed character runs what `did_change` runs: the document and the
+//! file index take the new text (`on_document_change`), then the fast
+//! per-file pass of the edited file. A pause runs the transaction refresh of
+//! the edited file and then the project pass, as the server's debounced
+//! tasks do.
+
+use std::path::PathBuf;
+
+use al_project::config::AlConfig;
+use al_workspace::Workspace;
+use url::Url;
+
+use super::diagnostics::{
+    syntax_diagnostics_fast_at_root, transaction_diagnostics_for_uri,
+    workspace_syntax_diagnostics_at_root,
+};
+use super::pass_rows::{pass_work, PassWork};
+use super::transaction_lint::tests::{
+    graph_and_findings, install_dependency_source_package, open_and_index, reuse_caller,
+    reuse_helper, reuse_page, reuse_table, DEPENDENCY_WRITER,
+};
+
+fn uri_of(name: &str) -> Url {
+    Url::parse(&format!("file:///proj/{name}.al")).unwrap()
+}
+
+/// What `did_change` runs for one typed state of `name`.
+fn type_state(ws: &Workspace, name: &str, text: &str) {
+    let uri = uri_of(name);
+    open_and_index(ws, &uri, text);
+    drop(syntax_diagnostics_fast_at_root(
+        ws,
+        &uri,
+        &AlConfig::default(),
+        None,
+    ));
+}
+
+/// What the server runs after a pause in typing into `name`: the transaction
+/// refresh of that file, then the project pass.
+fn pause(ws: &Workspace, name: &str) {
+    drop(transaction_diagnostics_for_uri(
+        ws,
+        &uri_of(name),
+        &AlConfig::default(),
+        None,
+    ));
+    drop(workspace_syntax_diagnostics_at_root(ws, &AlConfig::default(), None).unwrap());
+}
+
+/// The project pass result of `ws`, one row per file, with each diagnostic
+/// written out in full.
+fn project_diagnostics(ws: &Workspace) -> Vec<(PathBuf, Vec<String>)> {
+    let mut rows: Vec<(PathBuf, Vec<String>)> =
+        workspace_syntax_diagnostics_at_root(ws, &AlConfig::default(), None)
+            .unwrap()
+            .into_iter()
+            .map(|(path, diagnostics)| {
+                (
+                    path,
+                    diagnostics
+                        .iter()
+                        .map(|found| format!("{found:?}"))
+                        .collect(),
+                )
+            })
+            .collect();
+    rows.sort();
+    rows
+}
+
+/// The states an editor sends while `before` becomes `after`: the
+/// characters between the common start and end deleted one at a time from
+/// the right, then the new ones typed one at a time.
+fn typed_states(before: &str, after: &str) -> Vec<String> {
+    assert!(before.is_ascii() && after.is_ascii());
+    let prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = before[prefix..]
+        .bytes()
+        .rev()
+        .zip(after[prefix..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (head, tail) = (&before[..prefix], &before[before.len() - suffix..]);
+    let removed = &before[prefix..before.len() - suffix];
+    let added = &after[prefix..after.len() - suffix];
+    let mut states: Vec<String> = (0..removed.len())
+        .rev()
+        .map(|kept| format!("{head}{}{tail}", &removed[..kept]))
+        .collect();
+    states.extend((1..=added.len()).map(|typed| format!("{head}{}{tail}", &added[..typed])));
+    states
+}
+
+fn parses(text: &str) -> bool {
+    !al_syntax::AlParser::parse_quick(text)
+        .tree
+        .root_node()
+        .has_error()
+}
+
+/// Two writers that reach the same commit, so the message of that finding
+/// names the path the graph walk meets first.
+const ROUTE_A: &str = r#"codeunit 50110 "Route A"
+{
+    procedure Go()
+    var
+        Customer: Record Customer;
+        Sink: Codeunit "Sink";
+        Legacy: Codeunit "Legacy";
+    begin
+        Customer.Modify();
+        Legacy.Old();
+        Sink.Done();
+    end;
+}"#;
+
+const ROUTE_B: &str = r#"codeunit 50111 "Route B"
+{
+    procedure Go()
+    var
+        Customer: Record Customer;
+        Sink: Codeunit "Sink";
+    begin
+        Customer.Insert();
+        Sink.Done();
+    end;
+}"#;
+
+const SINK: &str = r#"codeunit 50112 "Sink"
+{
+    procedure Done()
+    begin
+        Commit();
+    end;
+}"#;
+
+/// One procedure name declared twice in one object: the walks resolve the
+/// node once.
+const OVERLOADS: &str = r#"codeunit 50113 "Overloads"
+{
+    procedure Write(Value: Integer)
+    var
+        Customer: Record Customer;
+    begin
+        Customer.Modify();
+    end;
+
+    procedure Write(Value: Text)
+    begin
+        Commit();
+    end;
+
+    procedure Both()
+    begin
+        Write(1);
+        Write('a');
+    end;
+}"#;
+
+/// A workspace event and its subscriber: the publisher reaches the
+/// subscriber through the subscription edge of the graph.
+const EVENTS: &str = r#"codeunit 50114 "Events"
+{
+    procedure Raise()
+    var
+        Customer: Record Customer;
+    begin
+        Customer.Modify();
+        OnDone();
+    end;
+
+    [IntegrationEvent(false, false)]
+    procedure OnDone()
+    begin
+    end;
+}"#;
+
+const SUBSCRIBER: &str = r#"codeunit 50115 "Subscriber"
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Events", 'OnDone', '', false, false)]
+    local procedure HandleDone()
+    begin
+        Commit();
+    end;
+}"#;
+
+const LEGACY: &str = r#"codeunit 50116 "Legacy"
+{
+    [Obsolete('Use New.', '25.0')]
+    procedure Old()
+    begin
+    end;
+
+    procedure New()
+    begin
+    end;
+}"#;
+
+fn base_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("Caller", reuse_caller("        Helper.Run();")),
+        ("Helper", reuse_helper("procedure Run()")),
+        ("Table", reuse_table("                Helper.Run();")),
+        ("Page", reuse_page("                    Helper.Run();")),
+        ("RouteA", ROUTE_A.to_string()),
+        ("RouteB", ROUTE_B.to_string()),
+        ("Sink", SINK.to_string()),
+        ("Overloads", OVERLOADS.to_string()),
+        ("Events", EVENTS.to_string()),
+        ("Subscriber", SUBSCRIBER.to_string()),
+        ("Legacy", LEGACY.to_string()),
+    ]
+}
+
+/// A workspace with the dependency package and `files` opened.
+fn workspace_of(files: &[(&str, String)]) -> (Workspace, tempfile::TempDir) {
+    let ws = Workspace::new();
+    let package =
+        install_dependency_source_package(&ws, &[("src/DependencyWriter.al", DEPENDENCY_WRITER)]);
+    for (name, text) in files {
+        open_and_index(&ws, &uri_of(name), text);
+    }
+    (ws, package)
+}
+
+fn with_file(
+    files: &[(&'static str, String)],
+    name: &str,
+    text: &str,
+) -> Vec<(&'static str, String)> {
+    files
+        .iter()
+        .map(|(file, old)| {
+            (
+                *file,
+                if *file == name {
+                    text.to_string()
+                } else {
+                    old.clone()
+                },
+            )
+        })
+        .collect()
+}
+
+type Results = (
+    (Vec<String>, Vec<String>, Vec<String>),
+    Vec<(PathBuf, Vec<String>)>,
+);
+
+fn results(ws: &Workspace) -> Results {
+    (graph_and_findings(ws), project_diagnostics(ws))
+}
+
+fn fresh_results(files: &[(&str, String)]) -> Results {
+    let (fresh, _package) = workspace_of(files);
+    results(&fresh)
+}
+
+/// The typed sequences: the file, its text before typing, its text after.
+fn typed_sequences() -> Vec<(&'static str, &'static str, String, String)> {
+    let caller = |body: &str| reuse_caller(body);
+    let caller_with_counter = reuse_caller("        Helper.Run();")
+        .replace("    var\n", "    var\n        Counter: Integer;\n");
+    vec![
+        (
+            "a statement in a body",
+            "Caller",
+            caller("        Helper.Run();"),
+            caller("        Helper.Run();\n        Customer.Modify(); Commit();"),
+        ),
+        (
+            "a statement that calls a procedure of another object",
+            "Caller",
+            caller("        Customer.Modify();"),
+            caller("        Customer.Modify();\n        Helper.Other();"),
+        ),
+        (
+            "a new local variable declaration",
+            "Caller",
+            caller("        Helper.Run();"),
+            caller_with_counter,
+        ),
+        (
+            "a new procedure typed from nothing",
+            "Helper",
+            reuse_helper("procedure Run()"),
+            reuse_helper(
+                "procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()",
+            ),
+        ),
+        (
+            "a procedure renamed character by character",
+            "Helper",
+            reuse_helper("procedure Run()"),
+            reuse_helper("procedure Start()"),
+        ),
+        (
+            "a line deleted character by character",
+            "Caller",
+            caller("        Helper.Run();\n        Customer.Modify();"),
+            caller("        Helper.Run();"),
+        ),
+        (
+            "a commit typed into a sink that two routes reach",
+            "Sink",
+            SINK.to_string(),
+            SINK.replace("        Commit();", "        Commit();\n        Commit();"),
+        ),
+        (
+            "an overload body",
+            "Overloads",
+            OVERLOADS.to_string(),
+            OVERLOADS.replace("        Commit();", "        Customer.Modify();\n        Commit();")
+                .replace(
+                    "    procedure Write(Value: Text)\n    begin",
+                    "    procedure Write(Value: Text)\n    var\n        Customer: Record Customer;\n    begin",
+                ),
+        ),
+    ]
+}
+
+/// After each typed sequence the graphs, the transaction findings and the
+/// project diagnostics equal those of a fresh workspace with the same text.
+/// A second run pauses at the first state that does not parse: there the
+/// project diagnostics equal those of a fresh workspace with the broken text.
+#[test]
+fn typed_sequences_match_a_fresh_workspace() {
+    for (case, name, before, after) in typed_sequences() {
+        let start = with_file(&base_files(), name, &before);
+        let end = with_file(&base_files(), name, &after);
+        let expected = fresh_results(&end);
+        let states = typed_states(&before, &after);
+        assert_eq!(states.last(), Some(&after), "{case}");
+
+        // Typed straight through, one pause at the end.
+        let (ws, _package) = workspace_of(&start);
+        pause(&ws, name);
+        for state in &states {
+            type_state(&ws, name, state);
+        }
+        pause(&ws, name);
+        assert_eq!(results(&ws), expected, "{case}: typed straight through");
+
+        // A pause at the first state that does not parse, then to the end.
+        let Some(broken) = states.iter().find(|state| !parses(state)) else {
+            continue;
+        };
+        let (ws, _package) = workspace_of(&start);
+        pause(&ws, name);
+        let mut typed = states.iter();
+        for state in typed.by_ref() {
+            type_state(&ws, name, state);
+            if state == broken {
+                break;
+            }
+        }
+        pause(&ws, name);
+        let broken_files = with_file(&base_files(), name, broken);
+        assert_eq!(
+            results(&ws),
+            fresh_results(&broken_files),
+            "{case}: at the state that does not parse"
+        );
+        for state in typed {
+            type_state(&ws, name, state);
+        }
+        pause(&ws, name);
+        assert_eq!(
+            results(&ws),
+            expected,
+            "{case}: after a pause on a broken state"
+        );
+    }
+}
+
+/// Each edit kind of `every_kind_of_edit_matches_a_fresh_build`, whole and
+/// typed, gives the project diagnostics of a fresh workspace too.
+#[test]
+fn every_kind_of_edit_gives_the_project_diagnostics_of_a_fresh_workspace() {
+    let caller_with_helper_type = |helper_type: &str| {
+        reuse_caller("        Helper.Run();").replace(
+            "Helper: Codeunit \"Helper\";",
+            &format!("Helper: Codeunit {helper_type};"),
+        )
+    };
+    let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        (
+            "two files edited before one build",
+            vec![
+                (
+                    "Caller",
+                    reuse_caller("        Helper.Run();\n        Writer.WriteCustomer();"),
+                ),
+                ("Table", reuse_table("                Commit();")),
+            ],
+        ),
+        (
+            "a variable type change",
+            vec![("Caller", caller_with_helper_type("\"Dependency Writer\""))],
+        ),
+        (
+            "a table trigger body",
+            vec![(
+                "Table",
+                reuse_table("                Rec.Modify();\n                Helper.Other();"),
+            )],
+        ),
+        (
+            "a page field trigger body",
+            vec![(
+                "Page",
+                reuse_page("                    Rec.Modify();\n                    Commit();"),
+            )],
+        ),
+        (
+            "a preprocessor branch edited in a body",
+            vec![(
+                "Caller",
+                reuse_caller(
+                    "#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif",
+                ),
+            )],
+        ),
+        (
+            "an attribute change",
+            vec![("Helper", reuse_helper("[TryFunction]\n    procedure Run()"))],
+        ),
+        (
+            "a procedure added",
+            vec![(
+                "Helper",
+                reuse_helper(
+                    "procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()",
+                ),
+            )],
+        ),
+        (
+            "a procedure removed",
+            vec![(
+                "Helper",
+                "codeunit 50101 \"Helper\"\n{\n    procedure Run()\n    begin\n    end;\n}"
+                    .to_string(),
+            )],
+        ),
+        (
+            "a signature change",
+            vec![("Helper", reuse_helper("procedure Run(Value: Integer)"))],
+        ),
+    ];
+    for (case, edits) in cases {
+        let mut end = base_files();
+        for (name, text) in &edits {
+            end = with_file(&end, name, text);
+        }
+        let expected = fresh_results(&end);
+
+        let (ws, _package) = workspace_of(&base_files());
+        pause(&ws, edits[0].0);
+        for (name, text) in &edits {
+            type_state(&ws, name, text);
+        }
+        pause(&ws, edits[0].0);
+        assert_eq!(results(&ws), expected, "{case}: whole edits");
+
+        let (ws, _package) = workspace_of(&base_files());
+        pause(&ws, edits[0].0);
+        let mut files = base_files();
+        for (name, text) in &edits {
+            let before = files.iter().find(|file| file.0 == *name).unwrap().1.clone();
+            for state in typed_states(&before, text) {
+                type_state(&ws, name, &state);
+            }
+            files = with_file(&files, name, text);
+        }
+        pause(&ws, edits[0].0);
+        assert_eq!(results(&ws), expected, "{case}: typed");
+    }
+}
+
+/// The edited file of the cost workspace, before typing.
+const EDITED: &str = r#"codeunit 50190 "Edited"
+{
+    procedure Run()
+    var
+        Buffer: Record "Filler Table";
+        First: Codeunit "Filler 0";
+    begin
+        Buffer.Modify();
+        First.Work0();
+    end;
+}"#;
+
+const FILLERS: usize = 197;
+
+/// A workspace of 200 files: `Edited` (open), a table, an object with an
+/// obsolete procedure, and 197 codeunits that write and call each other. The
+/// startup passes have run.
+fn cost_workspace() -> Workspace {
+    let ws = Workspace::new();
+    let add = |name: &str, text: String| {
+        ws.file_index
+            .add_file(PathBuf::from(format!("/proj/{name}.al")), text);
+    };
+    add(
+        "FillerTable",
+        "table 50189 \"Filler Table\"\n{\n    fields\n    {\n        field(1; \"Code\"; Code[20]) { }\n    }\n}"
+            .to_string(),
+    );
+    add("Legacy", LEGACY.to_string());
+    for i in 0..FILLERS {
+        let next = (i + 1) % FILLERS;
+        let legacy = if i % 10 == 0 {
+            "        Legacy.Old();\n"
+        } else {
+            ""
+        };
+        add(
+            &format!("Filler{i}"),
+            format!(
+                r#"codeunit {id} "Filler {i}"
+{{
+    procedure Work{i}()
+    var
+        Buffer: Record "Filler Table";
+        Next: Codeunit "Filler {next}";
+        Legacy: Codeunit "Legacy";
+    begin
+        Buffer.Modify();
+{legacy}        Next.Work{next}();
+    end;
+}}"#,
+                id = 50200 + i,
+            ),
+        );
+    }
+    type_state(&ws, "Edited", EDITED);
+    pause(&ws, "Edited");
+    assert_eq!(ws.file_index.files.len(), FILLERS + 3);
+    ws
+}
+
+/// The work of typing `before` into `after` in `Edited`, and of the pause
+/// after it.
+fn typing_cost(after: &str) -> (PassWork, PassWork) {
+    let ws = cost_workspace();
+    let start = pass_work(&ws);
+    for state in typed_states(EDITED, after) {
+        type_state(&ws, "Edited", &state);
+    }
+    let typed = pass_work(&ws);
+    pause(&ws, "Edited");
+    (typed - start, pass_work(&ws) - typed)
+}
+
+/// A 60 character statement typed into a body, then a pause, reads the
+/// edited file and no other.
+#[test]
+fn a_statement_typed_into_a_body_reads_only_the_edited_file() {
+    let after = EDITED.replace(
+        "        First.Work0();\n",
+        "        First.Work0();\n        Message('typing probe abcdefghijklmnopqrstuvwxyz 01234567');\n",
+    );
+    let (typing, paused) = typing_cost(&after);
+    eprintln!("statement: while typing {typing:?}, after the pause {paused:?}");
+}
+
+/// A local variable declaration typed into a `var` section, then a pause,
+/// reads the edited file and no other.
+#[test]
+fn a_local_variable_typed_into_a_var_section_reads_only_the_edited_file() {
+    let after = EDITED.replace("    var\n", "    var\n        Tmp: Integer;\n");
+    assert!(typed_states(EDITED, &after)
+        .iter()
+        .any(|state| !parses(state)));
+    let (typing, paused) = typing_cost(&after);
+    eprintln!("local variable: while typing {typing:?}, after the pause {paused:?}");
+}

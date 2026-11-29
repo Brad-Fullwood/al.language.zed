@@ -284,6 +284,7 @@ pub(crate) fn arch_lint_in(
         let Some(objects) = &file.objects else {
             continue;
         };
+        super::pass_rows::note(workspace, super::pass_rows::Work::Arch, 1);
         let (text, tree) = (file.text(), file.tree());
         let file_path = path.to_string_lossy().to_string();
         let resolver = al_syntax::TypeResolver::new(tree, text);

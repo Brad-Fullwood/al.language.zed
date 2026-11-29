@@ -120,6 +120,7 @@ fn compute_transaction_lints(
         None => CallGraph::build_from_insight(&insight),
     };
     drop(cached_call_graph);
+    workspace.note_call_site_files(workspace.file_index.object_infos.len());
     al_insight::calls::resolve_all_workspace_call_edges(
         &workspace.file_index,
         &workspace.symbols,
@@ -132,6 +133,11 @@ fn compute_transaction_lints(
     let dependency_sources = workspace.get_or_build_dependency_source_index()?;
     let dependency_files = dependency_sources.files();
 
+    super::pass_rows::note(
+        workspace,
+        super::pass_rows::Work::Effects,
+        workspace.file_index.object_infos.len(),
+    );
     let mut effects = collect_effects(&workspace.file_index, &insight, true)?;
     effects.extend(collect_summary_effects(&dependency_files, &insight, false)?);
     Ok(lint_effects(&effects, &call_graph))
@@ -553,7 +559,7 @@ fn capitalize(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Cursor, Write};
 
@@ -597,7 +603,7 @@ mod tests {
 }"#;
 
     /// Dependency source that writes.
-    const DEPENDENCY_WRITER: &str = r#"codeunit 70001 "Dependency Writer"
+    pub(crate) const DEPENDENCY_WRITER: &str = r#"codeunit 70001 "Dependency Writer"
 {
     procedure WriteCustomer()
     var
@@ -638,7 +644,7 @@ codeunit 70001 "Dependency Writer"
         ws
     }
 
-    fn install_dependency_source_package(
+    pub(crate) fn install_dependency_source_package(
         workspace: &Workspace,
         sources: &[(&str, &str)],
     ) -> tempfile::TempDir {
@@ -683,7 +689,7 @@ codeunit 70001 "Dependency Writer"
         directory
     }
 
-    fn open_and_index(ws: &Workspace, uri: &url::Url, text: &str) {
+    pub(crate) fn open_and_index(ws: &Workspace, uri: &url::Url, text: &str) {
         ws.documents
             .replace_or_open(uri.clone(), text.to_string())
             .unwrap();
@@ -1240,7 +1246,7 @@ codeunit 50100 "Local"
 
     /// A caller with every variable its body variants below use, so the
     /// variants differ only inside the body.
-    fn reuse_caller(body: &str) -> String {
+    pub(crate) fn reuse_caller(body: &str) -> String {
         format!(
             r#"codeunit 50100 "Caller"
 {{
@@ -1256,7 +1262,7 @@ codeunit 50100 "Local"
         )
     }
 
-    fn reuse_helper(run: &str) -> String {
+    pub(crate) fn reuse_helper(run: &str) -> String {
         format!(
             r#"codeunit 50101 "Helper"
 {{
@@ -1274,7 +1280,7 @@ codeunit 50100 "Local"
 
     /// The call graph, insight graph and transaction findings of `ws`, with
     /// node ids replaced by node descriptions so two workspaces compare.
-    fn graph_and_findings(ws: &Workspace) -> (Vec<String>, Vec<String>, Vec<String>) {
+    pub(crate) fn graph_and_findings(ws: &Workspace) -> (Vec<String>, Vec<String>, Vec<String>) {
         let (insight, call_graph) = ws.get_or_build_call_graph().unwrap();
         let calls = call_graph.as_ref().unwrap().sorted_description(&insight);
         let nodes = insight.sorted_description();
@@ -1371,7 +1377,7 @@ codeunit 50100 "Local"
         }
     }
 
-    fn reuse_table(validate: &str) -> String {
+    pub(crate) fn reuse_table(validate: &str) -> String {
         format!(
             r#"table 50102 "Reuse Table"
 {{
@@ -1391,7 +1397,7 @@ codeunit 50100 "Local"
         )
     }
 
-    fn reuse_page(validate: &str) -> String {
+    pub(crate) fn reuse_page(validate: &str) -> String {
         format!(
             r#"page 50103 "Reuse Page"
 {{

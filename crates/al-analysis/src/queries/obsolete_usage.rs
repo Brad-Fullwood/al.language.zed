@@ -66,6 +66,7 @@ pub fn obsolete_usages_in(
         .filter(|(path, file)| file.objects.is_some() && only.is_none_or(|only| *path == only));
     let mut findings = Vec::new();
     for (path, file) in sources {
+        super::pass_rows::note(workspace, super::pass_rows::Work::Obsolete, 1);
         let (text, tree) = (file.text(), file.tree());
         let resolver = al_syntax::TypeResolver::new(tree, text);
         for (name, range) in al_syntax::collect_call_sites(tree, text) {
