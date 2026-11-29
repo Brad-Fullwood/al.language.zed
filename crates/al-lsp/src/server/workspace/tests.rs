@@ -933,9 +933,8 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
         r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Lens","publisher":"Test","version":"1.0.0.0"}"#,
     )
     .unwrap();
-    if unit_test_sentinel().exists() {
-        std::fs::remove_file(unit_test_sentinel()).unwrap();
-    }
+    // Another test may remove it first, so the result is ignored.
+    let _ = std::fs::remove_file(unit_test_sentinel());
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         initialize_workspace(
@@ -979,9 +978,7 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
 /// Two servers in one process each send their own settings prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_servers_each_send_their_own_prompt() {
-    if unit_test_sentinel().exists() {
-        std::fs::remove_file(unit_test_sentinel()).unwrap();
-    }
+    let _ = std::fs::remove_file(unit_test_sentinel());
     let (service_a, mut socket_a) = tower_lsp::LspService::new(crate::server::AlLsp::new);
     let (service_b, mut socket_b) = tower_lsp::LspService::new(crate::server::AlLsp::new);
     let methods_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1486,8 +1483,6 @@ fn unit_tests_keep_summaries_out_of_the_user_data_dir() {
         cache.dir().display()
     );
 
-    if unit_test_sentinel().exists() {
-        std::fs::remove_file(unit_test_sentinel()).unwrap();
-    }
+    let _ = std::fs::remove_file(unit_test_sentinel());
     assert!(settings_prompt_needed());
 }
