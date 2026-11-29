@@ -28,40 +28,44 @@ use super::validate::{
     dispatch_validate, next_walks_snapshot, refresh_flow_filter_values,
 };
 
+/// The record methods the dispatch runs, lower case.
+pub const RECORD_METHODS: &[&str] = &[
+    "init",
+    "insert",
+    "modify",
+    "delete",
+    "get",
+    "setrange",
+    "setfilter",
+    "findset",
+    "findfirst",
+    "findlast",
+    "find",
+    "next",
+    "count",
+    "countapprox",
+    "isempty",
+    "reset",
+    "setcurrentkey",
+    "deleteall",
+    "calcfields",
+    "calcsums",
+    "modifyall",
+    "ascending",
+    "rename",
+    "testfield",
+    "validate",
+    "istemporary",
+];
+
 /// True if `method` is a record API method implemented by the local runtime.
 ///
 /// The test router consumes this same capability predicate so classification
 /// cannot drift from execution support.
 pub fn supports_record_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "init"
-            | "insert"
-            | "modify"
-            | "delete"
-            | "get"
-            | "setrange"
-            | "setfilter"
-            | "findset"
-            | "findfirst"
-            | "findlast"
-            | "find"
-            | "next"
-            | "count"
-            | "countapprox"
-            | "isempty"
-            | "reset"
-            | "setcurrentkey"
-            | "deleteall"
-            | "calcfields"
-            | "calcsums"
-            | "modifyall"
-            | "ascending"
-            | "rename"
-            | "testfield"
-            | "validate"
-            | "istemporary"
-    )
+    RECORD_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a record-API method call (`Rec.Method(args)`).

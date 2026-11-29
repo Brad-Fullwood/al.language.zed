@@ -1,0 +1,188 @@
+# Open items of the builtin replay test (src/interpreter/builtin_replay_tests.rs).
+# differ TAB fixture row id TAB reason: the local runtime gives another result than the server.
+# no-server-row TAB family.method TAB reason: a builtin the dispatch knows with no row in builtins_server.txt.
+
+# Builtins with no row in builtins_server.txt.
+no-server-row	global.message	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.confirm	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.strmenu	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.hyperlink	needs a client session to answer a dialog, and the probe runs through the API
+no-server-row	global.indexof	no case in the first slice
+no-server-row	global.currentdatetime	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.today	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.time	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+no-server-row	global.createguid	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.workdate	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	record.init	record methods are left for a later slice
+no-server-row	record.insert	record methods are left for a later slice
+no-server-row	record.modify	record methods are left for a later slice
+no-server-row	record.delete	record methods are left for a later slice
+no-server-row	record.get	record methods are left for a later slice
+no-server-row	record.setrange	record methods are left for a later slice
+no-server-row	record.setfilter	record methods are left for a later slice
+no-server-row	record.findset	record methods are left for a later slice
+no-server-row	record.findfirst	record methods are left for a later slice
+no-server-row	record.findlast	record methods are left for a later slice
+no-server-row	record.find	record methods are left for a later slice
+no-server-row	record.next	record methods are left for a later slice
+no-server-row	record.count	record methods are left for a later slice
+no-server-row	record.countapprox	record methods are left for a later slice
+no-server-row	record.isempty	record methods are left for a later slice
+no-server-row	record.reset	record methods are left for a later slice
+no-server-row	record.setcurrentkey	record methods are left for a later slice
+no-server-row	record.deleteall	record methods are left for a later slice
+no-server-row	record.calcfields	record methods are left for a later slice
+no-server-row	record.calcsums	record methods are left for a later slice
+no-server-row	record.modifyall	record methods are left for a later slice
+no-server-row	record.ascending	record methods are left for a later slice
+no-server-row	record.rename	record methods are left for a later slice
+no-server-row	record.testfield	record methods are left for a later slice
+no-server-row	record.validate	record methods are left for a later slice
+no-server-row	record.istemporary	record methods are left for a later slice
+no-server-row	jsonobject.values	no case in the first slice
+no-server-row	jsonobject.getbiginteger	no case in the first slice
+no-server-row	jsonobject.getcode	no case in the first slice
+no-server-row	jsonarray.getinteger	no case in the first slice
+no-server-row	jsonarray.getbiginteger	no case in the first slice
+no-server-row	jsonarray.getdecimal	no case in the first slice
+no-server-row	jsonarray.getboolean	no case in the first slice
+no-server-row	jsonarray.getcode	no case in the first slice
+no-server-row	jsontoken.asarray	no case in the first slice
+
+# Fixture rows where the local runtime differs from the server.
+differ	strsubstno.date	the result differs from the server
+differ	copystr.zero	the error text differs from the server
+differ	copystr.neglen	the error text differs from the server
+differ	maxstrlen.text	the local runtime does not support this
+differ	delchr.default	the result differs from the server
+differ	delchr.badwhere	the error text differs from the server
+differ	convertstr.badlen	the error text differs from the server
+differ	padstr.longfill	the server raises an error and the local runtime does not
+differ	selectstr.out	the error text differs from the server
+differ	selectstr.zero	the error text differs from the server
+differ	delstr.zero	the error text differs from the server
+differ	text.indexof.start	the local runtime raises an error and the server does not
+differ	text.lastindexof.start	the local runtime raises an error and the server does not
+differ	text.split.none	the result differs from the server
+differ	text.split.list	the local runtime raises an error and the server does not
+differ	text.trimstart.chars	the local runtime raises an error and the server does not
+differ	text.trimend.chars	the local runtime raises an error and the server does not
+differ	text.substring.pastend	the local runtime raises an error and the server does not
+differ	text.substring.zero	the error text differs from the server
+differ	text.remove.pastend	the error text differs from the server
+differ	round.badprec	the error text differs from the server
+differ	round.baddir	the error text differs from the server
+differ	power.frac	the result differs from the server
+differ	div.zero	the error text differs from the server
+differ	int.overflow	the error text differs from the server
+differ	decimal.precision	the result differs from the server
+differ	date2dmy.year	the result differs from the server
+differ	date2dmy.bad	the error text differs from the server
+differ	date2dmy.zero	the error text differs from the server
+differ	date2dwy.year	the result differs from the server
+differ	dmy2date.bad	the error text differs from the server
+differ	calcdate.d	the server raises an error and the local runtime does not
+differ	calcdate.big	the server raises an error and the local runtime does not
+differ	calcdate.undefined	the error text differs from the server
+differ	calcdate.empty	the local runtime raises an error and the server does not
+differ	calcdate.datformula	the local runtime does not support this
+differ	time.minus	the result differs from the server
+differ	format.int.default	the result differs from the server
+differ	format.date.default	the result differs from the server
+differ	format.date.1	the local runtime does not support this
+differ	format.date.2	the local runtime does not support this
+differ	format.time.default	the result differs from the server
+differ	format.time.1	the local runtime does not support this
+differ	format.time.2	the local runtime does not support this
+differ	format.datetime.default	the result differs from the server
+differ	format.datetime.1	the local runtime does not support this
+differ	format.datetime.2	the local runtime does not support this
+differ	format.bool.1	the local runtime does not support this
+differ	format.bool.2	the local runtime does not support this
+differ	format.bigint.default	the result differs from the server
+differ	format.dur.default	the result differs from the server
+differ	format.dur.1	the result differs from the server
+differ	format.dur.2	the result differs from the server
+differ	format.dur.9	the result differs from the server
+differ	format.opt.default	the local runtime does not support this
+differ	format.opt.1	the local runtime does not support this
+differ	format.opt.2	the local runtime does not support this
+differ	format.opt.9	the local runtime does not support this
+differ	format.int.length	the result differs from the server
+differ	format.neglength	the result differs from the server
+differ	format.string.bool	the local runtime does not support this
+differ	format.char	the result differs from the server
+differ	format.guid	the local runtime does not support this
+differ	format.guid9	the local runtime does not support this
+differ	format.dateformula	the local runtime does not support this
+differ	format.enum	the local runtime does not support this
+differ	format.enum.name	the local runtime does not support this
+differ	evaluate.int.thousands	the result differs from the server
+differ	evaluate.int.bad.stmt	the error text differs from the server
+differ	evaluate.int.decimal	the error text differs from the server
+differ	evaluate.int.overflow	the server raises an error and the local runtime does not
+differ	evaluate.dec.xml	the local runtime raises an error and the server does not
+differ	evaluate.dec.xml.comma	the error text differs from the server
+differ	evaluate.bool.bad	the error text differs from the server
+differ	evaluate.date.us	the local runtime does not support this
+differ	evaluate.date.iso	the local runtime does not support this
+differ	evaluate.date.xml	the local runtime raises an error and the server does not
+differ	evaluate.date.digits	the local runtime does not support this
+differ	evaluate.date.bad	the error text differs from the server
+differ	evaluate.date.empty	the local runtime does not support this
+differ	evaluate.time	the local runtime does not support this
+differ	evaluate.time.ampm	the local runtime does not support this
+differ	evaluate.time.xml	the local runtime raises an error and the server does not
+differ	evaluate.datetime.xml	the local runtime raises an error and the server does not
+differ	evaluate.duration	the local runtime does not support this
+differ	evaluate.option.name	the local runtime does not support this
+differ	evaluate.option.ordinal	the local runtime does not support this
+differ	evaluate.option.bad	the error text differs from the server
+differ	evaluate.guid	the local runtime does not support this
+differ	evaluate.bigint	the result differs from the server
+differ	evaluate.dateformula	the local runtime does not support this
+differ	evaluate.dateformula.bad	the error text differs from the server
+differ	isnullguid.set	the local runtime does not support this
+differ	list.get.out	the error text differs from the server
+differ	list.getrange.out	the error text differs from the server
+differ	list.get.zero	the error text differs from the server
+differ	dict.add.dup	the error text differs from the server
+differ	tb.appendline	the local runtime does not support this
+differ	tb.replace.range	the local runtime does not support this
+differ	enum.asinteger	the local runtime does not support this
+differ	enum.fromint	the result differs from the server
+differ	json.object.add.dup	the error text differs from the server
+differ	json.object.get.missing	the error text differs from the server
+differ	json.object.replace.missing	the error text differs from the server
+differ	json.object.gettext.missing	the error text differs from the server
+differ	json.object.getinteger.text	the error text differs from the server
+differ	json.readfrom.bad.stmt	the error text differs from the server
+differ	json.array.get.out	the error text differs from the server
+differ	json.array.indexof	the result differs from the server
+differ	json.value.asbiginteger	the result differs from the server
+differ	json.value.asinteger.text	the local runtime raises an error and the server does not
+differ	json.value.asinteger.frac	the local runtime raises an error and the server does not
+differ	json.value.asdate	the local runtime does not support this
+differ	json.token.asobject.wrong	the error text differs from the server
+differ	json.decimal.writeto	the result differs from the server
+differ	format.len.text.neg	the result differs from the server
+differ	format.len.dec	the result differs from the server
+differ	format.len.date	the result differs from the server
+differ	format.len.int.format	the result differs from the server
+differ	format.dur.zero	the result differs from the server
+differ	format.dur.neg	the result differs from the server
+differ	format.dur.ms	the result differs from the server
+differ	strsubstno.int	the result differs from the server
+differ	error.int	the error text differs from the server
+differ	copystr.zero.var	the error text differs from the server
+differ	copystr.zero.code	the error text differs from the server
+differ	dmy2date.day32	the error text differs from the server
+differ	dmy2date.month13	the error text differs from the server
+differ	text.split.none.double	the result differs from the server
+differ	json.value.asinteger.half.even	the local runtime raises an error and the server does not
+differ	json.value.asinteger.down	the local runtime raises an error and the server does not
+differ	json.value.asinteger.neg	the local runtime raises an error and the server does not

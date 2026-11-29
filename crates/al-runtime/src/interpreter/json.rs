@@ -805,65 +805,75 @@ fn scalar_of(value: &Value) -> Result<Scalar, String> {
     })
 }
 
+/// The methods every JSON type has, lower case.
+pub const JSON_COMMON_METHODS: &[&str] =
+    &["writeto", "readfrom", "selecttoken", "clone", "astoken"];
+
+/// The `JsonObject` methods besides [`JSON_COMMON_METHODS`], lower case.
+pub const JSON_OBJECT_METHODS: &[&str] = &[
+    "add",
+    "get",
+    "contains",
+    "remove",
+    "replace",
+    "keys",
+    "values",
+    "gettext",
+    "getinteger",
+    "getbiginteger",
+    "getdecimal",
+    "getboolean",
+    "getcode",
+];
+
+/// The `JsonArray` methods besides [`JSON_COMMON_METHODS`], lower case.
+pub const JSON_ARRAY_METHODS: &[&str] = &[
+    "add",
+    "get",
+    "count",
+    "insert",
+    "removeat",
+    "set",
+    "indexof",
+    "gettext",
+    "getinteger",
+    "getbiginteger",
+    "getdecimal",
+    "getboolean",
+    "getcode",
+];
+
+/// The `JsonToken` methods besides [`JSON_COMMON_METHODS`], lower case.
+pub const JSON_TOKEN_METHODS: &[&str] = &[
+    "isobject", "isarray", "isvalue", "asobject", "asarray", "asvalue",
+];
+
+/// The `JsonValue` methods besides [`JSON_COMMON_METHODS`], lower case.
+pub const JSON_VALUE_METHODS: &[&str] = &[
+    "astext",
+    "ascode",
+    "asinteger",
+    "asbiginteger",
+    "asdecimal",
+    "asboolean",
+    "isnull",
+    "isundefined",
+    "setvalue",
+    "setvaluetonull",
+];
+
 /// Methods each JSON type supports locally.
 pub fn supports_json_method(kind: JsonKind, method: &str) -> bool {
-    let method = method.to_ascii_lowercase();
-    let common = matches!(
-        method.as_str(),
-        "writeto" | "readfrom" | "selecttoken" | "clone" | "astoken"
-    );
-    common
-        || match kind {
-            JsonKind::Object => matches!(
-                method.as_str(),
-                "add"
-                    | "get"
-                    | "contains"
-                    | "remove"
-                    | "replace"
-                    | "keys"
-                    | "values"
-                    | "gettext"
-                    | "getinteger"
-                    | "getbiginteger"
-                    | "getdecimal"
-                    | "getboolean"
-                    | "getcode"
-            ),
-            JsonKind::Array => matches!(
-                method.as_str(),
-                "add"
-                    | "get"
-                    | "count"
-                    | "insert"
-                    | "removeat"
-                    | "set"
-                    | "indexof"
-                    | "gettext"
-                    | "getinteger"
-                    | "getbiginteger"
-                    | "getdecimal"
-                    | "getboolean"
-                    | "getcode"
-            ),
-            JsonKind::Token => matches!(
-                method.as_str(),
-                "isobject" | "isarray" | "isvalue" | "asobject" | "asarray" | "asvalue"
-            ),
-            JsonKind::Value => matches!(
-                method.as_str(),
-                "astext"
-                    | "ascode"
-                    | "asinteger"
-                    | "asbiginteger"
-                    | "asdecimal"
-                    | "asboolean"
-                    | "isnull"
-                    | "isundefined"
-                    | "setvalue"
-                    | "setvaluetonull"
-            ),
-        }
+    let own = match kind {
+        JsonKind::Object => JSON_OBJECT_METHODS,
+        JsonKind::Array => JSON_ARRAY_METHODS,
+        JsonKind::Token => JSON_TOKEN_METHODS,
+        JsonKind::Value => JSON_VALUE_METHODS,
+    };
+    JSON_COMMON_METHODS
+        .iter()
+        .chain(own)
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// The handle and node behind the JSON variable `recv`, allocating both on

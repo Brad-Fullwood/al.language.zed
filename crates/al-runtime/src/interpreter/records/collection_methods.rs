@@ -15,25 +15,29 @@ use crate::interpreter::{error_info, eval_error};
 pub(crate) const DICTIONARY_KEY_NOT_FOUND: &str =
     "The given key was not present in the dictionary.";
 
+/// The `List of [T]` methods the dispatch runs, lower case.
+pub const LIST_METHODS: &[&str] = &[
+    "add",
+    "addrange",
+    "get",
+    "getrange",
+    "count",
+    "contains",
+    "indexof",
+    "lastindexof",
+    "insert",
+    "remove",
+    "removeat",
+    "removerange",
+    "reverse",
+    "set",
+];
+
 /// True if `method` is a `List of [T]` method implemented by the local runtime.
 pub fn supports_list_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "add"
-            | "addrange"
-            | "get"
-            | "getrange"
-            | "count"
-            | "contains"
-            | "indexof"
-            | "lastindexof"
-            | "insert"
-            | "remove"
-            | "removeat"
-            | "removerange"
-            | "reverse"
-            | "set"
-    )
+    LIST_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `List of [T]` method call on the list bound to `recv`. The
@@ -346,28 +350,32 @@ fn list_index(method: &str, args: &[Value], len: usize) -> Result<usize, String>
     Ok(zero_based)
 }
 
+/// The `Text` and `Code` methods the dispatch runs, lower case.
+pub const TEXT_METHODS: &[&str] = &[
+    "contains",
+    "startswith",
+    "endswith",
+    "indexof",
+    "lastindexof",
+    "replace",
+    "split",
+    "trim",
+    "trimstart",
+    "trimend",
+    "tolower",
+    "toupper",
+    "substring",
+    "padleft",
+    "padright",
+    "remove",
+];
+
 /// True if `method` is a `Text`/`Code` instance method implemented by the
 /// local runtime (`s.Contains(...)`, `s.Split(...)`, …).
 pub fn supports_text_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "contains"
-            | "startswith"
-            | "endswith"
-            | "indexof"
-            | "lastindexof"
-            | "replace"
-            | "split"
-            | "trim"
-            | "trimstart"
-            | "trimend"
-            | "tolower"
-            | "toupper"
-            | "substring"
-            | "padleft"
-            | "padright"
-            | "remove"
-    )
+    TEXT_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `Text`/`Code` instance method on the string bound to `recv`.
@@ -621,13 +629,24 @@ fn check_replace_size(operation: &str, text: &str, old: &str, new: &str) -> Resu
     check_text_size(operation, text.len().saturating_add(growth))
 }
 
+/// The `TextBuilder` methods the dispatch runs, lower case.
+pub const TEXTBUILDER_METHODS: &[&str] = &[
+    "append",
+    "appendline",
+    "length",
+    "totext",
+    "clear",
+    "insert",
+    "remove",
+    "replace",
+];
+
 /// True if `method` is a `TextBuilder` method implemented by the local
 /// runtime.
 pub fn supports_textbuilder_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "append" | "appendline" | "length" | "totext" | "clear" | "insert" | "remove" | "replace"
-    )
+    TEXTBUILDER_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// Execute a `TextBuilder` method on the builder bound to `recv`, changing
@@ -767,13 +786,24 @@ pub(crate) fn dispatch_textbuilder_method(
     result
 }
 
+/// The `Dictionary of [K, V]` methods the dispatch runs, lower case.
+pub const DICTIONARY_METHODS: &[&str] = &[
+    "add",
+    "get",
+    "set",
+    "containskey",
+    "remove",
+    "count",
+    "keys",
+    "values",
+];
+
 /// True if `method` is a `Dictionary of [K, V]` method implemented by the
 /// local runtime.
 pub fn supports_dict_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_lowercase().as_str(),
-        "add" | "get" | "set" | "containskey" | "remove" | "count" | "keys" | "values"
-    )
+    DICTIONARY_METHODS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(method))
 }
 
 /// The value `recv` holds under `key`, for the two-argument

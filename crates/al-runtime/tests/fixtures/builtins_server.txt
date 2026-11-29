@@ -1,0 +1,410 @@
+# Results of builtin calls on a Business Central server, replayed by
+# crates/al-runtime/src/interpreter/builtin_replay_tests.rs.
+# Platform 29.1.57326.58624, session language 1033 (English, United States), run on 2026-11-29.
+# Each case is one AL procedure with the locals below. Its statements set Res: Text.
+# The server ran each procedure as a [TryFunction] and read GetLastErrorText and GetLastErrorCode when it returned false.
+# The enum "Chk Color" has value 0 Red with Caption 'Red Cap' and value 1 "Light Blue" with Caption 'Light Blue Cap'.
+# Row: id TAB statements TAB outcome. The outcome is ok followed by Res as a JSON string,
+# or error followed by the error text as a JSON string and the error code.
+# local L: List of [Text];
+# local L2: List of [Text];
+# local LT: List of [Text];
+# local LI: List of [Integer];
+# local D: Dictionary of [Text, Integer];
+# local TB: TextBuilder;
+# local T: Text;
+# local T2: Text;
+# local I: Integer;
+# local Dec: Decimal;
+# local Dt: Date;
+# local Tm: Time;
+# local DTm: DateTime;
+# local B: Boolean;
+# local Dur: Duration;
+# local BI: BigInteger;
+# local Cd: Code[20];
+# local JO: JsonObject;
+# local JO2: JsonObject;
+# local JA: JsonArray;
+# local JT: JsonToken;
+# local JV: JsonValue;
+# local Gd: Guid;
+# local Arr: array[3] of Integer;
+# local Ch: Char;
+# local Col: Enum "Chk Color";
+# local Opt: Option Alpha,"Beta Two";
+# local DF: DateFormula;
+strsubstno.args	Res := StrSubstNo('a %1 b %2', 1, 'x');	ok "a 1 b x"
+strsubstno.noargs	Res := StrSubstNo('no args %1');	ok "no args %1"
+strsubstno.skip	Res := StrSubstNo('%1 %3', 'a', 'b', 'c');	ok "a c"
+strsubstno.bool	Res := StrSubstNo('%1', true);	ok "Yes"
+strsubstno.decimal	Res := StrSubstNo('%1', 1234.5);	ok "1,234.5"
+strsubstno.date	Res := StrSubstNo('%1', 20260105D);	ok "01/05/26"
+strsubstno.percent	Res := StrSubstNo('100%');	ok "100%"
+strlen.basic	Res := Format(StrLen('abc  '));	ok "5"
+strlen.empty	Res := Format(StrLen(''));	ok "0"
+copystr.from	Res := CopyStr('abcdef', 3);	ok "cdef"
+copystr.len	Res := CopyStr('abcdef', 2, 3);	ok "bcd"
+copystr.pastend	Res := CopyStr('abc', 2, 10);	ok "bc"
+copystr.startpastend	Res := '[' + CopyStr('abc', 5) + ']';	ok "[]"
+copystr.zero	Res := CopyStr('abc', 0);	error "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 2048." OutsidePermittedRange
+copystr.neglen	Res := CopyStr('abc', 1, -1);	error "The value of COPYSTR parameter 3 is outside of the permitted range. The current value is: -1. The permitted range is: from 0 to 2,147,483,647." OutsidePermittedRange
+lowercase	Res := LowerCase('AbC ÄÖ');	ok "abc äö"
+uppercase	Res := UpperCase('aBc äö');	ok "ABC ÄÖ"
+maxstrlen.code	Res := Format(MaxStrLen(Cd));	ok "20"
+maxstrlen.text	Res := Format(MaxStrLen(T));	ok "2147483647"
+strpos.found	Res := Format(StrPos('abcabc', 'c'));	ok "3"
+strpos.missing	Res := Format(StrPos('abc', 'x'));	ok "0"
+strpos.empty	Res := Format(StrPos('abc', ''));	ok "0"
+strpos.case	Res := Format(StrPos('abc', 'B'));	ok "0"
+delchr.default	Res := '[' + DelChr('  a b  ') + ']';	ok "[ab]"
+delchr.where	Res := '[' + DelChr('  a b  ', '<>') + ']';	ok "[a b]"
+delchr.all	Res := '[' + DelChr('XaXbX', '=', 'X') + ']';	ok "[ab]"
+delchr.badwhere	Res := DelChr('a', 'x');	error "Incorrect use of the where parameter." ALSystemString
+convertstr.basic	Res := ConvertStr('abcabc', 'ab', 'xy');	ok "xycxyc"
+convertstr.badlen	Res := ConvertStr('abc', 'ab', 'x');	error "ALConvertStr expects 2 strings in the conversion to be of equal length: Converting from ab to x." InvalidStringFormat
+padstr.default	Res := '[' + PadStr('ab', 5) + ']';	ok "[ab   ]"
+padstr.char	Res := PadStr('ab', 5, '*');	ok "ab***"
+padstr.truncate	Res := PadStr('abcdef', 3);	ok "abc"
+padstr.longfill	Res := PadStr('ab', 5, '*-');	error "The value of PADSTR parameter 3 is outside of the permitted range. The current value is: 2. The permitted range is: from 1 to 1." OutsidePermittedRange
+selectstr.basic	Res := SelectStr(2, 'a,b,c');	ok "b"
+selectstr.out	Res := SelectStr(5, 'a,b');	error "The SELECTSTR comma-string a,b does not contain a value for index 5." InvalidStringFormat
+selectstr.zero	Res := SelectStr(0, 'a,b');	error "The SELECTSTR comma-string a,b does not contain a value for index 0." InvalidStringFormat
+selectstr.emptyitem	Res := '[' + SelectStr(2, 'a,,c') + ']';	ok "[]"
+incstr.digit	Res := IncStr('A9');	ok "A10"
+incstr.carry	Res := IncStr('X99');	ok "X100"
+incstr.nodigit	Res := '[' + IncStr('abc') + ']';	ok "[]"
+incstr.middle	Res := IncStr('A1B2');	ok "A1B3"
+incstr.empty	Res := '[' + IncStr('') + ']';	ok "[]"
+incstr.zeros	Res := IncStr('INV0009');	ok "INV0010"
+delstr.from	Res := DelStr('abcdef', 3);	ok "ab"
+delstr.len	Res := DelStr('abcdef', 2, 3);	ok "aef"
+delstr.pastend	Res := DelStr('abc', 5);	ok "abc"
+delstr.zero	Res := DelStr('abc', 0, 1);	error "The value of DELSTR parameter 2 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 2,147,483,647." OutsidePermittedRange
+text.contains	T := 'Hello'; Res := Format(T.Contains('ell'));	ok "Yes"
+text.contains.case	T := 'Hello'; Res := Format(T.Contains('ELL'));	ok "No"
+text.startswith	T := 'Hello'; Res := Format(T.StartsWith('He'));	ok "Yes"
+text.endswith	T := 'Hello'; Res := Format(T.EndsWith('lo'));	ok "Yes"
+text.indexof	T := 'abcabc'; Res := Format(T.IndexOf('c'));	ok "3"
+text.indexof.start	T := 'abcabc'; Res := Format(T.IndexOf('c', 4));	ok "6"
+text.indexof.missing	T := 'abc'; Res := Format(T.IndexOf('x'));	ok "0"
+text.lastindexof	T := 'abcabc'; Res := Format(T.LastIndexOf('c'));	ok "6"
+text.lastindexof.start	T := 'abcabc'; Res := Format(T.LastIndexOf('c', 4));	ok "3"
+text.replace	T := 'aXbXc'; Res := T.Replace('X', '--');	ok "a--b--c"
+text.replace.case	T := 'aXbx'; Res := T.Replace('x', '-');	ok "aXb-"
+text.split.char	T := 'a,b,,c'; L := T.Split(','); foreach T2 in L do Res += '[' + T2 + ']';	ok "[a][b][][c]"
+text.split.many	T := 'a,b;c'; L := T.Split(',', ';'); foreach T2 in L do Res += '[' + T2 + ']';	ok "[a][b][c]"
+text.split.none	T := 'a b'; L := T.Split(); foreach T2 in L do Res += '[' + T2 + ']';	ok "[a][b]"
+text.split.list	T := 'a1b2c'; LT.Add('1'); LT.Add('2'); L := T.Split(LT); foreach T2 in L do Res += '[' + T2 + ']';	ok "[a][b][c]"
+text.trim	T := '  a b  '; Res := '[' + T.Trim() + ']';	ok "[a b]"
+text.trimstart	T := '  a  '; Res := '[' + T.TrimStart() + ']';	ok "[a  ]"
+text.trimstart.chars	T := 'xxaxx'; Res := '[' + T.TrimStart('x') + ']';	ok "[axx]"
+text.trimend	T := '  a  '; Res := '[' + T.TrimEnd() + ']';	ok "[  a]"
+text.trimend.chars	T := 'xyaxy'; Res := '[' + T.TrimEnd('yx') + ']';	ok "[xya]"
+text.tolower	T := 'AbC'; Res := T.ToLower();	ok "abc"
+text.toupper	T := 'AbC'; Res := T.ToUpper();	ok "ABC"
+text.substring.from	T := 'abcdef'; Res := T.Substring(3);	ok "cdef"
+text.substring.len	T := 'abcdef'; Res := T.Substring(2, 3);	ok "bcd"
+text.substring.pastend	T := 'abc'; Res := T.Substring(2, 5);	ok "bc"
+text.substring.zero	T := 'abc'; Res := T.Substring(0);	error "startIndex ('-1') must be a non-negative value. (Parameter 'startIndex')\r\nActual value was -1." ArgumentOutOfRange
+text.padleft	T := 'ab'; Res := '[' + T.PadLeft(5) + ']';	ok "[   ab]"
+text.padleft.char	T := 'ab'; Res := T.PadLeft(5, '0');	ok "000ab"
+text.padleft.short	T := 'abcdef'; Res := T.PadLeft(3);	ok "abcdef"
+text.padright	T := 'ab'; Res := '[' + T.PadRight(5) + ']';	ok "[ab   ]"
+text.padright.char	T := 'ab'; Res := T.PadRight(5, '*');	ok "ab***"
+text.remove.from	T := 'abcdef'; Res := T.Remove(3);	ok "ab"
+text.remove.len	T := 'abcdef'; Res := T.Remove(2, 2);	ok "adef"
+text.remove.pastend	T := 'abc'; Res := T.Remove(5);	error "startIndex cannot be larger than length of string. (Parameter 'startIndex')" ArgumentOutOfRange
+abs.neg	Res := Format(Abs(-2.5));	ok "2.5"
+abs.int	I := -7; Res := Format(Abs(I));	ok "7"
+round.default	Res := Format(Round(2.345));	ok "2.35"
+round.default.half	Res := Format(Round(2.005));	ok "2.01"
+round.precision	Res := Format(Round(2.345, 0.01));	ok "2.35"
+round.nearest	Res := Format(Round(2.345, 0.01, '='));	ok "2.35"
+round.up	Res := Format(Round(2.341, 0.01, '>'));	ok "2.35"
+round.down	Res := Format(Round(2.349, 0.01, '<'));	ok "2.34"
+round.neg.half	Res := Format(Round(-2.5, 1));	ok "-3"
+round.neg.up	Res := Format(Round(-2.5, 1, '>'));	ok "-3"
+round.neg.down	Res := Format(Round(-2.5, 1, '<'));	ok "-2"
+round.int	Res := Format(Round(1234, 100));	ok "1,200"
+round.badprec	Res := Format(Round(2.5, 0));	error "The value of ROUND parameter 2 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 2,147,483,647." OutsidePermittedRange
+round.baddir	Res := Format(Round(2.5, 1, 'x'));	error "The supplied value is not valid." InvalidValue
+round.prec3	Res := Format(Round(10, 3));	ok "9"
+power.int	Res := Format(Power(2, 10));	ok "1,024"
+power.frac	Res := Format(Power(2, 0.5));	ok "1.4142135623731"
+power.zero	Res := Format(Power(5, 0));	ok "1"
+power.neg	Res := Format(Power(2, -2));	ok "0.25"
+div.int	I := 7; Res := Format(I div 2);	ok "3"
+mod.neg	I := -7; Res := Format(I mod 3);	ok "-1"
+div.decimal	Dec := 7; Res := Format(Dec / 2);	ok "3.5"
+div.zero	I := 0; Res := Format(1 / I);	error "Attempted to divide by zero." AL:DivideByZero
+int.overflow	I := 2147483647; I := I + 1; Res := Format(I);	error "Arithmetic operation resulted in an overflow." AL:Overflow
+decimal.precision	Dec := 10; Dec := Dec / 3 * 3; Res := Format(Dec);	ok "9.99999999999999999"
+date2dmy.day	Res := Format(Date2DMY(20261125D, 1));	ok "25"
+date2dmy.month	Res := Format(Date2DMY(20261125D, 2));	ok "11"
+date2dmy.year	Res := Format(Date2DMY(20261125D, 3));	ok "2026"
+date2dmy.bad	Res := Format(Date2DMY(20261125D, 4));	error "The value of DATE2DMY parameter 2 is outside of the permitted range. The current value is: 4. The permitted range is: from 1 to 3." OutsidePermittedRange
+date2dmy.zero	Res := Format(Date2DMY(0D, 1));	error "The date is not valid." DateInvalid
+date2dwy.weekday	Res := Format(Date2DWY(20261125D, 1));	ok "3"
+date2dwy.week	Res := Format(Date2DWY(20261125D, 2));	ok "48"
+date2dwy.year	Res := Format(Date2DWY(20270101D, 3));	ok "2026"
+date2dwy.week1	Res := Format(Date2DWY(20270101D, 2));	ok "53"
+dmy2date.basic	Res := Format(DMY2Date(5, 1, 2026), 0, 9);	ok "2026-01-05"
+dmy2date.bad	Res := Format(DMY2Date(31, 2, 2026), 0, 9);	error "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: 31. The permitted range is: from 1 to 28." OutsidePermittedRange
+dmy2date.leap	Res := Format(DMY2Date(29, 2, 2028), 0, 9);	ok "2028-02-29"
+calcdate.month	Res := Format(CalcDate('<1M>', 20260131D), 0, 9);	ok "2026-02-28"
+calcdate.cm	Res := Format(CalcDate('<CM>', 20260215D), 0, 9);	ok "2026-02-28"
+calcdate.minus	Res := Format(CalcDate('<-1Y>', 20280229D), 0, 9);	ok "2027-02-28"
+calcdate.week	Res := Format(CalcDate('<CW>', 20261125D), 0, 9);	ok "2026-11-29"
+calcdate.combo	Res := Format(CalcDate('<CM+1D>', 20261125D), 0, 9);	ok "2026-12-01"
+calcdate.quarter	Res := Format(CalcDate('<1Q>', 20261125D), 0, 9);	ok "2027-02-25"
+calcdate.d	Res := Format(CalcDate('<D>', 20261125D), 0, 9);	error "The date formula 'D' should include a number." Evaluate
+calcdate.big	Res := Format(CalcDate('<99999999D>', 20261125D), 0, 9);	error "The date formula '99999999D' contains a number that is too large.\r\n\r\nThe number must be in the range 0 - 9999." Evaluate
+calcdate.undefined	Res := Format(CalcDate('<1D>', 0D), 0, 9);	error "You cannot base a date calculation on an undefined date.\r\n\r\nDate: 0D\r\nFormula: 1D." Argument
+calcdate.empty	Res := Format(CalcDate('', 20261125D), 0, 9);	ok "2026-11-25"
+calcdate.nobrackets	Res := Format(CalcDate('1W', 20261125D), 0, 9);	ok "2026-12-02"
+calcdate.datformula	Evaluate(DF, '<2D>'); Res := Format(CalcDate(DF, 20261125D), 0, 9);	ok "2026-11-27"
+createdatetime	Res := Format(CreateDateTime(20260105D, 133001T), 0, 9);	ok "2026-01-05T13:30:01Z"
+createdatetime.zero	Res := '[' + Format(CreateDateTime(0D, 0T), 0, 9) + ']';	ok "[]"
+createdatetime.zerotime	Res := Format(CreateDateTime(20260105D, 0T), 0, 9);	ok "2026-01-05T00:00:00Z"
+dt2date	Res := Format(DT2Date(CreateDateTime(20260105D, 133001T)), 0, 9);	ok "2026-01-05"
+dt2time	Res := Format(DT2Time(CreateDateTime(20260105D, 133001T)), 0, 9);	ok "13:30:01"
+dt2date.zero	Res := '[' + Format(DT2Date(0DT), 0, 9) + ']';	ok "[]"
+date.minus	Res := Format(20261125D - 20260101D);	ok "328"
+date.plus	Res := Format(20261125D + 10, 0, 9);	ok "2026-12-05"
+time.minus	Res := Format(133001T - 120000T);	ok "5401000"
+time.plus	Res := Format(235959T + 2000, 0, 9);	ok "00:00:01"
+datetime.minus	Res := Format(CreateDateTime(20260106D, 0T) - CreateDateTime(20260105D, 120000T));	ok "12 hours"
+date.weekday.sunday	Res := Format(Date2DWY(20261129D, 1));	ok "7"
+format.int.default	I := -1234567; Res := '[' + Format(I) + ']';	ok "[-1234567]"
+format.int.1	I := -1234567; Res := '[' + Format(I, 0, 1) + ']';	ok "[-1234567]"
+format.int.2	I := -1234567; Res := '[' + Format(I, 0, 2) + ']';	ok "[-1234567]"
+format.int.9	I := -1234567; Res := '[' + Format(I, 0, 9) + ']';	ok "[-1234567]"
+format.dec.default	Dec := -1234.5; Res := '[' + Format(Dec) + ']';	ok "[-1,234.5]"
+format.dec.1	Dec := -1234.5; Res := '[' + Format(Dec, 0, 1) + ']';	ok "[-1234.5]"
+format.dec.2	Dec := -1234.5; Res := '[' + Format(Dec, 0, 2) + ']';	ok "[-1234.5]"
+format.dec.9	Dec := -1234.5; Res := '[' + Format(Dec, 0, 9) + ']';	ok "[-1234.5]"
+format.decfrac.default	Dec := 0.5; Res := '[' + Format(Dec) + ']';	ok "[0.5]"
+format.decfrac.1	Dec := 0.5; Res := '[' + Format(Dec, 0, 1) + ']';	ok "[0.5]"
+format.decfrac.2	Dec := 0.5; Res := '[' + Format(Dec, 0, 2) + ']';	ok "[0.5]"
+format.decfrac.9	Dec := 0.5; Res := '[' + Format(Dec, 0, 9) + ']';	ok "[0.5]"
+format.date.default	Dt := 20260105D; Res := '[' + Format(Dt) + ']';	ok "[01/05/26]"
+format.date.1	Dt := 20260105D; Res := '[' + Format(Dt, 0, 1) + ']';	ok "[01/05/26]"
+format.date.2	Dt := 20260105D; Res := '[' + Format(Dt, 0, 2) + ']';	ok "[010526D]"
+format.date.9	Dt := 20260105D; Res := '[' + Format(Dt, 0, 9) + ']';	ok "[2026-01-05]"
+format.time.default	Tm := 133001T; Res := '[' + Format(Tm) + ']';	ok "[ 1:30:01 PM]"
+format.time.1	Tm := 133001T; Res := '[' + Format(Tm, 0, 1) + ']';	ok "[ 1:30:01 PM]"
+format.time.2	Tm := 133001T; Res := '[' + Format(Tm, 0, 2) + ']';	ok "[133001T]"
+format.time.9	Tm := 133001T; Res := '[' + Format(Tm, 0, 9) + ']';	ok "[13:30:01]"
+format.datetime.default	DTm := CreateDateTime(20260105D, 133001T); Res := '[' + Format(DTm) + ']';	ok "[01/05/26 01:30 PM]"
+format.datetime.1	DTm := CreateDateTime(20260105D, 133001T); Res := '[' + Format(DTm, 0, 1) + ']';	ok "[01/05/26 01:30:01 PM]"
+format.datetime.2	DTm := CreateDateTime(20260105D, 133001T); Res := '[' + Format(DTm, 0, 2) + ']';	ok "[01/05/26 01:30 PM]"
+format.datetime.9	DTm := CreateDateTime(20260105D, 133001T); Res := '[' + Format(DTm, 0, 9) + ']';	ok "[2026-01-05T13:30:01Z]"
+format.bool.default	B := true; Res := '[' + Format(B) + ']';	ok "[Yes]"
+format.bool.1	B := true; Res := '[' + Format(B, 0, 1) + ']';	ok "[Yes]"
+format.bool.2	B := true; Res := '[' + Format(B, 0, 2) + ']';	ok "[1]"
+format.bool.9	B := true; Res := '[' + Format(B, 0, 9) + ']';	ok "[true]"
+format.bigint.default	BI := 1234567890123L; Res := '[' + Format(BI) + ']';	ok "[1234567890123]"
+format.bigint.1	BI := 1234567890123L; Res := '[' + Format(BI, 0, 1) + ']';	ok "[1234567890123]"
+format.bigint.2	BI := 1234567890123L; Res := '[' + Format(BI, 0, 2) + ']';	ok "[1234567890123]"
+format.bigint.9	BI := 1234567890123L; Res := '[' + Format(BI, 0, 9) + ']';	ok "[1234567890123]"
+format.dur.default	Dur := 5400000; Res := '[' + Format(Dur) + ']';	ok "[1 hour 30 minutes]"
+format.dur.1	Dur := 5400000; Res := '[' + Format(Dur, 0, 1) + ']';	ok "[1 hour 30 minutes]"
+format.dur.2	Dur := 5400000; Res := '[' + Format(Dur, 0, 2) + ']';	ok "[1 2 30 5]"
+format.dur.9	Dur := 5400000; Res := '[' + Format(Dur, 0, 9) + ']';	ok "[P0DT1H30M0.0S]"
+format.opt.default	Opt := Opt::"Beta Two"; Res := '[' + Format(Opt) + ']';	ok "[Beta Two]"
+format.opt.1	Opt := Opt::"Beta Two"; Res := '[' + Format(Opt, 0, 1) + ']';	ok "[Beta Two]"
+format.opt.2	Opt := Opt::"Beta Two"; Res := '[' + Format(Opt, 0, 2) + ']';	ok "[1]"
+format.opt.9	Opt := Opt::"Beta Two"; Res := '[' + Format(Opt, 0, 9) + ']';	ok "[1]"
+format.int.length	Res := '[' + Format(123, 6) + ']';	ok "[   123]"
+format.int.short	Res := '[' + Format(123456, 3) + ']';	ok "[123]"
+format.text.length	Res := '[' + Format('ab', 5) + ']';	ok "[ab   ]"
+format.text.short	Res := '[' + Format('abcdef', 3) + ']';	ok "[abc]"
+format.neglength	Res := '[' + Format(123, -6) + ']';	ok "[123]"
+format.string.date	Res := Format(20260105D, 0, '<Year4>-<Month,2>-<Day,2>');	ok "2026-01-05"
+format.string.datetext	Res := Format(20260105D, 0, '<Weekday Text>, <Day> <Month Text> <Year4>');	ok "Monday, 5 January 2026"
+format.string.decimal	Res := Format(1234.5, 0, '<Precision,2:2><Standard Format,0>');	ok "1,234.50"
+format.string.decimal2	Res := Format(1234.5, 0, '<Integer Thousand><Decimals,3>');	ok "1,234.50"
+format.string.int	Res := Format(42, 0, '<Integer,5><Filler Character,0>');	ok "00042"
+format.string.bool	Res := Format(true, 0, '<Number>');	ok "1"
+format.string.time	Res := Format(133001T, 0, '<Hours24,2>:<Minutes,2>');	ok "13:30"
+format.text	Res := Format('abc');	ok "abc"
+format.char	Ch := 65; Res := Format(Ch);	ok "A"
+format.guid	Evaluate(Gd, '{11111111-2222-3333-4444-555555555555}'); Res := Format(Gd);	ok "{11111111-2222-3333-4444-555555555555}"
+format.guid9	Evaluate(Gd, '{11111111-2222-3333-4444-555555555555}'); Res := Format(Gd, 0, 9);	ok "{11111111-2222-3333-4444-555555555555}"
+format.dateformula	Evaluate(DF, '<1M+CM>'); Res := Format(DF);	ok "1M+CM"
+format.dec.large	Dec := 123456789012.345; Res := Format(Dec);	ok "123,456,789,012.345"
+format.dec.neg0	Dec := -0.0; Res := Format(Dec);	ok "0"
+format.dec.small	Dec := 0.00001; Res := Format(Dec, 0, 1);	ok "0.00001"
+format.enum	Col := Col::"Light Blue"; Res := Format(Col);	ok "Light Blue Cap"
+format.enum.name	Col := Col::"Light Blue"; Res := Format(Col, 0, 2);	ok "1"
+format.dec.round	Dec := 1.123456789; Res := Format(Dec, 0, '<Precision,2:2><Standard Format,0>');	ok "1.12"
+evaluate.int	Evaluate(I, '42'); Res := Format(I);	ok "42"
+evaluate.int.spaces	Evaluate(I, ' 42 '); Res := Format(I);	ok "42"
+evaluate.int.thousands	Evaluate(I, '1,234'); Res := Format(I);	ok "1234"
+evaluate.int.bad.stmt	Evaluate(I, 'abc'); Res := Format(I);	error "The value \"abc\" can't be evaluated into type Integer." Evaluate
+evaluate.int.bad.value	I := 7; B := Evaluate(I, 'abc'); Res := Format(B) + ' ' + Format(I);	ok "No 7"
+evaluate.int.bad.lasterror	ClearLastError(); B := Evaluate(I, 'abc'); Res := '[' + GetLastErrorText() + ']';	ok "[]"
+evaluate.int.decimal	Evaluate(I, '1.5'); Res := Format(I);	error "The value \"1.5\" can't be evaluated into type Integer." Evaluate
+evaluate.int.overflow	Evaluate(I, '2147483648'); Res := Format(I);	error "The value \"2147483648\" can't be evaluated into type Integer." Evaluate
+evaluate.dec	Evaluate(Dec, '1234.5'); Res := Format(Dec, 0, 9);	ok "1234.5"
+evaluate.dec.thousands	Evaluate(Dec, '1,234.5'); Res := Format(Dec, 0, 9);	ok "1234.5"
+evaluate.dec.xml	Evaluate(Dec, '1234.5', 9); Res := Format(Dec, 0, 9);	ok "1234.5"
+evaluate.dec.xml.comma	Evaluate(Dec, '1,234.5', 9); Res := Format(Dec, 0, 9);	error "The value \"1,234.5\" can't be evaluated into type Decimal." Evaluate
+evaluate.dec.exp	Evaluate(Dec, '1E3'); Res := Format(Dec, 0, 9);	ok "1000"
+evaluate.bool.yes	Evaluate(B, 'Yes'); Res := Format(B, 0, 9);	ok "true"
+evaluate.bool.true	Evaluate(B, 'true'); Res := Format(B, 0, 9);	ok "true"
+evaluate.bool.one	Evaluate(B, '1'); Res := Format(B, 0, 9);	ok "true"
+evaluate.bool.bad	Evaluate(B, 'maybe'); Res := Format(B, 0, 9);	error "The value \"maybe\" can't be evaluated into type Boolean." Evaluate
+evaluate.date.us	Evaluate(Dt, '01/05/26'); Res := Format(Dt, 0, 9);	ok "2026-01-05"
+evaluate.date.iso	Evaluate(Dt, '2026-01-05'); Res := Format(Dt, 0, 9);	ok "2026-01-05"
+evaluate.date.xml	Evaluate(Dt, '2026-01-05', 9); Res := Format(Dt, 0, 9);	ok "2026-01-05"
+evaluate.date.digits	Evaluate(Dt, '010526'); Res := Format(Dt, 0, 9);	ok "2026-01-05"
+evaluate.date.bad	Evaluate(Dt, '13/45/26'); Res := Format(Dt, 0, 9);	error "The format of the Date '13/45/26' does not match your device's date settings.\r\n\r\nMake sure that the day, month, and year are in the correct order and use the correct separator (such as - or /). Alternatively, you can always use the format 'yyyy-mm-dd'." Evaluate
+evaluate.date.empty	Dt := 20260105D; Evaluate(Dt, ''); Res := '[' + Format(Dt, 0, 9) + ']';	ok "[]"
+evaluate.time	Evaluate(Tm, '13:30:01'); Res := Format(Tm, 0, 9);	ok "13:30:01"
+evaluate.time.ampm	Evaluate(Tm, '1:30 PM'); Res := Format(Tm, 0, 9);	ok "13:30:00"
+evaluate.time.xml	Evaluate(Tm, '13:30:01.5', 9); Res := Format(Tm, 0, 9);	ok "13:30:01.5"
+evaluate.datetime.xml	Evaluate(DTm, '2026-01-05T13:30:01Z', 9); Res := Format(DTm, 0, 9);	ok "2026-01-05T13:30:01Z"
+evaluate.duration	Evaluate(Dur, '2 hours'); Res := Format(Dur, 0, 9);	ok "P0DT2H0M0.0S"
+evaluate.code	Evaluate(Cd, 'ab c'); Res := '[' + Cd + ']';	ok "[AB C]"
+evaluate.text	Evaluate(T, 'ab c'); Res := '[' + T + ']';	ok "[ab c]"
+evaluate.option.name	Evaluate(Opt, 'Beta Two'); Res := Format(Opt, 0, 9);	ok "1"
+evaluate.option.ordinal	Evaluate(Opt, '1'); Res := Format(Opt, 0, 9);	ok "1"
+evaluate.option.bad	Evaluate(Opt, 'Gamma'); Res := Format(Opt, 0, 9);	error "'Gamma' is not an option. The existing options are: Alpha,Beta Two" InvalidOptionString
+evaluate.guid	Evaluate(Gd, '11111111-2222-3333-4444-555555555555'); Res := Format(Gd);	ok "{11111111-2222-3333-4444-555555555555}"
+evaluate.bigint	Evaluate(BI, '1234567890123'); Res := Format(BI);	ok "1234567890123"
+evaluate.dateformula	Evaluate(DF, '1M'); Res := Format(DF);	ok "1M"
+evaluate.dateformula.bad	Evaluate(DF, '<1X>'); Res := Format(DF);	error "The date formula '1X' should include a time unit.\r\n\r\nTime units can be: D,WD,W,M,Q, or Y.\r\nC, meaning current time unit based on date, can be specified as a prefix to the time unit." Evaluate
+error.args	Error('x %1 %2', 5, 'y');	error "x 5 y" Dialog
+error.plain	Error('plain');	error "plain" Dialog
+error.empty	Error('');	error "" Dialog
+getlasterrortext.clear	ClearLastError(); Res := '[' + GetLastErrorText() + ']';	ok "[]"
+isnullguid.null	Clear(Gd); Res := Format(IsNullGuid(Gd));	ok "Yes"
+isnullguid.set	Evaluate(Gd, '{11111111-2222-3333-4444-555555555555}'); Res := Format(IsNullGuid(Gd));	ok "No"
+arraylen	Res := Format(ArrayLen(Arr));	ok "3"
+clear.int	I := 5; Clear(I); Res := Format(I);	ok "0"
+clear.text	T := 'x'; Clear(T); Res := '[' + T + ']';	ok "[]"
+clear.list	L.Add('a'); Clear(L); Res := Format(L.Count());	ok "0"
+clear.date	Dt := 20260105D; Clear(Dt); Res := '[' + Format(Dt) + ']';	ok "[]"
+clear.array	Arr[2] := 5; Clear(Arr); Res := Format(Arr[2]);	ok "0"
+list.add.count	L.Add('a'); L.Add('b'); Res := Format(L.Count());	ok "2"
+list.addrange	L.AddRange('a', 'b', 'c'); foreach T2 in L do Res += T2;	ok "abc"
+list.get	L.AddRange('a', 'b'); Res := L.Get(2);	ok "b"
+list.get.out	L.Add('a'); Res := L.Get(3);	error "An invalid argument was passed to a 'List' data type method." ArgumentOutOfRange
+list.get.var	L.AddRange('a', 'b'); B := L.Get(2, T2); Res := Format(B) + T2;	ok "Yesb"
+list.get.var.miss	L.Add('a'); T2 := 'k'; B := L.Get(3, T2); Res := Format(B) + T2;	ok "Nok"
+list.getrange	L.AddRange('a', 'b', 'c', 'd'); L2 := L.GetRange(2, 2); foreach T2 in L2 do Res += T2;	ok "bc"
+list.getrange.out	L.AddRange('a', 'b'); L2 := L.GetRange(2, 5); foreach T2 in L2 do Res += T2;	error "An invalid argument was passed to a 'List' data type method." Argument
+list.contains	L.AddRange('a', 'b'); Res := Format(L.Contains('b')) + Format(L.Contains('B'));	ok "YesNo"
+list.indexof	L.AddRange('a', 'b', 'a'); Res := Format(L.IndexOf('a')) + Format(L.IndexOf('x'));	ok "10"
+list.lastindexof	L.AddRange('a', 'b', 'a'); Res := Format(L.LastIndexOf('a'));	ok "3"
+list.insert	L.AddRange('a', 'b'); L.Insert(1, 'x'); foreach T2 in L do Res += T2;	ok "xab"
+list.insert.end	L.AddRange('a', 'b'); L.Insert(3, 'x'); foreach T2 in L do Res += T2;	ok "abx"
+list.remove	L.AddRange('a', 'b', 'a'); B := L.Remove('a'); Res := Format(B); foreach T2 in L do Res += T2;	ok "Yesba"
+list.removeat	L.AddRange('a', 'b', 'c'); L.RemoveAt(2); foreach T2 in L do Res += T2;	ok "ac"
+list.removerange	L.AddRange('a', 'b', 'c', 'd'); L.RemoveRange(2, 2); foreach T2 in L do Res += T2;	ok "ad"
+list.reverse	L.AddRange('a', 'b', 'c'); L.Reverse(); foreach T2 in L do Res += T2;	ok "cba"
+list.set	L.AddRange('a', 'b'); L.Set(1, 'z'); foreach T2 in L do Res += T2;	ok "zb"
+list.set.var	L.AddRange('a', 'b'); B := L.Set(1, 'z', T2); Res := Format(B) + T2;	ok "Yesa"
+list.int.indexof	LI.AddRange(5, 6, 5); Res := Format(LI.IndexOf(5)) + Format(LI.LastIndexOf(5));	ok "13"
+list.get.zero	L.Add('a'); Res := L.Get(0);	error "An invalid argument was passed to a 'List' data type method." ArgumentOutOfRange
+dict.add.get	D.Add('a', 1); Res := Format(D.Get('a'));	ok "1"
+dict.add.dup	D.Add('a', 1); D.Add('a', 2);	error "An item with the same key has already been added." Argument
+dict.get.missing	Res := Format(D.Get('x'));	error "The given key was not present in the dictionary." KeyNotFound
+dict.get.var	D.Add('a', 1); B := D.Get('a', I); Res := Format(B) + Format(I);	ok "Yes1"
+dict.set	D.Set('a', 1); D.Set('a', 2); Res := Format(D.Get('a')) + Format(D.Count());	ok "21"
+dict.set.var	D.Add('a', 1); I := 9; B := D.Set('a', 2, I); Res := Format(B) + Format(I);	ok "Yes1"
+dict.containskey	D.Add('a', 1); Res := Format(D.ContainsKey('a')) + Format(D.ContainsKey('A'));	ok "YesNo"
+dict.remove	D.Add('a', 1); Res := Format(D.Remove('a')) + Format(D.Remove('a')) + Format(D.Count());	ok "YesNo0"
+dict.keys	D.Add('b', 1); D.Add('a', 2); L := D.Keys(); foreach T2 in L do Res += T2;	ok "ba"
+dict.values	D.Add('b', 1); D.Add('a', 2); LI := D.Values(); foreach I in LI do Res += Format(I);	ok "12"
+tb.append	TB.Append('ab'); TB.Append('c'); Res := TB.ToText();	ok "abc"
+tb.appendline	TB.AppendLine('a'); TB.Append('b'); T := TB.ToText(); Res := Format(StrLen(T)) + ':' + Format(T[2], 0, 2) + ',' + Format(T[3], 0, 2);	ok "4:\r,\n"
+tb.appendline.empty	TB.AppendLine(); Res := Format(TB.Length());	ok "2"
+tb.length	TB.Append('abc'); Res := Format(TB.Length());	ok "3"
+tb.totext.range	TB.Append('abcdef'); Res := TB.ToText(2, 3);	ok "bcd"
+tb.clear	TB.Append('abc'); TB.Clear(); Res := '[' + TB.ToText() + ']';	ok "[]"
+tb.insert	TB.Append('abc'); TB.Insert(2, 'X'); Res := TB.ToText();	ok "aXbc"
+tb.remove	TB.Append('abcdef'); TB.Remove(2, 3); Res := TB.ToText();	ok "aef"
+tb.replace	TB.Append('aXbX'); TB.Replace('X', 'y'); Res := TB.ToText();	ok "ayby"
+tb.replace.range	TB.Append('XXXX'); TB.Replace('X', 'y', 2, 2); Res := TB.ToText();	ok "XyyX"
+enum.asinteger	Col := Col::"Light Blue"; Res := Format(Col.AsInteger());	ok "1"
+enum.names	foreach T2 in Col.Names() do Res += '[' + T2 + ']';	ok "[Red][Light Blue]"
+enum.ordinals	foreach I in Col.Ordinals() do Res += Format(I);	ok "01"
+enum.fromint	Col := Enum::"Chk Color".FromInteger(1); Res := Format(Col);	ok "Light Blue Cap"
+json.object.writeto	JO.Add('a', 1); JO.Add('b', 'x'); JO.WriteTo(T); Res := T;	ok "{\"a\":1,\"b\":\"x\"}"
+json.object.add.dup	JO.Add('a', 1); JO.Add('a', 2);	error "The JSON object already contains the key 'a'." DuplicateJsonProperty
+json.object.get	JO.Add('a', 5); JO.Get('a', JT); Res := Format(JT.AsValue().AsInteger());	ok "5"
+json.object.get.missing	JO.Get('x', JT);	error "There is no property with the 'x' key on the JSON object." JsonPropertyNotFound
+json.object.contains	JO.Add('a', 1); Res := Format(JO.Contains('a')) + Format(JO.Contains('A'));	ok "YesNo"
+json.object.remove	JO.Add('a', 1); Res := Format(JO.Remove('a')) + Format(JO.Remove('a'));	ok "YesNo"
+json.object.replace	JO.Add('a', 1); JO.Replace('a', 2); JO.WriteTo(T); Res := T;	ok "{\"a\":2}"
+json.object.replace.missing	JO.Replace('a', 2); JO.WriteTo(T); Res := T;	error "There is no property with the 'a' key on the JSON object." JsonPropertyNotFound
+json.object.keys	JO.Add('b', 1); JO.Add('a', 2); foreach T2 in JO.Keys() do Res += T2;	ok "ba"
+json.object.gettext	JO.Add('a', 'x'); Res := JO.GetText('a');	ok "x"
+json.object.gettext.missing	Res := JO.GetText('a');	error "There is no property with the 'a' key on the JSON object." JsonPropertyNotFound
+json.object.gettext.default	Res := '[' + JO.GetText('a', true) + ']';	ok "[]"
+json.object.getinteger	JO.Add('a', 7); Res := Format(JO.GetInteger('a'));	ok "7"
+json.object.getdecimal	JO.Add('a', 1.5); Res := Format(JO.GetDecimal('a'));	ok "1.5"
+json.object.getboolean	JO.Add('a', true); Res := Format(JO.GetBoolean('a'));	ok "Yes"
+json.object.getinteger.text	JO.Add('a', 'x'); Res := Format(JO.GetInteger('a'));	error "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32." Conversion
+json.readfrom	B := JO.ReadFrom('{"a": [1, 2]}'); JO.WriteTo(T); Res := Format(B) + T;	ok "Yes{\"a\":[1,2]}"
+json.readfrom.bad	B := JO.ReadFrom('not json'); Res := Format(B);	ok "No"
+json.readfrom.bad.stmt	JO.ReadFrom('not json');	error "The data does not represent a valid JSON token." InvalidJsonData
+json.selecttoken	JO.ReadFrom('{"a": {"b": 3}}'); JO.SelectToken('$.a.b', JT); Res := Format(JT.AsValue().AsInteger());	ok "3"
+json.selecttoken.miss	JO.ReadFrom('{"a": 1}'); B := JO.SelectToken('$.x', JT); Res := Format(B);	ok "No"
+json.array.add	JA.Add(1); JA.Add('x'); JA.Add(true); JA.WriteTo(T); Res := T;	ok "[1,\"x\",true]"
+json.array.count	JA.Add(1); JA.Add(2); Res := Format(JA.Count());	ok "2"
+json.array.get	JA.Add(1); JA.Add(2); JA.Get(1, JT); Res := Format(JT.AsValue().AsInteger());	ok "2"
+json.array.get.out	JA.Add(1); JA.Get(5, JT);	error "Index out of bounds." IndexOutOfBounds
+json.array.insert	JA.Add(1); JA.Insert(0, 0); JA.WriteTo(T); Res := T;	ok "[0,1]"
+json.array.set	JA.Add(1); JA.Set(0, 9); JA.WriteTo(T); Res := T;	ok "[9]"
+json.array.removeat	JA.Add(1); JA.Add(2); JA.RemoveAt(0); JA.WriteTo(T); Res := T;	ok "[2]"
+json.array.indexof	JA.Add(1); JA.Add(2); JV.SetValue(2); Res := Format(JA.IndexOf(JV));	ok "-1"
+json.array.gettext	JA.Add('x'); Res := JA.GetText(0);	ok "x"
+json.value.asinteger	JV.SetValue(5); Res := Format(JV.AsInteger());	ok "5"
+json.value.astext.num	JV.SetValue(5.5); Res := JV.AsText();	ok "5.5"
+json.value.asdecimal	JV.SetValue(5.5); Res := Format(JV.AsDecimal());	ok "5.5"
+json.value.asboolean	JV.SetValue(true); Res := Format(JV.AsBoolean());	ok "Yes"
+json.value.ascode	JV.SetValue('ab'); Res := JV.AsCode();	ok "AB"
+json.value.asbiginteger	JV.SetValue(1234567890123L); Res := Format(JV.AsBigInteger());	ok "1234567890123"
+json.value.asinteger.text	JV.SetValue('5'); Res := Format(JV.AsInteger());	ok "5"
+json.value.asinteger.frac	JV.SetValue(5.5); Res := Format(JV.AsInteger());	ok "6"
+json.value.isnull	JV.SetValueToNull(); Res := Format(JV.IsNull()) + Format(JV.IsUndefined());	ok "YesNo"
+json.value.date	JV.SetValue(20260105D); JV.WriteTo(T); Res := T;	ok "\"2026-01-05\""
+json.value.asdate	JV.SetValue('2026-01-05'); Res := Format(JV.AsDate(), 0, 9);	ok "2026-01-05"
+json.value.writeto.text	JV.SetValue('a"b'); JV.WriteTo(T); Res := T;	ok "\"a\\\"b\""
+json.token.kind	JO.ReadFrom('{"a": [1]}'); JO.Get('a', JT); Res := Format(JT.IsArray()) + Format(JT.IsObject()) + Format(JT.IsValue());	ok "YesNoNo"
+json.token.asobject.wrong	JO.ReadFrom('{"a": 1}'); JO.Get('a', JT); JO2 := JT.AsObject();	error "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonToken to Microsoft.Dynamics.Nav.Runtime.NavJsonObject." Conversion
+json.clone	JO.Add('a', 1); JT := JO.Clone(); JO.Add('b', 2); JT.WriteTo(T); Res := T;	ok "{\"a\":1}"
+json.astoken	JO.Add('a', 1); JT := JO.AsToken(); Res := Format(JT.IsObject());	ok "Yes"
+json.decimal.writeto	JO.Add('a', 1.50); JO.Add('b', 1000000.0); JO.WriteTo(T); Res := T;	ok "{\"a\":1.50,\"b\":1000000.0}"
+format.len.text	Res := '[' + Format('ab', 5) + ']';	ok "[ab   ]"
+format.len.text.neg	Res := '[' + Format('ab', -5) + ']';	ok "[ab]"
+format.len.text.long	Res := '[' + Format('abcdef', 3) + ']';	ok "[abc]"
+format.len.int.long	Res := '[' + Format(123456, 3) + ']';	ok "[123]"
+format.len.int.neg.long	Res := '[' + Format(123456, -3) + ']';	ok "[123]"
+format.len.dec	Res := '[' + Format(1.5, 6) + ']';	ok "[   1.5]"
+format.len.bool	Res := '[' + Format(true, 5) + ']';	ok "[Yes  ]"
+format.len.date	Dt := 20260105D; Res := '[' + Format(Dt, 10) + ']';	ok "[  01/05/26]"
+format.len.int.format	Res := '[' + Format(123, 6, 9) + ']';	ok "[   123]"
+format.dur.zero	Dur := 0; Res := '[' + Format(Dur) + ']';	ok "[]"
+format.dur.neg	Dur := -5400000; Res := '[' + Format(Dur) + ']';	ok "[-1 hour 30 minutes]"
+format.dur.ms	Dur := 1500; Res := '[' + Format(Dur) + ']';	ok "[1 second 500 milliseconds]"
+time.minus.duration	Dur := 133001T - 120000T; Res := Format(Dur);	ok "1 hour 30 minutes 1 second"
+strsubstno.int	Res := StrSubstNo('%1', 1234567);	ok "1234567"
+error.int	Error('%1', 1234567);	error "1234567" Dialog
+copystr.zero.var	T := 'abc'; Res := CopyStr(T, 0);	error "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 2048." OutsidePermittedRange
+copystr.zero.code	Cd := 'abc'; Res := CopyStr(Cd, 0);	error "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 2048." OutsidePermittedRange
+dmy2date.day32	Res := Format(DMY2Date(32, 1, 2026), 0, 9);	error "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: 32. The permitted range is: from 1 to 31." OutsidePermittedRange
+dmy2date.month13	Res := Format(DMY2Date(1, 13, 2026), 0, 9);	error "The value of DMY2Date parameter 2 is outside of the permitted range. The current value is: 13. The permitted range is: from 1 to 12." OutsidePermittedRange
+text.split.none.double	T := 'a  b'; L := T.Split(); foreach T2 in L do Res += '[' + T2 + ']';	ok "[a][][b]"
+json.value.asinteger.half.even	JV.SetValue(4.5); Res := Format(JV.AsInteger());	ok "4"
+json.value.asinteger.down	JV.SetValue(5.4); Res := Format(JV.AsInteger());	ok "5"
+json.value.asinteger.neg	JV.SetValue(-5.5); Res := Format(JV.AsInteger());	ok "-6"
+json.array.indexof.int	JA.Add(1); JA.Add(2); Res := Format(JA.IndexOf(2));	ok "1"
+json.array.indexof.text	JA.Add('a'); JA.Add('b'); Res := Format(JA.IndexOf('b'));	ok "1"
+json.array.indexof.token	JA.Add(1); JA.Add(2); JA.Get(1, JT); Res := Format(JA.IndexOf(JT));	ok "1"
+datetime.minus.days	Res := Format(CreateDateTime(20260105D, 133001T) - CreateDateTime(20260101D, 120000T));	ok "4 days 1 hour 30 minutes 1 second"
+strsubstno.decimal.million	Res := StrSubstNo('%1', 1234567.5);	ok "1,234,567.5"

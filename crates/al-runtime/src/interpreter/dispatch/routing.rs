@@ -428,6 +428,55 @@ fn dispatch_stub_with_context(
     ))
 }
 
+/// The global builtins the dispatch runs, lower case.
+pub const GLOBAL_BUILTINS: &[&str] = &[
+    "error",
+    "message",
+    "confirm",
+    "strmenu",
+    "hyperlink",
+    "strsubstno",
+    "format",
+    "strlen",
+    "copystr",
+    "lowercase",
+    "uppercase",
+    "indexof",
+    "maxstrlen",
+    "createdatetime",
+    "currentdatetime",
+    "today",
+    "time",
+    "abs",
+    "round",
+    "power",
+    "strpos",
+    "delchr",
+    "convertstr",
+    "padstr",
+    "selectstr",
+    "incstr",
+    "date2dmy",
+    "date2dwy",
+    "calcdate",
+    "delstr",
+    "maximum",
+    "minimum",
+    "arraylen",
+    "createguid",
+    "isnullguid",
+    "evaluate",
+    "dmy2date",
+    "dt2date",
+    "dt2time",
+    "workdate",
+    "random",
+    "randomize",
+    "getlasterrortext",
+    "clearlasterror",
+    "clear",
+];
+
 /// True when `name` is a global (receiver-less) builtin the interpreter
 /// implements natively — the single source of truth shared with the al-test
 /// router: bare global calls to any *other* name have no local implementation
@@ -435,54 +484,9 @@ fn dispatch_stub_with_context(
 /// `dispatch_call_scoped` (or the niladic identifier fallback in
 /// `eval_expr`); a unit test pins the agreement.
 pub fn supports_global_builtin(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "error"
-            | "message"
-            | "confirm"
-            | "strmenu"
-            | "hyperlink"
-            | "strsubstno"
-            | "format"
-            | "strlen"
-            | "copystr"
-            | "lowercase"
-            | "uppercase"
-            | "indexof"
-            | "maxstrlen"
-            | "createdatetime"
-            | "currentdatetime"
-            | "today"
-            | "time"
-            | "abs"
-            | "round"
-            | "power"
-            | "strpos"
-            | "delchr"
-            | "convertstr"
-            | "padstr"
-            | "selectstr"
-            | "incstr"
-            | "date2dmy"
-            | "date2dwy"
-            | "calcdate"
-            | "delstr"
-            | "maximum"
-            | "minimum"
-            | "arraylen"
-            | "createguid"
-            | "isnullguid"
-            | "evaluate"
-            | "dmy2date"
-            | "dt2date"
-            | "dt2time"
-            | "workdate"
-            | "random"
-            | "randomize"
-            | "getlasterrortext"
-            | "clearlasterror"
-            | "clear"
-    )
+    GLOBAL_BUILTINS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
