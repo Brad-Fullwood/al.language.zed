@@ -237,7 +237,7 @@ fn snappoints_json(points: &[ResolvedSnappoint]) -> Value {
                 json!({
                     "objectType": object_type_name(point.object_type),
                     "id": point.object_id,
-                    "line": u32::from(point.line0) + 1,
+                    "line": point.line1,
                     "condition": point.condition,
                     "origin": origin_text(&point.source),
                 })

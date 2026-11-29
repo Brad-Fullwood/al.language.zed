@@ -90,8 +90,11 @@ pub enum SnapSource {
 pub struct ResolvedSnappoint {
     pub object_type: i32,
     pub object_id: i32,
-    /// 0-based, as the server expects.
+    /// 0-based, as the server expects: the line inside the object's own
+    /// compilation unit, see [`al_dap::dap::bc_debug::object_line_shift`].
     pub line0: u16,
+    /// The 1-based line the caller named, for display.
+    pub line1: u32,
     pub condition: Option<String>,
     pub source: SnapSource,
 }
@@ -198,6 +201,7 @@ pub fn resolve_snappoint(
                 object_type: *object_type,
                 object_id: *object_id,
                 line0: (line1 - 1) as u16,
+                line1,
                 condition: condition.clone(),
                 source: SnapSource::ObjectId,
             })
@@ -225,7 +229,13 @@ pub fn resolve_file_line(
     condition: Option<String>,
 ) -> Result<ResolvedSnappoint, SnapError> {
     let line1 = check_line(line1)?;
-    let line0 = (line1 - 1) as u16;
+    // The server counts snappoint lines inside each object's own compilation
+    // unit, as it does for breakpoints. Microsoft's snapshot attach
+    // (SnapshotDebuggerAttachInitializeRequestHandler) moves the line through
+    // DocumentHelper's debugger line offset for a file with several objects.
+    let server_line0 = |object: &al_dap::dap::native_dap::ResolvedObject| {
+        u16::try_from((i64::from(line1) - 1 + object.line_shift).max(0)).unwrap_or(u16::MAX)
+    };
     let shown = path.display().to_string();
 
     let absolute = if path.is_absolute() {
@@ -264,7 +274,8 @@ pub fn resolve_file_line(
         return Ok(ResolvedSnappoint {
             object_type: object.object_type,
             object_id: object.object_id,
-            line0,
+            line0: server_line0(&object),
+            line1,
             condition,
             source: SnapSource::PackageSource {
                 file: canonical,
@@ -293,7 +304,8 @@ pub fn resolve_file_line(
     Ok(ResolvedSnappoint {
         object_type: object.object_type,
         object_id: object.object_id,
-        line0,
+        line0: server_line0(&object),
+        line1,
         condition,
         source: SnapSource::WorkspaceFile(canonical),
     })
@@ -533,14 +545,54 @@ mod tests {
             (r.object_type, r.object_id, r.line0)
         };
         assert_eq!(at(2), (TABLE, 50200, 1));
-        assert_eq!(at(5), (CODEUNIT, 50100, 4));
-        assert_eq!(at(8), (CODEUNIT, 50100, 7));
+        // The codeunit's unit starts on file row 3, after the table's `}`.
+        assert_eq!(at(5), (CODEUNIT, 50100, 1));
+        assert_eq!(at(8), (CODEUNIT, 50100, 4));
         // A relative path resolves against the project root.
         let r =
             resolve_file_line(&index, project.path(), Path::new("Posting.al"), 2, None).unwrap();
         assert!(matches!(r.source, SnapSource::WorkspaceFile(_)));
         assert_eq!(r.object_id, 50200);
         assert!(resolve_file_line(&index, project.path(), &file, 0, None).is_err());
+    }
+
+    /// The file of the server check: codeunit 74610 on lines 1-20, codeunit
+    /// 74611 from line 22. On the CDX Sandbox a snappoint sent as line 29 for
+    /// file line 30 hit line 30 of 74611's own source (file line 50), so the
+    /// server counts lines inside each object (round 6 A3 check D1, run 1).
+    #[test]
+    #[serial_test::serial]
+    fn second_object_snappoint_is_armed_at_its_own_line() {
+        let cache = tempfile::tempdir().unwrap();
+        let _guard = CacheGuard::set(cache.path());
+        let project = tempfile::tempdir().unwrap();
+        let mut text = String::from("codeunit 74610 \"First\"\n{\n    procedure First()\n    var\n        A: Integer;\n    begin\n");
+        for i in 0..12 {
+            text.push_str(&format!("        A := {i};\n"));
+        }
+        text.push_str("    end;\n}\n\ncodeunit 74611 \"Second\"\n{\n    procedure Fill()\n    var\n        X: Integer;\n    begin\n");
+        for i in 1..=30 {
+            text.push_str(&format!("        X := X + {i};\n"));
+        }
+        text.push_str("    end;\n}\n");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[19], "}");
+        assert_eq!(lines[21], "codeunit 74611 \"Second\"");
+        assert_eq!(lines[29], "        X := X + 3;");
+        let file = project.path().join("Snap.al");
+        std::fs::write(&file, &text).unwrap();
+        let index = FileIndex::new();
+        index.add_file(file.canonicalize().unwrap(), text.clone());
+
+        let r = resolve_file_line(&index, project.path(), &file, 30, None).unwrap();
+        assert_eq!(
+            (r.object_type, r.object_id, r.line0, r.line1),
+            (CODEUNIT, 74611, 9, 30)
+        );
+        let first = resolve_file_line(&index, project.path(), &file, 8, None).unwrap();
+        assert_eq!((first.object_id, first.line0), (74610, 7));
+        let capture = capture_snappoint(&index, project.path(), "Snap.al", 30).unwrap();
+        assert_eq!((capture.object_id, capture.line0), (74611, 9));
     }
 
     fn write_app(dir: &Path, name: &str, publisher: &str, version: &str) {
