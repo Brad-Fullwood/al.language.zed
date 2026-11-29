@@ -1,10 +1,20 @@
 //! Workspace health checks used by `al doctor` and `al setup`.
 
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 
 use al_project::toolchain::{validate_toolchain, ToolchainValidation};
 
 use crate::Workspace;
+
+/// The longest `dotnet --version` may run before the diagnostic kills it.
+const DOTNET_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the diagnostic checks whether `dotnet --version` has exited.
+const DOTNET_VERSION_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,43 +49,58 @@ pub struct ProjectInfo {
 
 /// Run a full health check on the workspace.
 ///
-/// Uses `try_read()` on async locks — returns `None` for fields that are
+/// Uses `try_read()` on async locks, returns `None` for fields that are
 /// currently locked (e.g., during initialization).
 pub fn doctor(workspace: &Workspace) -> DoctorReport {
-    let tc = workspace.toolchain.try_read().ok();
-    let project = workspace.project.try_read().ok();
+    // The guards are dropped before `dotnet` runs. The version check can take
+    // up to `DOTNET_VERSION_TIMEOUT`, and holding a read guard through it would
+    // block writers of the toolchain and project for that long.
+    let (altool_installed, toolchain_info, toolchain_validation, project_info, dotnet_root) = {
+        let tc = workspace.toolchain.try_read().ok();
+        let project = workspace.project.try_read().ok();
 
-    let tc_ref = tc.as_ref().and_then(|guard| guard.as_ref());
+        let tc_ref = tc.as_ref().and_then(|guard| guard.as_ref());
 
-    let toolchain_info = tc_ref.map(|t| ToolchainInfo {
-        version: t.version.clone(),
-        alc: t.alc.display().to_string(),
-        code_analysis: t.code_analysis.display().to_string(),
-        dotnet_root: t.dotnet_root.display().to_string(),
-    });
+        let toolchain_info = tc_ref.map(|t| ToolchainInfo {
+            version: t.version.clone(),
+            alc: t.alc.display().to_string(),
+            code_analysis: t.code_analysis.display().to_string(),
+            dotnet_root: t.dotnet_root.display().to_string(),
+        });
 
-    let toolchain_validation = tc_ref.map(validate_toolchain);
+        let toolchain_validation = tc_ref.map(validate_toolchain);
 
-    let project_info = project.as_ref().and_then(|guard| {
-        guard.as_ref().map(|p| ProjectInfo {
-            name: p.app_json.name.clone(),
-            publisher: p.app_json.publisher.clone(),
-            version: p.app_json.version.clone(),
-            root: p.root.display().to_string(),
-            packages: p.packages.len(),
-        })
-    });
+        let project_info = project.as_ref().and_then(|guard| {
+            guard.as_ref().map(|p| ProjectInfo {
+                name: p.app_json.name.clone(),
+                publisher: p.app_json.publisher.clone(),
+                version: p.app_json.version.clone(),
+                root: p.root.display().to_string(),
+                packages: p.packages.len(),
+            })
+        });
 
-    // This diagnostic is synchronous and invoked infrequently.
-    let dotnet_version = std::process::Command::new("dotnet")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let dotnet_root = tc_ref.map(|t| t.dotnet_root.clone());
+
+        (
+            tc_ref.is_some(),
+            toolchain_info,
+            toolchain_validation,
+            project_info,
+            dotnet_root,
+        )
+    };
+
+    // Use the toolchain's own `dotnet` when it has one, so the version shown is
+    // the one the toolchain runs on. Otherwise use whatever `dotnet` PATH finds.
+    let dotnet = dotnet_root
+        .map(|root| root.join(format!("dotnet{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("dotnet"));
+    let dotnet_version = dotnet_version_of(&dotnet);
 
     DoctorReport {
-        altool_installed: tc_ref.is_some(),
+        altool_installed,
         toolchain: toolchain_info,
         toolchain_validation,
         project: project_info,
@@ -83,6 +108,38 @@ pub fn doctor(workspace: &Workspace) -> DoctorReport {
         indexed_symbols: workspace.symbols.len(),
         workspace_files: workspace.file_index.len(),
     }
+}
+
+/// Runs `dotnet --version` and returns its trimmed output. A process that has
+/// not exited by `DOTNET_VERSION_TIMEOUT` is killed. The result is `None` after
+/// a timeout, a failed spawn, a non-zero exit, or empty output.
+fn dotnet_version_of(dotnet: &Path) -> Option<String> {
+    let mut child = Command::new(dotnet)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + DOTNET_VERSION_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(DOTNET_VERSION_POLL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = Vec::new();
+    child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+    let version = String::from_utf8_lossy(&stdout).trim().to_string();
+    (!version.is_empty()).then_some(version)
 }
 
 #[cfg(test)]
@@ -111,5 +168,38 @@ mod tests {
         assert!(json["altoolInstalled"].is_boolean());
         assert!(json["indexedSymbols"].is_number());
         assert!(json["workspaceFiles"].is_number());
+    }
+
+    /// Writes an executable script named `dotnet` into `dir`.
+    #[cfg(unix)]
+    fn write_dotnet_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("dotnet");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotnet_version_of_times_out_on_a_hung_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotnet = write_dotnet_script(dir.path(), "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        let version = dotnet_version_of(&dotnet);
+        let elapsed = started.elapsed();
+        assert_eq!(version, None);
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "dotnet --version ran for {elapsed:?}, so the {DOTNET_VERSION_TIMEOUT:?} timeout did not stop it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotnet_version_of_reads_the_version_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotnet = write_dotnet_script(dir.path(), "#!/bin/sh\necho 8.0.100\n");
+        assert_eq!(dotnet_version_of(&dotnet).as_deref(), Some("8.0.100"));
     }
 }

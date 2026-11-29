@@ -4,9 +4,9 @@
 //! - Listens on a deterministic local endpoint
 //! - Initializes a Workspace for the given project
 //! - Accepts JSON-RPC requests and routes them to core queries
-//! - Exits after 30 minutes with no request and no load running
-//!   (`AL_DAEMON_IDLE_SECS`, `--idle-timeout-secs`), or once its project root
-//!   has been missing for `MISSING_ROOT_POLLS` checks
+//! - Exits after 30 minutes with no request, no load running, and no open
+//!   debug session (`AL_DAEMON_IDLE_SECS`, `--idle-timeout-secs`), or once its
+//!   project root has been missing for `MISSING_ROOT_POLLS` checks
 //!
 //! # Platform support
 //!
@@ -465,11 +465,10 @@ pub async fn run_daemon(
                         // Bump the idle timer *before* spawning the connection
                         // handler. Without this there's a small race window
                         // between accept and the spawned task's first
-                        // dispatch where the 60s-poll idle-timeout checker
-                        // could fire on a daemon that just received a fresh
-                        // connection. The spawned task still updates the
-                        // timer per-request; this just closes the accept->
-                        // first-request gap.
+                        // dispatch where the 1 s lifecycle poll could exit a
+                        // daemon that just received a fresh connection. The
+                        // spawned task still updates the timer per-request.
+                        // This just closes the accept-> first-request gap.
                         last_activity.store(now_activity_ms(), Ordering::Relaxed);
 
                         let permit = match connection_limit.clone().try_acquire_owned() {
@@ -1608,7 +1607,10 @@ dispatch_table! {
         "newProject" [named_write] => build_dispatch::dispatch_new_project(workspace, id, &params),
         "errorCodes" [] => build_dispatch::dispatch_error_codes(workspace, id).await,
         "builtinTypes" [] => build_dispatch::dispatch_builtin_types(workspace, id).await,
-        "setup" [] => build_dispatch::dispatch_setup(workspace, id),
+        "setup" [] => {
+            let ws = Arc::clone(workspace);
+            offload(id, "setup", move || build_dispatch::dispatch_setup(&ws, id)).await
+        },
         "clearCache" [] => build_dispatch::dispatch_clear_cache(id).await,
         "authenticate" [] => build_dispatch::dispatch_authenticate(workspace, id, &params).await,
         "downloadSymbols" [authorized] => {
