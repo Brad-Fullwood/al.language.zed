@@ -64,6 +64,12 @@ live in [ROADMAP.md](../ROADMAP.md).
   not support, a call to an object or procedure the workspace does not declare, and an enum no
   workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
   catchable error.
+- Some builtins give another result than a Business Central server. Each one is listed with its
+  reason in `crates/al-runtime/tests/fixtures/builtins_open.txt`. Among them: `Power` and Decimal
+  division keep 28 digits where the server rounds, `JsonObject.WriteTo` writes a Decimal without
+  its scale (`1.5` for `1.50`), `JsonArray.IndexOf` of a JsonValue gives its position where the
+  server gives -1, `Format` number 2 of a Duration or a Char is not implemented, and
+  `JsonValue.AsDate` and `MaxStrLen` of an unbounded Text are not implemented.
 - Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
   expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
   with a few nested blocks reaches after about 360 calls. Past either limit the test fails with

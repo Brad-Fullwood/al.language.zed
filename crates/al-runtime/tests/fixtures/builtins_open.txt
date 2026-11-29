@@ -54,10 +54,10 @@ no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
-differ	maxstrlen.text	the local runtime does not support this
-differ	power.frac	the result differs from the server
-differ	decimal.precision	the result differs from the server
-differ	calcdate.datformula	the local runtime does not support this
+differ	maxstrlen.text	MaxStrLen of an unbounded Text is not implemented, the runtime keeps no declared length (server 2147483647)
+differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
+differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.99999999999999999
+differ	calcdate.datformula	the replay harness declares no DateFormula variable
 differ	format.dur.2	format 2 of a Duration is not implemented, the server gives "1 2 30 5"
 differ	format.opt.default	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
 differ	format.opt.1	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
@@ -66,14 +66,14 @@ differ	format.opt.9	the replay harness declares no Option variable with members,
 differ	format.dateformula	the replay harness declares no DateFormula variable
 differ	format.enum	the replay harness declares no enum object, so the member caption is not known
 differ	format.enum.name	the replay harness declares no enum object, so the member ordinal is not known
-differ	evaluate.option.name	the local runtime does not support this
-differ	evaluate.option.ordinal	the local runtime does not support this
-differ	evaluate.option.bad	the error text differs from the server
-differ	evaluate.dateformula	the local runtime does not support this
-differ	evaluate.dateformula.bad	the error text differs from the server
-differ	tb.appendline	the local runtime does not support this
-differ	enum.asinteger	the local runtime does not support this
-differ	enum.fromint	the result differs from the server
-differ	json.array.indexof	the result differs from the server
-differ	json.value.asdate	the local runtime does not support this
-differ	json.decimal.writeto	the result differs from the server
+differ	evaluate.option.name	the replay harness declares no Option variable with members
+differ	evaluate.option.ordinal	the replay harness declares no Option variable with members
+differ	evaluate.option.bad	the replay harness declares no Option variable with members
+differ	evaluate.dateformula	the replay harness declares no DateFormula variable
+differ	evaluate.dateformula.bad	the replay harness declares no DateFormula variable
+differ	tb.appendline	Format number 2 of a Char (its character code) is not implemented
+differ	enum.asinteger	the replay harness declares no enum object, so the member ordinal is not known
+differ	enum.fromint	the replay harness declares no enum object, so Format shows the member name where the server shows its caption
+differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
+differ	json.value.asdate	JsonValue.AsDate is not implemented
+differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
