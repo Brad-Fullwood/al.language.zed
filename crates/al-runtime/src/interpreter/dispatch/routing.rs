@@ -44,7 +44,8 @@ pub fn dispatch_call(
     ctx: &mut DispatchCtx,
 ) -> Eval {
     let mut stack = ScopeStack::new();
-    dispatch_call_scoped(receiver, procedure, args, &mut stack, ctx)
+    let statement = std::mem::take(&mut ctx.stmt_position);
+    dispatch_call_scoped(receiver, procedure, args, statement, &mut stack, ctx)
 }
 
 /// Resolve a call against the active interpreter scope.
@@ -52,11 +53,14 @@ pub fn dispatch_call(
 /// Preserving the stack is required for same-codeunit procedure calls and test
 /// handlers to observe the codeunit's object-level globals. The public
 /// [`dispatch_call`] wrapper intentionally starts an empty scope for isolated
-/// builtin/stub tests.
+/// builtin/stub tests. `statement` says the call is a statement of its own,
+/// where a try method lets its error reach the caller. Every caller passes it,
+/// so no call path can lose it.
 pub(crate) fn dispatch_call_scoped(
     receiver: Option<&str>,
     procedure: &str,
     args: Vec<Value>,
+    statement: bool,
     stack: &mut ScopeStack,
     ctx: &mut DispatchCtx,
 ) -> Eval {
@@ -64,9 +68,8 @@ pub(crate) fn dispatch_call_scoped(
     // builtins and non-workspace calls (which never populate it) leave the
     // channel empty for the caller to observe.
     ctx.var_writebacks.clear();
-    // Statement position matters only to builtins that fail differently as a
-    // statement (Evaluate); take it so it never leaks into a callee's body.
-    let statement = std::mem::take(&mut ctx.stmt_position);
+    // The flag never leaks into a callee's body.
+    ctx.stmt_position = false;
     // The codeunit instance a variable's call is made on; only a workspace
     // procedure of that codeunit uses it, never a stub or builtin.
     let instance = ctx.pending_instance.take();

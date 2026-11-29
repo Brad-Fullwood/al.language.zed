@@ -246,6 +246,22 @@ const TRY_PROBE: &str = r#"codeunit 50302 "Try Probe"
         exit('not caught');
     end;
 
+    procedure StatementCodeunitVariable(): Text
+    var
+        Other: Codeunit "Try Other";
+    begin
+        Other.TryFails();
+        exit('not raised');
+    end;
+
+    procedure StatementTableProcedure(): Text
+    var
+        R: Record "Try Row";
+    begin
+        R.TryCheck();
+        exit('not raised');
+    end;
+
     procedure ShapeGap(): Text
     begin
         if not TryGap() then
@@ -323,6 +339,26 @@ fn every_call_shape_of_a_try_method_follows_its_position() {
         ("ShapeArgument", "No"),
         ("ShapeCodeunitVariable", "caught [other]"),
         ("ShapeTableProcedure", "caught [row check]"),
+    ];
+    let mut wrong = Vec::new();
+    for (proc, expected) in cases {
+        let got = text_of(proc);
+        if got != expected {
+            wrong.push(format!("{proc}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A try method called as a statement lets its error reach the caller on
+/// every receiver, as D1-6 does for a procedure of the same object and S1-6 of
+/// checks-A5.md round 5 for a codeunit variable.
+#[test]
+fn a_try_method_called_as_a_statement_raises_on_every_receiver() {
+    let cases = [
+        ("Case6", "error: boom"),
+        ("StatementCodeunitVariable", "error: other"),
+        ("StatementTableProcedure", "error: row check"),
     ];
     let mut wrong = Vec::new();
     for (proc, expected) in cases {

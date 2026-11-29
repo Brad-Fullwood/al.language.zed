@@ -988,7 +988,14 @@ pub(crate) fn eval_call_parts(
                     Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
                 };
                 ctx.pending_instance = Some(instance);
-                let result = dispatch_call_scoped(Some(&object_name), &proc_name, args, stack, ctx);
+                let result = dispatch_call_scoped(
+                    Some(&object_name),
+                    &proc_name,
+                    args,
+                    statement,
+                    stack,
+                    ctx,
+                );
                 let written = apply_var_writebacks(args_node, &elements, source, stack, ctx);
                 return first_error(result, written);
             }
@@ -1005,8 +1012,7 @@ pub(crate) fn eval_call_parts(
         Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
     };
 
-    ctx.stmt_position = statement;
-    let result = dispatch_call_scoped(receiver.as_deref(), &proc_name, args, stack, ctx);
+    let result = dispatch_call_scoped(receiver.as_deref(), &proc_name, args, statement, stack, ctx);
     let written = apply_var_writebacks(args_node, &elements, source, stack, ctx);
     first_error(result, written)
 }
