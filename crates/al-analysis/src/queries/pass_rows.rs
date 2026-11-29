@@ -22,6 +22,22 @@ impl<T> PartialEq for Same<T> {
     }
 }
 
+/// An `Arc` compared by pointer, and by value when the pointers differ.
+///
+/// The versions in `native_facts::Facts` move on every change, also one a
+/// later edit takes back (an open string drops the procedures after it from
+/// the parse until it closes), and the single file pass of each keystroke
+/// stores the values of the states between. A result keyed on the value
+/// stays valid through such an edit.
+#[derive(Debug)]
+pub(crate) struct Equal<T>(pub(crate) Arc<T>);
+
+impl<T: PartialEq> PartialEq for Equal<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// One result per file, each kept with the parse entry and object entries it
 /// was computed from, all for one value of the project wide inputs `K`.
 ///
@@ -85,8 +101,9 @@ pub(crate) fn per_file<K: PartialEq, V, E>(
     let mut kept = cell.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.inputs.as_ref() != Some(&inputs) {
         kept.files.clear();
-        kept.inputs = Some(inputs);
     }
+    // Equal inputs are stored too, so the next call compares pointers.
+    kept.inputs = Some(inputs);
     for (file, value) in computed {
         kept.files.insert(
             file.path.clone(),

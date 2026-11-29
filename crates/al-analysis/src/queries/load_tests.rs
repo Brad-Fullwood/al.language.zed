@@ -581,6 +581,9 @@ fn assert_reads_at_most_two(case: &str, paused: PassWork) {
     assert!(paused.call_sites <= 2, "{case}: call sites of {paused:?}");
     assert!(paused.effects <= 2, "{case}: effects of {paused:?}");
     assert!(paused.syntax <= 2, "{case}: syntax of {paused:?}");
+    assert!(paused.bound <= 2, "{case}: bound files of {paused:?}");
+    assert!(paused.obsolete <= 2, "{case}: obsolete scans of {paused:?}");
+    assert!(paused.arch <= 2, "{case}: architecture files of {paused:?}");
 }
 
 /// A 60 character statement typed into a body, then a pause, reads the

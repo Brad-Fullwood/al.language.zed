@@ -67,6 +67,21 @@ impl FileFacts {
         &self.entry.0
     }
 
+    /// The parse these facts were read from.
+    pub(crate) fn entry(&self) -> &ParseEntry {
+        &self.entry
+    }
+
+    /// [`Self::object_methods`] as JSON.
+    pub(crate) fn methods_json(&self) -> &str {
+        &self.methods_json
+    }
+
+    /// [`Self::tables`] as JSON.
+    pub(crate) fn tables_json(&self) -> &str {
+        &self.tables_json
+    }
+
     pub fn tree(&self) -> &tree_sitter::Tree {
         &self.entry.1
     }
