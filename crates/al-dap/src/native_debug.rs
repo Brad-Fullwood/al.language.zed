@@ -464,14 +464,24 @@ impl NativeDebugSession {
     /// Return the BC call stack for the current stop. This keeps the native BC
     /// wire fields intact and adds `frameId` (the zero-based array index) so an
     /// agent can feed a selected frame straight into variables/globals/expand
-    /// or eval without reverse-engineering the DAP frontend's mapping.
+    /// or eval without reverse-engineering the DAP frontend's mapping. A frame
+    /// with a `StatementSpan` line also gets `fileLine`, the one-based line in
+    /// the AL file that `state` shows. BC's `StatementSpan` lines are zero
+    /// based and count inside the object.
     pub async fn stack(&mut self) -> Result<serde_json::Value> {
         self.drain_events().await?;
+        let parsed = parse_bc_stack(&self.last_stack, &*self.line_shift);
         let mut frames = serde_json::Value::Array(self.last_stack.clone());
         if let Some(array) = frames.as_array_mut() {
             for (frame_id, frame) in array.iter_mut().enumerate() {
+                let has_line = frame
+                    .pointer("/StatementSpan/From/Line")
+                    .is_some_and(serde_json::Value::is_i64);
                 if let Some(object) = frame.as_object_mut() {
                     object.insert("frameId".to_string(), serde_json::json!(frame_id));
+                    if let Some(line) = parsed.get(frame_id).filter(|_| has_line) {
+                        object.insert("fileLine".to_string(), serde_json::json!(line.line));
+                    }
                 }
             }
         }
@@ -1427,6 +1437,12 @@ mod native_session_tests {
         assert_eq!(state.location.expect("break location").line, 30);
         let lines: Vec<u32> = state.stack.iter().map(|frame| frame.line).collect();
         assert_eq!(lines, vec![30, 4]);
+
+        // `stack` keeps BC's line inside the object and adds the file line.
+        let stack = nds.stack().await.unwrap();
+        assert_eq!(stack[0]["StatementSpan"]["From"]["Line"], 8, "{stack}");
+        assert_eq!(stack[0]["fileLine"], 30, "{stack}");
+        assert_eq!(stack[1]["fileLine"], 4, "{stack}");
     }
 
     #[tokio::test]

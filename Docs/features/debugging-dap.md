@@ -232,7 +232,7 @@ one continuous debugging session rather than isolated commands.
 | `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication and attach selectors. |
 | `breakpoint` | `file`, `line`, `condition?`, `objectType?`, `objectId?` | Replace the breakpoints for that file and return BC verification details. Object metadata is normally resolved from the workspace index. |
 | `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. |
-| `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. |
+| `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. `StatementSpan` lines are Business Central's zero-based lines inside the object. `fileLine` is the one-based line in the AL file that `state` shows. |
 | `variables` | `frameId?` | Return parsed locals for a stack frame (frame 0 by default). |
 | `globals` | `frameId?` | Return parsed globals for a stack frame. |
 | `expand` | `path`, `frameId?` | Expand a structured variable path in a stack frame. |
