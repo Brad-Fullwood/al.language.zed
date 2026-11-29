@@ -58,8 +58,6 @@ differ	strsubstno.date	the result differs from the server
 differ	copystr.zero	the error text differs from the server
 differ	copystr.neglen	the error text differs from the server
 differ	maxstrlen.text	the local runtime does not support this
-differ	delchr.default	the result differs from the server
-differ	delchr.badwhere	the error text differs from the server
 differ	convertstr.badlen	the error text differs from the server
 differ	padstr.longfill	the server raises an error and the local runtime does not
 differ	selectstr.out	the error text differs from the server

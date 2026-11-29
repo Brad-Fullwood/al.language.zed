@@ -135,9 +135,11 @@ pub(super) fn builtin_strpos(args: &[Value]) -> Eval {
     Eval::Normal(Value::Integer(result))
 }
 
-/// `DelChr(s [, where [, which]])` — delete characters. `where` is any
-/// combination of `<` (leading), `>` (trailing), `=` (everywhere); defaults
-/// follow BC: `where` = `'<'`, `which` = `' '` (space).
+/// `DelChr(s [, where [, which]])`: delete characters. `where` is any
+/// combination of `<` (leading), `>` (trailing) and `=` (everywhere), with
+/// `=` when it is left out, and `which` defaults to a space. An empty `where`
+/// or `which` deletes nothing, and `which` is case sensitive (checks-A5.md
+/// round 5, S2).
 pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
     let s = match args.first() {
         Some(Value::Text(s) | Value::Code(s)) => s.clone(),
@@ -148,7 +150,7 @@ pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
         return eval_error("DelChr expects 1 to 3 arguments");
     }
     let where_ = match args.get(1) {
-        None => "<".to_string(),
+        None => "=".to_string(),
         Some(Value::Text(w) | Value::Code(w)) => w.clone(),
         Some(v) => return eval_error(format!("DelChr: where must be Text, got {}", v.type_name())),
     };
@@ -157,10 +159,8 @@ pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
         Some(Value::Text(w) | Value::Code(w)) => w.chars().collect(),
         Some(v) => return eval_error(format!("DelChr: which must be Text, got {}", v.type_name())),
     };
-    if let Some(bad) = where_.chars().find(|c| !matches!(c, '<' | '>' | '=')) {
-        return eval_error(format!(
-            "DelChr: where must contain only '<', '>' or '=', got '{bad}'"
-        ));
+    if where_.chars().any(|c| !matches!(c, '<' | '>' | '=')) {
+        return eval_error("Incorrect use of the where parameter.");
     }
     let in_set = |c: char| which.contains(&c);
     let mut result: &str = &s;
@@ -581,15 +581,15 @@ mod tests {
             )),
             Value::Integer(0)
         );
-        // DelChr default: trim leading spaces only.
+        // DelChr default: delete the spaces everywhere (S2 row 15).
         assert_eq!(
             ok(dispatch_call(
                 None,
                 "DelChr",
-                vec![Value::Text("  x  ".into())],
+                vec![Value::Text("  a b  ".into())],
                 &mut ctx
             )),
-            Value::Text("x  ".into())
+            Value::Text("ab".into())
         );
         assert_eq!(
             ok(dispatch_call(
@@ -724,5 +724,51 @@ mod tests {
             )),
             Value::Text("X18446744073709551615".into())
         );
+    }
+
+    /// Each S2 row of checks-A5.md round 5: input, Where, Which and the
+    /// server result, or the error text.
+    #[test]
+    fn delchr_follows_the_server_rows() {
+        let mut ctx = ctx();
+        let rows: [(&str, Option<&str>, Option<&str>, Result<&str, &str>); 15] = [
+            ("  a b  ", None, None, Ok("ab")),
+            ("  a b  ", Some("="), None, Ok("ab")),
+            ("  a b  ", Some("<"), None, Ok("a b  ")),
+            ("  a b  ", Some(">"), None, Ok("  a b")),
+            ("  a b  ", Some("<>"), None, Ok("a b")),
+            ("aXbXc", Some("="), Some("X"), Ok("abc")),
+            ("XaXbX", Some("<>"), Some("X"), Ok("aXb")),
+            ("  a b  ", Some("="), Some(""), Ok("  a b  ")),
+            ("  a b  ", Some(""), None, Ok("  a b  ")),
+            (
+                "  a b  ",
+                Some("x"),
+                None,
+                Err("Incorrect use of the where parameter."),
+            ),
+            (
+                "  a b  ",
+                Some("<x"),
+                None,
+                Err("Incorrect use of the where parameter."),
+            ),
+            ("aXbxc", Some("="), Some("x"), Ok("aXbc")),
+            ("abcba", Some("="), Some("ab"), Ok("c")),
+            ("abcba", Some("<>"), Some("ab"), Ok("c")),
+            ("", Some("="), None, Ok("")),
+        ];
+        for (input, where_, which, expected) in rows {
+            let mut args = vec![Value::Text(input.into())];
+            args.extend(where_.map(|w| Value::Text(w.into())));
+            args.extend(which.map(|w| Value::Text(w.into())));
+            let got = match dispatch_call(None, "DelChr", args, &mut ctx) {
+                Eval::Normal(Value::Text(text)) => Ok(text),
+                Eval::Error(error) => Err(error.message),
+                other => panic!("DelChr gave {other:?}"),
+            };
+            let expected = expected.map(str::to_string).map_err(str::to_string);
+            assert_eq!(got, expected, "DelChr({input:?}, {where_:?}, {which:?})");
+        }
     }
 }
