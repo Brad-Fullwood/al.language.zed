@@ -412,7 +412,10 @@ mod tests {
             .expect("the parsed file has its object")
             .value()
             .clone();
-        workspace.file_index.object_infos.insert(missing.clone(), infos);
+        workspace
+            .file_index
+            .object_infos
+            .insert(missing.clone(), infos);
 
         drop(workspace.call_graph_reuse.take_edited());
         workspace.call_graph_reuse.note_edit(&missing);
@@ -421,6 +424,9 @@ mod tests {
         let EditedFiles::Known(paths) = workspace.call_graph_reuse.take_edited() else {
             panic!("the failed build left the edits unknown");
         };
-        assert!(paths.contains(&missing), "the failed build dropped {missing:?}");
+        assert!(
+            paths.contains(&missing),
+            "the failed build dropped {missing:?}"
+        );
     }
 }
