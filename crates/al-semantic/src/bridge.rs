@@ -109,8 +109,9 @@ pub struct AnalyzeRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_root: Option<PathBuf>,
     /// Editor buffers of other project files. Their text replaces the file on
-    /// disk for this analysis.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// disk for this analysis. Sent by [`SemanticBridge::analyze`], which
+    /// leaves out the text the runtime already holds.
+    #[serde(skip)]
     pub open_documents: Vec<OpenDocument>,
 }
 
@@ -123,7 +124,7 @@ pub struct AnalyzeProjectRequest {
     pub package_cache: PathBuf,
     pub analyzers: Vec<String>,
     /// Editor buffers whose text replaces the files on disk.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub open_documents: Vec<OpenDocument>,
 }
 
@@ -138,31 +139,54 @@ pub struct ProjectContext {
     pub open_documents: Vec<OpenDocument>,
 }
 
-/// Add a [`ProjectContext`] to a request's parameters.
-fn add_project(
+/// Add a [`ProjectContext`]'s root to a request's parameters. Returns the
+/// editor buffers to send with it.
+fn add_project<'a>(
     params: &mut serde_json::Value,
-    project: Option<&ProjectContext>,
-) -> Result<(), SemanticError> {
+    project: Option<&'a ProjectContext>,
+) -> Result<&'a [OpenDocument], SemanticError> {
     let Some(project) = project else {
-        return Ok(());
+        return Ok(&[]);
     };
-    for document in &project.open_documents {
-        check_text_size(Some(&document.source))?;
-    }
+    check_documents(&project.open_documents)?;
     params["projectRoot"] = serde_json::Value::String(path_as_utf8(&project.root)?.to_string());
-    if !project.open_documents.is_empty() {
-        params["openDocuments"] = serde_json::to_value(&project.open_documents)
-            .map_err(|e| SemanticError::SerializationError(e.to_string()))?;
+    Ok(&project.open_documents)
+}
+
+fn check_documents(documents: &[OpenDocument]) -> Result<(), SemanticError> {
+    for document in documents {
+        check_text_size(Some(document.source.as_str()))?;
     }
     Ok(())
 }
 
-/// An editor buffer sent along with an [`AnalyzeRequest`].
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// An editor buffer sent along with a request. The text is the document
+/// store's own, shared and not copied.
+#[derive(Debug, Clone)]
 pub struct OpenDocument {
     pub file: PathBuf,
-    pub source: String,
+    pub source: Arc<String>,
+}
+
+/// The error text the runtime answers with when a request names a buffer by
+/// a version it does not hold. Keep in step with `Bridge.cs`.
+const STALE_OPEN_DOCUMENT: &str = "stale open document";
+
+/// The version of a buffer's text the runtime compares: a 64 bit hash.
+fn text_version(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The `openDocuments` list of one request.
+struct WireDocuments {
+    list: serde_json::Value,
+    /// Whether some text was left out because the runtime holds it.
+    omitted: bool,
+    /// The version of each buffer, recorded as confirmed once the call answers.
+    versions: Vec<(PathBuf, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +414,10 @@ pub struct SemanticBridge {
     generation: u64,
     /// Set once a call on this value got an answer from the runtime.
     answered: std::sync::atomic::AtomicBool,
+    /// The version of each editor buffer the runtime last confirmed. A request
+    /// sends the text of a buffer only when its version differs. A new bridge
+    /// value starts empty, and a failed call empties it.
+    confirmed: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -545,7 +573,109 @@ impl SemanticBridge {
             version: version.to_string(),
             generation: NEXT_BRIDGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             answered: std::sync::atomic::AtomicBool::new(false),
+            confirmed: std::sync::Mutex::default(),
         }
+    }
+
+    fn confirmed(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, u64>> {
+        self.confirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The `openDocuments` list for `documents`. With `full` unset, a buffer
+    /// whose version the runtime confirmed goes by version alone.
+    fn wire_documents(
+        &self,
+        documents: &[OpenDocument],
+        full: bool,
+    ) -> Result<WireDocuments, SemanticError> {
+        let confirmed = self.confirmed();
+        let mut omitted = false;
+        let mut versions = Vec::with_capacity(documents.len());
+        let mut list = Vec::with_capacity(documents.len());
+        for document in documents {
+            let version = text_version(&document.source);
+            let known = !full && confirmed.get(&document.file) == Some(&version);
+            omitted |= known;
+            let mut entry = serde_json::Map::new();
+            entry.insert(
+                "file".to_string(),
+                serde_json::Value::String(path_as_utf8(&document.file)?.to_string()),
+            );
+            entry.insert(
+                "version".to_string(),
+                serde_json::Value::String(format!("{version:016x}")),
+            );
+            if !known {
+                entry.insert(
+                    "source".to_string(),
+                    serde_json::Value::String(document.source.as_str().to_owned()),
+                );
+            }
+            list.push(serde_json::Value::Object(entry));
+            versions.push((document.file.clone(), version));
+        }
+        Ok(WireDocuments {
+            list: serde_json::Value::Array(list),
+            omitted,
+            versions,
+        })
+    }
+
+    /// A call that carries editor buffers. The text of a buffer the runtime
+    /// already holds is left out. When the runtime no longer holds one, the
+    /// request is sent again once with every text.
+    async fn call_with_documents(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        documents: &[OpenDocument],
+        queue_wait: Duration,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SemanticError> {
+        if documents.is_empty() {
+            return self
+                .call_with_limits(method, params, queue_wait, timeout)
+                .await;
+        }
+        let wire = self.wire_documents(documents, false)?;
+        let retry = wire.omitted.then(|| params.clone());
+        let result = self
+            .send_documents(method, params, wire, queue_wait, timeout)
+            .await;
+        match (result, retry) {
+            (Err(SemanticError::RpcError { message, .. }), Some(params))
+                if message.contains(STALE_OPEN_DOCUMENT) =>
+            {
+                let wire = self.wire_documents(documents, true)?;
+                self.send_documents(method, params, wire, queue_wait, timeout)
+                    .await
+            }
+            (result, _) => result,
+        }
+    }
+
+    async fn send_documents(
+        &self,
+        method: &str,
+        mut params: serde_json::Value,
+        wire: WireDocuments,
+        queue_wait: Duration,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SemanticError> {
+        params["openDocuments"] = wire.list;
+        let result = self
+            .call_with_limits(method, params, queue_wait, timeout)
+            .await;
+        let mut confirmed = self.confirmed();
+        match &result {
+            Ok(_) => confirmed.extend(wire.versions),
+            // The runtime may hold other text than the map says, so every
+            // buffer goes in full next time.
+            Err(_) => confirmed.clear(),
+        }
+        result
     }
 
     /// Whether a call on this value got an answer from the runtime. A restart
@@ -636,17 +766,6 @@ impl SemanticBridge {
             .await
     }
 
-    /// [`Self::call`] for a hover or member completion: it waits at most
-    /// `INTERACTIVE_QUEUE_WAIT` for the bridge.
-    async fn call_interactive(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, SemanticError> {
-        self.call_with_limits(method, params, INTERACTIVE_QUEUE_WAIT, DEFAULT_TIMEOUT)
-            .await
-    }
-
     /// A bridge call that waits at most `queue_wait` for the call gate and
     /// then at most `timeout` for the call itself.
     async fn call_with_limits(
@@ -718,13 +837,17 @@ impl SemanticBridge {
         &self,
         req: AnalyzeProjectRequest,
     ) -> Result<Vec<DiagnosticEntry>, SemanticError> {
-        for document in &req.open_documents {
-            check_text_size(Some(&document.source))?;
-        }
+        check_documents(&req.open_documents)?;
         let params = serde_json::to_value(&req)
             .map_err(|e| SemanticError::SerializationError(e.to_string()))?;
         let result = self
-            .call_with_timeout("analyzeProject", params, PROJECT_TIMEOUT)
+            .call_with_documents(
+                "analyzeProject",
+                params,
+                &req.open_documents,
+                QUEUE_WAIT_LIMIT,
+                PROJECT_TIMEOUT,
+            )
             .await?;
         Self::parse_response(result)
     }
@@ -735,12 +858,18 @@ impl SemanticBridge {
     ) -> Result<Vec<DiagnosticEntry>, SemanticError> {
         check_al_target(&req.file)?;
         check_text_size(Some(&req.source))?;
-        for document in &req.open_documents {
-            check_text_size(Some(&document.source))?;
-        }
+        check_documents(&req.open_documents)?;
         let params = serde_json::to_value(&req)
             .map_err(|e| SemanticError::SerializationError(e.to_string()))?;
-        let result = self.call("analyze", params).await?;
+        let result = self
+            .call_with_documents(
+                "analyze",
+                params,
+                &req.open_documents,
+                QUEUE_WAIT_LIMIT,
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
         Self::parse_response(result)
     }
 
@@ -791,8 +920,16 @@ impl SemanticBridge {
         if let Some(cache) = package_cache {
             params["packageCache"] = serde_json::Value::String(path_as_utf8(cache)?.to_string());
         }
-        add_project(&mut params, project)?;
-        let result = self.call_interactive("typeAt", params).await?;
+        let documents = add_project(&mut params, project)?;
+        let result = self
+            .call_with_documents(
+                "typeAt",
+                params,
+                documents,
+                INTERACTIVE_QUEUE_WAIT,
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
         if result.is_null() {
             return Ok(None);
         }
@@ -841,8 +978,16 @@ impl SemanticBridge {
         if let Some(cache) = package_cache {
             params["packageCache"] = serde_json::Value::String(path_as_utf8(cache)?.to_string());
         }
-        add_project(&mut params, project)?;
-        let result = self.call_interactive("completions", params).await?;
+        let documents = add_project(&mut params, project)?;
+        let result = self
+            .call_with_documents(
+                "completions",
+                params,
+                documents,
+                INTERACTIVE_QUEUE_WAIT,
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
         Self::parse_response(result)
     }
 
@@ -1002,13 +1147,14 @@ mod tests {
             project_root: Some(PathBuf::from("/app")),
             open_documents: vec![OpenDocument {
                 file: PathBuf::from("/app/src/B.al"),
-                source: "codeunit 50001 B { }".to_string(),
+                source: Arc::new("codeunit 50001 B { }".to_string()),
             }],
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["projectRoot"], "/app");
-        assert_eq!(json["openDocuments"][0]["file"], "/app/src/B.al");
-        assert_eq!(json["openDocuments"][0]["source"], "codeunit 50001 B { }");
+        // The bridge value adds the buffers, leaving out the text the runtime
+        // already holds.
+        assert!(json.get("openDocuments").is_none());
     }
 
     #[test]
@@ -1557,7 +1703,7 @@ mod tests {
                 project_root: None,
                 open_documents: vec![OpenDocument {
                     file: PathBuf::from("/app/Big.al"),
-                    source: "a".repeat(MAX_TEXT_BYTES + 1),
+                    source: Arc::new("a".repeat(MAX_TEXT_BYTES + 1)),
                 }],
             };
             let err = bridge.analyze(req).await.unwrap_err();
@@ -1715,6 +1861,180 @@ mod tests {
                 hosts.entered.try_recv().is_err(),
                 "only the call that timed out reached the runtime"
             );
+        }
+    }
+
+    mod open_document_versions {
+        use super::*;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Requests = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+        type Held = Arc<std::sync::Mutex<HashMap<String, (String, String)>>>;
+
+        /// A host that keeps the last text per buffer as the runtime does,
+        /// and records each request it is sent.
+        struct RecordingHost {
+            requests: Requests,
+            held: Held,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        impl BridgeHost for RecordingHost {
+            fn call(
+                &mut self,
+                _method: &str,
+                params: serde_json::Value,
+            ) -> Result<serde_json::Value, SemanticError> {
+                self.requests.lock().unwrap().push(params.clone());
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(SemanticError::RpcError {
+                        code: -1,
+                        message: "the compiler failed".to_string(),
+                    });
+                }
+                let mut held = self.held.lock().unwrap();
+                for entry in params["openDocuments"].as_array().into_iter().flatten() {
+                    let file = entry["file"].as_str().unwrap().to_string();
+                    let version = entry["version"].as_str().unwrap().to_string();
+                    match entry["source"].as_str() {
+                        Some(text) => {
+                            held.insert(file, (version, text.to_string()));
+                        }
+                        None if held.get(&file).is_some_and(|(known, _)| *known == version) => {}
+                        None => {
+                            return Err(SemanticError::RpcError {
+                                code: -1,
+                                message: format!("{STALE_OPEN_DOCUMENT}: {file}"),
+                            })
+                        }
+                    }
+                }
+                Ok(serde_json::json!([]))
+            }
+        }
+
+        struct Fixture {
+            bridge: SemanticBridge,
+            requests: Requests,
+            held: Held,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        fn fixture() -> Fixture {
+            let requests = Requests::default();
+            let held = Held::default();
+            let fail_next = Arc::new(AtomicBool::new(false));
+            let host = RecordingHost {
+                requests: Arc::clone(&requests),
+                held: Arc::clone(&held),
+                fail_next: Arc::clone(&fail_next),
+            };
+            Fixture {
+                bridge: SemanticBridge::with_host(Box::new(host), "", Arc::default()),
+                requests,
+                held,
+                fail_next,
+            }
+        }
+
+        fn documents(texts: &[(&str, &str)]) -> Vec<OpenDocument> {
+            texts
+                .iter()
+                .map(|(file, text)| OpenDocument {
+                    file: PathBuf::from(format!("/app/src/{file}.al")),
+                    source: Arc::new((*text).to_string()),
+                })
+                .collect()
+        }
+
+        fn request(open_documents: Vec<OpenDocument>) -> AnalyzeRequest {
+            AnalyzeRequest {
+                file: PathBuf::from("/app/src/Target.al"),
+                source: "codeunit 50000 Target { }".to_string(),
+                analyzers: Vec::new(),
+                package_cache: PathBuf::from("/app/.alpackages"),
+                project_root: Some(PathBuf::from("/app")),
+                open_documents,
+            }
+        }
+
+        /// The files whose text request `index` carried.
+        fn sent_texts(requests: &Requests, index: usize) -> Vec<String> {
+            let requests = requests.lock().unwrap();
+            let mut sent: Vec<String> = requests[index]["openDocuments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.get("source").is_some())
+                .map(|entry| entry["file"].as_str().unwrap().to_string())
+                .collect();
+            sent.sort();
+            sent
+        }
+
+        /// Each request copied every open buffer into the request, 1.5 MB for
+        /// 30 buffers of 50 KB. A buffer the runtime holds now goes by version.
+        #[tokio::test]
+        async fn a_buffer_the_runtime_holds_is_sent_by_version() {
+            let f = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }"), ("B", "codeunit 2 B { }")]);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            f.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(sent_texts(&f.requests, 0).len(), 2);
+            assert!(
+                sent_texts(&f.requests, 1).is_empty(),
+                "a request with no edit sent text again"
+            );
+
+            let edited = documents(&[
+                ("A", "codeunit 1 A { var x: Integer; }"),
+                ("B", "codeunit 2 B { }"),
+            ]);
+            f.bridge.analyze(request(edited)).await.unwrap();
+            assert_eq!(
+                sent_texts(&f.requests, 2),
+                vec!["/app/src/A.al".to_string()]
+            );
+        }
+
+        /// After a failed call the map may not match what the runtime holds,
+        /// so the next request sends every buffer in full.
+        #[tokio::test]
+        async fn after_a_failed_call_every_buffer_is_sent_in_full() {
+            let f = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }"), ("B", "codeunit 2 B { }")]);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            f.fail_next.store(true, Ordering::SeqCst);
+            f.bridge.analyze(request(open.clone())).await.unwrap_err();
+            f.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(sent_texts(&f.requests, 2).len(), 2);
+        }
+
+        /// A runtime that lost a buffer's text refuses the version, and the
+        /// request goes again once with every text, so it never compiles old
+        /// text.
+        #[tokio::test]
+        async fn a_runtime_that_lost_the_text_gets_it_again() {
+            let f = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }"), ("B", "codeunit 2 B { }")]);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            f.held.lock().unwrap().clear();
+            f.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(f.requests.lock().unwrap().len(), 3);
+            assert!(sent_texts(&f.requests, 1).is_empty());
+            assert_eq!(sent_texts(&f.requests, 2).len(), 2);
+        }
+
+        /// A new bridge value, as a restart makes, sends every text.
+        #[tokio::test]
+        async fn a_new_bridge_value_sends_every_text() {
+            let first = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }")]);
+            first.bridge.analyze(request(open.clone())).await.unwrap();
+            let second = fixture();
+            second.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(sent_texts(&second.requests, 0).len(), 1);
         }
     }
 }
