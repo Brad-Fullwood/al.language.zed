@@ -492,18 +492,33 @@ async fn breakpoints_sent_before_the_attach_are_resolved_when_it_arrives() {
         ResponseTemplate::new(200).set_body_string("UserSession"),
     )
     .await;
-    send(
+    let (_, queued) = send(
         &state,
         "setBreakpoints",
         json!({ "source": { "path": SOURCE }, "breakpoints": [ { "line": 10 }, { "line": 12 } ] }),
     )
     .await;
+    let queued_ids: Vec<_> = queued
+        .iter()
+        .find(|f| f["type"] == "response")
+        .expect("setBreakpoints response")["body"]["breakpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bp| bp["id"].clone())
+        .collect();
     let (_, frames) = send(&state, "attach", attach_args(&rig, json!({}))).await;
     let changed: Vec<_> = frames
         .iter()
         .filter(|f| f["event"] == "breakpoint")
         .collect();
     assert_eq!(changed.len(), 2, "{frames:?}");
+    let event_ids: Vec<_> = changed
+        .iter()
+        .map(|f| f["body"]["breakpoint"]["id"].clone())
+        .collect();
+    assert!(queued_ids.iter().all(|id| id.is_u64()), "{queued_ids:?}");
+    assert_eq!(event_ids, queued_ids, "each event updates its queued row");
     send(&state, "configurationDone", json!({})).await;
     let sent = rig.server.received_requests().await.unwrap();
     let body = String::from_utf8_lossy(&sent[0].body).to_string();

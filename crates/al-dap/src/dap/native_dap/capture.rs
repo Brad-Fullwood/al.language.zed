@@ -355,7 +355,8 @@ where
         let pending = std::mem::take(&mut *self.pending_breakpoints.lock().await);
         let mut events = Vec::new();
         for (path, requests) in pending {
-            let (entries, results) = self.resolve_lines(&path, &requests);
+            let (entries, mut results) = self.resolve_lines(&path, &requests);
+            requests.keep_client_ids(&mut results);
             for mut bp in results {
                 bp["source"] = serde_json::json!({ "path": &path });
                 events.push(make_event(
