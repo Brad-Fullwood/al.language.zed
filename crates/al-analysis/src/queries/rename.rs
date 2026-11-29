@@ -249,14 +249,15 @@ pub fn rename(
             Ok(u) => u,
             Err(_) => continue,
         };
-        let Some((file_text, file_tree)) = workspace.file_index.get_cached_parse(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
-        let refs = al_syntax::find_variable_references(&file_tree, &file_text, clean_name);
+        let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
+        let refs = al_syntax::find_variable_references(file_tree, file_text, clean_name);
         let file_source_bytes = file_text.as_bytes();
         let mut edits = Vec::new();
         for r in &refs {
-            if binder.decl_loc_for_reference(workspace, &file_uri, &file_text, &file_tree, r)?
+            if binder.decl_loc_for_reference(workspace, &file_uri, file_text, file_tree, r)?
                 != cursor_decl
             {
                 continue;
@@ -272,7 +273,7 @@ pub fn rename(
         if let Some(target) = &subscriber_target {
             merge_subscriber_edits(
                 &mut edits,
-                subscriber_edits(target, &file_tree, &file_text, new_name),
+                subscriber_edits(target, file_tree, file_text, new_name),
             );
         }
         if !edits.is_empty() {

@@ -63,13 +63,14 @@ pub fn find_implementations(
         .collect();
     file_paths.sort();
     for file_path in file_paths {
-        let Some((file_text, file_tree)) = workspace.file_index.get_cached_parse(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
+        let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
         let skip_range = (current_path.as_ref() == Some(&file_path)).then_some(cursor_range);
         for range in find_codeunits_implementing_interface(
-            &file_tree,
-            &file_text,
+            file_tree,
+            file_text,
             &interface_lower,
             skip_range,
         ) {

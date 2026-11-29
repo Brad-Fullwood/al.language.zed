@@ -384,11 +384,12 @@ fn collect_effects(
     for (path, object) in snapshot {
         let object_kind = al_insight::calls::declared_object_kind(&path, &object.kind)?;
         al_insight::calls::declared_object_id(&path, object.id, object_kind)?;
-        let (source, tree) = file_index.get_cached_parse(&path).ok_or_else(|| {
+        let entry = file_index.cached_parse_entry(&path).ok_or_else(|| {
             al_insight::calls::SourceGraphError::MissingCachedParse { path: path.clone() }
         })?;
-        let scope = al_insight::calls::object_node(&tree, &object);
-        for sites in al_insight::calls::node_effect_sites(scope, &tree, &source) {
+        let (source, tree) = (entry.0.as_str(), &entry.1);
+        let scope = al_insight::calls::object_node(tree, &object);
+        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
             effects.extend(procedure_effects(
                 Cow::Owned(path.clone()),
                 &object.name,

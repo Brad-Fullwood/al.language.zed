@@ -53,10 +53,11 @@ fn workspace_object(
 ) -> Result<WorkspaceObject, SourceGraphError> {
     let ok = indexed_object_kind(&path, info)?;
     let id = indexed_object_id(&path, info, ok)?;
-    let (source, tree) = indexed_parse(file_index, &path)?;
+    let entry = indexed_parse(file_index, &path)?;
+    let (source, tree) = (entry.0.as_str(), &entry.1);
     // This object's own declaration: the whole tree gave the first object of
     // a file every member of the file.
-    let node = object_node(&tree, info);
+    let node = object_node(tree, info);
     let source_bytes = source.as_bytes();
     // MethodSymbol and FieldSymbol data go to the SymbolIndex so that
     // parameter lookups (lookup_event_params) find workspace methods and
@@ -181,9 +182,10 @@ pub fn register_dependency_source_nodes(
                 package: "dependency-source".to_string(),
             },
         );
-        let (source, tree) = indexed_parse(file_index, &path)?;
+        let entry = indexed_parse(file_index, &path)?;
+        let (source, tree) = (entry.0.as_str(), &entry.1);
         register_procedures_from_tree(
-            object_node(&tree, &info),
+            object_node(tree, &info),
             source.as_bytes(),
             object_kind,
             &info.name,

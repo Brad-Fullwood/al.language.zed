@@ -2094,4 +2094,43 @@ pub(super) mod tests {
             kept[0]
         );
     }
+
+    /// The workspace pass, transaction rules included, reads the parse
+    /// entries in place and copies no file text, after an edit as on the
+    /// first run.
+    #[test]
+    fn the_workspace_pass_copies_no_file_text() {
+        let ws = Workspace::new();
+        let uri = |index: usize| Url::parse(&format!("file:///proj/F{index:02}.al")).unwrap();
+        let text = |index: usize, statement: &str| {
+            format!(
+                "codeunit {} C{index}\n{{\n    procedure P{index}()\n    var\n        Customer: Record Customer;\n    begin\n        Customer.Modify();\n{statement}    end;\n}}\n",
+                50000 + index
+            )
+        };
+        for index in 0..20 {
+            open_and_index(&ws, &uri(index), &text(index, ""));
+        }
+        let config = AlConfig::default();
+        let copies = ws.file_index.text_copies();
+        drop(native_workspace_diagnostics_impl(
+            &ws, &config, None, true, None,
+        ));
+        let first = ws.file_index.text_copies() - copies;
+        open_and_index(&ws, &uri(3), &text(3, "        Commit();\n"));
+        let copies = ws.file_index.text_copies();
+        let after = native_workspace_diagnostics_impl(&ws, &config, None, true, None);
+        let edited = ws.file_index.text_copies() - copies;
+        eprintln!("workspace pass texts copied: first {first}, after an edit {edited}");
+        assert!(
+            after.iter().any(|(_, diagnostic)| diagnostic.code
+                == super::super::transaction_lint::COMMIT_AFTER_DATABASE_CHANGE),
+            "{after:?}"
+        );
+        assert_eq!(
+            (first, edited),
+            (0, 0),
+            "texts copied by the workspace pass"
+        );
+    }
 }
