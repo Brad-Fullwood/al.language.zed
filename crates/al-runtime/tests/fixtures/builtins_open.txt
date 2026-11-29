@@ -162,8 +162,6 @@ differ	json.readfrom.bad.stmt	the error text differs from the server
 differ	json.array.get.out	the error text differs from the server
 differ	json.array.indexof	the result differs from the server
 differ	json.value.asbiginteger	the result differs from the server
-differ	json.value.asinteger.text	the local runtime raises an error and the server does not
-differ	json.value.asinteger.frac	the local runtime raises an error and the server does not
 differ	json.value.asdate	the local runtime does not support this
 differ	json.token.asobject.wrong	the error text differs from the server
 differ	json.decimal.writeto	the result differs from the server
@@ -181,6 +179,3 @@ differ	copystr.zero.code	the error text differs from the server
 differ	dmy2date.day32	the error text differs from the server
 differ	dmy2date.month13	the error text differs from the server
 differ	text.split.none.double	the result differs from the server
-differ	json.value.asinteger.half.even	the local runtime raises an error and the server does not
-differ	json.value.asinteger.down	the local runtime raises an error and the server does not
-differ	json.value.asinteger.neg	the local runtime raises an error and the server does not

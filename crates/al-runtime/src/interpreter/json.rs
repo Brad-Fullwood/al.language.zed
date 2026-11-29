@@ -985,7 +985,26 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
             Value::Text(text) => Value::Code(text.to_uppercase()),
             other => other,
         },
-        "integer" | "biginteger" => {
+        // The server rows json.value.asinteger.* (builtins_server.txt): a
+        // text that holds a whole number converts, and a decimal rounds half
+        // to even (4.5 to 4, 5.5 to 6, -5.5 to -6). BigInteger has no rows, so
+        // it keeps refusing a fraction.
+        "integer" => {
+            let n = match scalar {
+                Scalar::Text(text) => text.parse::<i64>().map(Decimal::from).map_err(|_| {
+                    JsonError::Invalid(format!("the JSON value {text:?} is not an Integer"))
+                })?,
+                other => number(other)?,
+            };
+            let whole = n
+                .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven)
+                .to_i64()
+                .ok_or_else(|| {
+                    JsonError::Invalid(format!("the JSON value {n} is not an Integer"))
+                })?;
+            Value::Integer(whole)
+        }
+        "biginteger" => {
             let n = number(scalar)?;
             let whole = n
                 .trunc()
@@ -994,11 +1013,7 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
                 .ok_or_else(|| {
                     JsonError::Invalid(format!("the JSON value {n} is not an Integer"))
                 })?;
-            if as_type == "integer" {
-                Value::Integer(whole)
-            } else {
-                Value::BigInteger(whole)
-            }
+            Value::BigInteger(whole)
         }
         "decimal" => Value::Decimal(number(scalar)?),
         "boolean" => match scalar {
