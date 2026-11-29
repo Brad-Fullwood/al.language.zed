@@ -14,6 +14,7 @@ process and communicate via C-ABI function pointers.
 | Bridge method | Used for | Rust caller |
 | --- | --- | --- |
 | `analyze(file, source, analyzers[], packageCache, [projectRoot], [openDocuments])` | compilation diagnostics + CodeCop/UICop/AppSourceCop/PerTenantCop | `server/diagnostics.rs` (phase 2) |
+| `analyzeProject(projectRoot, analyzers[], packageCache, [openDocuments])` | compilation diagnostics + analyzer findings of every file in a project, as a build reports them | `server/diagnostics.rs` (project scope) |
 | `typeAt(file, pos, [unsavedText], packageCache)` | hover fallback (semantic type at cursor) | `queries/hover.rs` |
 | `completions(file, pos, [unsavedText], packageCache)` | member-access completion fallback | `queries/completions.rs` |
 | `builtins()` | built-in types/methods catalog | LSP startup → `SemanticCache` |
@@ -74,7 +75,12 @@ plausible empty results.
   serializes restart attempts, caps repeated initialization failures, and emits one user
   notification for persistent failure.
 - **Timeout and cooldown** (`al-semantic/src/bridge.rs`) apply a 30-second call timeout and prevent a
-  retry stampede. Generation checks prevent a late failure from tearing down a newer bridge.
+  retry stampede. `analyzeProject` has a 600-second limit instead. Generation checks prevent a late
+  failure from tearing down a newer bridge.
+- **One call at a time.** The bridge runs one call at a time, and a call waits for the one before it
+  to finish before its own limit starts. Hover (`typeAt`) and member completion (`completions`) wait
+  at most 2 seconds and then answer without the bridge. Every other call waits up to 660 seconds,
+  longer than a project analysis, so a file's diagnostics wait out a running project pass.
 - **Disk cache** (`al-semantic/src/cache.rs`, under `…/al-lsp/semantic/`) stores `builtins()` and
   `errorCodes()` keyed by
   sanitized toolchain version, turning a ~500 ms CLR call into a cache hit. Each atomic cache envelope

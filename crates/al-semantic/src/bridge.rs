@@ -344,6 +344,25 @@ const PROJECT_TIMEOUT: Duration = Duration::from_secs(600);
 /// [`PROJECT_TIMEOUT`], so a file's pass waits out a project pass.
 const QUEUE_WAIT_LIMIT: Duration = Duration::from_secs(660);
 
+/// How long a hover or member completion call waits for the bridge while
+/// another call runs. The editor then answers without the bridge instead of
+/// waiting behind a project analysis.
+const INTERACTIVE_QUEUE_WAIT: Duration = Duration::from_secs(2);
+
+/// A permit of the bridge's one call gate, waiting at most `wait` while
+/// another call holds it. [`SemanticError::Busy`] when the wait runs out.
+async fn acquire_call_gate(
+    call_gate: Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, SemanticError> {
+    match tokio::time::timeout(wait, call_gate.acquire_owned()).await {
+        Ok(permit) => permit.map_err(|_| {
+            SemanticError::HostInit("semantic bridge call gate was closed".to_string())
+        }),
+        Err(_) => Err(SemanticError::Busy(wait)),
+    }
+}
+
 /// Cooldown after a timeout: bridge calls are short-circuited to `Poisoned`
 /// for this duration, then we let them through again. A still-hung Mutex
 /// will simply re-trip the timeout and reset the cooldown; a transient
@@ -549,6 +568,30 @@ impl SemanticBridge {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, SemanticError> {
+        self.call_with_limits(method, params, QUEUE_WAIT_LIMIT, timeout)
+            .await
+    }
+
+    /// [`Self::call`] for a hover or member completion: it waits at most
+    /// `INTERACTIVE_QUEUE_WAIT` for the bridge.
+    async fn call_interactive(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, SemanticError> {
+        self.call_with_limits(method, params, INTERACTIVE_QUEUE_WAIT, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    /// A bridge call that waits at most `queue_wait` for the call gate and
+    /// then at most `timeout` for the call itself.
+    async fn call_with_limits(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        queue_wait: Duration,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SemanticError> {
         let now = monotonic_secs();
         match cooldown_gate(
             &self.last_timeout_secs,
@@ -566,12 +609,7 @@ impl SemanticBridge {
         let call_gate = Arc::clone(&self.call_gate);
         let method = method.to_string();
 
-        let permit = match tokio::time::timeout(QUEUE_WAIT_LIMIT, call_gate.acquire_owned()).await {
-            Ok(permit) => permit.map_err(|_| {
-                SemanticError::HostInit("semantic bridge call gate was closed".to_string())
-            })?,
-            Err(_) => return Err(SemanticError::Busy(QUEUE_WAIT_LIMIT)),
-        };
+        let permit = acquire_call_gate(call_gate, queue_wait).await?;
         let operation = async move {
             tokio::task::spawn_blocking(move || {
                 // Keep the async permit alive in the blocking task. If the
@@ -682,7 +720,7 @@ impl SemanticBridge {
             params["packageCache"] = serde_json::Value::String(path_as_utf8(cache)?.to_string());
         }
         add_project(&mut params, project)?;
-        let result = self.call("typeAt", params).await?;
+        let result = self.call_interactive("typeAt", params).await?;
         if result.is_null() {
             return Ok(None);
         }
@@ -732,7 +770,7 @@ impl SemanticBridge {
             params["packageCache"] = serde_json::Value::String(path_as_utf8(cache)?.to_string());
         }
         add_project(&mut params, project)?;
-        let result = self.call("completions", params).await?;
+        let result = self.call_interactive("completions", params).await?;
         Self::parse_response(result)
     }
 
@@ -805,6 +843,61 @@ impl SemanticBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait for a held call gate ends in `Busy` after the given limit.
+    #[tokio::test]
+    async fn a_held_call_gate_ends_the_wait_in_busy() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+        let start = std::time::Instant::now();
+        let err = acquire_call_gate(Arc::clone(&gate), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SemanticError::Busy(wait) if wait == Duration::from_millis(50)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(acquire_call_gate(gate, Duration::from_millis(50))
+            .await
+            .is_ok());
+    }
+
+    /// A hover call waits at most `INTERACTIVE_QUEUE_WAIT` while another call,
+    /// such as a project analysis, holds the bridge.
+    #[tokio::test]
+    async fn a_hover_call_waits_for_a_held_bridge_at_most_two_seconds() {
+        assert_eq!(INTERACTIVE_QUEUE_WAIT, Duration::from_secs(2));
+        // The stub host can be built here. A call that got the gate would
+        // fail with NotInitialized instead of Busy.
+        #[cfg(not(feature = "semantic"))]
+        {
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+            let bridge = SemanticBridge {
+                host: Arc::new(std::sync::Mutex::new(DotNetHost)),
+                call_gate: gate,
+                version: String::new(),
+                generation: 0,
+                last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
+            };
+            let start = std::time::Instant::now();
+            let err = bridge
+                .type_at_with_package_cache(
+                    Path::new("/app/Codeunit.al"),
+                    (0, 0),
+                    Some(""),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SemanticError::Busy(wait) if wait == INTERACTIVE_QUEUE_WAIT),
+                "{err}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(10));
+            drop(held);
+        }
+    }
 
     #[test]
     fn test_analyze_request_serialization() {
