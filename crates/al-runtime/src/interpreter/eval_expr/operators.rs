@@ -230,10 +230,11 @@ fn apply_temporal_arithmetic(operator: &str, left: &Value, right: &Value) -> Opt
             },
         ),
         ("-", Value::Time(left), Value::Time(right)) => {
-            // BC: the difference of two Times is a Duration (milliseconds),
-            // not an Integer.
+            // Server row time.minus (builtins_server.txt): the difference of
+            // two Times is a number of milliseconds. Assigned to a Duration it
+            // becomes a Duration (row time.minus.duration).
             Some(match left.checked_sub(*right) {
-                Some(ms) => Eval::Normal(Value::Duration(ms)),
+                Some(ms) => Eval::Normal(Value::BigInteger(ms)),
                 None => Eval::Error(error_info("Time arithmetic overflow")),
             })
         }

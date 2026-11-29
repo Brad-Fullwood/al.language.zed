@@ -39,6 +39,8 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
     let rendered = match args.get(2) {
         None | Some(Value::Integer(0)) => render_value(value),
         Some(Value::Integer(9)) => render_value_xml(value),
+        // Server row format.dur.1: format 1 of a Duration is the default text.
+        Some(Value::Integer(1)) if matches!(value, Value::Duration(_)) => render_value(value),
         Some(Value::Integer(n)) => match super::picture::render_standard(value, *n) {
             Ok(text) => text,
             Err(error) => return crate::interpreter::unsupported_error(format!("Format: {error}")),
@@ -111,6 +113,7 @@ pub(crate) fn render_value_xml(v: &Value) -> String {
             let time = render_time_ms(dt.rem_euclid(crate::interpreter::value::MS_PER_DAY));
             format!("{y:04}-{m:02}-{day:02}T{time}Z")
         }
+        Value::Duration(d) => render_duration_xml(*d),
         other => render_value(other),
     }
 }
@@ -214,8 +217,9 @@ pub(crate) fn render_duration(milliseconds: i64) -> String {
             parts.push(format!("{count} {name}{plural}"));
         }
     }
+    // Server row format.dur.zero: a zero Duration formats as an empty text.
     if parts.is_empty() {
-        return "0 seconds".to_string();
+        return String::new();
     }
     let rendered = parts.join(" ");
     if milliseconds < 0 {
@@ -223,6 +227,25 @@ pub(crate) fn render_duration(milliseconds: i64) -> String {
     } else {
         rendered
     }
+}
+
+/// Render a Duration with Format's XML format (format number 9), as
+/// `P{days}DT{hours}H{minutes}M{seconds}.{fraction}S`.
+///
+/// Server row format.dur.9: 5400000 ms formats as `P0DT1H30M0.0S`.
+fn render_duration_xml(milliseconds: i64) -> String {
+    let rest = milliseconds.unsigned_abs();
+    let (days, rest) = (rest / 86_400_000, rest % 86_400_000);
+    let (hours, rest) = (rest / 3_600_000, rest % 3_600_000);
+    let (minutes, rest) = (rest / 60_000, rest % 60_000);
+    let (seconds, millis) = (rest / 1_000, rest % 1_000);
+    let fraction = format!("{millis:03}");
+    let fraction = match fraction.trim_end_matches('0') {
+        "" => "0",
+        trimmed => trimmed,
+    };
+    let sign = if milliseconds < 0 { "-" } else { "" };
+    format!("{sign}P{days}DT{hours}H{minutes}M{seconds}.{fraction}S")
 }
 
 /// Substitute `%1`, `%2`, … placeholders in `fmt`, rendering the 1-based

@@ -193,8 +193,8 @@ fn date_and_time_arithmetic_preserves_temporal_types() {
     );
     assert_eq!(
         ok(apply_binary("-", Value::Time(2_000), Value::Time(1_250))),
-        Value::Duration(750),
-        "Time - Time is a Duration in BC, not an Integer"
+        Value::BigInteger(750),
+        "server row time.minus: Time - Time is a number of milliseconds"
     );
     assert!(
         error_of(apply_binary("+", Value::Date(0), Value::Integer(1)))
@@ -1000,7 +1000,7 @@ fn midnight_is_not_undefined_time() {
     );
     assert_eq!(
         ok(apply_binary("-", Value::Time(0), Value::Time(1_000))),
-        Value::Duration(-1_000)
+        Value::BigInteger(-1_000)
     );
 
     // Arithmetic on 0T is still an error.

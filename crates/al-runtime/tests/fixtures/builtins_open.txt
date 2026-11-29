@@ -61,7 +61,7 @@ differ	decimal.precision	the result differs from the server
 differ	date2dmy.year	the result differs from the server
 differ	date2dwy.year	the result differs from the server
 differ	calcdate.datformula	the local runtime does not support this
-differ	time.minus	the result differs from the server
+differ	time.minus	the difference is right, Format groups thousands of a number where the server does not (row format.int.default)
 differ	format.int.default	the result differs from the server
 differ	format.date.default	the result differs from the server
 differ	format.date.1	the local runtime does not support this
@@ -75,10 +75,7 @@ differ	format.datetime.2	the local runtime does not support this
 differ	format.bool.1	the local runtime does not support this
 differ	format.bool.2	the local runtime does not support this
 differ	format.bigint.default	the result differs from the server
-differ	format.dur.default	the result differs from the server
-differ	format.dur.1	the result differs from the server
-differ	format.dur.2	the result differs from the server
-differ	format.dur.9	the result differs from the server
+differ	format.dur.2	format 2 of a Duration is not implemented, the server gives "1 2 30 5"
 differ	format.opt.default	the local runtime does not support this
 differ	format.opt.1	the local runtime does not support this
 differ	format.opt.2	the local runtime does not support this
@@ -86,7 +83,6 @@ differ	format.opt.9	the local runtime does not support this
 differ	format.int.length	the result differs from the server
 differ	format.neglength	the result differs from the server
 differ	format.string.bool	the local runtime does not support this
-differ	format.char	the result differs from the server
 differ	format.guid	the local runtime does not support this
 differ	format.guid9	the local runtime does not support this
 differ	format.dateformula	the local runtime does not support this
@@ -126,8 +122,5 @@ differ	format.len.text.neg	the result differs from the server
 differ	format.len.dec	the result differs from the server
 differ	format.len.date	the result differs from the server
 differ	format.len.int.format	the result differs from the server
-differ	format.dur.zero	the result differs from the server
-differ	format.dur.neg	the result differs from the server
-differ	format.dur.ms	the result differs from the server
 differ	strsubstno.int	the result differs from the server
 differ	error.int	the error text differs from the server

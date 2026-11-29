@@ -948,6 +948,17 @@ impl Value {
             (Value::Decimal(_), Value::Integer(n) | Value::BigInteger(n)) => {
                 Value::Decimal(Decimal::from(*n))
             }
+            // Server rows format.dur.default and time.minus.duration
+            // (builtins_server.txt): a number assigned to a Duration is its
+            // milliseconds.
+            (Value::Duration(_), Value::Integer(n) | Value::BigInteger(n)) => Value::Duration(*n),
+            // Server row format.char: `Ch := 65` holds 'A'.
+            (Value::Char(_), Value::Integer(n)) => {
+                match u32::try_from(*n).ok().and_then(char::from_u32) {
+                    Some(c) => Value::Char(c),
+                    None => return Err(format!("value {n} is not a valid Char")),
+                }
+            }
             _ => incoming,
         })
     }
