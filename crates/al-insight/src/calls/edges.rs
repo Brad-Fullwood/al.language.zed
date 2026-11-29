@@ -769,6 +769,37 @@ pub(super) fn count_call_suffixes(root: tree_sitter::Node, count: &mut usize) {
     }
 }
 
+/// One indexed object with its file's parse and its fanout score.
+pub(super) struct ScoredObject {
+    pub(super) path: std::path::PathBuf,
+    /// The parse the file index holds, shared, so scoring copies no text or
+    /// tree.
+    pub(super) entry: std::sync::Arc<(String, tree_sitter::Tree)>,
+    pub(super) info: al_source::file_index::CachedObjectInfo,
+    pub(super) score: usize,
+}
+
+/// Every object of every file, not only a file's first one, with its call
+/// count. In a file holding a table and then a codeunit, the codeunit's
+/// procedures were never resolved (and were looked up under the table).
+pub(super) fn scored_objects(
+    file_index: &FileIndex,
+) -> Result<Vec<ScoredObject>, SourceGraphError> {
+    let mut scored = Vec::new();
+    for (path, info) in indexed_objects(file_index) {
+        let entry = indexed_parse(file_index, &path)?;
+        let mut score = 0;
+        count_call_suffixes(object_node(&entry.1, &info), &mut score);
+        scored.push(ScoredObject {
+            path,
+            entry,
+            info,
+            score,
+        });
+    }
+    Ok(scored)
+}
+
 /// Populate call edges across all workspace files.
 ///
 /// Algorithm:
@@ -782,37 +813,26 @@ pub fn populate_workspace_call_edges(
     insight: &InsightGraph,
     call_graph: &mut CallGraph,
 ) -> Result<usize, SourceGraphError> {
-    let mut file_scores: Vec<(
-        std::path::PathBuf,
-        String,
-        tree_sitter::Tree,
-        al_source::file_index::CachedObjectInfo,
-        usize,
-    )> = Vec::new();
-
-    // Every object of every file, not only a file's first one: in a file
-    // holding a table and then a codeunit, the codeunit's procedures were
-    // never resolved (and were looked up under the table).
-    for (path, info) in indexed_objects(file_index) {
-        let entry = indexed_parse(file_index, &path)?;
-        let (source, tree) = (entry.0.as_str(), &entry.1);
-        let mut score = 0;
-        count_call_suffixes(object_node(tree, &info), &mut score);
-        file_scores.push((path, source.to_string(), tree.clone(), info, score));
-    }
-
+    let file_scores = scored_objects(file_index)?;
     if file_scores.is_empty() {
         return Ok(0);
     }
 
-    let threshold = tier1_threshold(&file_scores);
+    let threshold = tier1_threshold_of(file_scores.iter().map(|object| object.score).collect());
 
     let mut resolved = 0;
 
-    for (path, source, tree, info, score) in &file_scores {
+    for ScoredObject {
+        path,
+        entry,
+        info,
+        score,
+    } in &file_scores
+    {
         if *score < threshold {
             continue;
         }
+        let (source, tree) = (entry.0.as_str(), &entry.1);
 
         let ok = indexed_object_kind(path, info)?;
         let node = object_node(tree, info);
@@ -936,19 +956,8 @@ pub fn resolve_all_workspace_call_edges(
 /// Compute the Tier 1 fanout threshold.
 ///
 /// A file is Tier 1 if its score >= 5 or its score is in the top 20%.
-pub(super) fn tier1_threshold(
-    files: &[(
-        std::path::PathBuf,
-        String,
-        tree_sitter::Tree,
-        al_source::file_index::CachedObjectInfo,
-        usize,
-    )],
-) -> usize {
-    tier1_threshold_of(files.iter().map(|(_, _, _, _, s)| *s).collect())
-}
-
-/// [`tier1_threshold`] over the objects' fanout scores alone.
+/// The fanout score from which an object is resolved eagerly: score 5 or
+/// more, or in the top 20% of the scores.
 pub(super) fn tier1_threshold_of(mut scores: Vec<usize>) -> usize {
     if scores.is_empty() {
         return 5;

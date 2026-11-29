@@ -1013,36 +1013,29 @@ fn parse_subscriber_target_is_case_insensitive() {
     assert_eq!(ev, "OnX");
 }
 
-/// Build a (path, source, tree, info, score) tuple with the given score —
-/// the other fields are placeholder values, only `score` matters for
-/// `tier1_threshold`.
-fn mk_scored_file(
-    score: usize,
-) -> (
-    std::path::PathBuf,
-    String,
-    tree_sitter::Tree,
-    al_source::file_index::CachedObjectInfo,
-    usize,
-) {
-    let result = al_syntax::AlParser::parse_quick("");
-    (
-        std::path::PathBuf::from("x"),
-        String::new(),
-        result.tree,
-        al_source::file_index::CachedObjectInfo {
-            kind: "codeunit".to_string(),
-            id: Some(0),
-            name: "X".to_string(),
-            range: tree_sitter::Range {
-                start_byte: 0,
-                end_byte: 0,
-                start_point: tree_sitter::Point { row: 0, column: 0 },
-                end_point: tree_sitter::Point { row: 0, column: 0 },
-            },
-        },
-        score,
-    )
+/// Each scored object holds the parse the file index holds, not a copy of
+/// its text and tree.
+#[test]
+fn scored_objects_share_the_indexed_parse() {
+    let index = FileIndex::new();
+    let two = std::path::PathBuf::from("/proj/Two.al");
+    index.add_file(
+        two.clone(),
+        "table 50100 T\n{\n}\ncodeunit 50101 C\n{\n    procedure P()\n    begin\n        P();\n    end;\n}\n"
+            .to_string(),
+    );
+    let one = std::path::PathBuf::from("/proj/One.al");
+    index.add_file(one.clone(), "codeunit 50102 D\n{\n}\n".to_string());
+    let scored = scored_objects(&index).unwrap();
+    assert_eq!(scored.len(), 3);
+    for object in &scored {
+        let held = index.cached_parse_entry(&object.path).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&object.entry, &held),
+            "{}",
+            object.info.name
+        );
+    }
 }
 
 #[test]
@@ -1052,23 +1045,15 @@ fn tier1_threshold_admits_score_five_in_busy_workspace() {
     // would drop files with scores 5-19 even though they crossed the 5
     // floor. With the fix, threshold = min(percentile, 5) so the 5 floor
     // is always honoured.
-    let files: Vec<_> = [0, 0, 0, 0, 0, 5, 8, 10, 20, 40]
-        .into_iter()
-        .map(mk_scored_file)
-        .collect();
-    assert_eq!(tier1_threshold(&files), 5);
+    assert_eq!(tier1_threshold_of(vec![0, 0, 0, 0, 0, 5, 8, 10, 20, 40]), 5);
 }
 
 #[test]
 fn tier1_threshold_uses_percentile_when_below_five() {
     // Small/quiet workspace where 80th percentile is below 5 — we use
     // the percentile so we don't gate out everything.
-    let files: Vec<_> = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4]
-        .into_iter()
-        .map(mk_scored_file)
-        .collect();
     // 80th percentile index is 8 (len * 8 / 10), value is 4. min(4, 5) = 4.
-    assert_eq!(tier1_threshold(&files), 4);
+    assert_eq!(tier1_threshold_of(vec![0, 1, 2, 2, 3, 3, 3, 3, 4, 4]), 4);
 }
 
 // Indirect and polymorphic dispatch resolution.
