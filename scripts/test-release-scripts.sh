@@ -347,6 +347,7 @@ test_release_notes() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh" --tag "${tag}"
     expect_in stderr "missing Docs/release-notes/${tag}.md" "release notes: an empty notes file is refused"
 
+    # shellcheck disable=SC2016 # the backticks are Markdown text
     printf '# Notes\n\n`git clone --recurse-submodules --branch %s <url>`\n' "${tag}" > "${fx}/Docs/release-notes/${tag}.md"
     commit_fixture_change "${fx}" "release notes"
     git_fx "${fx}" tag -f "${tag}" >/dev/null
@@ -392,8 +393,9 @@ test_bash32_portability() {
     printf '#!/usr/bin/env bash\n# %s in a comment\n%ss=1\n  %s -t lines < input\nx=1; %s worker\n' \
         "${mf}" "${mf}" "${mf}" "${cp}" > "$t/bash4-fixture.sh"
     hits="$(bash4_feature_hits "$t/bash4-fixture.sh")"
-    [ "$(grep -c . <<< "${hits}")" -eq 2 ] && grep -q ':4:' <<< "${hits}" && grep -q ':5:' <<< "${hits}" \
-        || fail "bash 3.2: the guard should report lines 4 and 5 of the fixture, got: ${hits}"
+    if ! { [ "$(grep -c . <<< "${hits}")" -eq 2 ] && grep -q ':4:' <<< "${hits}" && grep -q ':5:' <<< "${hits}"; }; then
+        fail "bash 3.2: the guard should report lines 4 and 5 of the fixture, got: ${hits}"
+    fi
     pass "bash 3.2: the guard finds a bash 4 feature and skips comments and longer names"
     printf '#!/bin/sh\necho "grep: bad pattern" >&2\nexit 2\n' > "$t/grep-error"
     chmod 755 "$t/grep-error"
@@ -429,6 +431,7 @@ test_plugin_manual_install() {
         "Darwin arm64 al-macos-aarch64.tar.gz shasum tar" \
         "MINGW64_NT-10.0-19045 x86_64 al-windows-x86_64.zip sha256sum Expand-Archive"; do
         read -r case_os case_arch asset sum extract <<< "${case_os}"
+        # shellcheck disable=SC2016 # $1 belongs to the stub script
         printf '#!/bin/sh\ncase "$1" in -s) echo %s ;; -m) echo %s ;; esac\n' "${case_os}" "${case_arch}" > "${dir}/stub/uname"
         chmod 755 "${dir}/stub/uname"
         run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
