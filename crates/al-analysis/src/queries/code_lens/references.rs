@@ -85,11 +85,12 @@ fn for_each_source(
         if current_path.as_ref() == Some(&file_path) {
             continue;
         }
-        let Some((file_text, file_tree)) = workspace.file_index.get_cached_parse(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
+        let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
         if let Ok(file_uri) = Url::from_file_path(&file_path) {
-            visit(&file_uri, &file_text, &file_tree)?;
+            visit(&file_uri, file_text, file_tree)?;
         }
     }
     Ok(())

@@ -26,6 +26,7 @@ pub mod impact;
 pub mod implementation;
 pub mod inlay_hints;
 pub mod native_check;
+pub(crate) mod native_facts;
 pub mod obsolescence;
 pub mod obsolete_usage;
 pub mod package_diff;

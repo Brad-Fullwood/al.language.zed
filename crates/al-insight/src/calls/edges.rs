@@ -794,10 +794,11 @@ pub fn populate_workspace_call_edges(
     // holding a table and then a codeunit, the codeunit's procedures were
     // never resolved (and were looked up under the table).
     for (path, info) in indexed_objects(file_index) {
-        let (source, tree) = indexed_parse(file_index, &path)?;
+        let entry = indexed_parse(file_index, &path)?;
+        let (source, tree) = (entry.0.as_str(), &entry.1);
         let mut score = 0;
-        count_call_suffixes(object_node(&tree, &info), &mut score);
-        file_scores.push((path, source, tree, info, score));
+        count_call_suffixes(object_node(tree, &info), &mut score);
+        file_scores.push((path, source.to_string(), tree.clone(), info, score));
     }
 
     if file_scores.is_empty() {
@@ -884,9 +885,11 @@ pub fn resolve_all_workspace_call_edges(
     let mut resolved = 0;
 
     for (path, info) in indexed_objects(file_index) {
-        let (source, tree) = indexed_parse(file_index, &path)?;
+        call_graph.note_object_walked();
+        let entry = indexed_parse(file_index, &path)?;
+        let (source, tree) = (entry.0.as_str(), &entry.1);
         let ok = indexed_object_kind(&path, &info)?;
-        let node = object_node(&tree, &info);
+        let node = object_node(tree, &info);
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
@@ -905,7 +908,7 @@ pub fn resolve_all_workspace_call_edges(
                     declarations
                         .get(&proc_name.to_lowercase())
                         .map_or(&[], Vec::as_slice),
-                    &source,
+                    source,
                     ok,
                     &info.name,
                     &proc_name,
@@ -918,7 +921,7 @@ pub fn resolve_all_workspace_call_edges(
             }
         }
         resolve_object_head_calls(
-            &ProcedureCalls::from_object_heads(node, &source),
+            &ProcedureCalls::from_object_heads(node, source),
             ok,
             &info.name,
             symbols,

@@ -201,7 +201,7 @@ impl SymbolIndex {
         // Package additions/removals can change any composed base-extension
         // relationship. Clear the small derived cache rather than serving a
         // stale view after hot symbol reload.
-        self.composed_cache.clear();
+        self.clear_composed();
         self.note_mutation_of(to_remove.iter().map(|(_, entry)| &**entry));
     }
 }

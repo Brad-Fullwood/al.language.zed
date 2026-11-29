@@ -48,13 +48,9 @@ impl SymbolIndex {
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
+        let epoch = self.composed_epoch();
         let composed = Arc::new(crate::composition::get_composed(self, kind, name)?);
-        Some(Arc::clone(
-            self.composed_cache
-                .entry(key)
-                .or_insert_with(|| Arc::clone(&composed))
-                .value(),
-        ))
+        Some(self.store_composed(key, composed, epoch))
     }
 
     /// Get the composed view of one indexed base entry, cached per package.
@@ -82,16 +78,51 @@ impl SymbolIndex {
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
+        let epoch = self.composed_epoch();
         let composed = Arc::new(crate::composition::get_composed_for_base(
             self,
             Arc::clone(entry),
         )?);
-        Some(Arc::clone(
-            self.composed_cache
-                .entry(key)
-                .or_insert_with(|| Arc::clone(&composed))
-                .value(),
-        ))
+        Some(self.store_composed(key, composed, epoch))
+    }
+
+    /// The invalidation count a composition reads before it reads entries.
+    fn composed_epoch(&self) -> u64 {
+        self.composed_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Called by every invalidation before it removes views, and after the
+    /// entry writes it follows.
+    fn move_composed_epoch(&self) {
+        self.composed_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Store `composed` under `key` unless an invalidation ran since `epoch`
+    /// was read, and return the stored view or `composed`.
+    ///
+    /// The epoch is compared under the shard lock of `key`. An invalidation
+    /// moves the epoch before its `retain` or `clear` takes that lock, so a
+    /// view stored before the move is removed by it, and a view composed
+    /// before the move is not stored after it.
+    fn store_composed(
+        &self,
+        key: (ObjectKind, String),
+        composed: Arc<crate::model::ComposedObject>,
+        epoch: u64,
+    ) -> Arc<crate::model::ComposedObject> {
+        #[cfg(test)]
+        tests::after_compose();
+        match self.composed_cache.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(stored) => Arc::clone(stored.get()),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                if self.composed_epoch() == epoch {
+                    slot.insert(Arc::clone(&composed));
+                }
+                composed
+            }
+        }
     }
 
     /// Invalidate cached composed views for a given object name.
@@ -100,6 +131,7 @@ impl SymbolIndex {
     ///
     /// Call when a workspace file defining or extending this object changes.
     pub fn invalidate_composed(&self, name: &str) {
+        self.move_composed_epoch();
         let lower = name.to_lowercase();
         let per_package_prefix = format!("{lower}\u{1}");
         self.composed_cache
@@ -107,6 +139,11 @@ impl SymbolIndex {
     }
 
     pub fn invalidate_all_composed(&self) {
+        self.clear_composed();
+    }
+
+    pub(super) fn clear_composed(&self) {
+        self.move_composed_epoch();
         self.composed_cache.clear();
     }
 
@@ -118,6 +155,8 @@ impl SymbolIndex {
         &self,
         entries: impl Iterator<Item = &'a SymbolEntry>,
     ) {
+        // Moved even when nothing is stored: a composition may be running.
+        self.move_composed_epoch();
         if self.composed_cache.is_empty() {
             return;
         }
@@ -307,6 +346,87 @@ mod tests {
     use crate::index::test_support::*;
     use crate::index::SymbolIndex;
     use crate::model::ObjectKind;
+
+    thread_local! {
+        static AFTER_COMPOSE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    /// Runs the hook a test set on this thread, between a composition and
+    /// its store.
+    pub(super) fn after_compose() {
+        AFTER_COMPOSE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+
+    /// A table extension added while another thread composes the table
+    /// from the entries before it: the old view is returned to that thread
+    /// and not stored, so the next reader sees the extension's field.
+    #[test]
+    fn a_view_composed_before_an_entry_change_is_not_stored() {
+        let index = Arc::new(SymbolIndex::new());
+        let mut table = make_entry(ObjectKind::Table, 18, "Customer");
+        table.fields.push(crate::model::FieldSymbol {
+            id: 1,
+            name: "No.".into(),
+            type_name: String::new(),
+            properties: Vec::new(),
+        });
+        index.add_entries(&[table]);
+
+        let composed = Arc::new(std::sync::Barrier::new(2));
+        let changed = Arc::new(std::sync::Barrier::new(2));
+        let reader = {
+            let index = Arc::clone(&index);
+            let composed = Arc::clone(&composed);
+            let changed = Arc::clone(&changed);
+            std::thread::spawn(move || {
+                AFTER_COMPOSE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        composed.wait();
+                        changed.wait();
+                    }));
+                });
+                index
+                    .get_composed_cached(ObjectKind::Table, "Customer")
+                    .unwrap()
+                    .all_fields
+                    .len()
+            })
+        };
+        composed.wait();
+        let mut extension = make_extension(
+            ObjectKind::TableExtension,
+            50100,
+            "Customer Ext",
+            "Customer",
+        );
+        extension.fields.push(crate::model::FieldSymbol {
+            id: 50100,
+            name: "Extra".into(),
+            type_name: String::new(),
+            properties: Vec::new(),
+        });
+        index.add_entries(&[extension]);
+        changed.wait();
+        assert_eq!(
+            reader.join().unwrap(),
+            1,
+            "the reader composed before the add"
+        );
+
+        let fields: Vec<String> = index
+            .get_composed_cached(ObjectKind::Table, "Customer")
+            .unwrap()
+            .all_fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        assert!(fields.contains(&"Extra".to_string()), "{fields:?}");
+    }
 
     #[test]
     fn poisoned_derived_caches_are_discarded_and_rebuilt_from_symbol_indexes() {

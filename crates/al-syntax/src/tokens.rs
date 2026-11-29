@@ -213,7 +213,7 @@ fn collect_tokens(
                 continue;
             }
         }
-        if let Some(token_type) = classify_node(kind, current, source, type_resolver) {
+        if let Some(token_type) = classify_node(kind, current, source, &line_index, type_resolver) {
             let start = current.start_position();
             let end = current.end_position();
 
@@ -274,6 +274,7 @@ fn classify_node(
     kind: &str,
     node: Node,
     source: &[u8],
+    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'_>,
 ) -> Option<u32> {
     use super::language_data::token_classification;
@@ -308,7 +309,7 @@ fn classify_node(
         "operator" => Some(token_types::OPERATOR),
 
         "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword" => {
-            classify_name_like_node(node, source, type_resolver)
+            classify_name_like_node(node, source, line_index, type_resolver)
         }
         "verbatim_string" => Some(token_types::STRING),
 
@@ -358,6 +359,7 @@ fn is_trigger_variable(text: &str) -> bool {
 fn classify_name_like_node(
     node: Node,
     source: &[u8],
+    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'_>,
 ) -> Option<u32> {
     let parent = node.parent()?;
@@ -386,7 +388,7 @@ fn classify_name_like_node(
         "member_call_suffix" | "scope_call_suffix" => {
             if parent.child_by_field_name("member").map(|n| n.id()) == Some(node.id()) {
                 if parent.kind() == "member_call_suffix"
-                    && (is_builtin_record_member(parent, node, source, type_resolver)
+                    && (is_builtin_record_member(parent, node, source, line_index, type_resolver)
                         || has_object_kind_receiver(parent, source)
                         || is_enum_value_method(node, source))
                 {
@@ -922,6 +924,7 @@ fn is_builtin_record_member(
     suffix: Node<'_>,
     member: Node<'_>,
     source: &[u8],
+    line_index: &crate::SourceLines<'_>,
     type_resolver: &super::type_resolver::TypeResolver<'_>,
 ) -> bool {
     let Ok(member_name) = member.utf8_text(source) else {
@@ -965,7 +968,7 @@ fn is_builtin_record_member(
     // UTF-16 code units (LSP convention). Convert before resolving so lines
     // containing non-ASCII text don't resolve at the wrong point.
     let row = member.start_position().row;
-    let line = super::get_source_line(source, row);
+    let line = line_index.line(row);
     let position = super::types::SyntaxPosition {
         line: row as u32,
         character: super::byte_col_to_utf16_col(line, member.start_position().column),
@@ -2258,5 +2261,64 @@ codeunit 50100 Test
         let result = parser.parse(src);
         let tokens = extract_semantic_tokens(&result.tree, src);
         assert_token_type_for_text(src, &tokens, r#""Item Journal Staging""#, token_types::TYPE);
+    }
+
+    /// Record member lookups read the line table instead of rescanning the
+    /// file. The tokens pass builds one table itself and the type resolver
+    /// builds another, so the tokens pass may scan the file twice.
+    #[test]
+    fn record_member_lookups_scan_the_file_once() {
+        let mut text = String::from("codeunit 50100 Big\n{\n");
+        for i in 0..1000 {
+            text.push_str(&format!(
+                r#"    procedure P{i}()
+    var
+        Cust: Record Customer;
+    begin
+        Cust.SetRange("No.", 'X');
+        Cust.FindSet();
+        // line {i} a
+        // line {i} b
+    end;
+"#
+            ));
+        }
+        text.push_str("}\n");
+
+        let parsed = AlParser::parse_quick(&text);
+        let tree = &parsed.tree;
+
+        let before = crate::source_lines::scanned_bytes();
+        let tokens = extract_semantic_tokens(tree, &text);
+        let token_scan = crate::source_lines::scanned_bytes() - before;
+
+        let before = crate::source_lines::scanned_bytes();
+        let folds = crate::folding::extract_folding_ranges(tree, &text);
+        let fold_scan = crate::source_lines::scanned_bytes() - before;
+
+        eprintln!(
+            "file {} bytes: tokens scanned {token_scan} bytes, folding scanned {fold_scan} bytes",
+            text.len()
+        );
+        assert!(
+            token_scan <= 2 * text.len(),
+            "semantic tokens scanned {token_scan} bytes of a {} byte file",
+            text.len()
+        );
+        assert!(
+            fold_scan <= 2 * text.len(),
+            "folding scanned {fold_scan} bytes of a {} byte file",
+            text.len()
+        );
+        assert!(
+            folds.len() >= 1000,
+            "expected at least 1000 folding ranges, got {}",
+            folds.len()
+        );
+        assert!(
+            !tokens.is_empty(),
+            "expected semantic tokens for a {} byte file",
+            text.len()
+        );
     }
 }

@@ -331,7 +331,8 @@ impl Workspace {
 
     /// How many call graph builds reused the kept build, and how many
     /// dependency summary passes were replayed, since this workspace was
-    /// created.
+    /// created. For tests.
+    #[doc(hidden)]
     pub fn call_graph_reuse_counts(&self) -> (u64, u64) {
         (
             self.call_graph_reuse.reused_builds.load(Ordering::Relaxed),
@@ -342,7 +343,8 @@ impl Workspace {
     }
 
     /// Bytes held by the recorded dependency summary passes of the kept
-    /// build, without allocator overhead.
+    /// build, without allocator overhead. For tests.
+    #[doc(hidden)]
     pub fn kept_summary_edges_bytes(&self) -> usize {
         let kept = self
             .call_graph_reuse

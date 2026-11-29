@@ -384,11 +384,12 @@ fn collect_effects(
     for (path, object) in snapshot {
         let object_kind = al_insight::calls::declared_object_kind(&path, &object.kind)?;
         al_insight::calls::declared_object_id(&path, object.id, object_kind)?;
-        let (source, tree) = file_index.get_cached_parse(&path).ok_or_else(|| {
+        let entry = file_index.cached_parse_entry(&path).ok_or_else(|| {
             al_insight::calls::SourceGraphError::MissingCachedParse { path: path.clone() }
         })?;
-        let scope = al_insight::calls::object_node(&tree, &object);
-        for sites in al_insight::calls::node_effect_sites(scope, &tree, &source) {
+        let (source, tree) = (entry.0.as_str(), &entry.1);
+        let scope = al_insight::calls::object_node(tree, &object);
+        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
             effects.extend(procedure_effects(
                 Cow::Owned(path.clone()),
                 &object.name,
@@ -1368,6 +1369,242 @@ codeunit 50100 "Local"
             let (fresh, _fresh_package) = reuse_workspace(&caller, &text);
             assert_eq!(edited, graph_and_findings(&fresh), "{run}");
         }
+    }
+
+    fn reuse_table(validate: &str) -> String {
+        format!(
+            r#"table 50102 "Reuse Table"
+{{
+    fields
+    {{
+        field(1; "Code"; Code[20])
+        {{
+            trigger OnValidate()
+            var
+                Helper: Codeunit "Helper";
+            begin
+{validate}
+            end;
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_page(validate: &str) -> String {
+        format!(
+            r#"page 50103 "Reuse Page"
+{{
+    SourceTable = "Reuse Table";
+
+    layout
+    {{
+        area(Content)
+        {{
+            field(CodeField; Rec."Code")
+            {{
+                trigger OnValidate()
+                var
+                    Helper: Codeunit "Helper";
+                begin
+{validate}
+                end;
+            }}
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_workspace_of(files: &[(&str, String)]) -> (Workspace, tempfile::TempDir) {
+        let ws = Workspace::new();
+        let package = install_dependency_source_package(
+            &ws,
+            &[("src/DependencyWriter.al", DEPENDENCY_WRITER)],
+        );
+        for (name, text) in files {
+            open_and_index(
+                &ws,
+                &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                text,
+            );
+        }
+        (ws, package)
+    }
+
+    /// Each kind of edit, made to a workspace that has built its graph, gives
+    /// the graphs and findings a build from nothing gives for the same files,
+    /// whether the build reuses the kept one or not.
+    #[test]
+    fn every_kind_of_edit_matches_a_fresh_build() {
+        let base = || -> Vec<(&'static str, String)> {
+            vec![
+                ("Caller", reuse_caller("        Helper.Run();")),
+                ("Helper", reuse_helper("procedure Run()")),
+                ("Table", reuse_table("                Helper.Run();")),
+                ("Page", reuse_page("                    Helper.Run();")),
+            ]
+        };
+        let caller_with_helper_type = |helper_type: &str| {
+            format!(
+                r#"codeunit 50100 "Caller"
+{{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit {helper_type};
+        Writer: Codeunit "Dependency Writer";
+    begin
+        Helper.Run();
+    end;
+}}"#
+            )
+        };
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            (
+                "two files edited before one build",
+                vec![
+                    (
+                        "Caller",
+                        reuse_caller("        Helper.Run();\n        Writer.WriteCustomer();"),
+                    ),
+                    ("Table", reuse_table("                Commit();")),
+                ],
+            ),
+            (
+                "a variable type change",
+                vec![("Caller", caller_with_helper_type("\"Dependency Writer\""))],
+            ),
+            (
+                "a table trigger body",
+                vec![(
+                    "Table",
+                    reuse_table("                Rec.Modify();\n                Helper.Other();"),
+                )],
+            ),
+            (
+                "a page field trigger body",
+                vec![(
+                    "Page",
+                    reuse_page("                    Rec.Modify();\n                    Commit();"),
+                )],
+            ),
+            (
+                "a preprocessor branch edited in a body",
+                vec![(
+                    "Caller",
+                    reuse_caller("#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif"),
+                )],
+            ),
+            (
+                "an attribute change",
+                vec![("Helper", reuse_helper("[TryFunction]\n    procedure Run()"))],
+            ),
+            (
+                "a procedure added",
+                vec![(
+                    "Helper",
+                    reuse_helper("procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()"),
+                )],
+            ),
+            (
+                "a procedure removed",
+                vec![(
+                    "Helper",
+                    r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#
+                    .to_string(),
+                )],
+            ),
+            (
+                "a signature change",
+                vec![("Helper", reuse_helper("procedure Run(Value: Integer)"))],
+            ),
+        ];
+        for (case, edits) in cases {
+            let (ws, _package) = reuse_workspace_of(&base());
+            drop(graph_and_findings(&ws));
+            let mut files = base();
+            for (name, text) in &edits {
+                open_and_index(
+                    &ws,
+                    &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                    text,
+                );
+                for file in files.iter_mut().filter(|file| file.0 == *name) {
+                    file.1 = text.clone();
+                }
+            }
+            let edited = graph_and_findings(&ws);
+            let (fresh, _fresh_package) = reuse_workspace_of(&files);
+            assert_eq!(edited, graph_and_findings(&fresh), "{case}");
+        }
+    }
+
+    /// A change to `preprocessorSymbols` in app.json reparses files whose text
+    /// did not change. The build after it gives what a build from nothing
+    /// gives with the new symbols.
+    #[test]
+    fn a_preprocessor_symbol_change_in_app_json_matches_a_fresh_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let app_json = |symbols: &str| {
+            format!(
+                r#"{{"id":"00000000-0000-0000-0000-000000000001","name":"a","preprocessorSymbols":{symbols}}}"#
+            )
+        };
+        std::fs::write(root.join("app.json"), app_json("[]")).unwrap();
+        std::fs::write(
+            root.join("src/Caller.Codeunit.al"),
+            r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Buffer: Record "Reuse Table";
+        Helper: Codeunit "Helper";
+    begin
+        Buffer.Modify();
+#if CLEAN24
+        Helper.Other();
+#else
+        Helper.Run();
+#endif
+    end;
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Helper.Codeunit.al"),
+            reuse_helper("procedure Run()"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Table.Table.al"),
+            reuse_table("                Helper.Run();"),
+        )
+        .unwrap();
+        let scanned = || {
+            let ws = Workspace::new();
+            al_workspace::refresh_workspace_files(&ws, root).unwrap();
+            ws
+        };
+
+        let ws = scanned();
+        let before = graph_and_findings(&ws);
+        std::fs::write(root.join("app.json"), app_json(r#"["CLEAN24"]"#)).unwrap();
+        let delta = al_workspace::refresh_workspace_files(&ws, root).unwrap();
+        assert!(
+            !delta.changed.is_empty(),
+            "the symbol change reparses files"
+        );
+        let edited = graph_and_findings(&ws);
+        assert_ne!(edited, before, "the active branch changed");
+        assert_eq!(edited, graph_and_findings(&scanned()));
     }
 
     /// A full build reads the workspace entries it writes, so a second full

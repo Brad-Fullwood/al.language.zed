@@ -114,9 +114,9 @@ pub fn declared_object_id(
 fn indexed_parse(
     file_index: &FileIndex,
     path: &Path,
-) -> Result<(String, tree_sitter::Tree), SourceGraphError> {
+) -> Result<std::sync::Arc<(String, tree_sitter::Tree)>, SourceGraphError> {
     file_index
-        .get_cached_parse(path)
+        .cached_parse_entry(path)
         .ok_or_else(|| SourceGraphError::MissingCachedParse {
             path: path.to_path_buf(),
         })

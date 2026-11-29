@@ -101,10 +101,11 @@ pub fn references(
         let Ok(file_uri) = Url::from_file_path(&file_path) else {
             continue;
         };
-        let Some((file_text, file_tree)) = workspace.file_index.get_cached_parse(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
-        collect_from(&file_uri, &file_text, &file_tree)?;
+        let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
+        collect_from(&file_uri, file_text, file_tree)?;
     }
 
     // `includeDeclaration: false` means exclude the symbol's *declaration*, not
