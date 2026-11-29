@@ -203,6 +203,30 @@ const MISSING_SINCE_FILE: &str = "missing-since";
 /// How long a project root may stay missing before its data directory is removed.
 const MISSING_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
+/// Holds the Unix time, in seconds, when the prune first saw a data directory
+/// with no project root marker. Such a directory was written by a version
+/// before markers existed. Removed when the directory gains a marker.
+const UNMARKED_SINCE_FILE: &str = "unmarked-since";
+
+/// How long a directory may stay unmarked before it is removed. Its project,
+/// if it still exists, writes the marker when it is opened.
+const UNMARKED_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// The only file names an unmarked directory may hold for it to be removed:
+/// what the test result store writes, and the prune's own records.
+const UNMARKED_REMOVABLE_FILES: [&str; 4] = [
+    "test-results.json",
+    "test-results.json.tmp",
+    MISSING_SINCE_FILE,
+    UNMARKED_SINCE_FILE,
+];
+
+/// Holds the Unix time, in seconds, of the last prune of a data directory.
+const PRUNE_STAMP_FILE: &str = "prune-stamp";
+
+/// A prune runs at most once in this time per data directory.
+const PRUNE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
 async fn write_project_root_marker(dir: &std::path::Path, project_root: &std::path::Path) {
     let marker = dir.join(PROJECT_ROOT_MARKER);
     if fs::try_exists(&marker).await.unwrap_or(false) {
@@ -216,28 +240,54 @@ async fn write_project_root_marker(dir: &std::path::Path, project_root: &std::pa
 /// What [`prune_project_data_dirs_under`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PruneReport {
-    /// Directories removed because their project has been missing for 30 days.
+    /// Directories removed: their project has been missing for 30 days, or
+    /// they had no marker 30 days after the prune first saw them.
     pub removed: usize,
     /// Directories left in place: the project exists, or has been missing for
     /// less than 30 days, or the directory could not be checked or removed.
     pub kept: usize,
-    /// Directories kept because they have no marker (written before markers
-    /// existed), so their project is unknown.
+    /// Directories kept because they have no trusted marker (written before
+    /// markers existed), so their project is unknown.
     pub unknown: usize,
 }
 
-/// Remove the per project data directories under `<user data dir>/al-lsp`
-/// whose project root has been missing for 30 days. See [`prune_project_data_dirs_under`].
+/// Prune the per project data directories under `<user data dir>/al-lsp`, at
+/// most once a day. `None` when there is no data directory or the last prune
+/// ran less than a day ago. See [`prune_project_data_dirs_under`].
 pub fn prune_project_data_dirs() -> Option<PruneReport> {
-    al_project::project::user_data_dir()
-        .map(|data| prune_project_data_dirs_under(&data.join("al-lsp")))
+    let al_lsp_data = al_project::project::user_data_dir()?.join("al-lsp");
+    prune_daily_at(&al_lsp_data, SystemTime::now())
+}
+
+/// [`prune_project_data_dirs_at`] unless the stamp in `al_lsp_data` says a
+/// prune ran less than a day before `now`. A stamp later than `now`, as after
+/// the clock was set back, does not hold the prune off.
+fn prune_daily_at(al_lsp_data: &std::path::Path, now: SystemTime) -> Option<PruneReport> {
+    let now_secs = unix_seconds(now);
+    let stamp = al_lsp_data.join(PRUNE_STAMP_FILE);
+    if let Some(last) = read_missing_since(&stamp) {
+        if last <= now_secs && now_secs - last < PRUNE_INTERVAL_SECS {
+            return None;
+        }
+    }
+    if !al_lsp_data.is_dir() {
+        return None;
+    }
+    write_missing_since(&stamp, now_secs);
+    Some(prune_project_data_dirs_at(al_lsp_data, now))
 }
 
 /// Remove each directory in `al_lsp_data` that is named like a project data
 /// directory, holds a project root marker whose hash matches the directory
-/// name, and whose project root has been missing for 30 days. Anything else is
-/// left alone. A root that exists again clears the record. Any error other
-/// than `NotFound` keeps the directory.
+/// name, and whose project root has been missing for 30 days. A root that
+/// exists again clears the record. Any error other than `NotFound` keeps the
+/// directory.
+///
+/// A directory with no marker, from a version before markers existed, gets a
+/// first seen record and is removed 30 days later unless its project is
+/// opened in between, which writes the marker. It is removed only while it
+/// holds nothing but the files the test result store and the prune write,
+/// none of them a link.
 pub fn prune_project_data_dirs_under(al_lsp_data: &std::path::Path) -> PruneReport {
     prune_project_data_dirs_at(al_lsp_data, SystemTime::now())
 }
@@ -263,10 +313,23 @@ fn prune_project_data_dirs_at(al_lsp_data: &std::path::Path, now: SystemTime) ->
             continue;
         }
         let dir = entry.path();
-        let Ok(root) = std::fs::read_to_string(dir.join(PROJECT_ROOT_MARKER)) else {
-            report.unknown += 1;
-            continue;
+        let root = match std::fs::read_to_string(dir.join(PROJECT_ROOT_MARKER)) {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if prune_unmarked(&dir, now_secs) {
+                    report.removed += 1;
+                } else {
+                    report.unknown += 1;
+                }
+                continue;
+            }
+            Err(_) => {
+                report.unknown += 1;
+                continue;
+            }
         };
+        // The project was opened since an earlier prune found no marker.
+        clear_missing_since(&dir.join(UNMARKED_SINCE_FILE));
         // A relative root would resolve against this process's directory.
         if short_hash(root.as_bytes()) != name || !std::path::Path::new(&root).is_absolute() {
             report.unknown += 1;
@@ -298,6 +361,54 @@ fn prune_project_data_dirs_at(al_lsp_data: &std::path::Path, now: SystemTime) ->
         }
     }
     report
+}
+
+/// The files of an unmarked data directory, when it holds only regular files
+/// named in [`UNMARKED_REMOVABLE_FILES`]. `None` for anything else: another
+/// name, a subdirectory, a link, or an error.
+fn unmarked_removable_files(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        // `DirEntry::file_type` does not follow a link, so a link is not a file.
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let name = entry.file_name();
+        if !UNMARKED_REMOVABLE_FILES.iter().any(|known| name == *known) {
+            return None;
+        }
+        files.push(entry.path());
+    }
+    Some(files)
+}
+
+/// Apply the unmarked rule to `dir`. True when it was removed.
+///
+/// The first prune that sees it writes the first seen record. A later prune
+/// removes it when the record is more than 30 days old. A record later than
+/// now, as after the clock was set back, keeps the directory.
+fn prune_unmarked(dir: &std::path::Path, now_secs: u64) -> bool {
+    let Some(files) = unmarked_removable_files(dir) else {
+        return false;
+    };
+    let since_path = dir.join(UNMARKED_SINCE_FILE);
+    let Some(first) = read_missing_since(&since_path) else {
+        write_missing_since(&since_path, now_secs);
+        return false;
+    };
+    if first > now_secs || now_secs - first <= UNMARKED_RETENTION_SECS {
+        return false;
+    }
+    // Each file by name and then the empty directory, so nothing outside it is
+    // touched and a file written meanwhile keeps the directory.
+    for file in &files {
+        if let Err(error) = std::fs::remove_file(file) {
+            tracing::debug!(%error, path = %file.display(), "cannot remove unmarked project data");
+            return false;
+        }
+    }
+    std::fs::remove_dir(dir).is_ok()
 }
 
 /// Unix time in seconds. A time before the epoch counts as 0.
@@ -740,7 +851,7 @@ mod tests {
         // A relative root names no fixed directory, so it is not trusted.
         let relative = mark(std::path::Path::new("missing-relative-project"));
         let al_lsp = data.path().join("al-lsp");
-        // Written before markers existed: the project is unknown.
+        // Written before markers existed: removed 30 days after first seen.
         let legacy = al_lsp.join("0123456789abcdef");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("test-results.json"), "").unwrap();
@@ -767,6 +878,7 @@ mod tests {
             }
         );
         assert!(gone_dir.join(MISSING_SINCE_FILE).exists());
+        assert!(legacy.join(UNMARKED_SINCE_FILE).exists());
 
         let month_later = now + std::time::Duration::from_secs(31 * 24 * 60 * 60);
         let report = prune_project_data_dirs_at(&al_lsp, month_later);
@@ -774,13 +886,13 @@ mod tests {
         assert_eq!(
             report,
             PruneReport {
-                removed: 1,
+                removed: 2,
                 kept: 1,
-                unknown: 3
+                unknown: 2
             }
         );
-        assert!(!gone_dir.exists());
-        assert!(live_dir.exists() && legacy.exists() && mismatched.exists() && logs.exists());
+        assert!(!gone_dir.exists() && !legacy.exists());
+        assert!(live_dir.exists() && mismatched.exists() && logs.exists());
         assert!(relative.exists());
     }
 
@@ -808,6 +920,169 @@ mod tests {
 
         assert!(dir.exists());
         assert!(!dir.join(MISSING_SINCE_FILE).exists());
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// An unmarked data directory as an older version left it.
+    fn unmarked_dir(al_lsp: &std::path::Path, name: &str) -> PathBuf {
+        let dir = al_lsp.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test-results.json"), "[]").unwrap();
+        dir
+    }
+
+    fn days(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n * DAY)
+    }
+
+    #[test]
+    fn an_unmarked_directory_seen_first_is_kept_and_recorded() {
+        let data = TempDir::new().unwrap();
+        let dir = unmarked_dir(data.path(), "0123456789abcdef");
+        let now = SystemTime::now();
+
+        let report = prune_project_data_dirs_at(data.path(), now);
+
+        assert_eq!(report.removed, 0);
+        assert!(dir.join("test-results.json").exists());
+        assert_eq!(
+            read_missing_since(&dir.join(UNMARKED_SINCE_FILE)),
+            Some(unix_seconds(now))
+        );
+    }
+
+    #[test]
+    fn an_unmarked_directory_is_removed_31_days_after_first_seen_and_kept_at_29() {
+        let data = TempDir::new().unwrap();
+        let old = unmarked_dir(data.path(), "0123456789abcdef");
+        let young = unmarked_dir(data.path(), "fedcba9876543210");
+        let now = SystemTime::now();
+        write_missing_since(&old.join(UNMARKED_SINCE_FILE), unix_seconds(now - days(31)));
+        write_missing_since(
+            &young.join(UNMARKED_SINCE_FILE),
+            unix_seconds(now - days(29)),
+        );
+
+        let report = prune_project_data_dirs_at(data.path(), now);
+
+        assert_eq!(report.removed, 1);
+        assert!(!old.exists());
+        assert!(young.join("test-results.json").exists());
+    }
+
+    #[test]
+    fn an_unmarked_directory_that_gains_a_marker_is_kept_and_loses_the_record() {
+        let data = TempDir::new().unwrap();
+        let projects = TempDir::new().unwrap();
+        let root = projects.path().join("opened");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = project_data_dir_under(data.path(), &root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test-results.json"), "[]").unwrap();
+        let al_lsp = data.path().join("al-lsp");
+        let now = SystemTime::now();
+        prune_project_data_dirs_at(&al_lsp, now);
+        assert!(dir.join(UNMARKED_SINCE_FILE).exists());
+
+        // The project is opened: the store writes the marker.
+        std::fs::write(
+            dir.join(PROJECT_ROOT_MARKER),
+            root.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        prune_project_data_dirs_at(&al_lsp, now + days(31));
+
+        assert!(dir.join("test-results.json").exists());
+        assert!(!dir.join(UNMARKED_SINCE_FILE).exists());
+    }
+
+    #[test]
+    fn an_unknown_file_or_a_subdirectory_keeps_an_unmarked_directory() {
+        let data = TempDir::new().unwrap();
+        let other_file = unmarked_dir(data.path(), "0123456789abcdef");
+        std::fs::write(other_file.join("notes.txt"), "mine").unwrap();
+        let sub = unmarked_dir(data.path(), "fedcba9876543210");
+        std::fs::create_dir_all(sub.join("nested")).unwrap();
+        let now = SystemTime::now();
+
+        prune_project_data_dirs_at(data.path(), now);
+        let report = prune_project_data_dirs_at(data.path(), now + days(400));
+
+        assert_eq!(report.removed, 0);
+        assert!(other_file.join("notes.txt").exists());
+        assert!(sub.join("nested").exists());
+        // Not a candidate, so no record is written either.
+        assert!(!other_file.join(UNMARKED_SINCE_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_keeps_an_unmarked_directory_and_its_target() {
+        let data = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("test-results.json");
+        std::fs::write(&target, "keep").unwrap();
+        let dir = data.path().join("0123456789abcdef");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A link with a known file name still keeps the directory.
+        std::os::unix::fs::symlink(&target, dir.join("test-results.json")).unwrap();
+        let now = SystemTime::now();
+
+        prune_project_data_dirs_at(data.path(), now);
+        let report = prune_project_data_dirs_at(data.path(), now + days(400));
+
+        assert_eq!(report.removed, 0);
+        assert!(dir.join("test-results.json").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_an_unmarked_directory() {
+        let data = TempDir::new().unwrap();
+        let dir = unmarked_dir(data.path(), "0123456789abcdef");
+        let now = SystemTime::now();
+        // Recorded under a clock that ran 100 days ahead.
+        write_missing_since(
+            &dir.join(UNMARKED_SINCE_FILE),
+            unix_seconds(now + days(100)),
+        );
+
+        let report = prune_project_data_dirs_at(data.path(), now);
+
+        assert_eq!(report.removed, 0);
+        assert!(dir.join("test-results.json").exists());
+    }
+
+    #[test]
+    fn a_second_start_on_the_same_day_does_not_scan() {
+        let data = TempDir::new().unwrap();
+        let now = SystemTime::now();
+
+        assert!(prune_daily_at(data.path(), now).is_some());
+        // Written after the first scan, so only a second scan would record it.
+        let dir = unmarked_dir(data.path(), "0123456789abcdef");
+        assert!(prune_daily_at(data.path(), now + std::time::Duration::from_secs(3600)).is_none());
+        assert!(!dir.join(UNMARKED_SINCE_FILE).exists());
+
+        assert!(prune_daily_at(data.path(), now + days(1)).is_some());
+        assert!(dir.join(UNMARKED_SINCE_FILE).exists());
+    }
+
+    #[test]
+    fn a_stamp_from_a_clock_set_back_does_not_hold_off_the_prune() {
+        let data = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        write_missing_since(
+            &data.path().join(PRUNE_STAMP_FILE),
+            unix_seconds(now + days(100)),
+        );
+
+        assert!(prune_daily_at(data.path(), now).is_some());
+        assert_eq!(
+            read_missing_since(&data.path().join(PRUNE_STAMP_FILE)),
+            Some(unix_seconds(now))
+        );
     }
 
     #[tokio::test]
