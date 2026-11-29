@@ -215,7 +215,7 @@ async fn native_diagnostics_of(
     // editor sends right after an open.
     let workspace = Arc::clone(workspace);
     let uri = uri.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::server::cancel::spawn_blocking(move || {
         use al_analysis::queries::diagnostics as native;
         let root = project_root.as_deref();
         match pass {
@@ -483,10 +483,12 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
     // interleave with `coherent_snapshot`, producing MissingCachedParse or
     // GenerationChanged errors during ordinary editor traffic.
     //
-    // We release the lock before publishing over the client transport, then
-    // retry if a newer generation won the race between computation and
-    // publication. This keeps the snapshot atomic without holding edits behind
-    // potentially slow client I/O.
+    // The lock is released before publishing over the client transport, and
+    // the pass retries if a newer generation won the race between computation
+    // and publication. The sends hold `diagnostic_publication` instead, with
+    // each URI's `is_current` check right before its send, so an edit is
+    // applied while the notifications go out and a close's clear cannot be
+    // followed by a report this pass checked before the close.
     //
     // The retry is bounded. `on_document_change` bumps the revision on every
     // keystroke, so on a project where the pass takes longer than the typing
@@ -515,6 +517,7 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         {
             Ok(staged) => staged,
             Err(error) => {
+                drop(generation);
                 if session.is_cancelled() {
                     return false;
                 }
@@ -533,9 +536,7 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         if session.is_cancelled() {
             return false;
         }
-        let generation = workspace.generation_lock.read().await;
         if workspace.generation_revision() != revision && attempt < MAX_STAGING_ATTEMPTS {
-            drop(generation);
             tokio::task::yield_now().await;
             continue;
         }
@@ -551,6 +552,16 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                     current.insert(uri, (input, diagnostics));
                 }
             }
+        }
+        // Taken before `published_uris`: a holder of this lock may take
+        // `published_uris`, never the other way round.
+        let publication = workspace.diagnostic_publication.lock().await;
+        // The scope can change while the pass computes, so it is checked under the lock.
+        if workspace.config.read().await.diagnostics_scope
+            != al_project::config::DiagnosticsScope::Project
+        {
+            drop(publication);
+            return false;
         }
         let mut published = published_uris.lock().await;
         let mut stale: Vec<Url> = published
@@ -607,7 +618,7 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         }
         *published = current.into_keys().chain(kept).collect();
         drop(published);
-        drop(generation);
+        drop(publication);
         return true;
     }
     false
@@ -826,7 +837,7 @@ async fn schedule_transaction_refresh(
     if let Some(old) = tasks.remove(uri) {
         old.abort();
     }
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
         tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
         if session.is_cancelled()
             || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
@@ -875,19 +886,19 @@ async fn schedule_transaction_refresh(
             native,
         )
         .await;
-    });
+    }));
     tasks.insert(uri.clone(), handle);
 }
 
 /// Publish `diagnostics` for `uri` only while the document still holds `text`
 /// at `client_version`.
 ///
-/// The generation read lock spans the check and the publish. `did_close`
-/// closes the document and sends its clearing publish under the write lock,
-/// so a publish that passes the check here reaches the client before that
-/// clear and can never land after it as a ghost on a closed document. The
-/// check alone left a window in which a close on another worker thread ran
-/// between the check and the send.
+/// `diagnostic_publication` spans the check and the publish. `did_close`
+/// closes the document and then sends its clear through `publish_clear`,
+/// which takes the same lock, so a publish that passes the check here reaches
+/// the client before that clear and can never land after it as a ghost on a
+/// closed document. The check alone left a window in which a close on
+/// another worker thread ran between the check and the send.
 pub(crate) async fn publish_if_current(
     workspace: &al_workspace::Workspace,
     client: &tower_lsp::Client,
@@ -896,15 +907,27 @@ pub(crate) async fn publish_if_current(
     client_version: i32,
     diagnostics: Vec<Diagnostic>,
 ) -> bool {
-    let generation = workspace.generation_lock.read().await;
+    let publication = workspace.diagnostic_publication.lock().await;
     if !snapshot_is_current(workspace, uri, text, client_version) {
         return false;
     }
     client
         .publish_diagnostics(uri.clone(), diagnostics, Some(client_version))
         .await;
-    drop(generation);
+    drop(publication);
     true
+}
+
+/// Clear `uri`'s diagnostics after its document was closed, under
+/// `diagnostic_publication`, so no publish checked before the close lands
+/// after the clear.
+pub(crate) async fn publish_clear(
+    workspace: &al_workspace::Workspace,
+    client: &tower_lsp::Client,
+    uri: Url,
+) {
+    let _publication = workspace.diagnostic_publication.lock().await;
+    client.publish_diagnostics(uri, Vec::new(), None).await;
 }
 
 fn document_snapshot_is_current(
@@ -998,25 +1021,24 @@ async fn run_semantic_analysis(
 
     // The bridge starts from this toolchain, so without one there is no pass.
     let toolchain = server.workspace.toolchain.read().await.clone()?;
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &project_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            project_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
-        Ok(Err(error)) => return Some(vec![semantic_pipeline_diagnostic(error)]),
-        Err(error) => {
-            return Some(vec![semantic_pipeline_diagnostic(format!(
-                "analyzer discovery worker failed: {error}"
-            ))]);
-        }
+        Ok(analyzers) => analyzers,
+        Err(error) => return Some(vec![semantic_pipeline_diagnostic(error)]),
     };
 
+    // An aborted pass makes no bridge call: the call would run to the end in
+    // the runtime for a result nobody reads.
+    if crate::server::cancel::is_cancelled() {
+        return None;
+    }
     let guard = match server.get_or_init_bridge().await {
         Some(g) => g,
         None => return None,
@@ -1088,16 +1110,11 @@ async fn run_semantic_analysis(
             // semantic pipeline is broken. Throttle to once per session via
             // `should_report_semantic_failure` so opening many files with a
             // poisoned bridge does not spam the editor.
-            // Cooldown is transient (recovers in ~30s) — do NOT notify the user.
-            // Timeout and Poisoned indicate persistent breakage.
-            let is_persistent = matches!(
-                &error,
-                crate::semantic::SemanticError::Timeout(_)
-                    | crate::semantic::SemanticError::Poisoned
-            );
-            let should_restart =
-                is_persistent || matches!(&error, crate::semantic::SemanticError::HostInit(_));
-            if should_restart {
+            // Cooldown is transient, so the user is not told about it. A
+            // timeout leaves the call running in the runtime, which a restart
+            // cannot stop. A poisoned host is replaced by a new bridge value.
+            let restarted = al_workspace::restart_can_help(&error);
+            if restarted {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await
@@ -1105,11 +1122,20 @@ async fn run_semantic_analysis(
                     tracing::warn!(error = %restart_error, "semantic bridge restart failed");
                 }
             }
-            if is_persistent && server.should_report_semantic_failure() {
-                if let Some(sink) = server.workspace.notify_sink.get() {
-                    sink(&format!(
-                        "AL semantic analysis failed: {error}. The bridge restart path has been invoked."
-                    ));
+            let message = match &error {
+                crate::semantic::SemanticError::Timeout(_) => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge is still running that call. Semantic results come back when it ends."
+                )),
+                crate::semantic::SemanticError::Poisoned => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge was restarted."
+                )),
+                _ => None,
+            };
+            if let Some(message) = message {
+                if server.should_report_semantic_failure() {
+                    if let Some(sink) = server.workspace.notify_sink.get() {
+                        sink(&message);
+                    }
                 }
             }
             Some(vec![semantic_pipeline_diagnostic(format!(
@@ -1231,19 +1257,18 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     let configured_analyzers = analyzer_config.effective_code_analyzers(&root);
     let package_cache = configured_package_cache.unwrap_or_else(|| project.packages_dir.clone());
     let analyzer_root = root.clone();
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &analyzer_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            analyzer_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
+        Ok(analyzers) => analyzers,
         // The per-file pass reports a broken analyzer setting on the file.
-        _ => return,
+        Err(_) => return,
     };
 
     // Open buffers go with the request. Their versions decide afterwards which
@@ -1267,7 +1292,8 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     let progress = ProjectProgress::begin(server).await;
     let outcome = match server.get_or_init_bridge().await {
         Some(guard) => match guard.as_ref() {
-            Some(bridge) => Some(
+            Some(bridge) => Some((
+                bridge.generation(),
                 bridge
                     .analyze_project(crate::semantic::AnalyzeProjectRequest {
                         project_root: root.clone(),
@@ -1276,12 +1302,12 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
                         open_documents,
                     })
                     .await,
-            ),
+            )),
             None => None,
         },
         None => None,
     };
-    let Some(outcome) = outcome else {
+    let Some((bridge_generation, outcome)) = outcome else {
         progress
             .end(server, "The AL compiler is not available.")
             .await;
@@ -1294,9 +1320,25 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             progress
                 .end(server, "The AL compiler pass failed. See the log.")
                 .await;
+            // A poisoned bridge is restarted, as the per-file pass does. A
+            // timeout is not: the call keeps running in the runtime.
+            if matches!(&error, crate::semantic::SemanticError::Poisoned) {
+                if let Err(restart_error) =
+                    al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
+                        .await
+                {
+                    tracing::warn!(error = %restart_error, "semantic bridge restart failed");
+                }
+            }
             return;
         }
     };
+    // A2-neon-17 item 2: the scope may have changed while the pass ran.
+    if server.workspace.config.read().await.diagnostics_scope
+        != al_project::config::DiagnosticsScope::Project
+    {
+        return;
+    }
     progress
         .end(
             server,
@@ -1345,8 +1387,10 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             if is_cache_path(&uri) {
                 continue;
             }
-            let current = documents.get_client_version(&uri);
-            if current.is_some() && current != versions.get(&uri).copied() {
+            if !project_result_is_current(
+                versions.get(&uri).copied(),
+                documents.get_client_version(&uri),
+            ) {
                 continue;
             }
             let diagnostics = by_file.get(&uri).cloned().unwrap_or_default();
@@ -1356,15 +1400,43 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     publish_workspace_diagnostics(server).await;
 }
 
+/// Whether a project pass result for a URI may be cached: its open state and
+/// client version are the same at the end of the pass as at the start.
+///
+/// A buffer open at the start and closed before the end was analysed from
+/// unsaved text that `did_close` discarded, so its result is dropped.
+fn project_result_is_current(started: Option<i32>, now: Option<i32>) -> bool {
+    started == now
+}
+
+#[cfg(test)]
 fn resolve_semantic_analyzer_entries(
     configured: &[String],
     project_root: &Path,
     assembly_probing_paths: &[PathBuf],
     toolchain: &al_project::toolchain::AnalyzerPaths,
 ) -> Result<Vec<String>, String> {
+    resolve_semantic_analyzer_entries_reporting(
+        configured,
+        project_root,
+        assembly_probing_paths,
+        toolchain,
+    )
+    .0
+}
+
+/// The analyzer paths for `configured`, and whether the search made the
+/// trust decision (a read of the repository's settings files and a hash of
+/// its analyzer folders).
+pub(crate) fn resolve_semantic_analyzer_entries_reporting(
+    configured: &[String],
+    project_root: &Path,
+    assembly_probing_paths: &[PathBuf],
+    toolchain: &al_project::toolchain::AnalyzerPaths,
+) -> (Result<Vec<String>, String>, bool) {
     let search =
         al_project::analyzers::CustomAnalyzerSearch::new(project_root, assembly_probing_paths);
-    configured
+    let result = configured
         .iter()
         .map(|entry| {
             // The bridge gets absolute paths only. A built-in name is the
@@ -1392,7 +1464,8 @@ fn resolve_semantic_analyzer_entries(
                     )
                 })
         })
-        .collect()
+        .collect();
+    (result, search.made_decision())
 }
 
 fn semantic_pipeline_diagnostic(message: String) -> Diagnostic {
@@ -1617,6 +1690,10 @@ pub fn semantic_to_diagnostic(entry: &crate::semantic::DiagnosticEntry) -> Diagn
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+#[path = "diagnostics_review_tests.rs"]
+mod diagnostics_review_tests;
 
 #[cfg(test)]
 mod tests {

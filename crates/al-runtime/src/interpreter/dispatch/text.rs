@@ -105,8 +105,8 @@ pub(super) fn builtin_indexof(args: &[Value]) -> Eval {
 /// `MaxStrLen` requires declared type metadata that `Value` does not carry.
 pub(super) fn builtin_maxstrlen(args: &[Value]) -> Eval {
     match args {
-        [Value::Text(_)] | [Value::Code(_)] => eval_error(
-            "MaxStrLen is unavailable because the interpreter does not retain declared text lengths",
+        [Value::Text(_)] | [Value::Code(_)] => crate::interpreter::unsupported_error(
+            "MaxStrLen, as the declared text length is not kept",
         ),
         [v] => eval_error(format!(
             "MaxStrLen expects Text or Code, got {}",
@@ -333,16 +333,16 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
 /// `Evaluate(var x, text)`: the value `text` spells, of `x`'s type. The new
 /// value goes back to `x` through the call's var write-back; the result is
 /// whether it parsed. Formats are the invariant ones (`12.5`, `true`).
-pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), String> {
+pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), Eval> {
     let (target, raw) = match args {
         [target, Value::Text(raw) | Value::Code(raw)] => (target, raw.as_str()),
         [_, other] => {
-            return Err(format!(
+            return Err(eval_error(format!(
                 "Evaluate expects Text as its second argument, got {}",
                 other.type_name()
-            ))
+            )))
         }
-        _ => return Err("Evaluate expects (var Variable, Text)".to_string()),
+        _ => return Err(eval_error("Evaluate expects (var Variable, Text)")),
     };
     let text = raw.trim();
     // Numbers as Format shows them group thousands: `1,234.5`.
@@ -366,10 +366,10 @@ pub(super) fn builtin_evaluate(args: &[Value]) -> Result<(bool, Option<Value>), 
         Value::Text(_) => Some(Value::Text(raw.to_string())),
         Value::Code(_) => Some(Value::Code(text.to_uppercase())),
         other => {
-            return Err(format!(
-                "Evaluate into {} is not supported by the local runtime",
+            return Err(crate::interpreter::unsupported_error(format!(
+                "Evaluate into {}",
                 other.type_name()
-            ))
+            )))
         }
     };
     Ok((parsed.is_some(), parsed))

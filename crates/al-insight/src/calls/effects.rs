@@ -56,15 +56,15 @@ pub struct EffectSite {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcedureEffectSites {
     /// The declared name, unquoted.
-    pub name: String,
+    pub name: CompactString,
     /// `(attribute name, full attribute text)` pairs, including attributes
     /// the grammar emitted as preceding siblings.
-    pub attributes: Vec<(String, String)>,
+    pub attributes: Box<[(String, String)]>,
     /// The range of the declaration's name.
     pub declaration_range: SourceRange,
     /// Database writes on non-temporary `Record` and `RecordRef` receivers.
-    pub writes: Vec<EffectSite>,
-    pub commits: Vec<EffectSite>,
+    pub writes: Box<[EffectSite]>,
+    pub commits: Box<[EffectSite]>,
 }
 
 /// The effects of every procedure and trigger under `scope`, such as one
@@ -96,19 +96,15 @@ pub fn procedure_effect_sites(
 ) -> Option<ProcedureEffectSites> {
     let bytes = source.as_bytes();
     let name_node = procedure.child_by_field_name("name")?;
-    let name = name_node
-        .utf8_text(bytes)
-        .ok()?
-        .unquote_identifier()
-        .to_string();
-    let attributes = procedure_attributes(procedure, bytes);
+    let name = name_node.utf8_text(bytes).ok()?.unquote_identifier().into();
+    let attributes = procedure_attributes(procedure, bytes).into_boxed_slice();
     let (writes, commits) = collect_effect_sites(procedure, tree, source);
     Some(ProcedureEffectSites {
         name,
         attributes,
         declaration_range: al_syntax::ts_range_to_syntax(&name_node.range(), bytes).into(),
-        writes,
-        commits,
+        writes: writes.into_boxed_slice(),
+        commits: commits.into_boxed_slice(),
     })
 }
 
@@ -200,7 +196,7 @@ fn collect_effect_sites(
                     if !matches!(
                         decl.type_name.to_ascii_lowercase().as_str(),
                         "record" | "recordref"
-                    ) || declaration_is_temporary(tree, source, &decl)
+                    ) || resolver.is_temporary(&decl)
                     {
                         continue;
                     }
@@ -240,41 +236,6 @@ fn syntax_position(source: &str, point: tree_sitter::Point) -> al_syntax::Syntax
     }
 }
 
-fn declaration_is_temporary(
-    tree: &tree_sitter::Tree,
-    source: &str,
-    decl: &al_syntax::VariableDecl,
-) -> bool {
-    let point = decl.range.start_point;
-    let Some(mut node) = tree.root_node().descendant_for_point_range(point, point) else {
-        return false;
-    };
-    loop {
-        if matches!(
-            node.kind(),
-            "regular_variable_declaration"
-                | "variable_declaration"
-                | "object_variable_declaration"
-                | "parameter"
-        ) && node.utf8_text(source.as_bytes()).is_ok_and(|text| {
-            text.split(|ch: char| !ch.is_alphanumeric())
-                .any(|word| word.eq_ignore_ascii_case("temporary"))
-        }) {
-            return true;
-        }
-        if matches!(
-            node.kind(),
-            "var_section" | "object_var_section" | "procedure_declaration" | "trigger_declaration"
-        ) {
-            return false;
-        }
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        node = parent;
-    }
-}
-
 fn is_database_write_method(method: &str) -> bool {
     matches!(
         method.to_ascii_lowercase().as_str(),
@@ -308,6 +269,7 @@ mod tests {
             .find(|effect| effect.name == procedure)
             .unwrap_or_else(|| panic!("no effects for {procedure}"))
             .writes
+            .into_vec()
             .into_iter()
             .map(|site| site.label)
             .collect()

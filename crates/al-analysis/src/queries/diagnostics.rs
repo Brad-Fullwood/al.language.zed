@@ -132,12 +132,7 @@ pub fn syntax_diagnostics_at_root(
 
     let mut diagnostics = collect_diagnostics_from_tree(&tree, &text, config);
     if let Ok(path) = uri.to_file_path() {
-        diagnostics.extend(
-            cached_pass(workspace, config, project_root, NativePass::Full)
-                .iter()
-                .filter(|(finding_path, _)| *finding_path == path)
-                .map(|(_, diagnostic)| diagnostic.clone()),
-        );
+        diagnostics.extend(per_file_pass(workspace, config, project_root, true, &path));
     }
     diagnostics
 }
@@ -158,17 +153,7 @@ pub fn syntax_diagnostics_fast_at_root(
 
     let mut diagnostics = collect_diagnostics_from_tree(&tree, &text, config);
     if let Ok(path) = uri.to_file_path() {
-        diagnostics.extend(
-            cached_pass(
-                workspace,
-                config,
-                project_root,
-                NativePass::WithoutTransactions,
-            )
-            .iter()
-            .filter(|(finding_path, _)| *finding_path == path)
-            .map(|(_, diagnostic)| diagnostic.clone()),
-        );
+        diagnostics.extend(per_file_pass(workspace, config, project_root, false, &path));
     }
     diagnostics
 }
@@ -242,6 +227,53 @@ pub fn native_workspace_diagnostics(
     native_workspace_diagnostics_at_root(workspace, config, None)
 }
 
+/// The package tables of the binding pass, built once per package generation
+/// of the symbol index and shared by every request until the packages change.
+///
+/// Packages are in `workspace.symbols`. The `workspace` entries there are left
+/// out: only a call graph build refreshes them, so after an edit they still
+/// held a removed field and hid its AL0132 until the next build. Workspace
+/// objects are layered on top per request, from the cached parse trees.
+fn package_binding_symbols(
+    workspace: &Workspace,
+) -> std::sync::Arc<al_emit::binding::BindingSymbols> {
+    let cache = native_pass_cache(workspace);
+    // Read before the entries, so a package load during the build leaves the
+    // stored table older than the index and the next request builds again.
+    let generation = workspace.symbols.package_generation();
+    let mut slot = cache
+        .binding_packages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((stored, symbols)) = slot.as_ref() {
+        if *stored == generation {
+            return std::sync::Arc::clone(symbols);
+        }
+    }
+    let mut symbols = al_emit::binding::BindingSymbols::new();
+    for entry in workspace.symbols.all_entries() {
+        if !al_symbols::source_availability::is_workspace_package(&entry.package) {
+            symbols.add_entry(&entry);
+        }
+    }
+    cache
+        .binding_package_builds
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let symbols = std::sync::Arc::new(symbols);
+    *slot = Some((generation, std::sync::Arc::clone(&symbols)));
+    symbols
+}
+
+/// How many times the package part of the binding pass has been built for
+/// `workspace`. For tests.
+#[doc(hidden)]
+#[must_use]
+pub fn package_binding_table_builds(workspace: &Workspace) -> usize {
+    native_pass_cache(workspace)
+        .binding_package_builds
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `AL0118` and `AL0132` from the tree-based binding pass in `al-emit`, the
 /// same pass the native build uses to refuse a project. Declarations come from
 /// the workspace symbol table, which holds the workspace objects and the loaded
@@ -250,33 +282,43 @@ pub fn native_workspace_diagnostics(
 fn native_binding_diagnostics(
     workspace: &Workspace,
     config: &AlConfig,
+    only: Option<&std::path::Path>,
 ) -> Vec<(std::path::PathBuf, SyntaxDiagnostic)> {
     let wanted = ["AL0118", "AL0132"];
     if !wanted.iter().any(|code| config.is_lint_rule_enabled(code)) {
         return Vec::new();
     }
-    let mut symbols = al_emit::binding::BindingSymbols::new();
-    for entry in workspace.symbols.all_entries() {
-        symbols.add_entry(&entry);
-    }
-    // Packages are in `workspace.symbols`. Workspace objects are read from the
-    // cached parse trees, the way the native build reads them.
-    let mut seen = std::collections::HashSet::new();
-    let mut files = Vec::new();
-    for (path, _) in al_insight::calls::indexed_objects(&workspace.file_index) {
-        if !seen.insert(path.clone()) {
-            continue;
+    // The workspace tables are layered on the package tables once per
+    // version of either, so an edit that leaves every table as it was binds
+    // against the stored layer.
+    let facts = super::native_facts::facts(workspace);
+    let packages = package_binding_symbols(workspace);
+    let key = (
+        std::sync::Arc::as_ptr(&packages) as usize,
+        facts.tables_version,
+    );
+    let symbols = super::native_facts::memo(workspace, "binding tables", key, true, || {
+        let mut symbols =
+            al_emit::binding::BindingSymbols::layered_on(std::sync::Arc::clone(&packages));
+        for file in facts.files.values() {
+            for entry in &file.tables {
+                symbols.add_entry(entry);
+            }
         }
-        let Some((source, tree)) = workspace.file_index.get_cached_parse(&path) else {
-            continue;
-        };
-        for object in al_emit::extract_objects_from_tree(&source, &path.to_string_lossy(), &tree) {
-            symbols.add_entry(&object.entry);
-        }
-        files.push((path, source, tree));
-    }
+        symbols
+    });
+    // Every file declares symbols, but only the files asked for are bound.
+    let files: Vec<_> = facts
+        .files
+        .iter()
+        .filter(|(path, file)| file.indexed && only.is_none_or(|only| path.as_path() == only))
+        .map(|(path, file)| (path.clone(), file.text(), file.tree()))
+        .collect();
     let mut out = Vec::new();
     for (path, source, tree) in &files {
+        if al_project::cancel::cancelled() {
+            return Vec::new();
+        }
         for finding in al_emit::binding::bind_tree(&symbols, &path.to_string_lossy(), source, tree)
         {
             if !config.is_lint_rule_enabled(finding.code) {
@@ -317,18 +359,20 @@ pub fn native_workspace_diagnostics_at_root(
 enum NativePass {
     Full,
     WithoutTransactions,
-    Transactions,
 }
 
 /// The inputs a cached pass result was computed from. The passes read the
-/// workspace, the configuration, the project root and its `.alarch.json`.
-/// The symbol index generation is left out: the call graph build inside the
-/// transaction pass rewrites the workspace entries and bumps it, while
-/// [`Workspace::generation_revision`] already moves on every package load.
-#[derive(Debug, PartialEq, Eq)]
+/// workspace, the symbols, the configuration, the project root and its
+/// `.alarch.json`. The stamp holds the workspace generation, the call graph
+/// invalidation revision and the dependency package files, the inputs
+/// [`Workspace::cached_project_pass`] uses: a symbol package download
+/// invalidates the call graph without a new generation. The symbol index
+/// generation is left out: the call graph build inside the transaction pass
+/// rewrites the workspace entries and bumps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NativePassKey {
     pass: NativePass,
-    generation: u64,
+    stamp: al_workspace::ProjectPassStamp,
     project_root: Option<std::path::PathBuf>,
     arch_config_modified: Option<std::time::SystemTime>,
     config: String,
@@ -336,32 +380,67 @@ struct NativePassKey {
 
 type NativePassResult = std::sync::Arc<Vec<(std::path::PathBuf, SyntaxDiagnostic)>>;
 
-/// Cached pass results for one generation, stored in
+/// One result per key. Concurrent requests for a key share the cell, and
+/// `OnceLock::get_or_init` makes the later ones wait for the first.
+type NativePassCell = std::sync::Arc<std::sync::OnceLock<NativePassResult>>;
+
+/// A key, the file its single-file pass was for, and the findings once the
+/// pass finished with the open document text they were computed from.
+type SingleFileEntry = (NativePassKey, std::path::PathBuf, Option<SingleFileResult>);
+
+/// The findings of one single-file pass. Text supplied to the daemon for a
+/// path outside the project replaces the document without a new stamp, so
+/// the stored findings hold only while the document text is the same `Arc`.
+type SingleFileResult = (
+    Option<std::sync::Arc<String>>,
+    std::sync::Arc<Vec<SyntaxDiagnostic>>,
+);
+
+fn same_text(a: Option<&std::sync::Arc<String>>, b: Option<&std::sync::Arc<String>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Cached pass results for one stamp, stored in
 /// [`Workspace::native_diagnostics_cache`].
 #[derive(Default)]
-struct NativePassCache {
-    entries: std::sync::Mutex<Vec<(NativePassKey, NativePassResult)>>,
+pub(super) struct NativePassCache {
+    entries: std::sync::Mutex<Vec<(NativePassKey, NativePassCell)>>,
+    /// The file each key's single-file computation was for, and its result
+    /// once computed. A repeat for that file reads the result. A request for a
+    /// second file under the same key runs the workspace-wide pass instead.
+    single_file: std::sync::Mutex<Vec<SingleFileEntry>>,
+    /// The package part of the binding pass and the package generation it was
+    /// built from. See [`package_binding_symbols`].
+    binding_packages:
+        std::sync::Mutex<Option<(u64, std::sync::Arc<al_emit::binding::BindingSymbols>)>>,
+    /// Workspace-wide passes run, across threads.
+    #[cfg(test)]
+    runs: std::sync::atomic::AtomicUsize,
+    /// Single-file passes run.
+    #[cfg(test)]
+    single_file_runs: std::sync::atomic::AtomicUsize,
+    /// Builds of the package part of the binding pass.
+    binding_package_builds: std::sync::atomic::AtomicUsize,
+    /// The per-file facts of the native rules and their stored results.
+    pub(super) facts: super::native_facts::FactsCache,
 }
 
-#[cfg(test)]
-thread_local! {
-    static NATIVE_PASS_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Run a workspace-wide pass once per workspace generation. Publishing
-/// diagnostics for N files asks for the same pass N times, and each run walks
-/// the whole workspace.
-fn cached_pass(
+/// Run a workspace-wide pass once per stamp. Publishing diagnostics for N
+/// files asks for the same pass N times, and each run walks the whole
+/// workspace.
+fn native_pass_key(
     workspace: &Workspace,
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
     pass: NativePass,
-) -> NativePassResult {
-    // Read the stamps before the pass runs, so an edit made during the run
-    // leaves the entry stale instead of labelling old results as new.
-    let key = NativePassKey {
+) -> NativePassKey {
+    NativePassKey {
         pass,
-        generation: workspace.generation_revision(),
+        stamp: workspace.project_pass_stamp(),
         project_root: project_root.map(std::path::Path::to_path_buf),
         arch_config_modified: project_root.and_then(|root| {
             std::fs::metadata(root.join(".alarch.json"))
@@ -369,8 +448,11 @@ fn cached_pass(
                 .ok()
         }),
         config: format!("{config:?}"),
-    };
-    let cache = {
+    }
+}
+
+pub(super) fn native_pass_cache(workspace: &Workspace) -> std::sync::Arc<NativePassCache> {
+    {
         let mut slot = workspace
             .native_diagnostics_cache
             .lock()
@@ -386,36 +468,160 @@ fn cached_pass(
                 cache
             }
         }
+    }
+}
+
+/// The native findings of one file.
+///
+/// A current workspace-wide result is filtered when one is cached. The first
+/// request of a generation computes the findings of this file alone. The
+/// rules that need every file read the per-file facts kept in
+/// [`super::native_facts`], which recompute only the files parsed since the
+/// last pass, and their stored results, which hold while the object records,
+/// procedure declarations, tables, packages and configuration files are
+/// unchanged. A request for a second file in the same generation, such as
+/// several files opened at start-up, runs the workspace-wide pass once and
+/// the rest read it.
+fn per_file_pass(
+    workspace: &Workspace,
+    config: &AlConfig,
+    project_root: Option<&std::path::Path>,
+    transactions: bool,
+    path: &std::path::Path,
+) -> Vec<SyntaxDiagnostic> {
+    let pass = if transactions {
+        NativePass::Full
+    } else {
+        NativePass::WithoutTransactions
     };
+    let key = native_pass_key(workspace, config, project_root, pass);
+    let cache = native_pass_cache(workspace);
+    let cached = cache
+        .entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(stored, _)| *stored == key)
+        .and_then(|(_, cell)| cell.get().cloned());
+    if let Some(result) = cached {
+        return result
+            .iter()
+            .filter(|(finding_path, _)| finding_path == path)
+            .map(|(_, diagnostic)| diagnostic.clone())
+            .collect();
+    }
+    let text = Url::from_file_path(path)
+        .ok()
+        .and_then(|uri| workspace.documents.get_text_arc(&uri));
     {
+        let mut single_file = cache
+            .single_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        single_file.retain(|(stored, _, _)| stored.stamp == key.stamp);
+        match single_file.iter().find(|(stored, _, _)| *stored == key) {
+            Some((_, earlier, _)) if earlier != path => {
+                drop(single_file);
+                return cached_pass(workspace, config, project_root, pass)
+                    .iter()
+                    .filter(|(finding_path, _)| finding_path == path)
+                    .map(|(_, diagnostic)| diagnostic.clone())
+                    .collect();
+            }
+            Some((_, _, Some((stored_text, result))))
+                if same_text(stored_text.as_ref(), text.as_ref()) =>
+            {
+                return result.as_ref().clone();
+            }
+            // The first request for this file is still computing, or the
+            // document text changed under the same stamp.
+            Some(_) => {}
+            None => single_file.push((key.clone(), path.to_path_buf(), None)),
+        }
+    }
+    #[cfg(test)]
+    cache
+        .single_file_runs
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let result: Vec<SyntaxDiagnostic> = native_workspace_diagnostics_impl(
+        workspace,
+        config,
+        project_root,
+        transactions,
+        Some(path),
+    )
+    .into_iter()
+    .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
+    .collect();
+    let mut single_file = cache
+        .single_file
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A cancelled walk stopped part way, so its result is not kept. The
+    // placeholder goes too, so the next request for this file runs again.
+    if al_project::cancel::cancelled() {
+        single_file.retain(|(stored, earlier, result)| {
+            !(*stored == key && earlier == path && result.is_none())
+        });
+        return result;
+    }
+    if let Some(entry) = single_file
+        .iter_mut()
+        .find(|(stored, earlier, _)| *stored == key && earlier == path)
+    {
+        entry.2 = Some((text, std::sync::Arc::new(result.clone())));
+    }
+    result
+}
+
+fn cached_pass(
+    workspace: &Workspace,
+    config: &AlConfig,
+    project_root: Option<&std::path::Path>,
+    pass: NativePass,
+) -> NativePassResult {
+    // Read the stamps before the pass runs, so an edit made during the run
+    // leaves the entry stale instead of labelling old results as new.
+    if al_project::cancel::cancelled() {
+        return NativePassResult::default();
+    }
+    let key = native_pass_key(workspace, config, project_root, pass);
+    let cache = native_pass_cache(workspace);
+    let cell = {
         let mut entries = cache
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.retain(|(stored, _)| stored.generation == key.generation);
-        if let Some((_, result)) = entries.iter().find(|(stored, _)| *stored == key) {
-            return result.clone();
+        entries.retain(|(stored, _)| stored.stamp == key.stamp);
+        match entries.iter().find(|(stored, _)| *stored == key) {
+            Some((_, cell)) => cell.clone(),
+            None => {
+                let cell = NativePassCell::default();
+                entries.push((key, cell.clone()));
+                cell
+            }
         }
-    }
-    #[cfg(test)]
-    NATIVE_PASS_RUNS.with(|runs| runs.set(runs.get() + 1));
-    let result = std::sync::Arc::new(match pass {
-        NativePass::Full => {
-            native_workspace_diagnostics_impl(workspace, config, project_root, true)
-        }
-        NativePass::WithoutTransactions => {
-            native_workspace_diagnostics_impl(workspace, config, project_root, false)
-        }
-        NativePass::Transactions => native_transaction_diagnostics(workspace, config, project_root),
-    });
-    let mut entries = cache
-        .entries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !entries.iter().any(|(stored, _)| *stored == key) {
-        entries.push((key, result.clone()));
-    }
-    result
+    };
+    // Other requests may wait on this cell and read its result, so the pass
+    // runs to the end even when the request that started it is cancelled.
+    let uncancelled = al_project::cancel::CancelFlag::default();
+    cell.get_or_init(|| {
+        #[cfg(test)]
+        cache
+            .runs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        al_project::cancel::run_with(&uncancelled, || {
+            std::sync::Arc::new(match pass {
+                NativePass::Full => {
+                    native_workspace_diagnostics_impl(workspace, config, project_root, true, None)
+                }
+                NativePass::WithoutTransactions => {
+                    native_workspace_diagnostics_impl(workspace, config, project_root, false, None)
+                }
+            })
+        })
+    })
+    .clone()
 }
 
 /// `AL-NL003` and `AL-NL004` from the resolved call graph.
@@ -486,25 +692,36 @@ pub fn transaction_diagnostics_for_uri(
     if !config.enable_native_lint {
         return Vec::new();
     }
-    cached_pass(workspace, config, project_root, NativePass::Transactions)
-        .iter()
-        .filter(|(finding_path, _)| *finding_path == path)
-        .map(|(_, diagnostic)| diagnostic.clone())
+    // `transaction_lints` keeps its result in `Workspace::cached_project_pass`,
+    // so only the conversion to diagnostics runs per request.
+    native_transaction_diagnostics(workspace, config, project_root)
+        .into_iter()
+        .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
         .collect()
 }
 
+/// The native workspace rules. With `only`, the result is limited to the
+/// findings of that file, and the rules whose per-file work is independent
+/// (binding, obsolete calls) run that work for `only` alone. Their
+/// project-wide inputs are still read from every file, so each finding is the
+/// same as in the run without `only`.
 fn native_workspace_diagnostics_impl(
     workspace: &Workspace,
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
     transaction: bool,
+    only: Option<&std::path::Path>,
 ) -> Vec<(std::path::PathBuf, SyntaxDiagnostic)> {
     if !config.enable_native_lint {
         return Vec::new();
     }
 
     let mut diagnostics = Vec::new();
-    for finding in super::native_check::native_semantic_checks(workspace, project_root) {
+    let semantic_findings = super::native_check::native_semantic_checks(workspace, project_root);
+    if al_project::cancel::cancelled() {
+        return Vec::new();
+    }
+    for finding in semantic_findings {
         if !config.is_lint_rule_enabled(finding.code) {
             continue;
         }
@@ -512,6 +729,9 @@ fn native_workspace_diagnostics_impl(
             || diagnostic_anchor_path(workspace, project_root),
             std::path::PathBuf::from,
         );
+        if only.is_some_and(|only| path != only) {
+            continue;
+        }
         let location = native_finding_range(workspace, &path, &finding);
         let severity = SyntaxDiagnosticSeverity::from(finding.severity);
         let (range, severity, message) = match location {
@@ -538,7 +758,7 @@ fn native_workspace_diagnostics_impl(
         ));
     }
 
-    diagnostics.extend(native_binding_diagnostics(workspace, config));
+    diagnostics.extend(native_binding_diagnostics(workspace, config, only));
 
     if transaction {
         diagnostics.extend(native_transaction_diagnostics(
@@ -549,7 +769,7 @@ fn native_workspace_diagnostics_impl(
     }
 
     if config.is_lint_rule_enabled(super::obsolete_usage::OBSOLETE_USAGE) {
-        match super::obsolete_usage::obsolete_usages(workspace) {
+        match super::obsolete_usage::obsolete_usages_in(workspace, only) {
             Ok(findings) => {
                 diagnostics.extend(findings.into_iter().map(|finding| {
                     (
@@ -597,10 +817,13 @@ fn native_workspace_diagnostics_impl(
                 }
             }
         }
-        match super::arch_lint::arch_lint(workspace, &arch_config) {
+        match super::arch_lint::arch_lint_in(workspace, &arch_config, only) {
             Ok(violations) => {
                 for violation in violations {
                     let file = std::path::PathBuf::from(&violation.file);
+                    if only.is_some_and(|only| file != only) {
+                        continue;
+                    }
                     let Some(line) = violation.line.checked_sub(1) else {
                         diagnostics.push((
                             file,
@@ -611,8 +834,8 @@ fn native_workspace_diagnostics_impl(
                         ));
                         continue;
                     };
-                    let end_character = match workspace.file_index.get_cached_parse(&file) {
-                        Some((text, _)) => match text.lines().nth(line as usize) {
+                    let end_character = match workspace.file_index.cached_parse_entry(&file) {
+                        Some(entry) => match entry.0.lines().nth(line as usize) {
                             Some(source) => match u32::try_from(source.encode_utf16().count()) {
                                 Ok(length) => length,
                                 Err(_) => {
@@ -719,7 +942,8 @@ fn native_finding_range(
     path: &std::path::Path,
     finding: &super::native_check::NativeFinding,
 ) -> Result<crate::queries::Range, String> {
-    if let Some((text, _)) = workspace.file_index.get_cached_parse(path) {
+    if let Some(entry) = workspace.file_index.cached_parse_entry(path) {
+        let text = &entry.0;
         let info = workspace
             .file_index
             .object_info_named(path, &finding.object_name, Some(&finding.object_type))
@@ -871,7 +1095,7 @@ fn ts_range_to_query_range(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use al_workspace::Workspace;
 
@@ -1059,6 +1283,179 @@ mod tests {
         );
     }
 
+    fn pass_runs(ws: &Workspace) -> usize {
+        native_pass_cache(ws)
+            .runs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn three_open_files(ws: &Workspace) -> Vec<Url> {
+        let uris: Vec<Url> = ["A", "B", "C"]
+            .iter()
+            .map(|name| Url::parse(&format!("file:///proj/{name}.al")).unwrap())
+            .collect();
+        for (index, uri) in uris.iter().enumerate() {
+            let text = format!("codeunit {} C{index} {{ }}", 50100 + index);
+            ws.documents.open(uri.clone(), text.clone()).unwrap();
+            al_workspace::on_document_change(ws, uri, &text);
+        }
+        uris
+    }
+
+    fn single_file_runs(ws: &Workspace) -> usize {
+        native_pass_cache(ws)
+            .single_file_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn binding_package_builds(ws: &Workspace) -> usize {
+        native_pass_cache(ws)
+            .binding_package_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An aborted editor pass stops its walk between files and keeps nothing,
+    /// so the next pass runs again and sees the whole project.
+    #[test]
+    fn a_cancelled_pass_stops_and_stores_nothing() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        // A second codeunit 50100, so a complete pass reports AL-NC001.
+        let duplicate = Url::parse("file:///proj/D.al").unwrap();
+        ws.documents
+            .open(duplicate.clone(), "codeunit 50100 D { }".to_string())
+            .unwrap();
+        al_workspace::on_document_change(&ws, &duplicate, "codeunit 50100 D { }");
+        let config = AlConfig::default();
+
+        let flag = al_project::cancel::CancelFlag::default();
+        flag.cancel();
+        let cancelled = al_project::cancel::run_with(&flag, || {
+            syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None)
+        });
+        assert!(
+            cancelled.iter().all(|d| d.code != "AL-NC001"),
+            "the cancelled walk went on: {cancelled:?}"
+        );
+
+        let complete = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert!(
+            complete.iter().any(|d| d.code == "AL-NC001"),
+            "{complete:?}"
+        );
+        assert_eq!(single_file_runs(&ws), 2, "the cancelled result was stored");
+    }
+
+    /// A4-opus-r3-08: a repeat request for the same file and stamp reads the
+    /// stored result.
+    #[test]
+    fn a_repeat_single_file_request_reads_the_stored_result() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        let first = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        let second = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 1);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(pass_runs(&ws), 0);
+    }
+
+    /// Text that replaces a document without a new stamp (the daemon's
+    /// supplied text) is not answered from the stored result.
+    #[test]
+    fn a_replaced_document_under_the_same_stamp_runs_again() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        ws.documents.close(&uris[0]);
+        ws.documents
+            .open(uris[0].clone(), "codeunit 50100 C0 { }".to_string())
+            .unwrap();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+    }
+
+    /// A4-opus-r3-02: the package part of the binding pass is built once per
+    /// symbol index generation, not on each pass.
+    #[test]
+    fn the_package_binding_table_is_built_once_per_symbol_generation() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        al_workspace::on_document_change(&ws, &uris[0], "codeunit 50100 C0 { }");
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+        assert_eq!(binding_package_builds(&ws), 1);
+
+        ws.symbols.add_entries(&[al_symbols::model::SymbolEntry {
+            kind: al_symbols::model::ObjectKind::Table,
+            id: 18,
+            name: "Customer".to_string(),
+            package: "Base Application".to_string(),
+            ..Default::default()
+        }]);
+        native_workspace_diagnostics_at_root(&ws, &config, None);
+        assert_eq!(binding_package_builds(&ws), 2);
+    }
+
+    /// A call graph build rewrites the workspace entries of the symbol index.
+    /// The package table built before it stays in use after it.
+    #[test]
+    fn a_call_graph_build_between_two_passes_keeps_the_package_table() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        let text = "codeunit 50100 C0 { procedure Run(Value: Integer) begin end; }";
+        ws.documents
+            .replace_or_open(uris[0].clone(), text.to_string())
+            .unwrap();
+        al_workspace::on_document_change(&ws, &uris[0], text);
+        drop(ws.get_or_build_call_graph().unwrap());
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+        assert_eq!(binding_package_builds(&ws), 1);
+    }
+
+    #[test]
+    fn concurrent_requests_share_one_pass() {
+        let ws = Workspace::new();
+        three_open_files(&ws);
+        let config = AlConfig::default();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    native_workspace_diagnostics_at_root(&ws, &config, None);
+                });
+            }
+        });
+        assert_eq!(pass_runs(&ws), 1);
+    }
+
+    #[test]
+    fn a_call_graph_invalidation_without_a_new_generation_runs_a_new_pass() {
+        let ws = Workspace::new();
+        three_open_files(&ws);
+        let config = AlConfig::default();
+        native_workspace_diagnostics_at_root(&ws, &config, None);
+        native_workspace_diagnostics_at_root(&ws, &config, None);
+        assert_eq!(pass_runs(&ws), 1);
+
+        let generation = ws.generation_revision();
+        ws.invalidate_insight_graph();
+        assert_eq!(ws.generation_revision(), generation);
+        native_workspace_diagnostics_at_root(&ws, &config, None);
+        assert_eq!(
+            pass_runs(&ws),
+            2,
+            "a package load invalidates the call graph without a new generation"
+        );
+    }
+
     #[test]
     fn workspace_pass_runs_once_per_generation() {
         let ws = Workspace::new();
@@ -1078,21 +1475,44 @@ mod tests {
         }
         let config = AlConfig::default();
 
-        NATIVE_PASS_RUNS.with(|runs| runs.set(0));
+        native_pass_cache(&ws)
+            .runs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         for uri in &uris {
             syntax_diagnostics_at_root(&ws, uri, &config, None);
         }
-        assert_eq!(NATIVE_PASS_RUNS.with(std::cell::Cell::get), 1);
+        assert_eq!(pass_runs(&ws), 1);
 
         al_workspace::on_document_change(&ws, &uris[0], "codeunit 50100 C0 { }");
         for uri in &uris {
             syntax_diagnostics_at_root(&ws, uri, &config, None);
         }
-        assert_eq!(
-            NATIVE_PASS_RUNS.with(std::cell::Cell::get),
-            2,
-            "an edit starts a new generation"
-        );
+        assert_eq!(pass_runs(&ws), 2, "an edit starts a new generation");
+    }
+
+    #[test]
+    fn single_file_publish_skips_the_workspace_pass() {
+        let ws = Workspace::new();
+        let uris: Vec<Url> = ["A", "B"]
+            .iter()
+            .map(|name| Url::parse(&format!("file:///proj/{name}.al")).unwrap())
+            .collect();
+        for (index, uri) in uris.iter().enumerate() {
+            let text = format!("codeunit {} C{index} {{ }}", 50100 + index);
+            ws.documents.open(uri.clone(), text.clone()).unwrap();
+            al_workspace::on_document_change(&ws, uri, &text);
+        }
+        let config = AlConfig::default();
+        native_pass_cache(&ws)
+            .runs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        for edit in 0..3 {
+            let text = format!("codeunit 50100 C0 {{ }} // {edit}");
+            al_workspace::on_document_change(&ws, &uris[0], &text);
+            syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+            syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        }
+        assert_eq!(pass_runs(&ws), 0);
     }
 
     #[test]
@@ -1337,6 +1757,435 @@ mod tests {
         assert_eq!(
             name.message,
             "The name 'Undeclared' does not exist in the current context."
+        );
+    }
+
+    /// `SyntaxDiagnostic` has no `PartialEq`, so lists compare by their debug
+    /// form in a fixed order.
+    fn sorted(mut diagnostics: Vec<SyntaxDiagnostic>) -> Vec<String> {
+        diagnostics.sort_by(|a, b| {
+            (
+                a.range.start.line,
+                a.range.start.character,
+                &a.code,
+                &a.message,
+            )
+                .cmp(&(
+                    b.range.start.line,
+                    b.range.start.character,
+                    &b.code,
+                    &b.message,
+                ))
+        });
+        diagnostics
+            .iter()
+            .map(|diagnostic| format!("{diagnostic:?}"))
+            .collect()
+    }
+
+    /// Each per-file run must report what the whole-project run reports for
+    /// that file. The fast run leaves out only the transaction rules.
+    fn assert_per_file_matches_project(ws: &Workspace, uris: &[Url]) {
+        let config = AlConfig::default();
+        // The single-file computation itself, uncached, against the
+        // workspace-wide one. The calls below mostly read the pass cache.
+        for transactions in [false, true] {
+            let whole = native_workspace_diagnostics_impl(ws, &config, None, transactions, None);
+            for uri in uris {
+                let path = uri.to_file_path().unwrap();
+                let single: Vec<SyntaxDiagnostic> =
+                    native_workspace_diagnostics_impl(ws, &config, None, transactions, Some(&path))
+                        .into_iter()
+                        .filter(|(file, _)| file == &path)
+                        .map(|(_, diagnostic)| diagnostic)
+                        .collect();
+                let expected: Vec<SyntaxDiagnostic> = whole
+                    .iter()
+                    .filter(|(file, _)| file == &path)
+                    .map(|(_, diagnostic)| diagnostic.clone())
+                    .collect();
+                assert_eq!(
+                    sorted(single),
+                    sorted(expected),
+                    "single-file native run of {uri}, transactions {transactions}"
+                );
+            }
+        }
+        let project = workspace_syntax_diagnostics_at_root(ws, &config, None).unwrap();
+        for uri in uris {
+            let path = uri.to_file_path().unwrap();
+            let expected: Vec<SyntaxDiagnostic> = project
+                .iter()
+                .filter(|(file, _)| file == &path)
+                .flat_map(|(_, diagnostics)| diagnostics.clone())
+                .collect();
+            let full = syntax_diagnostics_at_root(ws, uri, &config, None);
+            assert_eq!(
+                sorted(full),
+                sorted(expected.clone()),
+                "full per-file run of {uri}"
+            );
+            let fast = syntax_diagnostics_fast_at_root(ws, uri, &config, None);
+            let expected_fast: Vec<SyntaxDiagnostic> = expected
+                .into_iter()
+                .filter(|diagnostic| {
+                    diagnostic.code != super::super::transaction_lint::COMMIT_AFTER_DATABASE_CHANGE
+                        && diagnostic.code
+                            != super::super::transaction_lint::DATABASE_WRITE_IN_TRY_STACK
+                })
+                .collect();
+            assert_eq!(
+                sorted(fast),
+                sorted(expected_fast),
+                "fast per-file run of {uri}"
+            );
+        }
+    }
+
+    fn open_and_index(ws: &Workspace, uri: &Url, text: &str) {
+        ws.documents
+            .replace_or_open(uri.clone(), text.to_string())
+            .unwrap();
+        al_workspace::on_document_change(ws, uri, text);
+    }
+
+    #[test]
+    fn per_file_native_lint_matches_project_run_before_and_after_a_cross_file_edit() {
+        let ws = Workspace::new();
+        let legacy = Url::parse("file:///proj/Legacy.al").unwrap();
+        let buffer = Url::parse("file:///proj/Buffer.al").unwrap();
+        let caller = Url::parse("file:///proj/Caller.al").unwrap();
+        let legacy_obsolete = "codeunit 50100 Legacy\n{\n    [Obsolete('Use NewMethod', '25.0')]\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+        let legacy_active =
+            "codeunit 50100 Legacy\n{\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+        let buffer_code = "table 50100 \"Item Buffer\"\n{\n    fields\n    {\n        field(1; \"Code\"; Code[20]) { }\n    }\n}\n";
+        let buffer_key = "table 50100 \"Item Buffer\"\n{\n    fields\n    {\n        field(1; \"Key\"; Code[20]) { }\n    }\n}\n";
+        let caller_text = "codeunit 50101 Caller\n{\n    trigger OnRun()\n    var\n        Buffer: Record \"Item Buffer\";\n    begin\n        OldMethod();\n        Buffer.\"Code\" := '';\n    end;\n}\n";
+        open_and_index(&ws, &legacy, legacy_obsolete);
+        open_and_index(&ws, &buffer, buffer_code);
+        open_and_index(&ws, &caller, caller_text);
+        let uris = [legacy.clone(), buffer.clone(), caller.clone()];
+        let codes_of = |ws: &Workspace| -> Vec<String> {
+            syntax_diagnostics_at_root(ws, &caller, &AlConfig::default(), None)
+                .into_iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect()
+        };
+
+        assert_per_file_matches_project(&ws, &uris);
+        let before = codes_of(&ws);
+        assert!(
+            before
+                .iter()
+                .any(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE),
+            "the call to the obsolete procedure is reported: {before:?}"
+        );
+        assert!(!before.iter().any(|code| code == "AL0132"), "{before:?}");
+
+        // Edits in the other two files change the caller's findings.
+        open_and_index(&ws, &legacy, legacy_active);
+        open_and_index(&ws, &buffer, buffer_key);
+        assert_per_file_matches_project(&ws, &uris);
+        let after = codes_of(&ws);
+        assert!(
+            !after
+                .iter()
+                .any(|code| code == super::super::obsolete_usage::OBSOLETE_USAGE),
+            "{after:?}"
+        );
+        assert!(
+            after.iter().any(|code| code == "AL0132"),
+            "the renamed field is reported in the caller: {after:?}"
+        );
+    }
+
+    thread_local! {
+        static EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(in crate::queries) fn note_extracted() {
+        EXTRACTED.with(|count| count.set(count.get() + 1));
+    }
+
+    fn extracted() -> usize {
+        EXTRACTED.with(std::cell::Cell::get)
+    }
+
+    /// The work of the fast pass after one edit follows the edited file. A
+    /// workspace of 200 files, every tenth with a syntax error, one open.
+    #[test]
+    fn a_body_edit_in_a_large_workspace_reads_only_the_edited_file() {
+        let ws = Workspace::new();
+        for index in 1..200 {
+            let path = std::path::PathBuf::from(format!("/proj/F{index:03}.al"));
+            let text = if index % 10 == 0 {
+                format!(
+                    "codeunit {} C{index}\n{{\n    procedure P(\n    begin\n    end;\n}}\n",
+                    50000 + index
+                )
+            } else {
+                format!(
+                    "table {id} T{index}\n{{\n    fields\n    {{\n        field(1; \"No.\"; Code[20]) {{ }}\n    }}\n}}\n\ncodeunit {id} C{index}\n{{\n    [Obsolete('Gone', '25.0')]\n    procedure Old{index}()\n    begin\n    end;\n}}\n",
+                    id = 50000 + index
+                )
+            };
+            ws.file_index.add_file(path, text);
+        }
+        let edited = Url::parse("file:///proj/F000.al").unwrap();
+        let body = |statement: &str| {
+            format!(
+                "codeunit 50000 C0\n{{\n    trigger OnRun()\n    var\n        Item: Record T1;\n    begin\n        Old1();\n        Item.\"No.\" := '';\n{statement}    end;\n}}\n"
+            )
+        };
+        open_and_index(&ws, &edited, &body(""));
+        let config = AlConfig::default();
+        let warm = syntax_diagnostics_fast_at_root(&ws, &edited, &config, None);
+        assert!(
+            warm.iter()
+                .any(|diagnostic| diagnostic.code == super::super::obsolete_usage::OBSOLETE_USAGE),
+            "{warm:?}"
+        );
+
+        open_and_index(&ws, &edited, &body("        Old2();\n"));
+        let copies = ws.file_index.text_copies();
+        let parses = al_syntax::parser::parses_on_this_thread();
+        let extractions = extracted();
+        let computed = super::super::native_facts::files_computed(&ws);
+        let after = syntax_diagnostics_fast_at_root(&ws, &edited, &config, None);
+        let copies = ws.file_index.text_copies() - copies;
+        let parses = al_syntax::parser::parses_on_this_thread() - parses;
+        let extractions = extracted() - extractions;
+        let computed = super::super::native_facts::files_computed(&ws) - computed;
+        eprintln!(
+            "fast pass after one edit: copies {copies}, parses {parses}, extracted {extractions}, facts computed {computed}"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .filter(|diagnostic| diagnostic.code == super::super::obsolete_usage::OBSOLETE_USAGE)
+                .count(),
+            2,
+            "{after:?}"
+        );
+        assert!(copies <= 2, "texts copied: {copies}");
+        assert_eq!(parses, 0, "files parsed");
+        assert!(extractions <= 1, "files extracted: {extractions}");
+        assert_eq!(computed, 1, "files whose facts were computed");
+    }
+
+    fn write_aged(path: &std::path::Path, text: &str, age_secs: u64) {
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+    }
+
+    fn codes_for(
+        ws: &Workspace,
+        root: &std::path::Path,
+        path: &std::path::Path,
+        only: bool,
+    ) -> Vec<String> {
+        native_workspace_diagnostics_impl(
+            ws,
+            &AlConfig::default(),
+            Some(root),
+            false,
+            only.then_some(path),
+        )
+        .into_iter()
+        .filter(|(file, _)| file == path)
+        .map(|(_, diagnostic)| diagnostic.code)
+        .collect()
+    }
+
+    /// A finding that depends on another file or on a configuration file
+    /// follows a change there, in the fast pass and in the workspace pass.
+    #[test]
+    fn a_finding_from_another_file_follows_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_aged(
+            &root.join("app.json"),
+            r#"{"idRanges":[{"from":50000,"to":50999}]}"#,
+            3600,
+        );
+        write_aged(
+            &root.join("AppSourceCop.json"),
+            r#"{"mandatoryAffixes":["ABC"]}"#,
+            3600,
+        );
+        let a = root.join("A.al");
+        let b = root.join("B.al");
+        let uri_a = Url::from_file_path(&a).unwrap();
+        let uri_b = Url::from_file_path(&b).unwrap();
+        let ws = Workspace::new();
+        open_and_index(&ws, &uri_a, "codeunit 50100 \"ABC A\" { }");
+        open_and_index(&ws, &uri_b, "codeunit 50100 \"ABC B\" { }");
+
+        for only in [true, false] {
+            let codes = codes_for(&ws, root, &a, only);
+            assert!(
+                codes.iter().any(|code| code == "AL-NC001"),
+                "{only}: {codes:?}"
+            );
+            assert!(
+                !codes.iter().any(|code| code == "AL-NC004"),
+                "{only}: {codes:?}"
+            );
+        }
+        let fast = syntax_diagnostics_fast_at_root(&ws, &uri_a, &AlConfig::default(), Some(root));
+        assert!(
+            fast.iter().any(|diagnostic| diagnostic.code == "AL-NC001"),
+            "{fast:?}"
+        );
+
+        // The other file takes a free ID.
+        open_and_index(&ws, &uri_b, "codeunit 50101 \"ABC B\" { }");
+        for only in [true, false] {
+            let codes = codes_for(&ws, root, &a, only);
+            assert!(
+                !codes.iter().any(|code| code == "AL-NC001"),
+                "{only}: {codes:?}"
+            );
+        }
+        let fast = syntax_diagnostics_fast_at_root(&ws, &uri_a, &AlConfig::default(), Some(root));
+        assert!(
+            !fast.iter().any(|diagnostic| diagnostic.code == "AL-NC001"),
+            "{fast:?}"
+        );
+
+        // The affix rules change to one the name lacks, then back.
+        write_aged(
+            &root.join("AppSourceCop.json"),
+            r#"{"mandatoryAffixes":["XYZW"]}"#,
+            1800,
+        );
+        for only in [true, false] {
+            let codes = codes_for(&ws, root, &a, only);
+            assert!(
+                codes.iter().any(|code| code == "AL-NC004"),
+                "{only}: {codes:?}"
+            );
+        }
+        write_aged(
+            &root.join("AppSourceCop.json"),
+            r#"{"mandatoryAffixes":["ABC"]}"#,
+            900,
+        );
+        for only in [true, false] {
+            let codes = codes_for(&ws, root, &a, only);
+            assert!(
+                !codes.iter().any(|code| code == "AL-NC004"),
+                "{only}: {codes:?}"
+            );
+        }
+    }
+
+    fn native_of_every_file(ws: &Workspace, paths: &[std::path::PathBuf]) -> Vec<String> {
+        let config = AlConfig::default();
+        let mut out = vec![format!(
+            "{:?}",
+            native_workspace_diagnostics_impl(ws, &config, None, false, None)
+        )];
+        for path in paths {
+            out.push(format!(
+                "{:?}",
+                native_workspace_diagnostics_impl(ws, &config, None, false, Some(path))
+            ));
+        }
+        out
+    }
+
+    /// After a run of edits, the native findings read from the kept facts are
+    /// the ones a new workspace with the same files reports.
+    #[test]
+    fn kept_facts_give_the_findings_of_a_fresh_workspace() {
+        let table = |field: &str| {
+            format!("table 50100 Buffer\n{{\n    fields\n    {{\n        field(1; \"{field}\"; Code[20]) {{ }}\n    }}\n}}\n")
+        };
+        let legacy = "codeunit 50101 Legacy\n{\n    [Obsolete('Gone', '25.0')]\n    procedure OldMethod()\n    begin\n    end;\n}\n";
+        let caller = |statement: &str| {
+            format!("codeunit 50102 Caller\n{{\n    trigger OnRun()\n    var\n        Buffer: Record Buffer;\n    begin\n        OldMethod();\n        Buffer.\"Code\" := '';\n{statement}    end;\n}}\n")
+        };
+        let spare = "codeunit 50101 Spare { }";
+        let uri = |name: &str| Url::parse(&format!("file:///proj/{name}.al")).unwrap();
+        let ws = Workspace::new();
+        open_and_index(&ws, &uri("Buffer"), &table("Code"));
+        open_and_index(&ws, &uri("Legacy"), legacy);
+        open_and_index(&ws, &uri("Caller"), &caller(""));
+        open_and_index(&ws, &uri("Spare"), spare);
+        let paths: Vec<_> = ["Buffer", "Legacy", "Caller", "Spare"]
+            .iter()
+            .map(|name| uri(name).to_file_path().unwrap())
+            .collect();
+        let _ = native_of_every_file(&ws, &paths);
+
+        // A body edit, a syntax error added and fixed, a renamed field and a
+        // removed file.
+        open_and_index(&ws, &uri("Caller"), &caller("        OldMethod();\n"));
+        let _ = native_of_every_file(&ws, &paths);
+        open_and_index(
+            &ws,
+            &uri("Legacy"),
+            "codeunit 50101 Legacy\n{\n    procedure OldMethod(\n}\n",
+        );
+        let _ = native_of_every_file(&ws, &paths);
+        open_and_index(&ws, &uri("Legacy"), legacy);
+        open_and_index(&ws, &uri("Buffer"), &table("Key"));
+        let _ = native_of_every_file(&ws, &paths);
+        ws.file_index.remove_file(&paths[3]);
+        let kept = native_of_every_file(&ws, &paths);
+
+        let fresh = Workspace::new();
+        open_and_index(&fresh, &uri("Buffer"), &table("Key"));
+        open_and_index(&fresh, &uri("Legacy"), legacy);
+        open_and_index(&fresh, &uri("Caller"), &caller("        OldMethod();\n"));
+        assert_eq!(kept, native_of_every_file(&fresh, &paths));
+        assert!(kept[0].contains("AL0132"), "{}", kept[0]);
+        assert!(
+            kept[0].contains(super::super::obsolete_usage::OBSOLETE_USAGE),
+            "{}",
+            kept[0]
+        );
+    }
+
+    /// The workspace pass, transaction rules included, reads the parse
+    /// entries in place and copies no file text, after an edit as on the
+    /// first run.
+    #[test]
+    fn the_workspace_pass_copies_no_file_text() {
+        let ws = Workspace::new();
+        let uri = |index: usize| Url::parse(&format!("file:///proj/F{index:02}.al")).unwrap();
+        let text = |index: usize, statement: &str| {
+            format!(
+                "codeunit {} C{index}\n{{\n    procedure P{index}()\n    var\n        Customer: Record Customer;\n    begin\n        Customer.Modify();\n{statement}    end;\n}}\n",
+                50000 + index
+            )
+        };
+        for index in 0..20 {
+            open_and_index(&ws, &uri(index), &text(index, ""));
+        }
+        let config = AlConfig::default();
+        let copies = ws.file_index.text_copies();
+        drop(native_workspace_diagnostics_impl(
+            &ws, &config, None, true, None,
+        ));
+        let first = ws.file_index.text_copies() - copies;
+        open_and_index(&ws, &uri(3), &text(3, "        Commit();\n"));
+        let copies = ws.file_index.text_copies();
+        let after = native_workspace_diagnostics_impl(&ws, &config, None, true, None);
+        let edited = ws.file_index.text_copies() - copies;
+        eprintln!("workspace pass texts copied: first {first}, after an edit {edited}");
+        assert!(
+            after.iter().any(|(_, diagnostic)| diagnostic.code
+                == super::super::transaction_lint::COMMIT_AFTER_DATABASE_CHANGE),
+            "{after:?}"
+        );
+        assert_eq!(
+            (first, edited),
+            (0, 0),
+            "texts copied by the workspace pass"
         );
     }
 }

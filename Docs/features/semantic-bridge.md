@@ -14,11 +14,12 @@ process and communicate via C-ABI function pointers.
 | Bridge method | Used for | Rust caller |
 | --- | --- | --- |
 | `analyze(file, source, analyzers[], packageCache, [projectRoot], [openDocuments])` | compilation diagnostics + CodeCop/UICop/AppSourceCop/PerTenantCop | `server/diagnostics.rs` (phase 2) |
+| `analyzeProject(projectRoot, analyzers[], packageCache, [openDocuments])` | compilation diagnostics + analyzer findings of every file in a project, as a build reports them | `server/diagnostics.rs` (project scope) |
 | `typeAt(file, pos, [unsavedText], packageCache)` | hover fallback (semantic type at cursor) | `queries/hover.rs` |
 | `completions(file, pos, [unsavedText], packageCache)` | member-access completion fallback | `queries/completions.rs` |
 | `builtins()` | built-in types/methods catalog | LSP startup → `SemanticCache` |
 | `errorCodes()` | error-code → severity/message catalog | diagnostic message enrichment |
-| `ping()` | health check | lifecycle |
+| `ping()` | health check | live contract test only |
 
 ## How it works
 
@@ -60,7 +61,8 @@ plausible empty results.
   symbols load once: about 8 s on the first request for a Base Application project, then tens of
   milliseconds. Diagnostics are returned for the analyzed file only. Analyzers run through the per-file
   helper Microsoft's language server uses for its `File` analysis scope. A file outside the project
-  folder, such as a rendered symbol file, is compiled alone.
+  folder, such as a rendered symbol file, is compiled alone. A project file over 16 MiB is left out
+  of the compilation with a message on stderr, so it gets no diagnostics.
 - **Project context:** hover and completion forward `al.packageCachePath`, or the discovered project's
   package directory, and the project root. Inside the project they use the same project compilation
   as diagnostics, so they see objects declared in other project files.
@@ -73,7 +75,12 @@ plausible empty results.
   serializes restart attempts, caps repeated initialization failures, and emits one user
   notification for persistent failure.
 - **Timeout and cooldown** (`al-semantic/src/bridge.rs`) apply a 30-second call timeout and prevent a
-  retry stampede. Generation checks prevent a late failure from tearing down a newer bridge.
+  retry stampede. `analyzeProject` has a 600-second limit instead. Generation checks prevent a late
+  failure from tearing down a newer bridge.
+- **One call at a time.** The bridge runs one call at a time, and a call waits for the one before it
+  to finish before its own limit starts. Hover (`typeAt`) and member completion (`completions`) wait
+  at most 2 seconds and then answer without the bridge. Every other call waits up to 660 seconds,
+  longer than a project analysis, so a file's diagnostics wait out a running project pass.
 - **Disk cache** (`al-semantic/src/cache.rs`, under `…/al-lsp/semantic/`) stores `builtins()` and
   `errorCodes()` keyed by
   sanitized toolchain version, turning a ~500 ms CLR call into a cache hit. Each atomic cache envelope
@@ -137,6 +144,10 @@ automatically. To control it:
 
 - No async inside a CLR call (sync mutex). Single CLR per process (no multi-toolchain in one session).
   A timeout prevents *new* calls during cooldown but cannot interrupt an in-flight CLR call.
+  A call that times out keeps running in the bridge and no restart is made. Semantic results come
+  back when it ends, and `al.getStatus` reports `semanticBridgeBusySecs`. A call that does not
+  return keeps the bridge off until `al-lsp` restarts, because the one call gate is shared by the
+  whole process.
 - The bridge has no compile method. `al.useOfficialCompiler` selects the `al-compile`
   subprocess backend, which does not route through this FFI bridge.
 - Analyzer names resolve through `al_project::analyzers::discover_custom_analyzer` to an installed

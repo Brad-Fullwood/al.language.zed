@@ -10,10 +10,10 @@ use al_syntax::IdentifierText;
 use tree_sitter::Node;
 
 use crate::interpreter::dispatch::DispatchCtx;
+use crate::interpreter::eval_error;
 use crate::interpreter::eval_expr::eval_expr;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::{owned_bytes, Value};
-use crate::interpreter::{error_info, eval_error};
 
 /// The variable name and `index_suffix` of `Name[index]`, looking through the
 /// expression wrappers the grammar puts around it. `None` for anything else,
@@ -62,8 +62,8 @@ pub(crate) fn eval_index(
         .trim_end_matches(']')
         .trim();
     if text.contains(',') {
-        return Err(eval_error(format!(
-            "indexing with several dimensions ([{text}]) is not supported by the local runtime"
+        return Err(crate::interpreter::unsupported_error(format!(
+            "indexing with several dimensions ([{text}])"
         )));
     }
     let value = if let Ok(literal) = text.parse::<i64>() {
@@ -178,7 +178,7 @@ pub(crate) fn write_element_at(
         other => return other,
     };
     let Some(mut slot) = stack.lookup_slot_mut(name) else {
-        return Eval::Error(error_info(format!("unbound identifier: {name}")));
+        return crate::interpreter::unsupported_error(format!("unbound identifier: {name}"));
     };
     let is_code = matches!(slot.value(), Value::Code(_));
     match slot.value_mut() {
@@ -252,8 +252,8 @@ pub(crate) fn read_element_at(name: &str, index: i64, stack: &ScopeStack) -> Res
             "'{name}' is a {}, not an array",
             other.type_name()
         ))),
-        None => Err(Eval::Error(error_info(format!(
+        None => Err(crate::interpreter::unsupported_error(format!(
             "unbound identifier: {name}"
-        )))),
+        ))),
     }
 }

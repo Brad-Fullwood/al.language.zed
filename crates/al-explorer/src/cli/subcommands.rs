@@ -63,7 +63,7 @@ pub enum TestSnapshotCommands {
 
 #[derive(Subcommand)]
 pub enum DebugCommands {
-    /// Compile and start a debug session
+    /// Start a debug session against the published app
     Start {
         /// Launch configuration name (uses first config if omitted)
         #[arg(long)]
@@ -101,7 +101,12 @@ pub enum DebugCommands {
         var: Option<String>,
     },
     /// Stop the debug session
-    Stop,
+    Stop {
+        /// Remove the session even when Business Central does not answer the
+        /// stop within 2 seconds or refuses it
+        #[arg(long)]
+        forget: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -112,6 +117,9 @@ pub enum SnapshotCommands {
         #[arg(long)]
         config: Option<String>,
         /// Snappoint: `<type>:<id|name>:<line>[?condition]` or `<file>:<line>[?condition]`.
+        /// A name with a space or colon goes in double quotes. In the object
+        /// form the line is counted in the object's own unit, as `snapshot show`
+        /// prints it. In the file form it is the file's line.
         /// Repeat for several snappoints. Optional: the default SnapPoint
         /// verbosity also records a method context that holds an exception.
         #[arg(long = "snap")]
@@ -135,7 +143,7 @@ pub enum SnapshotCommands {
     },
     /// Show the status of a started snapshot session
     Status {
-        /// Debugging context (GUID). Default: the latest session.
+        /// Debugging context (GUID). Default: the newest unfinished snapshot session of this project.
         #[arg(long)]
         context: Option<String>,
 
@@ -145,7 +153,7 @@ pub enum SnapshotCommands {
     },
     /// Finish a snapshot session and save the snapshot zip
     Finish {
-        /// Debugging context (GUID). Default: the latest session.
+        /// Debugging context (GUID). Default: the newest unfinished snapshot session of this project.
         #[arg(long)]
         context: Option<String>,
         /// Folder for the zip, inside the project. Default: `.snapshots`.
@@ -204,7 +212,7 @@ pub enum ProfileCommands {
     },
     /// Show the status of a started profiling session
     Status {
-        /// Debugging context (GUID). Default: the latest profiling session.
+        /// Debugging context (GUID). Default: the newest unfinished profiling session of this project.
         #[arg(long)]
         context: Option<String>,
         /// Allow a Production environment
@@ -213,7 +221,7 @@ pub enum ProfileCommands {
     },
     /// Finish the profiling session, save the zip and extract the .alcpuprofile
     Stop {
-        /// Debugging context (GUID). Default: the latest profiling session.
+        /// Debugging context (GUID). Default: the newest unfinished profiling session of this project.
         #[arg(long)]
         context: Option<String>,
         /// Folder for the files, inside the project. Default: `.snapshots`.

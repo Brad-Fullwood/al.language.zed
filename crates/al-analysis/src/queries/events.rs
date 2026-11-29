@@ -111,9 +111,10 @@ pub fn workspace_subscribers(
     let mut subscribers: std::collections::HashMap<(String, String), Vec<Location>> =
         std::collections::HashMap::new();
     for path in candidates {
-        let Some((text, tree)) = workspace.file_index.get_cached_parse(&path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
             continue;
         };
+        let (text, tree) = (entry.0.as_str(), &entry.1);
         let Ok(uri) = Url::from_file_path(&path) else {
             continue;
         };

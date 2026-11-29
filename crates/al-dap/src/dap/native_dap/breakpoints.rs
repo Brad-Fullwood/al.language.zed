@@ -12,7 +12,10 @@ use crate::dap::bc_debug::position::client_line_to_debugger;
 use crate::dap::bc_debug::BcDebugSession;
 use crate::dap::Result;
 
-use super::{make_event, write_dap, BpRequest, NativeDapState, PendingBreakpoints, ResolvedObject};
+use super::{
+    make_event, write_dap, BpRequest, NativeDapState, PendingBreakpoints, PendingSource,
+    ResolvedObject,
+};
 
 /// The id the client sees for a verified breakpoint. BC's own ids are 64-bit
 /// values that can be negative or above 2^53 (CDX Sandbox, 2026-11-27:
@@ -61,8 +64,29 @@ where
         let session_arc = self.session.lock().await.clone();
 
         let result_bps = if let Some(s) = session_arc {
-            self.apply_breakpoints_to_session(&s, &source_path, &parsed)
-                .await
+            let mut results = self
+                .apply_breakpoints_to_session(&s, &source_path, &parsed)
+                .await;
+            // Every row gets an id, so a later session can report on it.
+            let ids: Vec<u64> = results
+                .iter_mut()
+                .map(|bp| {
+                    bp["id"].as_u64().unwrap_or_else(|| {
+                        let id = next_client_breakpoint_id();
+                        bp["id"] = serde_json::json!(id);
+                        id
+                    })
+                })
+                .collect();
+            self.remember_breakpoints(
+                &source_path,
+                PendingSource {
+                    requests: parsed,
+                    ids,
+                },
+            )
+            .await;
+            results
         } else {
             // DAP clients (Zed included) send `setBreakpoints` during the
             // configuration phase — right after `initialized`, well before
@@ -72,20 +96,27 @@ where
             // before) and answer unverified-pending rather than permanently
             // failed; `apply_pending_breakpoints` re-applies and re-verifies
             // them once a session exists.
-            self.pending_breakpoints
-                .lock()
-                .await
-                .insert(source_path.clone(), parsed.clone());
-            parsed
+            let queued = PendingSource {
+                ids: parsed.iter().map(|_| next_client_breakpoint_id()).collect(),
+                requests: parsed,
+            };
+            let answer = queued
                 .iter()
-                .map(|(line, _)| {
+                .zip(&queued.ids)
+                .map(|((line, _), id)| {
                     serde_json::json!({
+                        "id": id,
                         "verified": false,
                         "line": line,
                         "message": "Debug session not started yet; breakpoint will be verified once the session starts",
                     })
                 })
-                .collect()
+                .collect();
+            self.pending_breakpoints
+                .lock()
+                .await
+                .insert(source_path.clone(), queued);
+            answer
         };
 
         self.reply_body(
@@ -212,14 +243,21 @@ where
         result_bps
     }
 
+    /// Keep the request armed for a source, see `known_breakpoints`.
+    async fn remember_breakpoints(&self, source_path: &str, requests: PendingSource) {
+        self.known_breakpoints
+            .lock()
+            .await
+            .insert(source_path.to_string(), requests);
+    }
+
     /// Re-apply `setBreakpoints` requests that were queued while no debug
     /// session existed yet (see `handle_set_breakpoints`). Called once after
     /// `launch`/`attach` establishes a session: resolves each queued
     /// source's AL object, adds the breakpoints on BC via the same path
     /// live `setBreakpoints` uses, and emits a `breakpoint` event per
-    /// breakpoint so the client updates its initially-unverified rows
-    /// (matched by `source.path` + `line` since no `id` was known yet at
-    /// the time of the original response).
+    /// breakpoint so the client updates its initially-unverified rows. Each
+    /// event carries the id the queued response gave that row.
     pub(super) async fn apply_pending_breakpoints<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         session: &BcDebugSession,
@@ -230,10 +268,12 @@ where
             std::mem::take(&mut *guard)
         };
 
-        for (source_path, bp_requests) in pending {
-            let result_bps = self
-                .apply_breakpoints_to_session(session, &source_path, &bp_requests)
+        for (source_path, queued) in pending {
+            let mut result_bps = self
+                .apply_breakpoints_to_session(session, &source_path, &queued)
                 .await;
+            queued.keep_client_ids(&mut result_bps);
+            self.remember_breakpoints(&source_path, queued).await;
 
             for mut bp in result_bps {
                 bp["source"] = serde_json::json!({ "path": &source_path });
@@ -390,7 +430,10 @@ mod tests {
         assert_eq!(bps.len(), 2);
         for bp in bps {
             assert_eq!(bp["verified"], false);
-            assert!(bp.get("id").is_none(), "no BC id exists yet: {bp:?}");
+            assert!(
+                bp["id"].as_u64().is_some(),
+                "an adapter id for the row: {bp:?}"
+            );
             assert_eq!(
                 bp["message"],
                 "Debug session not started yet; breakpoint will be verified once the session starts"
@@ -413,6 +456,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),
@@ -446,13 +490,17 @@ mod tests {
         let bps = frames[0]["body"]["breakpoints"].as_array().unwrap();
         assert_eq!(bps.len(), 2);
         assert!(bps.iter().all(|bp| bp["verified"] == false));
+        let queued_ids: Vec<u64> = bps
+            .iter()
+            .map(|bp| bp["id"].as_u64().expect("queued row id"))
+            .collect();
         assert_eq!(
             state
                 .pending_breakpoints
                 .lock()
                 .await
                 .get("/proj/src/Foo.al")
-                .cloned(),
+                .map(|queued| queued.to_vec()),
             Some(vec![(10, String::new()), (20, "X > 1".to_string())]),
             "queued exactly the requested (line, condition) pairs"
         );
@@ -509,6 +557,10 @@ mod tests {
             .map(|e| e["body"]["breakpoint"]["id"].as_u64().expect("unsigned id"))
             .collect();
         assert!(ids[0] > 0 && ids[1] > ids[0], "small adapter ids: {ids:?}");
+        assert_eq!(
+            ids, queued_ids,
+            "each event updates the row the queued response created"
+        );
 
         // The pending queue is drained and the newly-added BC ids are now
         // tracked under `breakpoints` for future replace/remove.
@@ -628,7 +680,7 @@ mod tests {
                 .lock()
                 .await
                 .get("/proj/src/Unresolvable.al")
-                .cloned(),
+                .map(|queued| queued.to_vec()),
             Some(vec![(5, String::new())])
         );
     }

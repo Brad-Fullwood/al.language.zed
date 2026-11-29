@@ -19,6 +19,27 @@ pub fn apply_al_settings_to_config(
     config: &serde_json::Value,
     user_settings: &serde_json::Value,
 ) -> serde_json::Value {
+    let mut result = merge_al_settings(config, user_settings);
+
+    // These launch settings are consumed by the extension itself. They are NOT
+    // al-lsp server config, so they must not ride along into the server's
+    // settings. Every input shape (flat, `al.`-dotted, nested `al: {…}`) lands
+    // as a top-level key in `result`, so a top-level remove covers all of them.
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("useOfficialLsp");
+        obj.remove("useOfficialDap");
+        obj.remove("dotnetPath");
+    }
+
+    result
+}
+
+/// `config` with every settings shape of `user_settings` merged in: flat keys,
+/// `al.`-dotted keys and an `al` object whose children may carry the prefix too.
+fn merge_al_settings(
+    config: &serde_json::Value,
+    user_settings: &serde_json::Value,
+) -> serde_json::Value {
     let settings_obj = match user_settings.as_object() {
         Some(obj) => obj,
         None => return config.clone(),
@@ -46,16 +67,6 @@ pub fn apply_al_settings_to_config(
         set_nested_value(&mut result, &parts, value);
     }
 
-    // These launch settings are consumed by the extension itself. They are NOT
-    // al-lsp server config, so they must not ride along into the server's
-    // settings. Every input shape (flat, `al.`-dotted, nested `al: {…}`) lands
-    // as a top-level key in `result`, so a top-level remove covers all of them.
-    if let Some(obj) = result.as_object_mut() {
-        obj.remove("useOfficialLsp");
-        obj.remove("useOfficialDap");
-        obj.remove("dotnetPath");
-    }
-
     result
 }
 
@@ -63,8 +74,8 @@ pub fn apply_al_settings_to_config(
 /// `initialization_options`. Dotted keys in the `al` object of `init` go through
 /// `apply_al_settings_to_config` before the merge, so
 /// `{"al": {"al.enableCodeAnalysis": false}}` reaches the server as
-/// `{"al": {"enableCodeAnalysis": false}}`. The proxy provides defaults from
-/// package.json, so this carries only the user's overrides.
+/// `{"al": {"enableCodeAnalysis": false}}`. al-lsp applies its own defaults,
+/// so this carries only the user's values.
 pub fn build_initialization_options(
     workspace_path: &str,
     settings: Option<&serde_json::Value>,
@@ -185,22 +196,15 @@ pub fn resolve_server_launch(
 
 /// Resolve the al-lsp launch arguments from the AL settings block.
 ///
-/// `al.useOfficialLsp: true` (flat, dotted, or nested under `"al"`) delegates
+/// `al.useOfficialLsp: true` (flat, dotted, or nested under `"al"` with or
+/// without the `al.` prefix) delegates
 /// the session to Microsoft's official AL Language Server via `al-lsp
 /// --official-lsp` (requires ALTool v17+ on the machine). Otherwise the
 /// built-in native server runs over stdio.
 ///
 /// `binary.arguments` is not a source here: see [`resolve_server_launch`].
 pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<String> {
-    let use_official = user_settings
-        .and_then(|s| {
-            s.get("useOfficialLsp")
-                .or_else(|| s.get("al.useOfficialLsp"))
-                .or_else(|| s.get("al").and_then(|al| al.get("useOfficialLsp")))
-        })
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if use_official {
+    if merged_bool(user_settings, "useOfficialLsp") {
         vec!["--official-lsp".to_string()]
     } else {
         vec!["--stdio".to_string()]
@@ -214,41 +218,39 @@ pub fn resolve_server_args(user_settings: Option<&serde_json::Value>) -> Vec<Str
 ///
 /// 1. Default: the native BC debug adapter (`--dap`) - our own implementation
 ///    that speaks DAP and talks to BC over REST + SignalR directly.
-/// 2. `al.useOfficialDap: true` (flat, dotted, or nested under `"al"`)
-///    delegates to Microsoft's EditorServices.Host proxy (`--dap-legacy`).
+/// 2. `al.useOfficialDap: true` (flat, dotted, or nested under `"al"` with or
+///    without the `al.` prefix) delegates to Microsoft's EditorServices.Host proxy (`--dap-legacy`).
 ///
 /// There is no automatic fallback: if the native adapter fails it surfaces an
 /// error rather than silently switching to the Microsoft proxy.
 pub fn resolve_dap_backend_flag(user_settings: Option<&serde_json::Value>) -> &'static str {
-    let use_official = user_settings
-        .and_then(|s| {
-            s.get("useOfficialDap")
-                .or_else(|| s.get("al.useOfficialDap"))
-                .or_else(|| s.get("al").and_then(|al| al.get("useOfficialDap")))
-        })
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if use_official {
+    if merged_bool(user_settings, "useOfficialDap") {
         "--dap-legacy"
     } else {
         "--dap"
     }
 }
 
-/// Resolve `al.dotnetPath` from every settings shape accepted by the extension.
+/// The boolean `key` after the merge `apply_al_settings_to_config` applies, so
+/// every settings shape is read. A missing or non-boolean value is `false`.
+fn merged_bool(user_settings: Option<&serde_json::Value>, key: &str) -> bool {
+    user_settings
+        .map(|settings| merge_al_settings(&json!({}), settings))
+        .and_then(|merged| merged.get(key).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Resolve `al.dotnetPath` from every settings shape accepted by the extension,
+/// read after the same merge `apply_al_settings_to_config` applies.
 ///
 /// The value is exported to child processes as `AL_DOTNET_PATH`, keeping the
 /// existing CLI/environment contract while making the same override available
 /// from Zed settings. Empty and non-string values are ignored so they cannot
 /// replace a working `dotnet` lookup with an unusable command.
 pub fn resolve_dotnet_path(user_settings: Option<&serde_json::Value>) -> Option<String> {
-    user_settings
-        .and_then(|settings| {
-            settings
-                .get("dotnetPath")
-                .or_else(|| settings.get("al.dotnetPath"))
-                .or_else(|| settings.get("al").and_then(|al| al.get("dotnetPath")))
-        })
+    let merged = merge_al_settings(&json!({}), user_settings?);
+    merged
+        .get("dotnetPath")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty())
@@ -313,6 +315,33 @@ pub fn is_worktree_resident_program(path: &str, worktree_root: &str) -> bool {
             root == program
         }
     })
+}
+
+/// The `dotnetPath` the extension passes to a child process. A relative path,
+/// or one inside the worktree, is dropped.
+pub fn child_dotnet_path(
+    user_settings: Option<&serde_json::Value>,
+    worktree_root: &str,
+) -> Option<String> {
+    resolve_dotnet_path(user_settings)
+        .filter(|path| !is_worktree_resident_program(path, worktree_root))
+}
+
+/// The environment a child process gets for a `dotnetPath`: one
+/// `AL_DOTNET_PATH` pair, or nothing.
+pub fn dotnet_env(dotnet_path: Option<String>) -> Vec<(String, String)> {
+    dotnet_path
+        .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
+        .unwrap_or_default()
+}
+
+/// The environment the language server and the debug adapter get from the
+/// `lsp."al-lsp".settings` object: [`dotnet_env`] of [`child_dotnet_path`].
+pub fn child_env(
+    user_settings: Option<&serde_json::Value>,
+    worktree_root: &str,
+) -> Vec<(String, String)> {
+    dotnet_env(child_dotnet_path(user_settings, worktree_root))
 }
 
 /// Whether `path` starts at a filesystem root: `/…`, `\…`, or a drive such as

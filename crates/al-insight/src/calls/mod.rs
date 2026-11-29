@@ -24,7 +24,7 @@ use std::sync::Arc;
 use al_symbols::{ObjectKind, SymbolEntry, SymbolIndex};
 
 use super::graph::{EventNodeType, InsightEdge, InsightGraph, InsightNode, NodeKey};
-use super::index::{CallGraph, EdgeResolutionState, NodeId};
+use super::index::{CallGraph, CallGraphChange, EdgeKind, EdgeResolutionState, NodeId};
 use al_source::file_index::FileIndex;
 
 /// A broken invariant in a source index used to construct a call graph.
@@ -114,9 +114,9 @@ pub fn declared_object_id(
 fn indexed_parse(
     file_index: &FileIndex,
     path: &Path,
-) -> Result<(String, tree_sitter::Tree), SourceGraphError> {
+) -> Result<std::sync::Arc<(String, tree_sitter::Tree)>, SourceGraphError> {
     file_index
-        .get_cached_parse(path)
+        .cached_parse_entry(path)
         .ok_or_else(|| SourceGraphError::MissingCachedParse {
             path: path.to_path_buf(),
         })
@@ -162,14 +162,14 @@ impl RecordOp {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CallSite {
     BareCall {
-        name: String,
+        name: CompactString,
     },
     MemberCall {
-        object: String,
-        method: String,
+        object: CompactString,
+        method: CompactString,
     },
     RecordOp {
-        variable: String,
+        variable: CompactString,
         op: RecordOp,
         run_trigger: bool,
     },
@@ -178,7 +178,7 @@ pub enum CallSite {
     /// target is `X`'s `OnRun` trigger. Only the *literal* form is captured;
     /// `Codeunit.Run(SomeVariable)` is left unresolved (no sound static target).
     CodeunitRun {
-        target: String,
+        target: CompactString,
     },
 }
 
@@ -187,6 +187,7 @@ mod edges;
 mod effects;
 mod nodes;
 mod object_symbols;
+mod sorted_map;
 mod summary;
 #[cfg(test)]
 mod summary_tests;
@@ -195,9 +196,13 @@ mod tests;
 mod var_types;
 
 pub use call_sites::*;
+/// Names held by summaries and call sites. Up to 24 bytes live inline, so
+/// most identifiers need no allocation of their own.
+pub use compact_str::CompactString;
 pub use edges::*;
 pub use effects::*;
 pub use nodes::*;
 use object_symbols::*;
+pub use sorted_map::SortedMap;
 pub use summary::*;
 pub use var_types::*;

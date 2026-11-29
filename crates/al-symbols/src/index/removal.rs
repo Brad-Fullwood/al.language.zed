@@ -171,8 +171,10 @@ impl SymbolIndex {
             Vec::new()
         };
 
-        for (seq, _) in &to_remove {
+        for (seq, arc) in &to_remove {
             self.all.remove(seq);
+            self.by_address
+                .remove_if(&(Arc::as_ptr(arc) as usize), |_, indexed| indexed == seq);
         }
 
         Self::retain_arcs_not_in(&self.by_name, &ptrs);
@@ -199,8 +201,8 @@ impl SymbolIndex {
         // Package additions/removals can change any composed base-extension
         // relationship. Clear the small derived cache rather than serving a
         // stale view after hot symbol reload.
-        self.composed_cache.clear();
-        self.note_mutation();
+        self.clear_composed();
+        self.note_mutation_of(to_remove.iter().map(|(_, entry)| &**entry));
     }
 }
 

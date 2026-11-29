@@ -135,12 +135,13 @@ pub(super) fn load_package_batch_via_cache(
 ) -> Vec<CachedPackageLoad> {
     use rayon::prelude::*;
 
-    crate::index_pool::index_pool().install(|| {
-        paths
-            .par_iter()
-            .map(|path| load_package_via_cache(path.as_ref(), cache))
-            .collect()
-    })
+    // Fully qualified: the closure is typed before its argument is known, so
+    // `path.as_ref()` does not resolve inside it.
+    let work = |path| load_package_via_cache(AsRef::<Path>::as_ref(path), cache);
+    match crate::index_pool::index_pool() {
+        Some(pool) => pool.install(|| paths.par_iter().map(work).collect()),
+        None => paths.iter().map(work).collect(),
+    }
 }
 
 pub(super) fn prewarm_source_index(path: &Path) {
@@ -187,22 +188,28 @@ impl SymbolIndex {
         self.by_extends.clear();
         self.by_package.clear();
         self.all.clear();
+        self.by_address.clear();
         self.next_id.store(0, std::sync::atomic::Ordering::Relaxed);
         self.app_paths.clear();
         self.source_path_cache.clear();
-        self.composed_cache.clear();
+        self.clear_composed();
 
         let arcs: Vec<Arc<SymbolEntry>> = entries
             .into_iter()
             .map(|(_, entry)| self.add_arc(entry.arc, entry.package_key))
             .collect();
         self.update_sorted_names_after_add(&arcs, false);
+        // A view composed between the clear above and the inserts lacks them.
+        self.clear_composed();
         for (key, value) in app_paths {
             self.app_paths.insert(key, value);
         }
         for (key, value) in source_paths {
             self.source_path_cache.insert(key, value);
         }
+        // Replacing the index replaces the packages.
+        self.package_mutation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.note_mutation();
     }
 
@@ -221,24 +228,23 @@ impl SymbolIndex {
         // so duplicate versions of one package could interleave and leave both
         // copies indexed. Keeping the expensive ZIP/JSON work parallel while
         // applying results in input order is deterministic and idempotent.
-        let parsed: Vec<_> = crate::index_pool::index_pool().install(|| {
-            paths
-                .par_iter()
-                .map(|path| {
-                    let path = path.as_ref();
-                    match app_reader::read_app_file(path) {
-                        Ok(pkg) => {
-                            prewarm_source_index(path);
-                            Ok((path.to_path_buf(), pkg))
-                        }
-                        Err(error) => Err(PackageLoadFailure {
-                            path: path.to_path_buf(),
-                            message: error.to_string(),
-                        }),
-                    }
-                })
-                .collect()
-        });
+        let work = |path| {
+            let path = AsRef::<Path>::as_ref(path);
+            match app_reader::read_app_file(path) {
+                Ok(pkg) => {
+                    prewarm_source_index(path);
+                    Ok((path.to_path_buf(), pkg))
+                }
+                Err(error) => Err(PackageLoadFailure {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                }),
+            }
+        };
+        let parsed: Vec<_> = match crate::index_pool::index_pool() {
+            Some(pool) => pool.install(|| paths.par_iter().map(work).collect()),
+            None => paths.iter().map(work).collect(),
+        };
         let parsed = newest_per_identity(complete_package_batch(parsed)?, |(_, pkg)| pkg);
 
         let mut results = Vec::with_capacity(parsed.len());

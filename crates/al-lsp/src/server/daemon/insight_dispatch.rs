@@ -57,7 +57,21 @@ pub(super) fn dispatch_trace(
     // body actually raises instead of fabricating hops from its object's
     // unrelated publishers.
     let steps = al_insight::search::trace_event(&graph, _cg_guard.as_ref(), event_name, max_depth);
-    serialized_response(id, &steps, "trace")
+    let response = serialized_response(id, &steps, "trace");
+    if trace_was_cut(&steps) {
+        // The marker is the last row, so a page of the first rows would not
+        // show it.
+        return super::projection::mark_incomplete("trace", params, response);
+    }
+    response
+}
+
+/// `trace_event` ends a trace that reached `MAX_CHAIN_NODES` with a step
+/// whose `edge_type` is `truncated`.
+fn trace_was_cut(steps: &[al_insight::search::TraceStep]) -> bool {
+    steps
+        .last()
+        .is_some_and(|step| step.edge_type == "truncated")
 }
 
 pub(super) fn dispatch_entrypoints(workspace: &Workspace, id: u64) -> Response {
@@ -837,8 +851,9 @@ mod tests {
     /// `trace` waits for the dependency AL source index, which takes about a
     /// minute on Base Application and only starts when a query first needs it.
     /// Once that index exists the traversal itself is bounded by the event's
-    /// own subscriber fan-out, not by the graph size, which is what this
-    /// asserts: a graph with a thousand unrelated events costs the same as one
+    /// own subscriber fan-out, not by the graph size. The first `trace` on a
+    /// graph resolves the edges of every workspace object once; a repeat
+    /// reads no object, on a graph of a thousand unrelated events as on one
     /// with a handful.
     #[test]
     fn trace_cost_follows_the_event_not_the_graph_size() {
@@ -857,33 +872,29 @@ mod tests {
                     ),
                 );
             }
-            // Pay the graph build before timing the query. The guard is
-            // dropped at the end of this statement, which is what lets the
-            // workspace be returned.
-            drop(ws.get_or_build_call_graph().expect("graph builds"));
             ws
         }
+        fn objects_walked(ws: &Workspace) -> usize {
+            let (_, graph) = ws.get_or_build_call_graph().expect("graph builds");
+            graph.as_ref().map_or(0, |graph| graph.objects_walked())
+        }
 
-        let small = workspace_with_events(4);
-        let large = workspace_with_events(1_000);
         let params = serde_json::json!({ "event": "OnTargetEvent" });
-
-        let time = |ws: &Workspace| {
-            let start = std::time::Instant::now();
-            let response = dispatch_trace(ws, 60, &params);
-            assert!(response.error.is_none(), "{:?}", response.error);
-            start.elapsed()
-        };
-        let small_elapsed = time(&small);
-        let large_elapsed = time(&large);
-
-        // Generous headroom: the point is that the cost does not scale with
-        // the 250x larger graph, not a precise ratio on a shared runner.
-        assert!(
-            large_elapsed < small_elapsed + std::time::Duration::from_millis(250),
-            "trace on a 1000-event graph took {large_elapsed:?} against {small_elapsed:?} on a \
-             4-event graph; a per-call whole-graph walk would show up here"
-        );
+        for unrelated in [4, 1_000] {
+            let ws = workspace_with_events(unrelated);
+            let mut walked = Vec::new();
+            for _ in 0..3 {
+                let response = dispatch_trace(&ws, 60, &params);
+                assert!(response.error.is_none(), "{:?}", response.error);
+                walked.push(objects_walked(&ws));
+            }
+            assert_eq!(
+                walked,
+                vec![unrelated + 1; 3],
+                "objects read by the first and the repeat traces on a graph of {} objects",
+                unrelated + 1
+            );
+        }
     }
 
     /// A cold call-graph build is 86 s on a project with Base Application
@@ -1379,5 +1390,32 @@ mod tests {
         let ws = Workspace::new();
         let resp = dispatch_suggest_event(&ws, 19, &serde_json::json!({ "unrelated": true }));
         assert_invalid_params(&resp);
+    }
+}
+
+#[cfg(test)]
+mod trace_cut_tests {
+    use al_insight::search::TraceStep;
+
+    fn step(edge_type: &str) -> TraceStep {
+        TraceStep {
+            depth: 0,
+            edge_type: edge_type.to_string(),
+            node_type: String::new(),
+            name: String::new(),
+            object: String::new(),
+        }
+    }
+
+    /// A4 codex-31 follow-up: only a trace that ends with the budget marker
+    /// counts as cut, so only that one is marked `complete: false`.
+    #[test]
+    fn a_trace_is_cut_only_when_it_ends_with_the_marker() {
+        assert!(super::trace_was_cut(&[step("origin"), step("truncated")]));
+        assert!(!super::trace_was_cut(&[
+            step("origin"),
+            step("subscribes_to")
+        ]));
+        assert!(!super::trace_was_cut(&[]));
     }
 }

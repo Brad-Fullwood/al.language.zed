@@ -701,39 +701,65 @@ pub fn native_dap_object_source(
             al_dap::dap::native_dap::kind_to_object_type(&info.kind) == object_type
                 && info.id == Some(i64::from(object_id))
         })?;
-    let line_shift = debugger_line_shift(file_index, &path, &info);
-    Some(al_dap::dap::native_dap::ResolvedSource { path, line_shift })
+    let (line_shift, header_rows) = debugger_unit(file_index, &path, &info);
+    Some(al_dap::dap::native_dap::ResolvedSource {
+        path,
+        line_shift,
+        header_rows,
+    })
 }
 
 /// BC's line for a file line differs by this much for `info`, an object of
-/// `path`: see [`al_dap::dap::bc_debug::object_line_shift`]. The file is read
-/// from disk, which is the text BC compiled. An unreadable file or a file
-/// with one object has shift 0.
+/// `path`: see [`al_dap::dap::bc_debug::object_line_shift`]. The text is the
+/// one the index holds, so the object rows and the header lines come from the
+/// same text. The disk is read only for a file the index does not hold. An
+/// unreadable file or a file with one object has shift 0.
 pub fn debugger_line_shift(
     file_index: &al_source::file_index::FileIndex,
     path: &Path,
     info: &al_source::file_index::CachedObjectInfo,
 ) -> i64 {
+    debugger_unit(file_index, path, info).0
+}
+
+/// The line shift of [`debugger_line_shift`] and the header rows of the
+/// object's compilation unit, see [`al_dap::dap::bc_debug::object_header_rows`].
+fn debugger_unit(
+    file_index: &al_source::file_index::FileIndex,
+    path: &Path,
+    info: &al_source::file_index::CachedObjectInfo,
+) -> (i64, usize) {
     let infos = file_index.object_infos_in(path);
     if infos.len() < 2 {
-        return 0;
+        return (0, 0);
     }
     let Some(index) = infos
         .iter()
         .position(|candidate| candidate.range.start_byte == info.range.start_byte)
     else {
-        return 0;
+        return (0, 0);
     };
-    let source = std::fs::read_to_string(path).unwrap_or_default();
-    shift_for(&source, &infos, index)
+    let source = file_index
+        .get_content(path)
+        .or_else(|| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let rows = object_rows(&infos);
+    (
+        al_dap::dap::bc_debug::object_line_shift(&source, &rows, index),
+        al_dap::dap::bc_debug::object_header_rows(&source, &rows, index),
+    )
 }
 
-fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
-    let rows: Vec<(usize, usize)> = infos
+fn object_rows(infos: &[al_source::file_index::CachedObjectInfo]) -> Vec<(usize, usize)> {
+    infos
         .iter()
         .map(|info| (info.range.start_point.row, info.range.end_point.row))
-        .collect();
-    al_dap::dap::bc_debug::object_line_shift(source, &rows, index)
+        .collect()
+}
+
+#[cfg(test)]
+fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
+    al_dap::dap::bc_debug::object_line_shift(source, &object_rows(infos), index)
 }
 
 /// The object a breakpoint on 1-based `line` of `path` belongs to.
@@ -777,6 +803,35 @@ pub fn native_dap_object_at_line(
             line_shift,
         },
     )
+}
+
+/// The access token the editor's debug adapter uses for `tenant`: a token from the
+/// environment or the request, checked against `tenant`, else a cached or new sign-in.
+pub async fn editor_debug_token(
+    auth_root: &std::path::Path,
+    tenant: &str,
+) -> Result<String, String> {
+    match al_bc::http_auth::access_token_for_tenant(Some(tenant)).map_err(|e| e.to_string())? {
+        Some(token) => Ok(token),
+        None => {
+            let client = reqwest::Client::new();
+            let settings = al_symbols::oauth::AuthSettings::for_project_root(auth_root, tenant)
+                .map_err(|e| format!("Invalid entraIdAuthentication: {e}"))?;
+            al_symbols::oauth::acquire_token_with_settings(
+                &client,
+                tenant,
+                &settings,
+                al_symbols::oauth::SignInMode::Auto,
+                |msg| {
+                    // stderr, so the device code shows in the editor's
+                    // adapter log (stdout carries the DAP stream).
+                    al_symbols::oauth::announce(msg);
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -826,6 +881,29 @@ mod tests {
         assert_eq!(shift_for(source, &infos, 0), 0);
         // File row 8 is row 4 of the codeunit's own unit.
         assert_eq!(8 + shift_for(source, &infos, 1), 4);
+    }
+
+    #[test]
+    fn line_shift_uses_the_text_the_index_holds() {
+        // The index parsed a file with a `namespace` line. The disk copy was
+        // saved later without it, so its row 0 is the first codeunit.
+        let indexed_text =
+            "namespace X;\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let disk_text = "codeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Two.al");
+        std::fs::write(&path, disk_text).unwrap();
+        let file_index = al_source::file_index::FileIndex::new();
+        file_index.add_file(path.clone(), indexed_text.to_string());
+        let info = file_index.object_infos_in(&path)[1].clone();
+        let from_index =
+            al_dap::dap::bc_debug::object_line_shift(indexed_text, &[(1, 3), (5, 8)], 1);
+        assert_eq!(from_index, 1 - 4);
+        assert_ne!(
+            from_index,
+            al_dap::dap::bc_debug::object_line_shift(disk_text, &[(1, 3), (5, 8)], 1)
+        );
+        assert_eq!(debugger_line_shift(&file_index, &path, &info), from_index);
     }
 
     #[test]
@@ -1596,5 +1674,23 @@ mod tests {
                 "{authentication}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn editor_debug_token_refuses_a_request_token_for_another_tenant() {
+        let tenant_a = "11111111-2222-4333-8444-555555555555";
+        let tenant_b = "99999999-8888-4777-8666-555555555555";
+        let token = al_bc::http_auth::test_jwt(&serde_json::json!({ "tid": tenant_b }));
+        let dir = tempfile::tempdir().unwrap();
+        let result = al_bc::http_auth::scope(
+            al_bc::http_auth::Credentials {
+                access_token: Some(token),
+                basic: None,
+            },
+            super::editor_debug_token(dir.path(), tenant_a),
+        )
+        .await;
+        let err = result.expect_err("a token for another tenant is refused");
+        assert!(err.contains(tenant_a) && err.contains(tenant_b), "{err}");
     }
 }

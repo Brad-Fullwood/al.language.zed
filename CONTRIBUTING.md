@@ -15,9 +15,9 @@ requires the `tree-sitter` CLI and an installed Microsoft AL extension.
 
 `make build` builds the debug workspace the tests use. `make install` builds
 `al-lsp` and `al-explorer` with the `editor` cargo profile (release
-optimisation without LTO, output in `target/editor`), the WASM extension and
-the bridges, and copies the binaries where Zed runs them. `make install-lsp`
-rebuilds and copies only `al-lsp`. Test processes get a private data, state
+optimisation without LTO, output in `target/editor`) and the WASM extension,
+and copies the binaries where Zed runs them. `make install-lsp` rebuilds and
+copies `al-lsp` and `al-explorer`. Test processes get a private data, state
 and runtime directory from `al-test-harness` (`src/test_env.rs`), so a test run
 does not write to the log, state or sockets of the editor's `al-lsp`.
 
@@ -96,7 +96,8 @@ of `make live-bc-contracts`.
 order so the superproject never references an unavailable commit:
 
 1. Commit and test changes inside `tree-sitter-al`.
-2. Push the grammar commit and verify it is reachable from its remote.
+2. Merge the grammar commit into the grammar repository's `dev` (fast forward or merge
+   commit) and push it. The release preflight fails when the pinned commit is not on `dev`.
 3. Update the superproject gitlink and `[grammars.al].rev` in `extension.toml`.
 4. Run `make language` and the release-hygiene checks.
 5. Commit and push the superproject.

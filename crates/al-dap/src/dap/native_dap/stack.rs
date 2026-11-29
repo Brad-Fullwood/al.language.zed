@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::dap::bc_debug::position::{
-    debugger_column_to_client, debugger_line_to_client, ClientBase,
+    debugger_column_to_client, server_line_to_client, ClientBase,
 };
 use crate::dap::Result;
 
@@ -136,9 +136,9 @@ where
             let mut val = serde_json::json!({
                 "id": i as i64,
                 "name": name,
-                "line": debugger_line_to_client(number(from, "Line").unwrap_or(0), lines_one) - shift,
+                "line": server_line_to_client(number(from, "Line").unwrap_or(0), lines_one, shift),
                 "column": debugger_column_to_client(number(from, "Column").unwrap_or(0), columns_one),
-                "endLine": debugger_line_to_client(number(to, "Line").unwrap_or(0), lines_one) - shift,
+                "endLine": server_line_to_client(number(to, "Line").unwrap_or(0), lines_one, shift),
                 "endColumn": debugger_column_to_client(number(to, "Column").unwrap_or(0), columns_one),
             });
             if let Some(src) = source {
@@ -163,6 +163,7 @@ mod tests {
         ResolvedSource {
             path: PathBuf::from(path),
             line_shift,
+            header_rows: 0,
         }
     }
 

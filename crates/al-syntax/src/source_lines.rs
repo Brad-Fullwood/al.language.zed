@@ -1,17 +1,32 @@
 //! Line lookup over a source buffer: a scanning helper for one-off reads and a
 //! precomputed table for repeated ones.
 
+#[cfg(test)]
+thread_local! {
+    static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes the scanning helpers of this module walked on this thread. Tests only.
+#[cfg(test)]
+pub(crate) fn scanned_bytes() -> usize {
+    SCANNED_BYTES.with(std::cell::Cell::get)
+}
+
 /// Return the text of a single source line by zero-based `row` index.
 ///
 /// Returns an empty string if `row` is out of range or the bytes are not valid UTF-8.
 /// Uses `splitn` to avoid scanning past the requested line. Callers that read
 /// many lines of the same file should build a [`SourceLines`] instead.
 pub fn get_source_line(source: &[u8], row: usize) -> &str {
-    source
-        .splitn(row + 2, |&b| b == b'\n')
-        .nth(row)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .unwrap_or("")
+    let line = source.splitn(row + 2, |&b| b == b'\n').nth(row);
+    #[cfg(test)]
+    SCANNED_BYTES.with(|scanned| {
+        let end = line.map_or(source.len(), |bytes| {
+            bytes.as_ptr() as usize - source.as_ptr() as usize + bytes.len()
+        });
+        scanned.set(scanned.get() + end);
+    });
+    line.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
 }
 
 /// A source buffer with its line starts precomputed, so looking a line up by
@@ -29,6 +44,8 @@ pub struct SourceLines<'a> {
 impl<'a> SourceLines<'a> {
     #[must_use]
     pub fn new(source: &'a [u8]) -> Self {
+        #[cfg(test)]
+        SCANNED_BYTES.with(|scanned| scanned.set(scanned.get() + source.len()));
         let starts = std::iter::once(0)
             .chain(
                 source

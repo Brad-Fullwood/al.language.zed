@@ -732,9 +732,10 @@ fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
     let mut objects = Vec::new();
     for entry in workspace.file_index.object_infos.iter() {
         let path = entry.key();
-        let Some((text, tree)) = workspace.file_index.get_cached_parse(path) else {
+        let Some(parsed) = workspace.file_index.cached_parse_entry(path) else {
             continue;
         };
+        let (text, tree) = (parsed.0.as_str(), &parsed.1);
         let source = text.as_bytes();
         for info in entry.value() {
             let Ok(kind) = info.kind.parse::<ObjectKind>() else {
@@ -744,7 +745,7 @@ fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
                 Ok(id) => i64::from(id),
                 Err(_) => continue,
             };
-            let node = object_node_at(&tree, info.range.start_byte);
+            let node = object_node_at(tree, info.range.start_byte);
             let extends = node.and_then(|node| al_syntax::object_extends_target(node, source));
             let members = node
                 .map(|node| member_numbers(node, source, kind))

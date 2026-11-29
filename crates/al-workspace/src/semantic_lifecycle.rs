@@ -126,6 +126,18 @@ pub async fn ensure_builtins_loaded(workspace: &Workspace) -> Result<(), Workspa
 
 pub const MAX_RESTARTS: u32 = 3;
 
+/// Whether a new bridge value can cure `error`. The runtime is loaded once per
+/// process, so a new value calls the same runtime: a call that passed its
+/// limit keeps running in it, and a restart after a timeout would only count
+/// as a success and hide a runtime that never answers. A poisoned host lock or
+/// a host that failed to start belongs to one value and a new one replaces it.
+pub fn restart_can_help(error: &al_semantic::SemanticError) -> bool {
+    matches!(
+        error,
+        al_semantic::SemanticError::Poisoned | al_semantic::SemanticError::HostInit(_)
+    )
+}
+
 /// Shared CLR init logic: spawn_blocking SemanticBridge::new, re-acquire the write
 /// lock, triple-check, and insert. Returns the bridge on success.
 ///
@@ -141,6 +153,12 @@ async fn init_bridge_inner(
     let ca_path = toolchain.code_analysis.clone();
     let version = toolchain.version.clone();
 
+    #[cfg(test)]
+    let bridge_result = match workspace.bridge_factory.get() {
+        Some(factory) => Ok(factory()),
+        None => tokio::task::spawn_blocking(move || SemanticBridge::new(&ca_path, &version)).await,
+    };
+    #[cfg(not(test))]
     let bridge_result =
         tokio::task::spawn_blocking(move || SemanticBridge::new(&ca_path, &version)).await;
 
@@ -292,16 +310,15 @@ async fn restart_bridge_inner(
         }
     }
 
-    // Capture the old bridge's timeout cooldown stamp BEFORE dropping it. A
-    // hung CLR call from the old bridge may still be in flight on a
-    // spawn_blocking thread (which keeps the old host's Arc<Mutex> alive); the
-    // new bridge starts with last_timeout_secs = 0 and would otherwise let its
-    // first call bypass the cooldown gate. We carry the stamp forward so the
-    // cooldown contract survives the restart.
-    let prior_timeout_secs;
+    // The timeout stamp and the call gate are shared by every bridge value of
+    // the process, so the new value sees a call the old one left running.
     {
         let old = workspace.semantic.write().await.take();
-        prior_timeout_secs = old.as_ref().map(|b| b.last_timeout_secs()).unwrap_or(0);
+        // Restarts count toward the limit until a value answers a call, so a
+        // host that fails on every call trips the limit.
+        if old.as_ref().is_some_and(SemanticBridge::answered) {
+            workspace.bridge_restart_count.store(0, Ordering::Relaxed);
+        }
         // `drop()` is explicit (over `let _ =`) because the taken
         // `Option<SemanticBridge>`'s Drop chain runs the CLR teardown via
         // `DotNetHost::_context: HostfxrContext` — the value MUST be dropped
@@ -349,21 +366,10 @@ async fn restart_bridge_inner(
 
     match init_bridge_inner(workspace, toolchain).await {
         Ok(()) => {
-            if prior_timeout_secs != 0 {
-                if let Some(bridge) = workspace.semantic.read().await.as_ref() {
-                    bridge.seed_last_timeout_secs(prior_timeout_secs);
-                }
-            }
-            tracing::info!(attempt = count, "Semantic bridge restarted successfully");
-            // A successful restart proves the bridge can start cleanly again;
-            // reset the counter so future, well-spaced crashes don't gradually
-            // exhaust the 3-restart cap over a long-running daemon session.
-            //
-            // Thrash protection is preserved: if the freshly restarted bridge
-            // crashes on its very next request, `restart_bridge` will run again
-            // and fetch_add back to 1. Three *consecutive* failed restarts
-            // (each ending in a crash before reset) still trip the cap.
-            workspace.bridge_restart_count.store(0, Ordering::Relaxed);
+            tracing::info!(attempt = count, "Semantic bridge restarted");
+            // The count is reset when this value answers a call (above, at
+            // the next restart), not here: a value that starts and then fails
+            // every call would otherwise restart for ever.
             workspace
                 .semantic_init_failure_reported
                 .store(false, Ordering::Relaxed);
@@ -844,5 +850,127 @@ mod tests {
         let cache = ws.semantic_cache.read().unwrap();
         assert_eq!(cache.version(), "1.0.0");
         assert!(cache.is_empty());
+    }
+
+    mod restart_limit {
+        use super::*;
+        use al_project::errors::AlError;
+        use al_semantic::{BridgeHost, SemanticError};
+
+        /// A host that fails every call, as one whose lock was poisoned.
+        struct FailingHost;
+
+        impl BridgeHost for FailingHost {
+            fn call(
+                &mut self,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> Result<serde_json::Value, SemanticError> {
+                Err(SemanticError::Poisoned)
+            }
+        }
+
+        /// A host that answers every call.
+        struct AnsweringHost;
+
+        impl BridgeHost for AnsweringHost {
+            fn call(
+                &mut self,
+                _method: &str,
+                _params: serde_json::Value,
+            ) -> Result<serde_json::Value, SemanticError> {
+                Ok(serde_json::json!({"status": "ok", "initialized": true}))
+            }
+        }
+
+        async fn workspace_with(answers: bool) -> Workspace {
+            let ws = Workspace::new();
+            *ws.toolchain.write().await = Some(al_project::toolchain::AlToolchain {
+                alc: "/dev/null".into(),
+                aldoc: None,
+                code_analysis: "/dev/null".into(),
+                analyzers: al_project::toolchain::AnalyzerPaths {
+                    code_cop: "/dev/null".into(),
+                    app_source_cop: "/dev/null".into(),
+                    ui_cop: "/dev/null".into(),
+                    per_tenant_cop: "/dev/null".into(),
+                    common: "/dev/null".into(),
+                    custom: vec![],
+                },
+                dotnet_root: "/dev/null".into(),
+                version: "99.0.0".to_string(),
+            });
+            let _ = ws.bridge_factory.set(Box::new(move || {
+                let host: Box<dyn BridgeHost> = if answers {
+                    Box::new(AnsweringHost)
+                } else {
+                    Box::new(FailingHost)
+                };
+                Ok(SemanticBridge::with_host(
+                    host,
+                    "99.0.0",
+                    std::sync::Arc::default(),
+                ))
+            }));
+            drop(
+                get_or_init_bridge(&ws)
+                    .await
+                    .expect("the fake bridge starts"),
+            );
+            ws
+        }
+
+        /// One call on the installed bridge, then a restart for its
+        /// generation, as the semantic passes do after a failed call.
+        async fn call_then_restart(ws: &Workspace) -> Result<(), AlError> {
+            let generation = {
+                let guard = ws.semantic.read().await;
+                let bridge = guard.as_ref().expect("a bridge is installed");
+                let _ = bridge.ping().await;
+                bridge.generation()
+            };
+            restart_bridge_if_current(ws, generation).await
+        }
+
+        /// Each restart used to reset the count once the new value started,
+        /// so a host that fails every call restarted for ever.
+        #[tokio::test]
+        async fn restarts_with_no_answered_call_trip_the_limit() {
+            let ws = workspace_with(false).await;
+            for attempt in 1..=MAX_RESTARTS {
+                call_then_restart(&ws)
+                    .await
+                    .unwrap_or_else(|e| panic!("restart {attempt}: {e}"));
+            }
+            let err = call_then_restart(&ws).await.unwrap_err();
+            assert!(
+                matches!(err, AlError::BridgeRestartLimitExceeded { .. }),
+                "{err}"
+            );
+        }
+
+        /// A value that answered a call resets the count, so restarts far
+        /// apart do not use up the limit.
+        #[tokio::test]
+        async fn an_answered_call_resets_the_restart_count() {
+            let ws = workspace_with(true).await;
+            for attempt in 1..=MAX_RESTARTS + 2 {
+                call_then_restart(&ws)
+                    .await
+                    .unwrap_or_else(|e| panic!("restart {attempt}: {e}"));
+            }
+            assert_eq!(ws.bridge_restart_count.load(Ordering::Relaxed), 1);
+        }
+
+        /// A timeout leaves the call running in the runtime, which a new
+        /// bridge value calls too, so it does not restart.
+        #[test]
+        fn a_timeout_does_not_restart_the_bridge() {
+            assert!(!restart_can_help(&SemanticError::Timeout(
+                std::time::Duration::from_secs(30)
+            )));
+            assert!(restart_can_help(&SemanticError::Poisoned));
+            assert!(restart_can_help(&SemanticError::HostInit(String::new())));
+        }
     }
 }

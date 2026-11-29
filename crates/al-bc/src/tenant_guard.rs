@@ -267,6 +267,11 @@ pub const TEST_DEMO_TENANT: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
 #[cfg(any(test, feature = "test-support"))]
 pub const TEST_UNSIGNED_TENANT: &str = "0d1f5c7e-3b2a-4c6d-9e8f-1a2b3c4d5e6f";
 
+/// A made up customer tenant in the test registry, for tests of the purpose
+/// rule. No machine has a sign-in for it.
+#[cfg(any(test, feature = "test-support"))]
+pub const TEST_CUSTOMER_TENANT: &str = "7c2e9a41-5b3d-4f6e-8a1c-2d3e4f5a6b7c";
+
 /// Write a throwaway registry with the CDX demo tenant, point the guard at it
 /// and return the CDX GUID. Safe to call from every test, it runs once.
 #[cfg(any(test, feature = "test-support"))]
@@ -277,7 +282,7 @@ pub fn install_test_registry() -> &'static str {
             std::env::temp_dir().join(format!("al-bc-test-tenants-{}.json", std::process::id()));
         let body =
             format!(
-            r#"{{"tenants":{{"{TEST_DEMO_TENANT}":{{"name":"CDX","kind":"demo"}},"{TEST_UNSIGNED_TENANT}":{{"name":"Unsigned","kind":"demo"}}}}}}"#
+            r#"{{"tenants":{{"{TEST_DEMO_TENANT}":{{"name":"CDX","kind":"demo"}},"{TEST_UNSIGNED_TENANT}":{{"name":"Unsigned","kind":"demo"}},"{TEST_CUSTOMER_TENANT}":{{"name":"Test customer","kind":"customer"}}}}}}"#
         );
         std::fs::write(&path, body).expect("write the test registry");
         path
@@ -313,8 +318,9 @@ fn announce_once(info: &TenantInfo) {
 /// The guard every cloud connection calls before its first request.
 ///
 /// Inside [`scope_declaration`] (a CLI or MCP request) the typed tenant must be
-/// present and equal `config_tenant`. Outside it (the editor) `config_tenant`
-/// alone is used and `config_purpose` stands in for `--purpose`.
+/// present and equal `config_tenant`, and only the typed purpose counts for a
+/// customer tenant. Outside it (the editor) `config_tenant` alone is used and
+/// `config_purpose` stands in for `--purpose`.
 pub fn guard_cloud_connection(
     config_tenant: Option<&str>,
     config_purpose: Option<&str>,
@@ -323,11 +329,53 @@ pub fn guard_cloud_connection(
     let info = match DECLARED.try_with(Clone::clone) {
         Ok(declared) => require(
             declared.tenant.as_deref(),
-            declared.purpose.as_deref().or(config_purpose),
+            declared.purpose.as_deref(),
             config_tenant,
             &registry,
         )?,
         Err(_) => require_from_config(config_tenant, config_purpose, &registry)?,
+    };
+    announce_once(&info);
+    Ok(info)
+}
+
+/// The purpose typed with the current CLI or MCP request, inside
+/// [`scope_declaration`]. `None` outside a scope or when none was typed.
+#[must_use]
+pub fn declared_purpose() -> Option<String> {
+    DECLARED
+        .try_with(|declared| declared.purpose.clone())
+        .ok()
+        .flatten()
+        .map(|purpose| purpose.trim().to_string())
+        .filter(|purpose| !purpose.is_empty())
+}
+
+/// The guard for a request that reaches a session started earlier. The tenant
+/// is checked as [`guard_cloud_connection`] checks it, so a CLI or MCP request
+/// must still type the session's tenant. For a customer tenant the purpose
+/// typed with this request counts when given, else `kept_purpose`, the
+/// purpose that passed the guard when the session started.
+pub fn guard_kept_connection(
+    config_tenant: Option<&str>,
+    kept_purpose: Option<&str>,
+) -> Result<TenantInfo, TenantRefused> {
+    let registry = current_registry()?;
+    let info = match DECLARED.try_with(Clone::clone) {
+        Ok(declared) => {
+            let typed = declared
+                .purpose
+                .as_deref()
+                .map(str::trim)
+                .filter(|purpose| !purpose.is_empty());
+            require(
+                declared.tenant.as_deref(),
+                typed.or(kept_purpose),
+                config_tenant,
+                &registry,
+            )?
+        }
+        Err(_) => require_from_config(config_tenant, kept_purpose, &registry)?,
     };
     announce_once(&info);
     Ok(info)
@@ -369,10 +417,10 @@ pub fn missing_tenant_message(what: &str) -> String {
 mod tests {
     use super::*;
 
-    const DMS: &str = "5c823c3b-d5c9-4853-b74c-d59b81265f78";
+    const CUSTOMER: &str = "7f3e2a10-5b4c-4d8e-9a61-0c2d3e4f5a6b";
     const CDX: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
 
-    /// The incident shape: DMS is a customer tenant. These tests make no
+    /// The incident shape: CUSTOMER is a customer tenant. These tests make no
     /// network call, they stop at the guard.
     fn registry() -> (tempfile::TempDir, Registry) {
         let dir = tempfile::tempdir().unwrap();
@@ -382,7 +430,7 @@ mod tests {
             format!(
                 r#"{{"tenants":{{
                 "{CDX}":{{"name":"CDX","kind":"demo"}},
-                "{DMS}":{{"name":"DMS","kind":"customer"}}}}}}"#
+                "{CUSTOMER}":{{"name":"Contoso","kind":"customer"}}}}}}"#
             ),
         )
         .unwrap();
@@ -393,7 +441,7 @@ mod tests {
     #[test]
     fn config_names_dms_and_no_tenant_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(None, None, Some(DMS), &registry).unwrap_err();
+        let error = require(None, None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("--tenant"), "{error}");
         assert!(error.0.starts_with(REFUSAL_PREFIX), "{error}");
     }
@@ -401,26 +449,32 @@ mod tests {
     #[test]
     fn cdx_tenant_with_dms_config_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(Some(CDX), None, Some(DMS), &registry).unwrap_err();
+        let error = require(Some(CDX), None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("does not match"), "{error}");
     }
 
     #[test]
-    fn dms_without_purpose_is_refused() {
+    fn customer_without_purpose_is_refused() {
         let (_dir, registry) = registry();
-        let error = require(Some(DMS), None, Some(DMS), &registry).unwrap_err();
+        let error = require(Some(CUSTOMER), None, Some(CUSTOMER), &registry).unwrap_err();
         assert!(error.0.contains("customer tenant"), "{error}");
-        assert!(require(Some(DMS), Some("  "), Some(DMS), &registry).is_err());
+        assert!(require(Some(CUSTOMER), Some("  "), Some(CUSTOMER), &registry).is_err());
     }
 
     #[test]
-    fn dms_with_purpose_passes_and_banner_names_it() {
+    fn customer_with_purpose_passes_and_banner_names_it() {
         let (_dir, registry) = registry();
-        let info = require(Some(DMS), Some("ticket 123"), Some(DMS), &registry).unwrap();
-        assert_eq!(info.name, "DMS");
+        let info = require(
+            Some(CUSTOMER),
+            Some("ticket 123"),
+            Some(CUSTOMER),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(info.name, "Contoso");
         assert_eq!(
             info.banner(),
-            format!("tenant DMS ({DMS}) customer, purpose: ticket 123")
+            format!("tenant Contoso ({CUSTOMER}) customer, purpose: ticket 123")
         );
     }
 
@@ -465,8 +519,8 @@ mod tests {
     #[test]
     fn editor_mode_needs_the_configuration_purpose_for_a_customer() {
         let (_dir, registry) = registry();
-        assert!(require_from_config(Some(DMS), None, &registry).is_err());
-        let info = require_from_config(Some(DMS), Some("ticket 123"), &registry).unwrap();
+        assert!(require_from_config(Some(CUSTOMER), None, &registry).is_err());
+        let info = require_from_config(Some(CUSTOMER), Some("ticket 123"), &registry).unwrap();
         assert_eq!(info.kind, "customer");
         assert!(require_from_config(Some(CDX), None, &registry).is_ok());
     }
@@ -512,6 +566,22 @@ mod tests {
         };
         let ok = scope_declaration(typed, async { guard_cloud_connection(Some(CDX), None) }).await;
         assert!(ok.is_ok());
+        // CLI mode, customer tenant: the configuration's tenantPurpose does
+        // not stand in for --purpose (codex-r2-08).
+        let customer = |purpose: Option<&str>| Declaration {
+            tenant: Some(CUSTOMER.to_string()),
+            purpose: purpose.map(str::to_string),
+        };
+        let untyped = scope_declaration(customer(None), async {
+            guard_cloud_connection(Some(CUSTOMER), Some("ticket 1"))
+        })
+        .await;
+        assert!(untyped.unwrap_err().0.contains("customer tenant"));
+        let typed = scope_declaration(customer(Some("ticket 1")), async {
+            guard_cloud_connection(Some(CUSTOMER), None)
+        })
+        .await;
+        assert!(typed.is_ok());
         std::mem::forget(dir);
     }
 }

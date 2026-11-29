@@ -228,6 +228,41 @@ mod document_close_generation_tests {
             .find_by_object_name("Transient")
             .is_none());
     }
+
+    /// A package source file under the virtual file cache is on disk, and a
+    /// close does not read it into the workspace file index.
+    #[tokio::test]
+    async fn close_of_a_package_source_file_does_not_index_it() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let package_dir = al_symbols::virtual_file::cache_dir()
+            .join(format!("close-test-{}", std::process::id()));
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let path = package_dir.join("Customer.Table.al");
+        let text = r#"table 18 "Package Customer" { }"#;
+        std::fs::write(&path, text).unwrap();
+        let uri = Url::from_file_path(&path).unwrap();
+        server
+            .workspace
+            .documents
+            .open(uri.clone(), text.to_string())
+            .unwrap();
+
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri },
+            })
+            .await;
+        let indexed = server.workspace.file_index.get_content(&path);
+        std::fs::remove_dir_all(&package_dir).unwrap();
+
+        assert!(indexed.is_none());
+        assert!(server
+            .workspace
+            .file_index
+            .find_by_object_name("Package Customer")
+            .is_none());
+    }
 }
 
 mod runnables_tests {
@@ -672,7 +707,7 @@ mod trust_gate_tests {
     async fn no_root_uri_denies_every_privileged_setting() {
         let mut config = privileged_config();
 
-        let advisory = gate_repository_settings(None, &mut config);
+        let advisory = gate_repository_settings(None, &mut config, &Default::default());
 
         assert_eq!(
             config.code_analyzers,
@@ -714,7 +749,7 @@ mod trust_gate_tests {
             code_analyzers: vec!["${CodeCop}".to_string(), "./tools/Payload.dll".to_string()],
             ..Default::default()
         };
-        gate_repository_settings(Some(&root), &mut config);
+        gate_repository_settings(Some(&root), &mut config, &server.trust_cache);
         *server.workspace.config.write().await = config;
 
         al_project::trust::revoke_project(&project.path().canonicalize().unwrap()).unwrap();
@@ -763,7 +798,7 @@ mod trust_gate_tests {
         let root = Url::from_file_path(project.path()).unwrap();
         *server.root_uri.write().await = Some(root.clone());
         let mut config = al_project::config::AlConfig::default();
-        gate_repository_settings(Some(&root), &mut config);
+        gate_repository_settings(Some(&root), &mut config, &server.trust_cache);
         *server.workspace.config.write().await = config;
 
         // The handler installs under the generation write guard, so a reader
@@ -806,7 +841,7 @@ mod trust_gate_tests {
         let mut config = privileged_config();
         let root = Url::parse("untitled:workspace").expect("valid uri");
 
-        let advisory = gate_repository_settings(Some(&root), &mut config);
+        let advisory = gate_repository_settings(Some(&root), &mut config, &Default::default());
 
         assert_eq!(config.code_analyzers, vec!["${CodeCop}".to_string()]);
         assert!(advisory.is_some_and(|text| text.contains("no local project directory")));
@@ -1392,11 +1427,11 @@ mod code_lens_command_wiring_tests {
     }
 
     #[tokio::test]
-    async fn run_test_without_server_reports_no_server() {
+    async fn run_test_without_a_project_reports_failed() {
         let (service, _uri) = build_server();
         let server = service.inner();
-        // No project / launch config loaded → routing must report `noServer`
-        // (not a silent no-op) and never attempt a BC round-trip.
+        // With no project loaded the lens run reports `failed` with its
+        // target and makes no Business Central call.
         let params = ExecuteCommandParams {
             command: "al.runTest".to_string(),
             arguments: vec![serde_json::json!({
@@ -1410,7 +1445,7 @@ mod code_lens_command_wiring_tests {
             .await
             .expect("ok")
             .expect("runTest returns a value");
-        assert_eq!(result["status"], serde_json::json!("noServer"));
+        assert_eq!(result["status"], serde_json::json!("failed"), "{result}");
         assert_eq!(
             result["target"]["methodName"],
             serde_json::json!("TestAlpha")
@@ -1804,6 +1839,10 @@ mod project_diagnostics_close_tests {
             if pass.is_finished() {
                 break;
             }
+            // A close changes the document and sends its clear while it
+            // holds `diagnostic_publication`, so a report this pass checked
+            // before the close reaches the client before the clear.
+            let publication = server.workspace.diagnostic_publication.lock().await;
             if is_open {
                 assert!(server.workspace.documents.close(&uri));
                 match saved {
@@ -1822,6 +1861,7 @@ mod project_diagnostics_close_tests {
                 version += 1;
                 open(version);
             }
+            drop(publication);
             is_open = !is_open;
         }
         drop(writer);
@@ -1847,9 +1887,10 @@ mod project_diagnostics_close_tests {
     /// pass that reported a cross-file diagnostic on it which another file's
     /// edit has since removed. The test hands the generation write guard over
     /// one acquisition at a time, as the close tests do, and each write
-    /// replaces the document's text: clean, broken, clean, and so on. So every
-    /// staging attempt reads it clean and every publish step runs with it
-    /// broken. A write that breaks it also sends the document's own publish,
+    /// replaces the document's text: clean, broken, clean, and so on. It holds
+    /// `diagnostic_publication` through each write and releases it after, so
+    /// every staging attempt reads it clean and every publish step runs with
+    /// it broken. A write that breaks it also sends the document's own publish,
     /// as the debounced per document task does in project scope. Whatever
     /// the pass sends between two writes must agree with the text the first
     /// of them left.
@@ -1888,6 +1929,8 @@ mod project_diagnostics_close_tests {
 
         let lock = &server.workspace.generation_lock;
         let mut writer = lock.write().await;
+        let publication_lock = &server.workspace.diagnostic_publication;
+        let mut publication = publication_lock.lock().await;
         let pass = tokio::spawn({
             let workspace = Arc::clone(&server.workspace);
             let client = server.client.clone();
@@ -1946,7 +1989,12 @@ mod project_diagnostics_close_tests {
             } else {
                 edit(SAVED, version);
             }
+            // The pass publishes now, with the text this write left.
+            drop(publication);
+            settle().await;
+            publication = publication_lock.lock().await;
         }
+        drop(publication);
         drop(writer);
 
         assert!(
@@ -2507,5 +2555,187 @@ mod project_file_refresh_tests {
             .await
             .expect("the command runs");
         assert_eq!(base_application(server).await.as_deref(), Some("26.0.0.0"));
+    }
+}
+
+mod trust_cache_tests {
+    use super::*;
+    use crate::server::trust_cache::TrustWork;
+
+    /// A project whose settings set a probing path with one file in it.
+    fn project_with_probing_path() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".vscode")).unwrap();
+        std::fs::create_dir_all(project.path().join("probe")).unwrap();
+        std::fs::write(project.path().join("probe/Helper.dll"), b"helper").unwrap();
+        std::fs::write(
+            project.path().join(".vscode/settings.json"),
+            r#"{"al.assemblyProbingPaths": ["./probe"]}"#,
+        )
+        .unwrap();
+        project
+    }
+
+    fn toolchain_analyzers(dir: &std::path::Path) -> al_project::toolchain::AnalyzerPaths {
+        al_project::toolchain::AnalyzerPaths {
+            code_cop: dir.join("Microsoft.Dynamics.Nav.CodeCop.dll"),
+            app_source_cop: dir.join("Microsoft.Dynamics.Nav.AppSourceCop.dll"),
+            ui_cop: dir.join("Microsoft.Dynamics.Nav.UICop.dll"),
+            per_tenant_cop: dir.join("Microsoft.Dynamics.Nav.PerTenantExtensionCop.dll"),
+            common: dir.join("Microsoft.Dynamics.Nav.Analyzers.Common.dll"),
+            custom: Vec::new(),
+        }
+    }
+
+    /// What one semantic pass does before the bridge call: the trust check
+    /// and the analyzer search for a custom analyzer.
+    async fn pass(
+        server: &AlServer,
+        root: &std::path::Path,
+    ) -> std::result::Result<Vec<String>, String> {
+        server.refresh_trust().await;
+        server
+            .resolve_analyzers(
+                vec!["LinterCop".to_string()],
+                root.to_path_buf(),
+                vec![root.join("probe")],
+                toolchain_analyzers(root),
+            )
+            .await
+    }
+
+    async fn server_for(project: &std::path::Path) -> LspService<AlLsp> {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let root = Url::from_file_path(project).unwrap();
+        *service.inner().root_uri.write().await = Some(root);
+        service
+    }
+
+    fn with_config_home<T>(scratch: &std::path::Path, body: impl FnOnce() -> T) -> T {
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", scratch);
+        let result = body();
+        match previous {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        result
+    }
+
+    /// Two passes with no file change walk the probing tree once and read the
+    /// repository once. Before the cache each pass did both.
+    #[test]
+    #[serial_test::serial]
+    fn two_passes_with_no_change_read_the_repository_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = project_with_probing_path();
+        let work = with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let service = server_for(project.path()).await;
+                let server = service.inner();
+                let first = pass(server, project.path()).await;
+                let second = pass(server, project.path()).await;
+                assert_eq!(first, second);
+                server.trust_cache.work()
+            })
+        });
+        assert_eq!(
+            work,
+            TrustWork {
+                probing_walks: 2,
+                analyzer_searches: 1,
+                repository_reads: 1,
+            },
+            "the first pass gates (one walk for the check, one for the gate), the second reuses both"
+        );
+    }
+
+    /// A settings file edited between two passes is seen by the second pass,
+    /// with no watched file event: its stamp is part of the check that runs
+    /// on every pass.
+    #[test]
+    #[serial_test::serial]
+    fn a_changed_settings_file_is_seen_on_the_next_pass() {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = project_with_probing_path();
+        let work = with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let service = server_for(project.path()).await;
+                let server = service.inner();
+                pass(server, project.path()).await.ok();
+                let before = server.trust_cache.work();
+                std::fs::write(
+                    project.path().join(".vscode/settings.json"),
+                    r#"{"al.assemblyProbingPaths": ["./probe", "./other"]}"#,
+                )
+                .unwrap();
+                pass(server, project.path()).await.ok();
+                (before, server.trust_cache.work())
+            })
+        });
+        let (before, after) = work;
+        assert_eq!(
+            after.analyzer_searches,
+            before.analyzer_searches + 1,
+            "the second pass did not search again after the settings change"
+        );
+        assert_eq!(after.repository_reads, before.repository_reads + 1);
+    }
+
+    /// A watched file event clears the cache, so the next pass walks the
+    /// probing tree and searches again.
+    #[test]
+    #[serial_test::serial]
+    fn a_watched_file_event_clears_the_trust_cache() {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = project_with_probing_path();
+        let (before, after) = with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let service = server_for(project.path()).await;
+                let server = service.inner();
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+                pass(server, project.path()).await.ok();
+                let before = server.trust_cache.work();
+                service
+                    .inner()
+                    .did_change_watched_files(DidChangeWatchedFilesParams {
+                        changes: vec![FileEvent {
+                            uri: Url::from_file_path(project.path().join("probe/Helper.dll"))
+                                .unwrap(),
+                            typ: FileChangeType::CHANGED,
+                        }],
+                    })
+                    .await;
+                pass(server, project.path()).await.ok();
+                (before, server.trust_cache.work())
+            })
+        });
+        assert_eq!(after.probing_walks, before.probing_walks + 1);
+        assert_eq!(after.analyzer_searches, before.analyzer_searches + 1);
+    }
+
+    /// Each server keeps the fingerprint its own configuration was gated at.
+    #[test]
+    #[serial_test::serial]
+    fn two_servers_keep_their_own_gated_fingerprint() {
+        let scratch = tempfile::tempdir().unwrap();
+        let first_project = project_with_probing_path();
+        let second_project = project_with_probing_path();
+        let (before, after) = with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let first = server_for(first_project.path()).await;
+                let second = server_for(second_project.path()).await;
+                first.inner().refresh_trust().await;
+                let before = first.inner().trust_cache.work();
+                // With one fingerprint per process, the second server's gate
+                // made the first one read its gate again here.
+                second.inner().refresh_trust().await;
+                first.inner().refresh_trust().await;
+                (before, first.inner().trust_cache.work())
+            })
+        });
+        assert_eq!(before, after, "the first server read its gate again");
     }
 }

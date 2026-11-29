@@ -7,7 +7,8 @@
 //! This module does **not** wire into the interpreter's `Value::Record(handle)`
 //! semantics — the handle mapping is the interpreter's responsibility.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 use crate::interpreter::value::{Decimal, Value};
@@ -56,8 +57,6 @@ pub enum RecordError {
     DuplicateKey,
     #[error("primary key field {0} has no value in current row")]
     MissingKeyField(FieldNo),
-    #[error("no current row (use FindFirst/FindSet before Next)")]
-    NoCurrentRow,
     #[error("end of set reached")]
     EndOfSet,
     #[error("filter parse error for field {0}: {1}")]
@@ -68,8 +67,13 @@ pub enum RecordError {
     FlowArithmeticOverflow(&'static str),
     #[error("field {0} is part of the primary key; ModifyAll cannot change it")]
     PrimaryKeyModifyAll(FieldNo),
-    #[error("invalid FIND direction '{0}' (expected '-' or '+')")]
-    InvalidFindDirection(char),
+    /// The text Business Central 29 gives for `Find('')` and other invalid strings.
+    #[error(
+        "There is an invalid character in the Find expression '{0}'.  In Find expressions, you \
+         can use =, >, and < in combinations, where each sign can only appear once, or you can \
+         use - or +."
+    )]
+    InvalidFindDirection(String),
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +141,7 @@ fn zero_like(bound: &Value) -> Option<Value> {
         Value::Text(_) => Value::Text(String::new()),
         Value::Code(_) => Value::Code(String::new()),
         Value::Date(_) => Value::Date(0),
-        Value::Time(_) => Value::Time(0),
+        Value::Time(_) | Value::UndefinedTime => Value::UndefinedTime,
         Value::DateTime(_) => Value::DateTime(0),
         Value::Duration(_) => Value::Duration(0),
         Value::Char(_) => Value::Char('\0'),
@@ -176,13 +180,36 @@ impl SortKey {
     /// The sort key normalises each cell exactly as the primary-key index does. A BC
     /// `Code` cell is caseless, so `'a'` must sort next to `'A'` rather than after every
     /// upper-case value, and an `Integer` cell must sort among `Decimal` cells by value
-    /// rather than ahead of them all on `Value`'s variant tag.
-    fn key_of(&self, row: &Row) -> Vec<Value> {
+    /// rather than ahead of them all on `Value`'s variant tag. A cell the row never
+    /// assigned sorts as the field's typed default, as BC stores it (checks-A5.md
+    /// round 3, C1).
+    fn key_of(&self, row: &Row, defaults: &HashMap<FieldNo, Value>) -> Vec<Value> {
         self.fields
             .iter()
-            .map(|f| row.get(f).map(normalize_key_value).unwrap_or(Value::Empty))
+            .map(|f| {
+                cell_or_default(row, defaults, *f)
+                    .map(normalize_key_value)
+                    .unwrap_or(Value::Empty)
+            })
             .collect()
     }
+}
+
+thread_local! {
+    /// Counts the row writes of every table on this thread. A FlowField filter
+    /// can read other tables, so `Next` compares this count, not a per-table
+    /// one. A run keeps its tables on the one interpreter thread.
+    static ROW_WRITES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of row writes made on this thread so far.
+fn row_writes() -> u64 {
+    ROW_WRITES.with(Cell::get)
+}
+
+/// Count one row write. Every change to `MockRecord::rows` calls this.
+fn note_row_write() {
+    ROW_WRITES.with(|count| count.set(count.get() + 1));
 }
 
 /// Per-record-variable state over a shared physical table: the row buffer,
@@ -203,11 +230,31 @@ pub struct RecordView {
     /// Filtered, sorted keys ready for iteration (built by FindFirst/FindSet).
     iter_set: Vec<PrimaryKey>,
     iter_pos: Option<usize>,
+    /// The [`row_writes`] count when `iter_set` was built. `Next` walks the
+    /// snapshot only while no row of any table has been written since.
+    iter_writes: u64,
+    /// FlowFields calculated on this view by `CalcFields`. A FlowField outside
+    /// this set reads as its type default (zero), as in BC before a calculation.
+    calculated: BTreeSet<FieldNo>,
+    /// The value of each filtered FlowField for every stored row, which the
+    /// filters test in place of the stored cell. `None` when no filter is on a
+    /// FlowField.
+    flow_filter_values: Option<FlowFilterValues>,
 }
 
 impl RecordView {
-    /// Copy another view's row buffer and `xRec` snapshot into this view,
-    /// leaving filters, sort key and cursor untouched.
+    /// Record that `CalcFields` has calculated `field` on this view.
+    pub fn mark_calculated(&mut self, field: FieldNo) {
+        self.calculated.insert(field);
+    }
+
+    /// Whether `CalcFields` has calculated `field` since the buffer was last loaded.
+    pub fn is_calculated(&self, field: FieldNo) -> bool {
+        self.calculated.contains(&field)
+    }
+
+    /// Copy another view's row buffer, `xRec` snapshot and calculated FlowFields
+    /// into this view, leaving filters, sort key and cursor untouched.
     ///
     /// This is the by-value record parameter rule: BC hands the callee a
     /// *copy* of the caller's buffer (so unsaved field assignments made before
@@ -216,6 +263,29 @@ impl RecordView {
     pub fn copy_buffers_from(&mut self, other: &RecordView) {
         self.current = other.current.clone();
         self.x_rec = other.x_rec.clone();
+        self.calculated = other.calculated.clone();
+    }
+
+    /// The fields of this view's filters, in field number order.
+    pub fn filtered_fields(&self) -> impl Iterator<Item = FieldNo> + '_ {
+        self.filters.keys().copied()
+    }
+
+    /// Set the values the filters on the FlowFields `fields` test: for each
+    /// stored row key, the value of each field calculated for that row.
+    /// Business Central filters a FlowField on the value calculated per row,
+    /// on normal and temporary records alike (checks-A5.md round 3, C2).
+    pub fn set_flow_filter_values(
+        &mut self,
+        fields: BTreeSet<FieldNo>,
+        by_key: BTreeMap<PrimaryKey, Row>,
+    ) {
+        self.flow_filter_values = Some(FlowFilterValues { fields, by_key });
+    }
+
+    /// Drop the values of [`Self::set_flow_filter_values`].
+    pub fn clear_flow_filter_values(&mut self) {
+        self.flow_filter_values = None;
     }
 
     /// Drop the iteration set and position, as `DeleteAll` does.
@@ -280,14 +350,29 @@ fn sum_cells<'a>(cells: impl Iterator<Item = &'a Value>) -> Result<Value, Record
     })
 }
 
-fn row_matches_filters(filters: &BTreeMap<FieldNo, FieldFilter>, row: &Row) -> bool {
-    for (&field, filter) in filters {
-        let value = row.get(&field).unwrap_or(&Value::Empty);
-        if !filter.matches(value) {
+/// Whether the stored row `key` passes the filters of `view`. A filter on a
+/// FlowField reads the value calculated for that row (see
+/// [`RecordView::set_flow_filter_values`]), not the stored cell.
+fn row_matches_filters(view: &RecordView, key: &PrimaryKey, row: &Row) -> bool {
+    for (&field, filter) in &view.filters {
+        let value = match &view.flow_filter_values {
+            Some(flow) if flow.fields.contains(&field) => {
+                flow.by_key.get(key).and_then(|values| values.get(&field))
+            }
+            _ => row.get(&field),
+        };
+        if !filter.matches(value.unwrap_or(&Value::Empty)) {
             return false;
         }
     }
     true
+}
+
+/// The FlowField values a view's filters test, calculated per stored row.
+#[derive(Debug, Clone, Default)]
+struct FlowFilterValues {
+    fields: BTreeSet<FieldNo>,
+    by_key: BTreeMap<PrimaryKey, Row>,
 }
 
 /// An in-memory BC record table.
@@ -310,6 +395,9 @@ pub struct MockRecord {
     /// field that was never assigned, notably the primary key of a row
     /// inserted straight after `Init`.
     field_defaults: HashMap<FieldNo, Value>,
+    /// Field number → the field's evaluated `InitValue`. `init_in` writes
+    /// these over the type defaults, except on primary-key fields.
+    field_init_values: HashMap<FieldNo, Value>,
     /// Built-in view backing the plain (view-less) API.
     view: RecordView,
 }
@@ -328,6 +416,7 @@ impl MockRecord {
             primary_key_fields: primary_key_fields.clone(),
             rows: BTreeMap::new(),
             field_defaults: HashMap::new(),
+            field_init_values: HashMap::new(),
             view: RecordView {
                 sort_key,
                 ..RecordView::default()
@@ -335,10 +424,29 @@ impl MockRecord {
         }
     }
 
+    /// Replace this table's rows with a copy of the rows in `saved`. `asserterror`
+    /// uses it to undo the writes its statement made.
+    pub fn restore_rows_from(&mut self, saved: &MockRecord) {
+        note_row_write();
+        self.rows.clone_from(&saved.rows);
+    }
+
+    /// Remove every row from this table.
+    pub fn clear_rows(&mut self) {
+        note_row_write();
+        self.rows.clear();
+    }
+
     /// Attach the table's per-field zero values, recovered from the workspace
     /// table definition.
     pub fn with_field_defaults(mut self, field_defaults: HashMap<FieldNo, Value>) -> Self {
         self.field_defaults = field_defaults;
+        self
+    }
+
+    /// Attach the evaluated `InitValue` of each field that declares one.
+    pub fn with_field_init_values(mut self, field_init_values: HashMap<FieldNo, Value>) -> Self {
+        self.field_init_values = field_init_values;
         self
     }
 
@@ -410,7 +518,13 @@ impl MockRecord {
             .collect();
         view.current.clear();
         view.x_rec.clear();
+        view.calculated.clear();
         view.iter_pos = None;
+        for (f, v) in &self.field_init_values {
+            if !self.primary_key_fields.contains(f) {
+                view.current.insert(*f, v.clone());
+            }
+        }
         for (f, v) in preserved {
             view.current.insert(f, v);
         }
@@ -441,15 +555,21 @@ impl MockRecord {
             if let Some(row) = self.rows.get(&normalize_key(&key)) {
                 view.current = row.clone();
                 view.x_rec = row.clone();
+                view.calculated.clear();
             }
         }
     }
 
+    /// `GET`: load the row with primary key `key`. The cursor of an earlier
+    /// Find is dropped, so the next `Next` steps from this row (checks-A5.md
+    /// round 3, C3b).
     pub fn get_in(&self, view: &mut RecordView, key: PrimaryKey) -> Result<(), RecordError> {
         let key = normalize_key(&key);
         let row = self.rows.get(&key).ok_or(RecordError::NotFound)?;
         view.current = row.clone();
         view.x_rec = row.clone();
+        view.calculated.clear();
+        view.clear_cursor();
         Ok(())
     }
 
@@ -457,7 +577,19 @@ impl MockRecord {
         self.with_default_view(|table, view| table.get_in(view, key))
     }
 
-    /// `INSERT` — insert the current buffer as a new row.
+    /// The full key for a `Get` given `values` for the leading key fields.
+    /// Each trailing key field left out takes its declared default, as BC
+    /// fills it, so the lookup still needs an exact match. Returns the first
+    /// left-out field that has no declared default as the error.
+    pub fn key_with_defaults(&self, mut values: Vec<Value>) -> Result<PrimaryKey, FieldNo> {
+        for &field in self.primary_key_fields.get(values.len()..).unwrap_or(&[]) {
+            let default = self.field_defaults.get(&field).ok_or(field)?;
+            values.push(default.clone());
+        }
+        Ok(values)
+    }
+
+    /// `INSERT`, insert the current buffer as a new row.
     ///
     /// The local store cannot execute table triggers. A caller that explicitly
     /// requests trigger execution must be routed to live Business Central.
@@ -473,6 +605,7 @@ impl MockRecord {
         if self.rows.contains_key(&key) {
             return Err(RecordError::DuplicateKey);
         }
+        note_row_write();
         self.rows.insert(key, view.current.clone());
         // BC behaviour: after Insert, xRec mirrors the inserted row (Rec).
         view.x_rec = view.current.clone();
@@ -496,6 +629,7 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         let old_row = self.rows.get_mut(&key).ok_or(RecordError::NotFound)?;
+        note_row_write();
         view.x_rec = old_row.clone();
         *old_row = view.current.clone();
         Ok(())
@@ -516,12 +650,10 @@ impl MockRecord {
         }
         let key = self.current_primary_key(view)?;
         self.rows.remove(&key).ok_or(RecordError::NotFound)?;
-        // Keep `iter_pos` intact: BC's canonical delete loop
-        // `if FindSet then repeat Delete until Next() = 0` relies on `Next`
-        // advancing from the current position to the next surviving key. The
-        // deleted key stays in `iter_set` (a snapshot) and is simply stepped
-        // over; clearing `iter_pos` here made the next `Next()` error with
-        // "no current row" and abort the loop after a single delete.
+        note_row_write();
+        // Keep the buffer: in `if FindSet then repeat Delete until Next() = 0`
+        // the buffer still holds the deleted row's key, so `next_in` steps
+        // from that key's place to the next stored row.
         Ok(())
     }
 
@@ -538,13 +670,9 @@ impl MockRecord {
     /// **Cross-view iteration asymmetry (deliberate).** Unlike
     /// [`Self::delete_in`], which preserves `iter_pos` so BC's canonical
     /// `if FindSet then repeat Delete until Next() = 0` loop keeps stepping,
-    /// `DeleteAll` clears *this* view's `iter_set`/`iter_pos` — the whole set
-    /// is gone, so there is nothing left to step through. Other views'
-    /// snapshots are **not** touched: a concurrently iterating record variable
-    /// keeps its `iter_set` and will step over the deleted keys the same way
-    /// it steps over rows removed by `delete_in`. Reaching into every view to
-    /// prune their snapshots would be both expensive and wrong — BC's own
-    /// cursors are likewise snapshots taken at `FindSet` time.
+    /// `DeleteAll` clears *this* view's `iter_set`/`iter_pos`, as the whole set
+    /// is gone. Another record variable iterating the table steps from its
+    /// buffer over the rows still stored, as after `delete_in`.
     pub fn delete_all_in(
         &mut self,
         view: &mut RecordView,
@@ -556,9 +684,10 @@ impl MockRecord {
         let doomed: Vec<PrimaryKey> = self
             .rows
             .iter()
-            .filter(|(_, row)| row_matches_filters(&view.filters, row))
+            .filter(|(key, row)| row_matches_filters(view, key, row))
             .map(|(key, _)| key.clone())
             .collect();
+        note_row_write();
         for key in &doomed {
             self.rows.remove(key);
         }
@@ -637,6 +766,7 @@ impl MockRecord {
         if new_key != *old_key && self.rows.contains_key(&new_key) {
             return Err(RecordError::DuplicateKey);
         }
+        note_row_write();
         if let Some(old_row) = self.rows.remove(old_key) {
             view.x_rec = old_row;
         }
@@ -715,6 +845,7 @@ impl MockRecord {
 
     fn build_iter_set(&self, view: &mut RecordView) {
         view.iter_set = self.matching_keys_in(view);
+        view.iter_writes = row_writes();
     }
 
     /// The keys of the rows the view's filters select, in the order of its
@@ -724,7 +855,7 @@ impl MockRecord {
             .rows
             .iter()
             .filter_map(|(key, row)| {
-                if row_matches_filters(&view.filters, row) {
+                if row_matches_filters(view, key, row) {
                     Some(key.clone())
                 } else {
                     None
@@ -736,7 +867,9 @@ impl MockRecord {
         keys.sort_by(|a, b| {
             let row_a = self.rows.get(a).unwrap();
             let row_b = self.rows.get(b).unwrap();
-            sort_key.key_of(row_a).cmp(&sort_key.key_of(row_b))
+            sort_key
+                .key_of(row_a, &self.field_defaults)
+                .cmp(&sort_key.key_of(row_b, &self.field_defaults))
         });
         // Ties on the current key fall back to primary-key order, which
         // descending order reverses too.
@@ -751,6 +884,7 @@ impl MockRecord {
         let row = self.rows.get(&key).ok_or(RecordError::NotFound)?;
         view.current = row.clone();
         view.x_rec = row.clone();
+        view.calculated.clear();
         view.iter_pos = Some(pos);
         Ok(())
     }
@@ -797,42 +931,157 @@ impl MockRecord {
         self.with_default_view(|table, view| table.find_set_in(view))
     }
 
-    /// `FIND('-')` / `FIND('+')` — position at first (−) or last (+) record.
-    pub fn find_in(&self, view: &mut RecordView, direction: char) -> Result<bool, RecordError> {
-        match direction {
-            '-' => self.find_first_in(view),
-            '+' => self.find_last_in(view),
-            _ => Err(RecordError::InvalidFindDirection(direction)),
+    /// `FIND(which)`. `-` and `+` stand alone and act as FindFirst and FindLast.
+    /// Otherwise `which` holds each of `=`, `>` and `<` at most once, and the
+    /// characters are tried in the order written until one finds a record:
+    /// `=` the row with the buffer's primary key, `>` the next row and `<` the
+    /// previous row in the view's order, measured from the buffer's position.
+    /// The buffer row does not need to exist or pass the filters. A miss leaves
+    /// the buffer as it was. Checked against Business Central 29 on 2026-11-28.
+    pub fn find_in(&self, view: &mut RecordView, which: &str) -> Result<bool, RecordError> {
+        match which {
+            "-" => return self.find_first_in(view),
+            "+" => return self.find_last_in(view),
+            _ => {}
+        }
+        let mut seen = BTreeSet::new();
+        let valid = !which.is_empty()
+            && which
+                .chars()
+                .all(|c| matches!(c, '=' | '<' | '>') && seen.insert(c));
+        if !valid {
+            return Err(RecordError::InvalidFindDirection(which.to_string()));
+        }
+        self.build_iter_set(view);
+        let buffer_key = self.current_primary_key(view)?;
+        for c in which.chars() {
+            let order = |key: &PrimaryKey| self.order_against_buffer(view, &buffer_key, key);
+            let found = match c {
+                '=' => view.iter_set.iter().position(|key| *key == buffer_key),
+                '>' => view
+                    .iter_set
+                    .iter()
+                    .position(|key| order(key) == std::cmp::Ordering::Greater),
+                _ => view
+                    .iter_set
+                    .iter()
+                    .rposition(|key| order(key) == std::cmp::Ordering::Less),
+            };
+            if let Some(pos) = found {
+                self.load_row_at(view, pos)?;
+                return Ok(true);
+            }
+        }
+        view.iter_pos = None;
+        Ok(false)
+    }
+
+    /// Where the stored row `key` stands against the buffer of `view`, whose
+    /// primary key is `buffer_key`, in the view's order.
+    fn order_against_buffer(
+        &self,
+        view: &RecordView,
+        buffer_key: &PrimaryKey,
+        key: &PrimaryKey,
+    ) -> std::cmp::Ordering {
+        let row = self.rows.get(key).expect("iter_set holds stored keys");
+        let ordering = (view.sort_key.key_of(row, &self.field_defaults), key).cmp(&(
+            view.sort_key.key_of(&view.current, &self.field_defaults),
+            buffer_key,
+        ));
+        if view.sort_key.descending {
+            ordering.reverse()
+        } else {
+            ordering
         }
     }
 
-    pub fn find(&mut self, direction: char) -> Result<bool, RecordError> {
-        self.with_default_view(|table, view| table.find_in(view, direction))
+    pub fn find(&mut self, which: &str) -> Result<bool, RecordError> {
+        self.with_default_view(|table, view| table.find_in(view, which))
     }
 
-    /// `NEXT` — advance to the next (or previous) record.
+    /// The primary key the buffer holds, with unassigned fields read as their
+    /// type default.
+    fn buffer_key(&self, view: &RecordView) -> PrimaryKey {
+        self.primary_key_fields
+            .iter()
+            .map(|&f| {
+                cell_or_default(&view.current, &self.field_defaults, f)
+                    .map(normalize_key_value)
+                    .unwrap_or(Value::Empty)
+            })
+            .collect()
+    }
+
+    /// Whether `Next` can walk the snapshot the last Find or Next built: the
+    /// buffer is still the row it loaded and no row was written since. The
+    /// FlowField filter values then need no refresh before the step.
+    pub fn next_walks_snapshot(&self, view: &RecordView) -> bool {
+        view.iter_writes == row_writes() && self.on_cursor(view, &self.buffer_key(view))
+    }
+
+    fn on_cursor(&self, view: &RecordView, buffer_key: &PrimaryKey) -> bool {
+        view.iter_pos
+            .is_some_and(|pos| view.iter_set.get(pos) == Some(buffer_key))
+    }
+
+    /// `NEXT(steps)`: move `steps` rows forward (or back for a negative count)
+    /// in the view's order and return the number of rows actually moved.
     ///
-    /// `steps` is typically 1 (forward) or -1 (backward), matching BC's
-    /// `NEXT(steps)` signature.  Returns `Ok(steps_actually_moved)`.
+    /// BC moves as far as it can toward the target, so a `Next(N)` that
+    /// overshoots the end stops at the last row and reports the partial move.
+    /// A move of 0 leaves the buffer as it was.
+    ///
+    /// Next steps from the buffer's place in the view's current
+    /// key over the rows the filters select now, so a row another variable
+    /// moves out of the filters is skipped and a row inserted after the
+    /// current place is visited (checks-A5.md round 4, D4). After a Modify of
+    /// a key field the step starts from the row's new place (D5). After a
+    /// `Get`, or any other change of the buffer's key, the buffer row may lie
+    /// outside the filters (round 3, C3, C3b), and a row deleted since is
+    /// stepped over (C4). While nothing was written since the last Find or
+    /// Next, that step walks the snapshot it built, which gives the same rows.
     pub fn next_in(&self, view: &mut RecordView, steps: i32) -> Result<i32, RecordError> {
-        let current_pos = view.iter_pos.ok_or(RecordError::NoCurrentRow)?;
-        if steps == 0 || view.iter_set.is_empty() {
+        if steps == 0 {
             return Ok(0);
         }
-        // BC moves as far as possible toward the target and returns the number
-        // of steps ACTUALLY taken, rather than staying put and returning 0 on
-        // overshoot. `until Next() = 0` loops behave the same either way,
-        // but a batch `Next(N)` that overshoots the end now advances to the
-        // boundary and reports the partial move.
-        let last = view.iter_set.len() as i64 - 1;
-        let target = current_pos as i64 + steps as i64;
-        let clamped = target.clamp(0, last);
-        let actual = clamped - current_pos as i64;
-        if actual == 0 {
+        let buffer_key = self.buffer_key(view);
+        let forward = steps > 0;
+        let wanted = steps.unsigned_abs() as usize;
+        let on_cursor = view.iter_writes == row_writes() && self.on_cursor(view, &buffer_key);
+
+        // The positions in `iter_set` Next may land on, nearest first.
+        let candidates: Vec<usize> = if on_cursor {
+            let pos = view.iter_pos.expect("on_cursor checked iter_pos");
+            if forward {
+                (pos + 1..view.iter_set.len()).take(wanted).collect()
+            } else {
+                (0..pos).rev().take(wanted).collect()
+            }
+        } else {
+            self.build_iter_set(view);
+            view.iter_pos = None;
+            let order =
+                |i: &usize| self.order_against_buffer(view, &buffer_key, &view.iter_set[*i]);
+            if forward {
+                (0..view.iter_set.len())
+                    .filter(|i| order(i) == std::cmp::Ordering::Greater)
+                    .take(wanted)
+                    .collect()
+            } else {
+                (0..view.iter_set.len())
+                    .rev()
+                    .filter(|i| order(i) == std::cmp::Ordering::Less)
+                    .take(wanted)
+                    .collect()
+            }
+        };
+        let Some(&target) = candidates.last() else {
             return Ok(0);
-        }
-        self.load_row_at(view, clamped as usize)?;
-        Ok(actual as i32)
+        };
+        self.load_row_at(view, target)?;
+        let moved = i32::try_from(candidates.len()).expect("at most |steps| candidates");
+        Ok(if forward { moved } else { -moved })
     }
 
     pub fn next(&mut self, steps: i32) -> Result<i32, RecordError> {
@@ -842,8 +1091,8 @@ impl MockRecord {
     /// `ISEMPTY` — `true` if no rows match the view's filters.
     pub fn is_empty_in(&self, view: &RecordView) -> bool {
         self.rows
-            .values()
-            .all(|row| !row_matches_filters(&view.filters, row))
+            .iter()
+            .all(|(key, row)| !row_matches_filters(view, key, row))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -853,8 +1102,8 @@ impl MockRecord {
     /// `COUNT` — number of rows matching the view's filters.
     pub fn count_in(&self, view: &RecordView) -> usize {
         self.rows
-            .values()
-            .filter(|row| row_matches_filters(&view.filters, row))
+            .iter()
+            .filter(|(key, row)| row_matches_filters(view, key, row))
             .count()
     }
 
@@ -878,9 +1127,10 @@ impl MockRecord {
         if self.primary_key_fields().contains(&field) {
             return Err(RecordError::PrimaryKeyModifyAll(field));
         }
+        note_row_write();
         let mut changed = 0;
-        for row in self.rows.values_mut() {
-            if row_matches_filters(&view.filters, row) {
+        for (key, row) in self.rows.iter_mut() {
+            if row_matches_filters(view, key, row) {
                 row.insert(field, value.clone());
                 changed += 1;
             }
@@ -912,6 +1162,7 @@ impl MockRecord {
             .filter(|(_, row)| normalize_key_value(row.get(&field).unwrap_or(&default)) == old)
             .map(|(key, _)| key.clone())
             .collect();
+        note_row_write();
         if !self.primary_key_fields.contains(&field) {
             for key in &matching {
                 if let Some(row) = self.rows.get_mut(key) {
@@ -945,6 +1196,11 @@ impl MockRecord {
     }
 
     /// The primary key of a stored row, missing cells taken as defaults.
+    /// Every stored row with its primary key, in primary key order.
+    pub fn stored_rows(&self) -> impl Iterator<Item = (&PrimaryKey, &Row)> {
+        self.rows.iter()
+    }
+
     fn key_of_row(&self, row: &Row) -> Result<PrimaryKey, RecordError> {
         self.primary_key_fields
             .iter()
@@ -963,9 +1219,9 @@ impl MockRecord {
     pub fn calc_sum_in(&self, view: &RecordView, field: FieldNo) -> Result<Value, RecordError> {
         let total = sum_cells(
             self.rows
-                .values()
-                .filter(|row| row_matches_filters(&view.filters, row))
-                .filter_map(|row| row.get(&field)),
+                .iter()
+                .filter(|(key, row)| row_matches_filters(view, key, row))
+                .filter_map(|(_, row)| row.get(&field)),
         )?;
         let declared_decimal = matches!(self.field_defaults.get(&field), Some(Value::Decimal(_)));
         Ok(match total {
@@ -1002,12 +1258,16 @@ impl MockRecord {
         target: Option<FieldNo>,
         agg: FlowAgg,
     ) -> Result<Value, RecordError> {
+        let defaults = &self.field_defaults;
         let matching: Vec<&Row> = self
             .rows
             .values()
             .filter(|row| {
                 conditions.iter().all(|(field, filt)| {
-                    flow_filter_matches(filt, row.get(field).unwrap_or(&Value::Empty))
+                    flow_filter_matches(
+                        filt,
+                        cell_or_default(row, defaults, *field).unwrap_or(&Value::Empty),
+                    )
                 })
             })
             .collect();
@@ -1016,7 +1276,7 @@ impl MockRecord {
         let target_cells = || {
             matching
                 .iter()
-                .filter_map(|row| target.and_then(|t| row.get(&t)))
+                .filter_map(|row| target.and_then(|t| cell_or_default(row, defaults, t)))
         };
 
         match agg {
@@ -1075,6 +1335,16 @@ impl MockRecord {
             FlowAgg::Lookup => Ok(target_cells().next().cloned().unwrap_or(Value::Empty)),
         }
     }
+}
+
+/// A row's cell for `field`, or the field's declared zero when the row never
+/// assigned it. `Init` keeps only the key, so most rows lack most cells.
+fn cell_or_default<'a>(
+    row: &'a Row,
+    defaults: &'a HashMap<FieldNo, Value>,
+    field: FieldNo,
+) -> Option<&'a Value> {
+    row.get(&field).or_else(|| defaults.get(&field))
 }
 
 /// Numeric view of a value for FlowField aggregation (`Integer`/`Decimal`).
@@ -1475,10 +1745,9 @@ mod tests {
     }
 
     #[test]
-    fn test_next_without_findset_error() {
+    fn next_without_a_find_on_an_empty_table_moves_nothing() {
         let mut rec = make_table();
-        let err = rec.next(1).unwrap_err();
-        assert_eq!(err, RecordError::NoCurrentRow);
+        assert_eq!(rec.next(1).unwrap(), 0);
     }
 
     #[test]
@@ -1555,11 +1824,180 @@ mod tests {
         for i in [10i64, 20, 30] {
             insert_row(&mut rec, i, "x");
         }
-        assert!(rec.find('-').unwrap());
+        assert!(rec.find("-").unwrap());
         assert_eq!(rec.field_get(1), Some(&Value::Integer(10)));
 
-        assert!(rec.find('+').unwrap());
+        assert!(rec.find("+").unwrap());
         assert_eq!(rec.field_get(1), Some(&Value::Integer(30)));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Setup {
+        Asc,
+        Desc,
+        Filter,
+        GapAsc,
+        GapDesc,
+        Empty,
+    }
+
+    /// Each row is a case from the Business Central 29 run on the CDX demo
+    /// tenant on 2026-11-28 (review-loop round-02/checks-A5.md, "D2: Find"):
+    /// setup, buffer key, Find string, then the return value and the key in the
+    /// buffer afterwards, or `None` for a runtime error. Rows 1, 2 and 3 exist,
+    /// except after `GapAsc`/`GapDesc` (rows 1 and 3) and `Empty` (no rows).
+    /// `Find()` rows use `=`, which the interpreter passes for no argument.
+    #[test]
+    fn find_follows_business_central_for_every_checked_case() {
+        type Case = (Setup, i64, &'static str, Option<(bool, i64)>);
+        let cases: &[Case] = &[
+            (Setup::Asc, 2, "=", Some((true, 2))),
+            (Setup::Asc, 2, ">", Some((true, 3))),
+            (Setup::Asc, 2, "<", Some((true, 1))),
+            (Setup::Asc, 2, "=><", Some((true, 2))),
+            (Setup::Asc, 2, "=<>", Some((true, 2))),
+            (Setup::Asc, 2, "<>", Some((true, 1))),
+            (Setup::Asc, 2, "><", Some((true, 3))),
+            (Setup::Asc, 4, "=><", Some((true, 3))),
+            (Setup::Asc, 4, "=>", Some((false, 4))),
+            (Setup::Asc, 4, "=<", Some((true, 3))),
+            (Setup::Asc, 4, ">", Some((false, 4))),
+            (Setup::Asc, 4, "<", Some((true, 3))),
+            (Setup::Asc, 0, "=><", Some((true, 1))),
+            (Setup::Asc, 0, ">", Some((true, 1))),
+            (Setup::Asc, 0, "<", Some((false, 0))),
+            (Setup::Asc, 2, ">=", Some((true, 3))),
+            (Setup::Asc, 2, "<=", Some((true, 1))),
+            (Setup::Asc, 2, ">=<", Some((true, 3))),
+            (Setup::Asc, 2, "<=>", Some((true, 1))),
+            (Setup::Asc, 2, "><=", Some((true, 3))),
+            (Setup::Asc, 2, "<>=", Some((true, 1))),
+            (Setup::Asc, 1, "<>", Some((true, 2))),
+            (Setup::Asc, 3, "<>", Some((true, 2))),
+            (Setup::Asc, 1, "><", Some((true, 2))),
+            (Setup::Asc, 3, "><", Some((true, 2))),
+            (Setup::Asc, 4, "<>", Some((true, 3))),
+            (Setup::Asc, 0, "<>", Some((true, 1))),
+            (Setup::Asc, 2, "-", Some((true, 1))),
+            (Setup::Asc, 2, "+", Some((true, 3))),
+            (Setup::Asc, 2, "=", Some((true, 2))),
+            (Setup::Desc, 2, "=", Some((true, 2))),
+            (Setup::Desc, 2, ">", Some((true, 1))),
+            (Setup::Desc, 2, "<", Some((true, 3))),
+            (Setup::Desc, 2, "=><", Some((true, 2))),
+            (Setup::Desc, 2, "=<>", Some((true, 2))),
+            (Setup::Desc, 2, "<>", Some((true, 3))),
+            (Setup::Desc, 2, "><", Some((true, 1))),
+            (Setup::Desc, 4, "=><", Some((true, 3))),
+            (Setup::Desc, 4, "=>", Some((true, 3))),
+            (Setup::Desc, 4, "=<", Some((false, 4))),
+            (Setup::Desc, 4, ">", Some((true, 3))),
+            (Setup::Desc, 4, "<", Some((false, 4))),
+            (Setup::Desc, 0, "=><", Some((true, 1))),
+            (Setup::Desc, 0, ">", Some((false, 0))),
+            (Setup::Desc, 0, "<", Some((true, 1))),
+            (Setup::Desc, 2, ">=", Some((true, 1))),
+            (Setup::Desc, 2, "<=", Some((true, 3))),
+            (Setup::Desc, 2, ">=<", Some((true, 1))),
+            (Setup::Desc, 2, "<=>", Some((true, 3))),
+            (Setup::Desc, 2, "><=", Some((true, 1))),
+            (Setup::Desc, 2, "<>=", Some((true, 3))),
+            (Setup::Desc, 1, "<>", Some((true, 2))),
+            (Setup::Desc, 3, "<>", Some((true, 2))),
+            (Setup::Desc, 1, "><", Some((true, 2))),
+            (Setup::Desc, 3, "><", Some((true, 2))),
+            (Setup::Desc, 4, "<>", Some((true, 3))),
+            (Setup::Desc, 0, "<>", Some((true, 1))),
+            (Setup::Desc, 2, "-", Some((true, 3))),
+            (Setup::Desc, 2, "+", Some((true, 1))),
+            (Setup::Desc, 2, "=", Some((true, 2))),
+            (Setup::Filter, 2, "=", Some((false, 2))),
+            (Setup::Filter, 2, "=><", Some((true, 3))),
+            (Setup::Asc, 1, "<=>", Some((true, 1))),
+            (Setup::Asc, 1, "<>=", Some((true, 2))),
+            (Setup::Asc, 1, "<=", Some((true, 1))),
+            (Setup::Asc, 3, ">=<", Some((true, 3))),
+            (Setup::Asc, 3, "><=", Some((true, 2))),
+            (Setup::Asc, 3, ">=", Some((true, 3))),
+            (Setup::Asc, 4, "=", Some((false, 4))),
+            (Setup::Asc, 4, "=", Some((false, 4))),
+            (Setup::GapAsc, 2, "=><", Some((true, 3))),
+            (Setup::GapAsc, 2, "=<>", Some((true, 1))),
+            (Setup::GapDesc, 2, "=><", Some((true, 1))),
+            (Setup::GapDesc, 2, "=<>", Some((true, 3))),
+            (Setup::Empty, 2, "=><", Some((false, 2))),
+            (Setup::Empty, 2, "-", Some((false, 2))),
+            (Setup::Empty, 2, "+", Some((false, 2))),
+            (Setup::Empty, 2, "=", Some((false, 2))),
+            (Setup::Empty, 2, "", None),
+        ];
+        for (index, &(setup, key, which, expected)) in cases.iter().enumerate() {
+            let mut rec = make_table();
+            for i in 1i64..=3 {
+                insert_row(&mut rec, i, "x");
+            }
+            match setup {
+                Setup::Asc => {}
+                Setup::Desc => rec.with_default_view(|t, v| t.set_ascending_in(v, false)),
+                Setup::Filter => rec.set_range(1, Value::Integer(3), Value::Integer(3)),
+                Setup::GapAsc | Setup::GapDesc => {
+                    rec.get(vec![Value::Integer(2)]).unwrap();
+                    rec.delete(false).unwrap();
+                    if matches!(setup, Setup::GapDesc) {
+                        rec.with_default_view(|t, v| t.set_ascending_in(v, false));
+                    }
+                }
+                Setup::Empty => {
+                    rec.delete_all(false).unwrap();
+                }
+            }
+            rec.field_set(1, Value::Integer(key));
+            let result = rec.find(which);
+            match expected {
+                None => assert_eq!(
+                    result,
+                    Err(RecordError::InvalidFindDirection(which.to_string())),
+                    "case {index}"
+                ),
+                Some((found, after)) => {
+                    assert_eq!(
+                        result,
+                        Ok(found),
+                        "case {index}: Find('{which}') at key {key}"
+                    );
+                    assert_eq!(
+                        rec.field_get(1).map(normalize_key_value),
+                        Some(normalize_key_value(&Value::Integer(after))),
+                        "case {index}: key after Find('{which}') at key {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_continues_with_next_from_the_row_it_found() {
+        let mut rec = make_table();
+        for i in 1i64..=3 {
+            insert_row(&mut rec, i, "x");
+        }
+        rec.field_set(1, Value::Integer(2));
+        assert_eq!(rec.find("="), Ok(true));
+        assert_eq!(rec.next(1), Ok(1));
+        assert_eq!(rec.field_get(1), Some(&Value::Integer(3)));
+    }
+
+    #[test]
+    fn find_rejects_a_repeated_or_mixed_string() {
+        let mut rec = make_table();
+        insert_row(&mut rec, 1, "x");
+        for which in ["==", "<<", "=-", "-+", "+=", "?"] {
+            assert_eq!(
+                rec.find(which),
+                Err(RecordError::InvalidFindDirection(which.to_string())),
+                "{which}"
+            );
+        }
     }
 
     #[test]
@@ -1981,6 +2419,58 @@ mod tests {
         );
     }
 
+    /// Field 1 is the key, field 2 is Closed (Boolean, default false) and
+    /// field 3 is Amount (Integer, default 0).
+    fn sparse_line_table() -> MockRecord {
+        let defaults = HashMap::from([(2, Value::Boolean(false)), (3, Value::Integer(0))]);
+        MockRecord::new(50101, "Line", vec![1]).with_field_defaults(defaults)
+    }
+
+    /// Insert a row with only `cells` assigned, as `Init` leaves a row.
+    fn insert_sparse(rec: &mut MockRecord, key: i64, cells: &[(FieldNo, Value)]) {
+        rec.init();
+        rec.field_set(1, Value::Integer(key));
+        for (field, value) in cells {
+            rec.field_set(*field, value.clone());
+        }
+        rec.insert(false).expect("insert should succeed");
+    }
+
+    #[test]
+    fn flowfield_const_false_matches_unassigned_boolean() {
+        let mut rec = sparse_line_table();
+        insert_sparse(&mut rec, 1, &[(2, Value::Boolean(false))]);
+        insert_sparse(&mut rec, 2, &[]);
+        insert_sparse(&mut rec, 3, &[(2, Value::Boolean(true))]);
+        let conds = [(2, FlowFilter::Eq(Value::Boolean(false)))];
+        assert_eq!(
+            rec.calc_flow(&conds, None, FlowAgg::Count),
+            Ok(Value::Integer(2))
+        );
+    }
+
+    #[test]
+    fn average_counts_unassigned_rows_as_zero() {
+        let mut rec = sparse_line_table();
+        insert_sparse(&mut rec, 1, &[(3, Value::Integer(10))]);
+        insert_sparse(&mut rec, 2, &[]);
+        assert_eq!(
+            rec.calc_flow(&[], Some(3), FlowAgg::Average),
+            Ok(Value::Decimal(dec!(5)))
+        );
+    }
+
+    #[test]
+    fn lookup_returns_first_row_zero() {
+        let mut rec = sparse_line_table();
+        insert_sparse(&mut rec, 1, &[]);
+        insert_sparse(&mut rec, 2, &[(3, Value::Integer(7))]);
+        assert_eq!(
+            rec.calc_flow(&[], Some(3), FlowAgg::Lookup),
+            Ok(Value::Integer(0))
+        );
+    }
+
     #[test]
     fn calc_flow_empty_defaults() {
         let rec = detail_table();
@@ -2064,7 +2554,10 @@ mod tests {
     #[test]
     fn invalid_find_direction_is_rejected() {
         let mut rec = detail_table();
-        assert_eq!(rec.find('?'), Err(RecordError::InvalidFindDirection('?')));
+        assert_eq!(
+            rec.find("?"),
+            Err(RecordError::InvalidFindDirection("?".to_string()))
+        );
     }
 
     #[test]
@@ -2160,7 +2653,8 @@ mod tests {
             Some(Value::Code(String::new()))
         );
         assert_eq!(zero_like(&Value::Date(100)), Some(Value::Date(0)));
-        assert_eq!(zero_like(&Value::Time(100)), Some(Value::Time(0)));
+        assert_eq!(zero_like(&Value::Time(100)), Some(Value::UndefinedTime));
+        assert_eq!(zero_like(&Value::UndefinedTime), Some(Value::UndefinedTime));
         assert_eq!(zero_like(&Value::DateTime(100)), Some(Value::DateTime(0)));
         assert_eq!(zero_like(&Value::Duration(100)), Some(Value::Duration(0)));
         assert_eq!(zero_like(&Value::Char('x')), Some(Value::Char('\0')));

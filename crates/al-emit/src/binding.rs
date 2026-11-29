@@ -44,7 +44,7 @@ use tree_sitter::{Node, Tree};
 use crate::{EmitObject, ExternalSymbols, VerificationDiagnostic, VerificationSeverity};
 
 /// Fields every table has and no `fields` block declares.
-const SYSTEM_FIELDS: &[&str] = &[
+pub(crate) const SYSTEM_FIELDS: &[&str] = &[
     "systemid",
     "systemcreatedat",
     "systemcreatedby",
@@ -263,11 +263,51 @@ struct TableFacts {
 #[derive(Debug, Default, Clone)]
 pub struct BindingSymbols {
     tables: HashMap<String, TableFacts>,
+    /// Tables shared with other requests, read under `tables`. The editor
+    /// builds the package tables once and layers each request's workspace
+    /// objects on them. Only the base's own tables are read, not its base.
+    base: Option<std::sync::Arc<BindingSymbols>>,
+}
+
+/// One table as seen through both layers of a [`BindingSymbols`].
+struct TableView<'a> {
+    own: Option<&'a TableFacts>,
+    base: Option<&'a TableFacts>,
+}
+
+impl<'a> TableView<'a> {
+    fn display(&self) -> Option<&'a str> {
+        self.own
+            .and_then(|facts| facts.display.as_deref())
+            .or_else(|| self.base.and_then(|facts| facts.display.as_deref()))
+    }
+
+    fn has_field(&self, lowercase_name: &str) -> bool {
+        [self.own, self.base]
+            .into_iter()
+            .flatten()
+            .any(|facts| facts.fields.contains(lowercase_name))
+    }
+
+    fn has_member(&self, lowercase_name: &str) -> bool {
+        [self.own, self.base]
+            .into_iter()
+            .flatten()
+            .any(|facts| facts.members.contains(lowercase_name))
+    }
 }
 
 impl BindingSymbols {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty table set read on top of `base`. `base` is not copied.
+    pub fn layered_on(base: std::sync::Arc<BindingSymbols>) -> Self {
+        Self {
+            tables: HashMap::new(),
+            base: Some(base),
+        }
     }
 
     /// Add one table or table extension. The editor feeds package symbols
@@ -316,10 +356,19 @@ impl BindingSymbols {
         }
     }
 
-    fn table(&self, lowercase_name: &str) -> Option<&TableFacts> {
-        self.tables
-            .get(lowercase_name)
-            .filter(|facts| facts.declared)
+    fn table(&self, lowercase_name: &str) -> Option<TableView<'_>> {
+        let view = TableView {
+            own: self.tables.get(lowercase_name),
+            base: self
+                .base
+                .as_deref()
+                .and_then(|base| base.tables.get(lowercase_name)),
+        };
+        [view.own, view.base]
+            .into_iter()
+            .flatten()
+            .any(|facts| facts.declared)
+            .then_some(view)
     }
 }
 
@@ -337,14 +386,8 @@ pub fn bind_objects(
     if parser.set_language(&al_syntax::parser::language()).is_err() {
         return Vec::new();
     }
-    // A file with several objects yields one `EmitObject` per object that all
-    // carry the whole file text. Bind each file once.
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for object in objects {
-        if !seen.insert(object.source_file.as_str()) {
-            continue;
-        }
         if let Some(tree) = parser.parse(&object.source_text, None) {
             out.extend(bind_tree(
                 &symbols,
@@ -704,7 +747,9 @@ impl<'a> Checker<'a> {
         let table = self.ctx.table.as_deref()?;
         let facts = self.symbols.table(table)?;
         matches!(self.ctx.kind.as_str(), "table" | "tableextension" | "page").then(|| RecordVar {
-            table: facts.display.clone().unwrap_or_else(|| table.to_string()),
+            table: facts
+                .display()
+                .map_or_else(|| table.to_string(), str::to_string),
             temporary: false,
         })
     }
@@ -730,14 +775,14 @@ impl<'a> Checker<'a> {
             return;
         };
         let key = text.to_ascii_lowercase();
-        if facts.fields.contains(&key)
-            || facts.members.contains(&key)
+        if facts.has_field(&key)
+            || facts.has_member(&key)
             || SYSTEM_FIELDS.contains(&key.as_str())
             || al_syntax::language_data::is_record_method(&text)
         {
             return;
         }
-        let display = facts.display.as_deref().unwrap_or(&record.table);
+        let display = facts.display().unwrap_or(&record.table);
         let temporary = if record.temporary { " temporary" } else { "" };
         let message = format!(
             "'Record {}{temporary}' does not contain a definition for '{text}'",
@@ -781,8 +826,8 @@ impl<'a> Checker<'a> {
         }
         if let Some(table) = self.ctx.table.as_deref() {
             if let Some(facts) = self.symbols.table(table) {
-                if facts.fields.contains(key)
-                    || facts.members.contains(key)
+                if facts.has_field(key)
+                    || facts.has_member(key)
                     || SYSTEM_FIELDS.contains(&key)
                     || al_syntax::language_data::is_record_method(text)
                 {
@@ -937,6 +982,41 @@ fn quote_if_needed(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table from the base layer takes fields from a table extension in the
+    /// overlay, and a name neither layer declares is still reported.
+    #[test]
+    fn layered_symbols_merge_the_base_and_the_overlay() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&al_syntax::parser::language()).unwrap();
+        let mut objects = |file: &str, text: &str| {
+            let tree = parser.parse(text, None).unwrap();
+            crate::extract_objects_from_tree(text, file, &tree)
+        };
+        let mut base = BindingSymbols::new();
+        for object in objects(
+            "pkg.al",
+            "table 18 Customer\n{\n    fields\n    {\n        field(1; \"No.\"; Code[20]) { }\n    }\n}\n",
+        ) {
+            base.add_entry(&object.entry);
+        }
+        let base = std::sync::Arc::new(base);
+        let mut layered = BindingSymbols::layered_on(std::sync::Arc::clone(&base));
+        for object in objects(
+            "ext.al",
+            "tableextension 50100 CustExt extends Customer\n{\n    fields\n    {\n        field(50100; Extra; Code[20]) { }\n    }\n}\n",
+        ) {
+            layered.add_entry(&object.entry);
+        }
+        let code = "codeunit 50101 Uses\n{\n    procedure P()\n    var\n        Cust: Record Customer;\n    begin\n        Cust.\"No.\" := '';\n        Cust.Extra := '';\n        Cust.Missing := '';\n    end;\n}\n";
+        let tree = parser.parse(code, None).unwrap();
+        let found = bind_tree(&layered, "uses.al", code, &tree);
+        let messages: Vec<&str> = found.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(found.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("'Missing'"), "{messages:?}");
+        assert!(base.tables["customer"].fields.contains("no."));
+        assert!(!base.tables["customer"].fields.contains("extra"));
+    }
 
     fn bind(sources: &[(&str, &str)]) -> Vec<VerificationDiagnostic> {
         let mut parser = tree_sitter::Parser::new();

@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use al_types::regular_file::MAX_APP_JSON_BYTES;
 use dashmap::DashMap;
 
 /// Prevents runaway memory usage if a workspace root accidentally includes a huge directory tree.
@@ -95,6 +96,11 @@ pub struct ScanDelta {
     /// Whether an object was added, removed or renamed, or a file's procedure
     /// set changed. A body-only edit leaves the object and call topology alone.
     pub topology_changed: bool,
+    /// Files set aside this scan, with the reason. A file is set aside when it
+    /// cannot be read, is not valid UTF-8, or is over [`MAX_AL_FILE_BYTES`].
+    /// Its previous entries are removed and the next scan retries it. A skipped
+    /// file that was indexed is also listed in `changed`.
+    pub skipped: Vec<(PathBuf, String)>,
 }
 
 impl ScanDelta {
@@ -146,12 +152,20 @@ struct AppIdentity {
 }
 
 impl AppIdentity {
-    fn read(app_json: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(app_json) else {
-            return Self::default();
+    /// The identity `app_json` declares. A missing or unparsable file gives the
+    /// default identity. `Err` when the file is refused: not a regular file, over
+    /// [`MAX_APP_JSON_BYTES`], unreadable or not UTF-8. The caller then keeps the
+    /// identity it already holds.
+    fn read(app_json: &Path) -> Result<Self, String> {
+        // Standard route checked: `al_types::regular_file` is the bounded, non-blocking
+        // reader `al-project` uses for the same manifest. A plain `read_to_string` waits
+        // on a FIFO and reads a file of any size whole.
+        let read = al_types::regular_file::read_regular_text_file(app_json, MAX_APP_JSON_BYTES)?;
+        let Some(text) = read else {
+            return Ok(Self::default());
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Self::default();
+            return Ok(Self::default());
         };
         let id = value
             .get("id")
@@ -182,11 +196,11 @@ impl AppIdentity {
                     .collect()
             })
             .unwrap_or_default();
-        Self {
+        Ok(Self {
             id,
             dependency_ids,
             preprocessor_symbols,
-        }
+        })
     }
 }
 
@@ -244,6 +258,9 @@ pub struct FileIndex {
     dir_app_root: DashMap<PathBuf, Option<PathBuf>>,
     /// App root → the identity read from its `app.json`.
     apps: DashMap<PathBuf, AppIdentity>,
+    /// Source texts copied out of this index by the readers that return an
+    /// owned `String`. See [`Self::text_copies`].
+    text_copies: std::sync::atomic::AtomicUsize,
 }
 
 /// Deterministic accounting for the text and secondary indexes owned by a
@@ -273,7 +290,20 @@ impl FileIndex {
             path_to_procedures: DashMap::new(),
             dir_app_root: DashMap::new(),
             apps: DashMap::new(),
+            text_copies: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// How many source texts the readers that return an owned `String` have
+    /// copied out of this index. For tests.
+    #[doc(hidden)]
+    pub fn text_copies(&self) -> usize {
+        self.text_copies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_text_copies(&self, count: usize) {
+        self.text_copies
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Replace every primary and secondary index with a completely staged
@@ -448,6 +478,7 @@ impl FileIndex {
     /// pass, so a concurrent re-index cannot produce a torn read.
     pub fn get_cached_parse(&self, path: &Path) -> Option<(String, tree_sitter::Tree)> {
         let pair = self.file_trees.get(path)?.value().clone();
+        self.count_text_copies(1);
         Some((pair.0.clone(), pair.1.clone()))
     }
 
@@ -479,16 +510,32 @@ impl FileIndex {
     /// exist on disk are removed from every index (primary + secondary
     /// object-name / object-id / procedure maps).
     ///
-    /// The refresh is atomic with respect to discovery and file reads: a walk,
-    /// size, UTF-8, or concurrent-modification failure leaves the previous
-    /// generation intact and returns the precise error.
+    /// A file that cannot be read, is not valid UTF-8, or is over
+    /// [`MAX_AL_FILE_BYTES`] is skipped and reported; the other files are
+    /// indexed. A walk failure, an inspection failure, or a total over
+    /// [`MAX_WORKSPACE_SOURCE_BYTES`] fails the scan before anything is
+    /// published, so the previous generation stays in place.
     pub fn scan(&self, root: &Path) -> Result<usize, ScanError> {
+        self.scan_reporting(root).map(|(found, _)| found)
+    }
+
+    /// Like [`Self::scan`], and also returns each skipped file with its reason.
+    /// The count is the number of `.al` files found, skipped files included.
+    pub fn scan_reporting(
+        &self,
+        root: &Path,
+    ) -> Result<(usize, Vec<(PathBuf, String)>), ScanError> {
         let paths = collect_al_files(root)?;
-        let staged = stage_files(&paths)?;
+        let staged = stage_files(&paths, &self.racy)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
 
-        for (path, content, metadata) in staged {
+        for (path, content, metadata) in staged.files {
             self.add_file_with_meta(path, content, Some(metadata));
+        }
+
+        // A skipped file keeps no entries from an earlier scan, as in incremental_scan.
+        for (path, _) in &staged.skipped {
+            self.remove_file(path);
         }
 
         // Drop entries for files that disappeared from disk between scans.
@@ -500,7 +547,7 @@ impl FileIndex {
                 self.remove_file(&path);
             }
         }
-        Ok(paths.len())
+        Ok((paths.len(), staged.skipped))
     }
 
     /// Incrementally scan a directory tree for changed `.al` files.
@@ -514,30 +561,73 @@ impl FileIndex {
     /// The first call after construction behaves like a full scan (no prior
     /// metadata recorded).
     pub fn incremental_scan(&self, root: &Path) -> Result<ScanDelta, ScanError> {
+        self.incremental_scan_with(root, read_stable_file)
+    }
+
+    /// [`Self::incremental_scan`] with the file reader as a parameter, so a
+    /// test can fail one read.
+    fn incremental_scan_with(
+        &self,
+        root: &Path,
+        read: impl Fn(&Path, &FileMetadata) -> Result<String, ScanError>,
+    ) -> Result<ScanDelta, ScanError> {
         let mut delta = ScanDelta::default();
         let paths = collect_al_files(root)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
-        let metadata = strict_metadata_for_paths(&paths)?;
+        let metadata = strict_metadata_for_paths(&paths, &mut delta.skipped)?;
         let mut staged = Vec::new();
+
+        // The owner each indexed file was parsed with is only recorded in the
+        // directory memo. The loop below finds the owners on disk in a new
+        // memo, so it sees an `app.json` added, removed or moved since the
+        // last scan. The new memo replaces the old one only when the loop
+        // succeeds: a failed scan keeps the old owners, so the next scan sees
+        // the change again.
+        let previous_owner: std::collections::HashMap<PathBuf, Option<PathBuf>> = self
+            .file_metadata
+            .iter()
+            .map(|entry| (entry.key().clone(), self.app_root_for(entry.key())))
+            .collect();
+        let mut fresh_roots: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+            std::collections::HashMap::new();
+        // An app whose `app.json` is gone reads as no app again.
+        self.apps
+            .retain(|app_root, _| app_root.join("app.json").is_file());
 
         // An edited `app.json` changes how every file of that app parses
         // (`preprocessorSymbols`) and how its objects rank. Reread each known
-        // app and reparse the files of an app whose identity changed.
+        // app and reparse the files of an app whose identity changed. The new
+        // identities are written to `self.apps` only when every read below
+        // succeeds: a failed scan leaves the old identity, so the next scan
+        // sees the change again.
         let mut stale_apps = std::collections::HashSet::new();
+        let mut fresh_apps = std::collections::HashMap::new();
         let known_apps: Vec<PathBuf> = self.apps.iter().map(|e| e.key().clone()).collect();
         for app_root in known_apps {
-            let fresh = AppIdentity::read(&app_root.join("app.json"));
+            let app_json = app_root.join("app.json");
+            let fresh = match AppIdentity::read(&app_json) {
+                Ok(fresh) => fresh,
+                Err(reason) => {
+                    tracing::warn!(path = %app_json.display(), %reason, "app.json refused, keeping the last identity");
+                    continue;
+                }
+            };
             if self.apps.get(&app_root).is_some_and(|old| *old != fresh) {
-                self.apps.insert(app_root.clone(), fresh);
+                fresh_apps.insert(app_root.clone(), fresh);
                 stale_apps.insert(app_root);
             }
         }
 
         for (path, current_meta) in &metadata {
-            let app_changed = !stale_apps.is_empty()
-                && self
-                    .app_root_for(path)
-                    .is_some_and(|app_root| stale_apps.contains(&app_root));
+            let owner = app_root_in(&mut fresh_roots, path);
+            let owner_changed = previous_owner
+                .get(path)
+                .is_some_and(|previous| *previous != owner);
+            let app_changed = owner_changed
+                || (!stale_apps.is_empty()
+                    && owner
+                        .as_ref()
+                        .is_some_and(|app_root| stale_apps.contains(app_root)));
             let unchanged = !app_changed
                 && self
                     .file_metadata
@@ -546,7 +636,13 @@ impl FileIndex {
             if unchanged && !self.racy.contains(path) {
                 continue;
             }
-            let content = read_stable_file(path, current_meta)?;
+            let content = match read(path, current_meta) {
+                Ok(content) => content,
+                Err(err) => {
+                    set_aside(err, &mut delta.skipped, &self.racy)?;
+                    continue;
+                }
+            };
             if unchanged
                 && self
                     .files
@@ -564,12 +660,31 @@ impl FileIndex {
 
         // Discovery and every changed-file read completed successfully. Only
         // now publish the new generation and evict deleted paths.
+        self.dir_app_root.clear();
+        for (dir, found) in fresh_roots {
+            self.dir_app_root.insert(dir, found);
+        }
+        for (app_root, identity) in fresh_apps {
+            self.apps.insert(app_root, identity);
+        }
         for (path, content, metadata) in staged {
             let before = self.topology_of(&path);
             self.add_file_with_meta(path.clone(), content, Some(metadata));
             let after = self.topology_of(&path);
             delta.topology_changed |= before != after;
             delta.changed.push(path);
+        }
+
+        // A skipped file that was indexed loses its entries. It is listed as
+        // changed, and the next scan retries it.
+        for (path, _) in &delta.skipped {
+            if !self.files.contains_key(path) {
+                continue;
+            }
+            let before = self.topology_of(path);
+            self.remove_file(path);
+            delta.topology_changed |= before != self.topology_of(path);
+            delta.changed.push(path.clone());
         }
 
         // Only a file this index read from disk (it has recorded metadata) and
@@ -893,22 +1008,9 @@ impl FileIndex {
     /// `app.json`. Memoized per directory.
     pub fn app_root_for(&self, file: &Path) -> Option<PathBuf> {
         let start = file.parent()?;
-        if let Some(cached) = self.dir_app_root.get(start) {
-            return cached.value().clone();
-        }
-        let mut visited = Vec::new();
-        let mut found = None;
-        for dir in start.ancestors() {
-            if let Some(cached) = self.dir_app_root.get(dir) {
-                found = cached.value().clone();
-                break;
-            }
-            visited.push(dir.to_path_buf());
-            if dir.join("app.json").is_file() {
-                found = Some(dir.to_path_buf());
-                break;
-            }
-        }
+        let (found, visited) = walk_to_app_root(start, |dir| {
+            self.dir_app_root.get(dir).map(|c| c.value().clone())
+        });
         for dir in visited {
             self.dir_app_root.insert(dir, found.clone());
         }
@@ -927,7 +1029,11 @@ impl FileIndex {
         if let Some(cached) = self.apps.get(app_root) {
             return cached.value().clone();
         }
-        let identity = AppIdentity::read(&app_root.join("app.json"));
+        let app_json = app_root.join("app.json");
+        let identity = AppIdentity::read(&app_json).unwrap_or_else(|reason| {
+            tracing::warn!(path = %app_json.display(), %reason, "app.json refused, the app gets no identity");
+            AppIdentity::default()
+        });
         self.apps.insert(app_root.to_path_buf(), identity.clone());
         identity
     }
@@ -1018,7 +1124,11 @@ impl FileIndex {
     }
 
     pub fn get_content(&self, path: &Path) -> Option<String> {
-        self.files.get(path).map(|r| r.value().clone())
+        let text = self.files.get(path).map(|r| r.value().clone());
+        if text.is_some() {
+            self.count_text_copies(1);
+        }
+        text
     }
 
     pub fn find_by_object_name(&self, name: &str) -> Option<PathBuf> {
@@ -1250,11 +1360,24 @@ fn strict_file_metadata(path: &Path) -> Result<FileMetadata, ScanError> {
     Ok(FileMetadata { modified, size })
 }
 
-fn strict_metadata_for_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, FileMetadata)>, ScanError> {
+/// Stats each path. A file over [`MAX_AL_FILE_BYTES`] is set aside in `skipped`
+/// and does not count toward the workspace total. Any other failure, and a
+/// total over [`MAX_WORKSPACE_SOURCE_BYTES`], fails the scan.
+fn strict_metadata_for_paths(
+    paths: &[PathBuf],
+    skipped: &mut Vec<(PathBuf, String)>,
+) -> Result<Vec<(PathBuf, FileMetadata)>, ScanError> {
     let mut total = 0u64;
     let mut result = Vec::with_capacity(paths.len());
     for path in paths {
-        let metadata = strict_file_metadata(path)?;
+        let metadata = match strict_file_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err @ ScanError::FileTooLarge { .. }) => {
+                skipped.push((path.clone(), err.to_string()));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         total = total
             .checked_add(metadata.size)
             .ok_or(ScanError::WorkspaceTooLarge {
@@ -1272,12 +1395,54 @@ fn strict_metadata_for_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, FileMeta
     Ok(result)
 }
 
+/// [`FileIndex::app_root_for`] on a memo of the caller's.
+fn app_root_in(
+    memo: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    file: &Path,
+) -> Option<PathBuf> {
+    let start = file.parent()?;
+    let (found, visited) = walk_to_app_root(start, |dir| memo.get(dir).cloned());
+    for dir in visited {
+        memo.insert(dir, found.clone());
+    }
+    found
+}
+
+/// The nearest ancestor of `start` holding an `app.json`, and the directories
+/// walked to find it that the memo did not answer. `cached` reads the memo.
+fn walk_to_app_root(
+    start: &Path,
+    cached: impl Fn(&Path) -> Option<Option<PathBuf>>,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut visited = Vec::new();
+    for dir in start.ancestors() {
+        if let Some(found) = cached(dir) {
+            return (found, visited);
+        }
+        visited.push(dir.to_path_buf());
+        if dir.join("app.json").is_file() {
+            return (Some(dir.to_path_buf()), visited);
+        }
+    }
+    (None, visited)
+}
+
 fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, ScanError> {
-    let content = std::fs::read_to_string(path).map_err(|source| ScanError::ReadFile {
+    read_stable_file_with(path, expected, |path: &Path| std::fs::read_to_string(path))
+}
+
+/// [`read_stable_file`] with the read itself supplied, so a test can change
+/// the file between the read and the check after it.
+fn read_stable_file_with(
+    path: &Path,
+    expected: &FileMetadata,
+    read: impl Fn(&Path) -> std::io::Result<String>,
+) -> Result<String, ScanError> {
+    let content = read(path).map_err(|source| ScanError::ReadFile {
         path: path.to_path_buf(),
         source,
     })?;
-    let after = strict_file_metadata(path)?;
+    let after = metadata_after_read(path)?;
     if &after != expected || content.len() as u64 != expected.size {
         return Err(ScanError::ChangedDuringScan {
             path: path.to_path_buf(),
@@ -1286,14 +1451,59 @@ fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, Scan
     Ok(content)
 }
 
-fn stage_files(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String, FileMetadata)>, ScanError> {
-    strict_metadata_for_paths(paths)?
-        .into_iter()
-        .map(|(path, metadata)| {
-            let content = read_stable_file(&path, &metadata)?;
-            Ok((path, content, metadata))
-        })
-        .collect()
+/// The metadata of a file that was just read. A file removed since the read
+/// changed during the scan, which marks it racy instead of failing the scan.
+fn metadata_after_read(path: &Path) -> Result<FileMetadata, ScanError> {
+    match strict_file_metadata(path) {
+        Err(ScanError::InspectPath { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err(ScanError::ChangedDuringScan {
+                path: path.to_path_buf(),
+            })
+        }
+        other => other,
+    }
+}
+
+/// The files a full scan read, and the ones it set aside.
+struct Staged {
+    files: Vec<(PathBuf, String, FileMetadata)>,
+    skipped: Vec<(PathBuf, String)>,
+}
+
+fn stage_files(paths: &[PathBuf], racy: &dashmap::DashSet<PathBuf>) -> Result<Staged, ScanError> {
+    let mut staged = Staged {
+        files: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for (path, metadata) in strict_metadata_for_paths(paths, &mut staged.skipped)? {
+        match read_stable_file(&path, &metadata) {
+            Ok(content) => staged.files.push((path, content, metadata)),
+            Err(err) => set_aside(err, &mut staged.skipped, racy)?,
+        }
+    }
+    Ok(staged)
+}
+
+/// Routes a failed read. An unreadable, non-UTF-8, or over-cap file is skipped
+/// and reported. A file that changed while it was read is marked racy, so the
+/// next scan compares its content. Any other error fails the scan.
+fn set_aside(
+    err: ScanError,
+    skipped: &mut Vec<(PathBuf, String)>,
+    racy: &dashmap::DashSet<PathBuf>,
+) -> Result<(), ScanError> {
+    match err {
+        ScanError::ChangedDuringScan { path } => {
+            racy.insert(path);
+        }
+        ScanError::ReadFile { ref path, .. } | ScanError::FileTooLarge { ref path, .. } => {
+            skipped.push((path.clone(), err.to_string()));
+        }
+        other => return Err(other),
+    }
+    Ok(())
 }
 
 /// Production `ProcedureSource` for the AL interpreter (al-runtime).
@@ -1324,14 +1534,17 @@ impl FileIndex {
     /// whole-workspace passes such as dead-code analysis. Replaces direct
     /// access to the private `file_trees`/`files` maps from other crates.
     pub fn iter_parsed(&self) -> Vec<(std::path::PathBuf, String, tree_sitter::Tree)> {
-        self.file_trees
+        let parsed: Vec<_> = self
+            .file_trees
             .iter()
             .map(|entry| {
                 let path = entry.key().clone();
                 let pair = entry.value();
                 (path, pair.0.clone(), pair.1.clone())
             })
-            .collect()
+            .collect();
+        self.count_text_copies(parsed.len());
+        parsed
     }
 }
 

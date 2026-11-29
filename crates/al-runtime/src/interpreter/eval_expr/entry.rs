@@ -16,8 +16,8 @@ use crate::interpreter::value::{Decimal, Value};
 use super::assignment_chain::eval_expression_node;
 use super::helpers::{named_child, utf8_text};
 use super::literals::{
-    eval_date_literal, eval_set_literal, eval_time_literal, int_literal_value,
-    niladic_clock_builtin, unescape_al_string,
+    eval_date_literal, eval_datetime_literal, eval_set_literal, eval_time_literal,
+    int_literal_value, niladic_clock_builtin, unescape_al_string,
 };
 use super::member_access::eval_postfix;
 use super::operators::eval_unary;
@@ -31,8 +31,8 @@ pub fn eval_expr(
     // Expression evaluation recurses per AST nesting level. About 400 nested
     // parentheses overflow a 2 MiB worker stack, so mirror eval_stmt's guard.
     if !stack.enter_expr() {
-        return Eval::Error(error_info(format!(
-            "expression nesting depth exceeded (max {} levels) — likely a pathological or generated test source",
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "expression nesting deeper than {} levels, counted over the whole call chain",
             crate::interpreter::scope::MAX_EXPR_DEPTH
         )));
     }
@@ -101,6 +101,7 @@ fn eval_expr_inner(
         // lexer tokenises these; evaluation maps them onto the day/ms carriers.
         "date_literal" => eval_date_literal(node, source),
         "time_literal" => eval_time_literal(node, source),
+        "datetime_literal" => eval_datetime_literal(node, source),
         "string" | "verbatim_string" => {
             let text = utf8_text(node, source).unwrap_or("");
             Eval::Normal(Value::Text(unescape_al_string(text)))
@@ -153,7 +154,9 @@ fn eval_expr_inner(
                         Some(v) => Eval::Normal(v),
                         None => {
                             records::implicit_field_get(name, stack, ctx).unwrap_or_else(|| {
-                                Eval::Error(error_info(format!("unbound identifier: {name}")))
+                                crate::interpreter::unsupported_error(format!(
+                                    "unbound identifier: {name}"
+                                ))
                             })
                         }
                     },
@@ -173,10 +176,10 @@ fn eval_expr_inner(
                     .map(Eval::Normal)
                     .or_else(|| records::implicit_field_get(name, stack, ctx))
                     .unwrap_or_else(|| {
-                        Eval::Error(error_info(format!(
-                            "unsupported expression kind: {}",
+                        crate::interpreter::unsupported_error(format!(
+                            "the expression kind {}",
                             node.kind()
-                        )))
+                        ))
                     }),
             }
         }
@@ -192,6 +195,6 @@ fn eval_expr_inner(
         }
         // Anything else: signal a clear error rather than silently
         // returning a default — failing loud is better than failing wrong.
-        other => Eval::Error(error_info(format!("unsupported expression kind: {other}"))),
+        other => crate::interpreter::unsupported_error(format!("the expression kind {other}")),
     }
 }

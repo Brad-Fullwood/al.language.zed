@@ -53,47 +53,24 @@ pub struct ObsoleteEntry {
     pub caller_count: Option<u32>,
 }
 
-/// Whether the timeline counts callers.
-///
-/// Counting walks every workspace tree, which a caller that discards
-/// `caller_count` should not pay for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallerCounts {
-    Count,
-    Skip,
-}
-
 pub fn obsolescence_timeline(
     workspace: &Workspace,
 ) -> Result<Vec<ObsoleteEntry>, super::WorkspaceQueryError> {
     let sources = crate::workspace_sources::snapshot(workspace)?;
-    Ok(timeline_from_sources(
-        workspace,
-        &sources,
-        CallerCounts::Count,
-    ))
+    Ok(timeline_from_sources(workspace, &sources))
 }
 
-/// The timeline over a snapshot the caller already holds.
-///
-/// `obsolete_usages` runs inside `workspace_diagnostics`, which is scheduled on
-/// every debounced change. It has its own snapshot and reads none of the
-/// caller counts, so taking a second snapshot and walking every tree once per
-/// obsolete symbol was work whose result it threw away.
-pub(crate) fn timeline_from_sources(
+/// The timeline over a snapshot, with the caller count of each entry.
+fn timeline_from_sources(
     workspace: &Workspace,
     sources: &[crate::workspace_sources::WorkspaceSource],
-    counts: CallerCounts,
 ) -> Vec<ObsoleteEntry> {
     let mut results = Vec::new();
 
     // One pass over each tree, rather than one pass per obsolete symbol: a
     // project with 2000 files and 50 obsolete procedures did 100,000 full tree
     // walks for a single query.
-    let call_counts = match counts {
-        CallerCounts::Count => Some(call_site_counts(sources)),
-        CallerCounts::Skip => None,
-    };
+    let call_counts = Some(call_site_counts(sources));
 
     for source in sources {
         scan_file_for_obsolete(
@@ -153,6 +130,22 @@ pub(crate) fn timeline_from_sources(
     }
 
     results
+}
+
+/// The procedures one file marks obsolete: `(lowercase name, reason, tag)`,
+/// in document order.
+pub(crate) fn obsolete_procedures_in_file(
+    path: &std::path::Path,
+    text: &str,
+    tree: &tree_sitter::Tree,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut results = Vec::new();
+    scan_file_for_obsolete(&path.to_string_lossy(), text, tree, None, &mut results);
+    results
+        .into_iter()
+        .filter(|entry| entry.kind == "procedure")
+        .map(|entry| (entry.symbol.to_ascii_lowercase(), entry.reason, entry.tag))
+        .collect()
 }
 
 /// Call-site name (lowercased) to the number of calls across every file.

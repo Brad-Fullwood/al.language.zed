@@ -80,14 +80,26 @@ pub struct SymbolIndex {
     /// packages sharing a display name legitimately share one bucket here.
     by_package: DashMap<String, Vec<Arc<SymbolEntry>>>,
     all: DashMap<usize, IndexedEntry>,
+    /// The `all` key of each indexed entry, keyed by the entry's address, so
+    /// `package_key_of` finds an entry without scanning `all`.
+    by_address: DashMap<usize, usize>,
     next_id: std::sync::atomic::AtomicUsize,
     /// Package paths keyed by canonical identity (`package_identity_key`).
     app_paths: DashMap<String, AppPathRecord>,
     source_path_cache: DashMap<(String, ObjectKind, i32), String>,
     composed_cache: DashMap<(ObjectKind, String), Arc<crate::model::ComposedObject>>,
+    /// Moved by every invalidation of `composed_cache`, after the entry
+    /// writes it follows. A view composed while the counter moved was read
+    /// from entries that changed, so it is returned and not stored.
+    /// `mutation` moves after the invalidation, so it cannot serve here.
+    composed_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic counter bumped on every entry addition/removal; used to
     /// invalidate derived caches (currently the event catalog) cheaply.
     mutation: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped when entries of a package other than the
+    /// workspace are added, removed or replaced. See
+    /// [`SymbolIndex::package_generation`].
+    package_mutation: std::sync::atomic::AtomicU64,
     /// Cached publisher/subscriber catalog rebuilt lazily when `mutation`
     /// advances, so repeated event queries avoid a full-index scan.
     event_catalog: std::sync::RwLock<Option<events::EventCatalogCache>>,
@@ -161,11 +173,14 @@ impl SymbolIndex {
             by_extends: DashMap::new(),
             by_package: DashMap::new(),
             all: DashMap::new(),
+            by_address: DashMap::new(),
             next_id: std::sync::atomic::AtomicUsize::new(0),
             app_paths: DashMap::new(),
             source_path_cache: DashMap::new(),
             composed_cache: DashMap::new(),
+            composed_epoch: std::sync::atomic::AtomicU64::new(0),
             mutation: std::sync::atomic::AtomicU64::new(0),
+            package_mutation: std::sync::atomic::AtomicU64::new(0),
             event_catalog: std::sync::RwLock::new(None),
         }
     }
@@ -175,6 +190,28 @@ impl SymbolIndex {
     fn note_mutation(&self) {
         self.mutation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// [`Self::note_mutation`] for a change that touched `entries`, which
+    /// also moves the package generation when one of them is not a workspace
+    /// entry.
+    fn note_mutation_of<'a>(&self, mut entries: impl Iterator<Item = &'a SymbolEntry>) {
+        if entries.any(|entry| !crate::source_availability::is_workspace_package(&entry.package)) {
+            self.package_mutation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.note_mutation();
+    }
+
+    /// The generation of the package entries: it moves when entries of a
+    /// package other than the workspace are added, removed or replaced, and
+    /// not when only the workspace entries change.
+    ///
+    /// Caches built from the package entries alone key on it, so rewriting
+    /// the workspace entries on a call graph build leaves them valid.
+    pub fn package_generation(&self) -> u64 {
+        self.package_mutation
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The current entry-set generation.

@@ -58,6 +58,14 @@ pub(crate) fn debugger_line_to_client(line: i64, lines_start_at_1: bool) -> i64 
     }
 }
 
+/// BC line of an object to the client's line in the object's file. BC counts
+/// lines inside the object's compilation unit, so the object's
+/// [`object_line_shift`] comes off, as DebugAdapterStackTraceHandler.cs:80-101
+/// does. The editor adapter and the daemon session both use this.
+pub(crate) fn server_line_to_client(line: i64, lines_start_at_1: bool, line_shift: i64) -> i64 {
+    debugger_line_to_client(line, lines_start_at_1).saturating_sub(line_shift)
+}
+
 /// Same rule for columns (`ConvertClientColumnToDebuggerColumn`, DebugHelper.cs:114-121).
 pub(crate) fn debugger_column_to_client(column: i64, columns_start_at_1: bool) -> i64 {
     if columns_start_at_1 && column > 0 {
@@ -101,19 +109,38 @@ pub fn object_line_shift(source: &str, objects: &[(usize, usize)], index: usize)
     if objects.len() < 2 || index == 0 || index >= objects.len() {
         return 0;
     }
-    let first_start = source
+    let first_start = first_object_start(source, objects);
+    let this_start = objects[index - 1].1 + 1;
+    i64::try_from(first_start).unwrap_or(0) - i64::try_from(this_start).unwrap_or(0)
+}
+
+/// How many rows at the top of the file belong to the compilation unit of the
+/// object at `index`: the `using` and `namespace` header that every unit
+/// starts with. The unit is these rows followed by the file from row
+/// `header rows - shift` on, with the shift of [`object_line_shift`]. 0 when
+/// the shift is 0, as the unit then starts at the top of the file.
+pub fn object_header_rows(source: &str, objects: &[(usize, usize)], index: usize) -> usize {
+    if objects.len() < 2 || index == 0 || index >= objects.len() {
+        return 0;
+    }
+    first_object_start(source, objects)
+}
+
+/// The row at which the first object's leading trivia starts: the row after
+/// the last `using` or `namespace` line above it, or 0.
+fn first_object_start(source: &str, objects: &[(usize, usize)]) -> usize {
+    source
         .lines()
         .take(objects[0].0)
         .enumerate()
         .filter(|(_, text)| {
-            let text = text.trim_start();
+            // trim_start keeps a byte order mark, so strip it before the test.
+            let text = text.trim_start_matches('\u{feff}').trim_start();
             text.starts_with("using ") || text.starts_with("namespace ")
         })
         .map(|(row, _)| row + 1)
         .last()
-        .unwrap_or(0);
-    let this_start = objects[index - 1].1 + 1;
-    i64::try_from(first_start).unwrap_or(0) - i64::try_from(this_start).unwrap_or(0)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -132,6 +159,31 @@ mod tests {
         assert_eq!(shift, 1 - 5);
         assert_eq!(8 + shift, 4);
         assert_eq!(object_line_shift(source, &objects[1..], 0), 0);
+    }
+
+    #[test]
+    fn byte_order_mark_before_the_namespace_line_is_a_header() {
+        let with_bom =
+            "\u{feff}namespace X;\n\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let without_bom =
+            "namespace X;\n\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let objects = [(2, 4), (6, 9)];
+        assert_eq!(
+            object_line_shift(with_bom, &objects, 1),
+            object_line_shift(without_bom, &objects, 1)
+        );
+        assert_eq!(object_line_shift(with_bom, &objects, 1), 1 - 5);
+    }
+
+    #[test]
+    fn crlf_lines_give_the_same_shift() {
+        let lf = "using System;\n\ntable 50200 T\n{\n}\n\ncodeunit 50100 C\n{\n    x;\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let objects = [(2, 4), (6, 9)];
+        assert_eq!(
+            object_line_shift(&crlf, &objects, 1),
+            object_line_shift(lf, &objects, 1)
+        );
     }
 
     #[test]

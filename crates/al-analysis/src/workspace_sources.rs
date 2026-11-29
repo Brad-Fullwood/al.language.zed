@@ -154,8 +154,7 @@ pub(crate) fn snapshot_with_skipped(
     let mut sources = Vec::with_capacity(coherent.len());
     let mut skipped = Vec::new();
     for source in coherent {
-        let symbols = workspace.file_index.preprocessor_symbols_for(&source.path);
-        match validate_object_source(source, &symbols) {
+        match validate_object_source(source) {
             Ok(valid) => sources.push(valid),
             Err(error) => {
                 // Every error `validate_object_source` can produce names a
@@ -212,13 +211,39 @@ pub(crate) fn coherent_snapshot(
 
 fn validate_object_source(
     source: CoherentWorkspaceSource,
-    symbols: &[String],
 ) -> Result<WorkspaceSource, WorkspaceSourceError> {
     let CoherentWorkspaceSource { path, text, tree } = source;
+    let (objects, dropped) = validate_declarations(&path, &text, &tree)?;
+    for error in dropped {
+        tracing::warn!(
+            path = %path.display(),
+            reason = %error,
+            "workspace snapshot: skipping one object declaration in a multi-object file"
+        );
+    }
+    Ok(WorkspaceSource {
+        path,
+        text,
+        tree,
+        object: objects[0].clone(),
+        objects,
+    })
+}
+
+/// The validated object declarations of one parsed file, in document order,
+/// and the errors of the later declarations that were dropped. The first
+/// entry is the file's first declaration. A file with a syntax error or no
+/// usable first declaration is an error.
+///
+/// The error text of a syntax error comes from `tree`, the cached parse, so
+/// no file is parsed again.
+pub(crate) fn validate_declarations(
+    path: &std::path::Path,
+    text: &str,
+    tree: &tree_sitter::Tree,
+) -> Result<(Vec<WorkspaceObjectDeclaration>, Vec<WorkspaceSourceError>), WorkspaceSourceError> {
     if tree.root_node().has_error() {
-        let parsed = al_syntax::AlParser::parse_quick_with_symbols(&text, symbols);
-        let details = parsed
-            .errors
+        let details = al_syntax::AlParser::errors_from_tree(tree, text.as_bytes())
             .iter()
             .take(3)
             .map(|error| {
@@ -232,7 +257,7 @@ fn validate_object_source(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(WorkspaceSourceError::ParseSource {
-            path,
+            path: path.to_path_buf(),
             details: if details.is_empty() {
                 "tree-sitter reported an error node".to_string()
             } else {
@@ -241,34 +266,27 @@ fn validate_object_source(
         });
     }
 
-    let mut declarations = al_syntax::find_object_declarations(&tree, &text).into_iter();
-    let info = declarations
-        .next()
-        .ok_or_else(|| WorkspaceSourceError::MissingObjectDeclaration { path: path.clone() })?;
-    let object = validate_declaration(&path, info)?;
+    let mut declarations = al_syntax::find_object_declarations(tree, text).into_iter();
+    let info =
+        declarations
+            .next()
+            .ok_or_else(|| WorkspaceSourceError::MissingObjectDeclaration {
+                path: path.to_path_buf(),
+            })?;
+    let object = validate_declaration(path, info)?;
 
     // A later declaration that does not validate is dropped rather than
     // failing the file: the objects before it are still usable, and the file
     // is not skipped wholesale over a scratch object at the bottom.
-    let mut objects = vec![object.clone()];
+    let mut objects = vec![object];
+    let mut dropped = Vec::new();
     for info in declarations {
-        match validate_declaration(&path, info) {
+        match validate_declaration(path, info) {
             Ok(declaration) => objects.push(declaration),
-            Err(error) => tracing::warn!(
-                path = %path.display(),
-                reason = %error,
-                "workspace snapshot: skipping one object declaration in a multi-object file"
-            ),
+            Err(error) => dropped.push(error),
         }
     }
-
-    Ok(WorkspaceSource {
-        path,
-        text,
-        tree,
-        object,
-        objects,
-    })
+    Ok((objects, dropped))
 }
 
 fn validate_declaration(

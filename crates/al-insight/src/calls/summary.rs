@@ -9,7 +9,6 @@
 //! path uses, so both paths give the same graph.
 
 use super::*;
-use std::collections::BTreeMap;
 
 /// What the graph and transaction lint read from one parsed source file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17,17 +16,17 @@ pub struct SourceFileSummary {
     /// Where the file came from, for example its path inside a package archive.
     pub archive_path: String,
     /// Every object the file declares, in document order.
-    pub objects: Vec<ObjectSummary>,
+    pub objects: Box<[ObjectSummary]>,
 }
 
 /// One object declaration of a summarized file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectSummary {
     /// The declaration keyword as the grammar reports it, for example `codeunit`.
-    pub kind: String,
+    pub kind: CompactString,
     pub id: Option<i64>,
     /// The object name with its original casing.
-    pub name: String,
+    pub name: CompactString,
     /// Where the declaration starts in the file, which orders objects the
     /// same way the tree path does.
     pub start_byte: usize,
@@ -35,10 +34,10 @@ pub struct ObjectSummary {
     /// eager edge resolution.
     pub call_suffixes: usize,
     /// Every procedure and trigger, in registration order.
-    pub procedures: Vec<ProcedureDecl>,
+    pub procedures: Box<[ProcedureDecl]>,
     /// Lowercase procedure name to the calls of every declaration of that
     /// name, in document order: each field's `OnValidate`, each overload.
-    pub calls: BTreeMap<String, Vec<ProcedureCalls>>,
+    pub calls: SortedMap<CompactString, Box<[ProcedureCalls]>>,
     /// The calls in the section heads of the object (page `field(...; Expr)`,
     /// report `column(...; Expr)`). The object is their caller.
     #[serde(default)]
@@ -46,7 +45,7 @@ pub struct ObjectSummary {
     /// The effects of every procedure and trigger of this object, in the
     /// order [`node_effect_sites`] finds them. Transaction lint credits them
     /// to this object.
-    pub effects: Vec<ProcedureEffectSites>,
+    pub effects: Box<[ProcedureEffectSites]>,
 }
 
 impl SourceFileSummary {
@@ -64,29 +63,29 @@ impl SourceFileSummary {
                 let mut call_suffixes = 0;
                 count_call_suffixes(node, &mut call_suffixes);
                 let procedures = procedure_decls_in_node(node, bytes);
-                let mut calls = BTreeMap::new();
+                let mut calls = Vec::new();
                 let mut declarations = procedures_by_name(node, bytes);
                 for decl in &procedures {
-                    let key = decl.name.to_lowercase();
+                    let key = decl.name.as_str().to_lowercase();
                     let Some(nodes) = declarations.remove(&key) else {
                         continue;
                     };
-                    let declared: Vec<ProcedureCalls> = nodes
+                    let declared: Box<[ProcedureCalls]> = nodes
                         .into_iter()
                         .map(|proc_node| ProcedureCalls::from_node(proc_node, source))
                         .collect();
-                    calls.insert(key, declared);
+                    calls.push((CompactString::from(key), declared));
                 }
                 ObjectSummary {
-                    kind: info.kind,
+                    kind: info.kind.into(),
                     id: info.id,
-                    name: info.name,
+                    name: info.name.into(),
                     start_byte: info.range.start_byte,
                     call_suffixes,
-                    procedures,
-                    calls,
+                    procedures: procedures.into_boxed_slice(),
+                    calls: calls.into_iter().collect(),
                     head_calls: ProcedureCalls::from_object_heads(node, source),
-                    effects: node_effect_sites(node, tree, source),
+                    effects: node_effect_sites(node, tree, source).into_boxed_slice(),
                 }
             })
             .collect();
@@ -96,39 +95,57 @@ impl SourceFileSummary {
         }
     }
 
-    /// Bytes this summary owns: struct sizes plus string and vector
-    /// capacities. Allocator overhead is not counted.
+    /// Bytes this summary owns: struct sizes and the heap bytes of its strings
+    /// and slices. Allocator overhead per allocation is not counted.
     pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        fn vec<T>(items: &[T]) -> usize {
+            std::mem::size_of_val(items)
+        }
         fn pairs(pairs: &[(String, String)]) -> usize {
-            std::mem::size_of_val(pairs)
+            vec(pairs)
                 + pairs
                     .iter()
                     .map(|(a, b)| a.capacity() + b.capacity())
                     .sum::<usize>()
         }
-        fn map(map: &BTreeMap<String, String>) -> usize {
-            map.iter()
-                .map(|(k, v)| std::mem::size_of::<(String, String)>() + k.capacity() + v.capacity())
-                .sum()
+        // A name of up to 24 bytes is held inline and owns no heap bytes.
+        fn name(name: &CompactString) -> usize {
+            if name.is_heap_allocated() {
+                name.capacity()
+            } else {
+                0
+            }
+        }
+        fn names<V>(map: &SortedMap<CompactString, V>) -> usize {
+            std::mem::size_of_val(map.entries()) + map.keys().map(name).sum::<usize>()
+        }
+        fn name_pairs(map: &SortedMap<CompactString, CompactString>) -> usize {
+            names(map) + map.iter().map(|(_, value)| name(value)).sum::<usize>()
         }
         fn site(site: &CallSite) -> usize {
-            std::mem::size_of::<CallSite>()
-                + match site {
-                    CallSite::BareCall { name } => name.capacity(),
-                    CallSite::MemberCall { object, method } => {
-                        object.capacity() + method.capacity()
-                    }
-                    CallSite::RecordOp { variable, .. } => variable.capacity(),
-                    CallSite::CodeunitRun { target } => target.capacity(),
-                }
+            match site {
+                CallSite::BareCall { name: called } => name(called),
+                CallSite::MemberCall { object, method } => name(object) + name(method),
+                CallSite::RecordOp { variable, .. } => name(variable),
+                CallSite::CodeunitRun { target } => name(target),
+            }
+        }
+        fn calls(calls: &ProcedureCalls) -> usize {
+            std::mem::size_of_val(&*calls.call_sites)
+                + calls.call_sites.iter().map(site).sum::<usize>()
+                + name_pairs(&calls.record_vars)
+                + name_pairs(&calls.object_vars)
+                + names(&calls.object_var_kinds)
         }
         fn effect(effect: &EffectSite) -> usize {
-            std::mem::size_of::<EffectSite>() + effect.label.capacity()
+            effect.label.capacity()
         }
         fn procedure_effects(sites: &ProcedureEffectSites) -> usize {
-            std::mem::size_of::<ProcedureEffectSites>()
-                + sites.name.capacity()
+            name(&sites.name)
                 + pairs(&sites.attributes)
+                + vec(&sites.writes)
+                + vec(&sites.commits)
                 + sites.writes.iter().map(effect).sum::<usize>()
                 + sites.commits.iter().map(effect).sum::<usize>()
         }
@@ -136,47 +153,28 @@ impl SourceFileSummary {
             .objects
             .iter()
             .map(|object| {
-                std::mem::size_of::<ObjectSummary>()
-                    + object.kind.capacity()
-                    + object.name.capacity()
+                name(&object.kind)
+                    + name(&object.name)
+                    + vec(&object.procedures)
                     + object
                         .procedures
                         .iter()
-                        .map(|decl| {
-                            std::mem::size_of::<ProcedureDecl>()
-                                + decl.name.capacity()
-                                + pairs(&decl.attributes)
-                        })
+                        .map(|decl| name(&decl.name) + pairs(&decl.attributes))
                         .sum::<usize>()
+                    + names(&object.calls)
                     + object
                         .calls
                         .iter()
-                        .map(|(name, declared)| {
-                            name.capacity()
-                                + declared
-                                    .iter()
-                                    .map(|calls| {
-                                        std::mem::size_of::<ProcedureCalls>()
-                                            + calls.call_sites.iter().map(site).sum::<usize>()
-                                            + map(&calls.record_vars)
-                                            + map(&calls.object_vars)
-                                            + calls
-                                                .object_var_kinds
-                                                .keys()
-                                                .map(|k| {
-                                                    std::mem::size_of::<(String, ObjectKind)>()
-                                                        + k.capacity()
-                                                })
-                                                .sum::<usize>()
-                                    })
-                                    .sum::<usize>()
+                        .map(|(_, declared)| {
+                            vec(declared) + declared.iter().map(calls).sum::<usize>()
                         })
                         .sum::<usize>()
-                    + object.head_calls.call_sites.iter().map(site).sum::<usize>()
+                    + calls(&object.head_calls)
+                    + vec(&object.effects)
                     + object.effects.iter().map(procedure_effects).sum::<usize>()
             })
             .sum();
-        std::mem::size_of::<Self>() + self.archive_path.capacity() + objects
+        size_of::<Self>() + vec(&self.objects) + self.archive_path.capacity() + objects
     }
 }
 
@@ -229,11 +227,11 @@ pub fn register_dependency_summary_nodes(
         let object_kind = declared_object_kind(path, &object.kind)?;
         let object_id = declared_object_id(path, object.id, object_kind)?;
         let object_index = insight.ensure_node(
-            NodeKey::Object(object_kind, object.name.to_lowercase()),
+            NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
             InsightNode::Object {
                 kind: object_kind,
                 id: object_id,
-                name: object.name.clone(),
+                name: object.name.to_string(),
                 package: "dependency-source".to_string(),
             },
         );
@@ -307,8 +305,8 @@ fn resolve_summary_objects<'a>(
                 .ok_or_else(|| SourceGraphError::MissingCallableNode {
                     path: path.to_path_buf(),
                     kind: object_kind,
-                    object: object.name.clone(),
-                    member: decl.name.clone(),
+                    object: object.name.to_string(),
+                    member: decl.name.to_string(),
                 })?;
             if !needs_resolution(call_graph.resolution_state(proc_id)) {
                 continue;
@@ -343,4 +341,185 @@ fn resolve_summary_objects<'a>(
         );
     }
     Ok(resolved)
+}
+
+/// Which dependency procedures a summary pass resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryPass {
+    /// [`populate_summary_call_edges`]: the objects at or above the fanout
+    /// threshold.
+    HighFanout,
+    /// [`resolve_all_summary_call_edges`]: every object.
+    All,
+}
+
+/// The changes one summary pass made to a call graph, with the state of the
+/// nodes the pass reads as it found them.
+///
+/// The pass reads the resolution state of each procedure it may resolve and
+/// the outgoing edges of each caller it adds an edge from. Everything else it
+/// reads comes from the summaries, the symbol index and the insight graph. On
+/// a call graph of the same insight graph, whose read nodes are in the same
+/// state, with the same summaries and symbols, the pass makes the same
+/// changes, so [`replay_summary_pass`] makes them without resolving again.
+#[derive(Debug)]
+pub struct SummaryEdges {
+    pass: SummaryPass,
+    changes: Vec<CallGraphChange>,
+    read_nodes: Vec<NodeId>,
+    /// The read nodes that had a state or an outgoing edge, with both.
+    touched: HashMap<NodeId, (EdgeResolutionState, Vec<(NodeId, EdgeKind)>)>,
+}
+
+impl SummaryEdges {
+    pub fn pass(&self) -> SummaryPass {
+        self.pass
+    }
+
+    /// Bytes the recording holds, without allocator overhead.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.changes.capacity() * size_of::<CallGraphChange>()
+            + self.read_nodes.capacity() * size_of::<NodeId>()
+            + self
+                .touched
+                .values()
+                .map(|(_, edges)| {
+                    size_of::<(NodeId, (EdgeResolutionState, Vec<(NodeId, EdgeKind)>))>()
+                        + edges.capacity() * size_of::<(NodeId, EdgeKind)>()
+                })
+                .sum::<usize>()
+    }
+}
+
+fn node_state(
+    call_graph: &CallGraph,
+    node: NodeId,
+) -> Option<(EdgeResolutionState, Vec<(NodeId, EdgeKind)>)> {
+    let state = call_graph.resolution_state(node);
+    let edges = call_graph.callees_of(node);
+    if state == EdgeResolutionState::Unresolved && edges.is_empty() {
+        return None;
+    }
+    Some((
+        state,
+        edges
+            .iter()
+            .map(|edge| (edge.to, edge.kind.clone()))
+            .collect(),
+    ))
+}
+
+/// The objects a pass resolves, in the order it resolves them.
+fn pass_objects<'a>(
+    files: &[SummarizedFile<'a>],
+    pass: SummaryPass,
+) -> Vec<(&'a Path, &'a ObjectSummary)> {
+    let objects = summarized_objects(files);
+    match pass {
+        SummaryPass::All => objects,
+        SummaryPass::HighFanout => {
+            if objects.is_empty() {
+                return objects;
+            }
+            let threshold = tier1_threshold_of(
+                objects
+                    .iter()
+                    .map(|(_, object)| object.call_suffixes)
+                    .collect(),
+            );
+            objects
+                .into_iter()
+                .filter(|(_, object)| object.call_suffixes >= threshold)
+                .collect()
+        }
+    }
+}
+
+/// Every procedure node a pass may resolve and every object node it adds a
+/// head call edge from.
+fn pass_read_nodes(
+    objects: &[(&Path, &ObjectSummary)],
+    insight: &InsightGraph,
+) -> Result<Vec<NodeId>, SourceGraphError> {
+    let mut nodes = Vec::new();
+    for (path, object) in objects {
+        let object_kind = declared_object_kind(path, &object.kind)?;
+        for decl in &object.procedures {
+            nodes.push(
+                callable_node_id(insight, object_kind, &object.name, &decl.name).ok_or_else(
+                    || SourceGraphError::MissingCallableNode {
+                        path: path.to_path_buf(),
+                        kind: object_kind,
+                        object: object.name.to_string(),
+                        member: decl.name.to_string(),
+                    },
+                )?,
+            );
+        }
+        if let Some(object_node) = CallGraph::node_id_for(
+            insight,
+            &NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
+        ) {
+            nodes.push(object_node);
+        }
+    }
+    nodes.sort_by_key(|node| node.0);
+    nodes.dedup();
+    Ok(nodes)
+}
+
+/// Run `pass` over `files` and record what it changed. The recording is
+/// `None` when the pass changed a node outside the ones it was found to read,
+/// so a replay could not be checked.
+pub fn run_summary_pass_recorded(
+    files: &[SummarizedFile<'_>],
+    symbols: &SymbolIndex,
+    insight: &InsightGraph,
+    call_graph: &mut CallGraph,
+    pass: SummaryPass,
+) -> Result<Option<SummaryEdges>, SourceGraphError> {
+    let objects = pass_objects(files, pass);
+    let read_nodes = pass_read_nodes(&objects, insight)?;
+    let touched = read_nodes
+        .iter()
+        .filter_map(|node| node_state(call_graph, *node).map(|state| (*node, state)))
+        .collect();
+    call_graph.start_recording();
+    let outcome = match pass {
+        SummaryPass::HighFanout => populate_summary_call_edges(files, symbols, insight, call_graph),
+        SummaryPass::All => resolve_all_summary_call_edges(files, symbols, insight, call_graph),
+    };
+    let changes = call_graph.take_recording();
+    outcome?;
+    let covered = changes.iter().all(|change| {
+        let node = match change {
+            CallGraphChange::Edge(edge) => edge.from,
+            CallGraphChange::State(node, _) => *node,
+        };
+        read_nodes
+            .binary_search_by_key(&node.0, |read| read.0)
+            .is_ok()
+    });
+    Ok(covered.then_some(SummaryEdges {
+        pass,
+        changes,
+        read_nodes,
+        touched,
+    }))
+}
+
+/// Make the changes of `recorded` on `call_graph` when every node the pass
+/// reads is in the state the recording found it in. Returns whether it did.
+/// `call_graph` must be a graph of the insight graph the recording was made
+/// on, with the same summaries and symbol index.
+pub fn replay_summary_pass(recorded: &SummaryEdges, call_graph: &mut CallGraph) -> bool {
+    let same = recorded
+        .read_nodes
+        .iter()
+        .all(|node| node_state(call_graph, *node).as_ref() == recorded.touched.get(node));
+    if same {
+        call_graph.apply_changes(&recorded.changes);
+    }
+    same
 }

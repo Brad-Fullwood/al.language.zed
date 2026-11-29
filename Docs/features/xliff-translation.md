@@ -48,8 +48,10 @@ existing `.g.xlf`/language files stay compatible.
   the app.json `features` array) adds the units alc synthesizes for objects, actions and option fields
   without a caption. `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and
   `TranslationsWithNamespaces` are not honoured: locked text stays out, there is no `.lcg` file, and
-  the units have no namespace prefix. Two smaller limits: the unit order differs from alc's, and a
-  target written with a namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
+  the units have no namespace prefix. `xlf generate` orders the units by id, ignoring case, as the
+  `.g.xlf` inside the native `.app` build does. alc orders them by object type, object name and
+  declaration, so a file alc wrote lists the same units in another order. A target written with a
+  namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
 
   **Verified against alc 18.1.** `crates/al-analysis/tests/xliff_alc.rs` compares ids and
   `al-object-target` with the `.g.xlf` alc wrote for a synthetic project, for `TranslationFile` and
@@ -63,6 +65,10 @@ existing `.g.xlf`/language files stay compatible.
 - **Parsing** (`parse_xliff`): reads an existing language file (e.g. `de-DE.xlf`), preserving targets
   and states. A duplicate `trans-unit id` in the input keeps the *first* occurrence (document order)
   and logs a warning, so a malformed file cannot silently overwrite a reviewed translation.
+  An XML reader reads any well-formed XLIFF 1.2 layout, including a whole unit on one line and
+  character references such as `&#246;`. Malformed XML is refused with an error, and `xlf refresh`
+  then writes nothing. A path that is not a regular file (a FIFO or a device) is refused before it
+  is opened.
 - **Refresh** (`refresh_xliff`): merges the generated base into an existing translation, carrying over
   existing translations/state and marking changed source as `needs-review-translation`. Units no
   longer present in the base are **kept** with state `final` (they are not deleted), appended in

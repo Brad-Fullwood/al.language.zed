@@ -72,7 +72,18 @@ Output events:
   set against (see below).
 
 Disconnect to finish. The adapter downloads the snapshot, saves the zip under `snapshotOutputPath`
-and prints `Snapshot saved to <path>`. If the finish fails, the session record stays on this machine and `al-explorer snapshot finish` retries it. If saving the zip to the output folder fails, `finish` keeps it at `<store dir>/<context>.zip`, where the store dir is `<local data dir>/al-lsp/snapshot-sessions` and the context name is lower case. The error message names that path. When the adapter creates the output folder it also writes
+and prints `Snapshot saved to <path>`. The adapter saves the scenario `label` in the session record, so `al-explorer snapshot status` and `finish` find the configuration of a Zed capture by that label. When the label is no longer in the configuration file, the configuration with the same tenant, environment, server and snapshot port is used when exactly one matches. If the finish fails before the server has finished the capture, the session record stays on this machine and `al-explorer snapshot finish` retries it. After the server has finished, a second finish returns nothing, and the message says so.
+
+Before it asks the server to finish, `finish` creates a staging file `.<context>.zip.partial` in the store dir (`<local data dir>/al-lsp/snapshot-sessions`, context in lower case), and it does not finish when that fails. The zip is then written to these places, in order:
+
+1. The staging file in the store dir.
+2. The output folder. On success the staging file is removed.
+3. When the output folder fails, the staging file is renamed to `<store dir>/<context>.zip`.
+4. When the staging write failed as well (for example a full disk that holds both the store and the project), a private folder on the runtime filesystem: `$XDG_RUNTIME_DIR/al-lsp/snapshot-recovery`, or a new `al-lsp-snapshot-<pid>-<n>` folder under the temp dir when there is no runtime dir.
+
+If a staging file from an earlier finish already holds a complete zip, finish moves it to `<store dir>/<context>.zip`, stops without asking the server, and names that path.
+
+The message names the path where the zip was kept. The zip is lost only when the store, the output folder and the recovery folder all cannot be written. The message then names the three places and gives the byte count. When the adapter creates the output folder it also writes
 a `.gitignore` with `*` into it. An existing folder is left alone. `al-explorer snapshot finish` does the same from a
 terminal.
 
@@ -137,8 +148,17 @@ breakpoints in that file become snappoints in the real object. A symbol outline 
 when the package ships no source) has no real line numbers, so a breakpoint in it is refused.
 
 From the CLI or MCP, give the object form `<type>:<id or name>:<line>[?condition]`, for example
-`page:42:2530`, or a file form `<file>:<line>[?condition]`. Types are table, report, codeunit,
-xmlport, page, query, pageextension, tableextension and reportextension. Lines are 1-based.
+`page:42:2530` or `page:"Sales Order":2530`, or a file form `<file>:<line>[?condition]`. Types are
+table, report, codeunit, xmlport, page, query, pageextension, tableextension and reportextension.
+Lines are 1-based. A name with a space or a colon goes in double quotes. It is looked up in the
+workspace and its packages, and a name that matches no object or several objects is refused with the
+ids it found.
+
+The two forms count lines differently. In the file form the line is the file's line, as the editor
+shows it. In the object form the line is counted in the object's own unit, which is the line
+`snapshot show` and the snapshot's source print for that object. In a file with one object the two
+are the same. In a file with several objects, an object's unit starts on the line after the previous
+object closes, with the file's `using` and `namespace` lines in front.
 
 Line numbers must match the code the server runs. The adapter compares the BaseApp version of the
 environment (read through the Automation API) with the package the snappoint came from and with the
@@ -154,7 +174,7 @@ All commands run through the daemon and use a launch configuration from `.zed/de
 al-explorer --tenant <GUID> snapshot start --config "Sandbox" --break-on-next WebClient \
   --user user@contoso.com --snap page:42:2530 --snap page:42:2531
 
-# status: the latest session, or --context <guid>
+# status: the newest unfinished session of this project, or --context <guid>
 al-explorer --tenant <GUID> snapshot status
 
 # finish: download and save the zip, default folder .snapshots
@@ -171,9 +191,8 @@ A customer tenant also needs `--purpose <TEXT>`. A refusal by the tenant guard e
 
 `start` requires `--break-on-next` and takes `--config` (default: the first configuration), `--snap` (repeatable, optional),
 `--user`, `--session-id`, `--verbosity snappoint|full` (default `snappoint`) and `--allow-production`.
-`status` and `finish` take `--context`, `finish` also `--out` (a folder inside the project, relative or absolute). `show` takes `--vars`, `--fields`,
-`--stop` and `--json`. The session record is kept on this machine, so `status` and `finish` find the
-latest session without arguments.
+`status` and `finish` take `--context` and `--allow-production` (required for a Production environment), `finish` also `--out` (a folder inside the project, relative or absolute). `show` takes `--vars`, `--fields`,
+`--stop` and `--json`. `--vars` applies to the text and the JSON output. `--fields` shapes the text output only, because JSON carries the whole record. The session record is kept on this machine, so `status` and `finish` use the newest unfinished session started in this project when `--context` is left out.
 
 ## MCP
 

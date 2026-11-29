@@ -43,13 +43,13 @@ Each feature below names the query module that implements the (transport-agnosti
 | **Completion** | `queries/completions.rs` | Context-driven (member / enum `::` / type `:` / default). Member completion via `resolution::resolve_expression_type` + builtin methods. Type position offers builtin types + workspace tables/enums/codeunits/interfaces (capped). The default (statement) context offers keywords, implicit variables, local procedures, variables in scope, builtin functions (`Message`, `Error`, `Format`) and static system objects (`Database`, `Session`, `System`), and no object or builtin type names. Has a cached "blank completion at top level" fast path. Falls back to the bridge (`completions_at`). |
 | **Go to definition** | `queries/definition.rs` | Member → receiver type → member def. Object name → workspace or package symbol. Local var. Same-file procedure. Can synthesize a **virtual file** to navigate into `.app` package symbols. |
 | **Find references** | `queries/references.rs` | Current-file variable refs + event-subscriber string-literal refs + all workspace files. Dedups exact spans. Runs on `spawn_blocking` for cancellation on large files. |
-| **Rename / prepare rename** | `queries/rename.rs` | Produces a `WorkspaceEdit`. Local variables/parameters are renamed only within their procedure to avoid clobbering same-named identifiers elsewhere. Cross-file symbols rename workspace-wide. Preserves `"quoted"` identifiers. |
+| **Rename / prepare rename** | `queries/rename.rs` | Produces a `WorkspaceEdit`. Local variables/parameters are renamed only within their procedure to avoid clobbering same-named identifiers elsewhere. Cross-file symbols rename workspace-wide. Symbols declared in a symbol package (objects, fields and procedures of dependencies) are not renamed, since their declaration is read only. Preserves `"quoted"` identifiers. |
 | **Document symbols** | `queries/symbols.rs` (+ `al-syntax/src/symbols/`) | Hierarchical outline (object → procedures/triggers/events/fields/keys/enum values/controls). |
 | **Workspace symbols** | `queries/search.rs` | Case-insensitive substring search across objects and child members. |
 | **Semantic tokens** | `queries/semantic_tokens.rs` (+ `syntax/tokens.rs`) | Full-document, delta-encoded. `spawn_blocking`. |
 | **Inlay hints** | `queries/inlay_hints.rs` | Parameter-name hints at call sites (default on) and return-type hints on procedures (default off), with type-aware overload resolution. Uses cached doc symbols where available. |
 | **CodeLens** | `queries/code_lens/` | Reference-count lenses on procedures/triggers/events. Profiler lenses (`⏱ Xms · N calls`) when an `.alcpuprofile` is loaded. Test status lenses (NotRun/Running/Pass/Fail/Skip) on `[Test]` procedures, carrying a `TestTarget`. |
-| **Signature help** | `queries/signature.rs` | Parameter list with active-parameter highlight. Overload picked by parameter count, widest as fallback. Bridge-backed `signature_help_full`. |
+| **Signature help** | `queries/signature.rs` | Parameter list with active-parameter highlight. Overload picked by parameter count, widest as fallback. |
 | **Formatting / range formatting** | `server/formatting.rs` (+ `al-syntax/src/formatting/`) | Takes indentation from the request's `tabSize`/`insertSpaces` and the rest from the `al.formatting.*` settings. Range formatting uses whole-document indent context. `al-explorer format` reads `.alformat.json` through `queries/format.rs` instead. |
 | **Folding** | `queries/folding.rs` (+ `syntax/folding.rs`) | Blocks, procedures, comment runs. |
 | **Diagnostics** | `queries/diagnostics.rs` + `server/diagnostics.rs` | Two-phase (below). |
@@ -101,7 +101,8 @@ changed, and a manifest that no longer parses leaves the one read before in use.
 `app.json` or debug configuration of an app in a subfolder of the project is ignored. A folder that had no `app.json` at startup is loaded as a
 project on `al.reindex`. The symbol package folders are listed again on `al.reindex`, after a symbol
 download and when a package setting changes, so a package copied into `.alpackages` by hand is
-loaded by `al.reindex`.
+loaded by `al.reindex`. A symbol package that cannot be read is skipped with a warning at
+startup and on `al.reindex`, and the other packages load.
 
 ## LSP execute commands
 
@@ -117,13 +118,17 @@ Handled in `server/commands.rs`:
 | `al.getStatus` | Health snapshot JSON (version, bridge presence, toolchain, indexed counts) |
 | `al.reindex` | Re-run workspace init in the background (aborting any in-flight reindex) |
 | `al.compile` | Build the project (`alc` when the toolchain is found, else the native emitter, `al.useOfficialCompiler` forces either) |
-| `al.applyRecommendedSettings` | Apply recommended Zed workspace settings for AL |
+| `al.applyRecommendedSettings` | Add the recommended AL settings that the Zed settings file (`~/.config/zed/settings.json` on Linux) does not set yet, keep the values it already sets, add `al-lsp` to the AL language servers, keep a `.bak` copy of the old file, and write through a symbolic link |
+
+On the first open of an AL project with no AL settings in Zed, the server asks once whether to add the recommended settings to Zed's settings file. Project diagnostics start while the question is open. When symbol packages are missing, the server asks whether to download them and starts project diagnostics after the answer.
 
 ### CodeLens command IDs
 
-CodeLens entries invoke `al.findReferences`, `al.showProfiler`, and `al.runTest`. All three are
-registered execute commands and reuse the same reference, profiler, and test services as the other
-entry points.
+CodeLens entries invoke `al.findReferences`, `al.showProfiler`, `al.runTest`, `al.showSubscribers`
+and `al.showEventSource`. All five are registered execute commands and reuse the same reference,
+profiler, test and event services as the other entry points. `al.runTest` runs the test through the
+daemon's `tests.run_batch`: a local test runs and its result is stored, a test that needs Business
+Central is reported as skipped.
 
 ## Microsoft comparison
 
@@ -186,9 +191,12 @@ The Zed extension resolves `al-lsp` in this order:
 
 `al-lsp` on `PATH` is not consulted. The extension passes `--extension-build
 <version>+git.<commit>[.dirty]` on every launch. `al-lsp` (`crates/al-lsp/src/extension_build.rs`)
-compares version and commit with its own build. On a mismatch it logs one line at start and sends
-one `window/showMessage` warning after `initialize` that names its build, its path and the
-extension build, and says to run `make install`. Same build, or no flag, is silent. Unknown flags
+compares version and commit with its own build. For a release download (an `al-lsp-v<version>`
+directory) it compares the version only, because the release is built from the tag and the
+extension from whatever the clone has checked out. On a mismatch it logs one line at start and
+sends one `window/showMessage` warning after `initialize` that names its build, its path and the
+extension build, and says what to do: `make install` on Linux and macOS, a clone of the release
+tag on Windows and for a release download. A matching build, or no flag, is silent. Unknown flags
 are ignored by `al-lsp`, so an older binary still starts.
 
 ## Log and project state
@@ -198,8 +206,11 @@ Every `al-lsp` process (editor server, daemons, MCP) appends to
 carries `pid=<id>` after the timestamp, so the lines of one process can be picked out. State that
 belongs to one project, such as `test-results.json`, lives in `$XDG_DATA_HOME/al-lsp/<hash of the
 project root>/` with a `project-root` file naming the project. At start `al-lsp` removes those
-directories whose project no longer exists. Directories written before the `project-root` file
-existed are kept, because nothing records which project they belong to.
+directories whose project folder has been missing at every start for 30 days. A folder on a drive
+that is not mounted counts as missing, so its history survives a month away. Directories written
+before the `project-root` file existed name no project. They are removed 30 days after this
+version first sees them, unless the project is opened in between, which writes the file. The
+check runs at most once a day.
 
 ## How to use
 

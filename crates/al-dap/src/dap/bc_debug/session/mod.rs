@@ -53,6 +53,37 @@ mod transport;
 
 use transport::*;
 
+/// Value-free text for a log line about a frame that did not parse. A frame
+/// that parses as an object with a `type` field logs that type and its byte
+/// length, so arguments and targets stay out of the log. Any other frame keeps
+/// its first 200 characters. The result is capped at 500 characters.
+fn frame_excerpt(part: &str) -> String {
+    const EXCERPT_CHARS: usize = 200;
+    const MAX_CHARS: usize = 500;
+    let text = match serde_json::from_str::<serde_json::Value>(part) {
+        Ok(serde_json::Value::Object(map)) if map.contains_key("type") => {
+            format!("type={} length={}", map["type"], part.len())
+        }
+        _ if part.chars().count() > EXCERPT_CHARS => {
+            let head: String = part.chars().take(EXCERPT_CHARS).collect();
+            format!("{head}… ({} bytes)", part.len())
+        }
+        _ => part.to_string(),
+    };
+    text.chars().take(MAX_CHARS).collect()
+}
+
+/// The kind and position of a parse error. serde's own text can quote a
+/// value of the frame, such as `invalid type: string "..."`.
+fn parse_error_position(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
 async fn route_signalr_message(
     msg: SignalRMessage,
     event_tx: &mpsc::Sender<SignalRMessage>,
@@ -202,9 +233,13 @@ impl BcDebugSession {
             .collect::<Vec<_>>()
             .join("&");
         let negotiate_url = format!("{hub_url}/negotiate?{query}&negotiateVersion=1");
+        // The negotiate URL carries the token in its query. Redirects and the
+        // Referer header would send it to any origin a 3xx names.
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(config.accept_invalid_certs)
             .connect_timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
             .build()
             .map_err(|e| DapError::ConnectionFailed(format!("HTTP client error: {e}")))?;
 
@@ -430,7 +465,11 @@ impl BcDebugSession {
                             return;
                         }
                     }
-                    Err(e) => warn!("Failed to parse coalesced SignalR message: {e}: {part}"),
+                    Err(e) => warn!(
+                        "Failed to parse coalesced SignalR message: {}: {}",
+                        parse_error_position(&e),
+                        frame_excerpt(&part)
+                    ),
                 }
             }
 
@@ -469,7 +508,11 @@ impl BcDebugSession {
                             }
                         }
                         Err(e) => {
-                            warn!("Failed to parse SignalR message: {e}: {part}");
+                            warn!(
+                                "Failed to parse SignalR message: {}: {}",
+                                parse_error_position(&e),
+                                frame_excerpt(part)
+                            );
                         }
                     }
                 }
@@ -967,35 +1010,24 @@ impl TestSignalRTx {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl BcDebugSession {
-    /// Test-only constructor that bypasses the SignalR negotiate + WebSocket
-    /// handshake performed by [`BcDebugSession::connect`], wiring up the exact
-    /// same internal channels so unit tests can drive `invoke()` and the public
-    /// debug operations against injected `SignalRMessage` responses.
+    /// Builds a session on fresh channels, as `connect()` would wire them, and
+    /// returns the injection ends. Spawns no tasks.
     ///
-    /// Returns the session plus three injection handles:
-    /// - `event_tx`: push `SignalRMessage`s (type-3 completions and type-1
-    ///   server-push callbacks) that the session's `invoke()` / drain paths
-    ///   consume — i.e. the channel the real WebSocket *reader* task feeds.
-    /// - `break_event_tx`: signal `wait_for_break_event()` (`true` = Break,
-    ///   `false` = session end) — the channel the reader task feeds.
-    /// - `ws_rx`: receives the JSON frames the session *sends* (the channel the
-    ///   real WebSocket *writer* task drains), so tests can assert the on-wire
-    ///   request shape.
+    /// The returned handles are the event and completion senders for
+    /// `SignalRMessage`s (type-3 is a completion, type-1 a server push), the
+    /// break-event sender (`true` for Break, `false` for session end) and the
+    /// receiver for outgoing JSON frames.
     ///
-    /// Behaviour-preserving: compiled only under `#[cfg(test)]`, spawns no
-    /// tasks, and constructs the struct with the identical field initialisers
-    /// `connect()` uses. It introduces no new runtime code path.
-    ///
-    /// Module-private (not `pub`): the in-file `tests` child module can reach it
-    /// while the private `SignalRMessage` type stays unexposed (no
+    /// Module-private (not `pub`) so `SignalRMessage` stays unexposed (no
     /// `private_interfaces` leak).
-    fn test_new(
+    fn test_wired(
         connection_id: String,
     ) -> (
         Self,
-        TestSignalRTx,
+        mpsc::Sender<SignalRMessage>,
+        mpsc::Sender<SignalRMessage>,
         mpsc::UnboundedSender<bool>,
         mpsc::Receiver<String>,
     ) {
@@ -1018,6 +1050,86 @@ impl BcDebugSession {
             break_event_rx: Mutex::new(break_event_rx),
             debugger_major: None,
         };
+        (session, event_tx, completion_tx, break_event_tx, ws_rx)
+    }
+
+    /// A session whose connection is already gone. The injection handles are
+    /// dropped, so the outgoing channel refuses the next `invoke` at once.
+    pub(crate) fn test_disconnected_owned(connection_id: &str) -> Self {
+        Self::test_wired(connection_id.to_string()).0
+    }
+
+    /// A session whose hub answers every call with the error completion
+    /// `error`, for tests in other crates. Must be built inside a tokio runtime.
+    pub fn test_refusing(connection_id: &str, error: &str) -> Self {
+        Self::test_refusing_recorded(connection_id, error).0
+    }
+
+    /// [`Self::test_refusing`] that also records the target of every call the
+    /// hub receives, in order.
+    pub fn test_refusing_recorded(
+        connection_id: &str,
+        error: &str,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (session, _event_tx, completion_tx, _break_event_tx, mut ws_rx) =
+            Self::test_wired(connection_id.to_string());
+        let error = error.to_string();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&targets);
+        tokio::spawn(async move {
+            while let Some(frame) = ws_rx.recv().await {
+                let parsed = serde_json::from_str::<serde_json::Value>(&frame).ok();
+                if let Some(target) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("target")?.as_str().map(str::to_string))
+                {
+                    recorded.lock().unwrap().push(target);
+                }
+                let id = parsed.and_then(|v| v.get("invocationId")?.as_str().map(str::to_string));
+                let Some(id) = id else { continue };
+                let reply = SignalRMessage {
+                    type_: 3,
+                    target: None,
+                    arguments: None,
+                    invocation_id: Some(id),
+                    result: None,
+                    error: Some(error.clone()),
+                };
+                if completion_tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (session, targets)
+    }
+
+    /// A session whose hub reads every call and answers none, for tests of a
+    /// caller's own timeout. Must be built inside a tokio runtime.
+    pub fn test_silent(connection_id: &str) -> Self {
+        let (session, event_tx, completion_tx, break_event_tx, mut ws_rx) =
+            Self::test_wired(connection_id.to_string());
+        tokio::spawn(async move {
+            let _held = (event_tx, completion_tx, break_event_tx);
+            while ws_rx.recv().await.is_some() {}
+        });
+        session
+    }
+}
+
+#[cfg(test)]
+impl BcDebugSession {
+    /// Test-only: `test_wired` with the two `SignalRMessage` senders wrapped in
+    /// `TestSignalRTx`, so the in-file tests can inject responses.
+    fn test_new(
+        connection_id: String,
+    ) -> (
+        Self,
+        TestSignalRTx,
+        mpsc::UnboundedSender<bool>,
+        mpsc::Receiver<String>,
+    ) {
+        let (session, event_tx, completion_tx, break_event_tx, ws_rx) =
+            Self::test_wired(connection_id);
         (
             session,
             TestSignalRTx {
@@ -1027,6 +1139,11 @@ impl BcDebugSession {
             break_event_tx,
             ws_rx,
         )
+    }
+
+    /// A session whose connection is already gone (see `test_disconnected_owned`).
+    pub(crate) fn test_disconnected(connection_id: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::test_disconnected_owned(connection_id))
     }
 }
 
@@ -1054,4 +1171,54 @@ async fn within<T>(
                 "Business Central did not answer within {deadline:?} during {phase}"
             ))
         })
+}
+
+#[cfg(test)]
+mod disconnected_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_disconnected_session_fails_stop_debugging() {
+        let session = BcDebugSession::test_disconnected("c1");
+        let error = session
+            .stop_debugging()
+            .await
+            .expect_err("a dropped connection cannot confirm StopDebugging");
+        assert!(matches!(error, DapError::ConnectionFailed(_)), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod frame_excerpt_tests {
+    use super::frame_excerpt;
+
+    #[test]
+    fn frame_excerpt_keeps_no_variable_values() {
+        // The frame has no closing brace, so it does not parse and the
+        // 200-character cut applies. The value starts after character 250.
+        let part = format!(
+            "{{\"type\":1,\"pad\":\"{}\",\"arguments\":[{{\"Value\":\"SECRET\"}}]",
+            "p".repeat(250)
+        );
+        let excerpt = frame_excerpt(&part);
+        assert!(!excerpt.contains("SECRET"), "{excerpt}");
+        assert!(excerpt.chars().count() <= 500, "{excerpt}");
+    }
+
+    #[test]
+    fn parse_error_text_quotes_no_value() {
+        let error = serde_json::from_str::<u32>(r#""SECRET""#).unwrap_err();
+        assert!(error.to_string().contains("SECRET"));
+        let text = super::parse_error_position(&error);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("line 1"), "{text}");
+    }
+
+    #[test]
+    fn frame_excerpt_of_a_parsed_frame_names_the_type() {
+        let part = r#"{"type":1,"arguments":[{"Value":"SECRET"}]}"#;
+        let excerpt = frame_excerpt(part);
+        assert!(excerpt.contains("type=1"), "{excerpt}");
+        assert!(!excerpt.contains("SECRET"), "{excerpt}");
+    }
 }

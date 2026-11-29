@@ -18,9 +18,10 @@ live in [ROADMAP.md](../ROADMAP.md).
 - A dependency `.app` package that embeds no AL source exposes declarations but
   not executable bodies, so call-graph analysis does not infer side effects it
   cannot observe there. Embedded source is indexed and joins the call graph.
-- External rulesets, probing paths, analyzer statistics, incremental mode, and
-  extra compiler options apply to the official `alc` backend. They do not change
-  the native emitter or in-process semantic bridge.
+- External rulesets, probing paths and extra compiler options apply to the
+  official `alc` backend. They do not change the native emitter or in-process
+  semantic bridge. Analyzer statistics and incremental mode are read from
+  `.vscode/settings.json` and not passed to `alc`, which has no such switch.
 
 ## Language services and symbols
 
@@ -34,6 +35,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   generated public-API outlines, and identity-only metadata. Generated outlines
   are not original package source, and extraction failures are reported as the
   fallback representation actually returned.
+- The inline test run button appears only beside a test procedure whose name
+  holds letters with their combining marks, digits, spaces, `_`, `-` and `.`,
+  inside the double quotes of a quoted name. The button hands the name to the "AL: Run Test" task, so a name
+  with any other character, such as `$`, `;` or a backtick, gets no button. Run
+  such a test from "AL: Run All Tests" or with `al-explorer test-run`.
 
 ## Native test runtime
 
@@ -53,10 +59,22 @@ live in [ROADMAP.md](../ROADMAP.md).
   entry/natural-exit paths, and condition-level MC/DC for compound
   IF/WHILE/REPEAT decisions. MC/DC vectors come from the original evaluation,
   so coverage does not repeat calls or alter runtime semantics.
-- `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay`
-  re-runs that exact indexed test method against an explicitly identified current BC runtime,
-  recreates its breakpoint conditions, and compares samples by stable source location. Capture and
-  replay require a reachable configured BC environment. `validate` and `diff` remain BC-free.
+- A Text field in a key sorts and range filters in exact character order (`A B Z a b é`).
+  Business Central compares letters first, then accent, then case (`a A b B é Z`, and
+  `e..f` holds `E` and `é` but not `F`). Code keys sort as on BC (`1 10 2 A1 A10 A2`).
+- AL the local runtime does not implement fails the test with a message that starts
+  `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
+  JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit
+  (`<D10>`, `<W3>`), a TableRelation check the runtime cannot make, a Dictionary key type it does
+  not support, a call to an object or procedure the workspace does not declare, and an enum no
+  workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
+  catchable error.
+- Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
+  expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
+  with a few nested blocks reaches after about 360 calls. Past either limit the test fails with
+  the `Not supported by the local runtime:` error.
+- `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay` needs the same client and returns the same
+  error. `validate` and `diff` work offline.
 
 ## Debugging and Business Central
 
@@ -66,8 +84,9 @@ live in [ROADMAP.md](../ROADMAP.md).
   family. Deployment against a specific BC service tier is a live-environment
   integration profile. `make live-bc-contracts` is that strict profile:
   absent tenant/environment/version/token inputs report `UNAVAILABLE` with exit
-  2, while the repository-owned fixture must pass completed publish/install,
-  the live DAP control loop. The `liveBc`-routed test and snapshot
+  2, while the repository fixture must pass publish and the live DAP control
+  loop (attach, breakpoint verification, stack, evaluation, step, continue and
+  disconnect). The `liveBc`-routed test and snapshot
   capture/replay steps wait for the TestRunnerHub client. A complete caller-supplied project contract remains available
   for app-specific validation.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
@@ -77,8 +96,8 @@ live in [ROADMAP.md](../ROADMAP.md).
   spaces are dropped or wrong. The `TargetObject` app id of extensions and manifest `Features` were
   fixed after that measurement (emitter-02).
   Builds use `alc` by default when the toolchain is found, so this applies to the native fallback and `al.useOfficialCompiler: false`. The native
-  verifier's text checks for procedure calls, return values, overloads, `Continue` and record fields
-  only warn. Findings `emitter-01-native-verifier-rejects-valid-dms-project` and
+  verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`, `Continue`
+  and record fields only warn (ALN2202 to ALN2210). Findings `emitter-01-native-verifier-rejects-valid-dms-project` and
   `emitter-02-native-app-differs-from-alc-on-dms`.
 - Native `.app` output has current `alc` 17 differential coverage for the small
   through XL generated Base Application benchmark projects plus an env-gated fixture for
@@ -149,7 +168,7 @@ live in [ROADMAP.md](../ROADMAP.md).
 - `dotnetPath` is different, because al-lsp is already running when it matters,
   and al-lsp can read the repository's files. The language server and debug
   adapter routes filter by location: a relative path, or an absolute path
-  under the worktree root, is not used (`settings::is_worktree_resident_program`,
+  under the worktree root, is not used (`settings::child_dotnet_path`,
   called in `language_server_command` and `src/dap.rs`). The AL Tools context
   server reads its own `al.dotnetPath` setting, and a `Project` has no root path
   to filter against, so al-lsp's check covers that route. The trust digest
@@ -166,14 +185,23 @@ live in [ROADMAP.md](../ROADMAP.md).
   WASM module with no filesystem API, so a path that reaches inside the worktree
   through a symlinked ancestor is accepted there. al-lsp's own check resolves
   symlinks, which covers `AL_DOTNET_PATH`.
-- The consequence for a legitimate setup: a `dotnet` you keep inside a project
-  directory needs `al-explorer trust` on that project, or a path outside it.
+- The consequence for a legitimate setup: `al.dotnetPath` in
+  `lsp."al-lsp".settings` that names a `dotnet` inside the project is not used
+  by the language server or the debug adapter, trusted or not. Use a `dotnet`
+  outside the project.
+- The `al-tools` context server's own `al.dotnetPath` reaches al-lsp, which uses
+  it in a trusted project, so a trusted project can run a different `dotnet` for
+  MCP than for the language server. The extension cannot filter that route,
+  because a `Project` has no root path.
 
 ## Daemon endpoint
 
-- The endpoint path is derived from the project path, so it is guessable, and
-  whoever binds it first receives every request. Those requests carry Business
-  Central credentials, so a socket planted there reads them in cleartext.
+- The endpoint path is derived from the project path, so it is guessable. A
+  process that binds it first can stop the CLI from reaching the daemon: it
+  receives the handshake and nothing after it. It does not receive requests or
+  Business Central credentials, because the client sends nothing until the
+  daemon answers a nonce with an HMAC keyed by this user's `handshake.key`, and
+  that process cannot read the key.
 - On Unix the client checks before it sends: every existing ancestor of the
   endpoint's directory must be owned by this user, or by root and not writable
   by anyone else without the sticky bit. The endpoint must be a socket and not
@@ -181,13 +209,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   `getpeereid`), must be this user's. The daemon runs the same directory check
   before it creates the socket. `al_protocol::endpoint` holds both.
 - On Windows the endpoint is a named pipe, pipe names are a global namespace,
-  and the client does not check who owns the name. The equivalent check is
-  `GetNamedPipeServerProcessId` plus a comparison of that process's user SID,
-  or creating the pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE` and a DACL and
-  treating a pre-existing name as hostile. Neither is written. Any local user
-  who can guess the two FNV-1a hashes in the pipe name can own the endpoint.
-- The build-identity handshake does not answer who is on the other end and was
-  never meant to. See [daemon protocol](features/daemon-protocol.md).
+  and the kernel does not check who owns the name. The handshake proof is the
+  only check there, and an endpoint that gives no proof is refused. Any local
+  user who can guess the two FNV-1a hashes in the pipe name can take the name
+  and so stop the CLI from reaching the daemon. See
+  [daemon protocol](features/daemon-protocol.md).
 
 ## Releases
 
@@ -207,6 +233,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   `al-lsp-<tag>` only after every check passes.
   `checksums.txt` still covers the archives for a manual `sha256sum -c` of a
   hand-downloaded asset.
+- The check runs once, when the release is downloaded. A later start uses the
+  `al-lsp-<tag>` directory on disk as it is, without checking it again. Assets
+  uploaded again under the same tag are not picked up. Delete that directory to
+  make the extension download the release again. A fix is released under a new
+  version.
 - That check shows a download arrived intact. It does not show who produced it.
   The digests are fetched over the same TLS connection to the same GitHub
   release as the archive, and the extension holds no key. It catches a

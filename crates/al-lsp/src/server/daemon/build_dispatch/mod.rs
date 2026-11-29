@@ -15,11 +15,36 @@ pub(super) use build::*;
 pub(super) use codegen::*;
 pub(super) use fixes::*;
 pub(super) use free_ids::*;
+
+/// Parse `text`, the content of `file`, with the `preprocessorSymbols` of the
+/// app that owns `file`, so `#if` blocks for those symbols are active. A file
+/// outside every app, or no file, parses with no symbols.
+pub(in crate::server::daemon) fn parse_for_file(
+    workspace: &Workspace,
+    file: Option<&std::path::Path>,
+    text: &str,
+) -> al_syntax::ParseResult {
+    let symbols = file
+        .map(|file| workspace.file_index.preprocessor_symbols_for(file))
+        .unwrap_or_default();
+    al_syntax::AlParser::parse_quick_with_symbols(text, &symbols)
+}
+
+/// [`parse_for_file`] for a document named by its URI.
+pub(in crate::server::daemon) fn parse_for_uri(
+    workspace: &Workspace,
+    uri: &url::Url,
+    text: &str,
+) -> al_syntax::ParseResult {
+    parse_for_file(workspace, uri.to_file_path().ok().as_deref(), text)
+}
 pub(super) use symbols_auth::*;
+pub(crate) use tests_dispatch::dispatch_tests_run_batch;
 pub(super) use tests_dispatch::*;
 pub(super) use xliff::*;
 
-use super::rpc_error;
+use super::{offload, rpc_error};
+use std::sync::Arc;
 // One helper, in `daemon/mod.rs`. This module used to declare a second with the
 // same name and its last two arguments swapped, and because both are generic
 // over `Serialize` and `&str` is `Serialize`, moving a dispatcher between the
@@ -116,18 +141,35 @@ pub(super) fn dispatch_package_diff(
     }
 }
 
-pub(super) fn dispatch_audit_data_classification(workspace: &Workspace, id: u64) -> Response {
-    match al_analysis::queries::audit::data_classification_audit(workspace) {
-        Ok(entries) => serialized_response(id, &entries, "data-classification audit"),
-        Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
-    }
+pub(super) async fn dispatch_audit_data_classification(
+    workspace: &Arc<Workspace>,
+    id: u64,
+) -> Response {
+    let ws = Arc::clone(workspace);
+    // The audit reads every workspace source, so it runs on the blocking pool
+    // and does not stall the async worker.
+    offload(id, "audit.dataClassification", move || {
+        match al_analysis::queries::audit::data_classification_audit(&ws) {
+            Ok(entries) => serialized_response(id, &entries, "data-classification audit"),
+            Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
+        }
+    })
+    .await
 }
 
-pub(super) fn dispatch_permission_set_audit(workspace: &Workspace, id: u64) -> Response {
-    match al_analysis::queries::audit::permission_set_audit(workspace) {
-        Ok(entries) => serialized_response(id, &entries, "permission-set audit"),
-        Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
-    }
+pub(super) async fn dispatch_permission_set_audit(workspace: &Arc<Workspace>, id: u64) -> Response {
+    let ws = Arc::clone(workspace);
+    // The permission-set audit reads every workspace source, so it runs on the
+    // blocking pool and does not stall the async worker.
+    offload(
+        id,
+        "permissions.audit",
+        move || match al_analysis::queries::audit::permission_set_audit(&ws) {
+            Ok(entries) => serialized_response(id, &entries, "permission-set audit"),
+            Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
+        },
+    )
+    .await
 }
 
 pub(super) async fn dispatch_deps_graph(
@@ -280,7 +322,7 @@ fn current_workspace_symbols(
                 std::fs::read_to_string(&path)
                     .map_err(|error| format!("read {} failed: {error}", path.display()))
             })?;
-        let parsed = al_syntax::AlParser::parse_quick(&source);
+        let parsed = parse_for_file(workspace, Some(&path), &source);
         if !parsed.errors.is_empty() {
             let details = parsed
                 .errors
@@ -364,8 +406,8 @@ pub(super) async fn dispatch_breaking_changes(
     serialized_response(id, &changes, "breaking-change report")
 }
 
-pub(super) fn dispatch_find_duplicates(
-    workspace: &Workspace,
+pub(super) async fn dispatch_find_duplicates(
+    workspace: &Arc<Workspace>,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
@@ -405,16 +447,31 @@ pub(super) fn dispatch_find_duplicates(
             }
         },
     };
-    match al_analysis::queries::duplicates::find_duplicates(workspace, min_tokens, min_similarity) {
-        Ok(duplicates) => serialized_response(id, &duplicates, "duplicate report"),
-        Err(
-            error @ (al_analysis::queries::duplicates::DuplicateError::InvalidMinTokens { .. }
-            | al_analysis::queries::duplicates::DuplicateError::InvalidMinSimilarity {
-                ..
-            }),
-        ) => rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
-        Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
-    }
+    let ws = Arc::clone(workspace);
+    // The duplicate scan compares every workspace file, so it runs on the
+    // blocking pool and does not stall the async worker. The threshold checks
+    // above stay on the async side, so bad input is answered without a worker.
+    offload(
+        id,
+        "duplicates",
+        move || match al_analysis::queries::duplicates::find_duplicates(
+            &ws,
+            min_tokens,
+            min_similarity,
+        ) {
+            Ok(duplicates) => serialized_response(id, &duplicates, "duplicate report"),
+            Err(
+                error @ (al_analysis::queries::duplicates::DuplicateError::InvalidMinTokens {
+                    ..
+                }
+                | al_analysis::queries::duplicates::DuplicateError::InvalidMinSimilarity {
+                    ..
+                }),
+            ) => rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
+            Err(error) => rpc_error(id, error_codes::INTERNAL_ERROR, &error.to_string()),
+        },
+    )
+    .await
 }
 
 pub(super) async fn dispatch_upgrade_report(
@@ -503,9 +560,9 @@ mod tests {
     /// A file without a usable AL object declaration is skipped per file
     /// (`al_analysis::workspace_sources`); it no longer takes the whole audit
     /// down, so a scratch or work-in-progress source cannot block the report.
-    #[test]
-    fn audit_dispatchers_degrade_per_file_on_a_malformed_workspace_source() {
-        let workspace = empty_ws();
+    #[tokio::test]
+    async fn audit_dispatchers_degrade_per_file_on_a_malformed_workspace_source() {
+        let workspace = Arc::new(empty_ws());
         workspace.file_index.add_file(
             std::path::PathBuf::from("/project/Broken.al"),
             "codeunit 50100 Broken { procedure Incomplete(".to_string(),
@@ -517,8 +574,8 @@ mod tests {
         );
 
         for response in [
-            dispatch_audit_data_classification(&workspace, 1),
-            dispatch_permission_set_audit(&workspace, 2),
+            dispatch_audit_data_classification(&workspace, 1).await,
+            dispatch_permission_set_audit(&workspace, 2).await,
         ] {
             assert!(
                 response.error.is_none(),
@@ -529,9 +586,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn duplicate_report_rejects_out_of_range_thresholds() {
-        let workspace = empty_ws();
+    #[tokio::test]
+    async fn duplicate_report_rejects_out_of_range_thresholds() {
+        let workspace = Arc::new(empty_ws());
         for params in [
             serde_json::json!({
                 "minTokens": al_analysis::queries::duplicates::MAX_MIN_TOKENS + 1
@@ -541,7 +598,7 @@ mod tests {
             serde_json::json!({ "minSimilarity": 1.1 }),
             serde_json::json!({ "minSimilarity": "0.8" }),
         ] {
-            let response = dispatch_find_duplicates(&workspace, 9, &params);
+            let response = dispatch_find_duplicates(&workspace, 9, &params).await;
             assert!(response.result.is_none());
             assert_eq!(
                 response.error.expect("invalid threshold must fail").code,
@@ -552,9 +609,9 @@ mod tests {
 
     /// As above: the unparsable file is skipped, the rest of the workspace is
     /// still compared.
-    #[test]
-    fn duplicate_report_degrades_per_file_on_a_malformed_workspace() {
-        let workspace = empty_ws();
+    #[tokio::test]
+    async fn duplicate_report_degrades_per_file_on_a_malformed_workspace() {
+        let workspace = Arc::new(empty_ws());
         workspace.file_index.add_file(
             std::path::PathBuf::from("/project/Broken.al"),
             "codeunit 50100 Broken { procedure Incomplete(".to_string(),
@@ -563,7 +620,7 @@ mod tests {
             std::path::PathBuf::from("/project/Ok.Codeunit.al"),
             "codeunit 50101 Ok\n{\n    procedure P()\n    begin\n    end;\n}\n".to_string(),
         );
-        let response = dispatch_find_duplicates(&workspace, 10, &serde_json::json!({}));
+        let response = dispatch_find_duplicates(&workspace, 10, &serde_json::json!({})).await;
         assert!(
             response.error.is_none(),
             "one unparsable file must not fail the duplicate report: {:?}",

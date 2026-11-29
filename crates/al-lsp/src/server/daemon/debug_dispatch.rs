@@ -46,12 +46,14 @@ fn no_session(id: u64) -> Response {
 
 /// Runs the tenant guard on a cloud session before a follow-up reaches it.
 /// `start` checks the tenant once, but a later request can name another
-/// tenant, so each follow-up checks the session's own tenant again.
+/// tenant, so each follow-up checks the session's own tenant again. The
+/// purpose that passed at `start` is kept in the session's configuration
+/// (see [`keep_declared_purpose`]) and counts when the follow-up types none.
 fn guard_retained(config: &al_dap::dap::bc_debug::BcDebugConfig) -> Result<(), String> {
     if config.environment_type.eq_ignore_ascii_case("OnPrem") {
         return Ok(());
     }
-    al_bc::tenant_guard::guard_cloud_connection(
+    al_bc::tenant_guard::guard_kept_connection(
         Some(&config.tenant),
         config.tenant_purpose.as_deref(),
     )
@@ -62,6 +64,18 @@ fn guard_retained(config: &al_dap::dap::bc_debug::BcDebugConfig) -> Result<(), S
             refusal.0, config.tenant
         )
     })
+}
+
+/// The configuration a started session keeps: the purpose typed with the
+/// `start` request, which passed the guard, replaces the launch
+/// configuration's. Later requests on the session fall back to it.
+fn keep_declared_purpose(
+    mut config: al_dap::dap::bc_debug::BcDebugConfig,
+) -> al_dap::dap::bc_debug::BcDebugConfig {
+    if let Some(purpose) = al_bc::tenant_guard::declared_purpose() {
+        config.tenant_purpose = Some(purpose);
+    }
+    config
 }
 
 fn missing_cmd(id: u64, msg: &str) -> Response {
@@ -151,7 +165,39 @@ fn resolve_object_metadata(
     Some((kind_to_object_type(&info.kind), id, line_shift))
 }
 
+/// The line shift of each BC object from the workspace file index, the lookup
+/// the editor adapter makes for its stack frames (`native_dap_object_source`).
+fn line_shift_resolver(workspace: &Workspace) -> al_dap::native_debug::LineShiftResolver {
+    let file_index = std::sync::Arc::clone(&workspace.file_index);
+    Box::new(move |object_type, object_id| {
+        crate::server::dap_mode::native_dap_object_source(&file_index, object_type, object_id)
+            .map_or(0, |source| source.line_shift)
+    })
+}
+
 pub(super) use al_bc::launch::pick_config as pick_named_config;
+
+/// The active project's root, waiting a moment for a writer.
+///
+/// A manifest refresh holds the project write lock for a moment. These sync
+/// callers used one `try_read`, so a request that overlapped a refresh was
+/// told there was no active project. Two of them are called from
+/// `build_dispatch`, so they stay sync. Inside a tokio runtime the wait is
+/// [`super::project_root_with_wait`], which sleeps no runtime thread. Outside
+/// one it retries for up to about 50 ms.
+fn project_root(workspace: &Workspace) -> Option<std::path::PathBuf> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return super::project_root_with_wait(workspace).ok().flatten();
+    }
+    for _ in 0..50 {
+        if let Ok(guard) = workspace.project.try_read() {
+            return guard.as_ref().map(|project| project.root.clone());
+        }
+        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    None
+}
 
 pub(super) fn resolve_debug_config(
     workspace: &Workspace,
@@ -159,12 +205,7 @@ pub(super) fn resolve_debug_config(
 ) -> Result<al_dap::dap::bc_debug::BcDebugConfig, String> {
     use al_bc::launch::find_launch_config;
 
-    let project_root = workspace
-        .project
-        .try_read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|p| p.root.clone()))
-        .ok_or_else(|| "No active project".to_string())?;
+    let project_root = project_root(workspace).ok_or_else(|| "No active project".to_string())?;
 
     let debug_file = find_launch_config(&project_root)
         .map_err(|error| error.to_string())?
@@ -245,12 +286,7 @@ pub(super) fn authorize_debug_target(
     config: &al_dap::dap::bc_debug::BcDebugConfig,
     source: al_project::trust::TargetSource,
 ) -> Result<al_project::trust::CredentialAuthorization, String> {
-    let Some(project_root) = workspace
-        .project
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|project| project.root.clone()))
-    else {
+    let Some(project_root) = project_root(workspace) else {
         return Err(
             "No active project, so no Business Central target can be authorised".to_string(),
         );
@@ -279,12 +315,7 @@ pub(in crate::server) fn authorize_launch_target(
     workspace: &Workspace,
     config: &al_bc::launch::BcServerConfig,
 ) -> Result<al_project::trust::CredentialAuthorization, String> {
-    let Some(project_root) = workspace
-        .project
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|project| project.root.clone()))
-    else {
+    let Some(project_root) = project_root(workspace) else {
         return Err(
             "No active project, so no Business Central target can be authorised".to_string(),
         );
@@ -308,7 +339,10 @@ pub(in crate::server) fn authorize_launch_target(
 /// The test runner sends `BC_ACCESS_TOKEN`, or `BC_USERNAME` and `BC_PASSWORD`,
 /// from the environment. The environment is the user's, but the server comes
 /// from a launch file the repository carries, which is the case `publish` is
-/// authorised for. `tests.run*` and the Run Test code lens both call this.
+/// authorised for. Nothing calls this yet: `tests.run*` and the Run Test code
+/// lens report live tests as skipped until a TestRunnerHub client exists, and
+/// that client calls this before it connects.
+#[allow(dead_code)]
 pub(crate) fn authorize_live_test_target(
     project_root: &std::path::Path,
     config: &mut al_bc::launch::BcServerConfig,
@@ -354,6 +388,12 @@ pub(super) async fn acquire_bc_token(
             config.tenant_purpose.as_deref(),
         )
         .map_err(|refusal| (error_codes::INVALID_PARAMS, refusal.0))?;
+        // A token the request carries gets the tenant check a token from the
+        // environment gets in access_token_for_tenant.
+        if !supplied.is_empty() {
+            al_bc::http_auth::check_token_tenant(supplied, &config.tenant)
+                .map_err(|error| (error_codes::INVALID_PARAMS, error.to_string()))?;
+        }
     }
     let spends_cached_credential = supplied.is_empty() && debug_uses_oauth(config);
     if spends_cached_credential || config.accept_invalid_certs {
@@ -384,7 +424,7 @@ pub(super) async fn acquire_bc_token(
     // (`authenticate login`). Requiring them to extract that bearer token and
     // pass it back defeats the purpose of the cache and made the first real MCP
     // call negotiate with an empty bearer token.
-    match al_bc::http_auth::access_token_from_env() {
+    match al_bc::http_auth::access_token_for_tenant(Some(&config.tenant)) {
         Ok(Some(token)) => Ok(token),
         Ok(None) => {
             // A daemon request that carried no access token (none at all, or
@@ -399,8 +439,12 @@ pub(super) async fn acquire_bc_token(
                 al_symbols::oauth::SignInMode::Auto
             };
             let client = reqwest::Client::new();
-            let settings = match workspace.project.try_read() {
-                Ok(guard) => guard.as_ref().map_or_else(
+            let settings = workspace
+                .project
+                .read()
+                .await
+                .as_ref()
+                .map_or_else(
                     || Ok(Default::default()),
                     |p| {
                         al_symbols::oauth::AuthSettings::for_tenant(
@@ -409,15 +453,13 @@ pub(super) async fn acquire_bc_token(
                             &config.tenant,
                         )
                     },
-                ),
-                Err(_) => Ok(Default::default()),
-            }
-            .map_err(|error| {
-                (
-                    error_codes::INVALID_PARAMS,
-                    format!("Invalid entraIdAuthentication: {error}"),
                 )
-            })?;
+                .map_err(|error| {
+                    (
+                        error_codes::INVALID_PARAMS,
+                        format!("Invalid entraIdAuthentication: {error}"),
+                    )
+                })?;
             al_symbols::oauth::acquire_token_with_settings(
                 &client,
                 &config.tenant,
@@ -501,6 +543,16 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     if let Err(message) = config.validate_native() {
         return Response::error(id, error_codes::INVALID_PARAMS, message);
     }
+    {
+        // A `start` declared for another tenant must not stop the retained
+        // session, so it is refused before any request is sent.
+        let slot = workspace.debug_session.lock().await;
+        if let Some(session) = slot.as_ref() {
+            if let Err(message) = guard_retained(&session.config) {
+                return Response::error(id, error_codes::INVALID_PARAMS, message);
+            }
+        }
+    }
 
     let source = if inline {
         al_project::trust::TargetSource::Inline
@@ -512,6 +564,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             Ok(token) => token,
             Err((code, message)) => return Response::error(id, code, message),
         };
+    let config = keep_declared_purpose(config);
 
     let onprem_web_base =
         if config.launch_browser && config.environment_type.eq_ignore_ascii_case("OnPrem") {
@@ -548,8 +601,10 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
         };
     let launch_browser = config.launch_browser;
 
-    match NativeDebugSession::start(config, &access_token).await {
-        Ok(session) => {
+    match NativeDebugSession::start_resolving(config, &access_token, line_shift_resolver(workspace))
+        .await
+    {
+        Ok(mut session) => {
             let session_id = session.session_id().to_string();
             let browser_url = if launch_browser {
                 match al_dap::dap::native_dap::build_debug_browser_url_with_affinity(
@@ -560,6 +615,12 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                 ) {
                     Ok(url) => Some(url),
                     Err(error) => {
+                        // A2-neon-13 item 2: the session is attached in
+                        // Business Central and has no Drop, so dropping it
+                        // here left the debugger attached.
+                        if let Err(stop_error) = session.stop().await {
+                            tracing::warn!(%stop_error, "debug start: stopping the unused session failed");
+                        }
                         return Response::error(
                             id,
                             error_codes::INTERNAL_ERROR,
@@ -570,7 +631,29 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             } else {
                 None
             };
-            *workspace.debug_session.lock().await = Some(session);
+            let mut slot = workspace.debug_session.lock().await;
+            // Another `start` can fill the slot while this one connects, so
+            // the check runs again here.
+            let retained_guard = match slot.as_ref() {
+                Some(old_session) => guard_retained(&old_session.config),
+                None => Ok(()),
+            };
+            if let Err(message) = retained_guard {
+                drop(slot);
+                if let Err(stop_error) = session.stop().await {
+                    tracing::warn!(%stop_error, "debug start: stopping the unused session failed");
+                }
+                return Response::error(id, error_codes::INVALID_PARAMS, message);
+            }
+            // A2-neon-13 item 2: replacing the stored session without a stop
+            // left the old one attached in Business Central.
+            if let Some(mut old) = slot.take() {
+                if let Err(stop_error) = old.stop().await {
+                    tracing::warn!(%stop_error, "debug start: stopping the previous session failed");
+                }
+            }
+            *slot = Some(session);
+            drop(slot);
             spawn_bind_pump(workspace.debug_session.clone(), session_id.clone());
             Response {
                 id,
@@ -1061,10 +1144,79 @@ async fn debug_history(workspace: &Workspace, id: u64, params: &serde_json::Valu
     }
 }
 
-async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value) -> Response {
+/// True when a failed StopDebugging leaves a session another `debug stop` can
+/// still end: BC did not answer in time (`Timeout`) or answered with an error
+/// (`ServerError`). On `ConnectionFailed` the hub connection is closed, so
+/// this session object cannot send again.
+fn stop_can_be_retried(error: &al_dap::dap::DapError) -> bool {
+    matches!(
+        error,
+        al_dap::dap::DapError::Timeout(_) | al_dap::dap::DapError::ServerError(_)
+    )
+}
+
+/// How long `debug stop --forget` and the daemon's shutdown wait for
+/// StopDebugging before they drop the session.
+const FORGET_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ends the debug session the daemon still holds when it shuts down, so
+/// Business Central does not keep it until its own timeout. Waits at most
+/// [`FORGET_STOP_TIMEOUT`] for the slot and the answer together, and only logs
+/// a failure. The stop is sent without the tenant guard: the session passed
+/// the guard at `start`, the shutdown is no request that types a tenant, and
+/// a tenant taken out of the registry since the start still gets its stop.
+pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
+    let stop = async {
+        let Some(mut session) = workspace.debug_session.lock().await.take() else {
+            return;
+        };
+        if let Err(error) = session.stop().await {
+            tracing::warn!(%error, "daemon: StopDebugging failed during shutdown");
+        }
+    };
+    if tokio::time::timeout(FORGET_STOP_TIMEOUT, stop)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = FORGET_STOP_TIMEOUT.as_secs(),
+            "daemon: debug session stop timed out during shutdown"
+        );
+    }
+}
+
+async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
     use al_protocol::jsonrpc::error_codes;
 
+    let forget = params
+        .get("forget")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let mut guard = workspace.debug_session.lock().await;
+    if forget {
+        // A session on a tenant the guard now refuses is removed without a
+        // request to that tenant.
+        let status = match guard.take() {
+            None => "no active debug session",
+            Some(session) if guard_retained(&session.config).is_err() => "forgotten",
+            Some(mut session) => {
+                match tokio::time::timeout(FORGET_STOP_TIMEOUT, session.stop()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "debug stop --forget: StopDebugging failed");
+                    }
+                    Err(_) => tracing::warn!("debug stop --forget: StopDebugging timed out"),
+                }
+                "forgotten"
+            }
+        };
+        return Response {
+            id,
+            result: Some(serde_json::json!({"cmd": "stop", "status": status})),
+            error: None,
+            ..Default::default()
+        };
+    }
     if let Some(session) = guard.as_ref() {
         if let Err(message) = guard_retained(&session.config) {
             return Response::error(id, error_codes::INVALID_PARAMS, message);
@@ -1080,27 +1232,38 @@ async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value)
             error: None,
             ..Default::default()
         },
-        Some(session) => {
-            let stop_result = session.stop().await;
-            *guard = None;
-            match stop_result {
-                Ok(()) => Response {
+        Some(session) => match session.stop().await {
+            Ok(()) => {
+                *guard = None;
+                Response {
                     id,
                     result: Some(serde_json::json!({"cmd": "stop", "status": "stopped"})),
                     error: None,
                     ..Default::default()
-                },
-                Err(e) => Response {
+                }
+            }
+            Err(e) => {
+                let message = if stop_can_be_retried(&e) {
+                    format!(
+                        "stop() failed: {e}. The session is kept, so `debug stop` can be run again. `debug stop --forget` removes it without waiting for Business Central."
+                    )
+                } else {
+                    *guard = None;
+                    format!(
+                        "stop() failed: {e}. The connection to Business Central is closed, so the session was removed."
+                    )
+                };
+                Response {
                     id,
                     result: None,
                     error: Some(RpcError {
                         code: error_codes::INTERNAL_ERROR,
-                        message: format!("stop() failed: {e}"),
+                        message,
                     }),
                     ..Default::default()
-                },
+                }
             }
-        }
+        },
     }
 }
 
@@ -1458,6 +1621,35 @@ mod acquire_bc_token_tests {
         assert_eq!(token, "caller-token");
     }
 
+    /// A token the request carries gets the tenant check a token from the
+    /// environment gets, before anything is sent.
+    #[tokio::test]
+    async fn a_supplied_token_for_another_tenant_is_refused() {
+        let (_dir, workspace) = untrusted_project();
+        let tenant = al_bc::tenant_guard::install_test_registry().to_string();
+        let other_tenant = "99999999-8888-4777-8666-555555555555";
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".to_string(),
+            environment_name: Some("SANDBOX".to_string()),
+            tenant: tenant.clone(),
+            ..BcDebugConfig::default()
+        };
+        let token = al_bc::http_auth::test_jwt(&serde_json::json!({ "tid": other_tenant }));
+        let (code, message) = acquire_bc_token(
+            &workspace,
+            &config,
+            &token,
+            al_project::trust::TargetSource::Repository,
+        )
+        .await
+        .expect_err("a token for another tenant is refused");
+        assert_eq!(code, al_protocol::jsonrpc::error_codes::INVALID_PARAMS);
+        assert!(
+            message.contains(other_tenant) && message.contains(&tenant),
+            "{message}"
+        );
+    }
+
     fn request_credentials() -> al_bc::http_auth::Credentials {
         al_bc::http_auth::Credentials {
             access_token: Some("request-token".to_string()),
@@ -1489,6 +1681,44 @@ mod acquire_bc_token_tests {
         .await
         .expect("an online target needs no project trust");
         assert_eq!(token, "request-token");
+    }
+
+    /// Decisions A3 round 5, item 1: a token whose `tid` names another tenant
+    /// is refused before anything is sent, and the message names both ids.
+    #[tokio::test]
+    async fn a_request_token_for_another_tenant_is_refused() {
+        let (_dir, workspace) = untrusted_project();
+        let tenant = al_bc::tenant_guard::install_test_registry().to_string();
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".to_string(),
+            environment_name: Some("SANDBOX".to_string()),
+            authentication: "AAD".to_string(),
+            tenant: tenant.clone(),
+            ..BcDebugConfig::default()
+        };
+        let other_tenant = "00000000-0000-4000-8000-00000000000b";
+        let credentials = al_bc::http_auth::Credentials {
+            access_token: Some(al_bc::http_auth::test_jwt(
+                &serde_json::json!({ "tid": other_tenant }),
+            )),
+            basic: None,
+        };
+        let (code, message) = al_bc::http_auth::scope(credentials, async {
+            acquire_bc_token(
+                &workspace,
+                &config,
+                "",
+                al_project::trust::TargetSource::Repository,
+            )
+            .await
+        })
+        .await
+        .expect_err("the token names another tenant");
+        assert_eq!(code, al_protocol::jsonrpc::error_codes::INVALID_PARAMS);
+        assert!(
+            message.contains(other_tenant) && message.contains(&tenant),
+            "{message}"
+        );
     }
 
     /// A daemon request with no credentials, no environment token and no cached
@@ -2089,6 +2319,117 @@ mod dispatch_debug_tests {
             assert_eq!(err_code(&response), error_codes::INVALID_PARAMS);
         }
     }
+
+    #[tokio::test]
+    async fn follow_up_handlers_refuse_a_session_outside_the_declared_tenant() {
+        use al_bc::tenant_guard::{
+            install_test_registry, scope_declaration, Declaration, TEST_DEMO_TENANT,
+        };
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        install_test_registry();
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: TEST_DEMO_TENANT.into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_with_config(config));
+
+        // Each command carries the params its handler reads before the guard runs.
+        let commands = [
+            (
+                "breakpoint",
+                json!({"cmd": "breakpoint", "file": "/tmp/Foo.al", "line": 3,
+                       "objectType": 5, "objectId": 50000}),
+            ),
+            ("state", json!({"cmd": "state"})),
+            ("stack", json!({"cmd": "stack"})),
+            ("variables", json!({"cmd": "variables"})),
+            ("expand", json!({"cmd": "expand", "path": "Rec"})),
+            ("eval", json!({"cmd": "eval", "expr": "Rec"})),
+            ("continue", json!({"cmd": "continue"})),
+            ("step", json!({"cmd": "step", "stepType": "into"})),
+            ("stop", json!({"cmd": "stop"})),
+        ];
+
+        let other = Declaration {
+            tenant: Some("00000000-0000-0000-0000-000000000001".into()),
+            purpose: None,
+        };
+        scope_declaration(other, async {
+            for (name, params) in commands {
+                let r = dispatch_debug(&ws, 1, &params).await;
+                let Some(err) = r.error.as_ref() else {
+                    panic!("{name} ran on a session declared for another tenant");
+                };
+                assert_eq!(
+                    err.code,
+                    error_codes::INVALID_PARAMS,
+                    "{name}: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains("does not match"),
+                    "{name}: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains(TEST_DEMO_TENANT),
+                    "{name}: {}",
+                    err.message
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn start_refuses_while_a_session_on_another_tenant_is_retained() {
+        use al_bc::tenant_guard::{
+            install_test_registry, scope_declaration, Declaration, TEST_DEMO_TENANT,
+            TEST_UNSIGNED_TENANT,
+        };
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        install_test_registry();
+        let ws = Workspace::new();
+        let retained = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: TEST_DEMO_TENANT.into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_with_config(retained));
+
+        // Without the check, start stops at the token step ("No active
+        // project"), so this test sends nothing either way.
+        let params = json!({
+            "cmd": "start",
+            "tenant": TEST_UNSIGNED_TENANT,
+            "environmentType": "Sandbox",
+            "environmentName": "SANDBOX",
+            "authentication": "AAD",
+        });
+        let declared = Declaration {
+            tenant: Some(TEST_UNSIGNED_TENANT.into()),
+            purpose: None,
+        };
+        let response = scope_declaration(declared, dispatch_debug(&ws, 1, &params)).await;
+        assert_eq!(err_code(&response), error_codes::INVALID_PARAMS);
+        let message = err_msg(&response);
+        assert!(
+            message.contains("This debug session is on tenant"),
+            "{message}"
+        );
+        assert!(message.contains(TEST_DEMO_TENANT), "{message}");
+        let slot = ws.debug_session.lock().await;
+        let kept = slot
+            .as_ref()
+            .expect("the retained session must stay in the slot");
+        assert_eq!(kept.config.tenant, TEST_DEMO_TENANT);
+    }
 }
 
 #[cfg(test)]
@@ -2154,5 +2495,359 @@ mod serialization_helper_tests {
             err.error.expect("error present").code,
             al_protocol::jsonrpc::error_codes::INTERNAL_ERROR
         );
+    }
+}
+
+#[cfg(test)]
+mod review_a2_tests {
+    use super::*;
+
+    /// A3-opus-r5-01: the daemon session gets each object's line shift from
+    /// the file index. Codeunit 50100 is the second object of its file.
+    #[test]
+    fn line_shift_resolver_gives_the_second_object_its_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Two.al");
+        // Rows: 0 using, 1 blank, 2-4 table, 5 blank, 6-9 codeunit.
+        let source = "using System;\n\ntable 50200 T\n{\n}\n\ncodeunit 50100 C\n{\n    x;\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(path, source.to_string());
+        let resolve = line_shift_resolver(&workspace);
+        let codeunit = al_dap::dap::native_dap::kind_to_object_type("codeunit");
+        let table = al_dap::dap::native_dap::kind_to_object_type("table");
+        // File row 8 is row 4 of the codeunit's own unit.
+        assert_eq!(resolve(codeunit, 50100), -4);
+        assert_eq!(resolve(table, 50200), 0);
+        assert_eq!(resolve(codeunit, 50999), 0);
+    }
+
+    /// A3-opus-r5-07: on a multi thread runtime a short project write is
+    /// waited for without a thread sleep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_root_waits_for_a_short_project_write_on_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new());
+        crate::server::daemon::set_test_project_root(&workspace, dir.path());
+        let holder_workspace = std::sync::Arc::clone(&workspace);
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = holder_workspace.project.blocking_write();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+        wait_locked.recv().unwrap();
+        let root = project_root(&workspace);
+        holder.join().unwrap();
+        assert!(root.is_some());
+    }
+
+    /// A3-opus-r5-03: BC answered StopDebugging with an error, so the session
+    /// stays and a second `debug stop` reaches it.
+    #[tokio::test]
+    async fn a_refused_stop_keeps_the_session_for_a_retry() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+
+        for _ in 0..2 {
+            let response = debug_stop(&ws, 1, &serde_json::json!({})).await;
+            let message = response.error.expect("the stop failed").message;
+            assert!(message.contains("server busy"), "{message}");
+            assert!(message.contains("can be run again"), "{message}");
+            assert!(ws.debug_session.lock().await.is_some());
+        }
+    }
+
+    /// A3-opus-r5-03: with the hub connection closed the session cannot send
+    /// again, so it is removed and the message says why.
+    #[tokio::test]
+    async fn a_stop_on_a_closed_connection_removes_the_session() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_with_config(config));
+
+        let response = debug_stop(&ws, 1, &serde_json::json!({})).await;
+        let message = response.error.expect("the stop failed").message;
+        assert!(
+            message.contains("connection to Business Central is closed"),
+            "{message}"
+        );
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// `debug stop --forget` removes a session Business Central refuses to
+    /// stop, and the refused plain stop names that option.
+    #[tokio::test]
+    async fn forget_removes_a_session_whose_stop_is_refused() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+
+        let refused = debug_stop(&ws, 1, &serde_json::json!({})).await;
+        let message = refused.error.expect("the plain stop failed").message;
+        assert!(message.contains("debug stop --forget"), "{message}");
+
+        let response = debug_stop(&ws, 2, &serde_json::json!({"forget": true})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// `debug stop --forget` gives up on a hub that never answers after
+    /// [`FORGET_STOP_TIMEOUT`].
+    #[tokio::test]
+    async fn forget_gives_up_on_a_stop_that_never_answers() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": true})).await;
+        let waited = started.elapsed();
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+
+    /// The daemon's shutdown sends StopDebugging for a session it still holds
+    /// and drops the session whatever Business Central answers.
+    #[tokio::test]
+    async fn shutdown_stops_and_drops_the_debug_session() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+        stop_debug_session_on_shutdown(&ws).await;
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// On a cloud tenant the registry lists, the shutdown runs outside any
+    /// request, so the guard checks the session's own tenant and the stop is
+    /// sent: the silent hub holds it until the timeout.
+    #[tokio::test]
+    async fn shutdown_sends_the_stop_for_a_listed_cloud_tenant() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            environment_name: Some("SANDBOX".into()),
+            tenant: al_bc::tenant_guard::install_test_registry().to_string(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT,
+            "the stop was not sent: {waited:?}"
+        );
+    }
+
+    /// The shutdown stop waits at most [`FORGET_STOP_TIMEOUT`], for a hub that
+    /// never answers and for a slot another request holds.
+    #[tokio::test]
+    async fn shutdown_stop_gives_up_after_the_timeout() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = std::sync::Arc::new(Workspace::new());
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+
+        let held = ws.debug_session.clone().lock_owned().await;
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        drop(held);
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+
+    /// A cloud session on a made up tenant the registry does not list.
+    fn unlisted_cloud_config() -> al_dap::dap::bc_debug::BcDebugConfig {
+        al_dap::dap::bc_debug::BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            environment_name: Some("SANDBOX".into()),
+            tenant: "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716".into(),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        }
+    }
+
+    /// `debug stop --forget` on a session whose tenant the guard refuses
+    /// removes it and sends nothing to that tenant.
+    #[tokio::test]
+    async fn forget_on_an_unlisted_tenant_sends_no_request() {
+        use al_dap::native_debug::NativeDebugSession;
+        al_bc::tenant_guard::install_test_registry();
+        let ws = Workspace::new();
+        let (session, sent) =
+            NativeDebugSession::test_refusing_recorded_with_config(unlisted_cloud_config(), "x");
+        *ws.debug_session.lock().await = Some(session);
+
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": true})).await;
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+    }
+
+    /// The purpose typed with `start` is kept in the session's configuration.
+    /// Outside a request the launch configuration's purpose stays.
+    #[tokio::test]
+    async fn start_keeps_the_purpose_typed_with_it() {
+        use al_bc::tenant_guard::{scope_declaration, Declaration, TEST_CUSTOMER_TENANT};
+        let config = al_dap::dap::bc_debug::BcDebugConfig {
+            tenant: TEST_CUSTOMER_TENANT.into(),
+            tenant_purpose: Some("from launch.json".into()),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        };
+        let kept = scope_declaration(
+            Declaration {
+                tenant: Some(TEST_CUSTOMER_TENANT.into()),
+                purpose: Some("Order 42 does not post".into()),
+            },
+            async { keep_declared_purpose(config.clone()) },
+        )
+        .await;
+        assert_eq!(
+            kept.tenant_purpose.as_deref(),
+            Some("Order 42 does not post")
+        );
+        let outside = keep_declared_purpose(config);
+        assert_eq!(outside.tenant_purpose.as_deref(), Some("from launch.json"));
+    }
+
+    /// A follow-up request on a customer tenant session types the tenant and
+    /// no purpose: the purpose kept at `start` counts. The typed tenant must
+    /// still be the session's.
+    #[tokio::test]
+    async fn a_follow_up_uses_the_purpose_kept_at_start() {
+        use al_bc::tenant_guard::{scope_declaration, Declaration, TEST_CUSTOMER_TENANT};
+        al_bc::tenant_guard::install_test_registry();
+        let kept = al_dap::dap::bc_debug::BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: TEST_CUSTOMER_TENANT.into(),
+            tenant_purpose: Some("Order 42 does not post".into()),
+            ..al_dap::dap::bc_debug::BcDebugConfig::default()
+        };
+        let without = al_dap::dap::bc_debug::BcDebugConfig {
+            tenant_purpose: None,
+            ..kept.clone()
+        };
+        let typed = |tenant: &str| Declaration {
+            tenant: Some(tenant.to_string()),
+            purpose: None,
+        };
+        let passes =
+            scope_declaration(typed(TEST_CUSTOMER_TENANT), async { guard_retained(&kept) }).await;
+        assert!(passes.is_ok(), "{passes:?}");
+        let refused = scope_declaration(typed(TEST_CUSTOMER_TENANT), async {
+            guard_retained(&without)
+        })
+        .await;
+        assert!(refused.is_err());
+        let other = scope_declaration(typed(al_bc::tenant_guard::TEST_DEMO_TENANT), async {
+            guard_retained(&kept)
+        })
+        .await;
+        assert!(other.is_err());
+    }
+
+    #[test]
+    fn only_timeouts_and_server_errors_keep_a_failed_stop() {
+        use al_dap::dap::DapError;
+        assert!(stop_can_be_retried(&DapError::Timeout(
+            std::time::Duration::from_secs(10)
+        )));
+        assert!(stop_can_be_retried(&DapError::ServerError("busy".into())));
+        assert!(!stop_can_be_retried(&DapError::ConnectionFailed(
+            "closed".into()
+        )));
+    }
+
+    /// A2-neon-17 item 3: a request that overlaps a manifest refresh waits
+    /// for the project lock instead of reporting no active project.
+    #[test]
+    fn resolve_debug_config_waits_for_a_short_project_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new());
+        crate::server::daemon::set_test_project_root(&workspace, dir.path());
+        let holder_workspace = std::sync::Arc::clone(&workspace);
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = holder_workspace.project.blocking_write();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+        wait_locked.recv().unwrap();
+        let result = resolve_debug_config(&workspace, &serde_json::json!({}));
+        holder.join().unwrap();
+        let error = result.expect_err("the temp project has no launch configuration");
+        assert!(!error.contains("No active project"), "{error}");
     }
 }

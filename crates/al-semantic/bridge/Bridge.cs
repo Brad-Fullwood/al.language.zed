@@ -374,6 +374,7 @@ internal class CodeAnalysisBridge
     /// </summary>
     public object? HandleAnalyzeProject(JsonElement prms)
     {
+        var openDocuments = ReadOpenDocuments(prms);
         var root = GetOptionalString(prms, "projectRoot");
         var pkgCache = GetOptionalString(prms, "packageCache");
         var analyzers = new List<string>();
@@ -385,7 +386,7 @@ internal class CodeAnalysisBridge
 
         var project = GetOrCreateProject(root, pkgCache);
         if (project == null) return Array.Empty<object>();
-        UpdateProjectTrees(project, root, ReadOpenDocuments(prms));
+        UpdateProjectTrees(project, root, openDocuments);
 
         var diagnostics = ExtractDiagnostics(project.Compilation, "", anyTree: true);
         if (analyzers.Count > 0)
@@ -434,6 +435,16 @@ internal class CodeAnalysisBridge
     // again once the buffer stops being sent.
     private sealed record ProjectTree(object Tree, string Text, DateTime WriteTimeUtc, long Length);
 
+    // The last text sent for each editor buffer, with its version. A request
+    // names a buffer the bridge holds by version alone. Read and written under
+    // RequestLock.
+    private static readonly Dictionary<string, (string Version, string Text)> OpenTexts = new(PathComparer);
+    private const int MaxOpenTexts = 1000;
+
+    // Keep in step with STALE_OPEN_DOCUMENT in bridge.rs: the caller sends
+    // the request again with every text when it reads this.
+    private const string StaleOpenDocument = "stale open document";
+
     private static Dictionary<string, string> ReadOpenDocuments(JsonElement prms)
     {
         var documents = new Dictionary<string, string>(PathComparer);
@@ -442,8 +453,29 @@ internal class CodeAnalysisBridge
         foreach (var item in list.EnumerateArray())
         {
             var path = item.TryGetProperty("file", out var f) ? f.GetString() : null;
+            if (string.IsNullOrEmpty(path)) continue;
+            var full = Path.GetFullPath(path);
             var text = item.TryGetProperty("source", out var s) ? s.GetString() : null;
-            if (!string.IsNullOrEmpty(path) && text != null) documents[Path.GetFullPath(path)] = text;
+            var version = item.TryGetProperty("version", out var v) ? v.GetString() : null;
+            if (text != null)
+            {
+                documents[full] = text;
+                if (version != null)
+                {
+                    if (OpenTexts.Count >= MaxOpenTexts && !OpenTexts.ContainsKey(full)) OpenTexts.Clear();
+                    OpenTexts[full] = (version, text);
+                }
+            }
+            else if (version != null && OpenTexts.TryGetValue(full, out var known) && known.Version == version)
+            {
+                documents[full] = known.Text;
+            }
+            else
+            {
+                // Never compile older text than the caller has: it sends the
+                // request again in full.
+                throw new InvalidOperationException($"{StaleOpenDocument}: {full}");
+            }
         }
         return documents;
     }
@@ -495,6 +527,9 @@ internal class CodeAnalysisBridge
     private (object Compilation, object Tree)? ProjectCompilationFor(
         JsonElement prms, string file, string source, string? probe = null)
     {
+        // Read first, so every request that carries buffers records them, as
+        // the caller counts them held once the call answers.
+        var openDocuments = ReadOpenDocuments(prms);
         var root = GetOptionalString(prms, "projectRoot");
         if (string.IsNullOrEmpty(root)) return null;
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
@@ -504,7 +539,6 @@ internal class CodeAnalysisBridge
         var project = GetOrCreateProject(root, GetOptionalString(prms, "packageCache"));
         if (project == null) return null;
 
-        var openDocuments = ReadOpenDocuments(prms);
         openDocuments[target] = source;
         UpdateProjectTrees(project, root, openDocuments);
         if (!project.Trees.TryGetValue(target, out var entry))
@@ -802,6 +836,7 @@ internal class CodeAnalysisBridge
         if (source == null)
         {
             if (!File.Exists(file)) return null;
+            if (new FileInfo(file).Length > MaxProjectFileBytes) throw new InvalidOperationException($"{file} is larger than {MaxProjectFileBytes} bytes");
             source = File.ReadAllText(file);
         }
         var inProject = ProjectCompilationFor(prms, file, source);
@@ -861,6 +896,7 @@ internal class CodeAnalysisBridge
         if (source == null)
         {
             if (!File.Exists(file)) return Array.Empty<object>();
+            if (new FileInfo(file).Length > MaxProjectFileBytes) throw new InvalidOperationException($"{file} is larger than {MaxProjectFileBytes} bytes");
             source = File.ReadAllText(file);
         }
         int offset = LineColToOffset(source, (int)line, (int)col);

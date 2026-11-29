@@ -1276,8 +1276,8 @@ mod workspace_lifecycle_tests {
 
     /// A workspace holding the project in a fresh directory whose `app.json`
     /// asks for application 25, after its first refresh.
-    async fn refreshed_project(tag: &str) -> (Workspace, std::path::PathBuf) {
-        let workspace = make_workspace();
+    async fn refreshed_project(tag: &str) -> (Arc<Workspace>, std::path::PathBuf) {
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir(tag);
         write_manifest(&dir, "25.0.0.0");
         *workspace.project.write().await =
@@ -1394,7 +1394,7 @@ mod workspace_lifecycle_tests {
     /// from the old folder stayed until the daemon exited.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_changed_package_cache_setting_loads_the_new_folder() {
-        let workspace = make_workspace();
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir("packagecachesetting");
         write_manifest(&dir, "25.0.0.0");
         let default_folder = dir.join(".alpackages");
@@ -1443,12 +1443,87 @@ mod workspace_lifecycle_tests {
         assert_eq!(names, ["New Folder Table"]);
     }
 
+    /// A package folder that cannot be listed leaves the packages in use. The
+    /// next refresh lists the folders again and loads the packages that arrived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_package_folder_listing_that_failed_is_tried_again() {
+        let workspace = Arc::new(make_workspace());
+        let dir = unique_tempdir("packagelistfailed");
+        write_manifest(&dir, "25.0.0.0");
+        let packages = dir.join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::write(
+            packages.join("Old.app"),
+            table_package("00000000-0000-0000-0000-0000000000b1", "Old Table"),
+        )
+        .unwrap();
+        initialize_core_workspace(&workspace, &dir)
+            .await
+            .expect("the project loads");
+
+        // A regular file cannot be listed as a package folder.
+        std::fs::write(dir.join("extra"), "not a folder").unwrap();
+        workspace.config.write().await.app_local_folder_paths = vec![PathBuf::from("extra")];
+        std::fs::write(
+            packages.join("New.app"),
+            table_package("00000000-0000-0000-0000-0000000000b2", "New Table"),
+        )
+        .unwrap();
+
+        refresh_project_files(&workspace).await;
+        assert!(workspace.symbols.get_by_name("New Table").is_empty());
+
+        std::fs::remove_file(dir.join("extra")).unwrap();
+        refresh_project_files(&workspace).await;
+        assert_eq!(workspace.symbols.get_by_name("New Table").len(), 1);
+    }
+
+    /// A refresh whose caller is cancelled still loads the packages it found.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_package_reload_still_publishes() {
+        let workspace = Arc::new(make_workspace());
+        let dir = unique_tempdir("packagecancelled");
+        write_manifest(&dir, "25.0.0.0");
+        let packages = dir.join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::write(
+            packages.join("Old.app"),
+            table_package("00000000-0000-0000-0000-0000000000b1", "Old Table"),
+        )
+        .unwrap();
+        initialize_core_workspace(&workspace, &dir)
+            .await
+            .expect("the project loads");
+        std::fs::write(
+            packages.join("New.app"),
+            table_package("00000000-0000-0000-0000-0000000000b2", "New Table"),
+        )
+        .unwrap();
+
+        // The reload takes the stamps lock, then waits here for the config read.
+        let config_guard = workspace.config.write().await;
+        let ws = Arc::clone(&workspace);
+        let request = tokio::spawn(async move { refresh_project_files(&ws).await });
+        let mut turns = 0;
+        while workspace.project_file_stamps.try_lock().is_ok() {
+            turns += 1;
+            assert!(turns < 100_000, "the reload never took the stamps lock");
+            tokio::task::yield_now().await;
+        }
+        request.abort();
+        let _ = request.await;
+        drop(config_guard);
+
+        let _stamps = workspace.project_file_stamps.lock().await;
+        assert_eq!(workspace.symbols.get_by_name("New Table").len(), 1);
+    }
+
     /// A project put in place without a package stamp, as tests do, keeps
     /// the symbol index it was given until its folders change: the first
     /// refresh only records the stamp.
     #[tokio::test]
     async fn the_first_refresh_of_an_unstamped_project_records_the_package_stamp() {
-        let workspace = make_workspace();
+        let workspace = Arc::new(make_workspace());
         let dir = unique_tempdir("packagestamp");
         write_manifest(&dir, "25.0.0.0");
         let packages = dir.join(".alpackages");
@@ -1506,5 +1581,112 @@ mod call_graph_progress_tests {
 
         progress.begin().succeeded();
         assert_eq!(progress.snapshot().state, DependencySourceState::Ready);
+    }
+}
+
+mod virtual_file_symbol_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn write_package(path: &Path, app_id: &str, name: &str, symbols: &str) {
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Test" Version="1.0.0.0" />{symbols}</Package>"#
+        );
+        let mut zip_data = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut zip_data));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("NavxManifest.xml", options).unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+            zip.start_file("SymbolReference.json", options).unwrap();
+            zip.write_all(br#"{"Tables":[]}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut bytes = Vec::from(&b"NAVX"[..]);
+        bytes.resize(40, 0);
+        bytes.extend_from_slice(&zip_data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    const CLEAN24: &str =
+        r#"<PreprocessorSymbols><PreprocessorSymbol Name="CLEAN24" /></PreprocessorSymbols>"#;
+
+    fn virtual_uri(package: &str) -> url::Url {
+        let path = al_symbols::virtual_file::cache_dir()
+            .join(al_symbols::virtual_file::package_dir_name(package))
+            .join("Probe.Codeunit.al");
+        url::Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn a_virtual_file_takes_its_packages_manifest_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Gated Symbols Probe.app");
+        write_package(
+            &app,
+            "31111111-1111-1111-1111-111111111111",
+            "Gated Symbols Probe",
+            CLEAN24,
+        );
+        let workspace = Workspace::new();
+        workspace.symbols.load_packages(&[&app]).unwrap();
+
+        let uri = virtual_uri("Gated Symbols Probe");
+        on_document_change(&workspace, &uri, "codeunit 50100 Probe\n{\n}\n");
+        assert_eq!(
+            &*workspace.documents.preprocessor_symbols(&uri),
+            ["CLEAN24".to_string()]
+        );
+    }
+
+    #[test]
+    fn same_named_packages_with_other_symbols_give_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.app");
+        let second = dir.path().join("second.app");
+        let name = "Split Symbols Probe";
+        write_package(
+            &first,
+            "41111111-1111-1111-1111-111111111111",
+            name,
+            CLEAN24,
+        );
+        write_package(
+            &second,
+            "42222222-2222-2222-2222-222222222222",
+            name,
+            "<PreprocessorSymbols />",
+        );
+        let workspace = Workspace::new();
+        workspace.symbols.load_packages(&[&first, &second]).unwrap();
+
+        let uri = virtual_uri(name);
+        on_document_change(&workspace, &uri, "codeunit 50100 Probe\n{\n}\n");
+        assert!(workspace.documents.preprocessor_symbols(&uri).is_empty());
+    }
+
+    /// Opening, editing and closing a package source file leaves no object
+    /// of it in the file index that workspace symbol search reads, or as a
+    /// workspace entry after a call graph build.
+    #[test]
+    fn an_opened_virtual_file_stays_out_of_the_workspace() {
+        let workspace = Workspace::new();
+        let uri = virtual_uri("Base Application");
+        let path = uri.to_file_path().unwrap();
+        let text = "table 18 Customer\n{\n    fields\n    {\n        field(1; Name; Text[100]) { }\n    }\n}\n";
+        workspace
+            .documents
+            .open(uri.clone(), text.to_string())
+            .unwrap();
+        on_document_change(&workspace, &uri, text);
+        on_document_change(&workspace, &uri, &text.replace("Name", "Name "));
+        assert!(workspace.documents.contains(&uri));
+        workspace.documents.close(&uri);
+        on_document_close(&workspace, &uri);
+
+        assert!(workspace.file_index.get_content(&path).is_none());
+        assert!(workspace.file_index.object_infos.is_empty());
+        drop(workspace.get_or_build_call_graph().unwrap());
+        assert!(workspace.symbols.get_by_name("Customer").is_empty());
     }
 }

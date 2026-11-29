@@ -180,26 +180,33 @@ pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
                 Err(e) => report_error(&e, json),
             }
         }
-        DebugCommands::Stop => {
+        DebugCommands::Stop { forget } => {
             let mut client = match connect(None) {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
-            let params = serde_json::json!({"cmd": "stop"});
+            let params = stop_params(*forget);
             match request_checked(&mut client, "debug", Some(params)) {
                 Ok(result) => {
                     let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                     let stopped = debug_stop_actually_stopped(status);
-                    if json {
-                        print_json(&result);
-                    } else if stopped {
-                        println!("Debug session stopped.");
-                    } else {
-                        println!("Debug stop: {}.", terminal_text(status));
-                    }
                     if stopped {
+                        if json {
+                            print_json(&result);
+                        } else if status == "forgotten" {
+                            println!(
+                                "Debug session removed. Business Central may keep it until its own timeout."
+                            );
+                        } else {
+                            println!("Debug session stopped.");
+                        }
                         ExitCode::SUCCESS
                     } else {
+                        if json {
+                            print_json(&stop_failure_json(status));
+                        } else {
+                            eprintln!("{}", stop_failure_line(status));
+                        }
                         ExitCode::FAILURE
                     }
                 }
@@ -283,7 +290,23 @@ fn hotspots_text(spots: &[Value]) -> String {
 /// nothing to stop. Per `Docs/reference/cli-commands.md`'s exit contract
 /// ("0 means the requested gate passed"), only the former should exit 0.
 fn debug_stop_actually_stopped(status: &str) -> bool {
-    status == "stopped"
+    status == "stopped" || status == "forgotten"
+}
+
+/// The request `debug stop` sends to the daemon.
+fn stop_params(forget: bool) -> Value {
+    serde_json::json!({"cmd": "stop", "forget": forget})
+}
+
+/// The stderr line for a `debug stop` answer that did not stop a session.
+fn stop_failure_line(status: &str) -> String {
+    format!("Debug stop: {}.", terminal_text(status))
+}
+
+/// The stdout object for a `debug stop --json` answer that did not stop a
+/// session.
+fn stop_failure_json(status: &str) -> Value {
+    serde_json::json!({"error": stop_failure_line(status), "status": status})
 }
 
 /// What `debug start` prints. The session is bound by opening `browserUrl`,
@@ -519,6 +542,33 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
     })
 }
 
+/// Snapshot and profile requests that call Business Central. Each HTTP call may
+/// take 300 s in the daemon, which finishes the request after the client has
+/// left, so the 30 s default would report a timeout for a start or finish that
+/// still happens.
+const BC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The default timeout for a snapshot subcommand. `None` keeps the client
+/// default. `--timeout-ms` still overrides it.
+fn snapshot_timeout(subcmd: &SnapshotCommands) -> Option<std::time::Duration> {
+    match subcmd {
+        SnapshotCommands::Start { .. }
+        | SnapshotCommands::Status { .. }
+        | SnapshotCommands::Finish { .. } => Some(BC_REQUEST_TIMEOUT),
+        _ => None,
+    }
+}
+
+/// The default timeout for a profile subcommand, as [`snapshot_timeout`].
+fn profile_timeout(subcmd: &ProfileCommands) -> Option<std::time::Duration> {
+    match subcmd {
+        ProfileCommands::Start { .. }
+        | ProfileCommands::Status { .. }
+        | ProfileCommands::Stop { .. } => Some(BC_REQUEST_TIMEOUT),
+        _ => None,
+    }
+}
+
 pub fn cmd_snapshot(subcmd: &SnapshotCommands, json: bool) -> ExitCode {
     let mut params = match snapshot_request(subcmd) {
         Ok(params) => params,
@@ -533,6 +583,9 @@ pub fn cmd_snapshot(subcmd: &SnapshotCommands, json: bool) -> ExitCode {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
+    if let Some(timeout) = snapshot_timeout(subcmd) {
+        set_command_timeout(&mut client, timeout);
+    }
     match request_checked(&mut client, "snapshot", Some(params)) {
         Ok(result) => {
             let exit = match subcmd {
@@ -641,6 +694,9 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
+            if let Some(timeout) = profile_timeout(subcmd) {
+                set_command_timeout(&mut client, timeout);
+            }
             let params = snapshot_params(
                 "start",
                 vec![
@@ -683,6 +739,9 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
+            if let Some(timeout) = profile_timeout(subcmd) {
+                set_command_timeout(&mut client, timeout);
+            }
             let params = snapshot_params(
                 "status",
                 vec![
@@ -716,6 +775,9 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
+            if let Some(timeout) = profile_timeout(subcmd) {
+                set_command_timeout(&mut client, timeout);
+            }
             let out_dir = match out {
                 Some(dir) => match absolutize_path(dir) {
                     Ok(dir) => Some(serde_json::json!(dir)),
@@ -752,6 +814,9 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
+            if let Some(timeout) = profile_timeout(subcmd) {
+                set_command_timeout(&mut client, timeout);
+            }
             let path = match absolutize_path(path) {
                 Ok(path) => path,
                 Err(error) => return report_error(&error, json),
@@ -792,11 +857,16 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
 
 #[cfg(test)]
 mod debug_stop_exit_code_tests {
-    use super::debug_stop_actually_stopped;
+    use super::{debug_stop_actually_stopped, stop_failure_json, stop_failure_line, stop_params};
 
     #[test]
     fn stopped_status_is_success() {
         assert!(debug_stop_actually_stopped("stopped"));
+    }
+
+    #[test]
+    fn forgotten_status_is_success() {
+        assert!(debug_stop_actually_stopped("forgotten"));
     }
 
     #[test]
@@ -807,6 +877,28 @@ mod debug_stop_exit_code_tests {
     #[test]
     fn unknown_status_is_not_success() {
         assert!(!debug_stop_actually_stopped("?"));
+    }
+
+    #[test]
+    fn stop_without_a_session_goes_to_stderr() {
+        let status = "no active debug session";
+        let line = stop_failure_line(status);
+        assert!(line.contains("no active debug session"), "{line}");
+        assert!(!debug_stop_actually_stopped(status));
+    }
+
+    #[test]
+    fn stop_without_a_session_has_an_error_key_in_json() {
+        let object = stop_failure_json("no active debug session");
+        let error = object["error"].as_str().expect("an error string");
+        assert!(error.contains("no active debug session"), "{error}");
+        assert_eq!(object["status"], "no active debug session");
+    }
+
+    #[test]
+    fn stop_sends_the_forget_flag() {
+        assert_eq!(stop_params(true)["forget"], true);
+        assert_eq!(stop_params(false)["forget"], false);
     }
 }
 
@@ -934,5 +1026,32 @@ mod terminal_text_tests {
             text.contains(r"Sec7 Tests\u{1b}[2J (Bad\u{1b}[31m Name\u{1b}[0m)"),
             "got: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::{BC_REQUEST_TIMEOUT, profile_timeout, snapshot_timeout};
+    use crate::cli::{ProfileCommands, SnapshotCommands};
+
+    #[test]
+    fn snapshot_and_profile_commands_use_the_long_timeout() {
+        let status = SnapshotCommands::Status {
+            context: None,
+            allow_production: false,
+        };
+        assert_eq!(snapshot_timeout(&status), Some(BC_REQUEST_TIMEOUT));
+        assert_eq!(snapshot_timeout(&SnapshotCommands::List), None);
+        let profile_status = ProfileCommands::Status {
+            context: None,
+            allow_production: false,
+        };
+        assert_eq!(profile_timeout(&profile_status), Some(BC_REQUEST_TIMEOUT));
+        let analyze = ProfileCommands::Analyze {
+            path: "p.json".to_string(),
+            top: 5,
+        };
+        assert_eq!(profile_timeout(&analyze), None);
+        assert_eq!(BC_REQUEST_TIMEOUT.as_secs(), 600);
     }
 }

@@ -5,9 +5,11 @@
 //! event, trigger, interface, and dependency graph. A file-local token scan
 //! cannot see the transaction stack that gives either operation its meaning.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use al_insight::calls::{EffectSite, ProcedureEffectSites, SourceRange};
 use al_insight::graph::{InsightGraph, NodeKey};
 use al_insight::index::{CallGraph, EdgeKind, NodeId};
 use al_symbols::ObjectKind;
@@ -69,32 +71,17 @@ pub fn transaction_lint_rules() -> &'static [WorkspaceLintRuleInfo] {
     RULES
 }
 
+/// The effects of one procedure. Those of a dependency summary borrow its
+/// path and effect sites, those read from a project tree own them.
 #[derive(Debug, Clone)]
-struct EffectSite {
-    range: Range,
-    byte_start: usize,
-    label: String,
-}
-
-impl From<&al_insight::calls::EffectSite> for EffectSite {
-    fn from(site: &al_insight::calls::EffectSite) -> Self {
-        Self {
-            range: al_syntax::types::SyntaxRange::from(site.range).into(),
-            byte_start: site.byte_start,
-            label: site.label.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ProcedureEffects {
+struct ProcedureEffects<'a> {
     node: NodeId,
-    file: PathBuf,
+    file: Cow<'a, Path>,
     declaration_range: Range,
     reportable: bool,
     is_try_function: bool,
-    writes: Vec<EffectSite>,
-    commits: Vec<EffectSite>,
+    writes: Cow<'a, [EffectSite]>,
+    commits: Cow<'a, [EffectSite]>,
     /// Dependency/workspace event named by `[EventSubscriber]`, when present.
     subscriber_target: Option<(String, String)>,
 }
@@ -106,29 +93,44 @@ struct ProcedureEffects {
 /// loaded from standard and third-party `.app` packages. When a package embeds
 /// AL source, its complete procedure bodies participate in call/effect
 /// resolution. Symbol-only packages retain declaration/event fallback behavior.
+///
+/// The findings are kept per workspace generation. The per-file refresh after
+/// a typing pause and the project republish that follows ask for the same
+/// generation, and so does each file opened at start-up.
 pub fn transaction_lints(
+    workspace: &Workspace,
+) -> Result<Vec<WorkspaceLintDiagnostic>, al_workspace::CallGraphBuildError> {
+    workspace
+        .cached_project_pass("transaction_lints", || compute_transaction_lints(workspace))
+        .map(|findings| findings.as_ref().clone())
+}
+
+fn compute_transaction_lints(
     workspace: &Workspace,
 ) -> Result<Vec<WorkspaceLintDiagnostic>, al_workspace::CallGraphBuildError> {
     // Ensure the cached graph is workspace-enriched (package nodes alone are
     // insufficient), then build a private fully-resolved edge set. The shared
-    // interactive graph intentionally resolves only high-fanout files eagerly.
+    // interactive graph resolves only high-fanout files eagerly and also links
+    // interface declarations to their implementers, so its edges are not the
+    // ones this pass walks. Its node table is the one this pass needs: both
+    // are built from `insight`, so the private graph shares it.
     let (insight, cached_call_graph) = workspace.get_or_build_call_graph()?;
+    let mut call_graph = match cached_call_graph.as_ref() {
+        Some(cached) => cached.with_shared_nodes(&insight),
+        None => CallGraph::build_from_insight(&insight),
+    };
     drop(cached_call_graph);
-    let mut call_graph = CallGraph::build_from_insight(&insight);
     al_insight::calls::resolve_all_workspace_call_edges(
         &workspace.file_index,
         &workspace.symbols,
         &insight,
         &mut call_graph,
     )?;
+    // Replays the dependency summary edges of the last pass on the same
+    // insight graph when the nodes they read are unchanged.
+    workspace.resolve_all_summary_call_edges_reusing(&insight, &mut call_graph)?;
     let dependency_sources = workspace.get_or_build_dependency_source_index()?;
     let dependency_files = dependency_sources.files();
-    al_insight::calls::resolve_all_summary_call_edges(
-        &dependency_files,
-        &workspace.symbols,
-        &insight,
-        &mut call_graph,
-    )?;
 
     let mut effects = collect_effects(&workspace.file_index, &insight, true)?;
     effects.extend(collect_summary_effects(&dependency_files, &insight, false)?);
@@ -138,7 +140,7 @@ pub fn transaction_lints(
 /// Both rules over the effects of every procedure and the resolved graph,
 /// sorted by file and position.
 fn lint_effects(
-    effects: &[ProcedureEffects],
+    effects: &[ProcedureEffects<'_>],
     call_graph: &CallGraph,
 ) -> Vec<WorkspaceLintDiagnostic> {
     if effects.is_empty() {
@@ -146,7 +148,7 @@ fn lint_effects(
     }
     // Several procedures can share a node, such as a table's field triggers,
     // so each node keeps every effect.
-    let mut by_node: HashMap<NodeId, Vec<&ProcedureEffects>> = HashMap::new();
+    let mut by_node: HashMap<NodeId, Vec<&ProcedureEffects<'_>>> = HashMap::new();
     for effect in effects {
         by_node.entry(effect.node).or_default().push(effect);
     }
@@ -168,14 +170,14 @@ fn lint_effects(
 }
 
 fn lint_commits(
-    effects: &[ProcedureEffects],
-    by_node: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &[ProcedureEffects<'_>],
+    by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
     seen: &mut HashSet<(&'static str, PathBuf, u32, u32)>,
 ) {
     for effect in effects.iter().filter(|effect| effect.reportable) {
-        for commit in &effect.commits {
+        for commit in effect.commits.iter() {
             // Same-procedure ordering is exact: only a write textually before
             // this Commit() is evidence of an earlier mutation.
             let local_write = effect
@@ -214,8 +216,8 @@ fn lint_commits(
                         "{}; Commit() can finalize the transaction and prevent callers from rolling a database change back.",
                         capitalize(&reason)
                     ),
-                    file: effect.file.clone(),
-                    range: commit.range,
+                    file: effect.file.to_path_buf(),
+                    range: lsp_range(commit.range),
                     severity: WorkspaceLintSeverity::Warning,
                 },
             );
@@ -224,8 +226,8 @@ fn lint_commits(
 }
 
 fn lint_try_stacks(
-    effects: &[ProcedureEffects],
-    by_node: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &[ProcedureEffects<'_>],
+    by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
     seen: &mut HashSet<(&'static str, PathBuf, u32, u32)>,
@@ -240,11 +242,11 @@ fn lint_try_stacks(
                 continue;
             };
             for &effect in group {
-                for write in &effect.writes {
+                for write in effect.writes.iter() {
                     let (file, range, message) = if effect.reportable {
                         (
-                        effect.file.clone(),
-                        write.range,
+                        effect.file.to_path_buf(),
+                        lsp_range(write.range),
                         format!(
                             "{} is reachable from [TryFunction] through {}; database changes in a try-function call stack are not rolled back when the try call fails.",
                             write.label,
@@ -257,7 +259,7 @@ fn lint_try_stacks(
                         // the project TryFunction declaration and name the proven
                         // external write/path in the message.
                         (
-                        root.file.clone(),
+                        root.file.to_path_buf(),
                         root.declaration_range,
                         format!(
                             "{} in dependency source is reachable from this [TryFunction] through {}; database changes in a try-function call stack are not rolled back when the try call fails.",
@@ -306,7 +308,7 @@ fn push_once(
 /// runtime call direction, so it is excluded from transaction traversal.
 fn find_upstream_write_path(
     start: NodeId,
-    effects: &HashMap<NodeId, Vec<&ProcedureEffects>>,
+    effects: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
 ) -> Option<Vec<NodeId>> {
     let mut queue = VecDeque::from([(start, vec![start])]);
@@ -372,7 +374,7 @@ fn collect_effects(
     file_index: &al_source::file_index::FileIndex,
     insight: &InsightGraph,
     reportable: bool,
-) -> Result<Vec<ProcedureEffects>, al_insight::calls::SourceGraphError> {
+) -> Result<Vec<ProcedureEffects<'static>>, al_insight::calls::SourceGraphError> {
     // One row per object declaration: a file declaring a table and then a
     // codeunit yields both, and each object's walk stays inside its own
     // declaration so the codeunit's procedures are not credited to the table.
@@ -382,16 +384,17 @@ fn collect_effects(
     for (path, object) in snapshot {
         let object_kind = al_insight::calls::declared_object_kind(&path, &object.kind)?;
         al_insight::calls::declared_object_id(&path, object.id, object_kind)?;
-        let (source, tree) = file_index.get_cached_parse(&path).ok_or_else(|| {
+        let entry = file_index.cached_parse_entry(&path).ok_or_else(|| {
             al_insight::calls::SourceGraphError::MissingCachedParse { path: path.clone() }
         })?;
-        let scope = al_insight::calls::object_node(&tree, &object);
-        for sites in al_insight::calls::node_effect_sites(scope, &tree, &source) {
+        let (source, tree) = (entry.0.as_str(), &entry.1);
+        let scope = al_insight::calls::object_node(tree, &object);
+        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
             effects.extend(procedure_effects(
-                &path,
+                Cow::Owned(path.clone()),
                 &object.name,
                 object_kind,
-                &sites,
+                Cow::Owned(sites),
                 insight,
                 reportable,
             ));
@@ -402,11 +405,11 @@ fn collect_effects(
 
 /// [`collect_effects`] for summarized dependency files, whose effect sites
 /// were read from the tree when the summary was built.
-fn collect_summary_effects(
-    files: &[al_insight::calls::SummarizedFile<'_>],
+fn collect_summary_effects<'a>(
+    files: &[al_insight::calls::SummarizedFile<'a>],
     insight: &InsightGraph,
     reportable: bool,
-) -> Result<Vec<ProcedureEffects>, al_insight::calls::SourceGraphError> {
+) -> Result<Vec<ProcedureEffects<'a>>, al_insight::calls::SourceGraphError> {
     let mut effects = Vec::new();
     // Each object's effects under its own name, as the tree path does.
     for (path, object) in files
@@ -417,10 +420,10 @@ fn collect_summary_effects(
         al_insight::calls::declared_object_id(path, object.id, object_kind)?;
         for sites in &object.effects {
             effects.extend(procedure_effects(
-                path,
+                Cow::Borrowed(path),
                 &object.name,
                 object_kind,
-                sites,
+                Cow::Borrowed(sites),
                 insight,
                 reportable,
             ));
@@ -431,14 +434,14 @@ fn collect_summary_effects(
 
 /// Resolve one procedure's effect sites against the graph. `None` when the
 /// graph has no callable node for it.
-fn procedure_effects(
-    path: &std::path::Path,
+fn procedure_effects<'a>(
+    path: Cow<'a, Path>,
     object_name: &str,
     object_kind: ObjectKind,
-    sites: &al_insight::calls::ProcedureEffectSites,
+    sites: Cow<'a, ProcedureEffectSites>,
     insight: &InsightGraph,
     reportable: bool,
-) -> Option<ProcedureEffects> {
+) -> Option<ProcedureEffects<'a>> {
     let attributes = &sites.attributes;
     let node_key = callable_key(object_kind, object_name, &sites.name, attributes);
     let node = CallGraph::node_id_for(insight, &node_key)?;
@@ -448,16 +451,31 @@ fn procedure_effects(
     let subscriber_target = subscriber_target(attributes)
         .filter(|(object, event)| subscriber_event_is_resolved(insight, object, event));
 
+    let declaration_range = lsp_range(sites.declaration_range);
+    let (writes, commits) = match sites {
+        Cow::Borrowed(sites) => (
+            Cow::Borrowed(&*sites.writes),
+            Cow::Borrowed(&*sites.commits),
+        ),
+        Cow::Owned(sites) => (
+            Cow::Owned(sites.writes.into_vec()),
+            Cow::Owned(sites.commits.into_vec()),
+        ),
+    };
     Some(ProcedureEffects {
         node,
-        file: path.to_path_buf(),
-        declaration_range: al_syntax::types::SyntaxRange::from(sites.declaration_range).into(),
+        file: path,
+        declaration_range,
         reportable,
         is_try_function,
-        writes: sites.writes.iter().map(EffectSite::from).collect(),
-        commits: sites.commits.iter().map(EffectSite::from).collect(),
+        writes,
+        commits,
         subscriber_target,
     })
+}
+
+fn lsp_range(range: SourceRange) -> Range {
+    al_syntax::types::SyntaxRange::from(range).into()
 }
 
 fn callable_key(
@@ -663,6 +681,130 @@ codeunit 70001 "Dependency Writer"
         assert_eq!(loaded.len(), 1);
         workspace.invalidate_insight_graph();
         directory
+    }
+
+    fn open_and_index(ws: &Workspace, uri: &url::Url, text: &str) {
+        ws.documents
+            .replace_or_open(uri.clone(), text.to_string())
+            .unwrap();
+        al_workspace::on_document_change(ws, uri, text);
+    }
+
+    /// The cached findings must equal a fresh computation, on a repeat ask
+    /// and after edits in another file that add and then remove a finding.
+    #[test]
+    fn cached_findings_match_a_fresh_computation_across_edits() {
+        let ws = Workspace::new();
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let helper = url::Url::parse("file:///proj/Helper.al").unwrap();
+        let caller_with_write = r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit "Helper";
+    begin
+        Customer.Modify();
+        Helper.Run();
+    end;
+}"#;
+        let helper_without_commit = r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#;
+        let helper_with_commit = r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+        Commit();
+    end;
+}"#;
+        let check = |expect_commit_finding: bool| {
+            let cached = format!("{:?}", transaction_lints(&ws).unwrap());
+            assert_eq!(cached, format!("{:?}", transaction_lints(&ws).unwrap()));
+            assert_eq!(
+                cached,
+                format!("{:?}", compute_transaction_lints(&ws).unwrap())
+            );
+            assert_eq!(
+                cached.contains(COMMIT_AFTER_DATABASE_CHANGE),
+                expect_commit_finding,
+                "{cached}"
+            );
+        };
+
+        open_and_index(&ws, &caller, caller_with_write);
+        open_and_index(&ws, &helper, helper_without_commit);
+        check(false);
+
+        open_and_index(&ws, &helper, helper_with_commit);
+        check(true);
+
+        open_and_index(
+            &ws,
+            &caller,
+            &caller_with_write.replace("        Customer.Modify();\n", ""),
+        );
+        check(false);
+    }
+
+    /// The pass reads the node table of the cached graph. After an edit that
+    /// adds an object, a second pass must see the new nodes and give the
+    /// findings a graph with its own copy of the nodes gives.
+    #[test]
+    fn a_pass_after_an_edit_adding_an_object_sees_its_nodes() {
+        let ws = Workspace::new();
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let helper = url::Url::parse("file:///proj/Helper.al").unwrap();
+        let with_copied_nodes = || {
+            let (insight, cached) = ws.get_or_build_call_graph().unwrap();
+            drop(cached);
+            let mut call_graph = CallGraph::build_from_insight(&insight);
+            al_insight::calls::resolve_all_workspace_call_edges(
+                &ws.file_index,
+                &ws.symbols,
+                &insight,
+                &mut call_graph,
+            )
+            .unwrap();
+            let effects = collect_effects(&ws.file_index, &insight, true).unwrap();
+            format!("{:?}", lint_effects(&effects, &call_graph))
+        };
+        open_and_index(
+            &ws,
+            &caller,
+            r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit "Helper";
+    begin
+        Customer.Modify();
+        Helper.Run();
+    end;
+}"#,
+        );
+        let before = format!("{:?}", transaction_lints(&ws).unwrap());
+        assert!(!before.contains(COMMIT_AFTER_DATABASE_CHANGE), "{before}");
+        assert_eq!(before, with_copied_nodes());
+
+        open_and_index(
+            &ws,
+            &helper,
+            r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+        Commit();
+    end;
+}"#,
+        );
+        let after = format!("{:?}", transaction_lints(&ws).unwrap());
+        assert!(after.contains("Caller::Start -> Helper::Run"), "{after}");
+        assert_eq!(after, with_copied_nodes());
     }
 
     #[test]
@@ -1066,22 +1208,21 @@ codeunit 50100 "Local"
     fn two_effects_on_one_node_are_kept() {
         let effect = |is_try_function: bool, line: u32, label: &str| ProcedureEffects {
             node: NodeId(7),
-            file: PathBuf::from("Try.al"),
+            file: Cow::Owned(PathBuf::from("Try.al")),
             declaration_range: Range::default(),
             reportable: true,
             is_try_function,
-            writes: vec![EffectSite {
-                range: Range {
-                    start: super::super::Position { line, character: 4 },
-                    end: super::super::Position {
-                        line,
-                        character: 12,
-                    },
+            writes: Cow::Owned(vec![EffectSite {
+                range: SourceRange {
+                    start_line: line,
+                    start_character: 4,
+                    end_line: line,
+                    end_character: 12,
                 },
                 byte_start: line as usize,
                 label: label.to_string(),
-            }],
-            commits: Vec::new(),
+            }]),
+            commits: Cow::Owned(Vec::new()),
             subscriber_target: None,
         };
         let effects = [
@@ -1095,5 +1236,403 @@ codeunit 50100 "Local"
             .map(|diagnostic| diagnostic.range.start.line)
             .collect();
         assert_eq!(lines, [1, 2]);
+    }
+
+    /// A caller with every variable its body variants below use, so the
+    /// variants differ only inside the body.
+    fn reuse_caller(body: &str) -> String {
+        format!(
+            r#"codeunit 50100 "Caller"
+{{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit "Helper";
+        Writer: Codeunit "Dependency Writer";
+    begin
+{body}
+    end;
+}}"#
+        )
+    }
+
+    fn reuse_helper(run: &str) -> String {
+        format!(
+            r#"codeunit 50101 "Helper"
+{{
+    {run}
+    begin
+    end;
+
+    procedure Other()
+    begin
+        Commit();
+    end;
+}}"#
+        )
+    }
+
+    /// The call graph, insight graph and transaction findings of `ws`, with
+    /// node ids replaced by node descriptions so two workspaces compare.
+    fn graph_and_findings(ws: &Workspace) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (insight, call_graph) = ws.get_or_build_call_graph().unwrap();
+        let calls = call_graph.as_ref().unwrap().sorted_description(&insight);
+        let nodes = insight.sorted_description();
+        drop(call_graph);
+        let findings = transaction_lints(ws)
+            .unwrap()
+            .iter()
+            .map(|finding| format!("{finding:?}"))
+            .collect();
+        (calls, nodes, findings)
+    }
+
+    fn reuse_workspace(caller: &str, helper: &str) -> (Workspace, tempfile::TempDir) {
+        let ws = Workspace::new();
+        let package = install_dependency_source_package(
+            &ws,
+            &[("src/DependencyWriter.al", DEPENDENCY_WRITER)],
+        );
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Caller.al").unwrap(),
+            caller,
+        );
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Helper.al").unwrap(),
+            helper,
+        );
+        (ws, package)
+    }
+
+    /// After each body edit the build reuses the kept one, leaves the symbol
+    /// index and its composed views alone, and gives the graphs and findings
+    /// a build from nothing gives for the same text.
+    #[test]
+    fn body_edits_reuse_the_kept_build_and_match_a_fresh_build() {
+        let helper = reuse_helper("procedure Run()");
+        let (ws, _package) = reuse_workspace(&reuse_caller("        Helper.Run();"), &helper);
+        drop(graph_and_findings(&ws));
+        let caller = url::Url::parse("file:///proj/Caller.al").unwrap();
+        let bodies = [
+            // A call added, to a dependency procedure that writes.
+            "        Helper.Run();\n        Writer.WriteCustomer();",
+            // A call removed.
+            "        Writer.WriteCustomer();",
+            // The call target changed, to a procedure that commits.
+            "        Helper.Other();",
+            // A commit after a write.
+            "        Customer.Modify();\n        Helper.Other();\n        Commit();",
+        ];
+        for (step, body) in bodies.into_iter().enumerate() {
+            let text = reuse_caller(body);
+            open_and_index(&ws, &caller, &text);
+            drop(
+                ws.symbols
+                    .get_composed_cached(ObjectKind::Codeunit, "Helper"),
+            );
+            let generation = ws.symbols.generation();
+            let reused = ws.call_graph_reuse_counts().0;
+            let edited = graph_and_findings(&ws);
+            assert_eq!(ws.call_graph_reuse_counts().0, reused + 1, "step {step}");
+            assert_eq!(ws.symbols.generation(), generation, "step {step}");
+            assert!(!ws.symbols.is_composed_cache_empty(), "step {step}");
+
+            let (fresh, _fresh_package) = reuse_workspace(&text, &helper);
+            assert_eq!(edited, graph_and_findings(&fresh), "step {step}");
+        }
+        assert!(
+            ws.call_graph_reuse_counts().1 > 0,
+            "no summary pass was replayed"
+        );
+    }
+
+    /// Edits that keep the procedure names but change a declaration take a
+    /// full build, and give what a build from nothing gives.
+    #[test]
+    fn declaration_edits_with_the_same_procedure_names_take_a_full_build() {
+        let caller = reuse_caller("        Helper.Run();");
+        let (ws, _package) = reuse_workspace(&caller, &reuse_helper("procedure Run()"));
+        drop(graph_and_findings(&ws));
+        let helper = url::Url::parse("file:///proj/Helper.al").unwrap();
+        for run in [
+            "procedure Run(Value: Integer)",
+            "local procedure Run(Value: Integer)",
+            "[IntegrationEvent(false, false)]\n    local procedure Run(Value: Integer)",
+        ] {
+            let text = reuse_helper(run);
+            open_and_index(&ws, &helper, &text);
+            let reused = ws.call_graph_reuse_counts().0;
+            let edited = graph_and_findings(&ws);
+            assert_eq!(ws.call_graph_reuse_counts().0, reused, "{run}");
+            let (fresh, _fresh_package) = reuse_workspace(&caller, &text);
+            assert_eq!(edited, graph_and_findings(&fresh), "{run}");
+        }
+    }
+
+    fn reuse_table(validate: &str) -> String {
+        format!(
+            r#"table 50102 "Reuse Table"
+{{
+    fields
+    {{
+        field(1; "Code"; Code[20])
+        {{
+            trigger OnValidate()
+            var
+                Helper: Codeunit "Helper";
+            begin
+{validate}
+            end;
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_page(validate: &str) -> String {
+        format!(
+            r#"page 50103 "Reuse Page"
+{{
+    SourceTable = "Reuse Table";
+
+    layout
+    {{
+        area(Content)
+        {{
+            field(CodeField; Rec."Code")
+            {{
+                trigger OnValidate()
+                var
+                    Helper: Codeunit "Helper";
+                begin
+{validate}
+                end;
+            }}
+        }}
+    }}
+}}"#
+        )
+    }
+
+    fn reuse_workspace_of(files: &[(&str, String)]) -> (Workspace, tempfile::TempDir) {
+        let ws = Workspace::new();
+        let package = install_dependency_source_package(
+            &ws,
+            &[("src/DependencyWriter.al", DEPENDENCY_WRITER)],
+        );
+        for (name, text) in files {
+            open_and_index(
+                &ws,
+                &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                text,
+            );
+        }
+        (ws, package)
+    }
+
+    /// Each kind of edit, made to a workspace that has built its graph, gives
+    /// the graphs and findings a build from nothing gives for the same files,
+    /// whether the build reuses the kept one or not.
+    #[test]
+    fn every_kind_of_edit_matches_a_fresh_build() {
+        let base = || -> Vec<(&'static str, String)> {
+            vec![
+                ("Caller", reuse_caller("        Helper.Run();")),
+                ("Helper", reuse_helper("procedure Run()")),
+                ("Table", reuse_table("                Helper.Run();")),
+                ("Page", reuse_page("                    Helper.Run();")),
+            ]
+        };
+        let caller_with_helper_type = |helper_type: &str| {
+            format!(
+                r#"codeunit 50100 "Caller"
+{{
+    procedure Start()
+    var
+        Customer: Record Customer;
+        Helper: Codeunit {helper_type};
+        Writer: Codeunit "Dependency Writer";
+    begin
+        Helper.Run();
+    end;
+}}"#
+            )
+        };
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            (
+                "two files edited before one build",
+                vec![
+                    (
+                        "Caller",
+                        reuse_caller("        Helper.Run();\n        Writer.WriteCustomer();"),
+                    ),
+                    ("Table", reuse_table("                Commit();")),
+                ],
+            ),
+            (
+                "a variable type change",
+                vec![("Caller", caller_with_helper_type("\"Dependency Writer\""))],
+            ),
+            (
+                "a table trigger body",
+                vec![(
+                    "Table",
+                    reuse_table("                Rec.Modify();\n                Helper.Other();"),
+                )],
+            ),
+            (
+                "a page field trigger body",
+                vec![(
+                    "Page",
+                    reuse_page("                    Rec.Modify();\n                    Commit();"),
+                )],
+            ),
+            (
+                "a preprocessor branch edited in a body",
+                vec![(
+                    "Caller",
+                    reuse_caller("#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif"),
+                )],
+            ),
+            (
+                "an attribute change",
+                vec![("Helper", reuse_helper("[TryFunction]\n    procedure Run()"))],
+            ),
+            (
+                "a procedure added",
+                vec![(
+                    "Helper",
+                    reuse_helper("procedure Added()\n    begin\n        Commit();\n    end;\n\n    procedure Run()"),
+                )],
+            ),
+            (
+                "a procedure removed",
+                vec![(
+                    "Helper",
+                    r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#
+                    .to_string(),
+                )],
+            ),
+            (
+                "a signature change",
+                vec![("Helper", reuse_helper("procedure Run(Value: Integer)"))],
+            ),
+        ];
+        for (case, edits) in cases {
+            let (ws, _package) = reuse_workspace_of(&base());
+            drop(graph_and_findings(&ws));
+            let mut files = base();
+            for (name, text) in &edits {
+                open_and_index(
+                    &ws,
+                    &url::Url::parse(&format!("file:///proj/{name}.al")).unwrap(),
+                    text,
+                );
+                for file in files.iter_mut().filter(|file| file.0 == *name) {
+                    file.1 = text.clone();
+                }
+            }
+            let edited = graph_and_findings(&ws);
+            let (fresh, _fresh_package) = reuse_workspace_of(&files);
+            assert_eq!(edited, graph_and_findings(&fresh), "{case}");
+        }
+    }
+
+    /// A change to `preprocessorSymbols` in app.json reparses files whose text
+    /// did not change. The build after it gives what a build from nothing
+    /// gives with the new symbols.
+    #[test]
+    fn a_preprocessor_symbol_change_in_app_json_matches_a_fresh_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let app_json = |symbols: &str| {
+            format!(
+                r#"{{"id":"00000000-0000-0000-0000-000000000001","name":"a","preprocessorSymbols":{symbols}}}"#
+            )
+        };
+        std::fs::write(root.join("app.json"), app_json("[]")).unwrap();
+        std::fs::write(
+            root.join("src/Caller.Codeunit.al"),
+            r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Buffer: Record "Reuse Table";
+        Helper: Codeunit "Helper";
+    begin
+        Buffer.Modify();
+#if CLEAN24
+        Helper.Other();
+#else
+        Helper.Run();
+#endif
+    end;
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Helper.Codeunit.al"),
+            reuse_helper("procedure Run()"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Table.Table.al"),
+            reuse_table("                Helper.Run();"),
+        )
+        .unwrap();
+        let scanned = || {
+            let ws = Workspace::new();
+            al_workspace::refresh_workspace_files(&ws, root).unwrap();
+            ws
+        };
+
+        let ws = scanned();
+        let before = graph_and_findings(&ws);
+        std::fs::write(root.join("app.json"), app_json(r#"["CLEAN24"]"#)).unwrap();
+        let delta = al_workspace::refresh_workspace_files(&ws, root).unwrap();
+        assert!(
+            !delta.changed.is_empty(),
+            "the symbol change reparses files"
+        );
+        let edited = graph_and_findings(&ws);
+        assert_ne!(edited, before, "the active branch changed");
+        assert_eq!(edited, graph_and_findings(&scanned()));
+    }
+
+    /// A full build reads the workspace entries it writes, so a second full
+    /// build in the same workspace gives what the first one gives.
+    #[test]
+    fn a_full_build_does_not_read_the_entries_of_the_build_before() {
+        let caller = reuse_caller("        Helper.Run();");
+        let helper = reuse_helper("procedure Run()");
+        let (first, _first_package) = reuse_workspace(&caller, &helper);
+        let once = graph_and_findings(&first);
+        first.invalidate_insight_graph();
+        assert_eq!(graph_and_findings(&first), once);
+
+        // A procedure removed from the file is not kept as a node.
+        let (ws, _package) = reuse_workspace(&caller, &helper);
+        drop(graph_and_findings(&ws));
+        let without_other = r#"codeunit 50101 "Helper"
+{
+    procedure Run()
+    begin
+    end;
+}"#;
+        open_and_index(
+            &ws,
+            &url::Url::parse("file:///proj/Helper.al").unwrap(),
+            without_other,
+        );
+        let (fresh, _fresh_package) = reuse_workspace(&caller, without_other);
+        assert_eq!(graph_and_findings(&ws), graph_and_findings(&fresh));
     }
 }

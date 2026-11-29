@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::dap::bc_debug::{get_web_endpoint, publish_app, BcDebugConfig, BcDebugSession};
 use crate::dap::DapError;
@@ -320,6 +320,7 @@ where
                 // request calls Attach (DebugAdapterAttachRequestHandler.cs).
                 if command == "attach" {
                     if let Err(e) = debug_session.attach(&config).await {
+                        stop_unused_session(&debug_session).await;
                         self.reply_failure(
                             out,
                             request_seq,
@@ -343,6 +344,7 @@ where
                     ) {
                         Ok(url) => Some(url),
                         Err(error) => {
+                            stop_unused_session(&debug_session).await;
                             self.reply_failure(
                                 out,
                                 request_seq,
@@ -357,10 +359,13 @@ where
                     None
                 };
                 let session_arc = Arc::new(debug_session);
-                *self.session.lock().await = Some(session_arc.clone());
+                let stop_problem = self.replace_session(session_arc.clone()).await;
 
                 self.spawn_event_forwarder();
 
+                if let Some(problem) = stop_problem {
+                    self.emit_output(out, "console", &problem).await?;
+                }
                 self.emit_output(out, "console", "Debug session started.\r\n")
                     .await?;
 
@@ -435,6 +440,134 @@ where
         write_dap(out, &make_event(&self.seq, "terminated", None)).await?;
         Ok(())
     }
+
+    /// Answer client requests until the client disconnects, its input ends or
+    /// a reply cannot be written, and write each queued BC event as it comes.
+    /// Every way out stops a session that is still held.
+    pub(super) async fn serve<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        out: &mut W,
+        requests: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        let result = self.serve_until_exit(out, requests, events).await;
+        self.stop_session_on_exit().await;
+        result
+    }
+
+    async fn serve_until_exit<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        out: &mut W,
+        requests: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        loop {
+            let body = tokio::select! {
+                // A BC push event queued by the forwarder, written right away.
+                Some(frame) = events.recv() => {
+                    if let Err(e) = crate::dap::framing::write_dap_frame(out, &frame).await {
+                        tracing::warn!("Failed to write BC event to Zed: {e}");
+                    }
+                    continue;
+                }
+                // A client request from the stdin reader task.
+                maybe_body = requests.recv() => match maybe_body {
+                    Some(b) => b,
+                    None => return Ok(()), // stdin closed (EOF) or read error
+                },
+            };
+
+            let msg: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("Bad JSON from client: {e}");
+                    continue;
+                }
+            };
+
+            let command = msg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let request_seq = msg.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+            let arguments = msg
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+
+            debug!("DAP request: {command} (seq={request_seq})");
+
+            if self
+                .handle_request(out, &command, request_seq, &arguments)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Stop the held session when the adapter exits without a `disconnect`.
+    /// The editor is gone, so the result is only logged, and the stop gets
+    /// [`EXIT_STOP_TIMEOUT`] instead of the usual 10 seconds.
+    pub(super) async fn stop_session_on_exit(&self) {
+        let Some(session) = self.session.lock().await.take() else {
+            return;
+        };
+        match tokio::time::timeout(EXIT_STOP_TIMEOUT, session.stop_debugging()).await {
+            Ok(Ok(())) => info!("Debug session stopped at adapter exit"),
+            Ok(Err(error)) => debug!(%error, "StopDebugging at adapter exit failed"),
+            Err(_) => debug!("StopDebugging at adapter exit did not answer in time"),
+        }
+    }
+
+    /// Stores a new session. A session already in the slot is stopped first,
+    /// waiting at most [`EXIT_STOP_TIMEOUT`]. Its breakpoint ids belong to
+    /// the old session, so they are dropped, and the requests armed in it
+    /// wait in the pending map for the new session, unless the client sent a
+    /// newer request for that source. Returns the text to show the user when
+    /// the old session did not stop.
+    async fn replace_session(&self, new: Arc<BcDebugSession>) -> Option<String> {
+        let old = self.session.lock().await.replace(new)?;
+        self.breakpoints.lock().await.clear();
+        let known = std::mem::take(&mut *self.known_breakpoints.lock().await);
+        {
+            let mut pending = self.pending_breakpoints.lock().await;
+            for (path, requests) in known {
+                pending.entry(path).or_insert(requests);
+            }
+        }
+        match tokio::time::timeout(EXIT_STOP_TIMEOUT, old.stop_debugging()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                debug!(%error, "StopDebugging of the replaced session failed");
+                Some(
+                    "The previous debug session did not stop. Business Central can still hold it and its breakpoints.\r\n"
+                        .to_string(),
+                )
+            }
+            Err(_) => {
+                debug!("StopDebugging of the replaced session did not answer in time");
+                Some(
+                    "The previous debug session did not answer the stop request. Business Central can still hold it and its breakpoints.\r\n"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// How long the adapter waits for StopDebugging when it exits without a
+/// `disconnect`.
+const EXIT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End a connected session the launch or attach will not use. The session has
+/// no Drop that ends the Business Central side, and the request already
+/// fails, so a refused stop is only logged.
+async fn stop_unused_session(session: &BcDebugSession) {
+    if let Err(error) = session.stop_debugging().await {
+        debug!(%error, "stopping the unused debug session failed");
+    }
 }
 
 /// Send `DebugAdapterConfigurationDone` once. Later calls after a success
@@ -477,7 +610,7 @@ mod tests {
     use crate::dap::framing::read_dap_body;
 
     use super::super::test_support::*;
-    use super::super::VariableHandleStore;
+    use super::super::{PendingSource, VariableHandleStore};
 
     #[tokio::test]
     async fn initialize_reports_capabilities_and_initialized_event() {
@@ -507,6 +640,281 @@ mod tests {
                 "{capability} must stay false until the native adapter has a real implementation"
             );
         }
+    }
+
+    /// A writer whose every write fails, as stdout does once the editor is gone.
+    struct BrokenPipe;
+
+    impl tokio::io::AsyncWrite for BrokenPipe {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn sent_stop(fake: &crate::dap::bc_debug::fake::FakeBc) -> bool {
+        fake.sent_frames()
+            .iter()
+            .any(|frame| frame["target"] == "StopDebugging")
+    }
+
+    fn request_frame(command: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "seq": 1, "type": "request", "command": command }))
+            .unwrap()
+    }
+
+    /// Decisions A3 round 5, item 2: the client's input ends with a session held.
+    #[tokio::test]
+    async fn stdin_end_stops_the_session() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        *state.session.lock().await = Some(Arc::new(session));
+        let (requests_tx, mut requests) = tokio::sync::mpsc::channel(4);
+        let (_events_tx, mut events) = tokio::sync::mpsc::channel(4);
+        drop(requests_tx);
+        let mut out = Vec::new();
+
+        state
+            .serve(&mut out, &mut requests, &mut events)
+            .await
+            .unwrap();
+
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+        assert!(state.session.lock().await.is_none());
+    }
+
+    /// The reply to a request cannot be written: the error is returned and
+    /// the session is stopped.
+    #[tokio::test]
+    async fn write_error_stops_the_session() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        *state.session.lock().await = Some(Arc::new(session));
+        let (requests_tx, mut requests) = tokio::sync::mpsc::channel(4);
+        let (_events_tx, mut events) = tokio::sync::mpsc::channel(4);
+        requests_tx.send(request_frame("threads")).await.unwrap();
+
+        let result = state
+            .serve(&mut BrokenPipe, &mut requests, &mut events)
+            .await;
+
+        assert!(result.is_err());
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+    }
+
+    /// A hub that no longer answers holds the exit for 2 seconds, not the
+    /// 10 seconds StopDebugging gets otherwise.
+    #[tokio::test]
+    async fn exit_stop_gives_up_after_two_seconds() {
+        let state = test_state();
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        fake.reply_never("StopDebugging");
+        *state.session.lock().await = Some(Arc::new(session));
+
+        let started = std::time::Instant::now();
+        state.stop_session_on_exit().await;
+
+        assert!(sent_stop(&fake), "{:?}", fake.sent_frames());
+        let waited = started.elapsed();
+        assert!(
+            waited >= EXIT_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+
+    /// A launch or attach while a session is held stops the held one. The
+    /// new session takes the slot.
+    #[tokio::test]
+    async fn a_second_session_stops_the_one_in_the_slot() {
+        let state = test_state();
+        let (first, first_fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        let (second, second_fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-2");
+        *state.session.lock().await = Some(Arc::new(first));
+        let second = Arc::new(second);
+
+        state.replace_session(second.clone()).await;
+
+        assert!(sent_stop(&first_fake), "{:?}", first_fake.sent_frames());
+        assert!(!sent_stop(&second_fake), "{:?}", second_fake.sent_frames());
+        assert!(Arc::ptr_eq(
+            state.session.lock().await.as_ref().unwrap(),
+            &second
+        ));
+    }
+
+    /// Frames a handler wrote into `client`, read back from `server`.
+    async fn frames_written(
+        client: tokio::io::DuplexStream,
+        server: tokio::io::DuplexStream,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::AsyncWriteExt;
+        let mut client = client;
+        client.shutdown().await.unwrap();
+        drop(client);
+        let mut reader = tokio::io::BufReader::new(server);
+        let mut frames = Vec::new();
+        while let Ok(body) = read_dap_body(&mut reader).await {
+            frames.push(serde_json::from_slice(&body).expect("DAP JSON"));
+        }
+        frames
+    }
+
+    /// The breakpoints armed in a session are armed again in the session
+    /// that replaces it, and the events carry the ids the client holds. The
+    /// old session's breakpoint id is not sent to the new one.
+    #[tokio::test]
+    async fn a_new_session_arms_the_breakpoints_of_the_session_it_replaces() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        use crate::dap::bc_debug::test_fixtures::breakpoint_definition;
+        let mut state = test_state();
+        state.resolve_object = resolve_foo_al;
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_ok("AddBreakpoint", breakpoint_definition(501));
+        first_fake.reply_ok("StopDebugging", serde_json::Value::Null);
+        *state.session.lock().await = Some(Arc::new(first));
+        let (_, frames) = run_request_on(
+            &state,
+            "setBreakpoints",
+            serde_json::json!({
+                "source": {"path": "/proj/src/Foo.al"},
+                "breakpoints": [{"line": 10}, {"line": 20}],
+            }),
+        )
+        .await;
+        let rows = frames[0]["body"]["breakpoints"].as_array().unwrap().clone();
+        let row_ids: Vec<u64> = rows.iter().map(|b| b["id"].as_u64().unwrap()).collect();
+        // The second row was refused by the first session but still has an id.
+        assert_eq!(rows[1]["verified"], false, "{rows:?}");
+
+        let (second, second_fake) = FakeBc::start("conn-2");
+        second_fake.reply_ok("AddBreakpoint", breakpoint_definition(777));
+        second_fake.reply_ok("AddBreakpoint", breakpoint_definition(778));
+        let second = Arc::new(second);
+        assert_eq!(state.replace_session(second.clone()).await, None);
+        assert!(state.breakpoints.lock().await.is_empty());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        state
+            .apply_pending_breakpoints(&second, &mut client)
+            .await
+            .unwrap();
+        let events = frames_written(client, server).await;
+        let ids: Vec<u64> = events
+            .iter()
+            .map(|e| e["body"]["breakpoint"]["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, row_ids, "{events:?}");
+        assert!(events
+            .iter()
+            .all(|e| e["body"]["breakpoint"]["verified"] == true));
+        let targets: Vec<String> = second_fake
+            .sent_frames()
+            .iter()
+            .filter_map(|f| f["target"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            targets.iter().filter(|t| *t == "AddBreakpoint").count(),
+            2,
+            "{targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t == "RemoveBreakpoint"),
+            "{targets:?}"
+        );
+        assert_eq!(
+            state
+                .breakpoints
+                .lock()
+                .await
+                .get("/proj/src/Foo.al")
+                .cloned(),
+            Some(vec![777, 778])
+        );
+    }
+
+    /// A request the client sent while the new session was starting is newer
+    /// than the one armed in the old session, so it is the one kept.
+    #[tokio::test]
+    async fn a_newer_pending_request_wins_over_the_old_session_request() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        use crate::dap::bc_debug::test_fixtures::breakpoint_definition;
+        let mut state = test_state();
+        state.resolve_object = resolve_foo_al;
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_ok("AddBreakpoint", breakpoint_definition(501));
+        first_fake.reply_ok("StopDebugging", serde_json::Value::Null);
+        *state.session.lock().await = Some(Arc::new(first));
+        run_request_on(
+            &state,
+            "setBreakpoints",
+            serde_json::json!({"source": {"path": "/proj/src/Foo.al"}, "breakpoints": [{"line": 10}]}),
+        )
+        .await;
+        state.pending_breakpoints.lock().await.insert(
+            "/proj/src/Foo.al".to_string(),
+            PendingSource {
+                requests: vec![(30, String::new())],
+                ids: vec![9],
+            },
+        );
+        let (second, _second_fake) = FakeBc::start("conn-2");
+        state.replace_session(Arc::new(second)).await;
+        let pending = state.pending_breakpoints.lock().await;
+        assert_eq!(
+            pending.get("/proj/src/Foo.al").map(|p| p.to_vec()),
+            Some(vec![(30, String::new())])
+        );
+    }
+
+    /// A stop the old session refuses or does not answer is told to the
+    /// user, as that session can still hold breakpoints in BC.
+    #[tokio::test]
+    async fn a_failed_stop_of_the_replaced_session_is_reported() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        let state = test_state();
+        let (first, first_fake) = FakeBc::start("conn-1");
+        first_fake.reply_err("StopDebugging", "refused");
+        *state.session.lock().await = Some(Arc::new(first));
+        let (second, _) = FakeBc::start("conn-2");
+        let refused = state.replace_session(Arc::new(second)).await;
+        assert!(
+            refused
+                .as_deref()
+                .unwrap_or_default()
+                .contains("did not stop"),
+            "{refused:?}"
+        );
+
+        let (silent_old, silent_fake) = FakeBc::start("conn-3");
+        silent_fake.reply_never("StopDebugging");
+        *state.session.lock().await = Some(Arc::new(silent_old));
+        let (fourth, _) = FakeBc::start("conn-4");
+        let silent = state.replace_session(Arc::new(fourth)).await;
+        assert!(
+            silent
+                .as_deref()
+                .unwrap_or_default()
+                .contains("did not answer"),
+            "{silent:?}"
+        );
     }
 
     #[tokio::test]
@@ -629,6 +1037,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),
@@ -728,6 +1137,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),

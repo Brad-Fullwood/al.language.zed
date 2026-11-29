@@ -173,7 +173,6 @@ pub(crate) fn pad_center(s: String, width: usize) -> String {
 
 pub fn run() -> std::process::ExitCode {
     use clap::Parser;
-    use std::process::ExitCode;
 
     // Default behaviour with no arguments is the TUI. Any subcommand
     // (`al-explorer search ...`, `al-explorer hover ...`) goes to the CLI.
@@ -181,7 +180,14 @@ pub fn run() -> std::process::ExitCode {
         let cli_args = cli::Cli::parse();
         return cli::run(cli_args);
     }
-    match tui::run_tui() {
+    tui_exit_code(tui::run_tui())
+}
+
+/// The TUI has left the alternate screen when this runs, so the error is visible on stderr.
+fn tui_exit_code(result: Result<(), Box<dyn std::error::Error>>) -> std::process::ExitCode {
+    use std::process::ExitCode;
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e:?}");
@@ -296,5 +302,14 @@ mod tests {
         app.update_objects_list(true);
         assert_eq!(app.current_objects.len(), 1);
         assert_eq!(app.current_objects[0].name, "Vendor");
+    }
+
+    #[test]
+    fn tui_error_exits_with_failure() {
+        assert_eq!(
+            tui_exit_code(Err("draw failed".into())),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(tui_exit_code(Ok(())), std::process::ExitCode::SUCCESS);
     }
 }

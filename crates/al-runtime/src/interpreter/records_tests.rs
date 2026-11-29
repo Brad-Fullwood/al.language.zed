@@ -521,6 +521,34 @@ fn insert_duplicate_key_errors() {
     }
 }
 
+/// BC returns 3 for `ArrayLen(Matrix, 2)`, so this asserterror fails the test on
+/// BC. The local runtime does not bind an array of two dimensions. Its error must
+/// pass through asserterror, or the test would pass locally.
+#[test]
+fn asserterror_lets_an_unimplemented_arraylen_through() {
+    let cu = r#"codeunit 50101 "Gap Tests"
+{
+    procedure ArrayLenGap()
+    var
+        Matrix: array[2, 3] of Integer;
+        N: Integer;
+    begin
+        asserterror N := ArrayLen(Matrix, 2);
+    end;
+}
+"#;
+    let message = error_message(run(
+        &[("/ws/GapTests.al", cu)],
+        "Gap Tests",
+        "ArrayLenGap",
+        vec![],
+    ));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+}
+
 #[test]
 fn asserterror_catches_duplicate_insert() {
     let cu = r#"codeunit 50101 "Item Tests"
@@ -546,6 +574,98 @@ fn asserterror_catches_duplicate_insert() {
         vec![],
     );
     assert_eq!(ok(r), Value::Integer(42));
+}
+
+/// A table with one text key, for the asserterror rollback tests.
+const PROBE_TABLE: &str = r#"table 50500 "Probe Row"
+{
+    fields
+    {
+        field(1; "Code"; Code[20]) { }
+    }
+    keys
+    {
+        key(PK; "Code") { Clustered = true; }
+    }
+}
+"#;
+
+#[test]
+fn asserterror_rolls_back_record_writes() {
+    let cu = r#"codeunit 50501 "Rollback Tests"
+{
+    procedure RolledBack(): Integer
+    var
+        R: Record "Probe Row";
+    begin
+        R.DeleteAll();
+        R."Code" := 'BEFORE';
+        R.Insert();
+        asserterror InsertAndFail();
+        if R.Count() <> 0 then
+            exit(1);
+        if R.Get('BEFORE') then
+            exit(2);
+        if GetLastErrorText() <> 'x' then
+            exit(3);
+        exit(0);
+    end;
+
+    local procedure InsertAndFail()
+    var
+        R2: Record "Probe Row";
+    begin
+        R2."Code" := 'INSIDE';
+        R2.Insert();
+        Error('x');
+    end;
+}
+"#;
+    let r = run(
+        &[("/ws/Probe.al", PROBE_TABLE), ("/ws/RollbackTests.al", cu)],
+        "Rollback Tests",
+        "RolledBack",
+        vec![],
+    );
+    assert_eq!(ok(r), Value::Integer(0));
+}
+
+#[test]
+fn asserterror_keeps_temporary_record_rows() {
+    let cu = r#"codeunit 50502 "Temp Rollback Tests"
+{
+    procedure TempKept(): Integer
+    var
+        R: Record "Probe Row" temporary;
+    begin
+        R."Code" := 'BEFORE';
+        R.Insert();
+        asserterror InsertAndFail(R);
+        if R.Count() = 0 then
+            exit(1);
+        if not R.Get('BEFORE') then
+            exit(2);
+        exit(0);
+    end;
+
+    local procedure InsertAndFail(var R2: Record "Probe Row" temporary)
+    begin
+        R2."Code" := 'INSIDE';
+        R2.Insert();
+        Error('x');
+    end;
+}
+"#;
+    let r = run(
+        &[
+            ("/ws/Probe.al", PROBE_TABLE),
+            ("/ws/TempRollbackTests.al", cu),
+        ],
+        "Temp Rollback Tests",
+        "TempKept",
+        vec![],
+    );
+    assert_eq!(ok(r), Value::Integer(0));
 }
 
 #[test]
@@ -1038,6 +1158,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Line Count");
         exit(Hdr."Line Count");
     end;
 
@@ -1047,6 +1168,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Item Total");
         exit(Hdr."Item Total");
     end;
 
@@ -1056,6 +1178,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Big Total");
         exit(Hdr."Big Total");
     end;
 
@@ -1065,6 +1188,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Max Amount");
         exit(Hdr."Max Amount");
     end;
 
@@ -1074,6 +1198,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Avg Amount");
         exit(Hdr."Avg Amount");
     end;
 
@@ -1083,6 +1208,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('ORD1');
+        Hdr.CalcFields("Has Lines");
         exit(Hdr."Has Lines");
     end;
 
@@ -1092,6 +1218,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('EMPTY');
+        Hdr.CalcFields(Balance);
         exit(Hdr.Balance);
     end;
 
@@ -1101,6 +1228,7 @@ const FLOW_TESTS: &str = r#"codeunit 50122 "Flow Tests"
     begin
         Seed();
         Hdr.Get('EMPTY');
+        Hdr.CalcFields("Has Lines");
         exit(Hdr."Has Lines");
     end;
 }
@@ -2351,6 +2479,7 @@ fn flowfield_boolean_const_matches_boolean_cells() {
         Row.Init(); Row."Id" := 1; Row.Flag := true; Row.Insert();
         Row.Init(); Row."Id" := 2; Row.Flag := false; Row.Insert();
         Row.Init(); Row."Id" := 3; Row.Flag := true; Row.Insert();
+        Hdr.CalcFields(FlagCount);
         exit(Hdr.FlagCount);
     end;
 }
@@ -2739,6 +2868,7 @@ fn flowfield_min_counts_rows_that_never_assigned_the_field() {
     begin
         Line.Init(); Line."Id" := 1; Line.Amount := 5; Line.Insert();
         Line.Init(); Line."Id" := 2; Line.Insert();
+        Hdr.CalcFields(MinAmount);
         exit(Hdr.MinAmount);
     end;
 }
@@ -3074,7 +3204,8 @@ fn calcdate_applies_each_term_and_clamps_month_ends() {
     assert_eq!(calc("<-CY+1Y>", (5, 8, 2026)), date(1, 1, 2027));
     // 24 Sep 2026 is a Thursday: the week ends on Sunday the 27th.
     assert_eq!(calc("<CW>", (24, 9, 2026)), date(27, 9, 2026));
-    assert!(error_message(calc_err("<1X>")).contains("unsupported unit"));
+    // checks-A5.md round 4, D8-8.
+    assert!(error_message(calc_err("<1X>")).contains("should include a time unit"));
 }
 
 fn calc_err(formula: &str) -> Eval {
@@ -3258,7 +3389,8 @@ fn chained_calls_apply_every_step_in_order() {
     assert_eq!(ok(chain("ElementCharacter")), Value::Text("d".into()));
     let unsupported = error_message(chain("UnsupportedStep"));
     assert!(
-        unsupported.contains("Text.IndexOfAny in a chained call is not supported"),
+        unsupported
+            .contains("Not supported by the local runtime: Text.IndexOfAny in a chained call"),
         "{unsupported}"
     );
 }
@@ -6029,7 +6161,7 @@ fn overloaded_procedures_run_the_declaration_that_takes_the_arguments() {
     );
     let message = error_message(run(&files, "Overloads", "NoMatch", vec![]));
     assert!(
-        message.contains("no overload of 'Helper' takes these arguments"),
+        message.contains("a call no overload of 'Helper' takes"),
         "got: {message}"
     );
 }
@@ -6896,7 +7028,7 @@ fn texts_and_lists_under_the_limits_still_grow() {
 fn an_array_past_the_limit_is_not_made() {
     assert_eq!(
         error_message(run_growing("HugeArray")),
-        "unbound identifier: a"
+        "Not supported by the local runtime: unbound identifier: a"
     );
     assert_eq!(
         ok(run_growing("ArrayAtTheLimit")),
@@ -8043,5 +8175,944 @@ fn texts_in_variables_and_frames_count_toward_the_test_budget() {
             vec![],
         )),
         Value::Integer(10)
+    );
+}
+
+/// Tables shaped like the probe tables of checks-A5.md C7 and C8: lines A 3 and
+/// A 4, head C with no lines.
+const NEG_HEAD_TABLE: &str = r#"table 50196 "Neg Head"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+        field(2; Balance; Decimal) { FieldClass = FlowField; CalcFormula = sum("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(3; NegBalance; Decimal) { FieldClass = FlowField; CalcFormula = - sum("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(4; NegAvg; Decimal) { FieldClass = FlowField; CalcFormula = - average("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(5; NegMin; Decimal) { FieldClass = FlowField; CalcFormula = - min("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(6; NegMax; Decimal) { FieldClass = FlowField; CalcFormula = - max("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(7; NegLookup; Decimal) { FieldClass = FlowField; CalcFormula = - lookup("Neg Line".Amount where("Head Code" = field(Code))); }
+        field(8; NegExist; Boolean) { FieldClass = FlowField; CalcFormula = - exist("Neg Line" where("Head Code" = field(Code))); }
+        field(9; NegCount; Integer) { FieldClass = FlowField; CalcFormula = - count("Neg Line" where("Head Code" = field(Code))); }
+        field(10; Odd; Decimal) { FieldClass = FlowField; CalcFormula = sum("Neg Line".Amount where("Head Code" = field(upperlimit(Code)))); }
+    }
+    keys
+    {
+        key(PK; Code) { Clustered = true; }
+    }
+}
+"#;
+
+const NEG_LINE_TABLE: &str = r#"table 50197 "Neg Line"
+{
+    fields
+    {
+        field(1; "Entry No."; Integer) { }
+        field(2; "Head Code"; Code[20]) { }
+        field(3; Amount; Decimal) { }
+    }
+    keys
+    {
+        key(PK; "Entry No.") { Clustered = true; }
+    }
+}
+"#;
+
+const NEG_TESTS: &str = r#"codeunit 50198 "Neg Tests"
+{
+    local procedure Seed(Code: Code[20]; var Head: Record "Neg Head")
+    var
+        Line: Record "Neg Line";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.Code := 'C';
+        Head.Insert();
+        Line."Entry No." := 1;
+        Line."Head Code" := 'A';
+        Line.Amount := 3;
+        Line.Insert();
+        Line."Entry No." := 2;
+        Line."Head Code" := 'A';
+        Line.Amount := 4;
+        Line.Insert();
+        Head.Get(Code);
+    end;
+
+    procedure Sums(): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(Balance, NegBalance);
+        exit(Format(Head.Balance) + ' ' + Format(Head.NegBalance));
+    end;
+
+    procedure Kinds(Code: Code[20]): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed(Code, Head);
+        Head.CalcFields(NegAvg, NegMin, NegMax, NegLookup, NegExist);
+        exit(Format(Head.NegAvg) + ' ' + Format(Head.NegMin) + ' ' + Format(Head.NegMax) + ' ' + Format(Head.NegLookup) + ' ' + Format(Head.NegExist));
+    end;
+
+    procedure NegCount()
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(NegCount);
+    end;
+
+    procedure OddInsertWorks(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        exit(Head.Count());
+    end;
+
+    procedure OddCalcFields()
+    var
+        Head: Record "Neg Head";
+    begin
+        Seed('A', Head);
+        Head.CalcFields(Odd);
+    end;
+}
+"#;
+
+fn run_neg(proc: &str, args: Vec<Value>) -> Eval {
+    run(
+        &[
+            ("/ws/NegHead.al", NEG_HEAD_TABLE),
+            ("/ws/NegLine.al", NEG_LINE_TABLE),
+            ("/ws/NegTests.al", NEG_TESTS),
+        ],
+        "Neg Tests",
+        proc,
+        args,
+    )
+}
+
+/// checks-A5.md C7 row 1: Balance=7 NegBalance=-7.
+#[test]
+fn a_negated_sum_flowfield_loads_and_negates() {
+    assert_eq!(ok(run_neg("Sums", vec![])), Value::Text("7 -7".into()));
+}
+
+/// checks-A5.md C8: -average -3.5, -min -3, -max -4, -lookup 3, -exist No.
+#[test]
+fn a_leading_minus_on_each_formula_kind_matches_bc() {
+    assert_eq!(
+        ok(run_neg("Kinds", vec![Value::Code("A".into())])),
+        Value::Text("-3.5 -3 -4 3 No".into())
+    );
+}
+
+/// checks-A5.md C8, head C with no lines: -exist gives Yes.
+#[test]
+fn a_negated_exist_with_no_rows_is_true() {
+    let text = match ok(run_neg("Kinds", vec![Value::Code("C".into())])) {
+        Value::Text(text) => text,
+        other => panic!("{other:?}"),
+    };
+    assert!(text.ends_with(" Yes"), "{text}");
+}
+
+/// checks-A5.md C8 row 1: BC fails `-count` with an error AL cannot catch.
+#[test]
+fn a_negated_count_flowfield_is_unsupported() {
+    let message = error_message(run_neg("NegCount", vec![]));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+}
+
+/// A formula the local parser refuses leaves the rest of the table usable.
+#[test]
+fn an_unparsed_calcformula_does_not_stop_the_table_loading() {
+    assert_eq!(ok(run_neg("OddInsertWorks", vec![])), Value::Integer(2));
+    let message = error_message(run_neg("OddCalcFields", vec![]));
+    assert!(
+        message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+        "{message}"
+    );
+    assert!(message.contains("Odd"), "{message}");
+}
+
+/// The probe table of checks-A5.md round 3, C1, C3, C3b and C4.
+const FIND_ROW_TABLE: &str = r#"table 50191 "Find Row"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+        field(2; Amount; Decimal) { }
+        field(3; Dt; Date) { }
+        field(4; Txt; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Id) { Clustered = true; }
+        key(ByAmount; Amount) { }
+        key(ByDt; Dt) { }
+        key(ByTxt; Txt) { }
+    }
+}
+"#;
+
+const FIND_ROW_TESTS: &str = r#"codeunit 50192 "Find Row Tests"
+{
+    local procedure SeedC1()
+    var
+        R: Record "Find Row";
+    begin
+        R.Id := 1;
+        R.Amount := 0;
+        R.Dt := 0D;
+        R.Txt := '';
+        R.Insert();
+        R.Init();
+        R.Id := 2;
+        R.Insert();
+        R.Init();
+        R.Id := 3;
+        R.Amount := -5;
+        R.Dt := 20260101D;
+        R.Txt := 'x';
+        R.Insert();
+    end;
+
+    local procedure Ids(var R: Record "Find Row"): Text
+    var
+        Out: Text;
+    begin
+        if R.FindSet() then
+            repeat
+                Out += Format(R.Id);
+            until R.Next() = 0;
+        exit(Out);
+    end;
+
+    procedure SortC1(): Text
+    var
+        R: Record "Find Row";
+        Out: Text;
+    begin
+        SeedC1();
+        R.SetCurrentKey(Amount);
+        Out := Ids(R);
+        R.Ascending(false);
+        Out += ' ' + Ids(R);
+        R.Ascending(true);
+        R.SetCurrentKey(Dt);
+        Out += ' ' + Ids(R);
+        R.SetCurrentKey(Txt);
+        Out += ' ' + Ids(R);
+        exit(Out);
+    end;
+
+    local procedure Seed3(var R: Record "Find Row")
+    begin
+        R.Id := 1;
+        R.Amount := 30;
+        R.Insert();
+        R.Id := 2;
+        R.Amount := 10;
+        R.Insert();
+        R.Id := 3;
+        R.Amount := 20;
+        R.Insert();
+        R.Reset();
+    end;
+
+    procedure Step(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        B: Record "Find Row";
+        Moved: Integer;
+    begin
+        Seed3(R);
+        case CaseNo of
+            1: begin R.Get(2); Moved := R.Next(); end;
+            2: begin R.Get(3); Moved := R.Next(); end;
+            3: begin R.Get(2); Moved := R.Next(-1); end;
+            4: begin R.Get(1); Moved := R.Next(-1); end;
+            11: begin R.FindSet(); R.Get(3); Moved := R.Next(); end;
+            12: begin R.FindSet(); R.Get(2); Moved := R.Next(); end;
+            13: begin R.SetRange(Id, 1, 2); R.Get(1); Moved := R.Next(); end;
+            14: begin R.SetRange(Id, 1, 2); R.Get(2); Moved := R.Next(); end;
+            15: begin R.SetRange(Id, 1, 2); R.Get(3); Moved := R.Next(-1); end;
+            16: begin R.SetRange(Id, 1, 2); R.Get(3); Moved := R.Next(); end;
+            17: begin R.SetCurrentKey(Amount); R.Get(2); Moved := R.Next(); end;
+            18: begin R.SetCurrentKey(Amount); R.Get(1); Moved := R.Next(); end;
+            19: begin R.SetCurrentKey(Amount); R.Get(3); Moved := R.Next(-1); end;
+            21: begin R.FindSet(); B.Get(2); B.Delete(); Moved := R.Next(); end;
+            22: begin R.FindSet(); R.Next(); B.Get(3); B.Delete(); Moved := R.Next(); end;
+            23: begin R.Find('-'); B.Get(2); B.Delete(); Moved := R.Next(); end;
+            24: begin R.FindSet(); B.Get(1); B.Delete(); Moved := R.Next(); end;
+            25: begin R.FindSet(); B.Get(2); B.Delete(); B.Get(3); B.Delete(); Moved := R.Next(); end;
+        end;
+        exit(Format(Moved) + ' ' + Format(R.Id));
+    end;
+}
+"#;
+
+fn run_find_row(proc: &str, args: Vec<Value>) -> Eval {
+    run(
+        &[
+            ("/ws/FindRow.al", FIND_ROW_TABLE),
+            ("/ws/FindRowTests.al", FIND_ROW_TESTS),
+        ],
+        "Find Row Tests",
+        proc,
+        args,
+    )
+}
+
+/// checks-A5.md round 3, C1: an unassigned field sorts as its typed zero.
+#[test]
+fn an_unassigned_field_sorts_as_its_typed_zero() {
+    assert_eq!(
+        ok(run_find_row("SortC1", vec![])),
+        Value::Text("312 213 123 123".into())
+    );
+}
+
+/// checks-A5.md round 3: C3 (cases 1 to 4), C3b (11 to 19), C4 (21 to 25).
+/// Each pair is the return value of Next and the Id afterwards.
+#[test]
+fn next_steps_from_the_buffer_as_bc_does() {
+    let cases = [
+        (1, "1 3"),
+        (2, "0 3"),
+        (3, "-1 1"),
+        (4, "0 1"),
+        (11, "0 3"),
+        (12, "1 3"),
+        (13, "1 2"),
+        (14, "0 2"),
+        (15, "-1 2"),
+        (16, "0 3"),
+        (17, "1 3"),
+        (18, "0 1"),
+        (19, "-1 2"),
+        (21, "1 3"),
+        (22, "0 2"),
+        (23, "1 3"),
+        (24, "1 2"),
+        (25, "0 1"),
+    ];
+    let mut wrong = Vec::new();
+    for (case_no, expected) in cases {
+        let got = run_find_row("Step", vec![Value::Integer(case_no)]);
+        let got = match got {
+            Eval::Normal(Value::Text(t)) | Eval::Exit(Value::Text(t)) => t,
+            Eval::Error(e) => format!("error: {}", e.message),
+            other => format!("{other:?}"),
+        };
+        if got != expected {
+            wrong.push(format!("case {case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const LIVE_NEXT_TESTS: &str = r#"codeunit 50195 "Live Next Tests"
+{
+    local procedure Add(Id: Integer; Amount: Decimal)
+    var
+        R: Record "Find Row";
+    begin
+        R.Id := Id;
+        R.Amount := Amount;
+        R.Insert();
+    end;
+
+    procedure OtherVariable(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        R2: Record "Find Row";
+        Out: Text;
+        N: Integer;
+    begin
+        Add(1, 1);
+        Add(2, 1);
+        if CaseNo <> 3 then
+            Add(3, 1);
+        Add(4, 1);
+        R.SetRange(Amount, 1);
+        if R.FindSet() then
+            repeat
+                Out += Format(R.Id);
+                if R.Id = 1 then
+                    case CaseNo of
+                        1, 2:
+                            begin
+                                if CaseNo = 1 then R2.Get(2) else R2.Get(4);
+                                R2.Amount := 0;
+                                R2.Modify();
+                            end;
+                        3:
+                            begin
+                                R2.Id := 3;
+                                R2.Amount := 1;
+                                R2.Insert();
+                                R2.Id := 9;
+                                R2.Insert();
+                            end;
+                    end;
+                N += 1;
+            until (R.Next() = 0) or (N >= 30);
+        exit(Out);
+    end;
+
+    local procedure KeyLoop(var R: Record "Find Row"; Lock: Boolean): Text
+    var
+        Out: Text;
+        N: Integer;
+    begin
+        R.Id := 1;
+        R.Amount := 1;
+        R.Insert();
+        R.Id := 2;
+        R.Amount := 2;
+        R.Insert();
+        R.Id := 3;
+        R.Amount := 3;
+        R.Insert();
+        R.Reset();
+        R.SetCurrentKey(Amount);
+        R.FindSet(Lock);
+        repeat
+            Out += Format(R.Id) + '(' + Format(R.Amount) + ')';
+            R.Amount += 10;
+            R.Modify();
+            N += 1;
+        until (R.Next() = 0) or (N >= 30);
+        Out := Format(N) + ' ' + Out + ' ';
+        R.Reset();
+        R.FindSet();
+        repeat
+            Out += Format(R.Id) + '(' + Format(R.Amount) + ')';
+        until R.Next() = 0;
+        exit(Out);
+    end;
+
+    procedure SortKeyModify(CaseNo: Integer): Text
+    var
+        R: Record "Find Row";
+        T: Record "Find Row" temporary;
+    begin
+        case CaseNo of
+            1: exit(KeyLoop(R, false));
+            2: exit(KeyLoop(R, true));
+            3: exit(KeyLoop(T, false));
+            4: exit(KeyLoop(T, true));
+        end;
+    end;
+}
+"#;
+
+fn run_live_next(proc: &str, case_no: i64) -> String {
+    let got = run(
+        &[
+            ("/ws/FindRow.al", FIND_ROW_TABLE),
+            ("/ws/LiveNextTests.al", LIVE_NEXT_TESTS),
+        ],
+        "Live Next Tests",
+        proc,
+        vec![Value::Integer(case_no)],
+    );
+    match got {
+        Eval::Normal(Value::Text(t)) | Eval::Exit(Value::Text(t)) => t,
+        Eval::Error(e) => format!("error: {}", e.message),
+        other => format!("{other:?}"),
+    }
+}
+
+/// checks-A5.md round 4, D4 (normal table): rows another variable changes
+/// during a FindSet loop. A row moved out of the filter is skipped and a row
+/// inserted after the current place is visited. The temporary rows of D4 need
+/// `Record.Copy` with a shared table, which the local runtime lacks.
+#[test]
+fn next_sees_rows_another_variable_changes_as_bc_does() {
+    let cases = [(1, "134"), (2, "123"), (3, "12349")];
+    let mut wrong = Vec::new();
+    for (case_no, expected) in cases {
+        let got = run_live_next("OtherVariable", case_no);
+        if got != expected {
+            wrong.push(format!("D4-{case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// checks-A5.md round 4, D5-1 to D5-4: a Modify of the sort key field during
+/// a loop moves the row to its new place in the key, after which no row
+/// follows. Normal and temporary, `FindSet()` and `FindSet(true)`.
+#[test]
+fn next_after_a_sort_key_modify_steps_from_the_new_place_as_bc_does() {
+    let mut wrong = Vec::new();
+    for case_no in 1..=4 {
+        let got = run_live_next("SortKeyModify", case_no);
+        let expected = "1 1(1) 1(11)2(2)3(3)";
+        if got != expected {
+            wrong.push(format!("D5-{case_no}: expected {expected}, got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const FLOW_LOOP_TESTS: &str = r#"codeunit 50196 "Flow Loop Tests"
+{
+    procedure Loop(): Integer
+    var
+        H: Record "Flow Head";
+        Line: Record "Flow Line";
+        I: Integer;
+        N: Integer;
+    begin
+        for I := 1 to 50 do begin
+            H.Code := Format(1000 + I);
+            H.Insert();
+            Line."Entry No." := I;
+            Line."Head Code" := H.Code;
+            Line.Amount := 1;
+            Line.Insert();
+        end;
+        H.Reset();
+        H.SetFilter(Balance, '>0');
+        if H.FindSet() then
+            repeat
+                N += 1;
+            until H.Next() = 0;
+        exit(N);
+    end;
+}
+"#;
+
+/// A `Next` that walks the FindSet snapshot evaluates no FlowField filter: a
+/// loop over 50 heads filtered on a FlowField evaluates the formula once per
+/// head, for the FindSet.
+#[test]
+fn a_flowfield_filter_loop_evaluates_each_formula_once() {
+    let before = crate::interpreter::records::flowfield_evaluations();
+    let visited = ok(run(
+        &[
+            ("/ws/FlowHead.al", FLOW_HEAD_TABLE),
+            ("/ws/FlowLine.al", FLOW_LINE_TABLE),
+            ("/ws/FlowLoopTests.al", FLOW_LOOP_TESTS),
+        ],
+        "Flow Loop Tests",
+        "Loop",
+        vec![],
+    ));
+    let evaluations = crate::interpreter::records::flowfield_evaluations() - before;
+    assert_eq!(visited, Value::Integer(50));
+    assert_eq!(evaluations, 50);
+}
+
+const NEG_ZERO_TESTS: &str = r#"codeunit 50198 "Neg Zero Tests"
+{
+    procedure Run(): Text
+    var
+        H: Record "Neg Head";
+        Dec: Decimal;
+    begin
+        H.Code := 'E';
+        H.Insert();
+        H.CalcFields(NegBalance, Balance, NegAvg, NegMin, NegMax);
+        Dec := 0;
+        Dec := -Dec;
+        exit(Format(H.NegBalance) + ' ' + Format(H.NegBalance = 0) + ' ' + Format(H.Balance) + ' '
+            + Format(H.NegAvg) + ' ' + Format(H.NegMin) + ' ' + Format(H.NegMax) + ' ' + Format(Dec));
+    end;
+}
+"#;
+
+/// checks-A5.md round 4, D6-1 to D6-5: a negated FlowField over no lines and a
+/// negated zero Decimal format as `0`.
+#[test]
+fn a_negated_zero_formats_as_zero_as_bc_does() {
+    let got = ok(run(
+        &[
+            ("/ws/NegHead.al", NEG_HEAD_TABLE),
+            ("/ws/NegLine.al", NEG_LINE_TABLE),
+            ("/ws/NegZeroTests.al", NEG_ZERO_TESTS),
+        ],
+        "Neg Zero Tests",
+        "Run",
+        vec![],
+    ));
+    assert_eq!(got, Value::Text("0 Yes 0 0 0 0 0".into()));
+}
+
+/// The probe tables of checks-A5.md round 3, C2: lines A 60, A 40, B 5 and
+/// heads A, B, C.
+const FLOW_HEAD_TABLE: &str = r#"table 50192 "Flow Head"
+{
+    fields
+    {
+        field(1; Code; Code[20]) { }
+        field(2; Balance; Decimal) { FieldClass = FlowField; CalcFormula = sum("Flow Line".Amount where("Head Code" = field(Code))); }
+        field(3; Note; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Code) { Clustered = true; }
+    }
+}
+"#;
+
+const FLOW_LINE_TABLE: &str = r#"table 50193 "Flow Line"
+{
+    fields
+    {
+        field(1; "Entry No."; Integer) { }
+        field(2; "Head Code"; Code[20]) { }
+        field(3; Amount; Decimal) { }
+    }
+    keys
+    {
+        key(PK; "Entry No.") { Clustered = true; }
+    }
+}
+"#;
+
+const FLOW_FILTER_TESTS: &str = r#"codeunit 50194 "Flow Filter Tests"
+{
+    local procedure AddLine(EntryNo: Integer; HeadCode: Code[20]; Amount: Decimal)
+    var
+        Line: Record "Flow Line";
+    begin
+        Line."Entry No." := EntryNo;
+        Line."Head Code" := HeadCode;
+        Line.Amount := Amount;
+        Line.Insert();
+    end;
+
+    local procedure Seed(var H: Record "Flow Head")
+    begin
+        AddLine(1, 'A', 60);
+        AddLine(2, 'A', 40);
+        AddLine(3, 'B', 5);
+        H.Code := 'A';
+        H.Insert();
+        H.Code := 'B';
+        H.Insert();
+        H.Code := 'C';
+        H.Insert();
+    end;
+
+    local procedure One(var H: Record "Flow Head"): Text
+    var
+        T: Text;
+    begin
+        T := Format(H.Count()) + ' ' + Format(H.IsEmpty()) + ' ';
+        if H.FindFirst() then
+            T += H.Code + ',' + Format(H.Balance)
+        else
+            T += 'false';
+        T += ' ';
+        if H.FindSet() then
+            repeat
+                T += H.Code;
+            until H.Next() = 0;
+        exit(T + '|');
+    end;
+
+    local procedure Rows(var H: Record "Flow Head"): Text
+    var
+        Out: Text;
+    begin
+        H.SetFilter(Balance, '>0');
+        Out := One(H);
+        H.SetRange(Balance, 100);
+        Out += One(H);
+        H.SetRange(Balance, 0);
+        Out += One(H);
+        H.Reset();
+        exit(Out);
+    end;
+
+    local procedure Probe(var H: Record "Flow Head"): Text
+    var
+        Out: Text;
+    begin
+        Seed(H);
+        Out := Rows(H);
+        H.Get('A');
+        H.CalcFields(Balance);
+        H.Modify();
+        AddLine(4, 'A', -100);
+        Out += Rows(H);
+        H.Get('A');
+        exit(Out + Format(H.Balance));
+    end;
+
+    procedure Normal(): Text
+    var
+        H: Record "Flow Head";
+    begin
+        exit(Probe(H));
+    end;
+
+    procedure Temporary(): Text
+    var
+        H: Record "Flow Head" temporary;
+    begin
+        exit(Probe(H));
+    end;
+
+    procedure Writes(): Text
+    var
+        H: Record "Flow Head";
+        Check: Record "Flow Head";
+    begin
+        Seed(H);
+        H.SetFilter(Balance, '>0');
+        H.ModifyAll(Note, 'x');
+        Check.SetRange(Note, 'x');
+        H.SetRange(Balance, 0);
+        H.DeleteAll();
+        H.Reset();
+        exit(Format(Check.Count()) + ' ' + Format(H.Count()) + ' ' + Format(H.Get('C')));
+    end;
+}
+"#;
+
+fn run_flow_filter(proc: &str) -> Value {
+    ok(run(
+        &[
+            ("/ws/FlowHead.al", FLOW_HEAD_TABLE),
+            ("/ws/FlowLine.al", FLOW_LINE_TABLE),
+            ("/ws/FlowFilterTests.al", FLOW_FILTER_TESTS),
+        ],
+        "Flow Filter Tests",
+        proc,
+        vec![],
+    ))
+}
+
+/// checks-A5.md round 3, C2: a filter on a FlowField tests the value
+/// calculated per row and ignores the stored cell.
+#[test]
+fn a_flowfield_filter_tests_the_value_calculated_per_row() {
+    let before = "2 No A,0 AB|1 No A,0 A|1 No C,0 C|";
+    assert_eq!(
+        run_flow_filter("Normal"),
+        Value::Text(format!("{before}1 No B,0 B|0 Yes false |2 No A,0 AC|0"))
+    );
+    // The temporary record keeps the 100 that CalcFields; Modify stored, and
+    // the filter still tests the calculated 0 (C2 rows 7 and 9).
+    assert_eq!(
+        run_flow_filter("Temporary"),
+        Value::Text(format!("{before}1 No B,0 B|0 Yes false |2 No A,100 AC|100"))
+    );
+}
+
+/// ModifyAll and DeleteAll select their rows by the calculated FlowField too.
+#[test]
+fn modifyall_and_deleteall_select_rows_by_the_calculated_flowfield() {
+    assert_eq!(run_flow_filter("Writes"), Value::Text("2 2 No".into()));
+}
+
+/// A filter on a FlowField the local runtime cannot calculate raises the
+/// unsupported error.
+#[test]
+fn a_filter_on_an_uncalculable_flowfield_is_unsupported() {
+    let cu = r#"codeunit 50199 "Neg Filter Tests"
+{
+    procedure FilterNegCount(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.SetRange(NegCount, 0);
+        exit(Head.Count());
+    end;
+
+    procedure FilterOdd(): Integer
+    var
+        Head: Record "Neg Head";
+    begin
+        Head.Code := 'A';
+        Head.Insert();
+        Head.SetRange(Odd, 0);
+        exit(Head.Count());
+    end;
+}
+"#;
+    for proc in ["FilterNegCount", "FilterOdd"] {
+        let message = error_message(run(
+            &[
+                ("/ws/NegHead.al", NEG_HEAD_TABLE),
+                ("/ws/NegLine.al", NEG_LINE_TABLE),
+                ("/ws/NegFilterTests.al", cu),
+            ],
+            "Neg Filter Tests",
+            proc,
+            vec![],
+        ));
+        assert!(
+            message.starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+            "{proc}: {message}"
+        );
+    }
+}
+
+/// checks-A5.md round 3, C5: a temporary record stores the value CalcFields
+/// calculated when it is modified, and Get reads it back until the next
+/// CalcFields. A normal record does not store it.
+#[test]
+fn calcfields_then_modify_on_a_temporary_record_keeps_the_value() {
+    let cu = r#"codeunit 50200 "Calc Modify Tests"
+{
+    local procedure AddLine(EntryNo: Integer; Amount: Decimal)
+    var
+        Line: Record "Neg Line";
+    begin
+        Line."Entry No." := EntryNo;
+        Line."Head Code" := 'A';
+        Line.Amount := Amount;
+        Line.Insert();
+    end;
+
+    local procedure Probe(var Head: Record "Neg Head"): Text
+    var
+        Out: Text;
+    begin
+        AddLine(1, 3);
+        AddLine(2, 4);
+        Head.Code := 'A';
+        Head.Insert();
+        Head.CalcFields(Balance);
+        Out := Format(Head.Balance);
+        Head.Modify();
+        Clear(Head.Balance);
+        Head.Get('A');
+        Out += ' ' + Format(Head.Balance);
+        AddLine(3, 10);
+        Head.Get('A');
+        Out += ' ' + Format(Head.Balance);
+        Head.CalcFields(Balance);
+        exit(Out + ' ' + Format(Head.Balance));
+    end;
+
+    procedure Temporary(): Text
+    var
+        Head: Record "Neg Head" temporary;
+    begin
+        exit(Probe(Head));
+    end;
+
+    procedure Normal(): Text
+    var
+        Head: Record "Neg Head";
+    begin
+        exit(Probe(Head));
+    end;
+}
+"#;
+    let files = [
+        ("/ws/NegHead.al", NEG_HEAD_TABLE),
+        ("/ws/NegLine.al", NEG_LINE_TABLE),
+        ("/ws/CalcModifyTests.al", cu),
+    ];
+    assert_eq!(
+        ok(run(&files, "Calc Modify Tests", "Temporary", vec![])),
+        Value::Text("7 7 7 17".into())
+    );
+    assert_eq!(
+        ok(run(&files, "Calc Modify Tests", "Normal", vec![])),
+        Value::Text("7 0 0 17".into())
+    );
+}
+
+const CALC_ROW_TABLE: &str = r#"table 50320 "Calc Row"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+        field(4; Txt; Text[30]) { }
+    }
+    keys
+    {
+        key(PK; Id) { Clustered = true; }
+    }
+}
+"#;
+
+const CALC_ROW_TESTS: &str = r#"codeunit 50321 "Calc Row Tests"
+{
+    procedure Plain(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Txt := 'kept';
+        T.CalcFields(Txt);
+        exit(T.Txt);
+    end;
+
+    procedure Qualified(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Txt := 'kept';
+        T.CalcFields(T.Txt);
+        exit(T.Txt);
+    end;
+
+    procedure QualifiedFilter(): Integer
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        T.Id := 1;
+        T.Txt := 'a';
+        T.Insert();
+        T.Id := 2;
+        T.Txt := 'b';
+        T.Insert();
+        T.SetRange(T.Txt, 'b');
+        exit(T.Count());
+    end;
+
+    procedure Caught(): Text
+    var
+        T: Record "Calc Row" temporary;
+    begin
+        asserterror T.CalcFields(Txt);
+        exit(GetLastErrorText());
+    end;
+}
+"#;
+
+/// checks-A5.md round 4, D3-1: CalcFields on a normal field raises an AL
+/// error, and asserterror catches it.
+#[test]
+fn calcfields_on_a_normal_field_raises_the_bc_error() {
+    let files = [
+        ("/ws/CalcRow.al", CALC_ROW_TABLE),
+        ("/ws/CalcRowTests.al", CALC_ROW_TESTS),
+    ];
+    let expected = "The Txt field in the Calc Row table must be a FlowField.";
+    for proc in ["Plain", "Qualified"] {
+        assert_eq!(
+            error_message(run(&files, "Calc Row Tests", proc, vec![])),
+            expected,
+            "{proc}"
+        );
+    }
+    assert_eq!(
+        ok(run(&files, "Calc Row Tests", "Caught", vec![])),
+        Value::Text(expected.into())
+    );
+    assert_eq!(
+        ok(run(&files, "Calc Row Tests", "QualifiedFilter", vec![])),
+        Value::Integer(1),
+        "a field argument written as Rec.Field"
     );
 }

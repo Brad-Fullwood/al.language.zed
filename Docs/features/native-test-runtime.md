@@ -32,8 +32,9 @@ discover [Test] tests ──► router classifies each test ──► backend ex
 The tree-walking interpreter executes tree-sitter AL trees on a thread with a 64 MiB stack. It caps
 call depth at 512 frames and statement and expression nesting at 2560 levels each. It checks for
 cancellation and the deadline at each loop iteration, and for cancellation at each element a
-comparison or a List search visits. A test that exceeds the call cap fails with a message saying
-the limit belongs to the local runner and suggesting a live BC run. One Text, Code or TextBuilder
+comparison or a List search visits. A test that exceeds a cap fails with a
+`Not supported by the local runtime:` error, which `asserterror` does not catch, and the call cap
+message suggests a live BC run. One Text, Code or TextBuilder
 value holds at most 64 MiB, and one List, Dictionary or array at most 1,000,000 elements. The
 Lists, Dictionaries, arrays, TextBuilders and JSON values of one test hold at most 256 MiB together:
 a List or Dictionary element counts 56 bytes and the bytes of the text it holds from when it is
@@ -51,6 +52,14 @@ values can be map keys. `Label` declarations bind to their text.
 `repeat until`, `case of`, normal and compound assignment, expression statements, `exit`, `break`,
 `continue`, and `asserterror`. The `for` loop variable can be a quoted name (`"My Index"`) or a name
 that is also a keyword (`Value`), as in `foreach`.
+
+**Try methods:** a call to a `[TryFunction]` procedure whose value is used (`if TryCheck() then`,
+`Ok := TryCheck()`, an argument or `exit(TryCheck())`) returns true when the procedure completes. An
+error inside it makes the call return false and sets the text `GetLastErrorText` returns. Database
+writes made before the error stay, and so do the values assigned to `var` parameters. A call that
+succeeds leaves the last error text as it was. Called as a statement, the error reaches the caller.
+An error of the local runtime itself (a timeout, a cancel, or AL it does not implement) is not
+caught.
 
 **Expressions (`interpreter/eval_expr/`):** literals (including Date/Time/BigInteger), identifiers
 (case-insensitive, and a quoted name such as `"Line No."` by its text inside the quotes), unary and
@@ -90,7 +99,7 @@ directions, where `'='` takes a midpoint away from zero as BC does, `Power`, `Ma
 D/W/M/Q/Y terms, C periods and month-end clamping, `WorkDate` with the session default of today),
 `Evaluate` (writes back to its `var` argument, returns false in an expression and raises as a
 statement), deterministic `Random`/`Randomize`, `Clear`, and `GetLastErrorText`/`ClearLastError`
-wired to `asserterror` capture. `Clear` sets a variable to its type's default. A codeunit variable
+wired to `asserterror` and try method capture. `Clear` sets a variable to its type's default. A codeunit variable
 gets a new instance, a JSON variable refers to a new empty node, and a record gets a new view with
 its fields, filters and table globals reset. The table's rows stay, and a temporary record's rows go
 with its old view. `supports_global_builtin` is the shared safe list: the test router sends bare
@@ -113,6 +122,8 @@ Instance methods that run locally:
   is converted to the declared key type, so `'abc'` is the key `ABC` of a
   `Dictionary of [Code[20], Integer]`. `Keys` returns a list of the key type and `Values` a list
   of the value type. The local runtime keeps the keys in insertion order. BC documents no order.
+  `Get(key, var value)` on a missing key returns false where its result is read and raises
+  `The given key was not present in the dictionary.` as a statement, as `Get(key)` does.
 - `List`, `Dictionary` and `TextBuilder` are references, as in AL: assigning one, or passing it
   without `var`, shares it. `GetRange(1, L.Count())` makes a copy of a list.
 - `TextBuilder`: `Append`, `AppendLine` (CRLF), `Length`, `ToText`, `Clear`, `Insert`, `Remove`,
@@ -157,10 +168,20 @@ copies the rows it holds.
 Supported behavior:
 
 - Workspace table metadata supplies field numbers, field types, and primary keys. Fields never
-  assigned read back as their typed zero value (0 / '' / false / 0D) and match zero filters.
-- Init/Get/Insert/Modify/Delete, field reads/writes, Find/FindSet/FindFirst/FindLast/Next, with
-  BC statement/expression semantics (a statement-position `Get`/`Find*` miss raises, `if Rec.Get`
+  assigned read back as their typed zero value (0 / '' / false / 0D), match zero filters and sort
+  as that zero, so a row after `Init` sorts with the rows that hold zero.
+- Init/Get/Insert/Modify/Delete (`Get` with fewer values than key fields, or none, fills the
+  rest with their defaults, as BC does), field reads/writes, Find/FindSet/FindFirst/FindLast/Next,
+  `Find` with no argument as `Find('=')`, and a `Find` string of `=`, `>` and `<` tried in the order
+  written, where `>` and `<` are the next and previous record in the current sort order, with BC
+  statement/expression semantics (a statement-position `Get`/`Find*` miss raises, `if Rec.Get`
   yields false, and `if Rec.Insert() then` takes the false branch on a duplicate key).
+- `Next` steps from the buffer. After `Get` it moves from the row `Get` loaded, in the current key
+  and under the current filters, also when that row is outside the filters. In a loop it sees the
+  rows as they are now: a row another variable deletes or moves out of the filters is skipped, a
+  row inserted after the current place is visited, and after a Modify of a key field the step
+  starts from the row's new place. A `Next` that cannot move returns 0 and leaves the buffer as it
+  was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
   `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
   precedence.
@@ -176,9 +197,19 @@ Supported behavior:
 - BC-style comparisons, ranges, union/intersection, wildcards, and BC filter case rules:
   unprefixed Text patterns match case-sensitively, the `@` prefix makes a pattern
   case-insensitive, and Code cells always compare caselessly.
-- CalcFields and automatic reads for Sum/Average/Min/Max/Count/Exist/Lookup FlowFields with
-  CONST/FIELD/FILTER clauses (including Boolean CONST values), and CalcSums, which totals each
-  named field over the rows the current filters select.
+- CalcFields for Sum/Average/Min/Max/Count/Exist/Lookup FlowFields with CONST/FIELD/FILTER clauses
+  (including Boolean CONST values), and CalcSums, which totals each named field over the rows the
+  current filters select. A FlowField reads as its typed zero value until CalcFields calculates it
+  on that view. A value assigned in code reads back until the next read of the record. Insert and
+  Modify keep it in the buffer and do not store it. Init, Get, Find and Next clear the calculation
+  and the assigned value. A temporary record differs, as in BC: Insert sets each FlowField to zero
+  and stores zero, Modify stores the assigned or calculated value, and later reads return the
+  stored value. A filter on a FlowField tests the value calculated for each row, with `FIELD()`
+  read from that row, and ignores any stored value. A leading minus (`-Sum(...)`) negates Sum,
+  Average, Min and Max, inverts Exist and has no effect on Lookup, as in BC. `-Count`, `Linked`
+  and a formula the local parser does not read raise the unsupported error described below when
+  calculated or filtered, and the rest of the table still works. SetAutoCalcFields has no local
+  support and selects LiveBc.
 - Rename (the full new primary key, written with the rest of the buffer), TestField (empty, or a
   given value), IsTemporary. As in BC, a rename updates every field whose plain TableRelation names
   the renamed table's single-field key. A test that renames a table named by a conditional or
@@ -330,8 +361,11 @@ tests from blocked server tests.
   than the debug server's session-local breakpoint IDs. Validation and file-to-file diff remain
   BC-free.
 
-Routing to live BC is by design: the native runner does not guess platform behavior it cannot
-reproduce exactly.
+Routing to live BC is by design for platform behavior the native runner does not implement. AL that
+routes locally but reaches a construct the interpreter lacks fails the test with a message that
+starts `Not supported by the local runtime:` and names the construct. `asserterror` does not catch
+that error, so a test that expects an error does not pass on a gap. The differences from BC that
+remain in local runs are listed in [current limitations](../current-limitations.md#native-test-runtime).
 
 `make live-bc-contracts` checks publish and the DAP control loop against a tenant and environment you supply.
 Its test-run and snapshot steps cannot pass until the TestRunnerHub client exists, because they start the test through

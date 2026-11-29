@@ -7,6 +7,7 @@
 //! only place in the crate that imports `tower_lsp::lsp_types::*` (the
 //! transport-boundary coding rule).
 
+mod cancel;
 mod commands;
 mod completions;
 pub mod daemon;
@@ -18,6 +19,7 @@ pub mod handlers;
 pub mod hover;
 pub mod lsp;
 pub mod mcp;
+mod trust_cache;
 pub mod workspace;
 
 pub(crate) use lsp::WorkspaceInitState;

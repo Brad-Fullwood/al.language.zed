@@ -78,7 +78,7 @@ setting for it.
 | `al.compilationOptions` | string[] | `[]` | ✅ official `alc` backend only, 🔒. A repository entry that names a file alc loads from (`/analyzer:`, `/assemblyprobingpaths:`, `/ruleset:`, `/packagecachepath:`, an `@` response file) keeps the project from being trusted |
 | `al.incrementalBuild` | boolean | `false` | ⛔ read so a shared `.vscode/settings.json` still loads. A VS Code language server option, `alc` has no incremental switch (it answers AL1009), so it changes nothing here |
 | `al.useOfficialCompiler` | boolean\|null | unset (auto) | ✅ three states. Unset builds with Microsoft's `dotnet alc` when the toolchain is found and with the native emitter otherwise. `true` requires `alc` and fails without a toolchain. `false` forces the native emitter, which still drops page extension variables, `ActionChanges`, `DocComments` and option members |
-| `al.dotnetPath` | string\|null | `null` | ✅ the `dotnet` executable for every .NET and `alc` process the toolchain spawns, the setting form of `AL_DOTNET_PATH`, 🔒. A program inside the project, or reached through a link written inside it, is checked again before each spawn |
+| `al.dotnetPath` | string\|null | `null` | ✅ the `dotnet` executable for every .NET and `alc` process the toolchain spawns, the setting form of `AL_DOTNET_PATH`, 🔒. A path inside the project is dropped by the extension for the language server and the debug adapter. An `AL_DOTNET_PATH` that reaches al-lsp and names a program inside the project, or reached through a link written inside it, is checked again before each spawn |
 
 ## Resource limits & escape hatches
 
@@ -131,7 +131,12 @@ browser and prints the device code line to stderr straight away. `al-explorer au
 BC credentials (secrets, prefer OAuth/keyring): `BC_CLIENT_ID`, canonical `BC_ACCESS_TOKEN`
 (`BC_TOKEN` is a compatibility alias), and `BC_USERNAME`/`BC_PASSWORD`. When both bearer-token
 variables are set they must match. A blank, non-UTF-8, or conflicting override is rejected before
-network access.
+network access. A token whose `tid` claim names another tenant than the request's tenant GUID is
+refused before network access too, with both tenant ids in the message. The check covers a token
+from these variables and a token the CLI or an MCP client sends with a `debug` or `snapshot`
+request. The claim is read without a signature check. A token that is not a JWT, or a tenant given
+as `common` or a domain name, is sent unchecked. The editor debug adapter applies the same check. A
+token from the sign-in cache is stored per tenant and used only for the tenant it was stored for.
 
 ## Recommended settings prompt
 
@@ -142,7 +147,7 @@ Zed's `settings.json` already holds `lsp.al-lsp` and a `languages.AL.language_se
 `al-lsp`. Any answer, including a dismissed notification, writes the sentinel, so the prompt appears once per
 machine. Delete the file to see it again. A request that fails to reach the client leaves no sentinel.
 
-Yes deep merges these values into Zed's `settings.json` (the command `al.applyRecommendedSettings` does the same):
+Yes adds those of these values that Zed's `settings.json` does not set yet (the command `al.applyRecommendedSettings` does the same). A value the user has set stays, and the message names the keys added and the keys kept:
 
 - `lsp.al-lsp.settings`: `al.enableCodeAnalysis` true, `al.backgroundCodeAnalysis` true,
   `al.diagnosticsScope` `project`, `al.diagnosticsTrigger` `continuous`, `al.codeAnalyzers`
@@ -152,10 +157,11 @@ Yes deep merges these values into Zed's `settings.json` (the command `al.applyRe
   `debuggers` `["al"]`, `language_servers` `["al-lsp"]`, `semantic_tokens` `combined`, `colorize_brackets`
   true, `inlay_hints.enabled` true.
 
-The file is parsed with comments removed and written back with `serde_json::to_string_pretty`, so Yes drops
-every comment in the user's `settings.json`. Arrays in the recommended set replace the user's arrays
-(`language_servers`, `debuggers`, `al.codeAnalyzers`) and are not merged. Back up a commented
-`settings.json` before answering Yes. The editor end to end harness pre-creates the sentinel
+The one change to a value the user set is `languages.AL.language_servers`: a list without `al-lsp` gets
+`al-lsp` put first, and the user's other servers follow in their order. The file is parsed with comments
+removed and written back with `serde_json::to_string_pretty`, so the new file has no comments. The old file
+is copied byte for byte to `settings.json.bak` with the same file mode. A `settings.json` that is a symbolic
+link is written at its target, and the link stays. A file that does not parse is left as it is. The editor end to end harness pre-creates the sentinel
 (`drive.sh --no-settings-prompt`) so the prompt does not cover screenshots.
 
 ## Project-file schemas

@@ -18,6 +18,10 @@ jobs:
   ci:
     name: CI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Linux: about 3x the longest green run (14.9 min, 2026-11-28). macOS: 90, because
+    # actions/cache saves only from a job that succeeds, so a cold macOS run must finish
+    # inside the limit to write the cache. No cold macOS run time is on record yet.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -120,6 +124,7 @@ jobs:
     # release instead of the PR.
     name: Semantic bridge (.NET FFI)
     runs-on: ubuntu-latest
+    timeout-minutes: 25 # about 3x the longest green run (6.9 min), rounded up
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -167,6 +172,7 @@ jobs:
     # Enforces the deny.toml license, advisory, source, and banned-crate policy.
     name: Dependency policy (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 5 # about 3x the longest green run (1.4 min), rounded up
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,6 +203,7 @@ jobs:
   wasm:
     name: WASM extension build
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # longest green run 2.2 min, rounded up to a 10 min limit
 
     steps:
       - name: Checkout
@@ -247,10 +254,16 @@ jobs:
       - name: Check release hygiene invariants
         run: ./scripts/check-release-hygiene.sh
 
+      - name: Release script tests
+        run: |
+          bash scripts/test-release-scripts.sh
+          bash scripts/test-dev-install.sh
+
   windows-native:
     # Default features do not require the .NET semantic bridge.
     name: Windows native build
     runs-on: windows-latest
+    timeout-minutes: 40 # about 3x the longest green run (12.0 min), rounded up
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -295,6 +308,7 @@ jobs:
     # Same cross build as the Linux release leg, so a glibc regression fails on pull requests too.
     name: Linux x86_64 cross build (glibc floor)
     runs-on: ubuntu-latest
+    timeout-minutes: 25 # about 3x the longest green run (7.9 min), rounded up
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -318,14 +332,107 @@ jobs:
       - name: Pre-build semantic bridge on host (cross)
         run: dotnet build crates/al-semantic/bridge/AlBridge.csproj -c Release --nologo -o "$GITHUB_WORKSPACE/prebuilt-bridge"
 
+      # The build script runs inside the cross image, so it gets the commit from
+      # AL_BUILD_HASH instead of running git there. 12 characters, as the
+      # extension's own build stamp uses.
+      - name: Record the commit for the build identity
+        shell: bash
+        run: echo "AL_BUILD_HASH=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
       - name: Build al-lsp binary (cross)
         env:
           AL_BRIDGE_PREBUILT: ${{ github.workspace }}/prebuilt-bridge
-          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge"
+          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge -e AL_BUILD_HASH"
         run: cross build -p al-lsp --bin al-lsp --release --features semantic --target x86_64-unknown-linux-gnu --locked
 
       - name: Build al-explorer binary (cross)
+        env:
+          CROSS_CONTAINER_OPTS: "-e AL_BUILD_HASH"
         run: cross build -p al-explorer --release --target x86_64-unknown-linux-gnu --locked
+
+      # Without the commit the binaries report only a `bin:<hash>` build, and the
+      # extension cannot compare commits with them.
+      - name: Check the binaries carry the commit
+        shell: bash
+        run: |
+          for bin in al-lsp al-explorer; do
+            grep -aqF "${AL_BUILD_HASH}" "target/x86_64-unknown-linux-gnu/release/${bin}" \
+              || { echo "::error::${bin} does not carry commit ${AL_BUILD_HASH}"; exit 1; }
+          done
 
       - name: Check glibc floor
         run: ./scripts/check-glibc-floor.sh 2.31 target/x86_64-unknown-linux-gnu/release/al-lsp target/x86_64-unknown-linux-gnu/release/al-explorer
+
+  semantic-other-os:
+    # Builds the semantic al-lsp of the macOS and Windows legs of release.yml
+    # build-binaries, so a failure there shows on dev before a tag: the macOS
+    # runner's own target (aarch64), x86_64-apple-darwin on the same runner,
+    # and the Windows runner's own target (x86_64). al-explorer is built by the
+    # ci and windows-native jobs. The archive packaging steps stay in release.yml only.
+    name: Semantic build (${{ matrix.os }} ${{ matrix.target || 'host' }})
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40 # the Windows release leg took 7.8 min. 40 matches windows-native, which builds less and took 12.0 min
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, 2026-09-03
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      # al-semantic's build script shells out to `dotnet build` for AlBridge.dll.
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # The target comes before `cargo-`, so the host leg's restore prefix
+          # does not match the x86_64-apple-darwin cache.
+          key: semantic-other-os-${{ matrix.os }}-${{ matrix.target || 'host' }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            semantic-other-os-${{ matrix.os }}-${{ matrix.target || 'host' }}-cargo-
+
+      - name: Build al-lsp with the semantic bridge (release)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build -p al-lsp --bin al-lsp --release --features semantic --locked ${TARGET:+--target "$TARGET"}
+
+      # Same check release.yml runs before it packages the archive. It fails
+      # when the bridge DLL is missing, so a build without semantic analysis
+      # cannot pass here.
+      - name: Check the semantic bridge was built
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          BUILD_DIR="target/${TARGET:+$TARGET/}release/build"
+          BRIDGE_SRC="$(find "$BUILD_DIR" -type d -path '*/al-semantic-*/out/bridge' | head -n1)"
+          if [ -z "$BRIDGE_SRC" ] || [ ! -f "$BRIDGE_SRC/AlBridge.dll" ]; then
+            echo "::error::semantic bridge (AlBridge.dll) not found under $BUILD_DIR"
+            exit 1
+          fi

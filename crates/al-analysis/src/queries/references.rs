@@ -101,10 +101,11 @@ pub fn references(
         let Ok(file_uri) = Url::from_file_path(&file_path) else {
             continue;
         };
-        let Some((file_text, file_tree)) = workspace.file_index.get_cached_parse(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
-        collect_from(&file_uri, &file_text, &file_tree)?;
+        let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
+        collect_from(&file_uri, file_text, file_tree)?;
     }
 
     // `includeDeclaration: false` means exclude the symbol's *declaration*, not
@@ -492,6 +493,117 @@ mod tests {
             subscriber_lines(&on_literal),
             vec![2],
             "a subscriber's event literal must list the subscribers of its publisher"
+        );
+    }
+
+    /// Subscribers to codeunit 50100 "Pub A", one by id, one by name, and the
+    /// lines of the subscribers that references from `position` lists.
+    fn subscriber_lines_from(position: Position) -> Vec<u32> {
+        const PUB: &str = r#"codeunit 50100 "Pub A"
+{
+    [IntegrationEvent(false, false)]
+    procedure OnAfterPost()
+    begin
+    end;
+}"#;
+        const SUBS: &str = r#"codeunit 50102 "Subs"
+{
+    [EventSubscriber(ObjectType::Codeunit, 50100, 'OnAfterPost', '', false, false)]
+    local procedure ById()
+    begin
+    end;
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Pub A", 'OnAfterPost', '', false, false)]
+    local procedure ByName()
+    begin
+    end;
+}"#;
+        let pub_uri = Url::parse("file:///test/pub.al").expect("test");
+        let subs = Url::parse("file:///test/subs.al").expect("test");
+        let ws = Workspace::new();
+        for (uri, text) in [(&pub_uri, PUB), (&subs, SUBS)] {
+            ws.documents.open(uri.clone(), text.to_string()).unwrap();
+            ws.file_index
+                .add_file(uri.to_file_path().unwrap(), text.to_string());
+        }
+        let mut lines: Vec<u32> = references(&ws, &subs, position, true)
+            .iter()
+            .filter(|loc| loc.uri == subs)
+            .map(|loc| loc.range.start.line)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// A4-opus-r3-06: references from the event literal of a subscriber that
+    /// writes the id list the subscriber that writes the name.
+    #[test]
+    fn references_from_an_id_subscriber_list_a_named_subscriber() {
+        let lines = subscriber_lines_from(Position {
+            line: 2,
+            character: 52,
+        });
+        assert_eq!(lines, vec![2, 6]);
+    }
+
+    /// A4-opus-r3-06: the reverse, from the subscriber that writes the name.
+    #[test]
+    fn references_from_a_named_subscriber_list_an_id_subscriber() {
+        let lines = subscriber_lines_from(Position {
+            line: 6,
+            character: 65,
+        });
+        assert_eq!(lines, vec![2, 6]);
+    }
+
+    #[test]
+    fn event_references_match_a_numeric_publisher() {
+        // A subscriber names its publisher by its bare integer id.
+        const PUB: &str = r#"codeunit 50100 "Pub A"
+{
+    [IntegrationEvent(false, false)]
+    procedure OnAfterPost()
+    begin
+    end;
+}"#;
+        const SUBS: &str = r#"codeunit 50102 "Subs"
+{
+    [EventSubscriber(ObjectType::Codeunit, 50100, 'OnAfterPost', '', false, false)]
+    local procedure HandleBare()
+    begin
+    end;
+    [EventSubscriber(ObjectType::Codeunit, 50102, 'OnAfterPost', '', false, false)]
+    local procedure HandleOtherObject()
+    begin
+    end;
+}"#;
+        let pub_uri = Url::parse("file:///test/pub.al").expect("test");
+        let subs = Url::parse("file:///test/subs.al").expect("test");
+        let ws = Workspace::new();
+        for (uri, text) in [(&pub_uri, PUB), (&subs, SUBS)] {
+            ws.documents.open(uri.clone(), text.to_string()).unwrap();
+            ws.file_index
+                .add_file(uri.to_file_path().unwrap(), text.to_string());
+        }
+
+        let on_pub = references(
+            &ws,
+            &pub_uri,
+            Position {
+                line: 3,
+                character: 14,
+            },
+            true,
+        );
+        let subscriber_lines: Vec<u32> = on_pub
+            .iter()
+            .filter(|loc| loc.uri == subs)
+            .map(|loc| loc.range.start.line)
+            .collect();
+        assert_eq!(
+            subscriber_lines,
+            vec![2],
+            "the bare numeric publisher id must match, and id 50102 must not"
         );
     }
 

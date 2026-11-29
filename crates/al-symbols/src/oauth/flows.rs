@@ -2,7 +2,9 @@
 //! refresh, plus the polling rules the token endpoint drives.
 
 use super::al_cache::al_refresh_token;
-use super::cache::{load_cached_token, now_unix, save_cached_token, token_cache_path};
+use super::cache::{
+    cached_token_matches, load_cached_token, now_unix, save_cached_token, token_cache_path,
+};
 use super::encoding::percent_encode;
 use super::pkce::{generate_code_verifier, generate_random_string, pkce_challenge};
 use super::redirect::{open_browser, wait_for_auth_callback};
@@ -29,6 +31,9 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// keeps a bogus `expires_in` from overflowing `SystemTime + Duration` (which
 /// panics) and from pinning a daemon task open indefinitely.
 const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Largest Entra error body read into memory. A larger body comes back empty.
+const MAX_ENTRA_ERROR_BODY_BYTES: u64 = 64 * 1024;
 
 /// Clamp a polling interval into `[MIN_POLL_INTERVAL, MAX_POLL_INTERVAL]`.
 /// Applied to every interval the server can influence — the initial `interval`,
@@ -137,7 +142,11 @@ pub async fn acquire_token_with_settings(
     // the refresh error, so the caller sees why the sign-in stopped working.
     let mut refresh_error = None;
 
-    if let Some(cached) = load_cached_token(&cache_path, tenant) {
+    // A token issued for another client id, scope or endpoint is a miss, and
+    // its refresh token is not sent with the current client id.
+    if let Some(cached) =
+        load_cached_token(&cache_path, tenant).filter(|cached| cached_token_matches(cached, &auth))
+    {
         let now = now_unix();
         if cached.expires_at > now + 60 {
             debug!(tenant, "Using cached BC access token");
@@ -150,7 +159,7 @@ pub async fn acquire_token_with_settings(
             debug!(tenant, "Access token expired, refreshing");
             match refresh_token_flow(client, tenant, &auth, refresh).await {
                 Ok(tok) => {
-                    save_cached_token(&cache_path, tenant, &tok);
+                    save_cached_token(&cache_path, tenant, &tok, &auth);
                     info!(tenant, "Refreshed BC access token");
                     // Clone so `tok` drops intact (Drop scrubs the secrets).
                     return Ok(tok.access_token.clone());
@@ -168,7 +177,7 @@ pub async fn acquire_token_with_settings(
     if let Some(al_refresh) = al_refresh_token(tenant, &auth.client_id) {
         match refresh_token_flow(client, tenant, &auth, &al_refresh).await {
             Ok(tok) => {
-                save_cached_token(&cache_path, tenant, &tok);
+                save_cached_token(&cache_path, tenant, &tok, &auth);
                 info!(
                     tenant,
                     "Signed in with the AL extension's cached refresh token"
@@ -187,7 +196,7 @@ pub async fn acquire_token_with_settings(
     }
 
     let tok = interactive_sign_in(client, tenant, &auth, mode, &on_message).await?;
-    save_cached_token(&cache_path, tenant, &tok);
+    save_cached_token(&cache_path, tenant, &tok, &auth);
     info!(tenant, "Acquired BC access token");
     // Clone so `tok` drops intact (Drop scrubs the secrets).
     Ok(tok.access_token.clone())
@@ -361,16 +370,15 @@ pub(super) async fn device_code_flow(
     let token_url = auth.url(tenant, "token");
     let scope = auth.scope_string();
 
-    let dc: DeviceCodeResponse = client
+    let resp = client
         .post(&device_url)
         .form(&[
             ("client_id", auth.client_id.as_str()),
             ("scope", scope.as_str()),
         ])
         .send()
-        .await?
-        .json()
         .await?;
+    let dc = read_device_code_response(resp).await?;
 
     // The prompt claims an opened window only when the opener started.
     let opened = open_window && {
@@ -431,7 +439,7 @@ pub(super) async fn device_code_flow(
             continue;
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_entra_error_body(resp).await;
         let err: TokenErrorResponse = match serde_json::from_str(&body) {
             Ok(e) => e,
             Err(_) => return parse_token_error(&body),
@@ -478,6 +486,17 @@ pub(super) async fn refresh_token_flow(
     handle_token_response(resp).await
 }
 
+/// Reads an Entra error body through `MAX_ENTRA_ERROR_BODY_BYTES`. A body over
+/// the cap, or one that fails to read, comes back empty. `read_error_body_capped`
+/// was not used: it cuts the text to 512 bytes, which breaks the JSON of a long
+/// AADSTS description.
+async fn read_entra_error_body(resp: reqwest::Response) -> String {
+    match al_bc::bc_client::read_body_capped(resp, MAX_ENTRA_ERROR_BODY_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
 /// Parse a token endpoint response: deserialize the body as a `TokenResponse`
 /// on success, otherwise surface the OAuth error from the body.
 pub(super) async fn handle_token_response(
@@ -486,7 +505,7 @@ pub(super) async fn handle_token_response(
     if resp.status().is_success() {
         Ok(resp.json().await?)
     } else {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_entra_error_body(resp).await;
         parse_token_error(&body)
     }
 }
@@ -500,6 +519,33 @@ pub(super) fn parse_token_error<T>(body: &str) -> Result<T, OAuthError> {
         error: err.error,
         description: err.error_description,
     })
+}
+
+/// The devicecode answer, or the Entra error it carries. A 400 holds the
+/// AADSTS code in `error_description`.
+async fn read_device_code_response(
+    resp: reqwest::Response,
+) -> Result<DeviceCodeResponse, OAuthError> {
+    if resp.status().is_success() {
+        return Ok(resp.json().await?);
+    }
+    let status = resp.status();
+    let body = read_entra_error_body(resp).await;
+    match serde_json::from_str::<TokenErrorResponse>(&body) {
+        Ok(e) => Err(OAuthError::Protocol {
+            error: e.error,
+            description: e.error_description,
+        }),
+        // error_for_status() drops the body, and parse_token_error() labels a
+        // non-JSON body "unknown", so the status and a capped body are kept here.
+        Err(_) => {
+            let first_200: String = body.chars().take(200).collect();
+            Err(OAuthError::Protocol {
+                error: format!("HTTP {}", status.as_u16()),
+                description: al_bc::bc_client::sanitize_error_body(&first_200),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -701,6 +747,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_code_error_keeps_the_entra_description() {
+        // Entra answers a bad app id with HTTP 400 and an OAuth error body. The
+        // AADSTS text reaches the caller.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":"unauthorized_client","error_description":"AADSTS700016: Application with identifier 'x' was not found in the directory"}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { error, description }) => {
+                assert_eq!(error, "unauthorized_client");
+                assert!(description.contains("AADSTS700016"), "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn entra_error_body_over_the_cap_is_not_buffered() {
+        // A 400 body past MAX_ENTRA_ERROR_BODY_BYTES is not read, so its 70 KiB
+        // description does not reach the error. Read whole, it would.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(format!(
+                r#"{{"error":"invalid_request","error_description":"{}"}}"#,
+                "a".repeat(70 * 1024)
+            )))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { description, .. }) => {
+                assert!(description.chars().count() <= 200, "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn device_code_error_without_json_names_the_status() {
+        // A non-JSON error page keeps the status code and a capped body prefix.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = format!("<html>{}", "x".repeat(300));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { error, description }) => {
+                assert_eq!(error, "HTTP 500");
+                assert!(description.starts_with("<html>"), "{description}");
+                assert!(description.chars().count() <= 200, "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn device_code_success_still_decodes() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"device_code":"d","user_code":"U","verification_uri":"https://login.microsoft.com/device","expires_in":900,"interval":5}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        let dc = read_device_code_response(resp).await.expect("success body");
+        assert_eq!(dc.user_code, "U");
+    }
+
+    #[tokio::test]
     async fn acquire_token_rejects_malformed_tenant_before_network() {
         // A tenant containing URL punctuation must be rejected up-front with
         // OAuthError::Other and never touch the network. The wiremock client
@@ -739,5 +893,99 @@ mod tests {
             }
             other => panic!("expected Other(allowed hosts), got {other:?}"),
         }
+    }
+
+    /// Unsets `BC_CLIENT_ID` for one test and restores the old value on drop.
+    /// Tests that use it are `#[serial]`, like the other tests that touch env.
+    struct ClientIdUnset(Option<std::ffi::OsString>);
+
+    impl ClientIdUnset {
+        fn new() -> Self {
+            let previous = std::env::var_os("BC_CLIENT_ID");
+            std::env::remove_var("BC_CLIENT_ID");
+            Self(previous)
+        }
+    }
+
+    impl Drop for ClientIdUnset {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("BC_CLIENT_ID", value),
+                None => std::env::remove_var("BC_CLIENT_ID"),
+            }
+        }
+    }
+
+    /// Deletes the tenant's token cache file on drop, also when the test panics.
+    struct CacheFile(&'static str);
+
+    impl Drop for CacheFile {
+        fn drop(&mut self) {
+            crate::oauth::invalidate_cached_token(self.0);
+        }
+    }
+
+    fn save_token_for(tenant: &str, settings: &AuthSettings, access_token: &str) {
+        let tok = TokenResponse {
+            access_token: access_token.into(),
+            refresh_token: None,
+            expires_in: 3600,
+        };
+        let path = token_cache_path(tenant);
+        save_cached_token(&path, tenant, &tok, settings);
+        assert!(
+            path.is_file(),
+            "the token cache file {} was not written",
+            path.display()
+        );
+    }
+
+    fn acquire_cached_only(tenant: &str, settings: &AuthSettings) -> Result<String, OAuthError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(acquire_token_with_settings(
+                &reqwest::Client::new(),
+                tenant,
+                settings,
+                SignInMode::CachedOnly,
+                |_| {},
+            ))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cached_token_for_another_client_is_not_used() {
+        let _client_id = ClientIdUnset::new();
+        let tenant = "3a3e0001-0000-4000-8000-000000000001";
+        let _cache = CacheFile(tenant);
+        let other_client = AuthSettings {
+            client_id: "3a3e0003-0000-4000-8000-000000000003".into(),
+            ..Default::default()
+        };
+        save_token_for(tenant, &other_client, "token-issued-to-another-client");
+
+        match acquire_cached_only(tenant, &AuthSettings::default()) {
+            Err(OAuthError::SignInRequired) => {}
+            Err(other) => panic!("expected SignInRequired, got {other:?}"),
+            Ok(_) => panic!("a token issued to another client id was returned"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cached_token_for_the_current_client_is_used() {
+        let _client_id = ClientIdUnset::new();
+        let tenant = "3a3e0002-0000-4000-8000-000000000002";
+        let _cache = CacheFile(tenant);
+        save_token_for(
+            tenant,
+            &AuthSettings::default(),
+            "token-for-the-current-client",
+        );
+
+        let token = acquire_cached_only(tenant, &AuthSettings::default())
+            .expect("the cached token for the current client should be returned");
+        assert_eq!(token, "token-for-the-current-client");
     }
 }

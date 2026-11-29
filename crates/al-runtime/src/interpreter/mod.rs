@@ -15,9 +15,15 @@ pub mod value;
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod gap_tests;
+#[cfg(test)]
+mod optional_result_tests;
+#[cfg(test)]
 mod records_tests;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod try_function_tests;
 
 pub use coverage::{Coverage, DynamicCoverageReport};
 pub use dispatch::{DispatchCtx, DispatchMode};
@@ -35,6 +41,22 @@ pub(crate) fn error_info(message: impl Into<String>) -> ErrorInfo {
         error_type: None,
         source: None,
     }
+}
+
+/// An error for AL the local runtime does not implement. `construct` names it.
+/// The error type lets it pass through `asserterror`, and the message starts with
+/// [`value::UNSUPPORTED_PREFIX`].
+pub(crate) fn unsupported_info(construct: impl AsRef<str>) -> ErrorInfo {
+    ErrorInfo {
+        message: format!("{}{}", value::UNSUPPORTED_PREFIX, construct.as_ref()),
+        error_type: Some(value::ERROR_TYPE_UNSUPPORTED.to_string()),
+        source: None,
+    }
+}
+
+/// [`unsupported_info`] wrapped as an `Eval`.
+pub(crate) fn unsupported_error(construct: impl AsRef<str>) -> Eval {
+    Eval::Error(unsupported_info(construct))
 }
 
 /// [`error_info`] wrapped as the `Eval` an evaluation step returns.

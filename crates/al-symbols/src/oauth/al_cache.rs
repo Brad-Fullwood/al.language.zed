@@ -75,7 +75,7 @@ mod tests {
     use super::*;
 
     const TENANT: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
-    const OTHER: &str = "5c823c3b-d5c9-4853-b74c-d59b81265f78";
+    const OTHER: &str = "7f3e2a10-5b4c-4d8e-9a61-0c2d3e4f5a6b";
     const AL: &str = "41839ce3-4041-4bac-8c17-0941f25d7aaf";
 
     // fixture source: field names read from a real

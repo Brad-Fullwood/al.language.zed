@@ -121,7 +121,7 @@ fn comments_and_trailing_commas_together() {
 fn deep_merge_preserves_base_keys() {
     let base = json!({"a": 1, "b": 2});
     let overrides = json!({"c": 3});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"], 1);
     assert_eq!(merged["b"], 2);
     assert_eq!(merged["c"], 3);
@@ -131,25 +131,25 @@ fn deep_merge_preserves_base_keys() {
 fn deep_merge_recurses_objects() {
     let base = json!({"lsp": {"other": {"enabled": true}}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["other"]["enabled"], true);
     assert!(merged["lsp"]["al-lsp"].is_object());
 }
 
 #[test]
-fn deep_merge_replaces_non_objects() {
+fn fill_missing_keeps_user_non_objects() {
     let base = json!({"theme": "dark"});
     let overrides = json!({"theme": "light"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["theme"], "light");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["theme"], "dark");
 }
 
 #[test]
-fn deep_merge_replaces_arrays() {
+fn fill_missing_keeps_user_arrays() {
     let base = json!({"items": [1, 2]});
     let overrides = json!({"items": [3, 4, 5]});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["items"], json!([3, 4, 5]));
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["items"], json!([1, 2]));
 }
 
 #[test]
@@ -180,6 +180,7 @@ fn manifest(
                 },
             )
             .collect(),
+        preprocessor_symbols: Vec::new(),
     }
 }
 
@@ -684,30 +685,29 @@ fn malformed_json_after_stripping_returns_err() {
 }
 
 #[test]
-fn deep_merge_override_object_replaces_base_scalar() {
-    // base has a scalar where the override has an object: the object wins
-    // (the `(_, override_val)` arm), not a merge attempt.
+fn fill_missing_keeps_base_scalar_over_object() {
+    // base has a scalar where the override has an object: the base scalar stays.
     let base = json!({"al-lsp": "scalar"});
     let overrides = json!({"al-lsp": {"settings": {"x": 1}}});
-    let merged = deep_merge(&base, &overrides);
-    assert!(merged["al-lsp"].is_object());
-    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["al-lsp"], "scalar");
 }
 
 #[test]
-fn deep_merge_override_scalar_replaces_base_object() {
-    // Inverse: base has an object, override has a scalar — scalar replaces.
+fn fill_missing_keeps_base_object_over_scalar() {
+    // Inverse: base has an object, override has a scalar. The base object stays.
     let base = json!({"al-lsp": {"settings": {"x": 1}}});
     let overrides = json!({"al-lsp": "scalar"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["al-lsp"], "scalar");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert!(merged["al-lsp"].is_object());
+    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
 }
 
 #[test]
 fn deep_merge_recurses_three_levels_deep() {
     let base = json!({"a": {"b": {"keep": 1}}});
     let overrides = json!({"a": {"b": {"add": 2}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"]["b"]["keep"], 1);
     assert_eq!(merged["a"]["b"]["add"], 2);
 }
@@ -839,6 +839,7 @@ async fn malformed_project_is_returned_as_failed_initialization_state() {
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
         Some(state.clone()),
         None,
+        &server.init_controls,
     )
     .await;
 
@@ -853,8 +854,9 @@ async fn malformed_project_is_returned_as_failed_initialization_state() {
     assert!(server.workspace.project.read().await.is_none());
 }
 
+/// A2-codex-06: one unreadable `.app` is skipped and the rest loads.
 #[tokio::test]
-async fn failed_reindex_retains_the_previous_complete_generation() {
+async fn unreadable_package_is_skipped_and_initialization_succeeds() {
     let root = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(
         root.path().join("app.json"),
@@ -872,61 +874,181 @@ async fn failed_reindex_retains_the_previous_complete_generation() {
     )
     .unwrap();
     std::fs::create_dir(root.path().join(".alpackages")).unwrap();
-    std::fs::write(
-        root.path().join(".alpackages/Broken.app"),
-        b"not a NAVX package",
+    std::fs::write(root.path().join(".alpackages/x.app"), b"").unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/representative.app"),
+        root.path().join(".alpackages/Representative.app"),
     )
     .unwrap();
 
     let service = test_server();
     let server = service.inner();
-    let old_path = PathBuf::from("/previous/Stable.al");
-    server
-        .workspace
-        .file_index
-        .add_file(old_path.clone(), r#"codeunit 50100 Stable { }"#.to_string());
-    server
-        .workspace
-        .symbols
-        .add_entries(&[al_symbols::SymbolEntry {
-            kind: al_symbols::ObjectKind::Codeunit,
-            id: 50_100,
-            name: "Stable".to_string(),
-            package: "Previous".to_string(),
-            ..Default::default()
-        }]);
-
+    let state = server.workspace_init_state.clone();
     let result = initialize_workspace(
         Arc::clone(&server.workspace),
         server.client.clone(),
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
+        Some(state.clone()),
         None,
-        None,
+        &server.init_controls,
     )
     .await;
 
-    assert!(result.is_err(), "invalid replacement package must fail");
-    assert_eq!(
-        server
-            .workspace
-            .file_index
-            .get_content(&old_path)
-            .as_deref(),
-        Some(r#"codeunit 50100 Stable { }"#),
-        "failed reindex must leave the old source generation intact"
-    );
     assert!(
-        server.workspace.symbols.find_by_name("Stable").is_some(),
-        "failed reindex must leave the old symbol generation intact"
+        result.is_ok(),
+        "a zero byte package must not fail: {result:?}"
     );
+    assert!(matches!(*state.borrow(), WorkspaceInitState::Ready));
     assert!(
         server
             .workspace
             .file_index
             .find_by_object_name("Replacement")
-            .is_none(),
-        "staged replacement sources must not leak into the active index"
+            .is_some(),
+        "the project sources are indexed"
     );
+    assert!(
+        !server.workspace.symbols.is_empty(),
+        "the readable package is indexed"
+    );
+}
+
+/// An unanswered settings prompt does not hold back initialization.
+#[tokio::test(flavor = "multi_thread")]
+async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
+    let (service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&methods);
+    // Record every request the server sends. No request is answered.
+    let socket_task = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket).await {
+            seen.lock().unwrap().push(request.method().to_string());
+        }
+    });
+
+    let server = service.inner();
+    let root = tempfile::tempdir().expect("temporary workspace");
+    std::fs::write(
+        root.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Lens","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    // Another test may remove it first, so the result is ignored.
+    let _ = std::fs::remove_file(unit_test_sentinel());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        initialize_workspace(
+            Arc::clone(&server.workspace),
+            server.client.clone(),
+            Some(Url::from_directory_path(root.path()).expect("workspace URI")),
+            Some(server.workspace_init_state.clone()),
+            None,
+            &server.init_controls,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "initialization waited for the settings prompt: {result:?}"
+    );
+
+    let mut sent = false;
+    for _ in 0..250 {
+        if methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "window/showMessageRequest")
+        {
+            sent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        sent,
+        "the settings prompt was not sent: {:?}",
+        methods.lock().unwrap()
+    );
+
+    socket_task.abort();
+    drop(service);
+}
+
+/// Two servers in one process each send their own settings prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_servers_each_send_their_own_prompt() {
+    let _ = std::fs::remove_file(unit_test_sentinel());
+    let (service_a, mut socket_a) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let (service_b, mut socket_b) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let methods_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let methods_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // Record every request each server sends. No request is answered.
+    let seen_a = Arc::clone(&methods_a);
+    let recorder_a = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket_a).await {
+            seen_a.lock().unwrap().push(request.method().to_string());
+        }
+    });
+    let seen_b = Arc::clone(&methods_b);
+    let recorder_b = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket_b).await {
+            seen_b.lock().unwrap().push(request.method().to_string());
+        }
+    });
+
+    let root_a = tempfile::tempdir().expect("temporary workspace");
+    let root_b = tempfile::tempdir().expect("temporary workspace");
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Lens","publisher":"Test","version":"1.0.0.0"}"#;
+    std::fs::write(root_a.path().join("app.json"), manifest).unwrap();
+    std::fs::write(root_b.path().join("app.json"), manifest).unwrap();
+
+    let server_a = service_a.inner();
+    let server_b = service_b.inner();
+    for (server, root) in [(server_a, &root_a), (server_b, &root_b)] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            initialize_workspace(
+                Arc::clone(&server.workspace),
+                server.client.clone(),
+                Some(Url::from_directory_path(root.path()).expect("workspace URI")),
+                Some(server.workspace_init_state.clone()),
+                None,
+                &server.init_controls,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "initialization waited for the settings prompt: {result:?}"
+        );
+    }
+
+    for (name, methods) in [("first", &methods_a), ("second", &methods_b)] {
+        let mut sent = false;
+        for _ in 0..250 {
+            if methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "window/showMessageRequest")
+            {
+                sent = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            sent,
+            "the {name} server did not send its settings prompt: {:?}",
+            methods.lock().unwrap()
+        );
+    }
+
+    recorder_a.abort();
+    recorder_b.abort();
+    drop(service_a);
+    drop(service_b);
 }
 
 #[tokio::test]
@@ -961,6 +1083,7 @@ async fn successful_reindex_reapplies_unsaved_open_documents_at_commit() {
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
         None,
         None,
+        &server.init_controls,
     )
     .await
     .expect("valid generation");
@@ -1125,18 +1248,23 @@ fn line_comment_at_eof_without_newline_is_stripped() {
 
 #[test]
 fn deep_merge_inserts_override_key_absent_in_base() {
-    // The `None => override_val.clone()` arm: a nested object key present in
-    // the override but absent in the base is inserted wholesale.
+    // A nested object key present in the override but absent in the base is
+    // inserted wholesale.
     let base = json!({"lsp": {"existing": 1}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {"x": 5}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["al-lsp"]["settings"]["x"], 5);
     assert_eq!(merged["lsp"]["existing"], 1);
 }
 
 #[test]
 fn deep_merge_into_empty_base_yields_overrides() {
-    let merged = deep_merge(&json!({}), &recommended_al_settings());
+    let merged = fill_missing(
+        &json!({}),
+        &recommended_al_settings(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
     assert!(merged["lsp"]["al-lsp"]["settings"].is_object());
     assert_eq!(merged["languages"]["AL"]["language_servers"][0], "al-lsp");
 }
@@ -1186,7 +1314,7 @@ async fn symbol_staging_converges_while_documents_are_edited() {
         "document edits must not move the package generation"
     );
 
-    let (loaded, _symbols) = tokio::time::timeout(
+    let (loaded, _symbols, _failures) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         refresh_current_symbol_generation(&workspace),
     )
@@ -1338,4 +1466,23 @@ async fn the_editor_download_refuses_a_linked_alpackages_in_an_untrusted_project
     }
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     assert!(refuse_symbol_download_into(&project.root, &project.packages_dir).is_some());
+}
+
+/// Unit tests keep the source summary store and the settings prompt sentinel
+/// out of the user data directory.
+#[test]
+fn unit_tests_keep_summaries_out_of_the_user_data_dir() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let cache = crate::server::daemon::summary_cache_for(tempdir.path())
+        .expect("unit tests get a summary cache");
+    assert!(
+        cache
+            .dir()
+            .starts_with(crate::server::daemon::unit_test_data_dir()),
+        "{}",
+        cache.dir().display()
+    );
+
+    let _ = std::fs::remove_file(unit_test_sentinel());
+    assert!(settings_prompt_needed());
 }

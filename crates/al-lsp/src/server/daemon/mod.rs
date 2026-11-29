@@ -4,8 +4,9 @@
 //! - Listens on a deterministic local endpoint
 //! - Initializes a Workspace for the given project
 //! - Accepts JSON-RPC requests and routes them to core queries
-//! - Exits after 30 minutes with no connections and no running work, or as
-//!   soon as its project root stops existing
+//! - Exits after 30 minutes with no request, no load running, and no open
+//!   debug session (`AL_DAEMON_IDLE_SECS`, `--idle-timeout-secs`), or once its
+//!   project root has been missing for `MISSING_ROOT_POLLS` checks
 //!
 //! # Platform support
 //!
@@ -26,7 +27,7 @@ mod snapshot_dispatch;
 #[cfg(test)]
 pub(crate) use snapshot_dispatch::use_test_store;
 
-pub(crate) use debug_dispatch::authorize_live_test_target;
+pub(crate) use build_dispatch::dispatch_tests_run_batch;
 pub(crate) use projection::list_target;
 pub(crate) use scope::accepts_scope;
 
@@ -464,11 +465,10 @@ pub async fn run_daemon(
                         // Bump the idle timer *before* spawning the connection
                         // handler. Without this there's a small race window
                         // between accept and the spawned task's first
-                        // dispatch where the 60s-poll idle-timeout checker
-                        // could fire on a daemon that just received a fresh
-                        // connection. The spawned task still updates the
-                        // timer per-request; this just closes the accept->
-                        // first-request gap.
+                        // dispatch where the 1 s lifecycle poll could exit a
+                        // daemon that just received a fresh connection. The
+                        // spawned task still updates the timer per-request.
+                        // This just closes the accept-> first-request gap.
                         last_activity.store(now_activity_ms(), Ordering::Relaxed);
 
                         let permit = match connection_limit.clone().try_acquire_owned() {
@@ -546,9 +546,19 @@ pub async fn run_daemon(
     // build / download in progress completes rather than being cut off
     // mid-write. If the grace period elapses, the tasks are dropped on
     // tokio runtime shutdown — same as before.
-    const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+    finish_shutdown(&workspace, &connection_limit, SHUTDOWN_GRACE).await;
+
+    Ok(())
+}
+
+/// How long the shutdown waits for open connections to finish.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// The steps after the accept loop ends: wait up to `grace` for the open
+/// connections, then stop the debug session the daemon still holds.
+async fn finish_shutdown(workspace: &Workspace, connection_limit: &Semaphore, grace: Duration) {
     let acquire_all = connection_limit.acquire_many(MAX_CONNECTIONS as u32);
-    match tokio::time::timeout(SHUTDOWN_GRACE, acquire_all).await {
+    match tokio::time::timeout(grace, acquire_all).await {
         Ok(Ok(_permits)) => {
             tracing::info!("daemon: all in-flight connections drained");
         }
@@ -558,13 +568,12 @@ pub async fn run_daemon(
         }
         Err(_) => {
             tracing::warn!(
-                grace_secs = SHUTDOWN_GRACE.as_secs(),
+                grace_secs = grace.as_secs(),
                 "daemon: graceful drain timed out, dropping in-flight tasks"
             );
         }
     }
-
-    Ok(())
+    debug_dispatch::stop_debug_session_on_shutdown(workspace).await;
 }
 
 /// Evaluate trust, load the project and start the index warm-up. Runs behind
@@ -586,7 +595,7 @@ async fn load_project(workspace: &Arc<Workspace>, project_root: &Path) -> Result
     if let Some(advisory) = evaluated.decision.advisory() {
         tracing::warn!("daemon: {advisory}");
     }
-    if let Some(advisory) = al_project::trust::enforce_dotnet_path(project_root) {
+    if let Some(advisory) = al_project::trust::enforce_dotnet_path(project_root).advisory {
         tracing::warn!("daemon: {advisory}");
     }
     let _ = workspace.trust_advisory.set(evaluated.decision.advisory());
@@ -920,7 +929,11 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
 /// inline on the async connection task stalls the tokio worker that drives I/O
 /// for *every* connection, so they get the same treatment `deadCode` already
 /// had.
-async fn offload<F>(id: u64, method: &'static str, work: F) -> Response
+pub(in crate::server::daemon) async fn offload<F>(
+    id: u64,
+    method: &'static str,
+    work: F,
+) -> Response
 where
     F: FnOnce() -> Response + Send + 'static,
 {
@@ -952,42 +965,89 @@ static TRUST_INPUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// that changes the files under a probing path, takes effect on the next
 /// request.
 async fn refresh_trust(workspace: &Workspace) {
-    use std::sync::atomic::Ordering;
-
-    let Some(project_root) = workspace
-        .project
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|project| project.root.clone()))
-    else {
-        return;
-    };
-
-    let fingerprint = al_project::trust::inputs_fingerprint(&project_root);
-    if TRUST_INPUTS.swap(fingerprint, Ordering::Relaxed) == fingerprint {
-        return;
-    }
-
-    match al_project::trust::evaluate(&project_root) {
-        Ok(evaluated) => {
+    refresh_trust_with(
+        workspace,
+        al_project::trust::inputs_fingerprint,
+        |project_root| {
+            let evaluated = al_project::trust::evaluate(project_root)?;
             if let Some(advisory) = evaluated.decision.advisory() {
                 tracing::warn!("daemon: {advisory}");
             }
             // A `dotnet` host in the tree is part of the record, so a replaced
             // one makes the project stale and is dropped here, not only at
             // startup.
-            if let Some(advisory) = al_project::trust::enforce_dotnet_path(&project_root) {
+            if let Some(advisory) = al_project::trust::enforce_dotnet_path(project_root).advisory {
                 tracing::warn!("daemon: {advisory}");
             }
-            *workspace.config.write().await = evaluated.config;
+            Ok::<_, al_project::config::ConfigLoadError>(evaluated.config)
+        },
+    )
+    .await;
+}
+
+/// `refresh_trust` with the fingerprint and the evaluation passed in, so a test
+/// can check the order of the steps.
+///
+/// Refreshes run one at a time. The new fingerprint is stored only after the
+/// configuration evaluated from it is in place, so a request that starts while
+/// a refresh runs waits for it and then runs with the new configuration.
+/// `fingerprint` and `evaluate` both read files, so both run on the blocking
+/// pool.
+async fn refresh_trust_with<G, F, E>(workspace: &Workspace, fingerprint: G, evaluate: F)
+where
+    G: FnOnce(&Path) -> u64 + Send + 'static,
+    F: FnOnce(&Path) -> Result<al_project::config::AlConfig, E> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    static TRUST_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let _refresh = TRUST_REFRESH.lock().await;
+    let Some(project_root) = workspace
+        .project
+        .read()
+        .await
+        .as_ref()
+        .map(|project| project.root.clone())
+    else {
+        return;
+    };
+
+    // Hashing the trust inputs stats and reads files, so it runs on the
+    // blocking pool, inside the lock, like the evaluation below.
+    let fingerprint_root = project_root.clone();
+    let fingerprint = match tokio::task::spawn_blocking(move || fingerprint(&fingerprint_root))
+        .await
+    {
+        Ok(fingerprint) => {
+            if TRUST_INPUTS.load(Ordering::Acquire) == fingerprint {
+                return;
+            }
+            fingerprint
         }
+        // A failed fingerprint counts as changed, so the inputs are evaluated.
+        // 0 makes the next call refresh again.
+        Err(error) => {
+            tracing::warn!(%error, "daemon: trust fingerprint worker failed, re-evaluating trust");
+            0
+        }
+    };
+
+    let evaluated = tokio::task::spawn_blocking(move || evaluate(&project_root)).await;
+    match evaluated {
+        Ok(Ok(config)) => *workspace.config.write().await = config,
         // A settings file that stopped parsing is not a reason to keep serving
         // the configuration it used to hold.
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::warn!(%error, "daemon: trust re-evaluation failed, denying privileged settings");
             al_project::trust::deny_privileged(&mut *workspace.config.write().await);
         }
+        Err(error) => {
+            tracing::warn!(%error, "daemon: trust re-evaluation worker failed, denying privileged settings");
+            al_project::trust::deny_privileged(&mut *workspace.config.write().await);
+        }
     }
+    TRUST_INPUTS.store(fingerprint, Ordering::Release);
 }
 
 /// Pick up `.al` files written, edited or deleted since the last request.
@@ -1031,6 +1091,14 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
     }
 }
 
+/// Record the owning app's preprocessor symbols for `uri`, the same step as
+/// `al_workspace::on_document_change`. The store parses a document with the
+/// symbols it holds, so each daemon open calls this once the open succeeds.
+fn set_document_symbols(workspace: &Workspace, uri: &url::Url, path: &Path) {
+    let symbols = workspace.file_index.preprocessor_symbols_for(path);
+    workspace.documents.set_preprocessor_symbols(uri, symbols);
+}
+
 /// Carry a disk refresh into the daemon's document store.
 ///
 /// The daemon opens every scanned file as a document at startup, and the
@@ -1050,8 +1118,10 @@ fn sync_disk_documents(workspace: &Workspace, delta: &al_source::file_index::Sca
         else {
             continue;
         };
-        if let Err(error) = workspace.documents.replace_or_open(uri, text) {
+        if let Err(error) = workspace.documents.replace_or_open(uri.clone(), text) {
             tracing::warn!(path = %path.display(), %error, "daemon: changed file rejected by the document store");
+        } else {
+            set_document_symbols(workspace, &uri, path);
         }
     }
     for path in &delta.removed {
@@ -1118,6 +1188,19 @@ async fn dispatch_request_inner(
     req: Request,
     shutdown: &Notify,
 ) -> Response {
+    // These answer without the per request refreshes. `status` is not listed
+    // because it reports the launch configuration error those refreshes read.
+    if matches!(req.method.as_str(), "handshake" | "ping" | "shutdown") {
+        let method = req.method.clone();
+        let params = req.params.clone().unwrap_or(serde_json::Value::Null);
+        let declared = DISPATCHERS
+            .iter()
+            .find(|dispatcher| dispatcher.method == method);
+        let response = dispatch_method(workspace, req, shutdown).await;
+        let response = path_refusal_advice(declared, response);
+        let response = scope::apply(workspace, &method, &params, response);
+        return projection::apply(&method, &params, response);
+    }
     // Trust first: it swaps in the configuration whose package folders the
     // project refresh lists.
     refresh_trust(workspace).await;
@@ -1385,33 +1468,65 @@ dispatch_table! {
     (workspace, method, id, params, shutdown)
         "hover" [read] => lsp_dispatch::dispatch_hover(workspace, id, &params).await,
         "definition" [read] => lsp_dispatch::dispatch_definition(workspace, id, &params),
-        "references" [read] => lsp_dispatch::dispatch_references(workspace, id, &params),
+        "references" [read] => lsp_dispatch::dispatch_references(workspace, id, &params).await,
         "implementations" [read] => lsp_dispatch::dispatch_implementations(workspace, id, &params),
         "completions" [read] => lsp_dispatch::dispatch_completions(workspace, id, &params).await,
         "signatureHelp" [read] => lsp_dispatch::dispatch_signature_help(workspace, id, &params),
-        "rename" [read] => lsp_dispatch::dispatch_rename(workspace, id, &params),
+        "rename" [read] => lsp_dispatch::dispatch_rename(workspace, id, &params).await,
         "documentSymbols" [read] => lsp_dispatch::dispatch_document_symbols(workspace, id, &params),
         "foldingRanges" [read] => lsp_dispatch::dispatch_folding_ranges(workspace, id, &params),
         "semanticTokens" [read] => lsp_dispatch::dispatch_semantic_tokens(workspace, id, &params),
         "inlayHints" [read] => lsp_dispatch::dispatch_inlay_hints(workspace, id, &params),
-        "codeActions" [read] => lsp_dispatch::dispatch_code_actions(workspace, id, &params),
+        "codeActions" [read] => lsp_dispatch::dispatch_code_actions(workspace, id, &params).await,
         "search" [] => lsp_dispatch::dispatch_search(workspace, id, &params),
-        "object" [] => lsp_dispatch::dispatch_object(workspace, id, &params),
-        "byId" [] => lsp_dispatch::dispatch_by_id(workspace, id, &params),
-        "events" [] => lsp_dispatch::dispatch_events(workspace, id, &params),
-        "subscribers" [] => lsp_dispatch::dispatch_subscribers(workspace, id, &params),
-        "composed" [] => lsp_dispatch::dispatch_composed(workspace, id, &params),
+        "object" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "object", move || lsp_dispatch::dispatch_object(&ws, id, &args)).await
+        },
+        "byId" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "byId", move || lsp_dispatch::dispatch_by_id(&ws, id, &args)).await
+        },
+        "events" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "events", move || lsp_dispatch::dispatch_events(&ws, id, &args)).await
+        },
+        "subscribers" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "subscribers", move || lsp_dispatch::dispatch_subscribers(&ws, id, &args)).await
+        },
+        "composed" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "composed", move || lsp_dispatch::dispatch_composed(&ws, id, &args)).await
+        },
         "packages" [] => lsp_dispatch::dispatch_packages(workspace, id),
         "deps" [] => lsp_dispatch::dispatch_deps(workspace, id),
         "lint" [read] => build_dispatch::dispatch_lint(workspace, id, &params).await,
         "format" [write] => build_dispatch::dispatch_format(workspace, id, &params).await,
-        "fix" [write] => build_dispatch::dispatch_fix(workspace, id, &params),
-        "fix.applicationArea" [] => {
-            build_dispatch::dispatch_fix_application_area(workspace, id, &params)
+        "fix" [write] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "fix", move || build_dispatch::dispatch_fix(&ws, id, &args)).await
         },
-        "fix.tooltips" [] => build_dispatch::dispatch_fix_tooltips(workspace, id, &params),
+        "fix.applicationArea" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "fix.applicationArea", move || {
+                build_dispatch::dispatch_fix_application_area(&ws, id, &args)
+            })
+            .await
+        },
+        "fix.tooltips" [] => {
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "fix.tooltips", move || {
+                build_dispatch::dispatch_fix_tooltips(&ws, id, &args)
+            })
+            .await
+        },
         "fix.dataClassification" [] => {
-            build_dispatch::dispatch_fix_data_classification(workspace, id, &params)
+            let (ws, args) = (Arc::clone(workspace), params.clone());
+            offload(id, "fix.dataClassification", move || {
+                build_dispatch::dispatch_fix_data_classification(&ws, id, &args)
+            })
+            .await
         },
         "rules" [] => build_dispatch::dispatch_rules(id),
         "parse" [read] => build_dispatch::dispatch_parse(workspace, id, &params),
@@ -1501,7 +1616,10 @@ dispatch_table! {
         "newProject" [named_write] => build_dispatch::dispatch_new_project(workspace, id, &params),
         "errorCodes" [] => build_dispatch::dispatch_error_codes(workspace, id).await,
         "builtinTypes" [] => build_dispatch::dispatch_builtin_types(workspace, id).await,
-        "setup" [] => build_dispatch::dispatch_setup(workspace, id),
+        "setup" [] => {
+            let ws = Arc::clone(workspace);
+            offload(id, "setup", move || build_dispatch::dispatch_setup(&ws, id)).await
+        },
         "clearCache" [] => build_dispatch::dispatch_clear_cache(id).await,
         "authenticate" [] => build_dispatch::dispatch_authenticate(workspace, id, &params).await,
         "downloadSymbols" [authorized] => {
@@ -1543,13 +1661,13 @@ dispatch_table! {
         "obsoleteUsages" [] => build_dispatch::dispatch_obsolete_usages(workspace, id),
         "packageDiff" [named] => build_dispatch::dispatch_package_diff(workspace, id, &params),
         "audit.dataClassification" [] => {
-            build_dispatch::dispatch_audit_data_classification(workspace, id)
+            build_dispatch::dispatch_audit_data_classification(workspace, id).await
         },
-        "permissions.audit" [] => build_dispatch::dispatch_permission_set_audit(workspace, id),
+        "permissions.audit" [] => build_dispatch::dispatch_permission_set_audit(workspace, id).await,
         "deps.graph" [] => build_dispatch::dispatch_deps_graph(workspace, id, &params).await,
         "breaking" [] => build_dispatch::dispatch_breaking_changes(workspace, id, &params).await,
         "arch.lint" [] => build_dispatch::dispatch_arch_lint(workspace, id).await,
-        "duplicates" [] => build_dispatch::dispatch_find_duplicates(workspace, id, &params),
+        "duplicates" [] => build_dispatch::dispatch_find_duplicates(workspace, id, &params).await,
         "upgrade" [] => build_dispatch::dispatch_upgrade_report(workspace, id, &params).await,
         "profiler.hints" [] => build_dispatch::dispatch_profiler_hints(workspace, id, &params),
         "diag" [] => dispatch_diag(workspace, id, &params),
@@ -2022,7 +2140,9 @@ pub(crate) fn ensure_document(
                 error_codes::INVALID_PARAMS,
                 &format!("Document was rejected: {error}"),
             )
-        })
+        })?;
+    set_document_symbols(workspace, uri, &path);
+    Ok(())
 }
 
 /// A path parameter the daemon refused, carrying the JSON-RPC code the client
@@ -2175,9 +2295,23 @@ pub(crate) struct SuppliedDocument<'a> {
     uri: url::Url,
 }
 
+/// The URIs a request currently holds supplied text for. The text sits in the
+/// shared document store under the real file URI, so a second request for the
+/// same URI is refused while the first runs, and a request without text does
+/// not answer from it.
+static SUPPLIED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<url::Url>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn supplied_uris() -> std::sync::MutexGuard<'static, std::collections::HashSet<url::Url>> {
+    SUPPLIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Drop for SuppliedDocument<'_> {
     fn drop(&mut self) {
         self.workspace.documents.close(&self.uri);
+        supplied_uris().remove(&self.uri);
     }
 }
 
@@ -2191,23 +2325,7 @@ impl Drop for SuppliedDocument<'_> {
 /// written out by hand drifted once already: `al_getdiagnostics` rejected
 /// `text` that `lint` accepts.
 pub(crate) fn reads_document(method: &str) -> bool {
-    matches!(
-        method,
-        "hover"
-            | "definition"
-            | "references"
-            | "implementations"
-            | "completions"
-            | "signatureHelp"
-            | "documentSymbols"
-            | "foldingRanges"
-            | "semanticTokens"
-            | "inlayHints"
-            | "codeActions"
-            | "lint"
-            | "format"
-            | "metrics"
-    )
+    al_protocol::methods::TEXT_CAPABLE_METHODS.contains(&method)
 }
 
 /// The document a read-only single-file request works on, and the guard that
@@ -2268,16 +2386,22 @@ pub(crate) fn read_document_from_params<'a>(
                 ),
             )
         })?;
-        workspace
-            .documents
-            .open(uri.clone(), text)
-            .map_err(|error| {
-                rpc_error(
-                    id,
-                    error_codes::INVALID_PARAMS,
-                    &format!("supplied document was rejected: {error}"),
-                )
-            })?;
+        if !supplied_uris().insert(uri.clone()) {
+            return Err(rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "another request is using supplied text for this path, retry",
+            ));
+        }
+        if let Err(error) = workspace.documents.open(uri.clone(), text) {
+            supplied_uris().remove(&uri);
+            return Err(rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                &format!("supplied document was rejected: {error}"),
+            ));
+        }
+        set_document_symbols(workspace, &uri, &absolute);
         let guard = SuppliedDocument {
             workspace,
             uri: uri.clone(),
@@ -2289,7 +2413,7 @@ pub(crate) fn read_document_from_params<'a>(
     // answered from the store, exactly as `ensure_document` has always done,
     // and reading it touches no filesystem for containment to guard.
     if let Some(uri) = extract_uri(params) {
-        if workspace.documents.contains(&uri) {
+        if workspace.documents.contains(&uri) && !supplied_uris().contains(&uri) {
             return Ok((uri, None));
         }
     }
@@ -2340,11 +2464,34 @@ pub(crate) enum DaemonWorkspaceInitError {
     Core(#[from] al_workspace::CoreInitError),
 }
 
+/// The folder the al-lsp unit tests use in place of the user data directory.
+/// One folder per test process under the system temp dir.
+#[cfg(test)]
+pub(crate) fn unit_test_data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("al-lsp-unit-{}", std::process::id()))
+}
+
+/// The dependency source summary store for the project at `project_root`.
+/// The unit tests get a store under [`unit_test_data_dir`]. Other builds use
+/// the per-user store, which `for_project` names.
+#[cfg(not(test))]
+pub(crate) fn summary_cache_for(project_root: &Path) -> Option<al_workspace::SourceSummaryCache> {
+    al_workspace::SourceSummaryCache::for_project(project_root)
+}
+
+#[cfg(test)]
+pub(crate) fn summary_cache_for(project_root: &Path) -> Option<al_workspace::SourceSummaryCache> {
+    let _ = project_root;
+    Some(al_workspace::SourceSummaryCache::at(
+        unit_test_data_dir().join("al-lsp").join("source-index"),
+    ))
+}
+
 /// Keep the dependency source summaries of `project_root` in its data
 /// directory, so the next daemon or MCP server on the same packages loads
 /// them instead of parsing every embedded file again.
 pub(crate) fn persist_dependency_source_summaries(workspace: &Workspace, project_root: &Path) {
-    match al_workspace::SourceSummaryCache::for_project(project_root) {
+    match summary_cache_for(project_root) {
         Some(cache) => {
             tracing::info!(
                 dir = %cache.dir().display(),
@@ -2394,13 +2541,15 @@ pub(crate) async fn initialize_daemon_workspace(
             skipped.push(path.display().to_string());
             continue;
         };
-        if let Err(error) = workspace.documents.open(uri, entry.value().clone()) {
+        if let Err(error) = workspace.documents.open(uri.clone(), entry.value().clone()) {
             tracing::warn!(
                 path = %path.display(),
                 %error,
                 "daemon: skipping workspace file rejected by the document store"
             );
             skipped.push(format!("{}: {error}", path.display()));
+        } else {
+            set_document_symbols(workspace, &uri, &path);
         }
     }
     if !skipped.is_empty() {

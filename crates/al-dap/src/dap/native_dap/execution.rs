@@ -26,19 +26,22 @@ where
         command: &str,
     ) -> Result<()> {
         let session_arc = self.session.lock().await.clone();
-        if let Some(s) = session_arc {
-            let step = match command {
-                "stepIn" => s.step_in().await,
-                "stepOut" => s.step_out().await,
-                _ => s.step_over().await,
-            };
-            if let Err(e) = step {
-                self.reply_failure(out, request_seq, command, e.to_string())
-                    .await?;
-                return Ok(());
-            }
-            self.variable_handles.lock().await.reset();
+        let Some(s) = session_arc else {
+            self.reply_failure(out, request_seq, command, "No debug session".to_string())
+                .await?;
+            return Ok(());
+        };
+        let step = match command {
+            "stepIn" => s.step_in().await,
+            "stepOut" => s.step_out().await,
+            _ => s.step_over().await,
+        };
+        if let Err(e) = step {
+            self.reply_failure(out, request_seq, command, e.to_string())
+                .await?;
+            return Ok(());
         }
+        self.variable_handles.lock().await.reset();
         self.reply_ok(out, request_seq, command).await?;
         Ok(())
     }
@@ -71,15 +74,18 @@ where
         command: &str,
     ) -> Result<()> {
         let session_arc = self.session.lock().await.clone();
-        if let Some(s) = session_arc {
-            // BC expects BreakpointExitReason integer 0 (continue)
-            if let Err(e) = s.continue_execution(serde_json::json!(0)).await {
-                self.reply_failure(out, request_seq, command, e.to_string())
-                    .await?;
-                return Ok(());
-            }
-            self.variable_handles.lock().await.reset();
+        let Some(s) = session_arc else {
+            self.reply_failure(out, request_seq, command, "No debug session".to_string())
+                .await?;
+            return Ok(());
+        };
+        // BC expects BreakpointExitReason integer 0 (continue)
+        if let Err(e) = s.continue_execution(serde_json::json!(0)).await {
+            self.reply_failure(out, request_seq, command, e.to_string())
+                .await?;
+            return Ok(());
         }
+        self.variable_handles.lock().await.reset();
         self.reply_body(
             out,
             request_seq,
@@ -131,18 +137,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steps_without_session_still_acknowledge() {
+    async fn steps_without_session_fail_with_no_debug_session() {
         for cmd in ["next", "stepIn", "stepOut"] {
             let (_, frames) = run_request(cmd, serde_json::json!({})).await;
-            assert_eq!(frames[0]["success"], true, "{cmd} must ack: {frames:?}");
+            assert_eq!(frames[0]["success"], false, "{cmd} must fail: {frames:?}");
+            assert_eq!(
+                frames[0]["message"], "No debug session",
+                "{cmd}: {frames:?}"
+            );
             assert_eq!(frames[0]["command"], cmd);
         }
     }
 
     #[tokio::test]
-    async fn continue_without_session_acknowledges_all_threads() {
+    async fn continue_without_session_fails_with_no_debug_session() {
         let (_, frames) = run_request("continue", serde_json::json!({})).await;
-        assert_eq!(frames[0]["success"], true);
-        assert_eq!(frames[0]["body"]["allThreadsContinued"], true);
+        assert_eq!(frames[0]["success"], false);
+        assert_eq!(frames[0]["message"], "No debug session");
     }
 }

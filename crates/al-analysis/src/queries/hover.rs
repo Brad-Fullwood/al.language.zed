@@ -409,14 +409,12 @@ pub async fn hover_full(
     {
         Ok(Some(value)) => value,
         Ok(None) => return Ok(None),
+        // Another bridge call, such as a project analysis, holds the bridge:
+        // answer without it.
+        Err(al_semantic::SemanticError::Busy(_)) => return Ok(None),
         Err(e) => {
             tracing::debug!(error = %e, "hover_full: bridge error");
-            let restart = matches!(
-                e,
-                al_semantic::SemanticError::Timeout(_)
-                    | al_semantic::SemanticError::Poisoned
-                    | al_semantic::SemanticError::HostInit(_)
-            );
+            let restart = al_workspace::restart_can_help(&e);
             drop(guard);
             if restart {
                 if let Err(restart_error) =

@@ -48,24 +48,102 @@ impl SymbolIndex {
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
+        let epoch = self.composed_epoch();
         let composed = Arc::new(crate::composition::get_composed(self, kind, name)?);
-        Some(Arc::clone(
-            self.composed_cache
-                .entry(key)
-                .or_insert_with(|| Arc::clone(&composed))
-                .value(),
-        ))
+        Some(self.store_composed(key, composed, epoch))
+    }
+
+    /// Get the composed view of one indexed base entry, cached per package.
+    ///
+    /// Two packages can each declare an object with the same kind and name.
+    /// A view keyed by name alone gave both packages the same base and
+    /// extensions. The key here is `<lower name>\u{1}<package key>`, so each
+    /// package keeps its own view. [`SymbolIndex::invalidate_composed`] removes
+    /// every package's view of a name.
+    ///
+    /// An entry the index does not hold has no package key, so it is composed
+    /// without caching.
+    pub fn get_composed_for_entry(
+        &self,
+        entry: &Arc<SymbolEntry>,
+    ) -> Option<Arc<crate::model::ComposedObject>> {
+        let Some(package_key) = self.package_key_of(entry) else {
+            return crate::composition::get_composed_for_base(self, Arc::clone(entry))
+                .map(Arc::new);
+        };
+        let key = (
+            entry.kind,
+            format!("{}\u{1}{package_key}", entry.name.to_lowercase()),
+        );
+        if let Some(cached) = self.composed_cache.get(&key) {
+            return Some(Arc::clone(cached.value()));
+        }
+        let epoch = self.composed_epoch();
+        let composed = Arc::new(crate::composition::get_composed_for_base(
+            self,
+            Arc::clone(entry),
+        )?);
+        Some(self.store_composed(key, composed, epoch))
+    }
+
+    /// The invalidation count a composition reads before it reads entries.
+    fn composed_epoch(&self) -> u64 {
+        self.composed_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Called by every invalidation before it removes views, and after the
+    /// entry writes it follows.
+    fn move_composed_epoch(&self) {
+        self.composed_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Store `composed` under `key` unless an invalidation ran since `epoch`
+    /// was read, and return the stored view or `composed`.
+    ///
+    /// The epoch is compared under the shard lock of `key`. An invalidation
+    /// moves the epoch before its `retain` or `clear` takes that lock, so a
+    /// view stored before the move is removed by it, and a view composed
+    /// before the move is not stored after it.
+    fn store_composed(
+        &self,
+        key: (ObjectKind, String),
+        composed: Arc<crate::model::ComposedObject>,
+        epoch: u64,
+    ) -> Arc<crate::model::ComposedObject> {
+        #[cfg(test)]
+        tests::after_compose();
+        match self.composed_cache.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(stored) => Arc::clone(stored.get()),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                if self.composed_epoch() == epoch {
+                    slot.insert(Arc::clone(&composed));
+                }
+                composed
+            }
+        }
     }
 
     /// Invalidate cached composed views for a given object name.
     ///
+    /// Removes the name's view and every per-package view of that name.
+    ///
     /// Call when a workspace file defining or extending this object changes.
     pub fn invalidate_composed(&self, name: &str) {
+        self.move_composed_epoch();
         let lower = name.to_lowercase();
-        self.composed_cache.retain(|k, _| k.1 != lower);
+        let per_package_prefix = format!("{lower}\u{1}");
+        self.composed_cache
+            .retain(|k, _| k.1 != lower && !k.1.starts_with(per_package_prefix.as_str()));
     }
 
     pub fn invalidate_all_composed(&self) {
+        self.clear_composed();
+    }
+
+    pub(super) fn clear_composed(&self) {
+        self.move_composed_epoch();
         self.composed_cache.clear();
     }
 
@@ -77,6 +155,8 @@ impl SymbolIndex {
         &self,
         entries: impl Iterator<Item = &'a SymbolEntry>,
     ) {
+        // Moved even when nothing is stored: a composition may be running.
+        self.move_composed_epoch();
         if self.composed_cache.is_empty() {
             return;
         }
@@ -90,8 +170,11 @@ impl SymbolIndex {
             .flatten()
             .collect();
         if !affected.is_empty() {
-            self.composed_cache
-                .retain(|(_, name), _| !affected.contains(name));
+            // A per-package key is `<name>\u{1}<package key>`. Only the name part is compared.
+            self.composed_cache.retain(|(_, key), _| {
+                let name = key.split('\u{1}').next().unwrap_or_default();
+                !affected.contains(name)
+            });
         }
     }
 
@@ -115,25 +198,26 @@ impl SymbolIndex {
     /// indexed object. Source indexes are cached per package path, so repeated
     /// calls do not rescan archives.
     pub fn source_availability(&self, entry: &SymbolEntry) -> SourceAvailability {
-        let app_path = self.app_path(&entry.package);
+        let app_path = self.app_path_for_entry(entry);
         source_availability::classify(entry, app_path.as_deref())
     }
 
     /// Count source representations for every object in one package.
     /// Synthetic Option enums are not objects and are left out.
     ///
-    /// The `.app` path is resolved **once** for the whole package rather than
-    /// per entry: [`Self::app_path`] scans every `app_paths` record with a
-    /// `min_by`, so calling it inside the loop made this O(entries × packages)
-    /// on a workspace with a full BC symbol set. Every entry in the bucket
-    /// shares the package key, so one lookup is also the correct one.
+    /// Every package with this display name is counted. Each entry is
+    /// classified against the `.app` of the package it was indexed from, so
+    /// two same-named packages each answer from their own archive.
     pub fn package_source_availability(&self, package: &str) -> SourceAvailabilitySummary {
         let mut summary = SourceAvailabilitySummary::default();
-        let app_path = self.app_path(package);
-        if let Some(entries) = self.by_package.get(&fold_name(package)) {
-            for symbol in entries.value().iter().filter(|symbol| !symbol.synthetic) {
-                summary.record(source_availability::classify(symbol, app_path.as_deref()));
-            }
+        let entries = self
+            .by_package
+            .get(&fold_name(package))
+            .map(|entries| entries.value().clone())
+            .unwrap_or_default();
+        for symbol in entries.iter().filter(|symbol| !symbol.synthetic) {
+            let app_path = self.app_path_for_entry(symbol);
+            summary.record(source_availability::classify(symbol, app_path.as_deref()));
         }
         summary
     }
@@ -189,6 +273,27 @@ impl SymbolIndex {
             .map(|record| record.value().path.clone())
     }
 
+    /// The `.app` paths of the packages whose virtual source files are
+    /// written under `dir_name`, the folder that
+    /// [`crate::virtual_file::package_dir_name`] gives for a display name.
+    /// Same-named packages share a folder, so this can return several paths.
+    pub fn app_paths_in_package_dir(&self, dir_name: &str) -> Vec<std::path::PathBuf> {
+        let folded = fold_name(dir_name);
+        let mut paths: Vec<_> = self
+            .app_paths
+            .iter()
+            .filter(|record| {
+                fold_name(&crate::virtual_file::package_dir_name(
+                    &record.value().name_key,
+                )) == folded
+            })
+            .map(|record| record.value().path.clone())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
     /// Resolve the `.app` path of the package `entry` was indexed from.
     ///
     /// [`Self::app_path`] looks a package up by display name and picks one of
@@ -210,10 +315,11 @@ impl SymbolIndex {
     /// The package identity key (`id:<guid>` or `name:<name>`) of the indexed
     /// record holding `entry`, found by address.
     pub(crate) fn package_key_of(&self, entry: &SymbolEntry) -> Option<String> {
+        let seq = *self.by_address.get(&(std::ptr::from_ref(entry) as usize))?;
         self.all
-            .iter()
-            .find(|indexed| std::ptr::eq(indexed.value().arc.as_ref(), entry))
-            .map(|indexed| indexed.value().package_key.clone())
+            .get(&seq)
+            .filter(|indexed| std::ptr::eq(indexed.arc.as_ref(), entry))
+            .map(|indexed| indexed.package_key.clone())
     }
 
     /// Return every file-backed package path currently published in the index.
@@ -240,6 +346,87 @@ mod tests {
     use crate::index::test_support::*;
     use crate::index::SymbolIndex;
     use crate::model::ObjectKind;
+
+    thread_local! {
+        static AFTER_COMPOSE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    /// Runs the hook a test set on this thread, between a composition and
+    /// its store.
+    pub(super) fn after_compose() {
+        AFTER_COMPOSE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+
+    /// A table extension added while another thread composes the table
+    /// from the entries before it: the old view is returned to that thread
+    /// and not stored, so the next reader sees the extension's field.
+    #[test]
+    fn a_view_composed_before_an_entry_change_is_not_stored() {
+        let index = Arc::new(SymbolIndex::new());
+        let mut table = make_entry(ObjectKind::Table, 18, "Customer");
+        table.fields.push(crate::model::FieldSymbol {
+            id: 1,
+            name: "No.".into(),
+            type_name: String::new(),
+            properties: Vec::new(),
+        });
+        index.add_entries(&[table]);
+
+        let composed = Arc::new(std::sync::Barrier::new(2));
+        let changed = Arc::new(std::sync::Barrier::new(2));
+        let reader = {
+            let index = Arc::clone(&index);
+            let composed = Arc::clone(&composed);
+            let changed = Arc::clone(&changed);
+            std::thread::spawn(move || {
+                AFTER_COMPOSE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        composed.wait();
+                        changed.wait();
+                    }));
+                });
+                index
+                    .get_composed_cached(ObjectKind::Table, "Customer")
+                    .unwrap()
+                    .all_fields
+                    .len()
+            })
+        };
+        composed.wait();
+        let mut extension = make_extension(
+            ObjectKind::TableExtension,
+            50100,
+            "Customer Ext",
+            "Customer",
+        );
+        extension.fields.push(crate::model::FieldSymbol {
+            id: 50100,
+            name: "Extra".into(),
+            type_name: String::new(),
+            properties: Vec::new(),
+        });
+        index.add_entries(&[extension]);
+        changed.wait();
+        assert_eq!(
+            reader.join().unwrap(),
+            1,
+            "the reader composed before the add"
+        );
+
+        let fields: Vec<String> = index
+            .get_composed_cached(ObjectKind::Table, "Customer")
+            .unwrap()
+            .all_fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        assert!(fields.contains(&"Extra".to_string()), "{fields:?}");
+    }
 
     #[test]
     fn poisoned_derived_caches_are_discarded_and_rebuilt_from_symbol_indexes() {
@@ -300,6 +487,119 @@ mod tests {
         }
     }
 
+    /// Two packages named `Base Application` hold a table `Thing` with the
+    /// same id. Only the second `.app` embeds its source. Each entry reports
+    /// the source of its own package, where a display name lookup gave both
+    /// entries the first package's answer.
+    #[test]
+    fn source_availability_follows_each_entrys_package() {
+        use std::io::Write;
+        let app_bytes = |source: Option<&str>| {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"NAVX");
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&40u32.to_le_bytes());
+            data.extend_from_slice(&[0u8; 28]);
+            let mut zip_buf = Vec::new();
+            {
+                let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+                let opts = zip::write::SimpleFileOptions::default();
+                zip.start_file("NavxManifest.xml", opts).unwrap();
+                zip.write_all(b"<Package />").unwrap();
+                if let Some(source) = source {
+                    zip.start_file("src/Thing.Table.al", opts).unwrap();
+                    zip.write_all(source.as_bytes()).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            data.extend_from_slice(&zip_buf);
+            data
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let without_source = root.join("a.app");
+        let with_source = root.join("b.app");
+        std::fs::write(&without_source, app_bytes(None)).unwrap();
+        std::fs::write(&with_source, app_bytes(Some("table 50100 Thing\n{\n}\n"))).unwrap();
+        crate::source_index::get_or_build(&without_source).unwrap();
+        crate::source_index::get_or_build(&with_source).unwrap();
+
+        let index = SymbolIndex::new();
+        let package = |app_id: &str| crate::model::SymbolPackage {
+            app_id: app_id.to_string(),
+            name: "Base Application".to_string(),
+            publisher: "Microsoft".to_string(),
+            version: "1.0.0.0".to_string(),
+            objects: vec![SymbolEntry {
+                package: "Base Application".to_string(),
+                ..make_entry(ObjectKind::Table, 50100, "Thing")
+            }],
+            object_count: 1,
+        };
+        // The identity key of the first package sorts first, so the name
+        // lookup picks the package without source.
+        index.index_loaded_package(
+            package("11111111-1111-1111-1111-111111111111"),
+            Some(&without_source),
+            false,
+        );
+        index.index_loaded_package(
+            package("22222222-2222-2222-2222-222222222222"),
+            Some(&with_source),
+            false,
+        );
+
+        let mut found = index
+            .get_by_name("Thing")
+            .iter()
+            .map(|entry| {
+                (
+                    index.app_path_for_entry(entry).unwrap(),
+                    index.source_availability(entry),
+                )
+            })
+            .collect::<Vec<_>>();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            found,
+            vec![
+                (without_source, SourceAvailability::MetadataOnly),
+                (with_source, SourceAvailability::EmbeddedSource),
+            ]
+        );
+        let summary = index.package_source_availability("Base Application");
+        assert_eq!(summary.embedded_source, 1);
+        assert_eq!(summary.metadata_only, 1);
+    }
+
+    /// `package_key_of` answers from the address map for an indexed entry,
+    /// and not for a removed entry or one the index never held.
+    #[test]
+    fn package_key_of_follows_add_and_remove() {
+        let index = SymbolIndex::new();
+        index.add_entries_owned_with_key(
+            vec![make_entry(ObjectKind::Table, 1, "Kept")],
+            Some("id:aaaa".to_string()),
+        );
+        index.add_entries_owned_with_key(
+            vec![SymbolEntry {
+                package: "Gone".to_string(),
+                ..make_entry(ObjectKind::Table, 2, "Dropped")
+            }],
+            Some("id:bbbb".to_string()),
+        );
+        let kept = index.get_by_name("Kept").remove(0);
+        let dropped = index.get_by_name("Dropped").remove(0);
+        assert_eq!(index.package_key_of(&kept).as_deref(), Some("id:aaaa"));
+        assert_eq!(index.package_key_of(&dropped).as_deref(), Some("id:bbbb"));
+
+        index.remove_package_entries("Gone");
+        assert_eq!(index.package_key_of(&dropped), None);
+        assert_eq!(index.package_key_of(&kept).as_deref(), Some("id:aaaa"));
+        let copy = (*kept).clone();
+        assert_eq!(index.package_key_of(&copy), None);
+    }
+
     #[test]
     fn adding_extension_invalidates_cached_composition() {
         let index = SymbolIndex::new();
@@ -321,5 +621,52 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&before, &after));
         assert_eq!(after.extensions.len(), 1);
+    }
+
+    #[test]
+    fn per_package_composed_views_drop_with_their_name() {
+        let index = SymbolIndex::new();
+        let package = |app_id: &str| crate::model::SymbolPackage {
+            app_id: app_id.to_string(),
+            name: "Base Application".to_string(),
+            publisher: "Microsoft".to_string(),
+            version: "1.0.0.0".to_string(),
+            objects: vec![SymbolEntry {
+                package: "Base Application".to_string(),
+                ..make_entry(ObjectKind::Table, 1, "Setup")
+            }],
+            object_count: 1,
+        };
+        let first = std::path::PathBuf::from("/packages/first.app");
+        let second = std::path::PathBuf::from("/packages/second.app");
+        index.index_loaded_package(
+            package("11111111-1111-1111-1111-111111111111"),
+            Some(&first),
+            false,
+        );
+        index.index_loaded_package(
+            package("22222222-2222-2222-2222-222222222222"),
+            Some(&second),
+            false,
+        );
+
+        for entry in index.get_by_name("Setup") {
+            assert!(index.get_composed_for_entry(&entry).is_some());
+        }
+        assert_eq!(index.composed_cache.len(), 2);
+
+        index.invalidate_composed("SETUP");
+        assert!(index.is_composed_cache_empty());
+
+        for entry in index.get_by_name("Setup") {
+            assert!(index.get_composed_for_entry(&entry).is_some());
+        }
+        index.add_entries(&[make_extension(
+            ObjectKind::TableExtension,
+            50_100,
+            "Setup Ext",
+            "Setup",
+        )]);
+        assert!(index.is_composed_cache_empty());
     }
 }

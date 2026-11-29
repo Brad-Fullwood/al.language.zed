@@ -14,6 +14,9 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/Brad-Fullwood/al.language.zed"
+# The release whose archive the manual install text names: the version this
+# plugin ships with. scripts/check-release-hygiene.sh ties it to extension.toml.
+AL_RELEASE_TAG="v0.5.0"
 
 log() {
 	printf '%s\n' "$*" >&2
@@ -56,8 +59,21 @@ if [ -n "${AL_BIN_DIR-}" ] && has_pair "$AL_BIN_DIR"; then
 	bin_dir="$AL_BIN_DIR"
 fi
 
-# 2. A target/ directory in an enclosing checkout of this repository, for
-#    someone developing the toolchain and the plugin together.
+# 2. CARGO_TARGET_DIR. The Makefile builds into it when it is set, so it is
+#    checked before the checkout walk.
+if [ -z "$bin_dir" ] && [ -n "${CARGO_TARGET_DIR-}" ]; then
+	for profile in editor release debug; do
+		if has_pair "$CARGO_TARGET_DIR/$profile"; then
+			bin_dir="$CARGO_TARGET_DIR/$profile"
+			break
+		fi
+	done
+fi
+
+# 3. A target/ directory in an enclosing checkout of this repository, for
+#    someone developing the toolchain and the plugin together. `make install`
+#    builds the editor profile, so it is tried first. That makes the newest
+#    contributor build win.
 if [ -z "$bin_dir" ]; then
 	# Absolute before the loop. A relative CLAUDE_PLUGIN_ROOT such as
 	# `plugins/al-bc` walked down to "." and stayed there, because `dirname .`
@@ -66,7 +82,7 @@ if [ -z "$bin_dir" ]; then
 	search="${CLAUDE_PLUGIN_ROOT:-$(dirname -- "$0")/..}"
 	search="$(CDPATH='' cd -- "$search" 2>/dev/null && pwd)" || search=""
 	while [ -n "$search" ] && [ "$search" != "/" ]; do
-		for profile in release debug; do
+		for profile in editor release debug; do
 			if has_pair "$search/target/$profile"; then
 				bin_dir="$search/target/$profile"
 				break
@@ -77,7 +93,7 @@ if [ -z "$bin_dir" ]; then
 	done
 fi
 
-# 3. PATH.
+# 4. PATH.
 if [ -z "$bin_dir" ]; then
 	on_path="$(command -v al-explorer 2>/dev/null || true)"
 	if [ -n "$on_path" ]; then
@@ -88,7 +104,7 @@ if [ -z "$bin_dir" ]; then
 	fi
 fi
 
-# 4. A release archive unpacked into the plugin's data directory, which
+# 5. A release archive unpacked into the plugin's data directory, which
 #    survives plugin updates. With CLAUDE_PLUGIN_DATA unset it is the default
 #    directory that the refusal below names.
 data_bin="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/al-bc}/bin"
@@ -113,18 +129,52 @@ if [ -z "$bin_dir" ]; then
 	log "     make install"
 	log "   It copies both binaries and bridge/ into ~/.local/bin, which this script finds on PATH."
 	log ""
-	log "2. Download a release archive. It carries al-lsp, al-explorer and the"
-	log "   semantic bridge together:"
-	log "     $REPO_URL/releases/latest/download/al-linux-x86_64.tar.gz"
-	log "   Other assets: al-linux-aarch64.tar.gz, al-macos-x86_64.tar.gz,"
-	log "   al-macos-aarch64.tar.gz, al-windows-x86_64.zip."
-	log "     mkdir -p \"$data_bin\""
-	log "     tar -xzf al-linux-x86_64.tar.gz -C \"$data_bin\""
+	# The asset names match the artifact_name values in .github/workflows/release.yml.
+	asset=""
+	sum_cmd="sha256sum"
+	case "$(uname -s)-$(uname -m)" in
+	Linux-x86_64 | Linux-amd64) asset="al-linux-x86_64.tar.gz" ;;
+	Linux-aarch64 | Linux-arm64) asset="al-linux-aarch64.tar.gz" ;;
+	Darwin-x86_64) asset="al-macos-x86_64.tar.gz" sum_cmd="shasum -a 256" ;;
+	Darwin-arm64 | Darwin-aarch64) asset="al-macos-aarch64.tar.gz" sum_cmd="shasum -a 256" ;;
+	MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) asset="al-windows-x86_64.zip" ;;
+	esac
+	release_url="$REPO_URL/releases/download/$AL_RELEASE_TAG"
+	log "2. Download the $AL_RELEASE_TAG release archive. It carries al-lsp, al-explorer and the"
+	log "   semantic bridge together. Check it against the release's checksums.txt before"
+	log "   you extract it:"
+	if [ -n "$asset" ]; then
+		log "     curl -fLO $release_url/$asset"
+		log "     curl -fLO $release_url/checksums.txt"
+		log "     $sum_cmd -c checksums.txt --ignore-missing"
+		log "     mkdir -p \"$data_bin\""
+		case "$asset" in
+		*.zip)
+			# PowerShell reads an MSYS path such as /c/Users/me as C:\c\Users\me,
+			# so it gets the Windows form of the folder.
+			win_bin="$data_bin"
+			if command -v cygpath >/dev/null 2>&1; then
+				win_bin=$(cygpath -w "$data_bin")
+			fi
+			log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$win_bin'\""
+			;;
+		*) log "     tar -xzf $asset -C \"$data_bin\"" ;;
+		esac
+	else
+		log "   No archive is published for this platform ($(uname -s) $(uname -m))."
+	fi
+	log "   Assets of $release_url/: al-linux-x86_64.tar.gz,"
+	log "   al-linux-aarch64.tar.gz, al-macos-x86_64.tar.gz, al-macos-aarch64.tar.gz,"
+	log "   al-windows-x86_64.zip. README, Release Process, also shows gh attestation verify."
 	log ""
 	log "3. Point AL_BIN_DIR at a directory that already holds both:"
 	log "     export AL_BIN_DIR=/path/to/dir"
 	log ""
-	log "Searched: \$AL_BIN_DIR, target/release and target/debug above the plugin"
+	searched_cargo=""
+	if [ -n "${CARGO_TARGET_DIR-}" ]; then
+		searched_cargo="$CARGO_TARGET_DIR (editor, release, debug), "
+	fi
+	log "Searched: \$AL_BIN_DIR, ${searched_cargo}target/editor, target/release and target/debug above the plugin"
 	log "directory, PATH, and \"$data_bin\"."
 	exit 127
 fi

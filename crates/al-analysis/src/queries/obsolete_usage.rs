@@ -37,43 +37,101 @@ struct DefinitionSummary {
 pub fn obsolete_usages(
     workspace: &Workspace,
 ) -> Result<Vec<ObsoleteUsageFinding>, super::WorkspaceQueryError> {
-    let sources = crate::workspace_sources::snapshot(workspace)?;
-    let mut definitions: HashMap<String, DefinitionSummary> = HashMap::new();
+    obsolete_usages_in(workspace, None)
+}
 
-    for source in &sources {
-        for symbol in al_syntax::extract_document_symbols(&source.tree, &source.text) {
-            for procedure in symbol.children.into_iter().flatten().filter(|child| {
-                matches!(
-                    child.kind,
-                    al_syntax::types::SyntaxSymbolKind::Function
-                        | al_syntax::types::SyntaxSymbolKind::Event
-                )
-            }) {
-                definitions
-                    .entry(procedure.name.unquote_identifier().to_ascii_lowercase())
-                    .or_default()
-                    .total += 1;
-            }
-        }
+/// [`obsolete_usages`] whose call sites come only from `only`, when given.
+/// The definitions still come from every source and package, so a finding in
+/// `only` is the same as in the whole-project run.
+pub fn obsolete_usages_in(
+    workspace: &Workspace,
+    only: Option<&std::path::Path>,
+) -> Result<Vec<ObsoleteUsageFinding>, super::WorkspaceQueryError> {
+    let mut facts = super::native_facts::facts(workspace);
+    if let Some(error) = facts.error.take() {
+        return Err(error.into());
+    }
+    let key = (facts.obsolete_version, facts.symbols_generation);
+    let names = super::native_facts::memo(workspace, "obsolete names", key, true, || {
+        obsolete_names(workspace, &facts)
+    });
+    let (unambiguously_obsolete, partly_obsolete) = (&names.0, &names.1);
+    if partly_obsolete.is_empty() {
+        return Ok(Vec::new());
     }
 
-    // The snapshot above is the one the timeline needs, and none of the caller
-    // counts it would compute are read below.
-    let timeline = super::obsolescence::timeline_from_sources(
-        workspace,
-        &sources,
-        super::obsolescence::CallerCounts::Skip,
-    );
-    for obsolete in timeline
+    let sources = facts
+        .files
         .iter()
-        .filter(|entry| entry.kind == "procedure" && entry.file.is_some())
-    {
-        let summary = definitions
-            .entry(obsolete.symbol.to_ascii_lowercase())
-            .or_default();
-        summary.obsolete += 1;
-        summary.reason = summary.reason.take().or_else(|| obsolete.reason.clone());
-        summary.tag = summary.tag.take().or_else(|| obsolete.tag.clone());
+        .filter(|(path, file)| file.objects.is_some() && only.is_none_or(|only| *path == only));
+    let mut findings = Vec::new();
+    for (path, file) in sources {
+        let (text, tree) = (file.text(), file.tree());
+        let resolver = al_syntax::TypeResolver::new(tree, text);
+        for (name, range) in al_syntax::collect_call_sites(tree, text) {
+            if !partly_obsolete.contains(&name) {
+                continue;
+            }
+            let bound = bound_call(workspace, &resolver, tree, text, &range, &name);
+            let summary = match &bound {
+                Some(Binding::Obsolete(summary)) => summary,
+                Some(Binding::Active) => continue,
+                None => match unambiguously_obsolete.get(&name) {
+                    Some(summary) => summary,
+                    None => continue,
+                },
+            };
+            let mut detail = String::new();
+            if let Some(reason) = summary.reason.as_deref().filter(|value| !value.is_empty()) {
+                // Microsoft's reasons usually end in a full stop already.
+                detail.push_str(&format!(" Reason: {}.", reason.trim_end_matches('.')));
+            }
+            if let Some(tag) = summary.tag.as_deref().filter(|value| !value.is_empty()) {
+                detail.push_str(&format!(" Obsolete tag: {tag}."));
+            }
+            findings.push(ObsoleteUsageFinding {
+                file: path.clone(),
+                range: al_syntax::ts_range_to_syntax(&range, text.as_bytes()).into(),
+                message: format!(
+                    "Call to obsolete procedure `{}`.{}",
+                    &text[range.start_byte..range.end_byte],
+                    detail
+                ),
+            });
+        }
+    }
+    findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then(a.range.start.line.cmp(&b.range.start.line))
+            .then(a.range.start.character.cmp(&b.range.start.character))
+    });
+    Ok(findings)
+}
+
+/// The names whose every definition is obsolete, with what the definitions
+/// say, and the names with at least one obsolete definition. Definitions come
+/// from every validated source file and every symbol entry.
+type ObsoleteNames = (
+    HashMap<String, DefinitionSummary>,
+    std::collections::HashSet<String>,
+);
+
+fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> ObsoleteNames {
+    let mut definitions: HashMap<String, DefinitionSummary> = HashMap::new();
+    let valid = || facts.files.values().filter(|file| file.objects.is_some());
+    for file in valid() {
+        for name in &file.procedure_names {
+            definitions.entry(name.clone()).or_default().total += 1;
+        }
+    }
+    for file in valid() {
+        for (name, reason, tag) in &file.obsolete_procedures {
+            let summary = definitions.entry(name.clone()).or_default();
+            summary.obsolete += 1;
+            summary.reason = summary.reason.take().or_else(|| reason.clone());
+            summary.tag = summary.tag.take().or_else(|| tag.clone());
+        }
     }
 
     for object in workspace.symbols.all_entries() {
@@ -111,64 +169,28 @@ pub fn obsolete_usages(
         .filter(|(_, summary)| summary.total > 0 && summary.obsolete == summary.total)
         .map(|(name, summary)| (name.clone(), summary.clone()))
         .collect();
-    let partly_obsolete: std::collections::HashSet<_> = definitions
+    let partly_obsolete = definitions
         .into_iter()
         .filter(|(_, summary)| summary.obsolete > 0)
         .map(|(name, _)| name)
         .collect();
-    if partly_obsolete.is_empty() {
-        return Ok(Vec::new());
-    }
+    (unambiguously_obsolete, partly_obsolete)
+}
 
-    let mut findings = Vec::new();
-    for source in sources {
-        let resolver = al_syntax::TypeResolver::new(&source.tree, &source.text);
-        for (name, range) in al_syntax::collect_call_sites(&source.tree, &source.text) {
-            if !partly_obsolete.contains(&name) {
-                continue;
-            }
-            let bound = bound_call(
-                workspace,
-                &resolver,
-                &source.tree,
-                &source.text,
-                &range,
-                &name,
-            );
-            let summary = match &bound {
-                Some(Binding::Obsolete(summary)) => summary,
-                Some(Binding::Active) => continue,
-                None => match unambiguously_obsolete.get(&name) {
-                    Some(summary) => summary,
-                    None => continue,
-                },
-            };
-            let mut detail = String::new();
-            if let Some(reason) = summary.reason.as_deref().filter(|value| !value.is_empty()) {
-                // Microsoft's reasons usually end in a full stop already.
-                detail.push_str(&format!(" Reason: {}.", reason.trim_end_matches('.')));
-            }
-            if let Some(tag) = summary.tag.as_deref().filter(|value| !value.is_empty()) {
-                detail.push_str(&format!(" Obsolete tag: {tag}."));
-            }
-            findings.push(ObsoleteUsageFinding {
-                file: source.path.clone(),
-                range: al_syntax::ts_range_to_syntax(&range, source.text.as_bytes()).into(),
-                message: format!(
-                    "Call to obsolete procedure `{}`.{}",
-                    &source.text[range.start_byte..range.end_byte],
-                    detail
-                ),
-            });
-        }
-    }
-    findings.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then(a.range.start.line.cmp(&b.range.start.line))
-            .then(a.range.start.character.cmp(&b.range.start.character))
-    });
-    Ok(findings)
+/// The lowercase names of the procedures and events one file declares.
+pub(crate) fn declared_procedure_names(tree: &tree_sitter::Tree, text: &str) -> Vec<String> {
+    al_syntax::extract_document_symbols(tree, text)
+        .into_iter()
+        .flat_map(|symbol| symbol.children.into_iter().flatten())
+        .filter(|child| {
+            matches!(
+                child.kind,
+                al_syntax::types::SyntaxSymbolKind::Function
+                    | al_syntax::types::SyntaxSymbolKind::Event
+            )
+        })
+        .map(|procedure| procedure.name.unquote_identifier().to_ascii_lowercase())
+        .collect()
 }
 
 /// What a call bound to its receiver's object resolves to.

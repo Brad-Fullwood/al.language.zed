@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use al_bc::snapshot::archive::{ObjectType, SnapshotArchive};
 
+use crate::dap::native_dap::ResolvedSource;
+
 /// Maps a BC object type number and id to the virtual source file of a
 /// dependency package that ships source. `None` when no package has the
 /// object, the package has no source, or only a generated outline exists.
@@ -26,6 +28,10 @@ pub type PackageSourceResolver = Arc<dyn Fn(i32, i32) -> Option<PathBuf> + Send 
 /// The chosen file per object and the Output texts to send at launch.
 pub(super) struct FrameSources {
     pub files: HashMap<(ObjectType, i32), PathBuf>,
+    /// The line shift of each object whose file is a workspace file that
+    /// declares several objects. The zip and package sources hold one
+    /// object each, so their recorded lines are file lines.
+    pub shifts: HashMap<(ObjectType, i32), i64>,
     pub notices: Vec<String>,
 }
 
@@ -41,11 +47,29 @@ fn objects(archive: &SnapshotArchive) -> Vec<(ObjectType, i32)> {
     all
 }
 
-/// Line endings, a leading BOM and trailing blank space do not make two
-/// sources different.
-fn same_text(a: &str, b: &str) -> bool {
+/// Whether the zip's source of an object is the text of the object's unit in
+/// the workspace file. The zip holds the object's own compilation unit: the
+/// file's header rows, then the object with its leading trivia. The unit in
+/// `file` is rows `0..header_rows`, then the rows from `header_rows - shift`
+/// on. Only as many rows as the zip has are compared: the objects after this
+/// one in the file are not in the zip, and rows after the last one compared
+/// do not move the lines of the rows before them. Line endings, a leading BOM
+/// and trailing blank space do not make two sources different.
+fn same_text(ran: &str, file: &str, header_rows: usize, shift: i64) -> bool {
     let norm = |s: &str| s.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    norm(a).trim_end() == norm(b).trim_end()
+    let ran = norm(ran);
+    let file = norm(file);
+    let rows: Vec<&str> = file.trim_end().lines().collect();
+    let body_start = i64::try_from(header_rows)
+        .ok()
+        .and_then(|h| usize::try_from(h.saturating_sub(shift)).ok())
+        .unwrap_or(0)
+        .max(header_rows);
+    let mut unit = rows
+        .iter()
+        .take(header_rows)
+        .chain(rows.iter().skip(body_start));
+    ran.trim_end().lines().all(|r| unit.next() == Some(&r))
 }
 
 /// Pick the file for every object of the archive.
@@ -55,24 +79,33 @@ fn same_text(a: &str, b: &str) -> bool {
 pub(super) fn choose(
     archive: &SnapshotArchive,
     extracted: &HashMap<(ObjectType, i32), PathBuf>,
-    workspace: &dyn Fn(i32, i32) -> Option<PathBuf>,
+    workspace: &dyn Fn(i32, i32) -> Option<ResolvedSource>,
     package: &dyn Fn(i32, i32) -> Option<PathBuf>,
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> FrameSources {
     let mut files = HashMap::new();
+    let mut shifts = HashMap::new();
     let mut notices = Vec::new();
     for (t, n) in objects(archive) {
         let key = (t, n);
         let kind = i32::from(t.as_i8());
-        if let Some(path) = workspace(kind, n) {
+        if let Some(ResolvedSource {
+            path,
+            line_shift,
+            header_rows,
+        }) = workspace(kind, n)
+        {
             if let (Some(ran), Some(now)) = (archive.source(t, n), read(&path)) {
-                if !same_text(ran, &now) {
+                if !same_text(ran, &now, header_rows, line_shift) {
                     notices.push(format!(
                         "The workspace file {} differs from the code that ran for {} {n}, so line numbers can be off.\n",
                         path.display(),
                         t.name()
                     ));
                 }
+            }
+            if line_shift != 0 {
+                shifts.insert(key, line_shift);
             }
             files.insert(key, path);
         } else if let Some(path) = extracted.get(&key) {
@@ -83,5 +116,9 @@ pub(super) fn choose(
             notices.push(format!("No source is available for {} {n}.\n", t.name()));
         }
     }
-    FrameSources { files, notices }
+    FrameSources {
+        files,
+        shifts,
+        notices,
+    }
 }

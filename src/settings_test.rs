@@ -146,6 +146,7 @@ fn resolve_server_args_honors_use_official_lsp_in_all_shapes() {
         serde_json::json!({"useOfficialLsp": true}),
         serde_json::json!({"al.useOfficialLsp": true}),
         serde_json::json!({"al": {"useOfficialLsp": true}}),
+        serde_json::json!({"al": {"al.useOfficialLsp": true}}),
     ] {
         assert_eq!(
             crate::settings::resolve_server_args(Some(&shape)),
@@ -233,6 +234,7 @@ fn resolve_dap_backend_flag_honors_use_official_dap_in_all_shapes() {
         serde_json::json!({"useOfficialDap": true}),
         serde_json::json!({"al.useOfficialDap": true}),
         serde_json::json!({"al": {"useOfficialDap": true}}),
+        serde_json::json!({"al": {"al.useOfficialDap": true}}),
     ] {
         assert_eq!(
             crate::settings::resolve_dap_backend_flag(Some(&shape)),
@@ -254,6 +256,7 @@ fn resolve_dotnet_path_honors_all_settings_shapes() {
         serde_json::json!({"dotnetPath": "/opt/dotnet"}),
         serde_json::json!({"al.dotnetPath": "/opt/dotnet"}),
         serde_json::json!({"al": {"dotnetPath": "/opt/dotnet"}}),
+        serde_json::json!({"al": {"al.dotnetPath": "/opt/dotnet"}}),
     ] {
         assert_eq!(
             crate::settings::resolve_dotnet_path(Some(&shape)).as_deref(),
@@ -273,6 +276,86 @@ fn resolve_dotnet_path_honors_all_settings_shapes() {
         }))),
         None
     );
+}
+
+#[test]
+fn child_dotnet_path_drops_a_relative_path() {
+    let settings = serde_json::json!({"al.dotnetPath": ".dotnet/dotnet"});
+    assert_eq!(
+        crate::settings::child_dotnet_path(Some(&settings), "/work/app"),
+        None
+    );
+}
+
+#[test]
+fn child_dotnet_path_drops_a_path_under_the_worktree() {
+    let settings = serde_json::json!({"dotnetPath": "/work/app/.dotnet/dotnet"});
+    assert_eq!(
+        crate::settings::child_dotnet_path(Some(&settings), "/work/app"),
+        None
+    );
+}
+
+#[test]
+fn child_dotnet_path_keeps_a_path_outside_the_worktree() {
+    let settings = serde_json::json!({"al": {"dotnetPath": "/usr/share/dotnet/dotnet"}});
+    assert_eq!(
+        crate::settings::child_dotnet_path(Some(&settings), "/work/app"),
+        Some("/usr/share/dotnet/dotnet".to_string())
+    );
+}
+
+#[test]
+fn child_env_drops_a_dotnet_path_inside_the_worktree() {
+    let settings = serde_json::json!({"al": {"dotnetPath": "/work/app/tools/dotnet"}});
+    assert_eq!(
+        crate::settings::child_env(Some(&settings), "/work/app"),
+        Vec::<(String, String)>::new()
+    );
+}
+
+#[test]
+fn child_env_passes_a_dotnet_path_outside_the_worktree() {
+    let settings = serde_json::json!({"al": {"dotnetPath": "/usr/share/dotnet/dotnet"}});
+    assert_eq!(
+        crate::settings::child_env(Some(&settings), "/work/app"),
+        vec![(
+            "AL_DOTNET_PATH".to_string(),
+            "/usr/share/dotnet/dotnet".to_string()
+        )]
+    );
+}
+
+#[test]
+fn child_env_without_a_setting_is_empty() {
+    assert_eq!(
+        crate::settings::child_env(None, "/work/app"),
+        Vec::<(String, String)>::new()
+    );
+}
+
+/// A guard on the source text: the two routes take the env from `child_env`,
+/// whose behaviour the `child_env_*` tests check, and build no `AL_DOTNET_PATH`
+/// pair of their own.
+#[test]
+fn spawn_routes_build_the_dotnet_env_through_settings() {
+    for (route, source) in [
+        ("lib.rs", include_str!("lib.rs")),
+        ("dap.rs", include_str!("dap.rs")),
+    ] {
+        assert!(
+            source.contains("child_env("),
+            "{route} does not call child_env"
+        );
+        assert!(
+            !source.contains("\"AL_DOTNET_PATH\""),
+            "{route} builds an AL_DOTNET_PATH pair of its own"
+        );
+        assert!(
+            !source.contains("is_worktree_resident_program("),
+            "{route} still filters dotnetPath inline"
+        );
+    }
 }
 
 /// What the helper answers about `dotnetPath`, which is the only setting it

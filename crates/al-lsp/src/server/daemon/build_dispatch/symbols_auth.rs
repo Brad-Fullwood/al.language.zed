@@ -105,10 +105,26 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
             };
             let mut statuses = Vec::new();
             for tenant in &selected {
-                // Keyring-aware: cached_token_expiry checks the OS keyring first,
-                // then the legacy file, so status is correct after a token has
-                // migrated off plaintext disk.
-                match al_symbols::oauth::cached_token_expiry(tenant) {
+                // Same settings as the login arm, so status reports a token only
+                // when the token flow would use it. A settings error means login
+                // refuses this tenant, so status reports it unauthenticated.
+                let settings = match workspace.project.try_read() {
+                    Ok(guard) => guard.as_ref().map_or_else(
+                        || Ok(al_symbols::oauth::AuthSettings::default()),
+                        |p| {
+                            al_symbols::oauth::AuthSettings::for_tenant(
+                                Some(&p.root),
+                                &p.server_configs,
+                                tenant,
+                            )
+                        },
+                    ),
+                    Err(_) => Ok(al_symbols::oauth::AuthSettings::default()),
+                };
+                let expiry = settings
+                    .ok()
+                    .and_then(|s| al_symbols::oauth::cached_token_expiry_for(tenant, &s));
+                match expiry {
                     Some(expires_at) => {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -147,16 +163,28 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         }
         "clear" => {
             let tenants = get_project_tenants(workspace);
-            let tenant_filter = params.get("tenant").and_then(|v| v.as_str());
+            let tenant_filter = params
+                .get("tenant")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
             let mut cleared = 0;
+            let mut matched = false;
             for tenant in &tenants {
                 if let Some(filter) = tenant_filter {
-                    if tenant != filter {
+                    if !tenant.eq_ignore_ascii_case(filter) {
                         continue;
                     }
                 }
+                matched = true;
                 // Clears both the OS keyring entry and any legacy plaintext file.
                 if al_symbols::oauth::invalidate_cached_token(tenant) {
+                    cleared += 1;
+                }
+            }
+            // A token for a tenant the project no longer lists can still be cleared.
+            if let (Some(filter), false) = (tenant_filter, matched) {
+                if al_symbols::oauth::invalidate_cached_token(filter) {
                     cleared += 1;
                 }
             }
@@ -822,43 +850,22 @@ pub(in crate::server::daemon) async fn dispatch_download_symbols(
         .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("error"))
         .count();
 
-    // refresh the workspace symbol indexes so the freshly-downloaded
-    // packages become visible to hover/completion/definition without
-    // requiring a daemon restart. Mirrors the LSP-side
-    // `download_symbols_command` reload sequence in
-    // `crate::server::workspace::download_symbols_command`.
-    let loaded = match refresh_workspace_after_download(workspace, &result) {
+    // Index the downloaded packages and record the package folders as loaded.
+    // See `publish_downloaded_packages`.
+    let loaded = match publish_downloaded_packages(workspace, &result).await {
         Ok(count) => count,
-        Err(error) => {
+        Err(message) => {
             return Response {
                 id,
                 result: None,
                 error: Some(RpcError {
                     code: error_codes::INTERNAL_ERROR,
-                    message: format!("Downloaded symbol package batch was not indexed: {error}"),
+                    message,
                 }),
                 ..Default::default()
             };
         }
     };
-    if success > 0 {
-        let config = workspace.config.read().await.clone();
-        if let Some(project) = workspace.project.write().await.as_mut() {
-            if let Err(error) = project.apply_symbol_settings(&config) {
-                return Response {
-                    id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: error_codes::INTERNAL_ERROR,
-                        message: format!(
-                            "Downloaded packages were indexed, but configured package folders could not be refreshed: {error}"
-                        ),
-                    }),
-                    ..Default::default()
-                };
-            }
-        }
-    }
 
     Response {
         id,
@@ -896,6 +903,45 @@ fn find_satisfied_package(
     }
     None
 }
+
+/// Loads the downloaded packages into the live index and re-lists the package
+/// folders. The `Err` text is the message the download response carries.
+///
+/// Afterwards the index matches the package folders. The next request skips
+/// the folder reload, so the batch is not loaded a second time.
+pub(in crate::server::daemon) async fn publish_downloaded_packages(
+    workspace: &Workspace,
+    result: &[serde_json::Value],
+) -> Result<usize, String> {
+    let success = result
+        .iter()
+        .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("ok"))
+        .count();
+    // Refresh the workspace symbol indexes so the freshly-downloaded packages
+    // become visible to hover/completion/definition without requiring a daemon
+    // restart. Mirrors the LSP-side `download_symbols_command` reload sequence
+    // in `crate::server::workspace::download_symbols_command`.
+    let loaded = refresh_workspace_after_download(workspace, result)
+        .map_err(|error| format!("Downloaded symbol package batch was not indexed: {error}"))?;
+    if success == 0 {
+        return Ok(loaded);
+    }
+    let config = workspace.config.read().await.clone();
+    if let Some(project) = workspace.project.write().await.as_mut() {
+        if let Err(error) = project.apply_symbol_settings(&config) {
+            return Err(format!(
+                "Downloaded packages were indexed, but configured package folders could not be refreshed: {error}"
+            ));
+        }
+    }
+    workspace.mark_package_generation_changed();
+    workspace.mark_generation_changed();
+    // A package copied in during the index step above is covered by this
+    // stamp but not indexed. It loads when the folders next change.
+    al_workspace::record_package_folders_stamp(workspace).await;
+    Ok(loaded)
+}
+
 fn refresh_workspace_after_download(
     workspace: &Workspace,
     result: &[serde_json::Value],
@@ -1298,6 +1344,48 @@ mod tests {
         assert_eq!(tenants[0]["tenant"], other);
         assert_eq!(tenants[0]["authenticated"], false);
         assert_eq!(tenants[0]["configured"], false);
+    }
+
+    #[tokio::test]
+    async fn clear_matches_tenant_case_insensitively() {
+        // A tenant no real account uses, so the keyring has no entry for it.
+        const TENANT: &str = "a3a3a3a3-0000-4000-8000-00000000c1ea";
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace_with_tenant(tmp.path(), TENANT).await;
+        let file = al_symbols::oauth::token_cache_path(TENANT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+
+        let typed = format!(" {} ", TENANT.to_ascii_uppercase());
+        let resp = dispatch_authenticate(
+            &ws,
+            1,
+            &serde_json::json!({ "cmd": "clear", "tenant": typed }),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result.expect("result")["cleared"], 1);
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn clear_removes_a_token_for_a_tenant_the_project_does_not_list() {
+        const LISTED: &str = "a3a3a3a3-0000-4000-8000-00000000c1eb";
+        const UNLISTED: &str = "a3a3a3a3-0000-4000-8000-00000000c1ec";
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace_with_tenant(tmp.path(), LISTED).await;
+        let file = al_symbols::oauth::token_cache_path(UNLISTED);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+
+        let resp = dispatch_authenticate(
+            &ws,
+            1,
+            &serde_json::json!({ "cmd": "clear", "tenant": UNLISTED }),
+        )
+        .await;
+        assert_eq!(resp.result.expect("result")["cleared"], 1);
+        assert!(!file.exists());
     }
 
     #[tokio::test]

@@ -52,6 +52,14 @@ pub enum SnapError {
     NoObjectAtLine { file: String, line: u32 },
     #[error("cannot read {file}: {reason}")]
     Unreadable { file: String, reason: String },
+    #[error("no {kind} named \"{name}\" is in the workspace or its packages")]
+    NoObjectNamed { kind: String, name: String },
+    #[error("{count} objects are named \"{name}\": {candidates}. Use the object id")]
+    SeveralObjectsNamed {
+        name: String,
+        count: usize,
+        candidates: String,
+    },
 }
 
 /// A parsed snappoint spec, before any file is looked at.
@@ -60,6 +68,15 @@ pub enum SnapSpec {
     Object {
         object_type: i32,
         object_id: i32,
+        line1: u32,
+        condition: Option<String>,
+    },
+    /// The object form with a name in place of the id. `kind` is the word
+    /// the caller typed, for messages.
+    ObjectName {
+        object_type: i32,
+        kind: String,
+        name: String,
         line1: u32,
         condition: Option<String>,
     },
@@ -90,8 +107,11 @@ pub enum SnapSource {
 pub struct ResolvedSnappoint {
     pub object_type: i32,
     pub object_id: i32,
-    /// 0-based, as the server expects.
+    /// 0-based, as the server expects: the line inside the object's own
+    /// compilation unit, see [`al_dap::dap::bc_debug::object_line_shift`].
     pub line0: u16,
+    /// The 1-based line the caller named, for display.
+    pub line1: u32,
     pub condition: Option<String>,
     pub source: SnapSource,
 }
@@ -114,8 +134,11 @@ fn check_line(line: i64) -> Result<u32, SnapError> {
 }
 
 /// Parse `codeunit:22:176`, `codeunit 22:176`, `page:42:2570?cond`,
-/// `path/file.al:120` or `file.al:120?cond`. The condition is everything
-/// after the first `?`.
+/// `page:"Sales Order":2570`, `path/file.al:120` or `file.al:120?cond`. The
+/// condition is everything after the first `?`. In the object form the type
+/// is the word before the first colon or space and the line is the text after
+/// the last colon. An all digit middle is the id, any other text is the
+/// object's name, with surrounding double quotes removed.
 pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
     let input = input.trim();
     if input.is_empty() {
@@ -129,33 +152,59 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
         None => (input, None),
     };
 
-    // Object form: a bare word, then a numeric id, then `:line`. A word
-    // followed by a numeric id is not a file path.
     let kind_end = head
         .find(|c: char| c == ':' || c.is_whitespace())
         .unwrap_or(head.len());
     let (kind_word, rest) = head.split_at(kind_end);
     let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-    let mut parts = rest.splitn(2, ':');
-    let id_text = parts.next().unwrap_or("").trim();
-    let looks_like_object = !kind_word.is_empty()
-        && kind_word.chars().all(|c| c.is_ascii_alphabetic())
-        && !id_text.is_empty()
-        && id_text.chars().all(|c| c.is_ascii_digit());
-    if looks_like_object {
-        let object_type = object_type_for_kind(kind_word)?;
-        let object_id: i32 = id_text
-            .parse()
-            .map_err(|_| SnapError::BadObjectId(id_text.to_string()))?;
-        let line_text = parts
-            .next()
-            .ok_or_else(|| SnapError::MissingLine(head.to_string()))?;
-        return Ok(SnapSpec::Object {
-            object_type,
-            object_id,
-            line1: parse_line(line_text)?,
-            condition,
-        });
+    let is_digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    if !kind_word.is_empty() && kind_word.chars().all(|c| c.is_ascii_alphabetic()) {
+        match rest.rsplit_once(':') {
+            // A word followed by a numeric id is not a file path.
+            Some((middle, line_text)) if is_digits(middle.trim()) => {
+                let id_text = middle.trim();
+                let object_type = object_type_for_kind(kind_word)?;
+                let object_id: i32 = id_text
+                    .parse()
+                    .map_err(|_| SnapError::BadObjectId(id_text.to_string()))?;
+                return Ok(SnapSpec::Object {
+                    object_type,
+                    object_id,
+                    line1: parse_line(line_text)?,
+                    condition,
+                });
+            }
+            // A known kind and a name: the name form. A middle that reads as
+            // a file path stays a path.
+            Some((middle, line_text))
+                if !middle.trim().is_empty()
+                    && !looks_like_path(middle.trim())
+                    && !matches!(
+                        object_type_for_kind(kind_word),
+                        Err(SnapError::UnknownKind(_))
+                    ) =>
+            {
+                let object_type = object_type_for_kind(kind_word)?;
+                let name = middle.trim();
+                let name = name
+                    .strip_prefix('"')
+                    .and_then(|n| n.strip_suffix('"'))
+                    .unwrap_or(name)
+                    .to_string();
+                return Ok(SnapSpec::ObjectName {
+                    object_type,
+                    kind: kind_word.to_ascii_lowercase(),
+                    name,
+                    line1: parse_line(line_text)?,
+                    condition,
+                });
+            }
+            None if is_digits(rest.trim()) => {
+                object_type_for_kind(kind_word)?;
+                return Err(SnapError::MissingLine(head.to_string()));
+            }
+            _ => {}
+        }
     }
 
     let (path, line_text) = head
@@ -166,6 +215,45 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
         line1: parse_line(line_text)?,
         condition,
     })
+}
+
+/// A name that holds a folder separator or ends in `.al` is a file path.
+fn looks_like_path(text: &str) -> bool {
+    text.contains(['/', '\\']) || text.to_ascii_lowercase().ends_with(".al")
+}
+
+/// The object ids of `object_type` whose name is `name`, ignoring case: the
+/// workspace objects the file index holds and the package objects of
+/// `symbols`. Standard route: `SymbolIndex::get_by_name` and the index of
+/// workspace objects that the debugger's object lookup uses.
+fn objects_named(
+    file_index: &FileIndex,
+    symbols: &al_symbols::SymbolIndex,
+    object_type: i32,
+    name: &str,
+) -> Vec<i32> {
+    let mut ids: Vec<i32> = al_insight::calls::indexed_objects(file_index)
+        .into_iter()
+        .filter(|(_, info)| {
+            kind_to_object_type(&info.kind.to_ascii_lowercase()) == object_type
+                && info.name.eq_ignore_ascii_case(name)
+        })
+        .filter_map(|(_, info)| i32::try_from(info.id?).ok())
+        .collect();
+    ids.extend(
+        symbols
+            .get_by_name(name)
+            .iter()
+            .filter(|entry| {
+                !entry.synthetic
+                    && kind_to_object_type(&entry.kind.to_string().to_ascii_lowercase())
+                        == object_type
+            })
+            .map(|entry| entry.id),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn object_type_for_kind(word: &str) -> Result<i32, SnapError> {
@@ -180,13 +268,52 @@ fn object_type_for_kind(word: &str) -> Result<i32, SnapError> {
     }
 }
 
-/// Resolve a parsed spec. `file_index` holds the workspace files.
+/// Resolve a parsed spec. `file_index` holds the workspace files and
+/// `symbols` the package objects, for the name form. The object form's line
+/// is sent as given: it is the line inside the object's own compilation unit,
+/// the line `snapshot show` and the zip's source print for the object.
 pub fn resolve_snappoint(
     file_index: &FileIndex,
+    symbols: &al_symbols::SymbolIndex,
     project_root: &Path,
     spec: &SnapSpec,
 ) -> Result<ResolvedSnappoint, SnapError> {
     match spec {
+        SnapSpec::ObjectName {
+            object_type,
+            kind,
+            name,
+            line1,
+            condition,
+        } => {
+            let ids = objects_named(file_index, symbols, *object_type, name);
+            match ids.as_slice() {
+                [object_id] => resolve_snappoint(
+                    file_index,
+                    symbols,
+                    project_root,
+                    &SnapSpec::Object {
+                        object_type: *object_type,
+                        object_id: *object_id,
+                        line1: *line1,
+                        condition: condition.clone(),
+                    },
+                ),
+                [] => Err(SnapError::NoObjectNamed {
+                    kind: kind.clone(),
+                    name: name.clone(),
+                }),
+                many => Err(SnapError::SeveralObjectsNamed {
+                    name: name.clone(),
+                    count: many.len(),
+                    candidates: many
+                        .iter()
+                        .map(|id| format!("{kind} {id}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                }),
+            }
+        }
         SnapSpec::Object {
             object_type,
             object_id,
@@ -198,6 +325,7 @@ pub fn resolve_snappoint(
                 object_type: *object_type,
                 object_id: *object_id,
                 line0: (line1 - 1) as u16,
+                line1,
                 condition: condition.clone(),
                 source: SnapSource::ObjectId,
             })
@@ -225,7 +353,13 @@ pub fn resolve_file_line(
     condition: Option<String>,
 ) -> Result<ResolvedSnappoint, SnapError> {
     let line1 = check_line(line1)?;
-    let line0 = (line1 - 1) as u16;
+    // The server counts snappoint lines inside each object's own compilation
+    // unit, as it does for breakpoints. Microsoft's snapshot attach
+    // (SnapshotDebuggerAttachInitializeRequestHandler) moves the line through
+    // DocumentHelper's debugger line offset for a file with several objects.
+    let server_line0 = |object: &al_dap::dap::native_dap::ResolvedObject| {
+        u16::try_from((i64::from(line1) - 1 + object.line_shift).max(0)).unwrap_or(u16::MAX)
+    };
     let shown = path.display().to_string();
 
     let absolute = if path.is_absolute() {
@@ -264,7 +398,8 @@ pub fn resolve_file_line(
         return Ok(ResolvedSnappoint {
             object_type: object.object_type,
             object_id: object.object_id,
-            line0,
+            line0: server_line0(&object),
+            line1,
             condition,
             source: SnapSource::PackageSource {
                 file: canonical,
@@ -293,7 +428,8 @@ pub fn resolve_file_line(
     Ok(ResolvedSnappoint {
         object_type: object.object_type,
         object_id: object.object_id,
-        line0,
+        line0: server_line0(&object),
+        line1,
         condition,
         source: SnapSource::WorkspaceFile(canonical),
     })
@@ -503,11 +639,142 @@ mod tests {
         ));
     }
 
+    fn named(t: i32, kind: &str, name: &str, line1: u32) -> SnapSpec {
+        SnapSpec::ObjectName {
+            object_type: t,
+            kind: kind.into(),
+            name: name.into(),
+            line1,
+            condition: None,
+        }
+    }
+
+    #[test]
+    fn parses_the_name_form() {
+        assert_eq!(
+            parse_snap_spec("page:SalesOrder:2530"),
+            Ok(named(PAGE, "page", "SalesOrder", 2530))
+        );
+        assert_eq!(
+            parse_snap_spec("Page \"Sales Order\":2530"),
+            Ok(named(PAGE, "page", "Sales Order", 2530))
+        );
+        // The line is after the last colon, so a colon in a quoted name stays.
+        assert_eq!(
+            parse_snap_spec("codeunit:\"Post: Batch\":12?x = 1"),
+            Ok(SnapSpec::ObjectName {
+                object_type: CODEUNIT,
+                kind: "codeunit".into(),
+                name: "Post: Batch".into(),
+                line1: 12,
+                condition: Some("x = 1".into()),
+            })
+        );
+        // A middle that reads as a path, or an unknown word, is a file.
+        assert!(matches!(
+            parse_snap_spec("codeunit:src/Post.al:12"),
+            Ok(SnapSpec::File { .. })
+        ));
+        assert!(matches!(
+            parse_snap_spec("C:\\work\\Post.al:12"),
+            Ok(SnapSpec::File { .. })
+        ));
+        assert!(matches!(
+            parse_snap_spec("enum:Colour:2"),
+            Err(SnapError::NoCodeLines(_))
+        ));
+    }
+
+    /// A workspace index with `TWO_OBJECTS` and a package symbol index with
+    /// a codeunit named "Poster" under another id, and a page "Item Card".
+    fn name_indexes(dir: &Path) -> (FileIndex, al_symbols::SymbolIndex) {
+        let index = FileIndex::new();
+        index.add_file(dir.join("Posting.al"), TWO_OBJECTS.to_string());
+        let symbols = al_symbols::SymbolIndex::new();
+        symbols.add_entries(&[
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::model::ObjectKind::Page,
+                id: 30,
+                name: "Item Card".into(),
+                ..Default::default()
+            },
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::model::ObjectKind::Codeunit,
+                id: 80,
+                name: "Poster".into(),
+                ..Default::default()
+            },
+            al_symbols::model::SymbolEntry {
+                kind: al_symbols::model::ObjectKind::Enum,
+                id: -1,
+                name: "Item Card".into(),
+                synthetic: true,
+                ..Default::default()
+            },
+        ]);
+        (index, symbols)
+    }
+
+    #[test]
+    fn a_name_resolves_through_the_workspace_and_the_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, symbols) = name_indexes(dir.path());
+        let page = resolve_snappoint(
+            &index,
+            &symbols,
+            dir.path(),
+            &named(PAGE, "page", "item card", 7),
+        )
+        .unwrap();
+        assert_eq!(
+            (page.object_type, page.object_id, page.line0),
+            (PAGE, 30, 6)
+        );
+        let table = resolve_snappoint(
+            &index,
+            &symbols,
+            dir.path(),
+            &named(TABLE, "table", "Posting Buffer", 2),
+        )
+        .unwrap();
+        assert_eq!((table.object_type, table.object_id), (TABLE, 50200));
+    }
+
+    #[test]
+    fn a_name_with_no_match_or_two_matches_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, symbols) = name_indexes(dir.path());
+        let none = resolve_snappoint(
+            &index,
+            &symbols,
+            dir.path(),
+            &named(PAGE, "page", "Sales Order", 7),
+        );
+        assert_eq!(
+            none,
+            Err(SnapError::NoObjectNamed {
+                kind: "page".into(),
+                name: "Sales Order".into()
+            })
+        );
+        let two = resolve_snappoint(
+            &index,
+            &symbols,
+            dir.path(),
+            &named(CODEUNIT, "codeunit", "Poster", 7),
+        )
+        .unwrap_err();
+        let text = two.to_string();
+        assert!(text.contains("codeunit 80"), "{text}");
+        assert!(text.contains("codeunit 50100"), "{text}");
+    }
+
     #[test]
     fn object_spec_resolves_to_zero_based_line() {
         let index = FileIndex::new();
         let r = resolve_snappoint(
             &index,
+            &al_symbols::SymbolIndex::new(),
             Path::new("/nowhere"),
             &obj(PAGE, 42, 2570, Some("x")),
         )
@@ -533,14 +800,54 @@ mod tests {
             (r.object_type, r.object_id, r.line0)
         };
         assert_eq!(at(2), (TABLE, 50200, 1));
-        assert_eq!(at(5), (CODEUNIT, 50100, 4));
-        assert_eq!(at(8), (CODEUNIT, 50100, 7));
+        // The codeunit's unit starts on file row 3, after the table's `}`.
+        assert_eq!(at(5), (CODEUNIT, 50100, 1));
+        assert_eq!(at(8), (CODEUNIT, 50100, 4));
         // A relative path resolves against the project root.
         let r =
             resolve_file_line(&index, project.path(), Path::new("Posting.al"), 2, None).unwrap();
         assert!(matches!(r.source, SnapSource::WorkspaceFile(_)));
         assert_eq!(r.object_id, 50200);
         assert!(resolve_file_line(&index, project.path(), &file, 0, None).is_err());
+    }
+
+    /// The file of the server check: codeunit 74610 on lines 1-20, codeunit
+    /// 74611 from line 22. On the CDX Sandbox a snappoint sent as line 29 for
+    /// file line 30 hit line 30 of 74611's own source (file line 50), so the
+    /// server counts lines inside each object (round 6 A3 check D1, run 1).
+    #[test]
+    #[serial_test::serial]
+    fn second_object_snappoint_is_armed_at_its_own_line() {
+        let cache = tempfile::tempdir().unwrap();
+        let _guard = CacheGuard::set(cache.path());
+        let project = tempfile::tempdir().unwrap();
+        let mut text = String::from("codeunit 74610 \"First\"\n{\n    procedure First()\n    var\n        A: Integer;\n    begin\n");
+        for i in 0..12 {
+            text.push_str(&format!("        A := {i};\n"));
+        }
+        text.push_str("    end;\n}\n\ncodeunit 74611 \"Second\"\n{\n    procedure Fill()\n    var\n        X: Integer;\n    begin\n");
+        for i in 1..=30 {
+            text.push_str(&format!("        X := X + {i};\n"));
+        }
+        text.push_str("    end;\n}\n");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[19], "}");
+        assert_eq!(lines[21], "codeunit 74611 \"Second\"");
+        assert_eq!(lines[29], "        X := X + 3;");
+        let file = project.path().join("Snap.al");
+        std::fs::write(&file, &text).unwrap();
+        let index = FileIndex::new();
+        index.add_file(file.canonicalize().unwrap(), text.clone());
+
+        let r = resolve_file_line(&index, project.path(), &file, 30, None).unwrap();
+        assert_eq!(
+            (r.object_type, r.object_id, r.line0, r.line1),
+            (CODEUNIT, 74611, 9, 30)
+        );
+        let first = resolve_file_line(&index, project.path(), &file, 8, None).unwrap();
+        assert_eq!((first.object_id, first.line0), (74610, 7));
+        let capture = capture_snappoint(&index, project.path(), "Snap.al", 30).unwrap();
+        assert_eq!((capture.object_id, capture.line0), (74611, 9));
     }
 
     fn write_app(dir: &Path, name: &str, publisher: &str, version: &str) {

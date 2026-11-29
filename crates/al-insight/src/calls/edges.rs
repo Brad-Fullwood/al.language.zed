@@ -135,17 +135,17 @@ fn populate_call_edges_from_nodes(
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcedureCalls {
     /// The calls the body makes, in the order the walk finds them.
-    pub call_sites: Vec<CallSite>,
+    pub call_sites: Box<[CallSite]>,
     /// Lowercase variable or parameter name to table, for `Record` types.
-    pub record_vars: std::collections::BTreeMap<String, String>,
+    pub record_vars: SortedMap<CompactString, CompactString>,
     /// Lowercase variable or parameter name to object, for codeunit, page,
     /// report, xmlport, query and interface types.
-    pub object_vars: std::collections::BTreeMap<String, String>,
+    pub object_vars: SortedMap<CompactString, CompactString>,
     /// Lowercase variable or parameter name to the declared kind of its
     /// object, for the entries of `object_vars`. A codeunit variable
     /// `Sales` calls the codeunit `Sales`, not a page of the same name.
     #[serde(default)]
-    pub object_var_kinds: std::collections::BTreeMap<String, ObjectKind>,
+    pub object_var_kinds: SortedMap<CompactString, ObjectKind>,
 }
 
 impl ProcedureCalls {
@@ -157,10 +157,19 @@ impl ProcedureCalls {
             declared_object_kinds(body, source.as_bytes(), &mut object_var_kinds);
         }
         Self {
-            call_sites: head_call_sites(object_node, source),
-            record_vars: record_vars.into_iter().collect(),
-            object_vars: object_vars.into_iter().collect(),
-            object_var_kinds,
+            call_sites: head_call_sites(object_node, source).into_boxed_slice(),
+            record_vars: record_vars
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty.into()))
+                .collect(),
+            object_vars: object_vars
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty.into()))
+                .collect(),
+            object_var_kinds: object_var_kinds
+                .into_iter()
+                .map(|(name, kind)| (name.into(), kind))
+                .collect(),
         }
     }
 
@@ -185,10 +194,19 @@ impl ProcedureCalls {
         // the variable name happened to equal a real object name.
         object_vars.extend(procedure_object_var_types_in_node(proc_node, source));
         Self {
-            call_sites: call_sites_in_node(proc_node, source),
-            record_vars: record_vars.into_iter().collect(),
-            object_vars: object_vars.into_iter().collect(),
-            object_var_kinds,
+            call_sites: call_sites_in_node(proc_node, source).into_boxed_slice(),
+            record_vars: record_vars
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty.into()))
+                .collect(),
+            object_vars: object_vars
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty.into()))
+                .collect(),
+            object_var_kinds: object_var_kinds
+                .into_iter()
+                .map(|(name, kind)| (name.into(), kind))
+                .collect(),
         }
     }
 }
@@ -322,7 +340,7 @@ fn resolve_calls_from(
     for site in &calls.call_sites {
         match site {
             CallSite::BareCall { name } => {
-                let name_lower = name.to_lowercase();
+                let name_lower = name.as_str().to_lowercase();
                 let obj_lower = object_name.to_lowercase();
                 let callee_key =
                     NodeKey::Procedure(object_kind, obj_lower.clone(), name_lower.clone());
@@ -352,18 +370,25 @@ fn resolve_calls_from(
                 let targets =
                     self_targets(object, object_kind, object_name, symbols).or_else(|| {
                         var_types
-                            .get(&object.to_lowercase())
+                            .get(&object.as_str().to_lowercase())
                             .map(|table| record_targets(table, symbols))
                     });
                 if let Some(targets) = targets {
-                    let method_lower = method.to_lowercase();
+                    let method_lower = method.as_str().to_lowercase();
                     for (kind, name) in targets {
-                        let callee =
-                            NodeKey::Procedure(kind, name.to_lowercase(), method_lower.clone());
+                        let callee = NodeKey::Procedure(
+                            kind,
+                            name.as_str().to_lowercase(),
+                            method_lower.clone(),
+                        );
                         if let Some(callee_id) = CallGraph::node_id_for(insight, &callee) {
                             call_graph.add_direct_call(caller_id, callee_id);
                         }
-                        let event = NodeKey::Event(kind, name.to_lowercase(), method_lower.clone());
+                        let event = NodeKey::Event(
+                            kind,
+                            name.as_str().to_lowercase(),
+                            method_lower.clone(),
+                        );
                         if let Some(event_id) = CallGraph::node_id_for(insight, &event) {
                             call_graph.add_direct_call(caller_id, event_id);
                             link_event_subscribers(caller_id, event_id, call_graph);
@@ -378,11 +403,11 @@ fn resolve_calls_from(
                 // for the (common) case where the call's left side is itself
                 // an object reference like `Customer.Get()`.
                 let resolved_object = object_var_types
-                    .get(&object.to_lowercase())
-                    .map(String::as_str)
+                    .get(&object.as_str().to_lowercase())
+                    .map(CompactString::as_str)
                     .unwrap_or(object.as_str());
-                let declared_kind = calls.object_var_kinds.get(&object.to_lowercase());
-                let method_lower = method.to_lowercase();
+                let declared_kind = calls.object_var_kinds.get(&object.as_str().to_lowercase());
+                let method_lower = method.as_str().to_lowercase();
                 let entries = symbols.get_by_name(resolved_object);
                 let mut saw_interface = false;
                 for entry in entries
@@ -394,7 +419,7 @@ fn resolve_calls_from(
                     }
                     let callee_key = NodeKey::Procedure(
                         entry.kind,
-                        entry.name.to_lowercase(),
+                        entry.name.as_str().to_lowercase(),
                         method_lower.clone(),
                     );
                     if let Some(callee_id) = CallGraph::node_id_for(insight, &callee_key) {
@@ -403,8 +428,11 @@ fn resolve_calls_from(
                     // A member call may target an event publisher on
                     // another object (e.g. `PublisherVar.OnSomeEvent()`).
                     // Firing it reaches the event node and every subscriber.
-                    let event_key =
-                        NodeKey::Event(entry.kind, entry.name.to_lowercase(), method_lower.clone());
+                    let event_key = NodeKey::Event(
+                        entry.kind,
+                        entry.name.as_str().to_lowercase(),
+                        method_lower.clone(),
+                    );
                     if let Some(event_id) = CallGraph::node_id_for(insight, &event_key) {
                         call_graph.add_direct_call(caller_id, event_id);
                         link_event_subscribers(caller_id, event_id, call_graph);
@@ -417,7 +445,7 @@ fn resolve_calls_from(
                     for impl_entry in find_interface_implementors(symbols, resolved_object) {
                         let impl_key = NodeKey::Procedure(
                             impl_entry.kind,
-                            impl_entry.name.to_lowercase(),
+                            impl_entry.name.as_str().to_lowercase(),
                             method_lower.clone(),
                         );
                         if let Some(impl_id) = CallGraph::node_id_for(insight, &impl_key) {
@@ -457,7 +485,7 @@ fn resolve_calls_from(
                 // `Codeunit.Run(Codeunit::"X")` dispatches to X.OnRun.
                 let onrun_key = NodeKey::Procedure(
                     ObjectKind::Codeunit,
-                    target.to_lowercase(),
+                    target.as_str().to_lowercase(),
                     "onrun".to_string(),
                 );
                 if let Some(onrun_id) = CallGraph::node_id_for(insight, &onrun_key) {
@@ -766,10 +794,11 @@ pub fn populate_workspace_call_edges(
     // holding a table and then a codeunit, the codeunit's procedures were
     // never resolved (and were looked up under the table).
     for (path, info) in indexed_objects(file_index) {
-        let (source, tree) = indexed_parse(file_index, &path)?;
+        let entry = indexed_parse(file_index, &path)?;
+        let (source, tree) = (entry.0.as_str(), &entry.1);
         let mut score = 0;
-        count_call_suffixes(object_node(&tree, &info), &mut score);
-        file_scores.push((path, source, tree, info, score));
+        count_call_suffixes(object_node(tree, &info), &mut score);
+        file_scores.push((path, source.to_string(), tree.clone(), info, score));
     }
 
     if file_scores.is_empty() {
@@ -856,9 +885,11 @@ pub fn resolve_all_workspace_call_edges(
     let mut resolved = 0;
 
     for (path, info) in indexed_objects(file_index) {
-        let (source, tree) = indexed_parse(file_index, &path)?;
+        call_graph.note_object_walked();
+        let entry = indexed_parse(file_index, &path)?;
+        let (source, tree) = (entry.0.as_str(), &entry.1);
         let ok = indexed_object_kind(&path, &info)?;
-        let node = object_node(&tree, &info);
+        let node = object_node(tree, &info);
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
@@ -877,7 +908,7 @@ pub fn resolve_all_workspace_call_edges(
                     declarations
                         .get(&proc_name.to_lowercase())
                         .map_or(&[], Vec::as_slice),
-                    &source,
+                    source,
                     ok,
                     &info.name,
                     &proc_name,
@@ -890,7 +921,7 @@ pub fn resolve_all_workspace_call_edges(
             }
         }
         resolve_object_head_calls(
-            &ProcedureCalls::from_object_heads(node, &source),
+            &ProcedureCalls::from_object_heads(node, source),
             ok,
             &info.name,
             symbols,

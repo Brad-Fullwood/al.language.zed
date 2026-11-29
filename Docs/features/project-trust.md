@@ -178,7 +178,8 @@ same way, with a message naming the file. A `dotnet` written outside the project
 path check.
 
 The record lives in `~/.config/al-lsp/trusted-projects.json` (or `$XDG_CONFIG_HOME/al-lsp/`),
-outside every repository, mode 0600, written through a temp file and a rename. Each entry
+outside every repository, mode 0600, written through a temp file and a rename. On Windows, with
+neither `XDG_CONFIG_HOME` nor `HOME` set, the record is under `%APPDATA%\al-lsp\`. Each entry
 holds the canonical project root and a SHA-256 of the privileged values. Change one of those
 values in the repository and the digest stops matching, so the settings are ignored again
 until you run `trust` a second time. `al-explorer trust --show` reports that as `stale`.
@@ -292,6 +293,9 @@ loads such a file only when the record lists it with the hash it has now. The la
 gates its settings again only when a settings file or the trust store changes, so after the
 record went stale it still held the repository's entry, and the search loaded the changed
 file. The search now refuses it the same way as a file inside the project.
+
+A semantic pass checks the repository and the analyzer search again after 10 s, or at once
+when a settings file or a watched file changes.
 
 The rule holds through a link in the project. A copy found under `.netpackages`, `packages`
 or a probing path relative to or spelled inside the project, and the file a path such as
@@ -428,7 +432,8 @@ have no Entra tenant and are not checked.
 tenant, `--purpose <TEXT>`. The command is refused when `--tenant` is missing or differs from
 the `tenant` in launch.json. A refusal exits with code 3. A cloud launch.json without `tenant`
 makes `download-symbols --source server` exit non-zero with the message instead of reporting
-nothing downloaded.
+nothing downloaded. A launch configuration's `tenantPurpose` does not count for a CLI or MCP
+call. Type `--purpose` (`cliPurpose`).
 
 ```
 al-explorer --tenant 1b7a9471-d313-4aa4-99e8-7a6c762c8e7d download-symbols --source server

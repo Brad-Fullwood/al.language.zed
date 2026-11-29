@@ -12,8 +12,8 @@ pub(crate) mod host;
 pub mod lifecycle;
 
 pub use bridge::{
-    AnalyzeProjectRequest, AnalyzeRequest, BuiltinMethod, BuiltinType, CompletionItem,
-    DiagnosticEntry, ErrorCodeInfo, MethodParameter, OpenDocument, ProjectContext, SemanticBridge,
-    SemanticError, TypeInfo,
+    AnalyzeProjectRequest, AnalyzeRequest, BridgeHost, BuiltinMethod, BuiltinType, CallState,
+    CompletionItem, DiagnosticEntry, ErrorCodeInfo, MethodParameter, OpenDocument, ProjectContext,
+    SemanticBridge, SemanticError, TypeInfo,
 };
 pub use lifecycle::SemanticCache;

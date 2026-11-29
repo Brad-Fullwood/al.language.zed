@@ -16,10 +16,15 @@ use super::DispatchCtx;
 /// `days * MS_PER_DAY + time_ms`.
 pub(super) fn builtin_createdatetime(args: &[Value]) -> Eval {
     match args {
-        [Value::Date(d), Value::Time(t)] => {
+        [Value::Date(d), time @ (Value::Time(_) | Value::UndefinedTime)] => {
+            // 0T adds no milliseconds, so the result is midnight of the date, as before.
+            let t = match time {
+                Value::Time(t) => *t,
+                _ => 0,
+            };
             match d
                 .checked_mul(crate::interpreter::value::MS_PER_DAY)
-                .and_then(|ms| ms.checked_add(*t))
+                .and_then(|ms| ms.checked_add(t))
             {
                 Some(dt) => Eval::Normal(Value::DateTime(dt)),
                 None => eval_error("CreateDateTime: datetime overflow"),
@@ -125,6 +130,8 @@ pub(super) fn builtin_dt2date(args: &[Value]) -> Eval {
 /// `DT2Time(datetime)` — the time part of a DateTime.
 pub(super) fn builtin_dt2time(args: &[Value]) -> Eval {
     match args {
+        // 0DT has no time part. Its time is the undefined time, not midnight.
+        [Value::DateTime(0)] => Eval::Normal(Value::UndefinedTime),
         [Value::DateTime(dt)] => Eval::Normal(Value::Time(
             dt.rem_euclid(crate::interpreter::value::MS_PER_DAY),
         )),
@@ -231,11 +238,42 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     }
     match calc_date(formula, date) {
         Ok(result) => Eval::Normal(Value::Date(result)),
-        Err(error) => eval_error(format!("CalcDate: {error}")),
+        Err(error) => error,
     }
 }
 
-fn calc_date(formula: &str, mut date: i64) -> Result<i64, String> {
+/// The date `formula` gives from `date`. A formula Business Central refuses
+/// gives its catchable error. A formula it accepts that this parser does not
+/// follow, the unit `WD` or a number after the unit (`D10`, `W3`), is a local
+/// runtime gap (checks-A5.md round 4, D8).
+fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
+    let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
+    calc_date_terms(formula, date).map_err(|error| match error {
+        DateFormulaError::Invalid(message) => eval_error(format!("CalcDate: {message}")),
+        DateFormulaError::NoNumber => eval_error(format!(
+            "The date formula '{shown}' should include a number."
+        )),
+        DateFormulaError::NoUnit => eval_error(format!(
+            "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
+             D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
+             as a prefix to the time unit."
+        )),
+        DateFormulaError::Unsupported(what) => {
+            crate::interpreter::unsupported_error(format!("CalcDate with {what} in '{formula}'"))
+        }
+    })
+}
+
+enum DateFormulaError {
+    Invalid(String),
+    /// A `C` with a letter that is no unit (`CX`).
+    NoNumber,
+    /// A number with a letter that is no unit (`1X`).
+    NoUnit,
+    Unsupported(&'static str),
+}
+
+fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError> {
     use crate::interpreter::value::{al_days_from_ymd, ymd_from_al_days};
     let text: String = formula
         .trim()
@@ -246,7 +284,9 @@ fn calc_date(formula: &str, mut date: i64) -> Result<i64, String> {
         .collect::<String>()
         .to_ascii_uppercase();
     if text.is_empty() {
-        return Err(format!("'{formula}' is not a date formula"));
+        return Err(DateFormulaError::Invalid(format!(
+            "'{formula}' is not a date formula"
+        )));
     }
     let days_in_month = |year: i64, month: i64| {
         let (next_year, next_month) = if month == 12 {
@@ -290,9 +330,17 @@ fn calc_date(formula: &str, mut date: i64) -> Result<i64, String> {
                 .unwrap_or(0)
         };
         let Some(&unit) = chars.get(index) else {
-            return Err(format!("'{formula}' ends without a unit"));
+            return Err(DateFormulaError::Invalid(format!(
+                "'{formula}' ends without a unit"
+            )));
         };
         index += 1;
+        if unit == 'W' && chars.get(index) == Some(&'D') {
+            return Err(DateFormulaError::Unsupported("the unit WD"));
+        }
+        if chars.get(index).is_some_and(char::is_ascii_digit) {
+            return Err(DateFormulaError::Unsupported("a number after the unit"));
+        }
         let (year, month, _) = ymd_from_al_days(date);
         date = if current {
             let forward = sign > 0;
@@ -329,7 +377,7 @@ fn calc_date(formula: &str, mut date: i64) -> Result<i64, String> {
                         al_days_from_ymd(year, 1, 1)
                     }
                 }
-                other => return Err(format!("unsupported period 'C{other}' in '{formula}'")),
+                _ => return Err(DateFormulaError::NoNumber),
             }
         } else {
             let count = sign * count;
@@ -339,7 +387,7 @@ fn calc_date(formula: &str, mut date: i64) -> Result<i64, String> {
                 'M' => add_months(date, count),
                 'Q' => add_months(date, 3 * count),
                 'Y' => add_months(date, 12 * count),
-                other => return Err(format!("unsupported unit '{other}' in '{formula}'")),
+                _ => return Err(DateFormulaError::NoUnit),
             }
         };
     }
@@ -419,6 +467,16 @@ mod tests {
                 &mut ctx
             )),
             Value::Time(3_600_000)
+        );
+        // 0DT has no time part, so DT2Time gives 0T rather than midnight.
+        assert_eq!(
+            ok(dispatch_call(
+                None,
+                "DT2Time",
+                vec![Value::DateTime(0)],
+                &mut ctx
+            )),
+            Value::UndefinedTime
         );
     }
 

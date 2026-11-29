@@ -39,7 +39,9 @@ use crate::interpreter::eval_expr::eval_expr;
 use crate::interpreter::indexing;
 use crate::interpreter::records;
 use crate::interpreter::scope::{Eval, ScopeStack};
-use crate::interpreter::value::{ErrorInfo, Value};
+use crate::interpreter::value::{
+    ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
+};
 
 /// Evaluate a single tree-sitter statement node.
 ///
@@ -61,9 +63,8 @@ pub fn eval_stmt(
     // inside the interpreter thread's stack when accounting for each frame's
     // locals + Node payload.
     if ctx.ast_depth >= MAX_AST_DEPTH {
-        return Eval::Error(error_info(format!(
-            "AST nesting depth exceeded (max {} levels) — likely a pathological or generated test source",
-            MAX_AST_DEPTH
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "statement nesting deeper than {MAX_AST_DEPTH} levels, counted over the whole call chain"
         )));
     }
     // Record the source line for dynamic coverage. Untaken branches never reach
@@ -175,8 +176,9 @@ fn eval_if(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Disp
     };
 
     if !matches!(cond, Value::Boolean(_)) {
-        return Eval::Error(error_info(format!(
-            "if condition must be Boolean, got {}",
+        // The AL compiler refuses a condition of another type.
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "an if condition of type {}",
             cond.type_name()
         )));
     }
@@ -223,10 +225,16 @@ fn eval_while(
 
     loop {
         if ctx.is_cancelled() {
-            return Eval::Error(error_info("interpreter cancelled in while loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_CANCELLED.to_string()),
+                ..error_info("interpreter cancelled in while loop")
+            });
         }
         if ctx.deadline_exceeded() {
-            return Eval::Error(error_info("interpreter deadline exceeded in while loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
+                ..error_info("interpreter deadline exceeded in while loop")
+            });
         }
         let cond = match eval_decision_condition(cond_node, node, source, stack, ctx) {
             Eval::Normal(v) => v,
@@ -336,10 +344,16 @@ fn eval_for(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Dis
     let mut i = start_i;
     loop {
         if ctx.is_cancelled() {
-            return Eval::Error(error_info("interpreter cancelled in for loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_CANCELLED.to_string()),
+                ..error_info("interpreter cancelled in for loop")
+            });
         }
         if ctx.deadline_exceeded() {
-            return Eval::Error(error_info("interpreter deadline exceeded in for loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
+                ..error_info("interpreter deadline exceeded in for loop")
+            });
         }
         let in_range = if is_downto { i >= end_i } else { i <= end_i };
         ctx.cov_record_decision(node, in_range);
@@ -429,10 +443,16 @@ fn eval_foreach(
     for item in items {
         ctx.cov_record_decision(node, true);
         if ctx.is_cancelled() {
-            return Eval::Error(error_info("interpreter cancelled in foreach loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_CANCELLED.to_string()),
+                ..error_info("interpreter cancelled in foreach loop")
+            });
         }
         if ctx.deadline_exceeded() {
-            return Eval::Error(error_info("interpreter deadline exceeded in foreach loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
+                ..error_info("interpreter deadline exceeded in foreach loop")
+            });
         }
         if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
             if let Err(message) = slot.store(&format!("The foreach variable '{var_name}'"), item) {
@@ -479,10 +499,16 @@ fn eval_repeat(
 
     loop {
         if ctx.is_cancelled() {
-            return Eval::Error(error_info("interpreter cancelled in repeat loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_CANCELLED.to_string()),
+                ..error_info("interpreter cancelled in repeat loop")
+            });
         }
         if ctx.deadline_exceeded() {
-            return Eval::Error(error_info("interpreter deadline exceeded in repeat loop"));
+            return Eval::Error(ErrorInfo {
+                error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
+                ..error_info("interpreter deadline exceeded in repeat loop")
+            });
         }
         if let Some(body) = body_node {
             match eval_stmt(body, source, stack, ctx) {
@@ -655,8 +681,24 @@ fn eval_asserterror(
         None => return Eval::Error(error_info("asserterror: missing body statement")),
     };
 
-    match eval_stmt(body_node, source, stack, ctx) {
+    let result = eval_stmt(body_node, source, stack, ctx);
+
+    match result {
+        // Deadline, cancel and local runtime gap errors are not AL errors, so
+        // asserterror must not catch them. A gap caught here would pass a test
+        // whose AL never ran.
+        Eval::Error(caught)
+            if matches!(
+                caught.error_type.as_deref(),
+                Some(ERROR_TYPE_TIMEOUT | ERROR_TYPE_CANCELLED | ERROR_TYPE_UNSUPPORTED)
+            ) =>
+        {
+            Eval::Error(caught)
+        }
         Eval::Error(caught) => {
+            // A caught error undoes the non-temporary record writes since the test
+            // start, as BC rolls back to the last Commit and Commit runs only on LiveBc.
+            ctx.rollback_records();
             // Retain the caught error so the standard pattern
             // `asserterror X; Assert.ExpectedError(GetLastErrorText())` works.
             ctx.last_error = Some(caught);
@@ -858,7 +900,8 @@ pub(crate) fn eval_call_parts(
                     Err(ArgsShort::Exit(v)) => return Eval::Exit(v),
                 };
                 // `Get(key, var value)` answers whether the key exists and
-                // writes the value to the caller's variable.
+                // writes the value to the caller's variable. As a statement a
+                // missing key raises (checks-A5.md round 4, D2-1).
                 if proc_name.eq_ignore_ascii_case("get") && args.len() == 2 {
                     return match records::dict_lookup(&recv, &args[0], stack) {
                         Ok(Some(value)) => {
@@ -867,8 +910,11 @@ pub(crate) fn eval_call_parts(
                             apply_var_writebacks(args_node, &elements, source, stack, ctx)
                                 .unwrap_or(Eval::Normal(Value::Boolean(true)))
                         }
+                        Ok(None) if statement => {
+                            crate::interpreter::eval_error(records::DICTIONARY_KEY_NOT_FOUND)
+                        }
                         Ok(None) => Eval::Normal(Value::Boolean(false)),
-                        Err(error) => crate::interpreter::eval_error(error),
+                        Err(error) => crate::interpreter::unsupported_error(error),
                     };
                 }
                 let result = records::dispatch_dict_method(&recv, &proc_name, args, stack, ctx);
@@ -1036,8 +1082,8 @@ fn write_var_argument(
         None => records::try_field_assign(node, source, &value, stack, ctx),
     };
     written.unwrap_or_else(|| {
-        eval_error(format!(
-            "the local runtime cannot write the var argument '{}' back",
+        crate::interpreter::unsupported_error(format!(
+            "writing the var argument '{}' back",
             node.utf8_text(source).unwrap_or_default().trim()
         ))
     })
@@ -1536,6 +1582,32 @@ mod tests {
     }
 
     #[test]
+    fn asserterror_does_not_catch_a_local_runtime_gap() {
+        // An unbound name compiles nowhere, so only a local gap raises it. A caught
+        // gap would pass a test whose AL never ran.
+        let (eval, _) = run_stmt("asserterror x := NoSuchName;");
+        match eval {
+            Eval::Error(e) => {
+                assert_eq!(e.error_type.as_deref(), Some(ERROR_TYPE_UNSUPPORTED));
+                assert!(
+                    e.message
+                        .starts_with(crate::interpreter::value::UNSUPPORTED_PREFIX),
+                    "{}",
+                    e.message
+                );
+            }
+            other => panic!("expected the gap to pass through asserterror, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn asserterror_still_catches_an_al_error_that_says_not_supported() {
+        let (eval, _) =
+            run_stmt("asserterror error('This is not supported by the local runtime');");
+        assert!(matches!(eval, Eval::Normal(_)), "got {eval:?}");
+    }
+
+    #[test]
     fn asserterror_no_error_is_itself_error() {
         let (eval, _) = run_stmt("asserterror x := 1;");
         assert!(
@@ -1900,7 +1972,7 @@ mod tests {
                     _ => String::new(),
                 };
                 assert!(
-                    msg.contains("AST nesting depth exceeded"),
+                    msg.contains("statement nesting deeper than"),
                     "error message must name the depth cap, got: {msg}"
                 );
             })
@@ -2092,7 +2164,11 @@ mod tests {
         let (eval, _) = run_stmt("if 5 then x := 1;");
         assert!(eval.is_error(), "non-boolean IF condition must error");
         if let Eval::Error(e) = eval {
-            assert!(e.message.contains("must be Boolean"), "got: {}", e.message);
+            assert!(
+                e.message.contains("an if condition of type"),
+                "got: {}",
+                e.message
+            );
         }
     }
 

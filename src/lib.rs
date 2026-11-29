@@ -65,11 +65,25 @@ fn is_safe_version(v: &str) -> bool {
 
 /// The one error for a release that cannot be used. Two routes fix it: install
 /// from the repository, or publish a release that matches this extension.
-fn release_unavailable_message(tag: &str, underlying: &str) -> String {
+/// `make install` does not run on Windows, so there the text names a clone of
+/// a published release tag, which brings an extension whose release exists.
+fn release_unavailable_message(tag: &str, underlying: &str, windows: bool) -> String {
+    let route = if windows {
+        format!(
+            "`make install` does not run on Windows. Choose a tag listed at \
+             https://github.com/{GITHUB_REPO}/releases, run `git clone \
+             --recurse-submodules --branch <that tag> https://github.com/{GITHUB_REPO}`, \
+             then run `zed: install dev extension` and choose that clone."
+        )
+    } else {
+        format!(
+            "Either run `make install` in the extension repo, which installs the \
+             matching al-lsp, or use a release tagged {tag} from \
+             https://github.com/{GITHUB_REPO}/releases."
+        )
+    };
     format!(
-        "No usable al-lsp release {tag} for this extension ({underlying}). Either run \
-         `make install` in the extension repo, which installs the matching al-lsp, or \
-         use a release tagged {tag} from https://github.com/{GITHUB_REPO}/releases. \
+        "No usable al-lsp release {tag} for this extension ({underlying}). {route} \
          The extension ignores `lsp.\"al-lsp\".binary.path` and `binary.arguments`, \
          because Zed hands them over merged with a worktree's own settings and they \
          name a program to run."
@@ -374,11 +388,11 @@ impl AlExtension {
         status_id: Option<&zed::LanguageServerId>,
         user_configured_path: Option<&str>,
     ) -> Result<String> {
-        // Deliberately NOT cached into `self.cached_binary_path`: this path is
-        // scoped to whichever surface (LSP/DAP/MCP) is calling right now, and
-        // each surface resolves its own `binary.path`/`debugAdapterPath`
-        // setting independently. Caching it here would leak one surface's
-        // explicit override into the others' resolution on the very next call.
+        // `user_configured_path` is always `None` today, because
+        // `settings::resolve_server_launch` returns `program: None` for every input. The
+        // parameter is kept as the one place a program could enter, which
+        // `settings_test::settings_cannot_choose_the_language_server_program_or_its_arguments`
+        // checks.
         if let Some(path) = user_configured_path {
             return Ok(path.to_string());
         }
@@ -429,14 +443,16 @@ impl AlExtension {
         arch: zed::Architecture,
     ) -> Result<String> {
         let tag = release_tag(dev_binary::EXTENSION_BUILD);
+        let windows = matches!(os, zed::Os::Windows);
         if !is_safe_version(&tag) {
             return Err(release_unavailable_message(
                 &tag,
                 "the version is not a valid tag",
+                windows,
             ));
         }
         let version = tag.clone();
-        let unavailable = |why: &str| release_unavailable_message(&tag, why);
+        let unavailable = |why: &str| release_unavailable_message(&tag, why, windows);
 
         if let Some(binary_path) =
             Self::downloaded_release(&format!("{RELEASE_DIR_PREFIX}{version}"), os)
@@ -578,9 +594,8 @@ impl zed::Extension for AlExtension {
         );
 
         let worktree_root = worktree.root_path();
-        let dotnet_path = settings::resolve_dotnet_path(settings.settings.as_ref())
-            .filter(|path| !settings::is_worktree_resident_program(path, &worktree_root));
-        self.cached_dotnet_path = dotnet_path.clone().map(|path| (worktree.id(), path));
+        let dotnet_path = settings::child_dotnet_path(settings.settings.as_ref(), &worktree_root);
+        self.cached_dotnet_path = dotnet_path.map(|path| (worktree.id(), path));
 
         let binary_path =
             self.find_or_download_binary(Some(language_server_id), launch.program.as_deref())?;
@@ -588,9 +603,7 @@ impl zed::Extension for AlExtension {
         Ok(zed::Command {
             command: binary_path,
             args: dev_binary::with_extension_build(launch.args, dev_binary::EXTENSION_BUILD),
-            env: dotnet_path
-                .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
-                .unwrap_or_default(),
+            env: settings::child_env(settings.settings.as_ref(), &worktree_root),
         })
     }
 
@@ -693,9 +706,7 @@ impl zed::Extension for AlExtension {
         Ok(zed::Command {
             command,
             args,
-            env: dotnet_path
-                .map(|path| vec![("AL_DOTNET_PATH".to_string(), path)])
-                .unwrap_or_default(),
+            env: settings::dotnet_env(dotnet_path),
         })
     }
 
@@ -709,9 +720,8 @@ impl zed::Extension for AlExtension {
         // Resolve al-lsp via the same chain used for LSP: managed dev/ copy →
         // in-memory session cache → on-disk cached download (offline) → GitHub
         // release download. No LanguageServerId exists on the DAP path (and the
-        // released API has no way to construct one), so download progress is
-        // not surfaced in the status UI — see find_or_download_binary's
-        // status_id doc.
+        // released API has no way to construct one), so the `status_id`
+        // argument is `None` here and no download status is shown.
         //
         // The adapter path comes from the debug scenario, which a repository's
         // `.zed/debug.json` writes, and it names the program to run. Same rule

@@ -160,8 +160,48 @@ fn spawn_signal_handlers() {
 /// threads, not a deadline on user work.
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The subcommand, read from the first argument only. The extension,
+/// `al-explorer` and the plugin's `.mcp.json` put `mcp` or `daemon` there, and
+/// a later argument such as a `--project` value named `mcp` is not a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Mcp,
+    Daemon,
+    Other,
+}
+
+fn mode(args: &[String]) -> Mode {
+    match args.get(1).map(String::as_str) {
+        Some("mcp") => Mode::Mcp,
+        Some("daemon") => Mode::Daemon,
+        _ => Mode::Other,
+    }
+}
+
+/// Cap glibc's malloc arenas at two.
+///
+/// glibc gives each thread that allocates under contention its own arena, up
+/// to eight per core, and keeps freed memory in it. The analysis passes
+/// allocate from many Tokio and blocking threads, so freed pass results stayed
+/// resident: with native lint on, a project with 10,224 dependency files
+/// peaked at 1.6-2.3 GB, and at 1.36-1.43 GB with two arenas, with no rise in
+/// CPU per edit. `mallopt` is glibc's own setting for this, the same one the
+/// `MALLOC_ARENA_MAX` environment variable sets, which still wins when given.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: `mallopt` only changes allocator settings and is called
+        // before any other thread exists.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_malloc_arenas();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -227,17 +267,10 @@ async fn run() {
     let log_path = log_dir.join("al-lsp.log");
 
     // Bounded growth: al-lsp is a long-lived daemon, so an unrotated log would
-    // grow without limit. When the existing file exceeds the cap, roll it to
-    // al-lsp.log.old (one generation kept) before reopening in append mode.
+    // grow without limit. The writer checks the size when the file opens and
+    // after each MiB it writes, and rolls the file to al-lsp.log.old past the cap.
     const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-    if fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0) > MAX_LOG_BYTES {
-        let _ = fs::rename(&log_path, log_dir.join("al-lsp.log.old"));
-    }
-
-    let log_file = match fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
+    let log_file = match al_lsp::log_file::RotatingLog::open(&log_path, MAX_LOG_BYTES, 1024 * 1024)
     {
         Ok(f) => f,
         Err(e) => {
@@ -354,7 +387,7 @@ async fn run() {
     }
 
     #[cfg(unix)]
-    let is_daemon_mode = args.iter().any(|a| a == "daemon");
+    let is_daemon_mode = mode(&args) == Mode::Daemon;
     #[cfg(unix)]
     if !is_daemon_mode {
         spawn_parent_monitor();
@@ -390,10 +423,7 @@ async fn run() {
             );
             std::process::exit(1);
         };
-        let forward: Vec<String> = al_lsp::extension_build::without_flag(&args[1..])
-            .into_iter()
-            .filter(|a| a.as_str() != "--official-lsp" && a.as_str() != "--stdio")
-            .collect();
+        let forward = al_lsp::extension_build::official_lsp_forward_args(&args[1..]);
         tracing::info!(
             altool = %altool.display(),
             "delegating LSP session to the official AL language server"
@@ -401,13 +431,17 @@ async fn run() {
         // Zed starts the language server in the worktree, and this process
         // execs `dotnet` before any configuration arrives, so the dotnet host
         // is decided against the working directory here.
-        if let Ok(project_root) = std::env::current_dir() {
-            if let Some(advisory) = al_project::trust::enforce_dotnet_path(&project_root) {
-                tracing::warn!("{advisory}");
-                eprintln!("al-lsp: {advisory}");
-            }
+        let dotnet = match std::env::current_dir() {
+            Ok(project_root) => al_project::trust::enforce_dotnet_path(&project_root),
+            Err(_) => dotnet_host_without_project(
+                std::env::var_os(al_project::toolchain::DOTNET_PATH_ENV).as_deref(),
+            ),
+        };
+        if let Some(advisory) = &dotnet.advisory {
+            tracing::warn!("{advisory}");
+            eprintln!("al-lsp: {advisory}");
         }
-        let mut cmd = al_lsp::toolchain::official_lsp_command(&altool, &forward);
+        let mut cmd = al_lsp::toolchain::official_lsp_command(&dotnet.program, &altool, &forward);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -459,103 +493,82 @@ async fn run() {
         let authorize_root = PathBuf::from(&project_root);
         let auth_root = PathBuf::from(&project_root);
 
-        if let Err(e) = al_dap::dap::native_dap::run_native_dap(
-            &project_root,
-            std::sync::Arc::new(move |config: &al_dap::dap::bc_debug::BcDebugConfig| {
-                al_lsp::server::dap_mode::authorize_debug_scenario(&authorize_root, config)
-            }),
-            move |tenant| {
-                let auth_root = auth_root.clone();
-                async move {
-                    match al_bc::http_auth::access_token_from_env().map_err(|e| e.to_string())? {
-                        Some(token) => Ok(token),
-                        None => {
-                            let client = reqwest::Client::new();
-                            let settings = al_symbols::oauth::AuthSettings::for_project_root(
-                                &auth_root, &tenant,
-                            )
-                            .map_err(|e| format!("Invalid entraIdAuthentication: {e}"))?;
-                            al_symbols::oauth::acquire_token_with_settings(
-                                &client,
-                                &tenant,
-                                &settings,
-                                al_symbols::oauth::SignInMode::Auto,
-                                |msg| {
-                                    // stderr, so the device code shows in the editor's
-                                    // adapter log (stdout carries the DAP stream).
-                                    al_symbols::oauth::announce(msg);
-                                },
-                            )
-                            .await
-                            .map_err(|e| e.to_string())
-                        }
+        if let Err(e) =
+            al_dap::dap::native_dap::run_native_dap(
+                &project_root,
+                std::sync::Arc::new(move |config: &al_dap::dap::bc_debug::BcDebugConfig| {
+                    al_lsp::server::dap_mode::authorize_debug_scenario(&authorize_root, config)
+                }),
+                move |tenant| {
+                    let auth_root = auth_root.clone();
+                    async move {
+                        al_lsp::server::dap_mode::editor_debug_token(&auth_root, &tenant).await
                     }
-                }
-            },
-            move |file_path, line| {
-                al_lsp::server::dap_mode::native_dap_object_at_line(
-                    &fi,
-                    std::path::Path::new(file_path),
-                    line,
-                )
-            },
-            move |object_type, object_id| {
-                al_lsp::server::dap_mode::native_dap_object_source(&fi2, object_type, object_id)
-            },
-            al_lsp::server::dap_mode::package_source::resolver(&snap_root),
-            |project_root: PathBuf| async move {
-                // Native DAP is a separate process, so it cannot borrow the
-                // LSP workspace lock.  Load the persisted project policy here
-                // and still delegate artifact choice, timeout/cancellation,
-                // diagnostics, and handoff to `al_compile::build`.
-                let (config, project) =
-                    al_lsp::server::dap_mode::package_source::load_dap_project(&project_root)?;
-                let found = al_lsp::toolchain::find_toolchain();
-                let backend = al_compile::BuildBackend::from_use_official_compiler(
-                    config.use_official_compiler,
-                    found.is_ok(),
-                );
-                if al_compile::BuildBackend::is_auto_fallback(
-                    config.use_official_compiler,
-                    found.is_ok(),
-                ) {
-                    tracing::info!("{}", al_compile::BuildBackend::NATIVE_FALLBACK_NOTE);
-                }
-                let toolchain = if backend == al_compile::BuildBackend::Alc {
-                    Some(found.map_err(|error| error.to_string())?)
-                } else {
-                    None
-                };
-                let analyzers = config.effective_code_analyzers(&project_root);
-                let result = al_compile::build(al_compile::BuildRequest {
-                    project_root: &project_root,
-                    backend,
-                    toolchain: toolchain.as_ref(),
-                    dependency_packages: Some(project.packages.as_slice()),
-                    package_cache: Some(project.packages_dir.as_path()),
-                    analyzers: Some(analyzers.as_slice()),
-                    config: al_compile::CompilationConfigOptions::from(&config),
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-                if result.success {
-                    Ok(result.output)
-                } else {
-                    Err(result.output)
-                }
-            },
-            |project_root: &std::path::Path| {
-                al_compile::find_app_file(project_root).map_err(|error| error.to_string())
-            },
-            // Next to the `symbols` folder of the virtual source cache.
-            al_symbols::virtual_file::cache_dir().with_file_name("snapshot-sources"),
-            std::sync::Arc::new(move |path: &str, line| {
-                al_lsp::server::dap_mode::snappoints::capture_snappoint(
-                    &fi3, &snap_root, path, line,
-                )
-            }),
-        )
-        .await
+                },
+                move |file_path, line| {
+                    al_lsp::server::dap_mode::native_dap_object_at_line(
+                        &fi,
+                        std::path::Path::new(file_path),
+                        line,
+                    )
+                },
+                move |object_type, object_id| {
+                    al_lsp::server::dap_mode::native_dap_object_source(&fi2, object_type, object_id)
+                },
+                al_lsp::server::dap_mode::package_source::resolver(&snap_root),
+                |project_root: PathBuf| async move {
+                    // Native DAP is a separate process, so it cannot borrow the
+                    // LSP workspace lock.  Load the persisted project policy here
+                    // and still delegate artifact choice, timeout/cancellation,
+                    // diagnostics, and handoff to `al_compile::build`.
+                    let (config, project) =
+                        al_lsp::server::dap_mode::package_source::load_dap_project(&project_root)?;
+                    let found = al_lsp::toolchain::find_toolchain();
+                    let backend = al_compile::BuildBackend::from_use_official_compiler(
+                        config.use_official_compiler,
+                        found.is_ok(),
+                    );
+                    if al_compile::BuildBackend::is_auto_fallback(
+                        config.use_official_compiler,
+                        found.is_ok(),
+                    ) {
+                        tracing::info!("{}", al_compile::BuildBackend::NATIVE_FALLBACK_NOTE);
+                    }
+                    let toolchain = if backend == al_compile::BuildBackend::Alc {
+                        Some(found.map_err(|error| error.to_string())?)
+                    } else {
+                        None
+                    };
+                    let analyzers = config.effective_code_analyzers(&project_root);
+                    let result = al_compile::build(al_compile::BuildRequest {
+                        project_root: &project_root,
+                        backend,
+                        toolchain: toolchain.as_ref(),
+                        dependency_packages: Some(project.packages.as_slice()),
+                        package_cache: Some(project.packages_dir.as_path()),
+                        analyzers: Some(analyzers.as_slice()),
+                        config: al_compile::CompilationConfigOptions::from(&config),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    if result.success {
+                        Ok(result.output)
+                    } else {
+                        Err(result.output)
+                    }
+                },
+                |project_root: &std::path::Path| {
+                    al_compile::find_app_file(project_root).map_err(|error| error.to_string())
+                },
+                // Next to the `symbols` folder of the virtual source cache.
+                al_symbols::virtual_file::cache_dir().with_file_name("snapshot-sources"),
+                std::sync::Arc::new(move |path: &str, line| {
+                    al_lsp::server::dap_mode::snappoints::capture_snappoint(
+                        &fi3, &snap_root, path, line,
+                    )
+                }),
+            )
+            .await
         {
             tracing::error!(error = %e, "Native DAP run failed");
             std::process::exit(1);
@@ -576,7 +589,7 @@ async fn run() {
             tracing::error!(error = %e, "DAP server exited with error");
             std::process::exit(1);
         }
-    } else if args.iter().any(|a| a == "mcp") {
+    } else if mode(&args) == Mode::Mcp {
         let project_arg = args
             .iter()
             .position(|a| a == "--project")
@@ -598,7 +611,7 @@ async fn run() {
             tracing::error!(error = %e, "MCP server failed");
             std::process::exit(1);
         }
-    } else if args.iter().any(|a| a == "daemon") {
+    } else if mode(&args) == Mode::Daemon {
         let project_arg = args
             .iter()
             .position(|a| a == "--project")
@@ -646,6 +659,55 @@ async fn run() {
         }
     } else {
         al_lsp::server::run_lsp().await;
+    }
+}
+
+/// The dotnet host when the working directory cannot be read. No project can
+/// be checked, so a configured host is refused and `dotnet` from PATH is used.
+fn dotnet_host_without_project(
+    configured: Option<&std::ffi::OsStr>,
+) -> al_project::trust::DotnetHost {
+    match configured.filter(|value| !value.is_empty()) {
+        Some(value) => al_project::trust::DotnetHost {
+            program: "dotnet".into(),
+            advisory: Some(format!(
+                "Ignoring the dotnet host '{}': the working directory could not be \
+                 read, so the project it belongs to is unknown. Falling back to \
+                 'dotnet' from PATH.",
+                value.to_string_lossy()
+            )),
+        },
+        None => al_project::trust::DotnetHost {
+            program: al_project::toolchain::dotnet_program(),
+            advisory: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{mode, Mode};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn a_project_named_mcp_does_not_start_mcp() {
+        assert_eq!(
+            mode(&args(&["al-lsp", "daemon", "--project", "mcp"])),
+            Mode::Daemon
+        );
+        assert_eq!(
+            mode(&args(&["al-lsp", "mcp", "--project", "daemon"])),
+            Mode::Mcp
+        );
+        assert_eq!(
+            mode(&args(&["al-lsp", "mcp", "--extension-build", "0.5.0"])),
+            Mode::Mcp
+        );
+        assert_eq!(mode(&args(&["al-lsp", "--stdio", "daemon"])), Mode::Other);
+        assert_eq!(mode(&args(&["al-lsp"])), Mode::Other);
     }
 }
 
@@ -708,5 +770,20 @@ mod tests {
             line.ends_with(&format!(" pid={}", std::process::id())),
             "{line}"
         );
+    }
+
+    #[test]
+    fn dotnet_host_without_project_ignores_a_configured_host() {
+        let host =
+            super::dotnet_host_without_project(Some(std::ffi::OsStr::new("/opt/dotnet/dotnet")));
+        assert_eq!(host.program, std::ffi::OsString::from("dotnet"));
+        let advisory = host.advisory.expect("an advisory for the refused host");
+        assert!(advisory.contains("/opt/dotnet/dotnet"), "{advisory}");
+    }
+
+    #[test]
+    fn dotnet_host_without_project_without_a_setting_has_no_advisory() {
+        let host = super::dotnet_host_without_project(None);
+        assert_eq!(host.advisory, None);
     }
 }

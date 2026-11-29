@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use tokio::io::{self, BufReader};
 use tokio::sync::{watch, Mutex};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info};
 
 use crate::dap::bc_debug::{BcDebugConfig, BcDebugSession};
 use crate::dap::framing::{read_dap_body, write_dap_frame};
@@ -108,6 +108,9 @@ pub struct ResolvedSource {
     pub path: PathBuf,
     /// See [`ResolvedObject::line_shift`].
     pub line_shift: i64,
+    /// The header rows of the object's compilation unit, see
+    /// [`crate::dap::bc_debug::object_header_rows`]. 0 when `line_shift` is 0.
+    pub header_rows: usize,
 }
 
 const VARIABLE_HANDLE_BASE: i64 = 1 << 18;
@@ -180,9 +183,36 @@ fn decode_scope_reference(reference: i64) -> Option<(i64, i64)> {
 /// is `""` when the client sent none.
 type BpRequest = (i64, String);
 
+/// The `setBreakpoints` requests queued for one source while no debug session
+/// exists yet, with the id the queued response gave each one. It reads as the
+/// list of requests.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PendingSource {
+    requests: Vec<BpRequest>,
+    ids: Vec<u64>,
+}
+
+impl std::ops::Deref for PendingSource {
+    type Target = [BpRequest];
+
+    fn deref(&self) -> &[BpRequest] {
+        &self.requests
+    }
+}
+
+impl PendingSource {
+    /// Gives each result the id the client already holds for that row, so a
+    /// `breakpoint` event updates the row the queued response created.
+    fn keep_client_ids(&self, results: &mut [serde_json::Value]) {
+        for (bp, id) in results.iter_mut().zip(&self.ids) {
+            bp["id"] = serde_json::json!(id);
+        }
+    }
+}
+
 /// `setBreakpoints` requests queued per source path while no debug session
 /// exists yet.
-type PendingBreakpoints = HashMap<String, Vec<BpRequest>>;
+type PendingBreakpoints = HashMap<String, PendingSource>;
 
 /// Decides whether a launch or attach may spend the user's Business Central
 /// credential on the server its configuration names. `Err` carries the
@@ -213,6 +243,11 @@ pub(crate) struct NativeDapState<F, R, P, C, A> {
     /// (`apply_pending_breakpoints`), which also emits `breakpoint` events
     /// updating verification for the client's initially-unverified rows.
     pending_breakpoints: Arc<Mutex<PendingBreakpoints>>,
+    /// The last `setBreakpoints` request armed in the current session for
+    /// each source, with the id the client holds for each row. A new session
+    /// takes these over (`replace_session`), as BC drops the breakpoints of
+    /// a stopped session.
+    known_breakpoints: Arc<Mutex<PendingBreakpoints>>,
     /// True once `DebugAdapterConfigurationDone` has been accepted by BC for
     /// the current session. Current BC online rejects it until
     /// `OnAttachedToConnection` fires, so a rejected first attempt must be
@@ -294,6 +329,7 @@ where
         debug_config: Arc::new(Mutex::new(None)),
         breakpoints: Arc::new(Mutex::new(HashMap::new())),
         pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+        known_breakpoints: Arc::default(),
         configured: Arc::new(Mutex::new(false)),
         client_base: Arc::default(),
         variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),
@@ -342,53 +378,11 @@ where
         }
     });
 
-    loop {
-        let body = tokio::select! {
-            // A BC push event queued by the forwarder — write it right away.
-            Some(frame) = dap_event_rx.recv() => {
-                if let Err(e) = write_dap_frame(&mut stdout, &frame).await {
-                    warn!("Failed to write BC event to Zed: {e}");
-                }
-                continue;
-            }
-            // A client request from the stdin-reader task.
-            maybe_body = req_rx.recv() => match maybe_body {
-                Some(b) => b,
-                None => break, // stdin closed (EOF) or read error
-            },
-        };
-
-        let msg: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Bad JSON from client: {e}");
-                continue;
-            }
-        };
-
-        let command = msg
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let request_seq = msg.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-        let arguments = msg
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        debug!("DAP request: {command} (seq={request_seq})");
-
-        if state
-            .handle_request(&mut stdout, &command, request_seq, &arguments)
-            .await?
-        {
-            break;
-        }
-    }
-
+    let result = state
+        .serve(&mut stdout, &mut req_rx, &mut dap_event_rx)
+        .await;
     info!("Native DAP server shutting down");
-    Ok(())
+    result
 }
 
 fn make_response(
@@ -689,6 +683,30 @@ mod tests {
         assert!(
             text.contains("\"command\":\"threads\""),
             "serialised body must follow the header: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_reports_a_failed_stop_on_stderr() {
+        use super::test_support::{run_request_on, test_state};
+        let state = test_state();
+        // The connection is gone, so StopDebugging cannot be confirmed.
+        *state.session.lock().await = Some(BcDebugSession::test_disconnected("conn-1"));
+        let (terminate, frames) = run_request_on(&state, "disconnect", serde_json::json!({})).await;
+        assert!(terminate, "{frames:?}");
+        let output = frames
+            .iter()
+            .find(|frame| frame["event"] == "output")
+            .unwrap_or_else(|| panic!("no output event: {frames:?}"));
+        assert_eq!(output["body"]["category"], "stderr", "{frames:?}");
+        let text = output["body"]["output"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("Business Central did not confirm StopDebugging"),
+            "{text}"
+        );
+        assert!(
+            frames.iter().any(|frame| frame["event"] == "terminated"),
+            "{frames:?}"
         );
     }
 }

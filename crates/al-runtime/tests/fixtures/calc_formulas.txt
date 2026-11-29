@@ -1,0 +1,17 @@
+# CalcFormula texts read by the al-runtime parser test
+# (mock/calcformula_parser.rs) and the al-insight parse_calc_formula test.
+# Each line is `accept<TAB>formula` or `reject<TAB>formula`. Both parsers must
+# give the same answer. Linked is left out: al-runtime parses it, al-insight
+# does not list it.
+accept	Sum("Sales Line".Amount)
+accept	sum(Line.Amount where("Doc No." = field("No.")))
+accept	Count("Sales Line" where(Type = const(Item)))
+accept	exist("Cust. Ledger Entry")
+accept	-Sum("Chk Flow Line".Amount where("Head Code" = field(Code)))
+accept	- sum("Chk Flow Line".Amount where("Head Code" = field(Code)))
+accept	-Exist("Chk Neg Line" where("Head Code" = field(Code)))
+accept	- lookup("Chk Neg Line".Amount where("Head Code" = field(Code)))
+accept	Max(Line.Amount where(Type = filter(Item|Service)))
+reject	Total("Sales Line".Amount)
+reject	Sum
+reject	-

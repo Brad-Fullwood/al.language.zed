@@ -264,7 +264,7 @@ async fn live_bridge_analyzes_a_file_within_its_project() {
         probe_codeunit("Customer.\"Probe Note\" := 'n';"),
         vec![OpenDocument {
             file: root.join("src/ProbeCustomer.TableExt.al"),
-            source: edited_ext.clone(),
+            source: std::sync::Arc::new(edited_ext.clone()),
         }],
     )
     .await
@@ -272,6 +272,21 @@ async fn live_bridge_analyzes_a_file_within_its_project() {
     assert!(
         errors(&diagnostics).is_empty(),
         "an open document's unsaved text should be compiled: {diagnostics:#?}"
+    );
+    // The same buffer again goes by version alone, and the bridge compiles
+    // the text it kept from the request before.
+    let diagnostics = analyze(
+        probe_codeunit("Customer.\"Probe Note\" := 'n';"),
+        vec![OpenDocument {
+            file: root.join("src/ProbeCustomer.TableExt.al"),
+            source: std::sync::Arc::new(edited_ext.clone()),
+        }],
+    )
+    .await
+    .expect("project analysis should succeed");
+    assert!(
+        errors(&diagnostics).is_empty(),
+        "a buffer named by version should compile the kept text: {diagnostics:#?}"
     );
 
     // Once the buffer is closed, the file on disk is used again, and a later

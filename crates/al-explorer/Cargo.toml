@@ -22,6 +22,8 @@ al-protocol = { path = "../al-protocol", version = "0.2.2" }
 # Native .app emission (pure Rust, no Microsoft alc) for `pack-native`.
 al-emit = { path = "../al-emit", version = "0.1.0" }
 al-types = { path = "../al-types", version = "0.1.0" }
+# `test-run --method` unquotes a procedure name the way test discovery does.
+al-syntax = { path = "../al-syntax", version = "0.1.0" }
 # `pack-native --validate`: discover the AL toolchain and run alc as a semantic
 # oracle before emitting (alc invocation shells out — no `semantic` feature).
 al-bc = { path = "../al-bc", version = "0.1.0" }

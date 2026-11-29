@@ -1239,6 +1239,26 @@ mod tests {
         assert!(extract_table_relation_tables("").is_empty());
     }
 
+    /// The list al-runtime's CalcFormula parser test reads too, so the two
+    /// parsers accept the same formulas.
+    #[test]
+    fn parse_calc_formula_matches_the_shared_formula_list() {
+        let list = include_str!("../../al-runtime/tests/fixtures/calc_formulas.txt");
+        for line in list
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let (expect, formula) = line
+                .split_once('\t')
+                .expect("accept or reject, a tab, a formula");
+            assert_eq!(
+                parse_calc_formula(formula).is_some(),
+                expect == "accept",
+                "{formula}"
+            );
+        }
+    }
+
     #[test]
     fn parse_calc_formula_reads_table_method_and_filters() {
         let f = parse_calc_formula(

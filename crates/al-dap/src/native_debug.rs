@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::dap::bc_debug::position::{
-    client_line_to_debugger, debugger_column_to_client, debugger_line_to_client,
+    client_line_to_debugger, debugger_column_to_client, server_line_to_client,
 };
 use crate::dap::bc_debug::{BcDebugConfig, BcDebugSession};
 use crate::dap::native_dap::breakpoints::ids_to_keep;
@@ -20,6 +20,10 @@ use tracing::{info, warn};
 /// climbs with it. Oldest entries are evicted first (FIFO), preserving
 /// recent hits which are by far the most useful for the user.
 const HISTORY_CAP: usize = 10_000;
+
+/// The [`crate::dap::bc_debug::object_line_shift`] of a BC object, by object
+/// type and number. 0 for an object the workspace does not know.
+pub type LineShiftResolver = Box<dyn Fn(i32, i32) -> i64 + Send + Sync>;
 
 pub struct NativeDebugSession {
     pub session: BcDebugSession,
@@ -50,6 +54,8 @@ pub struct NativeDebugSession {
     /// OnAttachedToConnection (HubBasedDebuggerService.cs:117-120,148), so
     /// these are sent at that point, before configurationDone.
     queued: HashMap<String, QueuedBreakpoints>,
+    /// Turns BC's lines in Break locations and stack frames back into file lines.
+    line_shift: LineShiftResolver,
 }
 
 /// What `set_breakpoints` was called with while no client session was bound.
@@ -81,6 +87,17 @@ impl NativeDebugSession {
     /// `config` — BC server connection config (built from launch.json / debug.json).
     /// `access_token` — OAuth Bearer token for the BC tenant.
     pub async fn start(config: BcDebugConfig, access_token: &str) -> Result<Self> {
+        Self::start_resolving(config, access_token, Box::new(|_, _| 0)).await
+    }
+
+    /// [`Self::start`] for a workspace whose files can declare several
+    /// objects: `line_shift` gives each object's shift, so Break locations and
+    /// stack frames report the line in the file.
+    pub async fn start_resolving(
+        config: BcDebugConfig,
+        access_token: &str,
+        line_shift: LineShiftResolver,
+    ) -> Result<Self> {
         // A launch-style start: no hub `Attach` call. Microsoft's launch passes
         // attachOptions = null (DebugAdapterLaunchRequestHandlerBase.cs:~89),
         // and the Web client URL's debuggingcontext and sk bind the session.
@@ -99,6 +116,7 @@ impl NativeDebugSession {
             configured: false,
             configure_error: None,
             queued: HashMap::new(),
+            line_shift,
         })
     }
 
@@ -299,9 +317,16 @@ impl NativeDebugSession {
                 let location = match location {
                     Some(loc) => {
                         self.last_object = loc.object_type.zip(loc.object_number);
+                        let shift = self.last_object.map_or(0, |(object_type, object_id)| {
+                            (self.line_shift)(object_type, object_id)
+                        });
                         Location {
                             file: String::new(),
-                            line: debugger_line_to_client(i64::from(loc.line), true) as u32,
+                            line: client_line_u32(server_line_to_client(
+                                i64::from(loc.line),
+                                true,
+                                shift,
+                            )),
                             column: debugger_column_to_client(i64::from(loc.column), true) as u32,
                             procedure: loc.procedure,
                         }
@@ -421,7 +446,7 @@ impl NativeDebugSession {
             session_id: self.session.connection_id.clone(),
             location: self.history.back().map(|h| h.location.clone()),
             stack: if is_stopped {
-                parse_bc_stack(&self.last_stack)
+                parse_bc_stack(&self.last_stack, &*self.line_shift)
             } else {
                 Vec::new()
             },
@@ -439,14 +464,24 @@ impl NativeDebugSession {
     /// Return the BC call stack for the current stop. This keeps the native BC
     /// wire fields intact and adds `frameId` (the zero-based array index) so an
     /// agent can feed a selected frame straight into variables/globals/expand
-    /// or eval without reverse-engineering the DAP frontend's mapping.
+    /// or eval without reverse-engineering the DAP frontend's mapping. A frame
+    /// with a `StatementSpan` line also gets `fileLine`, the one-based line in
+    /// the AL file that `state` shows. BC's `StatementSpan` lines are zero
+    /// based and count inside the object.
     pub async fn stack(&mut self) -> Result<serde_json::Value> {
         self.drain_events().await?;
+        let parsed = parse_bc_stack(&self.last_stack, &*self.line_shift);
         let mut frames = serde_json::Value::Array(self.last_stack.clone());
         if let Some(array) = frames.as_array_mut() {
             for (frame_id, frame) in array.iter_mut().enumerate() {
+                let has_line = frame
+                    .pointer("/StatementSpan/From/Line")
+                    .is_some_and(serde_json::Value::is_i64);
                 if let Some(object) = frame.as_object_mut() {
                     object.insert("frameId".to_string(), serde_json::json!(frame_id));
+                    if let Some(line) = parsed.get(frame_id).filter(|_| has_line) {
+                        object.insert("fileLine".to_string(), serde_json::json!(line.line));
+                    }
                 }
             }
         }
@@ -572,13 +607,13 @@ impl NativeDebugSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl NativeDebugSession {
     /// Test-only: wrap an already-constructed (fake) `BcDebugSession` without
     /// running the real connect / attach / configuration_done network handshake
     /// that [`NativeDebugSession::start`] performs. Uses the identical field
-    /// initialisers `start` does, so it introduces no new runtime behaviour and
-    /// is compiled only under `#[cfg(test)]`.
+    /// initialisers `start` does, so it introduces no new runtime behaviour.
+    /// Compiled under `cfg(test)` and the `test-support` feature.
     fn from_parts(session: BcDebugSession, config: BcDebugConfig) -> Self {
         Self {
             session,
@@ -591,9 +626,48 @@ impl NativeDebugSession {
             configured: false,
             configure_error: None,
             queued: HashMap::new(),
+            line_shift: Box::new(|_, _| 0),
         }
     }
 
+    /// Test-only: a session with `config` and no live connection, for tests in
+    /// other crates. `start` needs a Business Central connection, so it cannot
+    /// serve as the fixture.
+    pub fn test_with_config(config: BcDebugConfig) -> Self {
+        Self::from_parts(
+            BcDebugSession::test_disconnected_owned("test-connection"),
+            config,
+        )
+    }
+
+    /// Test-only: a session with `config` whose hub answers every call,
+    /// StopDebugging included, with the error `error`. Needs a tokio runtime.
+    pub fn test_refusing_with_config(config: BcDebugConfig, error: &str) -> Self {
+        Self::from_parts(
+            BcDebugSession::test_refusing("test-connection", error),
+            config,
+        )
+    }
+
+    /// Test-only: [`Self::test_refusing_with_config`] that also returns the
+    /// targets of the calls the hub received, in order.
+    pub fn test_refusing_recorded_with_config(
+        config: BcDebugConfig,
+        error: &str,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (session, targets) = BcDebugSession::test_refusing_recorded("test-connection", error);
+        (Self::from_parts(session, config), targets)
+    }
+
+    /// Test-only: a session with `config` whose hub answers no call. Needs a
+    /// tokio runtime.
+    pub fn test_silent_with_config(config: BcDebugConfig) -> Self {
+        Self::from_parts(BcDebugSession::test_silent("test-connection"), config)
+    }
+}
+
+#[cfg(test)]
+impl NativeDebugSession {
     /// Test-only: pre-populate the Break-event history so the pure `history()`
     /// filter / ordering logic can be exercised directly. `drain_events`
     /// records hits with empty `variables`, so the variable-name filter branch
@@ -675,13 +749,28 @@ fn parse_bc_variable(node: &serde_json::Value) -> Option<Variable> {
 /// Frames for the MCP stack view from the Break callback's `StackFrame[]`
 /// (StackFrame.cs: `MethodName`, `ObjectName`, `StatementSpan.From`). MCP
 /// clients count lines and columns from 1, like a DAP client with
-/// `linesStartAt1`.
-fn parse_bc_stack(frames: &[serde_json::Value]) -> Vec<StackFrame> {
+/// `linesStartAt1`. Each frame's line has its object's line shift taken off.
+fn parse_bc_stack(
+    frames: &[serde_json::Value],
+    line_shift: &dyn Fn(i32, i32) -> i64,
+) -> Vec<StackFrame> {
     frames
         .iter()
         .enumerate()
         .map(|(id, frame)| {
             let from = frame.get("StatementSpan").and_then(|span| span.get("From"));
+            let object_id = frame.get("ObjectId");
+            let object_number = |key: &str| {
+                object_id
+                    .and_then(|value| value.get(key))
+                    .and_then(|value| value.as_i64())
+                    .and_then(|value| i32::try_from(value).ok())
+            };
+            let shift = object_number("ObjectType")
+                .zip(object_number("ObjectNumber"))
+                .map_or(0, |(object_type, object_id)| {
+                    line_shift(object_type, object_id)
+                });
             StackFrame {
                 id: id as i64,
                 name: frame
@@ -696,7 +785,7 @@ fn parse_bc_stack(frames: &[serde_json::Value]) -> Vec<StackFrame> {
                 line: from
                     .and_then(|value| value.get("Line"))
                     .and_then(|value| value.as_i64())
-                    .map(|value| debugger_line_to_client(value, true) as u32)
+                    .map(|value| client_line_u32(server_line_to_client(value, true, shift)))
                     .unwrap_or(0),
                 column: from
                     .and_then(|value| value.get("Column"))
@@ -706,6 +795,11 @@ fn parse_bc_stack(frames: &[serde_json::Value]) -> Vec<StackFrame> {
             }
         })
         .collect()
+}
+
+/// A client line as `u32`. A negative result of a stale shift becomes 0.
+fn client_line_u32(line: i64) -> u32 {
+    u32::try_from(line.max(0)).unwrap_or(u32::MAX)
 }
 
 /// render a SystemTime as a UTC ISO-8601 timestamp without pulling in
@@ -1087,7 +1181,7 @@ mod parse_bc_variables_tests {
             (42, 30),
         )];
 
-        let stack = parse_bc_stack(&frames);
+        let stack = parse_bc_stack(&frames, &|_, _| 0);
         assert_eq!(stack[0].id, 0);
         assert_eq!(stack[0].name, "RunProbe - OnAction");
         assert_eq!(stack[0].source.as_deref(), Some("BJF Probe"));
@@ -1316,6 +1410,49 @@ mod native_session_tests {
         assert_eq!(history.len(), 1, "expected one recorded hit");
         assert_eq!(history[0].breakpoint_id, 91);
         assert_eq!(history[0].location.line, 42);
+    }
+
+    /// A3-opus-r5-01: codeunit 50100 is the second object of its file and
+    /// starts 21 lines down, so BC's line 8 is file line 30. A frame of
+    /// codeunit 50200, the only object of its file, keeps BC's line.
+    #[tokio::test]
+    async fn break_in_second_object_reports_file_lines() {
+        let (mut nds, fake) = attached_session("c1").await;
+        nds.line_shift = Box::new(|object_type, object_id| match (object_type, object_id) {
+            (5, 50100) => -21,
+            _ => 0,
+        });
+        fake.reply_ok("AddBreakpoint", breakpoint_definition(91));
+        nds.set_breakpoints("src/Two.al", &[(30, None)], 5, 50100, -21)
+            .await
+            .unwrap();
+        let added = bp_frames(&fake);
+        assert_eq!(added[0]["arguments"][1]["Line"], 8, "{added:?}");
+
+        let mut caller = stack_frame("Caller", (3, 4), (3, 20));
+        caller["ObjectId"] = json!({ "ObjectNumber": 50200, "ObjectType": 5 });
+        fake.push_callback(
+            "Break",
+            serde_json::Value::Array(break_args(
+                vec![stack_frame("OnRun", (8, 0), (8, 10)), caller],
+                "",
+            )),
+        );
+        fake.reply_ok("GetVariables", json!([]));
+        let state = nds.state().await.unwrap();
+
+        let history = nds.history(None);
+        assert_eq!(history[0].breakpoint_id, 91);
+        assert_eq!(history[0].location.line, 30);
+        assert_eq!(state.location.expect("break location").line, 30);
+        let lines: Vec<u32> = state.stack.iter().map(|frame| frame.line).collect();
+        assert_eq!(lines, vec![30, 4]);
+
+        // `stack` keeps BC's line inside the object and adds the file line.
+        let stack = nds.stack().await.unwrap();
+        assert_eq!(stack[0]["StatementSpan"]["From"]["Line"], 8, "{stack}");
+        assert_eq!(stack[0]["fileLine"], 30, "{stack}");
+        assert_eq!(stack[1]["fileLine"], 4, "{stack}");
     }
 
     #[tokio::test]

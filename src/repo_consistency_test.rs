@@ -266,6 +266,73 @@ fn every_checkout_discards_persisted_credentials() {
     );
 }
 
+/// Every workflow job names its own limit with a job level `timeout-minutes`.
+/// Without one, a hung runner keeps the job for GitHub's six-hour default.
+#[test]
+fn every_workflow_job_has_a_timeout() {
+    let workflows = [
+        ("ci.yml", include_str!("../.github/workflows/ci.yml")),
+        (
+            "release.yml",
+            include_str!("../.github/workflows/release.yml"),
+        ),
+        (
+            "verify-generated-assets.yml",
+            include_str!("../.github/workflows/verify-generated-assets.yml"),
+        ),
+    ];
+
+    for (file, source) in workflows {
+        let lines: Vec<&str> = source.lines().collect();
+        let jobs_at = lines
+            .iter()
+            .position(|line| *line == "jobs:")
+            .unwrap_or_else(|| panic!("{file} has no top level `jobs:` key"));
+        let section_end = lines[jobs_at + 1..]
+            .iter()
+            .position(|line| is_top_level_key(line))
+            .map_or(lines.len(), |offset| jobs_at + 1 + offset);
+        let starts: Vec<(usize, &str)> = (jobs_at + 1..section_end)
+            .filter_map(|index| job_key(lines[index]).map(|job| (index, job)))
+            .collect();
+        assert!(
+            !starts.is_empty(),
+            "{file} has no jobs under `jobs:`, so the timeout check would pass without checking"
+        );
+
+        for (position, &(start, job)) in starts.iter().enumerate() {
+            let end = starts
+                .get(position + 1)
+                .map_or(section_end, |&(next, _)| next);
+            assert!(
+                lines[start + 1..end]
+                    .iter()
+                    .any(|line| line.starts_with("    timeout-minutes:")),
+                "{file}: job `{job}` has no job level `timeout-minutes:` (4 spaces) before the next job"
+            );
+        }
+    }
+}
+
+/// A line that opens a top level key: no indent, not a comment.
+fn is_top_level_key(line: &str) -> bool {
+    !line.is_empty() && !line.starts_with([' ', '#'])
+}
+
+/// The name of a job key at two spaces of indent, such as `  cargo-deny:`.
+fn job_key(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("  ")?;
+    if rest.starts_with(' ') {
+        return None;
+    }
+    let (name, after) = rest.split_once(':')?;
+    let is_identifier = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (is_identifier && (after.is_empty() || after.starts_with(' '))).then_some(name)
+}
+
 #[test]
 fn github_repo_is_owner_slash_repo() {
     assert!(
@@ -289,7 +356,7 @@ fn github_repo_is_owner_slash_repo() {
 /// extension ignores (see `settings::resolve_server_launch`).
 #[test]
 fn an_unusable_release_names_the_version_and_both_routes() {
-    let msg = release_unavailable_message("v0.4.0", "no releases found");
+    let msg = release_unavailable_message("v0.4.0", "no releases found", false);
     assert!(
         msg.contains("v0.4.0") && msg.contains("no releases found"),
         "{msg}"
@@ -300,6 +367,45 @@ fn an_unusable_release_names_the_version_and_both_routes() {
         "{msg}"
     );
     assert!(!msg.contains("\"path\": \""), "{msg}");
+}
+
+/// On Windows `make install` stops at once, so the text names a clone of a
+/// published tag. It must not send the user to the tag that just failed.
+#[test]
+fn an_unusable_release_on_windows_names_a_published_tag_clone() {
+    let msg = release_unavailable_message("v0.4.0", "no releases found", true);
+    assert!(
+        msg.contains("v0.4.0") && msg.contains("no releases found"),
+        "{msg}"
+    );
+    assert!(!msg.contains("make install` in"), "{msg}");
+    assert!(msg.contains("does not run on Windows"), "{msg}");
+    assert!(
+        msg.contains("git clone --recurse-submodules --branch <that tag>"),
+        "{msg}"
+    );
+    assert!(!msg.contains("--branch v0.4.0"), "{msg}");
+    assert!(
+        msg.contains(&format!("https://github.com/{GITHUB_REPO}/releases")),
+        "{msg}"
+    );
+}
+
+/// al-lsp recognises a release download by the directory the extension
+/// unpacks it into. Both sides must name the same directory.
+#[test]
+fn al_lsp_knows_the_release_download_directory() {
+    let dir = format!(
+        "{}{}",
+        crate::RELEASE_DIR_PREFIX,
+        crate::release_tag("0.4.0+git.a")
+    );
+    assert_eq!(dir, "al-lsp-v0.4.0");
+    let al_lsp = include_str!("../crates/al-lsp/src/extension_build.rs");
+    assert!(
+        al_lsp.contains("pub const RELEASE_DIR_PREFIX: &str = \"al-lsp-v\";"),
+        "crates/al-lsp/src/extension_build.rs must name the `al-lsp-v` release directory"
+    );
 }
 
 /// Committed code must always target a released extension API.
@@ -686,9 +792,10 @@ fn cloud_debug_snippets_carry_a_tenant() {
 /// were removed and later restored (commit 3bc8a90e), and one of the two
 /// passages that describe them was left saying the package ships none, so a
 /// reader who stopped at the first section concluded the tasks did not exist.
-/// Tie both numbers to the file they describe.
+/// A count in the prose went stale the same way when a task was added, so the
+/// docs name the file and give no count.
 #[test]
-fn readme_task_count_matches_the_shipped_language_package() {
+fn docs_name_the_shipped_task_file_and_give_no_task_count() {
     let readme = include_str!("../README.md");
     let tasks: serde_json::Value = serde_json::from_str(include_str!("../languages/al/tasks.json"))
         .expect("languages/al/tasks.json must be valid JSON");
@@ -699,15 +806,36 @@ fn readme_task_count_matches_the_shipped_language_package() {
     assert!(
         !tasks.is_empty(),
         "languages/al/tasks.json is empty, so every README passage describing \
-         the shipped tasks needs rewriting, not just this count"
+         the shipped tasks needs rewriting"
     );
-    let claim = format!("ships {} static tasks", tasks.len());
-    assert!(
-        readme.contains(&claim),
-        "languages/al/tasks.json has {} tasks, but README.md does not say \
-         {claim:?}. Update the passage rather than leaving the two to drift.",
-        tasks.len()
-    );
+    let claim = "ships the tasks in `languages/al/tasks.json`";
+    assert!(readme.contains(claim), "README.md does not say {claim:?}");
+    for (name, text) in [
+        ("README.md", readme),
+        ("ROADMAP.md", include_str!("../ROADMAP.md")),
+        (
+            "Docs/features/cli-and-tui.md",
+            include_str!("../Docs/features/cli-and-tui.md"),
+        ),
+        (
+            "Docs/gaps-and-future-work.md",
+            include_str!("../Docs/gaps-and-future-work.md"),
+        ),
+    ] {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for window in words.windows(3) {
+            let counted = window[0].chars().all(|c| c.is_ascii_digit())
+                && (window[1].starts_with("tasks")
+                    || (matches!(window[1], "static" | "shipped")
+                        && window[2].starts_with("tasks")));
+            assert!(
+                !counted,
+                "{name} gives a task count ({:?}). Name `languages/al/tasks.json` \
+                 instead, so the text does not drift from the file.",
+                window.join(" ")
+            );
+        }
+    }
 
     // Every task runs `al-explorer`, which is why the README tells the reader
     // to put it on PATH. A task with another command would make that advice
@@ -910,5 +1038,195 @@ fn extension_and_al_lsp_versions_are_equal() {
         (extension_toml.as_str(), root.as_str()),
         (lsp.as_str(), lsp.as_str()),
         "extension.toml, root Cargo.toml and crates/al-lsp/Cargo.toml versions must be equal"
+    );
+}
+
+/// The release dry-run recipe echoes `--- k/N` for each step, and
+/// `Docs/testing-guide.md` section 7 lists the same steps. This fails when a
+/// step is added or removed in only one of them.
+#[test]
+fn release_dryrun_steps_match_the_testing_guide() {
+    fn step_marker(line: &str) -> Option<(usize, usize)> {
+        let rest = line.split("--- ").nth(1)?;
+        let (k, rest) = rest.split_once('/')?;
+        let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        Some((k.parse().ok()?, n.parse().ok()?))
+    }
+
+    let makefile = include_str!("../Makefile");
+    let mut in_recipe = false;
+    let mut markers = Vec::new();
+    for line in makefile.lines() {
+        if line.starts_with("release-dryrun:") {
+            in_recipe = true;
+        } else if in_recipe && !line.is_empty() && !line.starts_with('\t') && !line.starts_with('#')
+        {
+            break;
+        } else if in_recipe {
+            markers.extend(step_marker(line));
+        }
+    }
+    assert!(
+        !markers.is_empty(),
+        "release-dryrun has no `--- k/N` step echoes"
+    );
+    let total = markers[0].1;
+    assert!(total > 0, "release-dryrun declares zero steps");
+    assert!(
+        markers.iter().all(|&(_, n)| n == total),
+        "release-dryrun step echoes disagree on the total: {markers:?}"
+    );
+    let numbers: Vec<usize> = markers.iter().map(|&(k, _)| k).collect();
+    let expected: Vec<usize> = (1..=total).collect();
+    assert_eq!(
+        numbers, expected,
+        "release-dryrun echoes steps {numbers:?}, expected 1 to {total} in order"
+    );
+
+    let guide = include_str!("../Docs/testing-guide.md");
+    let mut lines = guide.lines();
+    assert!(
+        lines
+            .by_ref()
+            .any(|line| line.trim_end() == "## 7. Release dry-run"),
+        "Docs/testing-guide.md has no `## 7. Release dry-run` heading"
+    );
+    let items = lines
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| {
+            line.split_once('.')
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    assert_eq!(
+        items, total,
+        "Docs/testing-guide.md section 7 lists {items} numbered steps, but release-dryrun runs {total}"
+    );
+}
+
+/// The lines of job `job` in a workflow, from its key to the next job key.
+fn job_lines<'a>(source: &'a str, job: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| job_key(line) == Some(job))
+        .unwrap_or_else(|| panic!("no job `{job}`"));
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| job_key(line).is_some() || is_top_level_key(line))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    lines[start..end].to_vec()
+}
+
+/// The numbers in the value of a `timeout-minutes:` line, comment excluded.
+/// A matrix expression such as `${{ cond && 90 || 45 }}` gives both.
+fn timeout_minutes(line: &str) -> Vec<u64> {
+    let value = line.split_once("timeout-minutes:").map_or("", |(_, v)| v);
+    let value = value.split('#').next().unwrap_or("");
+    value
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// release.yml builds `x86_64-apple-darwin` on a macOS runner, so the dev
+/// semantic build must too.
+#[test]
+fn semantic_other_os_builds_the_x86_64_macos_target() {
+    let ci = include_str!("../.github/workflows/ci.yml");
+    let release = include_str!("../.github/workflows/release.yml");
+    assert!(release.contains("target: x86_64-apple-darwin"));
+    let job = job_lines(ci, "semantic-other-os").join("\n");
+    assert!(
+        job.contains("target: x86_64-apple-darwin"),
+        "semantic-other-os has no x86_64-apple-darwin leg"
+    );
+    assert!(
+        job.contains("${{ matrix.target || 'host' }}-cargo-"),
+        "each semantic-other-os leg needs its own cache key, with the target before `cargo-`"
+    );
+}
+
+/// The build script runs inside the cross image, so every `cross build` step
+/// passes the commit in, and the commit is recorded with the 12 characters the
+/// extension stamp uses.
+#[test]
+fn every_cross_build_passes_the_commit() {
+    for (file, source) in [
+        ("ci.yml", include_str!("../.github/workflows/ci.yml")),
+        (
+            "release.yml",
+            include_str!("../.github/workflows/release.yml"),
+        ),
+    ] {
+        assert!(
+            source.contains(
+                r#"echo "AL_BUILD_HASH=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV""#
+            ),
+            "{file} does not record AL_BUILD_HASH"
+        );
+        let lines: Vec<&str> = source.lines().collect();
+        let builds: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].contains("run: cross build "))
+            .collect();
+        assert!(!builds.is_empty(), "{file} has no cross build step");
+        for at in builds {
+            let step_start = (0..at)
+                .rev()
+                .find(|&i| lines[i].trim_start().starts_with("- name:"))
+                .unwrap_or_else(|| panic!("{file}:{} has no step name", at + 1));
+            assert!(
+                lines[step_start..at]
+                    .iter()
+                    .any(|line| line.contains("CROSS_CONTAINER_OPTS:")
+                        && line.contains("-e AL_BUILD_HASH")),
+                "{file}:{}: the cross build does not pass AL_BUILD_HASH into the container",
+                at + 1
+            );
+        }
+    }
+}
+
+/// The release preflight waits CI_TIMEOUT_SECONDS for the CI run. The wait must
+/// outlast the longest ci.yml job limit, and the preflight job must outlast the wait.
+#[test]
+fn release_ci_wait_outlasts_every_ci_job() {
+    let ci = include_str!("../.github/workflows/ci.yml");
+    let release = include_str!("../.github/workflows/release.yml");
+    let longest_ci_minutes = ci
+        .lines()
+        .filter(|line| line.starts_with("    timeout-minutes:"))
+        .flat_map(timeout_minutes)
+        .max()
+        .expect("ci.yml has job timeouts");
+    let wait_seconds: u64 = release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("CI_TIMEOUT_SECONDS:"))
+        .map(|value| value.trim().trim_matches('"').parse().expect("a number"))
+        .expect("release.yml sets CI_TIMEOUT_SECONDS");
+    // A maintainer who runs `check-release-hygiene.sh --require-ci` locally gets the
+    // script's default, so it must outlast the same jobs.
+    let script_default_seconds: u64 = include_str!("../scripts/check-release-hygiene.sh")
+        .lines()
+        .find_map(|line| line.strip_prefix("CI_TIMEOUT_SECONDS=\"${CI_TIMEOUT_SECONDS:-"))
+        .and_then(|rest| rest.strip_suffix("}\""))
+        .map(|value| value.parse().expect("a number"))
+        .expect("check-release-hygiene.sh sets a CI_TIMEOUT_SECONDS default");
+    let preflight_minutes = job_lines(release, "release-preflight")
+        .iter()
+        .find(|line| line.starts_with("    timeout-minutes:"))
+        .map(|line| timeout_minutes(line)[0])
+        .expect("release-preflight has a timeout");
+    assert!(
+        wait_seconds > longest_ci_minutes * 60,
+        "CI_TIMEOUT_SECONDS {wait_seconds} must exceed the longest ci.yml job limit ({longest_ci_minutes} min)"
+    );
+    assert!(
+        script_default_seconds > longest_ci_minutes * 60,
+        "the CI_TIMEOUT_SECONDS default {script_default_seconds} in check-release-hygiene.sh must exceed the longest ci.yml job limit ({longest_ci_minutes} min)"
+    );
+    assert!(
+        preflight_minutes * 60 > wait_seconds,
+        "release-preflight limit {preflight_minutes} min must outlast the CI wait ({wait_seconds} s)"
     );
 }

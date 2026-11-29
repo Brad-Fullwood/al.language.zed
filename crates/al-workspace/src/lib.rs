@@ -5,19 +5,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod call_graph_reuse;
 mod dependency_sources;
 mod doctor;
+mod project_pass_cache;
 mod semantic_lifecycle;
 mod semantic_project;
 mod source_cache;
 mod test_results;
+mod virtual_documents;
+
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };
 pub use doctor::{doctor, DoctorReport, ProjectInfo, ToolchainInfo};
 pub use semantic_lifecycle::{
     ensure_builtins_loaded, ensure_error_codes_loaded, get_or_init_bridge, restart_bridge,
-    restart_bridge_if_current, set_builtins, shutdown_bridge,
+    restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
 pub use source_cache::{PackageKey, SourceSummaryCache};
@@ -25,6 +29,7 @@ pub use test_results::{
     project_data_dir, prune_project_data_dirs, prune_project_data_dirs_under, PruneReport,
     TestResultStore,
 };
+pub use virtual_documents::is_virtual_package_file;
 
 use al_project::project::AlProject;
 use al_project::toolchain::AlToolchain;
@@ -72,6 +77,17 @@ impl From<&al_symbols::model::SymbolPackage> for PackageInfo {
 }
 
 type DependencyFingerprint = Vec<(PathBuf, u64, std::time::SystemTime)>;
+
+/// The workspace generation, the call graph invalidation revision and the
+/// dependency package files, from [`Workspace::project_pass_stamp`]. A package
+/// load or a daemon file refresh can invalidate the call graph without a new
+/// generation, so the generation alone does not say a pass result is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPassStamp {
+    generation: u64,
+    call_graph: u64,
+    packages: DependencyFingerprint,
+}
 
 struct DependencySourceCache {
     /// `(canonical app path, byte length, modified time)` in stable order.
@@ -399,6 +415,10 @@ pub enum CallGraphBuildError {
     State(#[from] WorkspaceStateError),
 }
 
+#[cfg(test)]
+pub(crate) type BridgeFactory =
+    Box<dyn Fn() -> Result<al_semantic::SemanticBridge, al_semantic::SemanticError> + Send + Sync>;
+
 /// ## Lock strategy
 ///
 /// Two RwLock flavors are used intentionally:
@@ -431,6 +451,11 @@ pub struct Workspace {
     /// generation. LSP request handlers hold a read guard while querying; a
     /// reindex holds the write guard only for the final in-memory swap.
     pub generation_lock: tokio::sync::RwLock<()>,
+    /// Held by every diagnostics publish around its "is the input still
+    /// current" check and its send, and by the clear a document close sends.
+    /// So a report checked before a close reaches the client before the
+    /// close's clear, without holding edits behind client I/O.
+    pub diagnostic_publication: tokio::sync::Mutex<()>,
     /// Monotonic publication revision used by operations that stage work under
     /// a read guard and then upgrade by reacquiring the write lock.
     pub generation_revision: std::sync::atomic::AtomicU64,
@@ -451,6 +476,9 @@ pub struct Workspace {
     pub error_codes: DashMap<String, String>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
     pub bridge_restart_count: std::sync::atomic::AtomicU32,
+    /// Builds the bridge value in tests instead of loading the runtime.
+    #[cfg(test)]
+    pub(crate) bridge_factory: std::sync::OnceLock<BridgeFactory>,
     /// One-shot guard for user-visible initialization failure notifications.
     pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
@@ -527,12 +555,17 @@ pub struct Workspace {
     dependency_source_progress: DependencySourceProgress,
     /// Whether the call graph build is running, readable while it runs.
     call_graph_progress: CallGraphProgress,
+    /// Whole-project pass results of the current generation. See
+    /// [`cached_project_pass`](Self::cached_project_pass).
+    project_pass_cache: project_pass_cache::ProjectPassCache,
     /// How many times the call graph has actually been built.
     ///
     /// Exists so single-flight is testable: a cold build is 86 s on a project
     /// with Base Application, and concurrent or retried callers running their
     /// own copy of it is the difference between one wait and several.
     call_graph_builds: std::sync::atomic::AtomicU64,
+    /// The last full call graph build, reused after body edits.
+    call_graph_reuse: call_graph_reuse::CallGraphReuse,
     /// Active profiler session loaded from a `.alcpuprofile` file.
     ///
     /// When a profile is loaded the hints are stored here so that `code_lens`
@@ -608,12 +641,15 @@ impl Workspace {
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
             generation_lock: tokio::sync::RwLock::new(()),
+            diagnostic_publication: tokio::sync::Mutex::new(()),
             generation_revision: std::sync::atomic::AtomicU64::new(0),
             package_revision: std::sync::atomic::AtomicU64::new(0),
             config: RwLock::new(AlConfig::default()),
             builtins: std::sync::RwLock::new(Arc::new(Vec::new())),
             error_codes: DashMap::new(),
             bridge_restart_count: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            bridge_factory: std::sync::OnceLock::new(),
             semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
             package_info: std::sync::RwLock::new(Vec::new()),
             semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
@@ -632,7 +668,9 @@ impl Workspace {
             source_summary_cache: std::sync::OnceLock::new(),
             dependency_source_progress: DependencySourceProgress::default(),
             call_graph_progress: CallGraphProgress::default(),
+            project_pass_cache: project_pass_cache::ProjectPassCache::default(),
             call_graph_builds: std::sync::atomic::AtomicU64::new(0),
+            call_graph_reuse: call_graph_reuse::CallGraphReuse::default(),
             profiler_session: std::sync::RwLock::new(None),
             test_results: std::sync::RwLock::new(None),
             last_compile_affected: tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -753,6 +791,8 @@ impl Workspace {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.call_invalidation_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.call_graph_reuse.note_unknown_edit();
+        self.call_graph_reuse.forget();
         reset_optional_cache(&self.insight_graph, "insight_graph");
         reset_optional_cache(&self.insight_graph_revision, "insight_graph_revision");
         reset_optional_cache(&self.call_graph, "call_graph");
@@ -763,8 +803,24 @@ impl Workspace {
         );
     }
 
-    /// Invalidate the call graph while retaining the insight graph.
+    /// Invalidate the call graph while retaining the insight graph. The next
+    /// build is a full one.
     pub fn invalidate_call_graph_only(&self) {
+        self.call_graph_reuse.note_unknown_edit();
+        self.invalidate_call_graph_revision();
+    }
+
+    /// Invalidate the call graph after an edit of `path` that changed no
+    /// object or procedure declaration. The next build reuses the last full
+    /// one when the declarations of `path` still match it.
+    pub fn invalidate_call_graph_for_edit(&self, path: &std::path::Path) {
+        // Noted before the revision moves, so a build that sees the new
+        // revision also sees the path.
+        self.call_graph_reuse.note_edit(path);
+        self.invalidate_call_graph_revision();
+    }
+
+    fn invalidate_call_graph_revision(&self) {
         self.call_invalidation_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         reset_optional_cache(&self.call_graph, "call_graph");
@@ -813,6 +869,45 @@ impl Workspace {
             .map(|(_, index)| index)
     }
 
+    /// The result of the whole-project pass named `key`, computed by
+    /// `compute` once per workspace generation, call graph invalidation and
+    /// dependency package set.
+    ///
+    /// Concurrent callers wait for the first one and share its result. A
+    /// result computed while the generation moved is returned but not kept.
+    /// `compute` must read only the workspace sources, symbols and dependency
+    /// packages, and must not call this method itself.
+    pub fn cached_project_pass<T, E>(
+        &self,
+        key: &'static str,
+        compute: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: std::any::Any + Send + Sync,
+    {
+        self.project_pass_cache.get_or_compute(
+            key,
+            || {
+                (
+                    (self.generation_revision(), self.call_graph_revision_now()),
+                    self.dependency_package_fingerprint_reporting().0,
+                )
+            },
+            compute,
+        )
+    }
+
+    /// The inputs [`cached_project_pass`](Self::cached_project_pass) keys a
+    /// result on, for a caller that keeps its own cache of a pass that reads
+    /// the symbols or the call graph.
+    pub fn project_pass_stamp(&self) -> ProjectPassStamp {
+        ProjectPassStamp {
+            generation: self.generation_revision(),
+            call_graph: self.call_graph_revision_now(),
+            packages: self.dependency_package_fingerprint_reporting().0,
+        }
+    }
+
     /// How many embedded `.al` files the current dependency-source generation
     /// had to skip (unparseable or declaration-free).
     ///
@@ -856,75 +951,85 @@ impl Workspace {
             }
         }
 
-        let mut cache = self
-            .dependency_source_index
-            .write()
-            .map_err(|_| WorkspaceStateError::poisoned("dependency_source_index"))?;
-        if let Some(existing) = cache
-            .as_ref()
-            .filter(|existing| existing.fingerprint == fingerprint)
-        {
-            return Ok((fingerprint, Arc::clone(&existing.index)));
-        }
+        // Summarising every package reads and parses each `.app`, so run it under
+        // block_in_place like the call graph build below (neon-12).
+        let build = || -> Result<_, DependencySourceError> {
+            let mut cache = self
+                .dependency_source_index
+                .write()
+                .map_err(|_| WorkspaceStateError::poisoned("dependency_source_index"))?;
+            if let Some(existing) = cache
+                .as_ref()
+                .filter(|existing| existing.fingerprint == fingerprint)
+            {
+                return Ok((fingerprint, Arc::clone(&existing.index)));
+            }
 
-        let mut packages = Vec::with_capacity(fingerprint.len());
-        let mut skipped_files = 0usize;
-        let mut files_done = 0usize;
-        let mut from_disk = 0usize;
-        let mut entries = std::collections::HashSet::new();
-        // Decided once: a generation that finds the directory open to other
-        // users reads nothing from it, even after its own writes close it.
-        let disk_readable = self
-            .source_summary_cache
-            .get()
-            .is_some_and(SourceSummaryCache::is_readable);
-        self.dependency_source_progress.begin(fingerprint.len());
-        for (app_path, _, _) in &fingerprint {
-            self.dependency_source_progress.finished_package(files_done);
-            // Degrade per package the way the build degrades per file: one
-            // `.app` whose embedded source trips a limit, or that was
-            // rewritten mid-build, must not take call-graph and insight
-            // features down for every other package.
-            match self.package_source_summary(app_path, disk_readable) {
-                Ok(loaded) => {
-                    skipped_files += loaded.summary.skipped_files;
-                    files_done += loaded.summary.files.len();
-                    if loaded.from_disk {
-                        from_disk += 1;
-                        self.dependency_source_progress.loaded_package_from_disk();
+            let mut packages = Vec::with_capacity(fingerprint.len());
+            let mut skipped_files = 0usize;
+            let mut files_done = 0usize;
+            let mut from_disk = 0usize;
+            let mut entries = std::collections::HashSet::new();
+            // Decided once: a generation that finds the directory open to other
+            // users reads nothing from it, even after its own writes close it.
+            let disk_readable = self
+                .source_summary_cache
+                .get()
+                .is_some_and(SourceSummaryCache::is_readable);
+            self.dependency_source_progress.begin(fingerprint.len());
+            for (app_path, _, _) in &fingerprint {
+                self.dependency_source_progress.finished_package(files_done);
+                // Degrade per package the way the build degrades per file: one
+                // `.app` whose embedded source trips a limit, or that was
+                // rewritten mid-build, must not take call-graph and insight
+                // features down for every other package.
+                match self.package_source_summary(app_path, disk_readable) {
+                    Ok(loaded) => {
+                        skipped_files += loaded.summary.skipped_files;
+                        files_done += loaded.summary.files.len();
+                        if loaded.from_disk {
+                            from_disk += 1;
+                            self.dependency_source_progress.loaded_package_from_disk();
+                        }
+                        entries.extend(loaded.entry);
+                        packages.push((app_path.clone(), loaded.summary));
                     }
-                    entries.extend(loaded.entry);
-                    packages.push((app_path.clone(), loaded.summary));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "dependency source index: skipping a package whose source cannot be summarized"
-                    );
-                    skipped_packages.push(error.to_string());
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "dependency source index: skipping a package whose source cannot be summarized"
+                        );
+                        skipped_packages.push(error.to_string());
+                    }
                 }
             }
+            if let Some(disk) = self.source_summary_cache.get() {
+                disk.retain(&entries);
+            }
+            let index = Arc::new(DependencySources::new(packages));
+            self.dependency_source_progress.finish(index.len());
+            tracing::info!(
+                packages = fingerprint.len(),
+                packages_from_disk = from_disk,
+                source_files = index.len(),
+                skipped_files,
+                skipped_packages = skipped_packages.len(),
+                "dependency AL source index ready"
+            );
+            *cache = Some(DependencySourceCache {
+                fingerprint: fingerprint.clone(),
+                index: Arc::clone(&index),
+                skipped_files,
+                skipped_packages,
+            });
+            Ok((fingerprint, index))
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(build)
+            }
+            _ => build(),
         }
-        if let Some(disk) = self.source_summary_cache.get() {
-            disk.retain(&entries);
-        }
-        let index = Arc::new(DependencySources::new(packages));
-        self.dependency_source_progress.finish(index.len());
-        tracing::info!(
-            packages = fingerprint.len(),
-            packages_from_disk = from_disk,
-            source_files = index.len(),
-            skipped_files,
-            skipped_packages = skipped_packages.len(),
-            "dependency AL source index ready"
-        );
-        *cache = Some(DependencySourceCache {
-            fingerprint: fingerprint.clone(),
-            index: Arc::clone(&index),
-            skipped_files,
-            skipped_packages,
-        });
-        Ok((fingerprint, index))
     }
 
     /// Keep package summaries in `cache` between starts. Returns `false` when
@@ -1111,7 +1216,8 @@ impl Workspace {
     /// looked uncalled. Holding `call_graph_build_lock` keeps a rebuild from
     /// publishing a new graph while this fills in the current one; the lock
     /// order (build lock, then graph locks) is the builder's own.
-    /// Already-resolved procedures are skipped, so repeat calls are cheap.
+    /// A graph this call completed returns at once: every invalidation
+    /// replaces the cached graph, and a new graph starts incomplete.
     pub fn complete_workspace_call_edges(&self) -> Result<(), CallGraphBuildError> {
         drop(self.get_or_build_call_graph()?);
         let _build_lock = self
@@ -1134,6 +1240,9 @@ impl Workspace {
         let Some(call_graph) = guard.as_mut() else {
             return Ok(());
         };
+        if call_graph.workspace_edges_complete() {
+            return Ok(());
+        }
         let mut resolve = || {
             al_insight::calls::resolve_all_workspace_call_edges(
                 &self.file_index,
@@ -1148,6 +1257,7 @@ impl Workspace {
             }
             _ => resolve(),
         }?;
+        call_graph.mark_workspace_edges_complete();
         Ok(())
     }
 
@@ -1249,40 +1359,36 @@ impl Workspace {
         self.call_graph_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let build_mark = self.call_graph_progress.begin();
+        let dependency_files = dependency_sources.files();
         let build = || {
-            let mut graph = InsightGraph::new();
-            graph.build_from_index(&self.symbols);
-            al_insight::calls::register_workspace_nodes(
-                &self.file_index,
-                &self.symbols,
-                &mut graph,
-            )?;
-            let dependency_files = dependency_sources.files();
-            al_insight::calls::register_dependency_summary_nodes(&dependency_files, &mut graph)?;
-            let insight = Arc::new(graph);
-
-            let mut cg = CallGraph::build_from_insight(&insight);
-            al_insight::calls::populate_workspace_call_edges(
-                &self.file_index,
-                &self.symbols,
-                &insight,
-                &mut cg,
-            )?;
-            al_insight::calls::link_interface_implementers(&self.symbols, &insight, &mut cg);
-            al_insight::calls::populate_summary_call_edges(
+            // After edits inside procedure bodies only the call edges change:
+            // keep the insight graph and node table of the last full build,
+            // resolve the workspace edges again and replay the recorded
+            // dependency summary edges.
+            if let Some(built) = self.reuse_call_graph(
+                built_at_insight_revision,
+                &dependency_fingerprint,
                 &dependency_files,
-                &self.symbols,
-                &insight,
-                &mut cg,
-            )?;
-            Ok::<_, CallGraphBuildError>((insight, cg))
+            ) {
+                return Ok((built, None));
+            }
+            let (built, record) = self.full_call_graph_build(&dependency_files)?;
+            Ok::<_, CallGraphBuildError>((built, Some(record)))
         };
-        let (insight, cg) = match tokio::runtime::Handle::try_current() {
+        let ((insight, cg), record) = match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(build)
             }
             _ => build(),
         }?;
+        if let Some(record) = record {
+            self.keep_call_graph_build(
+                &insight,
+                built_at_insight_revision,
+                dependency_fingerprint.clone(),
+                record,
+            );
+        }
 
         // Acquire every publication lock before mutating any of them. If one
         // lock is poisoned, no partial graph generation is published.
@@ -1534,10 +1640,9 @@ pub async fn initialize_core_workspace(
             let pkg_info: Vec<PackageInfo> = loaded.iter().map(PackageInfo::from).collect();
             workspace.replace_package_info(pkg_info);
 
-            // Scan workspace .al files. file_index.scan walks the tree
-            // synchronously (read_dir + read_to_string per file) so wrap
-            // it in block_in_place — we still hold the &Workspace borrow.
-            file_count = tokio::task::block_in_place(|| workspace.file_index.scan(&project.root))?;
+            // Scan workspace .al files. The helper runs the synchronous walk
+            // in block_in_place because this still holds the &Workspace borrow.
+            file_count = scan_workspace_files(&workspace.file_index, &project.root)?;
 
             *workspace.project.write().await = Some(project);
             workspace.project_file_stamps.lock().await.packages = Some(packages_stamp);
@@ -1552,9 +1657,8 @@ pub async fn initialize_core_workspace(
         Err(al_project::errors::DiscoveryError::NoProjectFound { .. }) => {
             tracing::info!(root = %project_root.display(), "workspace: no app.json; using syntax-only workspace");
 
-            // Still scan for .al files even without a project. Same
-            // block_in_place bridge as the happy path above.
-            file_count = tokio::task::block_in_place(|| workspace.file_index.scan(project_root))?;
+            // Still scan for .al files even without a project.
+            file_count = scan_workspace_files(&workspace.file_index, project_root)?;
         }
         Err(e) => {
             tracing::warn!(error = %e, root = %project_root.display(), "workspace: project discovery failed");
@@ -1610,6 +1714,30 @@ fn file_object_identities(
         .collect()
 }
 
+/// The manifest `preprocessorSymbols` of the package a virtual source file
+/// belongs to. Virtual files sit in `virtual_file::cache_dir()/<package>/`,
+/// where no `app.json` exists, so the file index finds no symbols for them.
+/// Same-named packages share a folder: the symbols are used only when every
+/// such package lists the same ones. `None` for any other path.
+fn virtual_file_symbols(workspace: &Workspace, path: &Path) -> Option<Arc<[String]>> {
+    let package_dir = path.parent()?;
+    if package_dir.parent()? != al_symbols::virtual_file::cache_dir() {
+        return None;
+    }
+    let dir_name = package_dir.file_name()?.to_str()?;
+    let mut found: Option<Arc<[String]>> = None;
+    for app_path in workspace.symbols.app_paths_in_package_dir(dir_name) {
+        let symbols = al_symbols::source_index::get_or_build(&app_path)
+            .ok()?
+            .preprocessor_symbols();
+        match &found {
+            Some(previous) if *previous != symbols => return None,
+            _ => found = Some(symbols),
+        }
+    }
+    found
+}
+
 /// Update workspace index and document cache when a file is opened or changed.
 ///
 /// Parses the text exactly once, warms the document cache with the resulting
@@ -1622,7 +1750,10 @@ fn file_object_identities(
 pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     let symbols = uri
         .to_file_path()
-        .map(|path| workspace.file_index.preprocessor_symbols_for(&path))
+        .map(|path| {
+            virtual_file_symbols(workspace, &path)
+                .unwrap_or_else(|| workspace.file_index.preprocessor_symbols_for(&path))
+        })
         .unwrap_or_default();
     workspace
         .documents
@@ -1637,6 +1768,12 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     // Capture procedure names before re-indexing to distinguish topology
     // changes from body-only edits.
     let topology_change = if let Ok(path) = uri.to_file_path() {
+        if is_virtual_package_file(&path) {
+            // A package source file stays out of the workspace file index, so
+            // the workspace and its graphs are unchanged.
+            workspace.mark_generation_changed();
+            return;
+        }
         let previous_identity = file_object_identities(workspace, &path);
         let prev_procs: std::collections::HashSet<String> = workspace
             .file_index
@@ -1653,6 +1790,15 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
             workspace.symbols.invalidate_composed(name);
         }
         if previous_identity.is_empty() && new_identity.is_empty() {
+            workspace.symbols.invalidate_all_composed();
+        }
+        // An extension's composed view is cached under its base object's name,
+        // which the per-name calls above do not reach (neon-05).
+        if previous_identity
+            .iter()
+            .chain(&new_identity)
+            .any(|(kind, _, _)| kind.ends_with("extension"))
+        {
             workspace.symbols.invalidate_all_composed();
         }
 
@@ -1673,13 +1819,38 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     if topology_change {
         workspace.invalidate_insight_graph();
     } else {
-        // Body-only edit — call edges may have shifted, but the insight
-        // graph's node topology is still valid. Drop only call_graph so
-        // the next cross-file query pays the (~smaller) call-graph rebuild
-        // instead of the full insight + call build.
-        workspace.invalidate_call_graph_only();
+        // An edit that changed no object or procedure: the next call graph
+        // build reuses the insight graph and node table of the last full
+        // build and resolves the call edges again.
+        match uri.to_file_path() {
+            Ok(path) => workspace.invalidate_call_graph_for_edit(&path),
+            Err(()) => workspace.invalidate_call_graph_only(),
+        }
     }
     workspace.mark_generation_changed();
+}
+
+/// Scan the `.al` files under `root`. The walk and the reads are synchronous,
+/// so they run under `block_in_place`. Each file the scan set aside is logged.
+fn scan_workspace_files(
+    file_index: &FileIndex,
+    root: &Path,
+) -> Result<usize, al_source::file_index::ScanError> {
+    let (count, skipped) = tokio::task::block_in_place(|| file_index.scan_reporting(root))?;
+    warn_skipped_files(&skipped);
+    Ok(count)
+}
+
+/// Log each file a scan set aside. It stays out of the index until a later
+/// scan reads it cleanly.
+fn warn_skipped_files(skipped: &[(PathBuf, String)]) {
+    for (path, reason) in skipped {
+        tracing::warn!(
+            path = %path.display(),
+            reason = %reason,
+            "workspace: AL file skipped, not indexed"
+        );
+    }
 }
 
 /// Bring the file index in line with the `.al` files under `root` on disk:
@@ -1696,6 +1867,7 @@ pub fn refresh_workspace_files(
     root: &std::path::Path,
 ) -> Result<al_source::file_index::ScanDelta, al_source::file_index::ScanError> {
     let delta = workspace.file_index.incremental_scan(root)?;
+    warn_skipped_files(&delta.skipped);
     if delta.is_empty() {
         return Ok(delta);
     }
@@ -1726,13 +1898,22 @@ pub fn refresh_workspace_files(
 /// from every answer. A manifest that no longer loads leaves the one read
 /// before in place. Calls run one at a time, so every request after an edit
 /// sees it.
-pub async fn refresh_project_files(workspace: &Workspace) {
-    let Some(root) = loaded_project_root(workspace).await else {
-        return;
-    };
-    let mut stamps = workspace.project_file_stamps.lock().await;
-    refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
-    refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
+    // The reload runs in its own task. A caller that is dropped, such as an
+    // MCP request that is cancelled, leaves the reload to finish and publish.
+    let owned = Arc::clone(workspace);
+    let task = tokio::spawn(async move {
+        let workspace: &Workspace = &owned;
+        let Some(root) = loaded_project_root(workspace).await else {
+            return;
+        };
+        let mut stamps = workspace.project_file_stamps.lock().await;
+        refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+    });
+    if let Err(error) = task.await {
+        tracing::warn!(%error, "workspace: the project file refresh task failed");
+    }
 }
 
 /// Read `app.json` and the debug configuration files into the loaded project
@@ -1749,6 +1930,17 @@ pub async fn refresh_manifest_files(workspace: &Workspace) {
     };
     let mut stamps = workspace.project_file_stamps.lock().await;
     refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+}
+
+/// For a caller that has itself loaded every package now in the folders, so
+/// the next refresh does not load them again.
+pub async fn record_package_folders_stamp(workspace: &Workspace) {
+    let Some(root) = loaded_project_root(workspace).await else {
+        return;
+    };
+    let config = workspace.config.read().await.clone();
+    let fingerprint = al_project::project::package_folders_fingerprint(&root, &config);
+    workspace.project_file_stamps.lock().await.packages = Some(fingerprint);
 }
 
 async fn loaded_project_root(workspace: &Workspace) -> Option<PathBuf> {
@@ -1806,14 +1998,19 @@ async fn refresh_manifest_and_launch_files(
 /// A package loaded before is read back from the symbol cache on disk, so
 /// most of the cost is the packages that are new. A package that does not
 /// load is skipped with a warning, as at startup. A folder that cannot be
-/// listed leaves the packages loaded before in use.
+/// listed leaves the packages loaded before in use, and the next call lists
+/// the folders again.
 async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut Option<u64>) {
     let config = workspace.config.read().await.clone();
     // Taken before the folders are listed, so a package that lands while
     // they load moves the stamp again and is loaded on the next call.
     let fingerprint = al_project::project::package_folders_fingerprint(root, &config);
-    let previous = last.replace(fingerprint);
-    if previous.is_none_or(|previous| previous == fingerprint) {
+    // No stamp yet, so the packages loaded with the project stay in use.
+    if last.is_none() {
+        *last = Some(fingerprint);
+        return;
+    }
+    if *last == Some(fingerprint) {
         return;
     }
     let Some(mut project) = workspace.project.read().await.clone() else {
@@ -1862,6 +2059,9 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
+    // Stored after the publish. A listing or worker failure returns above
+    // before this line, so the stamp stays and the next call tries again.
+    *last = Some(fingerprint);
     tracing::info!(
         root = %root.display(),
         packages = loaded.len(),
@@ -1915,6 +2115,10 @@ fn forget_vanished_workspace_objects(workspace: &Workspace) {
 /// caller (`al-lsp`), which has access to config and transport concerns.
 pub fn on_document_close(workspace: &Workspace, uri: &url::Url) {
     if let Ok(path) = uri.to_file_path() {
+        if is_virtual_package_file(&path) {
+            // Not in the file index: closing it changes no workspace state.
+            return;
+        }
         let objects = workspace.file_index.object_infos_in(&path);
         if objects.is_empty() {
             workspace.symbols.invalidate_all_composed();
@@ -1922,6 +2126,14 @@ pub fn on_document_close(workspace: &Workspace, uri: &url::Url) {
         // Every object the file declares, not only the first.
         for info in &objects {
             workspace.symbols.invalidate_composed(&info.name);
+        }
+        // Same reason as on_document_change: an extension's base object is
+        // cached under its own name, which the loop above does not reach (neon-05).
+        if objects
+            .iter()
+            .any(|info| info.kind.to_ascii_lowercase().ends_with("extension"))
+        {
+            workspace.symbols.invalidate_all_composed();
         }
     } else {
         workspace.symbols.invalidate_all_composed();
@@ -1932,6 +2144,8 @@ pub fn on_document_close(workspace: &Workspace, uri: &url::Url) {
     workspace.mark_generation_changed();
 }
 
+#[cfg(test)]
+mod review_a2_tests;
 #[cfg(test)]
 mod source_cache_tests;
 #[cfg(test)]

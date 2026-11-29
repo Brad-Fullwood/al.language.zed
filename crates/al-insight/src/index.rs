@@ -21,6 +21,7 @@
 //! case but is fast in practice because the graph is sparse.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use petgraph::graph::NodeIndex;
 use serde::Serialize;
@@ -118,8 +119,40 @@ pub struct CallGraph {
     outgoing: HashMap<NodeId, Vec<CallEdge>>,
     /// Reverse adjacency list (same edges, indexed by target).
     incoming: HashMap<NodeId, Vec<CallEdge>>,
-    nodes: HashMap<NodeId, NodeInfo>,
+    /// Shared by a graph made with [`CallGraph::with_shared_nodes`].
+    nodes: Arc<HashMap<NodeId, NodeInfo>>,
     resolution: HashMap<NodeId, EdgeResolutionState>,
+    /// The changes made since [`CallGraph::start_recording`], when recording.
+    recording: Option<Vec<CallGraphChange>>,
+    /// Set by the owner of a graph once a resolution walk over its file index
+    /// resolved every workspace procedure, and cleared by any change that can
+    /// leave one unresolved. A new graph starts without it.
+    workspace_edges_complete: bool,
+    /// Workspace objects that resolution walk read. For tests.
+    objects_walked: usize,
+}
+
+/// One change to a [`CallGraph`]: an edge inserted (a duplicate is not one)
+/// or a resolution state set.
+#[derive(Debug, Clone)]
+pub enum CallGraphChange {
+    Edge(CallEdge),
+    State(NodeId, EdgeResolutionState),
+}
+
+/// The node table of a call graph, shared by the graphs made from it with
+/// [`CallGraph::with_node_table`].
+#[derive(Debug, Clone)]
+pub struct NodeTable(Arc<HashMap<NodeId, NodeInfo>>);
+
+impl NodeTable {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -177,13 +210,103 @@ impl CallGraph {
     /// not store them (they require source-level parsing).  Call
     /// [`CallGraph::add_direct_call`] after parsing.
     pub fn build_from_insight(graph: &InsightGraph) -> Self {
-        let mut cg = CallGraph::new();
+        let nodes = graph
+            .graph
+            .node_indices()
+            .map(|idx| {
+                let id = NodeId::from(idx);
+                (id, node_info(id, &graph.graph[idx]))
+            })
+            .collect();
+        Self::with_nodes(Arc::new(nodes), graph)
+    }
 
-        for idx in graph.graph.node_indices() {
-            let id = NodeId::from(idx);
-            let info = node_info(id, &graph.graph[idx]);
-            cg.nodes.insert(id, info);
+    /// The graph [`build_from_insight`](Self::build_from_insight) returns for
+    /// `graph`, holding this graph's node table instead of a new copy. This
+    /// graph must have been built from `graph`. Call edges added to this graph
+    /// are not copied.
+    pub fn with_shared_nodes(&self, graph: &InsightGraph) -> Self {
+        debug_assert_eq!(self.nodes.len(), graph.graph.node_count());
+        Self::with_nodes(Arc::clone(&self.nodes), graph)
+    }
+
+    /// This graph's node table, to build later graphs of the same insight
+    /// graph without a new copy.
+    pub fn node_table(&self) -> NodeTable {
+        NodeTable(Arc::clone(&self.nodes))
+    }
+
+    /// The graph [`build_from_insight`](Self::build_from_insight) returns for
+    /// `graph`, holding `table`. `table` must come from a graph built from
+    /// `graph`.
+    pub fn with_node_table(table: &NodeTable, graph: &InsightGraph) -> Self {
+        debug_assert_eq!(table.len(), graph.graph.node_count());
+        Self::with_nodes(Arc::clone(&table.0), graph)
+    }
+
+    /// [`InsightGraph::sorted_description`] for this graph of `insight`: one
+    /// line per node with its resolution state and one per edge, sorted,
+    /// with each node written as its insight node and its outgoing and
+    /// incoming edges sorted in its line.
+    pub fn sorted_description(&self, insight: &InsightGraph) -> Vec<String> {
+        let describe = |id: NodeId| match insight.graph.node_weight(NodeIndex::new(id.0)) {
+            Some(node) => format!("{node:?}"),
+            None => format!("missing {}", id.0),
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for id in self.nodes.keys().copied() {
+            let mut outgoing: Vec<String> = self
+                .callees_of(id)
+                .iter()
+                .map(|edge| format!("{} {}", edge.kind, describe(edge.to)))
+                .collect();
+            outgoing.sort();
+            let mut incoming: Vec<String> = self
+                .callers_of(id)
+                .iter()
+                .map(|edge| format!("{} {}", edge.kind, describe(edge.from)))
+                .collect();
+            incoming.sort();
+            lines.push(format!(
+                "node {} {:?} out {:?} in {:?}",
+                describe(id),
+                self.resolution_state(id),
+                outgoing,
+                incoming
+            ));
         }
+        lines.sort();
+        lines
+    }
+
+    /// Record every later edge insert and resolution state change until
+    /// [`take_recording`](Self::take_recording).
+    pub fn start_recording(&mut self) {
+        self.recording = Some(Vec::new());
+    }
+
+    /// The changes recorded since [`start_recording`](Self::start_recording),
+    /// in order. Recording stops.
+    pub fn take_recording(&mut self) -> Vec<CallGraphChange> {
+        self.recording.take().unwrap_or_default()
+    }
+
+    /// Make `changes` again, in order. On a graph in the state the recording
+    /// started from, the result is the graph the recording ended with.
+    pub fn apply_changes(&mut self, changes: &[CallGraphChange]) {
+        for change in changes {
+            match change {
+                CallGraphChange::Edge(edge) => self.insert_edge(edge.clone()),
+                CallGraphChange::State(node, state) => self.set_resolution_state(*node, *state),
+            }
+        }
+    }
+
+    fn with_nodes(nodes: Arc<HashMap<NodeId, NodeInfo>>, graph: &InsightGraph) -> Self {
+        let mut cg = CallGraph {
+            nodes,
+            ..CallGraph::default()
+        };
 
         for edge_ref in graph.graph.edge_references() {
             use petgraph::visit::EdgeRef;
@@ -246,6 +369,7 @@ impl CallGraph {
             }
         }
         self.resolution.remove(&node);
+        self.workspace_edges_complete = false;
     }
 
     pub fn node_id_for(graph: &InsightGraph, key: &NodeKey) -> Option<NodeId> {
@@ -325,7 +449,34 @@ impl CallGraph {
     }
 
     pub fn register_node(&mut self, id: NodeId, info: NodeInfo) {
-        self.nodes.insert(id, info);
+        Arc::make_mut(&mut self.nodes).insert(id, info);
+        self.workspace_edges_complete = false;
+    }
+
+    /// Whether [`Self::mark_workspace_edges_complete`] was called with no
+    /// change since that can leave a procedure unresolved.
+    pub fn workspace_edges_complete(&self) -> bool {
+        self.workspace_edges_complete
+    }
+
+    /// Record that a resolution walk with
+    /// [`crate::calls::resolve_all_workspace_call_edges`] over the file index
+    /// this graph was built from resolved every workspace procedure. Only the
+    /// owner of that file index can say so: the walk over another index on the
+    /// same graph adds edges this flag does not cover.
+    pub fn mark_workspace_edges_complete(&mut self) {
+        self.workspace_edges_complete = true;
+    }
+
+    /// How many workspace objects the resolution walks over this graph have
+    /// read. For tests.
+    #[doc(hidden)]
+    pub fn objects_walked(&self) -> usize {
+        self.objects_walked
+    }
+
+    pub(crate) fn note_object_walked(&mut self) {
+        self.objects_walked += 1;
     }
 
     pub fn resolution_state(&self, node: NodeId) -> EdgeResolutionState {
@@ -336,6 +487,12 @@ impl CallGraph {
     }
 
     pub fn set_resolution_state(&mut self, node: NodeId, state: EdgeResolutionState) {
+        if let Some(recording) = self.recording.as_mut() {
+            recording.push(CallGraphChange::State(node, state));
+        }
+        if state != EdgeResolutionState::Resolved {
+            self.workspace_edges_complete = false;
+        }
         self.resolution.insert(node, state);
     }
 
@@ -350,6 +507,9 @@ impl CallGraph {
             return;
         }
 
+        if let Some(recording) = self.recording.as_mut() {
+            recording.push(CallGraphChange::Edge(edge.clone()));
+        }
         self.outgoing
             .entry(edge.from)
             .or_default()
@@ -815,5 +975,24 @@ mod tests {
         // Multiple seeds union their ancestors without double-counting.
         let reach_both = cg.reachable_callers([h, u]);
         assert_eq!(reach_both.len(), 4);
+    }
+
+    /// A change that can leave a procedure unresolved clears the mark that
+    /// the workspace edges are complete.
+    #[test]
+    fn a_change_that_unresolves_a_procedure_clears_the_complete_mark() {
+        let mut graph = CallGraph::new();
+        assert!(
+            !graph.workspace_edges_complete(),
+            "a new graph starts incomplete"
+        );
+        graph.mark_workspace_edges_complete();
+        graph.set_resolution_state(NodeId(1), EdgeResolutionState::Resolved);
+        assert!(graph.workspace_edges_complete());
+        graph.set_resolution_state(NodeId(1), EdgeResolutionState::Unresolved);
+        assert!(!graph.workspace_edges_complete());
+        graph.mark_workspace_edges_complete();
+        graph.remove_edges_from(NodeId(1));
+        assert!(!graph.workspace_edges_complete());
     }
 }

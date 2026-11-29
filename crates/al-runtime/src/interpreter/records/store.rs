@@ -13,13 +13,12 @@ use std::sync::Arc;
 use al_syntax::IdentifierText;
 
 use crate::interpreter::dispatch::{DispatchCtx, DispatchMode};
-use crate::interpreter::eval_error;
+use crate::interpreter::indexing;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::{RecordValue, Value};
-use crate::mock::calcformula_parser::CalcFormula;
 use crate::mock::record::{FieldNo, MockRecord, RecordView};
 
-use super::table_meta::load_table_meta;
+use super::table_meta::{load_table_meta, FlowDef, TableMeta};
 
 /// A live record-table backing store: the `MockRecord` data plus the
 /// field-name→number map recovered from the workspace table definition.
@@ -28,10 +27,10 @@ pub struct RecordStore {
     pub record: MockRecord,
     /// Lowercased field name → field number, from the table's `fields` section.
     field_by_name: HashMap<String, FieldNo>,
-    /// FlowField field number → its parsed `CalcFormula`. Only fields with a
-    /// `FieldClass = FlowField` *and* a parseable formula appear here; reads and
-    /// `CalcFields` of these are computed from the referenced table's store.
-    pub(super) flowfields: HashMap<FieldNo, CalcFormula>,
+    /// FlowField field number → its parsed `CalcFormula`, or why the local
+    /// parser refused it. Every field with `FieldClass = FlowField` appears
+    /// here. `CalcFields` of these is computed from the referenced table's store.
+    pub(super) flowfields: HashMap<FieldNo, FlowDef>,
     /// Field number → the typed default value of the declared field type
     /// (`0` / `''` / `false` / `0D` …). Reads of never-assigned fields return
     /// this default (BC zero-initialises every field); fields with types the
@@ -44,19 +43,37 @@ pub struct RecordStore {
     /// variable's handle. BC gives each record variable independent state over
     /// the shared physical table.
     pub(super) views: HashMap<u64, RecordView>,
+    /// The store of a `temporary` record variable. Business Central 29 keeps a
+    /// FlowField value that Modify wrote to a temporary record and reads it back,
+    /// while Insert writes zero (checked on 2026-11-28).
+    pub(super) temporary: bool,
 }
 
 impl RecordStore {
     /// Resolve a field name through the parsed workspace schema.
     pub(super) fn resolve_field(&self, name: &str) -> Result<FieldNo, String> {
         let key = name.unquote_identifier().to_ascii_lowercase();
-        self.field_by_name.get(&key).copied().ok_or_else(|| {
-            format!(
-                "field '{}' is not declared on workspace table '{}'",
-                name.unquote_identifier(),
-                self.record.table_name
-            )
-        })
+        let qualified_field = || {
+            // `Rec.CalcFields(Rec.Balance)`: a field argument may name its
+            // record variable first.
+            let dot = unquoted_dot(name)?;
+            let field = name[dot + 1..]
+                .trim()
+                .unquote_identifier()
+                .to_ascii_lowercase();
+            self.field_by_name.get(&field).copied()
+        };
+        self.field_by_name
+            .get(&key)
+            .copied()
+            .or_else(qualified_field)
+            .ok_or_else(|| {
+                format!(
+                    "field '{}' is not declared on workspace table '{}'",
+                    name.unquote_identifier(),
+                    self.record.table_name
+                )
+            })
     }
 
     /// Take the view for `handle` out of the store, creating a fresh one for a
@@ -90,7 +107,7 @@ pub(super) fn records_enabled(ctx: &DispatchCtx) -> bool {
 }
 
 pub(super) fn records_disabled_error() -> Eval {
-    eval_error("record access is unavailable in pure-logic interpreter mode")
+    crate::interpreter::unsupported_error("record access in the pure-logic mode")
 }
 
 /// Lowercased table-name store key.
@@ -137,17 +154,60 @@ pub(super) fn ensure_store(ctx: &mut DispatchCtx, table: &TableRef) -> Result<St
     }
     let source = Arc::clone(&ctx.source);
     let meta = load_table_meta(&*source, &table.name)?;
+    let init_values = evaluate_init_values(ctx, &meta)?;
     let store = RecordStore {
         record: MockRecord::new(meta.table_id, meta.table_name, meta.pk_fields)
-            .with_field_defaults(meta.field_defaults.clone()),
+            .with_field_defaults(meta.field_defaults.clone())
+            .with_field_init_values(init_values),
         field_by_name: meta.field_by_name,
         flowfields: meta.flowfields,
         field_defaults: meta.field_defaults,
         field_lengths: meta.field_lengths,
         views: HashMap::new(),
+        temporary: table.temp_owner.is_some(),
     };
     ctx.records.insert(key.clone(), store);
     Ok(key)
+}
+
+/// Evaluate each field's `InitValue` text and coerce it to the field's type.
+/// The text goes through the standalone expression evaluator, the same route
+/// a constant initializer takes, so literals and constant-free expressions
+/// both work. The test router sends anything else to LiveBc first.
+fn evaluate_init_values(
+    ctx: &mut DispatchCtx,
+    meta: &TableMeta,
+) -> Result<HashMap<FieldNo, Value>, String> {
+    let mut values = HashMap::new();
+    for (&no, (name, text)) in &meta.init_values {
+        let raw = match indexing::eval_standalone_expression(text, &mut ScopeStack::new(), ctx) {
+            Ok(value) => value,
+            Err(Eval::Error(info)) => {
+                return Err(format!(
+                    "InitValue of field '{name}' on table '{}': {}",
+                    meta.table_name, info.message
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "InitValue of field '{name}' on table '{}' did not evaluate",
+                    meta.table_name
+                ));
+            }
+        };
+        let value = match meta.field_defaults.get(&no) {
+            Some(slot) => Value::coerce_into_slot(slot, raw, meta.field_lengths.get(&no).copied())
+                .map_err(|message| {
+                    format!(
+                        "InitValue of field '{name}' on table '{}': {message}",
+                        meta.table_name
+                    )
+                })?,
+            None => raw,
+        };
+        values.insert(no, value);
+    }
+    Ok(values)
 }
 
 /// Resolve the record variable named `recv` to its `(TableRef, handle)` pair,
@@ -242,6 +302,30 @@ pub(crate) fn fork_record_for_by_value(ctx: &mut DispatchCtx, rv: &mut RecordVal
     }
     store.put_view(handle, view);
     rv.handle = Some(handle);
+}
+
+/// The field part of a field argument, `Txt` of `Rec.Txt`, unquoted.
+pub(super) fn field_part(name: &str) -> std::borrow::Cow<'_, str> {
+    match unquoted_dot(name) {
+        Some(dot) => name[dot + 1..].trim().unquote_identifier(),
+        None => name.unquote_identifier(),
+    }
+}
+
+/// The byte position of the first `.` outside double quotes in `name`, when
+/// text stands on both sides of it.
+fn unquoted_dot(name: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (i, c) in name.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => {
+                return (i > 0 && i + 1 < name.len()).then_some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

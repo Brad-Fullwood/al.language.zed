@@ -165,9 +165,9 @@ pub(super) fn eval_expression_node(
             AssignKind::Plain => rhs_val,
             AssignKind::Compound(base_op) => {
                 let Some(current) = stack.lookup(&lhs_name).cloned() else {
-                    return Eval::Error(error_info(format!(
+                    return crate::interpreter::unsupported_error(format!(
                         "compound assignment to unbound identifier: {lhs_name}"
-                    )));
+                    ));
                 };
                 match apply_binary(base_op, current, rhs_val) {
                     Eval::Normal(v) => v,
@@ -190,9 +190,9 @@ pub(super) fn eval_expression_node(
         } else {
             // AL has no implicit declaration: a typo'd LHS must fail loudly
             // instead of silently creating a fresh variable.
-            return Eval::Error(error_info(format!(
-                "assignment to unbound identifier '{lhs_name}' — variables must be declared"
-            )));
+            return crate::interpreter::unsupported_error(format!(
+                "assignment to unbound identifier '{lhs_name}'"
+            ));
         }
         return Eval::Normal(Value::Empty);
     }
@@ -324,8 +324,9 @@ fn eval_computation_chain(
     ) {
         Eval::Normal(Value::Boolean(value)) => value,
         Eval::Normal(other) => {
-            return Eval::Error(error_info(format!(
-                "conditional expression requires Boolean condition, got {}",
+            // The AL compiler refuses a condition of another type.
+            return Eval::Error(crate::interpreter::unsupported_info(format!(
+                "a conditional expression whose condition is of type {}",
                 other.type_name()
             )));
         }
@@ -384,9 +385,9 @@ fn eval_expr_chain(
             .trim()
             .to_ascii_lowercase();
         let Some(precedence) = binary_precedence(&operator) else {
-            return Eval::Error(error_info(format!(
-                "unsupported binary operator in expression: `{operator}`"
-            )));
+            return crate::interpreter::unsupported_error(format!(
+                "the binary operator `{operator}`"
+            ));
         };
         while operators
             .last()
