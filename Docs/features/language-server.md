@@ -203,8 +203,10 @@ Every `al-lsp` process (editor server, daemons, MCP) appends to
 carries `pid=<id>` after the timestamp, so the lines of one process can be picked out. State that
 belongs to one project, such as `test-results.json`, lives in `$XDG_DATA_HOME/al-lsp/<hash of the
 project root>/` with a `project-root` file naming the project. At start `al-lsp` removes those
-directories whose project no longer exists. Directories written before the `project-root` file
-existed are kept, because nothing records which project they belong to.
+directories whose project folder has been missing at every start for 30 days. A folder on a drive
+that is not mounted counts as missing, so its history survives a month away. Directories written
+before the `project-root` file existed are kept, because nothing records which project they belong
+to.
 
 ## How to use
 

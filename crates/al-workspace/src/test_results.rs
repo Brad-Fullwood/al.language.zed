@@ -1,6 +1,7 @@
 //! Persistent newline-delimited test result history.
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -195,6 +196,13 @@ pub(crate) fn project_data_dir_under(
 /// it nothing can tell whether the project still exists.
 const PROJECT_ROOT_MARKER: &str = "project-root";
 
+/// Holds the Unix time, in seconds, when the project root of a data directory
+/// was first found missing. Removed at the next start that finds the root.
+const MISSING_SINCE_FILE: &str = "missing-since";
+
+/// How long a project root may stay missing before its data directory is removed.
+const MISSING_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
 async fn write_project_root_marker(dir: &std::path::Path, project_root: &std::path::Path) {
     let marker = dir.join(PROJECT_ROOT_MARKER);
     if fs::try_exists(&marker).await.unwrap_or(false) {
@@ -208,9 +216,10 @@ async fn write_project_root_marker(dir: &std::path::Path, project_root: &std::pa
 /// What [`prune_project_data_dirs_under`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PruneReport {
-    /// Directories removed because the project they name no longer exists.
+    /// Directories removed because their project has been missing for 30 days.
     pub removed: usize,
-    /// Directories kept because their project exists.
+    /// Directories left in place: the project exists, or has been missing for
+    /// less than 30 days, or the directory could not be checked or removed.
     pub kept: usize,
     /// Directories kept because they have no marker (written before markers
     /// existed), so their project is unknown.
@@ -218,7 +227,7 @@ pub struct PruneReport {
 }
 
 /// Remove the per project data directories under `<user data dir>/al-lsp`
-/// whose project root no longer exists. See [`prune_project_data_dirs_under`].
+/// whose project root has been missing for 30 days. See [`prune_project_data_dirs_under`].
 pub fn prune_project_data_dirs() -> Option<PruneReport> {
     al_project::project::user_data_dir()
         .map(|data| prune_project_data_dirs_under(&data.join("al-lsp")))
@@ -226,8 +235,21 @@ pub fn prune_project_data_dirs() -> Option<PruneReport> {
 
 /// Remove each directory in `al_lsp_data` that is named like a project data
 /// directory, holds a project root marker whose hash matches the directory
-/// name, and names a path that no longer exists. Anything else is left alone.
+/// name, and whose project root has been missing for 30 days. Anything else is
+/// left alone. See [`prune_project_data_dirs_at`] for the per directory rules.
 pub fn prune_project_data_dirs_under(al_lsp_data: &std::path::Path) -> PruneReport {
+    prune_project_data_dirs_at(al_lsp_data, SystemTime::now())
+}
+
+/// [`prune_project_data_dirs_under`] with the clock passed in, so a test can
+/// move time forward.
+///
+/// A root that exists clears the `missing-since` record. A root that is not
+/// found (`NotFound`) gets a record holding `now` when it has none, and its
+/// directory is removed once the record is older than 30 days. Any other error
+/// keeps the directory.
+fn prune_project_data_dirs_at(al_lsp_data: &std::path::Path, now: SystemTime) -> PruneReport {
+    let now_secs = unix_seconds(now);
     let mut report = PruneReport::default();
     let Ok(entries) = std::fs::read_dir(al_lsp_data) else {
         return report;
@@ -249,13 +271,67 @@ pub fn prune_project_data_dirs_under(al_lsp_data: &std::path::Path) -> PruneRepo
             report.unknown += 1;
             continue;
         }
-        if std::path::Path::new(&root).exists() {
-            report.kept += 1;
-        } else if std::fs::remove_dir_all(&dir).is_ok() {
-            report.removed += 1;
+        let since_path = dir.join(MISSING_SINCE_FILE);
+        match std::fs::symlink_metadata(&root) {
+            Ok(_) => {
+                clear_missing_since(&since_path);
+                report.kept += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match read_missing_since(&since_path) {
+                    Some(first) if now_secs.saturating_sub(first) > MISSING_RETENTION_SECS => {
+                        if std::fs::remove_dir_all(&dir).is_ok() {
+                            report.removed += 1;
+                        } else {
+                            report.kept += 1;
+                        }
+                    }
+                    Some(_) => report.kept += 1,
+                    None => {
+                        write_missing_since(&since_path, now_secs);
+                        report.kept += 1;
+                    }
+                }
+            }
+            Err(_) => report.kept += 1,
         }
     }
     report
+}
+
+/// Unix time in seconds. A time before the epoch counts as 0.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The time the root was first found missing. `None` when the record is
+/// absent, unreadable or does not parse.
+fn read_missing_since(path: &std::path::Path) -> Option<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().ok(),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(%error, path = %path.display(), "cannot read missing project root record");
+            }
+            None
+        }
+    }
+}
+
+fn write_missing_since(path: &std::path::Path, now_secs: u64) {
+    if let Err(error) = std::fs::write(path, format!("{now_secs}\n")) {
+        tracing::debug!(%error, path = %path.display(), "cannot record missing project root");
+    }
+}
+
+fn clear_missing_since(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "cannot clear missing project root record");
+        }
+    }
 }
 
 fn short_hash(bytes: &[u8]) -> String {
@@ -678,7 +754,21 @@ mod tests {
         let logs = al_lsp.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
 
-        let report = prune_project_data_dirs_under(&al_lsp);
+        let now = SystemTime::now();
+        let report = prune_project_data_dirs_at(&al_lsp, now);
+
+        assert_eq!(
+            report,
+            PruneReport {
+                removed: 0,
+                kept: 2,
+                unknown: 3
+            }
+        );
+        assert!(gone_dir.join(MISSING_SINCE_FILE).exists());
+
+        let month_later = now + std::time::Duration::from_secs(31 * 24 * 60 * 60);
+        let report = prune_project_data_dirs_at(&al_lsp, month_later);
 
         assert_eq!(
             report,
@@ -691,6 +781,32 @@ mod tests {
         assert!(!gone_dir.exists());
         assert!(live_dir.exists() && legacy.exists() && mismatched.exists() && logs.exists());
         assert!(relative.exists());
+    }
+
+    #[test]
+    fn a_project_that_comes_back_clears_its_missing_record() {
+        let data = TempDir::new().unwrap();
+        let projects = TempDir::new().unwrap();
+        let root = projects.path().join("back");
+        let dir = project_data_dir_under(data.path(), &root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(PROJECT_ROOT_MARKER),
+            root.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let al_lsp = data.path().join("al-lsp");
+
+        let now = SystemTime::now();
+        prune_project_data_dirs_at(&al_lsp, now);
+        assert!(dir.join(MISSING_SINCE_FILE).exists());
+
+        std::fs::create_dir_all(&root).unwrap();
+        let month_later = now + std::time::Duration::from_secs(31 * 24 * 60 * 60);
+        prune_project_data_dirs_at(&al_lsp, month_later);
+
+        assert!(dir.exists());
+        assert!(!dir.join(MISSING_SINCE_FILE).exists());
     }
 
     #[tokio::test]
