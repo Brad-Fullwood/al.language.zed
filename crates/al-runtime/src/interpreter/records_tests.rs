@@ -3254,7 +3254,7 @@ fn evaluate_writes_back_or_fails_by_position() {
     assert_eq!(evaluate("4x2"), Value::Integer(-99));
     let raised = error_message(probe("EvaluateAsStatement", vec![]));
     assert!(
-        raised.contains("'not a number' is not a valid Decimal"),
+        raised.contains("The value \"not a number\" can't be evaluated into type Decimal."),
         "{raised}"
     );
 }
@@ -4478,7 +4478,7 @@ fn json_objects_arrays_and_tokens_run_locally() {
     );
     let duplicate = error_message(call("DuplicateKey"));
     assert!(
-        duplicate.contains("the key 'n' already exists"),
+        duplicate.contains("The JSON object already contains the key 'n'."),
         "{duplicate}"
     );
 }
@@ -5186,11 +5186,20 @@ fn json_failures_raise_as_statements_and_return_false_as_expressions() {
         Value::Text("get|read|select|add|replace|arrayget|insert|set|removeat|shape|".into())
     );
     for (proc, expected) in [
-        ("GetMiss", "the key 'missing' does not exist"),
-        ("ReadFromBadText", "not valid JSON"),
+        (
+            "GetMiss",
+            "There is no property with the 'missing' key on the JSON object.",
+        ),
+        (
+            "ReadFromBadText",
+            "The data does not represent a valid JSON token.",
+        ),
         ("SelectTokenMiss", "no token matches"),
-        ("ReplaceMiss", "the key 'missing' does not exist"),
-        ("ArrayGetMiss", "index 5 is outside the JSON array"),
+        (
+            "ReplaceMiss",
+            "There is no property with the 'missing' key on the JSON object.",
+        ),
+        ("ArrayGetMiss", "Index out of bounds."),
     ] {
         let error = error_message(call(proc));
         assert!(error.contains(expected), "{proc}: {error}");
@@ -5242,7 +5251,7 @@ fn json_object_getters_honour_default_if_not_found() {
     );
     let error = error_message(call("MissingKeyWithoutDefault"));
     assert!(
-        error.contains("the key 'missing' does not exist"),
+        error.contains("There is no property with the 'missing' key on the JSON object."),
         "{error}"
     );
 }

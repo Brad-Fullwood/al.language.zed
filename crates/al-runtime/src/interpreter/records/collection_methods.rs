@@ -135,6 +135,10 @@ fn list_method_on(
                 items[range].to_vec(),
                 list.member_type(),
             ))),
+            // Server row list.getrange.out (builtins_server.txt).
+            Err(_) if matches!(args.as_slice(), [Value::Integer(_), Value::Integer(_)]) => {
+                eval_error(LIST_INVALID_ARGUMENT)
+            }
             Err(error) => eval_error(error),
         },
         "removerange" => match list_range("List.RemoveRange", &args, items.len()) {
@@ -171,6 +175,10 @@ fn list_method_on(
         },
         "get" => match list_index("List.Get", &args, items.len()) {
             Ok(index) => Eval::Normal(items[index].clone()),
+            // Server rows list.get.out and list.get.zero (builtins_server.txt).
+            Err(_) if matches!(args.as_slice(), [Value::Integer(_)]) => {
+                eval_error(LIST_INVALID_ARGUMENT)
+            }
             Err(error) => eval_error(error),
         },
         "contains" => eval_error("List.Contains expects exactly one value"),
@@ -314,6 +322,10 @@ fn adds_elements(list: &Collection<Vec<Value>>, other: &Collection<Vec<Value>>) 
         (None, _) => true,
     }
 }
+
+/// The text BC gives for a List index or range that is out of bounds
+/// (builtins_server.txt, rows list.get.out and list.getrange.out).
+const LIST_INVALID_ARGUMENT: &str = "An invalid argument was passed to a 'List' data type method.";
 
 /// The 0-based range `(index, count)` names in a list of `len` elements, for
 /// `GetRange` and `RemoveRange`. `GetRange`'s form with a `var` result runs
@@ -573,7 +585,14 @@ pub(crate) fn dispatch_text_method(
                 _ => return eval_error("Text.Substring expects (Integer[, Integer])"),
             };
             let chars: Vec<char> = s.chars().collect();
-            if start < 1 || (start as usize) > chars.len() + 1 {
+            // Server row text.substring.zero: .NET receives the start minus one.
+            if start < 1 {
+                let index = start.saturating_sub(1);
+                return eval_error(format!(
+                    "startIndex ('{index}') must be a non-negative value. (Parameter 'startIndex')\r\nActual value was {index}."
+                ));
+            }
+            if (start as usize) > chars.len() + 1 {
                 return eval_error(format!(
                     "Text.Substring: start position {start} is out of range for a {}-character string",
                     chars.len()
@@ -635,11 +654,17 @@ pub(crate) fn dispatch_text_method(
                 [Value::Integer(start), Value::Integer(count)] => (*start, Some(*count)),
                 _ => return eval_error("Text.Remove expects (Integer[, Integer])"),
             };
-            if start < 1 || start as usize > chars.len() {
+            if start < 1 {
                 return eval_error(format!(
                     "Text.Remove: start position {start} is out of range for a {}-character string",
                     chars.len()
                 ));
+            }
+            // Server row text.remove.pastend (builtins_server.txt).
+            if start as usize > chars.len() {
+                return eval_error(
+                    "startIndex cannot be larger than length of string. (Parameter 'startIndex')",
+                );
             }
             let zero = start as usize - 1;
             let end = match count {
@@ -1021,7 +1046,8 @@ pub(crate) fn dispatch_dict_method(
             [key, value] => match dict_key(key) {
                 Ok(key_text) => match entries.entry(key_text) {
                     indexmap::map::Entry::Occupied(_) => {
-                        eval_error("Dictionary.Add: the key already exists")
+                        // Server row dict.add.dup (builtins_server.txt).
+                        eval_error("An item with the same key has already been added.")
                     }
                     indexmap::map::Entry::Vacant(slot) => {
                         let bytes = entry_bytes(slot.key(), key, value);

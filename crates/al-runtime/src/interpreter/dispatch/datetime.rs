@@ -45,17 +45,19 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
         [Value::Date(d), Value::Integer(w)] => (*d, *w),
         _ => return eval_error("Date2DMY expects (Date, Integer)"),
     };
+    // Server row date2dmy.zero (builtins_server.txt).
     if date == 0 {
-        return eval_error("Date2DMY is undefined for 0D");
+        return eval_error("The date is not valid.");
     }
     let (year, month, day) = crate::interpreter::value::ymd_from_al_days(date);
     let part = match what {
         1 => day,
         2 => month,
         3 => year,
+        // Server row date2dmy.bad (builtins_server.txt).
         other => {
             return eval_error(format!(
-                "Date2DMY: the what argument must be 1 (day), 2 (month) or 3 (year), got {other}"
+                "The value of DATE2DMY parameter 2 is outside of the permitted range. The current value is: {other}. The permitted range is: from 1 to 3."
             ))
         }
     };
@@ -91,9 +93,40 @@ pub(super) fn builtin_dmy2date(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
     let year = if args.len() >= 3 { parts[2] } else { work_year };
     match checked_al_date(year, month, day) {
         Some(date) => Eval::Normal(Value::Date(date)),
-        None => eval_error(format!(
-            "DMY2Date: {day}/{month}/{year} is not a valid date"
-        )),
+        None => dmy2date_error(year, month, day),
+    }
+}
+
+/// Server rows dmy2date.bad, dmy2date.day32 and dmy2date.month13 name the
+/// parameter that is out of range. A bad year keeps the older text, since no
+/// server row covers it.
+fn dmy2date_error(year: i64, month: i64, day: i64) -> Eval {
+    if (1..=9999).contains(&year) {
+        if !(1..=12).contains(&month) {
+            return eval_error(format!(
+                "The value of DMY2Date parameter 2 is outside of the permitted range. The current value is: {month}. The permitted range is: from 1 to 12."
+            ));
+        }
+        let max_day = days_in_month(year, month);
+        if !(1..=max_day).contains(&day) {
+            return eval_error(format!(
+                "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: {day}. The permitted range is: from 1 to {max_day}."
+            ));
+        }
+    }
+    eval_error(format!(
+        "DMY2Date: {day}/{month}/{year} is not a valid date"
+    ))
+}
+
+/// Days in `month` of `year`. The caller checks that `month` is 1 to 12.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
     }
 }
 
@@ -102,13 +135,7 @@ fn checked_al_date(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        _ => 28,
-    };
+    let max_day = days_in_month(year, month);
     if !(1..=max_day).contains(&day) {
         return None;
     }

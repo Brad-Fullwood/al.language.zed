@@ -271,8 +271,10 @@ pub(crate) fn dispatch_call_scoped(
                         ctx.var_writebacks.push((0, value));
                         Eval::Normal(Value::Boolean(true))
                     }
+                    // Server rows evaluate.int.bad.stmt, evaluate.int.decimal and
+                    // evaluate.bool.bad (builtins_server.txt).
                     Ok(_) if statement => eval_error(format!(
-                        "Evaluate: '{}' is not a valid {}",
+                        "The value \"{}\" can't be evaluated into type {}.",
                         match &args[1] {
                             Value::Text(t) | Value::Code(t) => t.as_str(),
                             _ => "",

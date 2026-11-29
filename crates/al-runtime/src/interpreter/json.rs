@@ -312,7 +312,7 @@ impl JsonArena {
     /// Every node `path` selects from `from`, in document order.
     fn select(&self, from: usize, path: &str) -> Result<Vec<usize>, JsonError> {
         let steps = parse_path(path).map_err(|error| match error {
-            PathError::Invalid(message) => JsonError::Invalid(message),
+            PathError::Invalid(message) => JsonError::Prefixed(message),
             PathError::Unsupported(message) => JsonError::Unsupported(message),
         })?;
         Ok(self.follow(from, &[from], &steps))
@@ -931,27 +931,48 @@ fn index_arg(value: Option<&Value>, len: usize, inclusive: bool) -> Result<usize
 
 /// Why a JSON method did not complete.
 enum JsonError {
-    /// The operation failed: `Get` of a missing key, `Add` of a key that
+    /// A conditional failure: `Get` of a missing key, `Add` of a key that
     /// exists, `ReadFrom` of text that is not JSON. BC raises it when the
-    /// call's Boolean result is not used and returns false when it is.
+    /// call's Boolean result is not used and returns false when it is. The
+    /// message is the full text, with no method name added.
     Failed(String),
-    /// Always a runtime error: a wrong argument, a conversion that does not
-    /// hold, a method the runtime does not model.
+    /// Always a runtime error with the full text, no method name added.
     Invalid(String),
+    /// Always a runtime error. Dispatch puts `{method}: ` before the message.
+    Prefixed(String),
     /// Valid AL the local runtime does not follow, such as a JSONPath slice.
     /// `asserterror` does not catch it.
     Unsupported(String),
 }
 
+impl JsonError {
+    /// Turns a conditional failure into one that dispatch prefixes.
+    fn prefixed(self) -> Self {
+        match self {
+            JsonError::Failed(message) => JsonError::Prefixed(message),
+            other => other,
+        }
+    }
+
+    /// Puts the method name on a conditional failure, for sites where the
+    /// failure still returns false in expression context.
+    fn with_method(self, method: &str) -> Self {
+        match self {
+            JsonError::Failed(message) => JsonError::Failed(format!("{method}: {message}")),
+            other => other,
+        }
+    }
+}
+
 impl From<String> for JsonError {
     fn from(message: String) -> Self {
-        JsonError::Invalid(message)
+        JsonError::Prefixed(message)
     }
 }
 
 impl From<&str> for JsonError {
     fn from(message: &str) -> Self {
-        JsonError::Invalid(message.to_string())
+        JsonError::Prefixed(message.to_string())
     }
 }
 
@@ -991,8 +1012,11 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
         // it keeps refusing a fraction.
         "integer" => {
             let n = match scalar {
+                // Server row json.object.getinteger.text (builtins_server.txt).
                 Scalar::Text(text) => text.parse::<i64>().map(Decimal::from).map_err(|_| {
-                    JsonError::Invalid(format!("the JSON value {text:?} is not an Integer"))
+                    JsonError::Invalid(
+                        "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32.".to_string(),
+                    )
                 })?,
                 other => number(other)?,
             };
@@ -1043,9 +1067,8 @@ pub(crate) fn dispatch_json_method(
     match run(recv, method, &args, stack, ctx) {
         Ok(value) => Eval::Normal(value),
         Err(JsonError::Failed(_)) if !statement => Eval::Normal(Value::Boolean(false)),
-        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => {
-            eval_error(format!("{method}: {error}"))
-        }
+        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => eval_error(error),
+        Err(JsonError::Prefixed(error)) => eval_error(format!("{method}: {error}")),
         Err(JsonError::Unsupported(error)) => {
             crate::interpreter::unsupported_error(format!("{method}: {error}"))
         }
@@ -1076,8 +1099,9 @@ fn run(
         }
         "readfrom" => {
             let text = text_arg(args.first(), "the JSON text")?;
-            let parsed = serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
-                JsonError::Failed(format!("the text is not valid JSON: {error}"))
+            // Server row json.readfrom.bad.stmt (builtins_server.txt).
+            let parsed = serde_json::from_str::<serde_json::Value>(&text).map_err(|_| {
+                JsonError::Failed("The data does not represent a valid JSON token.".to_string())
             })?;
             let fits = match kind {
                 JsonKind::Object => parsed.is_object(),
@@ -1087,7 +1111,7 @@ fn run(
             };
             if !fits {
                 return Err(JsonError::Failed(format!(
-                    "the text does not hold a {}",
+                    "{method}: the text does not hold a {}",
                     kind.name()
                 )));
             }
@@ -1103,12 +1127,12 @@ fn run(
                 [found] => *found,
                 [] => {
                     return Err(JsonError::Failed(format!(
-                        "no token matches the path '{path}'"
+                        "{method}: no token matches the path '{path}'"
                     )))
                 }
                 several => {
                     return Err(JsonError::Failed(format!(
-                        "the path '{path}' matches {} tokens",
+                        "{method}: the path '{path}' matches {} tokens",
                         several.len()
                     )))
                 }
@@ -1141,13 +1165,19 @@ fn run(
         }
         (JsonKind::Token, "asarray", Node::Array(_)) => Ok(arena.reference(JsonKind::Array, node)),
         (JsonKind::Token, "asvalue", Node::Scalar(_)) => Ok(arena.reference(JsonKind::Value, node)),
-        (JsonKind::Token, "asobject" | "asarray" | "asvalue", _) => {
+        // Server row json.token.asobject.wrong (builtins_server.txt).
+        (JsonKind::Token, "asobject", _) => Err(JsonError::Invalid(
+            "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonToken to Microsoft.Dynamics.Nav.Runtime.NavJsonObject.".to_string(),
+        )),
+        (JsonKind::Token, "asarray" | "asvalue", _) => {
             Err(format!("the token is not a JSON {}", &lower[2..]).into())
         }
         (JsonKind::Object, "add", Node::Object(mut entries)) => {
             let key = text_arg(args.first(), "the key")?;
             if entries.iter().any(|(name, _)| *name == key) {
-                return Err(JsonError::Failed(format!("the key '{key}' already exists")));
+                return Err(JsonError::Failed(format!(
+                    "The JSON object already contains the key '{key}'."
+                )));
             }
             let child = arena.child_for(node, args.get(1).ok_or("the value is missing")?)?;
             entries.push((key, child));
@@ -1157,7 +1187,9 @@ fn run(
         (JsonKind::Object, "replace", Node::Object(mut entries)) => {
             let key = text_arg(args.first(), "the key")?;
             let Some(at) = entries.iter().position(|(name, _)| *name == key) else {
-                return Err(JsonError::Failed(format!("the key '{key}' does not exist")));
+                return Err(JsonError::Failed(format!(
+                    "There is no property with the '{key}' key on the JSON object."
+                )));
             };
             entries[at].1 = arena.child_for(node, args.get(1).ok_or("the value is missing")?)?;
             arena.set(node, Node::Object(entries));
@@ -1180,7 +1212,11 @@ fn run(
             let (_, child) = entries
                 .iter()
                 .find(|(name, _)| *name == key)
-                .ok_or_else(|| JsonError::Failed(format!("the key '{key}' does not exist")))?;
+                .ok_or_else(|| {
+                    JsonError::Failed(format!(
+                        "There is no property with the '{key}' key on the JSON object."
+                    ))
+                })?;
             let token = arena.reference(JsonKind::Token, *child);
             ctx.var_writebacks.push((1, token));
             Ok(Value::Boolean(true))
@@ -1217,7 +1253,9 @@ fn run(
             let Some(child) = found else {
                 return match default_for_getter(&getter[3..]) {
                     Some(default) if default_if_not_found => Ok(default),
-                    _ => Err(format!("the key '{key}' does not exist").into()),
+                    _ => Err(JsonError::Invalid(format!(
+                        "There is no property with the '{key}' key on the JSON object."
+                    ))),
                 };
             };
             match &arena.nodes[&child] {
@@ -1232,27 +1270,34 @@ fn run(
             Ok(Value::Boolean(true))
         }
         (JsonKind::Array, "insert", Node::Array(mut items)) => {
-            let at = index_arg(args.first(), items.len(), true)?;
+            let at = index_arg(args.first(), items.len(), true)
+                .map_err(|error| error.with_method(method))?;
             let child = arena.child_for(node, args.get(1).ok_or("the value is missing")?)?;
             items.insert(at, child);
             arena.set(node, Node::Array(items));
             Ok(Value::Boolean(true))
         }
         (JsonKind::Array, "set", Node::Array(mut items)) => {
-            let at = index_arg(args.first(), items.len(), false)?;
+            let at = index_arg(args.first(), items.len(), false)
+                .map_err(|error| error.with_method(method))?;
             items[at] = arena.child_for(node, args.get(1).ok_or("the value is missing")?)?;
             arena.set(node, Node::Array(items));
             Ok(Value::Boolean(true))
         }
         (JsonKind::Array, "removeat", Node::Array(mut items)) => {
-            let at = index_arg(args.first(), items.len(), false)?;
+            let at = index_arg(args.first(), items.len(), false)
+                .map_err(|error| error.with_method(method))?;
             items.remove(at);
             arena.set(node, Node::Array(items));
             Ok(Value::Boolean(true))
         }
         (JsonKind::Array, "count", Node::Array(items)) => Ok(Value::Integer(items.len() as i64)),
         (JsonKind::Array, "get", Node::Array(items)) => {
-            let at = index_arg(args.first(), items.len(), false)?;
+            // Server row json.array.get.out (builtins_server.txt).
+            let at = index_arg(args.first(), items.len(), false).map_err(|error| match error {
+                JsonError::Failed(_) => JsonError::Failed("Index out of bounds.".to_string()),
+                other => other,
+            })?;
             let token = arena.reference(JsonKind::Token, items[at]);
             ctx.var_writebacks.push((1, token));
             Ok(Value::Boolean(true))
@@ -1282,10 +1327,8 @@ fn run(
         (JsonKind::Array, getter, Node::Array(items)) if getter.starts_with("get") => {
             // The typed getters return the value itself, so a bad index
             // is an error wherever the call is.
-            let at = index_arg(args.first(), items.len(), false).map_err(|error| match error {
-                JsonError::Failed(message) => JsonError::Invalid(message),
-                invalid => invalid,
-            })?;
+            let at = index_arg(args.first(), items.len(), false)
+                .map_err(JsonError::prefixed)?;
             match &arena.nodes[&items[at]] {
                 Node::Scalar(scalar) => Ok(scalar_as(scalar, &getter[3..])?),
                 _ => Err(format!("element {at} is not a JSON value").into()),

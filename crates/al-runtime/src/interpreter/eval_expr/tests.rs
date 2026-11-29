@@ -314,7 +314,7 @@ fn slash_promotes_to_decimal() {
 #[test]
 fn divide_by_zero_is_error() {
     let e = error_of(apply_binary("/", Value::Integer(1), Value::Integer(0)));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
     let e = error_of(apply_binary("mod", Value::Integer(1), Value::Integer(0)));
     assert!(e.message.contains("modulo by zero"));
 }
@@ -550,13 +550,13 @@ fn mixed_integer_decimal_division_by_zero_is_error() {
         Value::Decimal(dec!(1.0)),
         Value::Integer(0),
     ));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
     let e = error_of(apply_binary(
         "/",
         Value::Integer(1),
         Value::Decimal(dec!(0.0)),
     ));
-    assert!(e.message.contains("division by zero"));
+    assert!(e.message.contains("Attempted to divide by zero."));
 }
 
 #[test]

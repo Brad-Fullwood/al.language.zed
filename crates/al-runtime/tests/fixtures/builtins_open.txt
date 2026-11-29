@@ -55,26 +55,11 @@ no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
 differ	strsubstno.date	the result differs from the server
-differ	copystr.zero	the error text differs from the server
-differ	copystr.neglen	the error text differs from the server
 differ	maxstrlen.text	the local runtime does not support this
-differ	convertstr.badlen	the error text differs from the server
-differ	selectstr.out	the error text differs from the server
-differ	selectstr.zero	the error text differs from the server
-differ	delstr.zero	the error text differs from the server
-differ	text.substring.zero	the error text differs from the server
-differ	text.remove.pastend	the error text differs from the server
-differ	round.badprec	the error text differs from the server
-differ	round.baddir	the error text differs from the server
 differ	power.frac	the result differs from the server
-differ	div.zero	the error text differs from the server
-differ	int.overflow	the error text differs from the server
 differ	decimal.precision	the result differs from the server
 differ	date2dmy.year	the result differs from the server
-differ	date2dmy.bad	the error text differs from the server
-differ	date2dmy.zero	the error text differs from the server
 differ	date2dwy.year	the result differs from the server
-differ	dmy2date.bad	the error text differs from the server
 differ	calcdate.datformula	the local runtime does not support this
 differ	time.minus	the result differs from the server
 differ	format.int.default	the result differs from the server
@@ -108,12 +93,9 @@ differ	format.dateformula	the local runtime does not support this
 differ	format.enum	the local runtime does not support this
 differ	format.enum.name	the local runtime does not support this
 differ	evaluate.int.thousands	the result differs from the server
-differ	evaluate.int.bad.stmt	the error text differs from the server
-differ	evaluate.int.decimal	the error text differs from the server
 differ	evaluate.int.overflow	the server raises an error and the local runtime does not
 differ	evaluate.dec.xml	the local runtime raises an error and the server does not
 differ	evaluate.dec.xml.comma	the error text differs from the server
-differ	evaluate.bool.bad	the error text differs from the server
 differ	evaluate.date.us	the local runtime does not support this
 differ	evaluate.date.iso	the local runtime does not support this
 differ	evaluate.date.xml	the local runtime raises an error and the server does not
@@ -133,24 +115,12 @@ differ	evaluate.bigint	the result differs from the server
 differ	evaluate.dateformula	the local runtime does not support this
 differ	evaluate.dateformula.bad	the error text differs from the server
 differ	isnullguid.set	the local runtime does not support this
-differ	list.get.out	the error text differs from the server
-differ	list.getrange.out	the error text differs from the server
-differ	list.get.zero	the error text differs from the server
-differ	dict.add.dup	the error text differs from the server
 differ	tb.appendline	the local runtime does not support this
 differ	enum.asinteger	the local runtime does not support this
 differ	enum.fromint	the result differs from the server
-differ	json.object.add.dup	the error text differs from the server
-differ	json.object.get.missing	the error text differs from the server
-differ	json.object.replace.missing	the error text differs from the server
-differ	json.object.gettext.missing	the error text differs from the server
-differ	json.object.getinteger.text	the error text differs from the server
-differ	json.readfrom.bad.stmt	the error text differs from the server
-differ	json.array.get.out	the error text differs from the server
 differ	json.array.indexof	the result differs from the server
 differ	json.value.asbiginteger	the result differs from the server
 differ	json.value.asdate	the local runtime does not support this
-differ	json.token.asobject.wrong	the error text differs from the server
 differ	json.decimal.writeto	the result differs from the server
 differ	format.len.text.neg	the result differs from the server
 differ	format.len.dec	the result differs from the server
@@ -161,7 +131,3 @@ differ	format.dur.neg	the result differs from the server
 differ	format.dur.ms	the result differs from the server
 differ	strsubstno.int	the result differs from the server
 differ	error.int	the error text differs from the server
-differ	copystr.zero.var	the error text differs from the server
-differ	copystr.zero.code	the error text differs from the server
-differ	dmy2date.day32	the error text differs from the server
-differ	dmy2date.month13	the error text differs from the server

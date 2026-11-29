@@ -30,8 +30,11 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
     };
     let len = match args.get(2) {
         Some(Value::Integer(n)) => {
+            // Server row copystr.neglen (builtins_server.txt).
             if *n < 0 {
-                return eval_error(format!("CopyStr: len must be >= 0, got {n}"));
+                return eval_error(format!(
+                    "The value of COPYSTR parameter 3 is outside of the permitted range. The current value is: {n}. The permitted range is: from 0 to 2,147,483,647."
+                ));
             }
             *n as usize
         }
@@ -43,8 +46,11 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
             ))
         }
     };
+    // Server rows copystr.zero, copystr.zero.var and copystr.zero.code (builtins_server.txt).
     if pos <= 0 {
-        return eval_error("CopyStr: position must be >= 1");
+        return eval_error(format!(
+            "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2048."
+        ));
     }
     let pos = pos as usize;
     let chars: Vec<char> = s.chars().collect();
@@ -189,11 +195,15 @@ pub(super) fn builtin_convertstr(args: &[Value]) -> Eval {
         }
         _ => return eval_error("ConvertStr expects (Text, Text, Text)"),
     };
+    // Server row convertstr.badlen (builtins_server.txt). The check runs before
+    // the shadowing below, which drops the strings the message names.
+    if from.chars().count() != to.chars().count() {
+        return eval_error(format!(
+            "ALConvertStr expects 2 strings in the conversion to be of equal length: Converting from {from} to {to}."
+        ));
+    }
     let from: Vec<char> = from.chars().collect();
     let to: Vec<char> = to.chars().collect();
-    if from.len() != to.len() {
-        return eval_error("ConvertStr: FromCharacters and ToCharacters must have the same length");
-    }
     let converted: String = s
         .chars()
         .map(|c| match from.iter().position(|f| *f == c) {
@@ -261,13 +271,15 @@ pub(super) fn builtin_selectstr(args: &[Value]) -> Eval {
         [Value::Integer(n), Value::Text(s) | Value::Code(s)] => (*n, s.as_str()),
         _ => return eval_error("SelectStr expects (Integer, Text)"),
     };
-    if index < 1 {
-        return eval_error("SelectStr: index must be >= 1");
-    }
-    match list.split(',').nth(index as usize - 1) {
+    // Server rows selectstr.zero and selectstr.out share one message (builtins_server.txt).
+    let part = index
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| list.split(',').nth(i));
+    match part {
         Some(part) => Eval::Normal(Value::Text(part.to_string())),
         None => eval_error(format!(
-            "SelectStr: index {index} is beyond the number of elements in '{list}'"
+            "The SELECTSTR comma-string {list} does not contain a value for index {index}."
         )),
     }
 }
@@ -320,8 +332,11 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
         }
         _ => return eval_error("DelStr expects (Text, Integer[, Integer])"),
     };
+    // Server row delstr.zero (builtins_server.txt).
     if pos < 1 {
-        return eval_error("DelStr: position must be >= 1");
+        return eval_error(format!(
+            "The value of DELSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2,147,483,647."
+        ));
     }
     let chars: Vec<char> = s.chars().collect();
     let start = usize::try_from(pos - 1)
@@ -737,12 +752,19 @@ mod tests {
         );
     }
 
-    /// Each S2 row of checks-A5.md round 5: input, Where, Which and the
-    /// server result, or the error text.
+    /// Input, Where, Which and the server result, or the error text.
+    type DelChrRow = (
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Result<&'static str, &'static str>,
+    );
+
+    /// Each S2 row of checks-A5.md round 5.
     #[test]
     fn delchr_follows_the_server_rows() {
         let mut ctx = ctx();
-        let rows: [(&str, Option<&str>, Option<&str>, Result<&str, &str>); 15] = [
+        let rows: [DelChrRow; 15] = [
             ("  a b  ", None, None, Ok("ab")),
             ("  a b  ", Some("="), None, Ok("ab")),
             ("  a b  ", Some("<"), None, Ok("a b  ")),
