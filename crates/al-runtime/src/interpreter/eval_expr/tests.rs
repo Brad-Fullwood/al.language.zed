@@ -65,7 +65,7 @@ fn deep_expression_nesting_body() {
     let mut ctx = test_ctx();
     match eval_expr(node, source.as_bytes(), &mut scope, &mut ctx) {
         Eval::Error(e) => assert!(
-            e.message.to_lowercase().contains("depth"),
+            e.message.contains("nesting deeper than"),
             "error must mention the depth cap: {}",
             e.message
         ),
@@ -812,7 +812,7 @@ fn parsed_conditional_expression_is_right_associative() {
 #[test]
 fn parsed_conditional_expression_requires_boolean_condition() {
     let error = error_of(parse_and_eval("1 ? 2 : 3"));
-    assert!(error.message.contains("requires Boolean condition"));
+    assert!(error.message.contains("whose condition is of type"));
 }
 
 #[test]

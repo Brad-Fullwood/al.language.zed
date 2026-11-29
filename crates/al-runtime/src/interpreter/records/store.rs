@@ -13,7 +13,6 @@ use std::sync::Arc;
 use al_syntax::IdentifierText;
 
 use crate::interpreter::dispatch::{DispatchCtx, DispatchMode};
-use crate::interpreter::eval_error;
 use crate::interpreter::indexing;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::{RecordValue, Value};
@@ -108,7 +107,7 @@ pub(super) fn records_enabled(ctx: &DispatchCtx) -> bool {
 }
 
 pub(super) fn records_disabled_error() -> Eval {
-    eval_error("record access is unavailable in pure-logic interpreter mode")
+    crate::interpreter::unsupported_error("record access in the pure-logic mode")
 }
 
 /// Lowercased table-name store key.

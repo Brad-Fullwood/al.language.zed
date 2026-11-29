@@ -235,7 +235,11 @@ mod tests {
         let Eval::Error(error) = eval else {
             panic!("source-free option scope must fail closed");
         };
-        assert!(error.message.contains("live BC"), "{}", error.message);
+        assert!(
+            error.message.contains("no workspace object declares"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -483,12 +487,16 @@ mod tests {
     }
 
     #[test]
-    fn asserterror_catches_missing_procedure() {
+    fn asserterror_does_not_catch_a_missing_procedure() {
+        // A call to an object the workspace lacks is a local runtime gap, so
+        // `asserterror` lets it through instead of passing the test.
         let (eval, _) = run_stmt("asserterror SomeUnimplementedCU.DoSomething();");
-        assert!(
-            matches!(eval, Eval::Normal(_)),
-            "asserterror should catch 'procedure not found' error, got: {:?}",
-            eval
+        let Eval::Error(error) = eval else {
+            panic!("asserterror must not catch a missing procedure, got: {eval:?}");
+        };
+        assert_eq!(
+            error.error_type.as_deref(),
+            Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED)
         );
     }
 
@@ -656,7 +664,11 @@ mod tests {
         let Eval::Error(error) = eval else {
             panic!("unresolved enum must fail closed");
         };
-        assert!(error.message.contains("live BC"), "{}", error.message);
+        assert!(
+            error.message.contains("no workspace object declares"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -665,7 +677,11 @@ mod tests {
         let Eval::Error(error) = eval else {
             panic!("unresolved enum must fail closed");
         };
-        assert!(error.message.contains("live BC"), "{}", error.message);
+        assert!(
+            error.message.contains("no workspace object declares"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

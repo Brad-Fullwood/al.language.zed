@@ -971,10 +971,9 @@ pub(crate) fn dispatch_dict_method(
                 },
                 Err(error) => crate::interpreter::unsupported_error(error),
             },
-            _ => eval_error(
-                "Dictionary.Get with a var out-parameter requires live BC; \
-                 only the one-argument returning form runs locally",
-            ),
+            // The two argument form runs in `eval_stmt.rs`, which writes the
+            // value back. This is reached only with another argument count.
+            _ => crate::interpreter::unsupported_error("Dictionary.Get with this argument list"),
         },
         "containskey" => match args.as_slice() {
             [key] => match dict_key(key) {

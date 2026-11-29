@@ -94,8 +94,8 @@ pub(super) fn eval_postfix(
         return result;
     }
     if node.named_child_count() > 1 {
-        return Eval::Error(error_info(format!(
-            "'{}' is not an expression the local runtime can evaluate",
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "the expression '{}'",
             utf8_text(node, source).unwrap_or_default().trim()
         )));
     }
@@ -155,8 +155,8 @@ pub(crate) fn eval_scope_access(
     };
 
     let Some(ordinal) = resolve_workspace_enum_ordinal(ctx, &type_name, &member) else {
-        return Eval::Error(error_info(format!(
-            "enum member '{type_name}::{member}' has no workspace declaration; live BC execution is required"
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "the enum member '{type_name}::{member}', which no workspace object declares"
         )));
     };
     Eval::Normal(Value::Option {

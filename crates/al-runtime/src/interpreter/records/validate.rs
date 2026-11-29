@@ -81,7 +81,7 @@ pub(super) fn dispatch_validate(
         .is_some_and(|default| *default == current);
     if !blank {
         if let Err(error) = check_table_relation(&table.name, &field_name, &current, ctx) {
-            return eval_error(error);
+            return error;
         }
     }
     let validate_event = |event: &str, stack: &mut ScopeStack, ctx: &mut DispatchCtx| {
@@ -177,26 +177,31 @@ pub fn validate_relation(
 
 /// BC's Validate refuses a value its field's `TableRelation` does not
 /// contain. Checks the value exists in the related workspace table, or
-/// says why that needs live BC (see [`validate_relation`]).
+/// says why that needs live BC (see [`validate_relation`]). A value the
+/// related table lacks is BC's error. A relation the local runtime cannot
+/// check is a local runtime gap.
 fn check_table_relation(
     table_name: &str,
     field_name: &str,
     value: &Value,
     ctx: &mut DispatchCtx,
-) -> Result<(), String> {
+) -> Result<(), Eval> {
+    let gap = |reason: String| crate::interpreter::unsupported_error(format!("Validate: {reason}"));
     let source = Arc::clone(&ctx.source);
-    let Some((target, target_field)) = validate_relation(&*source, table_name, field_name)
-        .map_err(|reason| format!("Validate: {reason}"))?
+    let Some((target, target_field)) =
+        validate_relation(&*source, table_name, field_name).map_err(gap)?
     else {
         return Ok(());
     };
-    let key = ensure_store(ctx, &TableRef::persistent(target.clone()))?;
+    let key = ensure_store(ctx, &TableRef::persistent(target.clone())).map_err(gap)?;
     let store = ctx.records.get(&key).expect("store just ensured");
     let related_field = match &target_field {
-        Some(name) => store.resolve_field(name)?,
+        Some(name) => store.resolve_field(name).map_err(gap)?,
         None => store.record.primary_key_fields()[0],
     };
-    let related_value = store.coerce_to_field(related_field, value.clone())?;
+    let related_value = store
+        .coerce_to_field(related_field, value.clone())
+        .map_err(eval_error)?;
     let mut view = store.record.new_view();
     store.record.set_range_in(
         &mut view,
@@ -205,10 +210,10 @@ fn check_table_relation(
         related_value,
     );
     if store.record.count_in(&view) == 0 {
-        return Err(format!(
+        return Err(eval_error(format!(
             "The field {field_name} of table {table_name} contains a value ({}) that cannot be found in the related table ({target}).",
             crate::interpreter::dispatch::render_value(value)
-        ));
+        )));
     }
     Ok(())
 }

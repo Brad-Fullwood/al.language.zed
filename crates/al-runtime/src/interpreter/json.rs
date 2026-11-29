@@ -310,8 +310,11 @@ impl JsonArena {
     }
 
     /// Every node `path` selects from `from`, in document order.
-    fn select(&self, from: usize, path: &str) -> Result<Vec<usize>, String> {
-        let steps = parse_path(path).map_err(PathError::into_message)?;
+    fn select(&self, from: usize, path: &str) -> Result<Vec<usize>, JsonError> {
+        let steps = parse_path(path).map_err(|error| match error {
+            PathError::Invalid(message) => JsonError::Invalid(message),
+            PathError::Unsupported(message) => JsonError::Unsupported(message),
+        })?;
         Ok(self.follow(from, &[from], &steps))
     }
 
@@ -478,14 +481,6 @@ enum PathError {
     /// Valid JSONPath the local runtime does not follow: a slice, a union,
     /// a regular expression, a grouped filter.
     Unsupported(String),
-}
-
-impl PathError {
-    fn into_message(self) -> String {
-        match self {
-            PathError::Invalid(message) | PathError::Unsupported(message) => message,
-        }
-    }
 }
 
 /// The step of `path` the local runtime does not follow, as an error
@@ -933,6 +928,9 @@ enum JsonError {
     /// Always a runtime error: a wrong argument, a conversion that does not
     /// hold, a method the runtime does not model.
     Invalid(String),
+    /// Valid AL the local runtime does not follow, such as a JSONPath slice.
+    /// `asserterror` does not catch it.
+    Unsupported(String),
 }
 
 impl From<String> for JsonError {
@@ -1016,6 +1014,9 @@ pub(crate) fn dispatch_json_method(
         Err(JsonError::Failed(_)) if !statement => Eval::Normal(Value::Boolean(false)),
         Err(JsonError::Failed(error) | JsonError::Invalid(error)) => {
             eval_error(format!("{method}: {error}"))
+        }
+        Err(JsonError::Unsupported(error)) => {
+            crate::interpreter::unsupported_error(format!("{method}: {error}"))
         }
     }
 }
@@ -1275,11 +1276,10 @@ fn run(
         (JsonKind::Value, conversion, Node::Scalar(scalar)) if conversion.starts_with("as") => {
             Ok(scalar_as(&scalar, &conversion[2..])?)
         }
-        (kind, _, _) => Err(format!(
+        (kind, _, _) => Err(JsonError::Unsupported(format!(
             "{}.{method} is not supported by the local runtime here",
             kind.name()
-        )
-        .into()),
+        ))),
     }
 }
 

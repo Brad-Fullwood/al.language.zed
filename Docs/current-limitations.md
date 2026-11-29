@@ -58,10 +58,16 @@ live in [ROADMAP.md](../ROADMAP.md).
   Business Central compares letters first, then accent, then case (`a A b B é Z`, and
   `e..f` holds `E` and `é` but not `F`). Code keys sort as on BC (`1 10 2 A1 A10 A2`).
 - AL the local runtime does not implement fails the test with a message that starts
-  `Not supported by the local runtime:`. These gaps still give an ordinary error, which
-  `asserterror` catches: an unsupported JSON path, `CalcDate` with an unsupported period, a
-  TableRelation check on a table the runtime cannot load, a Dictionary lookup with a key type the
-  runtime does not support, and a call to a procedure the workspace does not declare.
+  `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
+  JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit
+  (`<D10>`, `<W3>`), a TableRelation check the runtime cannot make, a Dictionary key type it does
+  not support, a call to an object or procedure the workspace does not declare, and an enum no
+  workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
+  catchable error.
+- Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
+  expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
+  with a few nested blocks reaches after about 360 calls. Past either limit the test fails with
+  the `Not supported by the local runtime:` error.
 - `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay` needs the same client and returns the same
   error. `validate` and `diff` work offline.
 

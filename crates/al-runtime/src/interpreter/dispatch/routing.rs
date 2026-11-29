@@ -423,8 +423,8 @@ fn dispatch_stub_with_context(
             other => other,
         };
     }
-    eval_error(format!(
-        "stub member '{receiver}.{procedure}' is listed as context-aware but has no implementation"
+    crate::interpreter::unsupported_error(format!(
+        "the member '{receiver}.{procedure}', listed as context-aware with no implementation"
     ))
 }
 

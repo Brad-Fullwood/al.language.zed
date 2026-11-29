@@ -3204,7 +3204,8 @@ fn calcdate_applies_each_term_and_clamps_month_ends() {
     assert_eq!(calc("<-CY+1Y>", (5, 8, 2026)), date(1, 1, 2027));
     // 24 Sep 2026 is a Thursday: the week ends on Sunday the 27th.
     assert_eq!(calc("<CW>", (24, 9, 2026)), date(27, 9, 2026));
-    assert!(error_message(calc_err("<1X>")).contains("unsupported unit"));
+    // checks-A5.md round 4, D8-8.
+    assert!(error_message(calc_err("<1X>")).contains("should include a time unit"));
 }
 
 fn calc_err(formula: &str) -> Eval {
@@ -6160,7 +6161,7 @@ fn overloaded_procedures_run_the_declaration_that_takes_the_arguments() {
     );
     let message = error_message(run(&files, "Overloads", "NoMatch", vec![]));
     assert!(
-        message.contains("no overload of 'Helper' takes these arguments"),
+        message.contains("a call no overload of 'Helper' takes"),
         "got: {message}"
     );
 }

@@ -157,8 +157,8 @@ pub(crate) fn dispatch_enum_static(
     ctx: &DispatchCtx,
 ) -> Eval {
     let Some(members) = workspace_enum_members(ctx, type_name) else {
-        return eval_error(format!(
-            "enum '{type_name}' has no workspace declaration; live BC execution is required"
+        return crate::interpreter::unsupported_error(format!(
+            "the enum '{type_name}', which no workspace object declares"
         ));
     };
     match (method.to_ascii_lowercase().as_str(), args) {

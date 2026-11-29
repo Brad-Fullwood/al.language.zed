@@ -31,8 +31,8 @@ pub fn eval_expr(
     // Expression evaluation recurses per AST nesting level. About 400 nested
     // parentheses overflow a 2 MiB worker stack, so mirror eval_stmt's guard.
     if !stack.enter_expr() {
-        return Eval::Error(error_info(format!(
-            "expression nesting depth exceeded (max {} levels) — likely a pathological or generated test source",
+        return Eval::Error(crate::interpreter::unsupported_info(format!(
+            "expression nesting deeper than {} levels, counted over the whole call chain",
             crate::interpreter::scope::MAX_EXPR_DEPTH
         )));
     }

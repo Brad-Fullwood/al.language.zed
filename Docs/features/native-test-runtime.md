@@ -32,8 +32,9 @@ discover [Test] tests ──► router classifies each test ──► backend ex
 The tree-walking interpreter executes tree-sitter AL trees on a thread with a 64 MiB stack. It caps
 call depth at 512 frames and statement and expression nesting at 2560 levels each. It checks for
 cancellation and the deadline at each loop iteration, and for cancellation at each element a
-comparison or a List search visits. A test that exceeds the call cap fails with a message saying
-the limit belongs to the local runner and suggesting a live BC run. One Text, Code or TextBuilder
+comparison or a List search visits. A test that exceeds a cap fails with a
+`Not supported by the local runtime:` error, which `asserterror` does not catch, and the call cap
+message suggests a live BC run. One Text, Code or TextBuilder
 value holds at most 64 MiB, and one List, Dictionary or array at most 1,000,000 elements. The
 Lists, Dictionaries, arrays, TextBuilders and JSON values of one test hold at most 256 MiB together:
 a List or Dictionary element counts 56 bytes and the bytes of the text it holds from when it is
