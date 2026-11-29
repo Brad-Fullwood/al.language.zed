@@ -470,6 +470,14 @@ fn output_schema(tool_name: &str) -> serde_json::Value {
                 "items": {"type": "object"},
                 "description": "Per-test routing context retained when al_runtests is blocked before execution."
             },
+            "noTestRan": {
+                "type": "boolean",
+                "description": "al_runtests only: true when no test passed or failed, so success is false."
+            },
+            "noTestRanReason": {
+                "type": "string",
+                "description": "al_runtests only: the error text of the first skipped test, or that no test was found."
+            },
         },
         "required": ["success", "tool", "method"],
         "additionalProperties": false,
@@ -1247,6 +1255,38 @@ fn agent_diagnostic(
 /// [`al_project::trust::escape_controls`] and the line breaks stay, as in the
 /// `al-explorer` error output. A successful result needs none of this, because
 /// serde writes a control character as `\u001b`.
+/// Why no test ran, when the `tests.run_auto` result has no passed and no
+/// failed test: the error text of the first skipped method, or that no test
+/// was found. `None` when a test ran.
+fn no_test_ran_reason(result: &serde_json::Value) -> Option<String> {
+    let totals = result.get("totals")?;
+    let count = |key: &str| {
+        totals
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    if count("passed") + count("failed") > 0 {
+        return None;
+    }
+    let first_skip = result
+        .get("summaries")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|summary| summary.get("methods")?.as_array())
+        .flatten()
+        .find(|method| method.get("status").and_then(serde_json::Value::as_str) == Some("skip"))
+        .map(|method| {
+            method
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("the test was skipped")
+                .to_string()
+        });
+    Some(first_skip.unwrap_or_else(|| "no test was found".to_string()))
+}
+
 fn client_error_text(message: &str) -> String {
     message
         .split('\n')
@@ -1650,17 +1690,27 @@ pub(crate) async fn handle_mcp_message(
                 ),
                 (result, None) => {
                     let result = result.unwrap_or(serde_json::Value::Null);
+                    let no_test_ran = if tool.name == "al_runtests" {
+                        no_test_ran_reason(&result)
+                    } else {
+                        None
+                    };
+                    let mut structured = serde_json::json!({
+                        "success": no_test_ran.is_none(),
+                        "tool": tool.name,
+                        "method": daemon_method,
+                        "result": result,
+                    });
+                    if let Some(reason) = no_test_ran {
+                        structured["noTestRan"] = serde_json::Value::Bool(true);
+                        structured["noTestRanReason"] = serde_json::Value::String(reason);
+                    }
                     (
                         // Compact: indentation was over 40% of every answer,
                         // and an agent pays for it in tokens.
                         result.to_string(),
                         false,
-                        serde_json::json!({
-                            "success": true,
-                            "tool": tool.name,
-                            "method": daemon_method,
-                            "result": result,
-                        }),
+                        structured,
                     )
                 }
             };

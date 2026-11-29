@@ -417,6 +417,14 @@ end;
     // A liveBc test no longer needs a launch config: it is reported as skipped.
     assert_eq!(response["result"]["isError"], false, "{response}");
     let structured = &response["result"]["structuredContent"];
+    // No test ran, so the answer does not say success.
+    assert_eq!(structured["success"], false, "{response}");
+    assert_eq!(structured["noTestRan"], true, "{response}");
+    assert_eq!(
+        structured["noTestRanReason"],
+        al_test::test_runner::LIVE_BC_SKIP_MESSAGE,
+        "{response}"
+    );
     assert_eq!(structured["result"]["totals"]["skipped"], 1, "{response}");
     assert_eq!(structured["result"]["totals"]["failed"], 0, "{response}");
     let routing = structured["result"]["routing"]
