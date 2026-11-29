@@ -217,10 +217,21 @@ pub(super) fn builtin_padstr(args: &[Value]) -> Eval {
     }
     let fill = match args.get(2) {
         None => ' ',
-        Some(Value::Text(f) | Value::Code(f)) => match f.chars().next() {
-            Some(c) => c,
-            None => return eval_error("PadStr: fill character cannot be empty"),
-        },
+        Some(Value::Text(f) | Value::Code(f)) => {
+            let mut chars = f.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                (None, _) => return eval_error("PadStr: fill character cannot be empty"),
+                // Row padstr.longfill.
+                (Some(_), Some(_)) => {
+                    return eval_error(format!(
+                        "The value of PADSTR parameter 3 is outside of the permitted range. The \
+                         current value is: {}. The permitted range is: from 1 to 1.",
+                        f.chars().count()
+                    ))
+                }
+            }
+        }
         Some(v) => {
             return eval_error(format!(
                 "PadStr: fill character must be Text, got {}",

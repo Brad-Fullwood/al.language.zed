@@ -415,27 +415,46 @@ pub(crate) fn dispatch_text_method(
             },
             _ => eval_error(format!("Text.{method} expects exactly one Text argument")),
         },
-        "indexof" | "lastindexof" => match args.as_slice() {
-            [needle] => match text_arg(needle) {
-                Some(needle) if needle.is_empty() => Eval::Normal(Value::Integer(0)),
-                Some(needle) => {
-                    let byte_pos = if lower == "indexof" {
-                        s.find(&needle)
-                    } else {
-                        s.rfind(&needle)
-                    };
-                    let result = byte_pos
-                        .map(|i| s[..i].chars().count() as i64 + 1)
-                        .unwrap_or(0);
-                    Eval::Normal(Value::Integer(result))
-                }
-                None => eval_error(format!(
+        // With a start (server rows text.indexof.start, text.lastindexof.start),
+        // IndexOf searches from that position on and LastIndexOf searches back
+        // from it, so the match ends at or before it.
+        "indexof" | "lastindexof" => {
+            let (needle, start) = match args.as_slice() {
+                [needle] => (needle, None),
+                [needle, Value::Integer(start)] => (needle, Some(*start)),
+                _ => return eval_error(format!("Text.{method} expects (Text[, Integer])")),
+            };
+            let Some(needle) = text_arg(needle) else {
+                return eval_error(format!(
                     "Text.{method} expects a Text argument, got {}",
                     needle.type_name()
-                )),
-            },
-            _ => eval_error(format!("Text.{method} expects exactly one Text argument")),
-        },
+                ));
+            };
+            if needle.is_empty() {
+                return Eval::Normal(Value::Integer(0));
+            }
+            let char_count = s.chars().count();
+            let byte_of = |chars: usize| s.char_indices().nth(chars).map_or(s.len(), |(at, _)| at);
+            let byte_pos = match start {
+                None if lower == "indexof" => s.find(&needle),
+                None => s.rfind(&needle),
+                Some(start) if start < 1 || start as usize > char_count => {
+                    return eval_error(format!(
+                        "Text.{method}: start position {start} is out of range for a \
+                         {char_count}-character string"
+                    ))
+                }
+                Some(start) if lower == "indexof" => {
+                    let from = byte_of(start as usize - 1);
+                    s[from..].find(&needle).map(|at| from + at)
+                }
+                Some(start) => s[..byte_of(start as usize)].rfind(&needle),
+            };
+            let result = byte_pos
+                .map(|i| s[..i].chars().count() as i64 + 1)
+                .unwrap_or(0);
+            Eval::Normal(Value::Integer(result))
+        }
         "replace" => match args.as_slice() {
             [old, new] => match (text_arg(old), text_arg(new)) {
                 (Some(old), Some(new)) if !old.is_empty() => {
@@ -450,6 +469,24 @@ pub(crate) fn dispatch_text_method(
             _ => eval_error("Text.Replace expects exactly two Text arguments"),
         },
         "split" => {
+            // Without separators the server splits on each whitespace
+            // character and keeps empty parts (rows text.split.none and
+            // text.split.none.double).
+            if args.is_empty() {
+                let parts: Vec<Value> = s
+                    .split(char::is_whitespace)
+                    .map(|part| Value::Text(part.to_string()))
+                    .collect();
+                if let Err(error) = check_collection_len("Text.Split", parts.len()) {
+                    return eval_error(error);
+                }
+                return Eval::Normal(Value::text_list(parts));
+            }
+            // A `List of [Text]` gives the separators (row text.split.list).
+            let args = match args.as_slice() {
+                [Value::List(list)] => list.snapshot(),
+                _ => args,
+            };
             let mut separators = Vec::with_capacity(args.len());
             for arg in &args {
                 match text_arg(arg) {
@@ -487,6 +524,24 @@ pub(crate) fn dispatch_text_method(
             Eval::Normal(Value::text_list(
                 parts.into_iter().map(Value::Text).collect(),
             ))
+        }
+        // TrimStart and TrimEnd take the characters to trim as one Text
+        // (rows text.trimstart.chars, text.trimend.chars).
+        "trimstart" | "trimend" if !args.is_empty() => {
+            let chars = match args.as_slice() {
+                [arg] => text_arg(arg),
+                _ => None,
+            };
+            let Some(chars) = chars else {
+                return eval_error(format!("Text.{method} expects (Text)"));
+            };
+            let set = |c: char| chars.contains(c);
+            let trimmed = if lower == "trimstart" {
+                s.trim_start_matches(set)
+            } else {
+                s.trim_end_matches(set)
+            };
+            Eval::Normal(Value::Text(trimmed.to_string()))
         }
         "trim" | "trimstart" | "trimend" => {
             if !args.is_empty() {
@@ -530,14 +585,10 @@ pub(crate) fn dispatch_text_method(
                 Some(length) if length < 0 => {
                     eval_error("Text.Substring: length must be >= 0".to_string())
                 }
+                // A length past the end stops at the end (row
+                // text.substring.pastend).
                 Some(length) => {
-                    let end = zero + length as usize;
-                    if end > chars.len() {
-                        return eval_error(format!(
-                            "Text.Substring: start {start} plus length {length} exceeds the string length {}",
-                            chars.len()
-                        ));
-                    }
+                    let end = zero.saturating_add(length as usize).min(chars.len());
                     Eval::Normal(Value::Text(chars[zero..end].iter().collect()))
                 }
             }
@@ -773,6 +824,27 @@ pub(crate) fn dispatch_textbuilder_method(
                 return eval_error(error);
             }
             *text = text.replace(&old, &new);
+            Eval::Normal(Value::Boolean(true))
+        }
+        // Replace within `count` characters from `index` (row tb.replace.range).
+        ("replace", [old, new, Value::Integer(index), Value::Integer(count)]) => {
+            let (old, new) = (as_text(old), as_text(new));
+            if old.is_empty() {
+                return eval_error("TextBuilder.Replace: the old value cannot be empty");
+            }
+            let start = byte_at(text, *index);
+            let end = start.and_then(|_| byte_at(text, index.saturating_add(*count)));
+            let Some((start, end)) = start.zip(end).filter(|_| *count >= 0) else {
+                return eval_error(format!(
+                    "TextBuilder.Replace: {count} characters from {index} are out of range"
+                ));
+            };
+            let part = &text[start..end];
+            if let Err(error) = check_replace_size("TextBuilder.Replace", part, &old, &new) {
+                return eval_error(error);
+            }
+            let replaced = part.replace(&old, &new);
+            text.replace_range(start..end, &replaced);
             Eval::Normal(Value::Boolean(true))
         }
         _ => crate::interpreter::unsupported_error(format!(

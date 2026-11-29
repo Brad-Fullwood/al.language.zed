@@ -59,17 +59,9 @@ differ	copystr.zero	the error text differs from the server
 differ	copystr.neglen	the error text differs from the server
 differ	maxstrlen.text	the local runtime does not support this
 differ	convertstr.badlen	the error text differs from the server
-differ	padstr.longfill	the server raises an error and the local runtime does not
 differ	selectstr.out	the error text differs from the server
 differ	selectstr.zero	the error text differs from the server
 differ	delstr.zero	the error text differs from the server
-differ	text.indexof.start	the local runtime raises an error and the server does not
-differ	text.lastindexof.start	the local runtime raises an error and the server does not
-differ	text.split.none	the result differs from the server
-differ	text.split.list	the local runtime raises an error and the server does not
-differ	text.trimstart.chars	the local runtime raises an error and the server does not
-differ	text.trimend.chars	the local runtime raises an error and the server does not
-differ	text.substring.pastend	the local runtime raises an error and the server does not
 differ	text.substring.zero	the error text differs from the server
 differ	text.remove.pastend	the error text differs from the server
 differ	round.badprec	the error text differs from the server
@@ -146,7 +138,6 @@ differ	list.getrange.out	the error text differs from the server
 differ	list.get.zero	the error text differs from the server
 differ	dict.add.dup	the error text differs from the server
 differ	tb.appendline	the local runtime does not support this
-differ	tb.replace.range	the local runtime does not support this
 differ	enum.asinteger	the local runtime does not support this
 differ	enum.fromint	the result differs from the server
 differ	json.object.add.dup	the error text differs from the server
@@ -174,4 +165,3 @@ differ	copystr.zero.var	the error text differs from the server
 differ	copystr.zero.code	the error text differs from the server
 differ	dmy2date.day32	the error text differs from the server
 differ	dmy2date.month13	the error text differs from the server
-differ	text.split.none.double	the result differs from the server
