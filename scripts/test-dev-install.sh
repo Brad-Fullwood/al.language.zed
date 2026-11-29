@@ -117,6 +117,59 @@ else
   fail "missing bridge build, nothing installed" "exit $rc: $out"
 fi
 
+# Two bridge builds: the one the al-lsp build messages name is installed, even
+# when the other directory is newer.
+reset_tree
+mkdir -p "$target_dir/editor/build/al-semantic-y/out/bridge"
+echo "other bridge" > "$target_dir/editor/build/al-semantic-y/out/bridge/AlBridge.dll"
+touch -t 203001010000 "$target_dir/editor/build/al-semantic-y/out/bridge"
+printf '%s\n' \
+  '{"reason":"compiler-artifact","package_id":"path+file:///src/al/crates/al-semantic#0.5.0"}' \
+  "{\"reason\":\"build-script-executed\",\"package_id\":\"path+file:///src/al/crates/al-syntax#0.5.0\",\"env\":[],\"out_dir\":\"$target_dir/editor/build/al-semantic-y/out\"}" \
+  "{\"reason\":\"build-script-executed\",\"package_id\":\"path+file:///src/al/crates/al-semantic#0.5.0\",\"linked_libs\":[],\"env\":[],\"out_dir\":\"$target_dir/editor/build/al-semantic-x/out\"}" \
+  > "$target_dir/editor/al-lsp-build-messages.json"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$work_dir/dev/bridge/AlBridge.dll")" = bridge ] \
+  && [ "$(cat "$install_dir/bridge/AlBridge.dll")" = bridge ]; then
+  pass "two bridge builds, the one the build messages name is installed"
+else
+  fail "two bridge builds, the one the build messages name is installed" "exit $rc: $out"
+fi
+
+# Two bridge builds and no build messages: stop, nothing installed.
+reset_tree
+mkdir -p "$target_dir/editor/build/al-semantic-y/out/bridge"
+echo "other bridge" > "$target_dir/editor/build/al-semantic-y/out/bridge/AlBridge.dll"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && grep -q "2 semantic bridge builds under" <<<"$out" \
+  && [ ! -e "$work_dir/dev/al-lsp" ] && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "two bridge builds and no build messages, nothing installed"
+else
+  fail "two bridge builds and no build messages, nothing installed" "exit $rc: $out"
+fi
+
+# install-status names the clone the dev extension link points at.
+reset_tree
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+status=$(run_make "$repo" -s install-status 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && grep -qxF "dev ext link: $repo" <<<"$status"; then
+  pass "install-status: link to this clone"
+else
+  fail "install-status: link to this clone" "exit $rc: $out $status"
+fi
+mkdir -p "$t/other-clone"
+ln -sfn "$t/other-clone" "$ext_dir/al"
+rc=0
+status=$(run_make "$repo" -s install-status 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "dev ext link: $t/other-clone, points at another clone, not $repo" <<<"$status"; then
+  pass "install-status: link to another clone"
+else
+  fail "install-status: link to another clone" "exit $rc: $status"
+fi
+
 # An alias that is not ours is left alone.
 reset_tree
 mkdir -p "$install_dir"
