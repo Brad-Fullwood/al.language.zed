@@ -1490,7 +1490,7 @@ codeunit 50100 "Local"
                 )],
             ),
             (
-                "a preprocessor symbol toggle",
+                "a preprocessor branch edited in a body",
                 vec![(
                     "Caller",
                     reuse_caller("#if not CLEAN\n        Helper.Other();\n#else\n        Helper.Run();\n#endif"),
@@ -1543,6 +1543,68 @@ codeunit 50100 "Local"
             let (fresh, _fresh_package) = reuse_workspace_of(&files);
             assert_eq!(edited, graph_and_findings(&fresh), "{case}");
         }
+    }
+
+    /// A change to `preprocessorSymbols` in app.json reparses files whose text
+    /// did not change. The build after it gives what a build from nothing
+    /// gives with the new symbols.
+    #[test]
+    fn a_preprocessor_symbol_change_in_app_json_matches_a_fresh_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let app_json = |symbols: &str| {
+            format!(
+                r#"{{"id":"00000000-0000-0000-0000-000000000001","name":"a","preprocessorSymbols":{symbols}}}"#
+            )
+        };
+        std::fs::write(root.join("app.json"), app_json("[]")).unwrap();
+        std::fs::write(
+            root.join("src/Caller.Codeunit.al"),
+            r#"codeunit 50100 "Caller"
+{
+    procedure Start()
+    var
+        Buffer: Record "Reuse Table";
+        Helper: Codeunit "Helper";
+    begin
+        Buffer.Modify();
+#if CLEAN24
+        Helper.Other();
+#else
+        Helper.Run();
+#endif
+    end;
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Helper.Codeunit.al"),
+            reuse_helper("procedure Run()"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Table.Table.al"),
+            reuse_table("                Helper.Run();"),
+        )
+        .unwrap();
+        let scanned = || {
+            let ws = Workspace::new();
+            al_workspace::refresh_workspace_files(&ws, root).unwrap();
+            ws
+        };
+
+        let ws = scanned();
+        let before = graph_and_findings(&ws);
+        std::fs::write(root.join("app.json"), app_json(r#"["CLEAN24"]"#)).unwrap();
+        let delta = al_workspace::refresh_workspace_files(&ws, root).unwrap();
+        assert!(
+            !delta.changed.is_empty(),
+            "the symbol change reparses files"
+        );
+        let edited = graph_and_findings(&ws);
+        assert_ne!(edited, before, "the active branch changed");
+        assert_eq!(edited, graph_and_findings(&scanned()));
     }
 
     /// A full build reads the workspace entries it writes, so a second full
