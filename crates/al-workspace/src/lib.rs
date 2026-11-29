@@ -805,6 +805,36 @@ impl Workspace {
         );
     }
 
+    /// [`Self::invalidate_insight_graph`] after an edit of `path` whose parse
+    /// declares other objects or procedures than before. The kept build
+    /// stays, and the next build compares the declarations of `path` with
+    /// it: the edits typed between two pauses often pass through states that
+    /// lose declarations (an open string, `var` typed above a declaration)
+    /// and end with the declarations they started with, and then the build
+    /// reuses the kept one. When they differ, the build is a full one.
+    pub fn invalidate_insight_graph_for_edit(&self, path: &std::path::Path) {
+        // Noted before the revisions move, as in
+        // `invalidate_call_graph_for_edit`.
+        self.call_graph_reuse.note_edit(path);
+        let before = self
+            .insight_invalidation_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // A kept build that was current before this edit stays current: the
+        // edited path is checked against it.
+        self.call_graph_reuse
+            .advance_kept_revision(before, before + 1);
+        self.call_invalidation_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        reset_optional_cache(&self.insight_graph, "insight_graph");
+        reset_optional_cache(&self.insight_graph_revision, "insight_graph_revision");
+        reset_optional_cache(&self.call_graph, "call_graph");
+        reset_optional_cache(&self.call_graph_revision, "call_graph_revision");
+        reset_optional_cache(
+            &self.call_graph_dependency_fingerprint,
+            "call_graph_dependency_fingerprint",
+        );
+    }
+
     /// Invalidate the call graph while retaining the insight graph. The next
     /// build is a full one.
     pub fn invalidate_call_graph_only(&self) {
@@ -1818,7 +1848,10 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     };
 
     if topology_change {
-        workspace.invalidate_insight_graph();
+        match uri.to_file_path() {
+            Ok(path) => workspace.invalidate_insight_graph_for_edit(&path),
+            Err(()) => workspace.invalidate_insight_graph(),
+        }
     } else {
         // An edit that changed no object or procedure: the next call graph
         // build reuses the insight graph and node table of the last full

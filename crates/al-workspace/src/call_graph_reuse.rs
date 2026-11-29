@@ -90,6 +90,15 @@ impl CallGraphReuse {
         *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Tag the kept build with insight revision `to` when it is tagged with
+    /// `from`.
+    pub(crate) fn advance_kept_revision(&self, from: u64, to: u64) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = kept.as_mut().filter(|kept| kept.insight_revision == from) {
+            kept.insight_revision = to;
+        }
+    }
+
     fn take_edited(&self) -> EditedFiles {
         std::mem::replace(
             &mut *self.edited.lock().unwrap_or_else(PoisonError::into_inner),

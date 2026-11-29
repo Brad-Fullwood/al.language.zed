@@ -290,6 +290,12 @@ fn typed_sequences() -> Vec<(&'static str, &'static str, String, String)> {
             caller_with_counter,
         ),
         (
+            "a new var section typed into a procedure that has none",
+            "Helper",
+            reuse_helper("procedure Run()"),
+            reuse_helper("procedure Run()\n    var\n        Counter: Integer;"),
+        ),
+        (
             "a new procedure typed from nothing",
             "Helper",
             reuse_helper("procedure Run()"),
@@ -497,6 +503,15 @@ const EDITED: &str = r#"codeunit 50190 "Edited"
         Buffer.Modify();
         First.Work0();
     end;
+
+    procedure Second()
+    begin
+        Run();
+    end;
+
+    procedure Third()
+    begin
+    end;
 }"#;
 
 const FILLERS: usize = 197;
@@ -580,15 +595,68 @@ fn a_statement_typed_into_a_body_reads_only_the_edited_file() {
     assert_reads_at_most_two("statement", paused);
 }
 
-/// A local variable declaration typed into a `var` section, then a pause,
-/// reads the edited file and no other.
+/// A local variable declaration typed into a `var` section, at its start and
+/// at its end, then a pause, reads the edited file and no other. Some of the
+/// states typed do not parse.
 #[test]
 fn a_local_variable_typed_into_a_var_section_reads_only_the_edited_file() {
-    let after = EDITED.replace("    var\n", "    var\n        Tmp: Integer;\n");
-    assert!(typed_states(EDITED, &after)
-        .iter()
-        .any(|state| !parses(state)));
-    let (typing, paused) = typing_cost(&after);
-    eprintln!("local variable: while typing {typing:?}, after the pause {paused:?}");
-    assert_reads_at_most_two("local variable", paused);
+    for (case, after) in [
+        (
+            "at the start",
+            EDITED.replace("    var\n", "    var\n        Tmp: Integer;\n"),
+        ),
+        (
+            "at the end",
+            EDITED.replacen("    begin\n", "        Tmp: Integer;\n    begin\n", 1),
+        ),
+        // While `var` and the declaration are typed, the parse loses the
+        // procedure after this one.
+        (
+            "in a new var section",
+            EDITED.replace(
+                "    procedure Second()\n    begin",
+                "    procedure Second()\n    var\n        Tmp: Integer;\n    begin",
+            ),
+        ),
+    ] {
+        assert!(typed_states(EDITED, &after)
+            .iter()
+            .any(|state| !parses(state)));
+        let (typing, paused) = typing_cost(&after);
+        eprintln!("local variable {case}: while typing {typing:?}, after the pause {paused:?}");
+        assert_reads_at_most_two(case, paused);
+    }
+}
+
+/// After an edit that changes the declarations of a file, the next build
+/// reuses the kept one when the declarations are back to the kept ones, and
+/// is a full build when they differ or when a package load came after the
+/// edit.
+#[test]
+fn a_declaration_edit_reuses_the_kept_build_only_when_the_declarations_match() {
+    let (ws, _package) = workspace_of(&base_files());
+    pause(&ws, "Helper");
+    let reused = || ws.call_graph_reuse_counts().0;
+
+    let start = reused();
+    type_state(&ws, "Helper", &reuse_helper("procedure Runx()"));
+    type_state(&ws, "Helper", &reuse_helper("procedure Run()"));
+    pause(&ws, "Helper");
+    assert_eq!(reused(), start + 1, "declarations back to the kept ones");
+    assert_eq!(results(&ws), fresh_results(&base_files()));
+
+    let start = reused();
+    type_state(&ws, "Helper", &reuse_helper("procedure Runx()"));
+    pause(&ws, "Helper");
+    assert_eq!(reused(), start, "declarations changed");
+    let renamed = with_file(&base_files(), "Helper", &reuse_helper("procedure Runx()"));
+    assert_eq!(results(&ws), fresh_results(&renamed));
+
+    let start = reused();
+    type_state(&ws, "Helper", &reuse_helper("procedure Run()"));
+    let _second =
+        install_dependency_source_package(&ws, &[("src/DependencyWriter.al", DEPENDENCY_WRITER)]);
+    pause(&ws, "Helper");
+    assert_eq!(reused(), start, "a package load after the edit");
+    assert_eq!(results(&ws), fresh_results(&base_files()));
 }
