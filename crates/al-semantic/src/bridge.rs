@@ -416,7 +416,8 @@ pub struct SemanticBridge {
     answered: std::sync::atomic::AtomicBool,
     /// The version of each editor buffer the runtime last confirmed. A request
     /// sends the text of a buffer only when its version differs. A new bridge
-    /// value starts empty, and a failed call empties it.
+    /// value starts empty, and a call that fails empties it, unless the call
+    /// gate refused it before the runtime saw it.
     confirmed: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 }
 
@@ -671,6 +672,8 @@ impl SemanticBridge {
         let mut confirmed = self.confirmed();
         match &result {
             Ok(_) => confirmed.extend(wire.versions),
+            // The request did not reach the runtime, so the map still matches it.
+            Err(SemanticError::Busy(_) | SemanticError::Cooldown(_)) => {}
             // The runtime may hold other text than the map says, so every
             // buffer goes in full next time.
             Err(_) => confirmed.clear(),
@@ -2029,15 +2032,71 @@ mod tests {
             assert_eq!(sent_texts(&f.requests, 2).len(), 2);
         }
 
-        /// A new bridge value, as a restart makes, sends every text.
+        /// A request the call gate refused never reached the runtime, so the
+        /// runtime still holds the texts confirmed before it and the next
+        /// request sends no text.
+        #[tokio::test]
+        async fn a_request_refused_by_the_gate_keeps_the_confirmed_texts() {
+            let f = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }")]);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+
+            // Hold the bridge's one call permit, so the next call waits out its
+            // 50 ms queue wait and is refused with Busy.
+            let held = Arc::clone(&f.bridge.state.gate)
+                .acquire_owned()
+                .await
+                .unwrap();
+            let params = serde_json::to_value(request(open.clone())).unwrap();
+            let refused = f
+                .bridge
+                .call_with_documents(
+                    "analyze",
+                    params,
+                    &open,
+                    Duration::from_millis(50),
+                    DEFAULT_TIMEOUT,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SemanticError::Busy(_))),
+                "the call was not refused with Busy: {refused:?}"
+            );
+            drop(held);
+            assert_eq!(
+                f.requests.lock().unwrap().len(),
+                1,
+                "the refused call reached the runtime"
+            );
+
+            f.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(f.requests.lock().unwrap().len(), 2);
+            assert!(
+                sent_texts(&f.requests, 1).is_empty(),
+                "the request after a refused call sent text again"
+            );
+        }
+
+        /// A new bridge value starts with no confirmed text, so its first
+        /// request carries every text. It shares the state and the runtime
+        /// with the value that confirmed the text.
         #[tokio::test]
         async fn a_new_bridge_value_sends_every_text() {
-            let first = fixture();
+            let f = fixture();
             let open = documents(&[("A", "codeunit 1 A { }")]);
-            first.bridge.analyze(request(open.clone())).await.unwrap();
-            let second = fixture();
-            second.bridge.analyze(request(open)).await.unwrap();
-            assert_eq!(sent_texts(&second.requests, 0).len(), 1);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            assert_eq!(sent_texts(&f.requests, 0).len(), 1);
+
+            let host = RecordingHost {
+                requests: Arc::clone(&f.requests),
+                held: Arc::clone(&f.held),
+                fail_next: Arc::clone(&f.fail_next),
+            };
+            let restarted =
+                SemanticBridge::with_host(Box::new(host), "", Arc::clone(&f.bridge.state));
+            restarted.analyze(request(open)).await.unwrap();
+            assert_eq!(f.requests.lock().unwrap().len(), 2);
+            assert_eq!(sent_texts(&f.requests, 1).len(), 1);
         }
     }
 }
