@@ -259,21 +259,43 @@ pub fn arch_lint(
     workspace: &Workspace,
     config: &ArchConfig,
 ) -> Result<Vec<ArchViolation>, super::WorkspaceQueryError> {
-    let sources = crate::workspace_sources::snapshot(workspace)?;
+    arch_lint_in(workspace, config, None)
+}
+
+/// [`arch_lint`] over `only`, when given. Each rule reads one object, so the
+/// violations of a file do not depend on the other files.
+pub(crate) fn arch_lint_in(
+    workspace: &Workspace,
+    config: &ArchConfig,
+    only: Option<&std::path::Path>,
+) -> Result<Vec<ArchViolation>, super::WorkspaceQueryError> {
+    let mut facts = super::native_facts::facts(workspace);
+    if let Some(error) = facts.error.take() {
+        return Err(error.into());
+    }
     let mut violations = Vec::new();
 
     let builtin = ArchConfig::builtin_rules();
-    for source in sources {
-        let file_path = source.path.to_string_lossy().to_string();
-        let resolver = al_syntax::TypeResolver::new(&source.tree, &source.text);
+    for (path, file) in facts
+        .files
+        .iter()
+        .filter(|(path, _)| only.is_none_or(|only| *path == only))
+    {
+        let Some(objects) = &file.objects else {
+            continue;
+        };
+        let (text, tree) = (file.text(), file.tree());
+        let file_path = path.to_string_lossy().to_string();
+        let resolver = al_syntax::TypeResolver::new(tree, text);
         // Per object declaration, not per file: a file may hold several
         // objects, and reading the kind, name and ID from the first one put
         // every violation under that object and skipped the rules that only
         // apply to the later objects' kinds.
-        for (object, node) in source.object_nodes() {
+        for object in objects {
+            let node = object.node(tree);
             let obj_kind_lower = object.info.kind.to_lowercase();
             // Disabled `#if` branches are blanked so a rule never matches code the build drops.
-            let object_text = al_syntax::lint::text_without_inactive_code(node, &source.text);
+            let object_text = al_syntax::lint::text_without_inactive_code(node, text);
             for (rule, from_builtin) in config
                 .rules
                 .iter()
@@ -282,7 +304,7 @@ pub fn arch_lint(
             {
                 apply_rule(
                     &file_path,
-                    &source.text,
+                    text,
                     &object_text,
                     object.first_line(),
                     node,

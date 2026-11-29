@@ -66,6 +66,17 @@ pub const ALC_MISSING_SEMICOLON_MESSAGE: &str =
 /// Code, message form and ranges come from alc 18.1.43 errorlogs (journey-15).
 pub const ALC_EXPECTED_TOKEN_CODE: &str = "AL0104";
 
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many full parses [`AlParser::parse`] has run on the calling thread.
+/// For tests.
+#[doc(hidden)]
+pub fn parses_on_this_thread() -> usize {
+    PARSES.with(std::cell::Cell::get)
+}
+
 impl AlParser {
     pub fn new() -> Self {
         let mut parser = Parser::new();
@@ -76,6 +87,7 @@ impl AlParser {
     }
 
     pub fn parse(&mut self, text: &str) -> ParseResult {
+        PARSES.with(|parses| parses.set(parses.get() + 1));
         let tree = self
             .parser
             .parse(text, None)

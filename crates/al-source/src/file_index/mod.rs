@@ -258,6 +258,9 @@ pub struct FileIndex {
     dir_app_root: DashMap<PathBuf, Option<PathBuf>>,
     /// App root → the identity read from its `app.json`.
     apps: DashMap<PathBuf, AppIdentity>,
+    /// Source texts copied out of this index by the readers that return an
+    /// owned `String`. See [`Self::text_copies`].
+    text_copies: std::sync::atomic::AtomicUsize,
 }
 
 /// Deterministic accounting for the text and secondary indexes owned by a
@@ -287,7 +290,20 @@ impl FileIndex {
             path_to_procedures: DashMap::new(),
             dir_app_root: DashMap::new(),
             apps: DashMap::new(),
+            text_copies: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// How many source texts the readers that return an owned `String` have
+    /// copied out of this index. For tests.
+    #[doc(hidden)]
+    pub fn text_copies(&self) -> usize {
+        self.text_copies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_text_copies(&self, count: usize) {
+        self.text_copies
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Replace every primary and secondary index with a completely staged
@@ -462,6 +478,7 @@ impl FileIndex {
     /// pass, so a concurrent re-index cannot produce a torn read.
     pub fn get_cached_parse(&self, path: &Path) -> Option<(String, tree_sitter::Tree)> {
         let pair = self.file_trees.get(path)?.value().clone();
+        self.count_text_copies(1);
         Some((pair.0.clone(), pair.1.clone()))
     }
 
@@ -1107,7 +1124,11 @@ impl FileIndex {
     }
 
     pub fn get_content(&self, path: &Path) -> Option<String> {
-        self.files.get(path).map(|r| r.value().clone())
+        let text = self.files.get(path).map(|r| r.value().clone());
+        if text.is_some() {
+            self.count_text_copies(1);
+        }
+        text
     }
 
     pub fn find_by_object_name(&self, name: &str) -> Option<PathBuf> {
@@ -1513,14 +1534,17 @@ impl FileIndex {
     /// whole-workspace passes such as dead-code analysis. Replaces direct
     /// access to the private `file_trees`/`files` maps from other crates.
     pub fn iter_parsed(&self) -> Vec<(std::path::PathBuf, String, tree_sitter::Tree)> {
-        self.file_trees
+        let parsed: Vec<_> = self
+            .file_trees
             .iter()
             .map(|entry| {
                 let path = entry.key().clone();
                 let pair = entry.value();
                 (path, pair.0.clone(), pair.1.clone())
             })
-            .collect()
+            .collect();
+        self.count_text_copies(parsed.len());
+        parsed
     }
 }
 

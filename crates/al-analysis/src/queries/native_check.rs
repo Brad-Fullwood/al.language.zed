@@ -127,7 +127,7 @@ pub struct NativeFinding {
 /// Deliberately decoupled from `FileIndex` / `CachedObjectInfo` so the check
 /// logic ([`check_objects`]) is unit-testable without a `Workspace` or any
 /// filesystem state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObjectRecord {
     /// Object kind keyword, lowercased by the index (e.g. `"codeunit"`).
     pub object_type: String,
@@ -154,24 +154,57 @@ pub fn native_semantic_checks(
     workspace: &Workspace,
     project_root: Option<&Path>,
 ) -> Vec<NativeFinding> {
-    let sources = match crate::workspace_sources::snapshot(workspace) {
-        Ok(sources) => sources,
-        Err(error) => {
-            return vec![NativeFinding {
-                code: CONFIGURATION_ERROR,
-                severity: NativeSeverity::Error,
-                object_type: "workspace".to_string(),
-                object_id: None,
-                object_name: "source snapshot".to_string(),
-                file: error.path().map(|path| path.display().to_string()),
-                message: format!(
-                    "Native semantic checks refused incomplete workspace input: {error}"
-                ),
-            }];
-        }
-    };
-    let objects = collect_objects(&sources);
-    let pkg_targets = package_targets(workspace);
+    let facts = super::native_facts::facts(workspace);
+    if let Some(error) = &facts.error {
+        return vec![NativeFinding {
+            code: CONFIGURATION_ERROR,
+            severity: NativeSeverity::Error,
+            object_type: "workspace".to_string(),
+            object_id: None,
+            object_name: "source snapshot".to_string(),
+            file: error.path().map(|path| path.display().to_string()),
+            message: format!("Native semantic checks refused incomplete workspace input: {error}"),
+        }];
+    }
+    // The findings change only with the object records, the package objects
+    // and the two configuration files, so a body edit reads the stored ones.
+    let app_json = project_root.map(|root| super::native_facts::file_stamp(&root.join("app.json")));
+    let cop_json =
+        project_root.map(|root| super::native_facts::file_stamp(&root.join("AppSourceCop.json")));
+    let store = [&app_json, &cop_json]
+        .iter()
+        .all(|stamp| stamp.as_ref().is_none_or(|stamp| stamp.is_stable()));
+    let key = (
+        facts.records_version,
+        facts.symbols_generation,
+        project_root.map(Path::to_path_buf),
+        app_json,
+        cop_json,
+    );
+    let findings = super::native_facts::memo(workspace, "native checks", key, store, || {
+        let objects: Vec<ObjectRecord> = facts
+            .files
+            .values()
+            .flat_map(|file| file.records.iter().cloned())
+            .collect();
+        let pkg_targets = super::native_facts::memo(
+            workspace,
+            "package targets",
+            facts.symbols_generation,
+            true,
+            || package_targets(workspace),
+        );
+        checks_over(&objects, &pkg_targets, project_root)
+    });
+    findings.as_ref().clone()
+}
+
+/// The checks of [`native_semantic_checks`] over one set of object records.
+fn checks_over(
+    objects: &[ObjectRecord],
+    pkg_targets: &HashSet<(String, String)>,
+    project_root: Option<&Path>,
+) -> Vec<NativeFinding> {
     let mut config_findings = Vec::new();
     let (id_ranges, affixes) = match project_root {
         Some(root) => {
@@ -191,10 +224,10 @@ pub fn native_semantic_checks(
         None => (Vec::new(), AffixRules::default()),
     };
 
-    let mut findings = check_objects(&objects, &id_ranges);
-    findings.extend(affix_findings(&objects, &affixes));
-    findings.extend(dangling_extension_findings(&objects, &pkg_targets));
-    findings.extend(duplicate_member_id_findings(&objects));
+    let mut findings = check_objects(objects, &id_ranges);
+    findings.extend(affix_findings(objects, &affixes));
+    findings.extend(dangling_extension_findings(objects, pkg_targets));
+    findings.extend(duplicate_member_id_findings(objects));
     findings.extend(config_findings);
     sort_findings(&mut findings);
     findings
@@ -217,26 +250,41 @@ fn configuration_finding(file: PathBuf, message: String) -> NativeFinding {
 }
 
 /// Build [`ObjectRecord`]s from a complete validated workspace snapshot.
+#[cfg(test)]
 fn collect_objects(sources: &[crate::workspace_sources::WorkspaceSource]) -> Vec<ObjectRecord> {
+    sources
+        .iter()
+        .flat_map(|source| {
+            object_records(&source.path, &source.text, &source.tree, &source.objects)
+        })
+        .collect()
+}
+
+/// The [`ObjectRecord`]s of one validated file.
+pub(crate) fn object_records(
+    path: &Path,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    objects: &[crate::workspace_sources::WorkspaceObjectDeclaration],
+) -> Vec<ObjectRecord> {
     // One record per object declaration, not per file. A file may hold
     // several objects, and reading them all from the tree root recorded the
     // second object's fields and enum values under the first object's kind,
     // ID and name, so AL-NC duplicate-member and ID-range checks answered for
     // the wrong object.
-    sources
+    let bytes = text.as_bytes();
+    objects
         .iter()
-        .flat_map(|source| {
-            let bytes = source.text.as_bytes();
-            source
-                .object_nodes()
-                .map(move |(object, node)| ObjectRecord {
-                    object_type: object.info.kind.clone(),
-                    id: object.info.id,
-                    name: object.info.name.clone(),
-                    file: source.path.clone(),
-                    extends: al_syntax::object_extends_target(node, bytes),
-                    member_ids: extract_member_ids(node, bytes, &object.info.kind),
-                })
+        .map(|object| {
+            let node = object.node(tree);
+            ObjectRecord {
+                object_type: object.info.kind.clone(),
+                id: object.info.id,
+                name: object.info.name.clone(),
+                file: path.to_path_buf(),
+                extends: al_syntax::object_extends_target(node, bytes),
+                member_ids: extract_member_ids(node, bytes, &object.info.kind),
+            }
         })
         .collect()
 }
