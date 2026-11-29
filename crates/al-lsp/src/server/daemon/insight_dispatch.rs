@@ -882,11 +882,19 @@ mod tests {
         let large = workspace_with_events(1_000);
         let params = serde_json::json!({ "event": "OnTargetEvent" });
 
+        // The fastest of five calls: on a loaded machine one call can lose
+        // its time slice for longer than the margin below, and a walk of the
+        // whole graph would slow every call, the fastest one included.
         let time = |ws: &Workspace| {
-            let start = std::time::Instant::now();
-            let response = dispatch_trace(ws, 60, &params);
-            assert!(response.error.is_none(), "{:?}", response.error);
-            start.elapsed()
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let response = dispatch_trace(ws, 60, &params);
+                    assert!(response.error.is_none(), "{:?}", response.error);
+                    start.elapsed()
+                })
+                .min()
+                .expect("five timed calls")
         };
         let small_elapsed = time(&small);
         let large_elapsed = time(&large);
