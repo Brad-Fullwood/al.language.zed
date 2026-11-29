@@ -228,6 +228,41 @@ mod document_close_generation_tests {
             .find_by_object_name("Transient")
             .is_none());
     }
+
+    /// A package source file under the virtual file cache is on disk, and a
+    /// close does not read it into the workspace file index.
+    #[tokio::test]
+    async fn close_of_a_package_source_file_does_not_index_it() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let package_dir = al_symbols::virtual_file::cache_dir()
+            .join(format!("close-test-{}", std::process::id()));
+        std::fs::create_dir_all(&package_dir).unwrap();
+        let path = package_dir.join("Customer.Table.al");
+        let text = r#"table 18 "Package Customer" { }"#;
+        std::fs::write(&path, text).unwrap();
+        let uri = Url::from_file_path(&path).unwrap();
+        server
+            .workspace
+            .documents
+            .open(uri.clone(), text.to_string())
+            .unwrap();
+
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri },
+            })
+            .await;
+        let indexed = server.workspace.file_index.get_content(&path);
+        std::fs::remove_dir_all(&package_dir).unwrap();
+
+        assert!(indexed.is_none());
+        assert!(server
+            .workspace
+            .file_index
+            .find_by_object_name("Package Customer")
+            .is_none());
+    }
 }
 
 mod runnables_tests {
