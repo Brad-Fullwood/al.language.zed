@@ -84,7 +84,10 @@ impl SymbolIndex {
             })
             .collect();
         self.update_sorted_names_after_add(&new_arcs, update_sorted_names);
-        self.note_mutation();
+        // A composed view read between the invalidation above and the inserts
+        // was built without the new entries: invalidate again.
+        self.invalidate_composed_for_entries(new_arcs.iter().map(|entry| &**entry));
+        self.note_mutation_of(new_arcs.iter().map(|entry| &**entry));
     }
 
     pub(super) fn update_sorted_names_after_add(
@@ -159,5 +162,28 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].fields.len(), 1);
         assert_eq!(results[0].methods.len(), 1);
+    }
+
+    /// Adding and removing workspace entries leaves the package generation
+    /// alone, for both spellings of the workspace package. Package entries
+    /// move it.
+    #[test]
+    fn only_package_entries_move_the_package_generation() {
+        let index = SymbolIndex::new();
+        let start = index.package_generation();
+        for package in ["workspace", "(workspace)"] {
+            let mut entry = make_entry(ObjectKind::Codeunit, 50100, "Mine");
+            entry.package = package.to_string();
+            index.add_entries(&[entry]);
+            index.remove_workspace_entries();
+        }
+        assert_eq!(index.package_generation(), start);
+        assert!(index.generation() > 0);
+
+        index.add_entries(&[make_entry(ObjectKind::Table, 18, "Customer")]);
+        let added = index.package_generation();
+        assert!(added > start);
+        index.remove_package_entries("TestPkg");
+        assert!(index.package_generation() > added);
     }
 }

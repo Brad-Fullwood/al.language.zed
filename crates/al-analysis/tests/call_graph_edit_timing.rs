@@ -93,9 +93,9 @@ fn median(mut values: Vec<f64>) -> f64 {
     values[values.len() / 2]
 }
 
-#[test]
-#[ignore = "timing, run by hand"]
-fn call_graph_build_after_a_body_edit() {
+/// The synthetic workspace with its dependency package loaded, and the URI
+/// of the open file the tests edit.
+fn synthetic_workspace() -> (tempfile::TempDir, al_workspace::Workspace, url::Url) {
     let directory = tempfile::tempdir().unwrap();
     let app_path = write_dependency_package(directory.path());
     let ws = al_workspace::Workspace::new();
@@ -118,9 +118,14 @@ fn call_graph_build_after_a_body_edit() {
             ws.file_index.add_file(path, text);
         }
     }
-    let uri = edited.unwrap();
     ws.invalidate_insight_graph();
+    (directory, ws, edited.unwrap())
+}
 
+#[test]
+#[ignore = "timing, run by hand"]
+fn call_graph_build_after_a_body_edit() {
+    let (_directory, ws, uri) = synthetic_workspace();
     let cold = std::time::Instant::now();
     drop(ws.get_or_build_call_graph().unwrap());
     println!(
@@ -162,4 +167,50 @@ fn call_graph_build_after_a_body_edit() {
         "builds that reused the kept build: {reused}, summary passes replayed: {replayed}, recorded summary edges held: {} bytes",
         ws.kept_summary_edges_bytes()
     );
+}
+
+/// The open file with a parameter added to its first procedure, a declaration
+/// edit that keeps the procedure names.
+fn with_parameter(source: &str) -> String {
+    source.replacen("procedure Run0()", "procedure Run0(Value: Integer)", 1)
+}
+
+#[test]
+#[ignore = "timing, run by hand"]
+fn fast_diagnostics_after_a_call_graph_build() {
+    let (_directory, ws, uri) = synthetic_workspace();
+    let config = al_project::config::AlConfig::default();
+    drop(ws.get_or_build_call_graph().unwrap());
+    al_analysis::queries::diagnostics::syntax_diagnostics_fast_at_root(&ws, &uri, &config, None);
+
+    for (label, declaration) in [("body edit", false), ("declaration edit", true)] {
+        let mut times = Vec::new();
+        let mut builds = 0;
+        for round in 0..7 {
+            let mut text = workspace_source(0, if round % 2 == 0 { " " } else { "" });
+            if declaration && round % 2 == 0 {
+                text = with_parameter(&text);
+            }
+            ws.documents
+                .replace_or_open(uri.clone(), text.clone())
+                .unwrap();
+            al_workspace::on_document_change(&ws, &uri, &text);
+            drop(ws.get_or_build_call_graph().unwrap());
+            let start = std::time::Instant::now();
+            let before = al_analysis::queries::diagnostics::package_binding_table_builds(&ws);
+            al_analysis::queries::diagnostics::syntax_diagnostics_fast_at_root(
+                &ws, &uri, &config, None,
+            );
+            if round >= 2 {
+                builds +=
+                    al_analysis::queries::diagnostics::package_binding_table_builds(&ws) - before;
+                times.push(start.elapsed().as_secs_f64() * 1_000.0);
+            }
+        }
+        println!(
+            "fast diagnostics after a {label} and a call graph build, median of 5: {:.1} ms (all {:?}), package table builds in the 5: {builds}",
+            median(times.clone()),
+            times.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>(),
+        );
+    }
 }

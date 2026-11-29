@@ -205,6 +205,9 @@ impl SymbolIndex {
         for (key, value) in source_paths {
             self.source_path_cache.insert(key, value);
         }
+        // Replacing the index replaces the packages.
+        self.package_mutation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.note_mutation();
     }
 

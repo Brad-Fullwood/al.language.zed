@@ -227,8 +227,8 @@ pub fn native_workspace_diagnostics(
     native_workspace_diagnostics_at_root(workspace, config, None)
 }
 
-/// The package tables of the binding pass, built once per symbol index
-/// generation and shared by every request until the packages change.
+/// The package tables of the binding pass, built once per package generation
+/// of the symbol index and shared by every request until the packages change.
 ///
 /// Packages are in `workspace.symbols`. The `workspace` entries there are left
 /// out: only a call graph build refreshes them, so after an edit they still
@@ -240,7 +240,7 @@ fn package_binding_symbols(
     let cache = native_pass_cache(workspace);
     // Read before the entries, so a package load during the build leaves the
     // stored table older than the index and the next request builds again.
-    let generation = workspace.symbols.generation();
+    let generation = workspace.symbols.package_generation();
     let mut slot = cache
         .binding_packages
         .lock()
@@ -252,17 +252,25 @@ fn package_binding_symbols(
     }
     let mut symbols = al_emit::binding::BindingSymbols::new();
     for entry in workspace.symbols.all_entries() {
-        if entry.package != "workspace" {
+        if !al_symbols::source_availability::is_workspace_package(&entry.package) {
             symbols.add_entry(&entry);
         }
     }
-    #[cfg(test)]
     cache
         .binding_package_builds
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let symbols = std::sync::Arc::new(symbols);
     *slot = Some((generation, std::sync::Arc::clone(&symbols)));
     symbols
+}
+
+/// How many times the package part of the binding pass has been built for
+/// `workspace`.
+#[must_use]
+pub fn package_binding_table_builds(workspace: &Workspace) -> usize {
+    native_pass_cache(workspace)
+        .binding_package_builds
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `AL0118` and `AL0132` from the tree-based binding pass in `al-emit`, the
@@ -394,8 +402,8 @@ struct NativePassCache {
     /// once computed. A repeat for that file reads the result. A request for a
     /// second file under the same key runs the workspace-wide pass instead.
     single_file: std::sync::Mutex<Vec<SingleFileEntry>>,
-    /// The package part of the binding pass and the symbol index generation it
-    /// was built from. See [`package_binding_symbols`].
+    /// The package part of the binding pass and the package generation it was
+    /// built from. See [`package_binding_symbols`].
     binding_packages:
         std::sync::Mutex<Option<(u64, std::sync::Arc<al_emit::binding::BindingSymbols>)>>,
     /// Workspace-wide passes run, across threads.
@@ -405,7 +413,6 @@ struct NativePassCache {
     #[cfg(test)]
     single_file_runs: std::sync::atomic::AtomicUsize,
     /// Builds of the package part of the binding pass.
-    #[cfg(test)]
     binding_package_builds: std::sync::atomic::AtomicUsize,
 }
 
@@ -1323,6 +1330,25 @@ mod tests {
         }]);
         native_workspace_diagnostics_at_root(&ws, &config, None);
         assert_eq!(binding_package_builds(&ws), 2);
+    }
+
+    /// A call graph build rewrites the workspace entries of the symbol index.
+    /// The package table built before it stays in use after it.
+    #[test]
+    fn a_call_graph_build_between_two_passes_keeps_the_package_table() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        let config = AlConfig::default();
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        let text = "codeunit 50100 C0 { procedure Run(Value: Integer) begin end; }";
+        ws.documents
+            .replace_or_open(uris[0].clone(), text.to_string())
+            .unwrap();
+        al_workspace::on_document_change(&ws, &uris[0], text);
+        drop(ws.get_or_build_call_graph().unwrap());
+        syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert_eq!(single_file_runs(&ws), 2);
+        assert_eq!(binding_package_builds(&ws), 1);
     }
 
     #[test]
