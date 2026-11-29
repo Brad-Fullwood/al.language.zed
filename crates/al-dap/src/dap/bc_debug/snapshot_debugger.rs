@@ -494,15 +494,19 @@ async fn check_status(sent: Sent, operation: &'static str) -> Result<Sent> {
     })
 }
 
+/// Reads the status and metadata replies, which are small. They use the JSON cap.
 async fn text_body(sent: Sent, operation: &'static str) -> Result<(String, String)> {
     let correlation_id = sent.correlation_id;
-    let bytes = al_bc::bc_client::read_binary_body_capped(sent.response)
-        .await
-        .map_err(|e| SnapshotDebuggerError::BadResponse {
-            operation,
-            correlation_id: correlation_id.clone(),
-            message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
-        })?;
+    let bytes = al_bc::bc_client::read_body_capped(
+        sent.response,
+        al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| SnapshotDebuggerError::BadResponse {
+        operation,
+        correlation_id: correlation_id.clone(),
+        message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
+    })?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), correlation_id))
 }
 
@@ -704,3 +708,40 @@ pub async fn snapshot_finish(
 #[cfg(test)]
 #[path = "snapshot_debugger_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod status_cap_tests {
+    use super::*;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn status_answer_over_the_json_cap_is_refused() {
+        let server = MockServer::start().await;
+        let oversized = vec![b' '; al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES as usize + 1];
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .mount(&server)
+            .await;
+        let url = url::Url::parse(&server.uri()).unwrap();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".to_string(),
+            server: Some(format!("{}://{}", url.scheme(), url.host_str().unwrap())),
+            server_instance: Some("BC".to_string()),
+            snapshot_port: url.port(),
+            tenant: "11111111-2222-3333-4444-555555555555".to_string(),
+            ..BcDebugConfig::default()
+        };
+        let err = snapshot_status(
+            &reqwest::Client::new(),
+            &config,
+            "FAKE-TOKEN",
+            false,
+            "11111111-2222-3333-4444-555555555555",
+            None,
+        )
+        .await
+        .expect_err("a body over the cap must fail");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+}

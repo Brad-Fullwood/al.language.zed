@@ -84,12 +84,13 @@ async fn get_json(
             body,
         });
     }
-    let bytes = al_bc::bc_client::read_binary_body_capped(response)
-        .await
-        .map_err(|e| AutomationError::BadResponse {
-            what,
-            message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
-        })?;
+    let bytes =
+        al_bc::bc_client::read_body_capped(response, al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| AutomationError::BadResponse {
+                what,
+                message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
+            })?;
     serde_json::from_slice(&bytes).map_err(|e| AutomationError::BadResponse {
         what,
         message: e.to_string(),
@@ -336,6 +337,22 @@ mod tests {
         assert!(base_application_version(&http, &config, TOKEN)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn json_answer_over_the_cap_is_refused() {
+        let server = MockServer::start().await;
+        let oversized = vec![b' '; al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES as usize + 1];
+        Mock::given(method("GET"))
+            .and(path("/companies"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .mount(&server)
+            .await;
+        let err = base_app_version_at(&reqwest::Client::new(), &server.uri(), TOKEN)
+            .await
+            .err()
+            .expect("a body over the cap must fail");
+        assert!(err.to_string().contains("byte limit"), "{err}");
     }
 
     #[test]
