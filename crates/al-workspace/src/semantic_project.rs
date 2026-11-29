@@ -49,10 +49,7 @@ pub fn project_open_documents(
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("al"))
         })
-        .map(|(file, text)| OpenDocument {
-            file,
-            source: text.as_str().to_owned(),
-        })
+        .map(|(file, source)| OpenDocument { file, source })
         .collect()
 }
 

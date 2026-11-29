@@ -191,7 +191,7 @@ impl AlLsp {
 
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
-        let handle = tokio::spawn(async move {
+        let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
             tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
             if server.session.is_cancelled() {
                 return;
@@ -205,7 +205,7 @@ impl AlLsp {
                 return;
             };
             diagnostics::publish_diagnostics(&server, &uri, text, version).await;
-        });
+        }));
 
         guard.insert(uri_key, handle);
     }
@@ -286,6 +286,18 @@ pub struct AlServer {
     /// Settings-prompt flag and build lock for this server's initialization.
     /// Kept per server so two servers in one process do not share them.
     pub(crate) init_controls: Arc<workspace::InitControls>,
+    /// The trust fingerprint this server's configuration was gated at, and
+    /// the probing stamp and analyzers its semantic passes reuse.
+    pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
+    /// The cancel flag of the running code action request per document. A
+    /// newer request for the document sets the older one's, which stops its
+    /// Make Local caller scan.
+    pub(crate) code_action_cancels:
+        std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
+    /// Tests hold the code action producers here: two waits, one when they
+    /// start and one before they run.
+    #[cfg(test)]
+    pub(crate) code_action_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -378,6 +390,10 @@ impl AlServer {
             init_done: AtomicBool::new(false),
             workspace_init_state,
             init_controls: Arc::new(workspace::InitControls::default()),
+            trust_cache: Arc::default(),
+            code_action_cancels: std::sync::Mutex::default(),
+            #[cfg(test)]
+            code_action_hold: std::sync::Mutex::default(),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -791,25 +807,16 @@ fn extract_al_settings(value: serde_json::Value) -> serde_json::Value {
     value.get("al").cloned().unwrap_or(value)
 }
 
-/// `al_project::trust::inputs_fingerprint` of the trust inputs the installed
-/// configuration was gated at.
-///
-/// Only [`SessionGate::record`] stores it, under the configuration write guard
-/// that installs the gated configuration. A settings change gates a copy and
-/// installs it after waiting on guards, so a fingerprint stored at the gate
-/// could match the files after a revoke in that wait while the installed copy
-/// was gated before the revoke.
-static GATED_TRUST_INPUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// What the trust gate read for this session's root.
 ///
 /// Reading walks and hashes the project's analyzer folders, so it runs before
 /// any guard is taken. [`SessionGate::apply`] reads nothing and runs under the
 /// guard that installs the configuration.
 struct SessionGate {
-    /// The root and `inputs_fingerprint` taken before the files were read, so
-    /// a write during the read shows up as a moved fingerprint.
-    root: Option<(std::path::PathBuf, u64)>,
+    /// The root, `inputs_fingerprint` and its probing part, taken before the
+    /// files were read, so a write during the read shows up as a moved
+    /// fingerprint.
+    root: Option<(std::path::PathBuf, u64, u64)>,
     outcome: SessionGateOutcome,
 }
 
@@ -832,7 +839,11 @@ impl SessionGate {
                 outcome: SessionGateOutcome::NoRoot,
             };
         };
-        let fingerprint = al_project::trust::inputs_fingerprint(&root);
+        let probing = al_project::trust::probing_stamp(&root);
+        let fingerprint = al_project::trust::combine_fingerprint(
+            al_project::trust::settings_stamp(&root),
+            probing,
+        );
         let dotnet_advisory = al_project::trust::enforce_dotnet_path(&root).advisory;
         let outcome = match al_project::trust::read_gate(&root) {
             Ok(reading) => SessionGateOutcome::Read {
@@ -845,14 +856,14 @@ impl SessionGate {
             }
         };
         Self {
-            root: Some((root, fingerprint)),
+            root: Some((root, fingerprint, probing)),
             outcome,
         }
     }
 
     /// [`SessionGate::read`] on a blocking thread.
     async fn read_off_runtime(root_uri: Option<Url>) -> Self {
-        tokio::task::spawn_blocking(move || Self::read(root_uri.as_ref()))
+        crate::server::cancel::spawn_blocking(move || Self::read(root_uri.as_ref()))
             .await
             .unwrap_or_else(|error| Self {
                 root: None,
@@ -868,7 +879,7 @@ impl SessionGate {
     /// blocking pool. A failed worker counts as not current, which reads the
     /// gate again.
     async fn is_current(&self) -> bool {
-        let Some((root, fingerprint)) = self.root.clone() else {
+        let Some((root, fingerprint, _)) = self.root.clone() else {
             return true;
         };
         match tokio::task::spawn_blocking(move || {
@@ -887,9 +898,9 @@ impl SessionGate {
     /// Record the fingerprint this gate was read at as the installed
     /// configuration's. Call under the configuration write guard that installs
     /// a configuration this gate was applied to.
-    fn record(&self) {
-        if let Some((_, fingerprint)) = &self.root {
-            GATED_TRUST_INPUTS.store(*fingerprint, std::sync::atomic::Ordering::Relaxed);
+    fn record(&self, cache: &crate::server::trust_cache::TrustCache) {
+        if let Some((root, fingerprint, probing)) = &self.root {
+            cache.record_gate(root, *fingerprint, *probing);
         }
     }
 
@@ -952,10 +963,12 @@ impl AlServer {
     /// what the user had withdrawn. When nothing moved this costs up to seven
     /// `stat` calls: the trust store, the user settings file, the two editor
     /// settings files, the two launch files, and the `dotnet` host when
-    /// `AL_DOTNET_PATH` is set. It also reads the settings files and takes a
-    /// `stat` per file under each probing path the repository sets. Gating
-    /// only removes values, so trust granted mid-session takes effect at the
-    /// next configuration change or restart.
+    /// `AL_DOTNET_PATH` is set. The read of the settings files and the `stat`
+    /// of each file under the probing paths the repository sets run again
+    /// only after a watched file event or a configuration change, or once
+    /// the last walk is `TRUST_RECHECK` (10 s) old. Gating only removes
+    /// values, so trust granted mid-session takes effect at the next
+    /// configuration change or restart.
     pub(crate) async fn refresh_trust(&self) {
         let root_uri = self.root_uri.read().await.clone();
         let Some(root) = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok()) else {
@@ -963,18 +976,18 @@ impl AlServer {
         };
         // The fingerprint runs on the blocking pool. A failed worker counts as
         // changed, so the trust evaluation below runs.
-        let unchanged =
-            match tokio::task::spawn_blocking(move || al_project::trust::inputs_fingerprint(&root))
-                .await
-            {
-                Ok(fingerprint) => {
-                    GATED_TRUST_INPUTS.load(std::sync::atomic::Ordering::Relaxed) == fingerprint
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "trust inputs check worker failed");
-                    false
-                }
-            };
+        let cache = Arc::clone(&self.trust_cache);
+        let unchanged = match crate::server::cancel::spawn_blocking(move || {
+            cache.gated() == cache.fingerprint(&root)
+        })
+        .await
+        {
+            Ok(unchanged) => unchanged,
+            Err(error) => {
+                tracing::warn!(%error, "trust inputs check worker failed");
+                false
+            }
+        };
         if unchanged {
             return;
         }
@@ -989,7 +1002,7 @@ impl AlServer {
                 config.app_local_folder_paths.clone(),
             );
             let advisory = gate.apply(&mut config);
-            gate.record();
+            gate.record(&self.trust_cache);
             let package_paths_changed =
                 before.0 != config.package_cache_path || before.1 != config.app_local_folder_paths;
             (advisory, package_paths_changed)
@@ -1003,6 +1016,47 @@ impl AlServer {
         }
         if package_paths_changed {
             self.reload_symbol_packages().await;
+        }
+    }
+
+    /// The analyzer DLLs the bridge loads for `configured`, reused from the
+    /// last pass while the configuration and the trust inputs fingerprint
+    /// are the same and the entry is younger than `TRUST_RECHECK`. A miss
+    /// searches on the blocking pool. Call after [`Self::refresh_trust`],
+    /// which computes the fingerprint the entry is keyed on.
+    pub(crate) async fn resolve_analyzers(
+        &self,
+        configured: Vec<String>,
+        project_root: std::path::PathBuf,
+        probing_paths: Vec<std::path::PathBuf>,
+        toolchain: al_project::toolchain::AnalyzerPaths,
+    ) -> std::result::Result<Vec<String>, String> {
+        let key = crate::server::trust_cache::AnalyzerKey {
+            configured: configured.clone(),
+            project_root: project_root.clone(),
+            probing_paths: probing_paths.clone(),
+            toolchain: format!("{toolchain:?}"),
+            fingerprint: self.trust_cache.current(),
+        };
+        if let Some(result) = self.trust_cache.analyzers(&key) {
+            return result;
+        }
+        let resolved = crate::server::cancel::spawn_blocking(move || {
+            diagnostics::resolve_semantic_analyzer_entries_reporting(
+                &configured,
+                &project_root,
+                &probing_paths,
+                &toolchain,
+            )
+        })
+        .await;
+        match resolved {
+            Ok((result, read_repository)) => {
+                self.trust_cache
+                    .store_analyzers(key, result.clone(), read_repository);
+                result
+            }
+            Err(error) => Err(format!("analyzer discovery worker failed: {error}")),
         }
     }
 
@@ -1048,10 +1102,11 @@ impl AlServer {
 fn gate_repository_settings(
     root_uri: Option<&Url>,
     config: &mut al_project::config::AlConfig,
+    cache: &crate::server::trust_cache::TrustCache,
 ) -> Option<String> {
     let gate = SessionGate::read(root_uri);
     let advisory = gate.apply(config);
-    gate.record();
+    gate.record(cache);
     advisory
 }
 
@@ -1140,7 +1195,8 @@ impl LanguageServer for AlLsp {
                         "settings in initializationOptions were not applied"
                     );
                 }
-                let advisory = gate_repository_settings(root_uri.as_ref(), &mut config);
+                let advisory =
+                    gate_repository_settings(root_uri.as_ref(), &mut config, &self.trust_cache);
                 al_symbols::index_pool::set_index_threads(config.index_threads);
                 (config.max_document_size_bytes, advisory)
             };
@@ -1334,6 +1390,8 @@ impl LanguageServer for AlLsp {
     /// project's `app.json` or debug configuration reads those files into the
     /// loaded project again.
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        // A file under a probing path or an analyzer folder may have changed.
+        self.trust_cache.clear();
         match self.await_ready().await {
             Ok(generation) => drop(generation),
             Err(_) => return,
@@ -1840,6 +1898,8 @@ impl LanguageServer for AlLsp {
             }
         }
 
+        // A changed setting can name other analyzers or probing paths.
+        self.trust_cache.clear();
         let al_settings = extract_al_settings(params.settings);
         let (old_cache_path, old_local_paths) = {
             let current = self.workspace.config.read().await;
@@ -1910,7 +1970,7 @@ impl LanguageServer for AlLsp {
             if let Some(publication) = publication {
                 {
                     let mut config = self.workspace.config.write().await;
-                    gate.record();
+                    gate.record(&self.trust_cache);
                     *config = staged_config.clone();
                 }
                 self.workspace
@@ -1951,7 +2011,7 @@ impl LanguageServer for AlLsp {
                 }
                 {
                     let mut config = self.workspace.config.write().await;
-                    gate.record();
+                    gate.record(&self.trust_cache);
                     *config = staged_config.clone();
                 }
                 self.workspace.mark_generation_changed();
@@ -2040,7 +2100,7 @@ impl LanguageServer for AlLsp {
             workspace::keep_published_project_files(&mut project, published_project.as_ref());
             self.workspace.symbols.replace_with(&symbols);
             *published_project = Some(project);
-            gate.record();
+            gate.record(&self.trust_cache);
             *published_config = staged_config.clone();
             self.workspace
                 .replace_package_info(loaded.iter().map(al_workspace::PackageInfo::from).collect());
@@ -2347,15 +2407,54 @@ impl LanguageServer for AlLsp {
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        let _generation = self.await_ready().await?;
-        let uri = &params.text_document.uri;
-        let range = params.range;
-        let diagnostics = &params.context.diagnostics;
-        // Honour the client's `only` filter: a request for `quickfix` must not
-        // come back with the `source` actions.
-        let only = params.context.only.as_ref();
+        // The producers read the document store and the file index, which
+        // need no generation guard. Make Local scans every indexed file, so
+        // holding the guard across it made a `didChange` wait for the scan and
+        // every later request wait behind that writer.
+        drop(self.await_ready().await?);
+        let CodeActionParams {
+            text_document,
+            range,
+            context,
+            ..
+        } = params;
+        let uri = text_document.uri;
+        let flag = al_project::cancel::CancelFlag::default();
+        if let Some(older) = self
+            .code_action_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(uri.clone(), flag.clone())
+        {
+            older.cancel();
+        }
+        let server = Arc::clone(&self.0);
         let start = std::time::Instant::now();
-        let result = handlers::handle_code_action(self, uri, range, diagnostics, only);
+        let task_uri = uri.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hold) = server.code_action_hold.lock().unwrap().clone() {
+                hold.wait();
+                hold.wait();
+            }
+            al_project::cancel::run_with(&flag, || {
+                // Honour the client's `only` filter: a request for `quickfix`
+                // must not come back with the `source` actions.
+                handlers::handle_code_action(
+                    &server,
+                    &task_uri,
+                    range,
+                    &context.diagnostics,
+                    context.only.as_ref(),
+                )
+            })
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "code action worker failed");
+            None
+        });
+        let uri = &uri;
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
         tracing::debug!(uri = %uri, actions = count, elapsed_us = elapsed.as_micros() as u64, "code_action");

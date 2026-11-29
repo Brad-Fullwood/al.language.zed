@@ -294,6 +294,9 @@ gates its settings again only when a settings file or the trust store changes, s
 record went stale it still held the repository's entry, and the search loaded the changed
 file. The search now refuses it the same way as a file inside the project.
 
+A semantic pass checks the repository and the analyzer search again after 10 s, or at once
+when a settings file or a watched file changes.
+
 The rule holds through a link in the project. A copy found under `.netpackages`, `packages`
 or a probing path relative to or spelled inside the project, and the file a path such as
 `./tools/TeamCop.dll` names, belong to the project wherever a link carries them. The record

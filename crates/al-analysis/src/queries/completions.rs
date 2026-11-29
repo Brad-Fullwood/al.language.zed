@@ -293,12 +293,7 @@ pub async fn completions_full(
         Err(al_semantic::SemanticError::Busy(_)) => return Ok(items),
         Err(e) => {
             tracing::debug!(error = %e, "completions_full: bridge error");
-            let restart = matches!(
-                e,
-                al_semantic::SemanticError::Timeout(_)
-                    | al_semantic::SemanticError::Poisoned
-                    | al_semantic::SemanticError::HostInit(_)
-            );
+            let restart = al_workspace::restart_can_help(&e);
             drop(guard);
             if restart {
                 if let Err(restart_error) =

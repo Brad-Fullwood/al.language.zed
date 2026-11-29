@@ -215,7 +215,7 @@ async fn native_diagnostics_of(
     // editor sends right after an open.
     let workspace = Arc::clone(workspace);
     let uri = uri.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::server::cancel::spawn_blocking(move || {
         use al_analysis::queries::diagnostics as native;
         let root = project_root.as_deref();
         match pass {
@@ -837,7 +837,7 @@ async fn schedule_transaction_refresh(
     if let Some(old) = tasks.remove(uri) {
         old.abort();
     }
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
         tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
         if session.is_cancelled()
             || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
@@ -886,7 +886,7 @@ async fn schedule_transaction_refresh(
             native,
         )
         .await;
-    });
+    }));
     tasks.insert(uri.clone(), handle);
 }
 
@@ -1021,25 +1021,24 @@ async fn run_semantic_analysis(
 
     // The bridge starts from this toolchain, so without one there is no pass.
     let toolchain = server.workspace.toolchain.read().await.clone()?;
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &project_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            project_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
-        Ok(Err(error)) => return Some(vec![semantic_pipeline_diagnostic(error)]),
-        Err(error) => {
-            return Some(vec![semantic_pipeline_diagnostic(format!(
-                "analyzer discovery worker failed: {error}"
-            ))]);
-        }
+        Ok(analyzers) => analyzers,
+        Err(error) => return Some(vec![semantic_pipeline_diagnostic(error)]),
     };
 
+    // An aborted pass makes no bridge call: the call would run to the end in
+    // the runtime for a result nobody reads.
+    if crate::server::cancel::is_cancelled() {
+        return None;
+    }
     let guard = match server.get_or_init_bridge().await {
         Some(g) => g,
         None => return None,
@@ -1111,16 +1110,11 @@ async fn run_semantic_analysis(
             // semantic pipeline is broken. Throttle to once per session via
             // `should_report_semantic_failure` so opening many files with a
             // poisoned bridge does not spam the editor.
-            // Cooldown is transient (recovers in ~30s) — do NOT notify the user.
-            // Timeout and Poisoned indicate persistent breakage.
-            let is_persistent = matches!(
-                &error,
-                crate::semantic::SemanticError::Timeout(_)
-                    | crate::semantic::SemanticError::Poisoned
-            );
-            let should_restart =
-                is_persistent || matches!(&error, crate::semantic::SemanticError::HostInit(_));
-            if should_restart {
+            // Cooldown is transient, so the user is not told about it. A
+            // timeout leaves the call running in the runtime, which a restart
+            // cannot stop. A poisoned host is replaced by a new bridge value.
+            let restarted = al_workspace::restart_can_help(&error);
+            if restarted {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await
@@ -1128,11 +1122,20 @@ async fn run_semantic_analysis(
                     tracing::warn!(error = %restart_error, "semantic bridge restart failed");
                 }
             }
-            if is_persistent && server.should_report_semantic_failure() {
-                if let Some(sink) = server.workspace.notify_sink.get() {
-                    sink(&format!(
-                        "AL semantic analysis failed: {error}. The bridge restart path has been invoked."
-                    ));
+            let message = match &error {
+                crate::semantic::SemanticError::Timeout(_) => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge is still running that call. Semantic results come back when it ends."
+                )),
+                crate::semantic::SemanticError::Poisoned => Some(format!(
+                    "AL semantic analysis failed: {error}. The bridge was restarted."
+                )),
+                _ => None,
+            };
+            if let Some(message) = message {
+                if server.should_report_semantic_failure() {
+                    if let Some(sink) = server.workspace.notify_sink.get() {
+                        sink(&message);
+                    }
                 }
             }
             Some(vec![semantic_pipeline_diagnostic(format!(
@@ -1254,19 +1257,18 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     let configured_analyzers = analyzer_config.effective_code_analyzers(&root);
     let package_cache = configured_package_cache.unwrap_or_else(|| project.packages_dir.clone());
     let analyzer_root = root.clone();
-    let analyzers = match tokio::task::spawn_blocking(move || {
-        resolve_semantic_analyzer_entries(
-            &configured_analyzers,
-            &analyzer_root,
-            &assembly_probing_paths,
-            &toolchain.analyzers,
+    let analyzers = match server
+        .resolve_analyzers(
+            configured_analyzers,
+            analyzer_root,
+            assembly_probing_paths,
+            toolchain.analyzers.clone(),
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(analyzers)) => analyzers,
+        Ok(analyzers) => analyzers,
         // The per-file pass reports a broken analyzer setting on the file.
-        _ => return,
+        Err(_) => return,
     };
 
     // Open buffers go with the request. Their versions decide afterwards which
@@ -1318,13 +1320,9 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             progress
                 .end(server, "The AL compiler pass failed. See the log.")
                 .await;
-            // A2-neon-17 item 2: a bridge that timed out or is poisoned is
-            // restarted, as the per-file pass does.
-            if matches!(
-                &error,
-                crate::semantic::SemanticError::Timeout(_)
-                    | crate::semantic::SemanticError::Poisoned
-            ) {
+            // A poisoned bridge is restarted, as the per-file pass does. A
+            // timeout is not: the call keeps running in the runtime.
+            if matches!(&error, crate::semantic::SemanticError::Poisoned) {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await
@@ -1411,15 +1409,34 @@ fn project_result_is_current(started: Option<i32>, now: Option<i32>) -> bool {
     started == now
 }
 
+#[cfg(test)]
 fn resolve_semantic_analyzer_entries(
     configured: &[String],
     project_root: &Path,
     assembly_probing_paths: &[PathBuf],
     toolchain: &al_project::toolchain::AnalyzerPaths,
 ) -> Result<Vec<String>, String> {
+    resolve_semantic_analyzer_entries_reporting(
+        configured,
+        project_root,
+        assembly_probing_paths,
+        toolchain,
+    )
+    .0
+}
+
+/// The analyzer paths for `configured`, and whether the search made the
+/// trust decision (a read of the repository's settings files and a hash of
+/// its analyzer folders).
+pub(crate) fn resolve_semantic_analyzer_entries_reporting(
+    configured: &[String],
+    project_root: &Path,
+    assembly_probing_paths: &[PathBuf],
+    toolchain: &al_project::toolchain::AnalyzerPaths,
+) -> (Result<Vec<String>, String>, bool) {
     let search =
         al_project::analyzers::CustomAnalyzerSearch::new(project_root, assembly_probing_paths);
-    configured
+    let result = configured
         .iter()
         .map(|entry| {
             // The bridge gets absolute paths only. A built-in name is the
@@ -1447,7 +1464,8 @@ fn resolve_semantic_analyzer_entries(
                     )
                 })
         })
-        .collect()
+        .collect();
+    (result, search.made_decision())
 }
 
 fn semantic_pipeline_diagnostic(message: String) -> Diagnostic {

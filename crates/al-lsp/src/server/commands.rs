@@ -149,7 +149,13 @@ pub(super) async fn lint_file(server: &AlServer, arguments: &[serde_json::Value]
 
 /// `al.getStatus` — health/inventory snapshot for the status command.
 pub(super) async fn get_status(server: &AlServer) -> Result<serde_json::Value, String> {
-    let has_bridge = server.workspace.semantic.read().await.is_some();
+    // How long the running bridge call has taken. A call that passed its
+    // limit keeps running in the runtime, and the bridge answers nothing else
+    // until it ends.
+    let (has_bridge, bridge_busy_secs) = match server.workspace.semantic.read().await.as_ref() {
+        Some(bridge) => (true, bridge.busy_for_secs()),
+        None => (false, None),
+    };
     let has_toolchain = server.workspace.toolchain.read().await.is_some();
     let indexed_symbols = server.workspace.symbols.len();
     let workspace_files = server.workspace.file_index.len();
@@ -171,6 +177,7 @@ pub(super) async fn get_status(server: &AlServer) -> Result<serde_json::Value, S
         "workspaceState": workspace_state,
         "workspaceError": workspace_error,
         "semanticBridge": has_bridge,
+        "semanticBridgeBusySecs": bridge_busy_secs,
         "toolchain": has_toolchain,
         "indexedSymbols": indexed_symbols,
         "workspaceFiles": workspace_files,

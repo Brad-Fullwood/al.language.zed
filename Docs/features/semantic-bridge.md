@@ -19,7 +19,7 @@ process and communicate via C-ABI function pointers.
 | `completions(file, pos, [unsavedText], packageCache)` | member-access completion fallback | `queries/completions.rs` |
 | `builtins()` | built-in types/methods catalog | LSP startup → `SemanticCache` |
 | `errorCodes()` | error-code → severity/message catalog | diagnostic message enrichment |
-| `ping()` | health check | lifecycle |
+| `ping()` | health check | live contract test only |
 
 ## How it works
 
@@ -144,6 +144,10 @@ automatically. To control it:
 
 - No async inside a CLR call (sync mutex). Single CLR per process (no multi-toolchain in one session).
   A timeout prevents *new* calls during cooldown but cannot interrupt an in-flight CLR call.
+  A call that times out keeps running in the bridge and no restart is made. Semantic results come
+  back when it ends, and `al.getStatus` reports `semanticBridgeBusySecs`. A call that does not
+  return keeps the bridge off until `al-lsp` restarts, because the one call gate is shared by the
+  whole process.
 - The bridge has no compile method. `al.useOfficialCompiler` selects the `al-compile`
   subprocess backend, which does not route through this FFI bridge.
 - Analyzer names resolve through `al_project::analyzers::discover_custom_analyzer` to an installed

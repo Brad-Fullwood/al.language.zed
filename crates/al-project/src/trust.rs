@@ -841,9 +841,29 @@ pub fn deny_privileged(config: &mut AlConfig) {
 /// settings files, and one `stat` per file under each probing path the
 /// repository sets, at most `MAX_HASHED_ENTRIES` for all of them together, so
 /// it can run per request. A change in any of them means the decision has to
-/// be made again.
+/// be made again. It is [`settings_stamp`] and [`probing_stamp`] combined by
+/// [`combine_fingerprint`].
 #[must_use]
 pub fn inputs_fingerprint(project_root: &Path) -> u64 {
+    combine_fingerprint(settings_stamp(project_root), probing_stamp(project_root))
+}
+
+/// [`inputs_fingerprint`] from its two parts, so a caller that keeps the
+/// probing part for a while gets the same value as a full computation.
+#[must_use]
+pub fn combine_fingerprint(settings: u64, probing: u64) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(settings.to_le_bytes());
+    hasher.update(probing.to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
+/// The part of [`inputs_fingerprint`] that takes at most seven `stat` calls:
+/// the trust store, the user settings file, the two editor settings files,
+/// the two launch files, and the `dotnet` host when `AL_DOTNET_PATH` is set.
+#[must_use]
+pub fn settings_stamp(project_root: &Path) -> u64 {
     let mut hasher = Sha256::new();
     let mut stamp = |path: Option<PathBuf>| {
         let Some(path) = path else {
@@ -883,14 +903,24 @@ pub fn inputs_fingerprint(project_root: &Path) -> u64 {
             }
         }),
     );
-    // The record hashes the tree under each probing path the repository sets,
-    // and a running daemon hands that path to `alc`. A pull that changes a
-    // file there changes no settings file, so the tree is stamped too.
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
+/// The part of [`inputs_fingerprint`] that reads the settings files for the
+/// probing paths the repository sets and takes a `stat` of each file under
+/// them, at most `MAX_HASHED_ENTRIES` in all.
+///
+/// The record hashes the tree under each probing path the repository sets,
+/// and a running daemon hands that path to `alc`. A pull that changes a file
+/// there changes no settings file, so the tree is stamped too.
+#[must_use]
+pub fn probing_stamp(project_root: &Path) -> u64 {
+    let mut hasher = Sha256::new();
     let mut inspected = 0;
     for path in repository_probing_paths(project_root) {
         stamp_probing_tree(&mut hasher, project_root, &path, &mut inspected);
     }
-
     let digest = hasher.finalize();
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
 }
@@ -1393,6 +1423,8 @@ fn hashed_bytes_budget() -> u64 {
 /// Why a tree cannot be hashed.
 #[derive(Clone)]
 enum Unhashable {
+    /// The work that asked for the walk was cancelled. Its result is not used.
+    Cancelled,
     /// The walk of this directory passed `MAX_HASHED_ENTRIES`.
     TooManyEntries(PathBuf),
     /// This file, or the files of this directory together, hold more than
@@ -1412,6 +1444,7 @@ enum Unhashable {
 impl Unhashable {
     fn describe(&self, root: &Path) -> String {
         match self {
+            Unhashable::Cancelled => "the walk was cancelled".to_string(),
             Unhashable::TooManyEntries(directory) => format!(
                 "{} holds more than {MAX_HASHED_ENTRIES} entries",
                 shown_within(directory, root)
@@ -1683,6 +1716,9 @@ fn collect_files(
             continue;
         };
         for entry in entries.flatten() {
+            if crate::cancel::cancelled() {
+                return Err(Unhashable::Cancelled);
+            }
             inspected += 1;
             *decision_inspected += 1;
             if inspected > MAX_HASHED_ENTRIES {
@@ -2673,5 +2709,30 @@ mod check_transport_tests {
     fn check_transport_allows_loopback_http() {
         let target = BcTarget::from_debug("OnPrem", Some("http://localhost"), 7049);
         check_transport(&target, CredentialKind::Bearer).expect("loopback http is allowed");
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    /// A walk whose requester was cancelled stops before it reads the next
+    /// entry, so an aborted editor pass does not stat a whole probing tree.
+    #[test]
+    fn a_cancelled_walk_stops_before_the_next_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("Helper{index}.dll")), b"x").unwrap();
+        }
+        let flag = crate::cancel::CancelFlag::default();
+        flag.cancel();
+        let mut files = Vec::new();
+        let mut inspected = 0;
+        let result = crate::cancel::run_with(&flag, || {
+            collect_files(dir.path(), true, &mut files, &mut inspected)
+        });
+        assert!(matches!(result, Err(Unhashable::Cancelled)));
+        assert_eq!(inspected, 0);
+        assert!(files.is_empty());
     }
 }

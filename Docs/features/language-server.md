@@ -208,8 +208,9 @@ belongs to one project, such as `test-results.json`, lives in `$XDG_DATA_HOME/al
 project root>/` with a `project-root` file naming the project. At start `al-lsp` removes those
 directories whose project folder has been missing at every start for 30 days. A folder on a drive
 that is not mounted counts as missing, so its history survives a month away. Directories written
-before the `project-root` file existed are kept, because nothing records which project they belong
-to.
+before the `project-root` file existed name no project. They are removed 30 days after this
+version first sees them, unless the project is opened in between, which writes the file. The
+check runs at most once a day.
 
 ## How to use
 

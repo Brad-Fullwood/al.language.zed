@@ -316,6 +316,9 @@ fn native_binding_diagnostics(
         .collect();
     let mut out = Vec::new();
     for (path, source, tree) in &files {
+        if al_project::cancel::cancelled() {
+            return Vec::new();
+        }
         for finding in al_emit::binding::bind_tree(&symbols, &path.to_string_lossy(), source, tree)
         {
             if !config.is_lint_rule_enabled(finding.code) {
@@ -554,6 +557,14 @@ fn per_file_pass(
         .single_file
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A cancelled walk stopped part way, so its result is not kept. The
+    // placeholder goes too, so the next request for this file runs again.
+    if al_project::cancel::cancelled() {
+        single_file.retain(|(stored, earlier, result)| {
+            !(*stored == key && earlier == path && result.is_none())
+        });
+        return result;
+    }
     if let Some(entry) = single_file
         .iter_mut()
         .find(|(stored, earlier, _)| *stored == key && earlier == path)
@@ -571,6 +582,9 @@ fn cached_pass(
 ) -> NativePassResult {
     // Read the stamps before the pass runs, so an edit made during the run
     // leaves the entry stale instead of labelling old results as new.
+    if al_project::cancel::cancelled() {
+        return NativePassResult::default();
+    }
     let key = native_pass_key(workspace, config, project_root, pass);
     let cache = native_pass_cache(workspace);
     let cell = {
@@ -588,18 +602,23 @@ fn cached_pass(
             }
         }
     };
+    // Other requests may wait on this cell and read its result, so the pass
+    // runs to the end even when the request that started it is cancelled.
+    let uncancelled = al_project::cancel::CancelFlag::default();
     cell.get_or_init(|| {
         #[cfg(test)]
         cache
             .runs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::sync::Arc::new(match pass {
-            NativePass::Full => {
-                native_workspace_diagnostics_impl(workspace, config, project_root, true, None)
-            }
-            NativePass::WithoutTransactions => {
-                native_workspace_diagnostics_impl(workspace, config, project_root, false, None)
-            }
+        al_project::cancel::run_with(&uncancelled, || {
+            std::sync::Arc::new(match pass {
+                NativePass::Full => {
+                    native_workspace_diagnostics_impl(workspace, config, project_root, true, None)
+                }
+                NativePass::WithoutTransactions => {
+                    native_workspace_diagnostics_impl(workspace, config, project_root, false, None)
+                }
+            })
         })
     })
     .clone()
@@ -698,7 +717,11 @@ fn native_workspace_diagnostics_impl(
     }
 
     let mut diagnostics = Vec::new();
-    for finding in super::native_check::native_semantic_checks(workspace, project_root) {
+    let semantic_findings = super::native_check::native_semantic_checks(workspace, project_root);
+    if al_project::cancel::cancelled() {
+        return Vec::new();
+    }
+    for finding in semantic_findings {
         if !config.is_lint_rule_enabled(finding.code) {
             continue;
         }
@@ -1289,6 +1312,38 @@ pub(super) mod tests {
         native_pass_cache(ws)
             .binding_package_builds
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An aborted editor pass stops its walk between files and keeps nothing,
+    /// so the next pass runs again and sees the whole project.
+    #[test]
+    fn a_cancelled_pass_stops_and_stores_nothing() {
+        let ws = Workspace::new();
+        let uris = three_open_files(&ws);
+        // A second codeunit 50100, so a complete pass reports AL-NC001.
+        let duplicate = Url::parse("file:///proj/D.al").unwrap();
+        ws.documents
+            .open(duplicate.clone(), "codeunit 50100 D { }".to_string())
+            .unwrap();
+        al_workspace::on_document_change(&ws, &duplicate, "codeunit 50100 D { }");
+        let config = AlConfig::default();
+
+        let flag = al_project::cancel::CancelFlag::default();
+        flag.cancel();
+        let cancelled = al_project::cancel::run_with(&flag, || {
+            syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None)
+        });
+        assert!(
+            cancelled.iter().all(|d| d.code != "AL-NC001"),
+            "the cancelled walk went on: {cancelled:?}"
+        );
+
+        let complete = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
+        assert!(
+            complete.iter().any(|d| d.code == "AL-NC001"),
+            "{complete:?}"
+        );
+        assert_eq!(single_file_runs(&ws), 2, "the cancelled result was stored");
     }
 
     /// A4-opus-r3-08: a repeat request for the same file and stamp reads the

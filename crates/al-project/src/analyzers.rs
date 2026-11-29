@@ -253,6 +253,13 @@ impl<'a> CustomAnalyzerSearch<'a> {
         }
     }
 
+    /// Whether a [`Self::resolve`] call made the trust decision, which reads
+    /// the repository's settings files and hashes its analyzer folders.
+    #[must_use]
+    pub fn made_decision(&self) -> bool {
+        self.decision.get().is_some()
+    }
+
     /// [`discover_custom_analyzer`] for `entry`.
     ///
     /// An entry, a name or a path, that resolves to a file the project
