@@ -53,11 +53,10 @@ pub(crate) struct FileFacts {
     pub object_methods: Vec<ObjectMethods>,
     /// `object_methods` as JSON, to tell whether a new parse changed them.
     methods_json: String,
-    /// Whether the file index holds object metadata for the file. The
-    /// binding pass reads and binds only those files.
-    pub indexed: bool,
     /// The tables and table extensions the file declares, for the binding
-    /// pass.
+    /// pass. Extracted whether or not the file index has an object row for
+    /// the file yet: the row is written after the parse entry, so a value
+    /// read here could be older than the entry it is stored with.
     pub tables: Vec<SymbolEntry>,
     /// `tables` as JSON, to tell whether a new parse changed them.
     tables_json: String,
@@ -134,10 +133,19 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
     // is older than what was read and the next pass computes again.
     let package_generation = workspace.symbols.package_generation();
     let revision = workspace.generation_revision();
-    let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let stored = Arc::clone(
+        &cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .files,
+    );
 
+    // The walk holds a shard of `files` at each step, and a re-index waits for
+    // it to insert, so it only collects the entries. The facts are computed
+    // after it, with no lock held.
     let mut missing: Option<PathBuf> = None;
-    let mut changed: Vec<(PathBuf, Arc<FileFacts>)> = Vec::new();
+    let mut pending: Vec<(PathBuf, ParseEntry)> = Vec::new();
     // Paths of the stored facts that are still indexed with a parse. Fewer
     // than stored means a file left the index.
     let mut known = 0usize;
@@ -149,18 +157,28 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
             }
             continue;
         };
-        match state.files.get(path) {
-            Some(stored) => {
+        match stored.get(path) {
+            Some(facts) => {
                 known += 1;
-                if !Arc::ptr_eq(&stored.entry, &entry) {
-                    changed.push((path.clone(), entry_facts(workspace, path, entry, cache)));
+                if !Arc::ptr_eq(&facts.entry, &entry) {
+                    pending.push((path.clone(), entry));
                 }
             }
-            None => changed.push((path.clone(), entry_facts(workspace, path, entry, cache))),
+            None => pending.push((path.clone(), entry)),
         }
     }
-    let removed = known < state.files.len();
+    let changed: Vec<(PathBuf, Arc<FileFacts>)> = pending
+        .into_iter()
+        .map(|(path, entry)| {
+            let facts = entry_facts(&path, entry, cache);
+            (path, facts)
+        })
+        .collect();
 
+    let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+    // Another pass may have stored facts since `stored` was read. Merging
+    // into what it stored, with the removed files dropped again, keeps both.
+    let removed = known < stored.len() || !Arc::ptr_eq(&state.files, &stored);
     if removed || !changed.is_empty() {
         let mut files: BTreeMap<PathBuf, Arc<FileFacts>> = if removed {
             state
@@ -177,7 +195,14 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
         };
         let (mut records, mut obsolete, mut tables) = (removed, removed, removed);
         for (path, new) in changed {
+            // A file re-indexed since its entry was collected gets its facts
+            // on the next pass.
+            let current = workspace.file_index.cached_parse_entry(&path);
+            if !current.is_some_and(|current| Arc::ptr_eq(&current, &new.entry)) {
+                continue;
+            }
             match files.get(&path) {
+                Some(old) if Arc::ptr_eq(&old.entry, &new.entry) => continue,
                 Some(old) => {
                     records |=
                         old.records != new.records || old.declared_objects != new.declared_objects;
@@ -185,7 +210,7 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
                         || old.procedure_names != new.procedure_names
                         || old.obsolete_procedures != new.obsolete_procedures
                         || old.methods_json != new.methods_json;
-                    tables |= old.indexed != new.indexed || old.tables_json != new.tables_json;
+                    tables |= old.tables_json != new.tables_json;
                 }
                 None => (records, obsolete, tables) = (true, true, true),
             }
@@ -222,12 +247,7 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
     }
 }
 
-fn entry_facts(
-    workspace: &Workspace,
-    path: &Path,
-    entry: ParseEntry,
-    cache: &FactsCache,
-) -> Arc<FileFacts> {
+fn entry_facts(path: &Path, entry: ParseEntry, cache: &FactsCache) -> Arc<FileFacts> {
     cache
         .files_computed
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -278,15 +298,12 @@ fn entry_facts(
         .map(|entry| (entry.kind, entry.name.to_lowercase(), entry.methods.clone()))
         .collect();
     let methods_json = serde_json::to_string(&object_methods).unwrap_or_default();
-    let indexed = workspace.file_index.object_infos.contains_key(path);
-    let tables: Vec<SymbolEntry> = if indexed {
-        entries
-            .into_iter()
-            .filter(|entry| matches!(entry.kind, ObjectKind::Table | ObjectKind::TableExtension))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    #[cfg(test)]
+    hold::at(path);
+    let tables: Vec<SymbolEntry> = entries
+        .into_iter()
+        .filter(|entry| matches!(entry.kind, ObjectKind::Table | ObjectKind::TableExtension))
+        .collect();
     let tables_json = serde_json::to_string(&tables).unwrap_or_default();
     Arc::new(FileFacts {
         entry,
@@ -297,7 +314,6 @@ fn entry_facts(
         obsolete_procedures,
         object_methods,
         methods_json,
-        indexed,
         tables,
         tables_json,
     })
@@ -370,5 +386,47 @@ pub(crate) fn file_stamp(path: &Path) -> FileStamp {
         // A missing file is a stable answer: creating it changes the stamp.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileStamp(None, true),
         Err(_) => FileStamp(None, false),
+    }
+}
+
+/// Holds the facts walk inside one file's extraction, for tests of what the
+/// walk blocks.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier, Mutex, PoisonError};
+
+    struct Hold {
+        path: PathBuf,
+        reached: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+    /// The next extraction of `path` waits on `reached`, then on `release`.
+    pub(crate) fn set(path: PathBuf, reached: Arc<Barrier>, release: Arc<Barrier>) {
+        HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Hold {
+                path,
+                reached,
+                release,
+            });
+    }
+
+    pub(super) fn at(path: &Path) {
+        let found = {
+            let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+            holds
+                .iter()
+                .position(|hold| hold.path == path)
+                .map(|index| holds.remove(index))
+        };
+        if let Some(hold) = found {
+            hold.reached.wait();
+            hold.release.wait();
+        }
     }
 }

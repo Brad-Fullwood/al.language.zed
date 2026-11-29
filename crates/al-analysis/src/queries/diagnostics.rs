@@ -311,7 +311,13 @@ fn native_binding_diagnostics(
     let files: Vec<_> = facts
         .files
         .iter()
-        .filter(|(path, file)| file.indexed && only.is_none_or(|only| path.as_path() == only))
+        .filter(|(path, _)| {
+            only.is_none_or(|only| path.as_path() == only)
+                && workspace
+                    .file_index
+                    .object_infos
+                    .contains_key(path.as_path())
+        })
         .map(|(path, file)| (path.clone(), file.text(), file.tree()))
         .collect();
     let mut out = Vec::new();
@@ -2077,6 +2083,84 @@ pub(super) mod tests {
                 "build {build}"
             );
         }
+    }
+
+    /// A re-index does not wait for the facts walk: the walk is held inside
+    /// the extraction of one file while another thread indexes that file.
+    #[test]
+    fn a_reindex_does_not_wait_for_the_facts_walk() {
+        use std::sync::{mpsc, Arc, Barrier};
+        let ws = Workspace::new();
+        let held = std::path::PathBuf::from("/facts-walk-hold/Held.al");
+        for index in 0..20 {
+            ws.file_index.add_file(
+                std::path::PathBuf::from(format!("/facts-walk-hold/F{index}.al")),
+                format!("codeunit {} C{index} {{ }}", 50000 + index),
+            );
+        }
+        ws.file_index
+            .add_file(held.clone(), "codeunit 50100 Held { }".to_string());
+        let (reached, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        super::super::native_facts::hold::set(held.clone(), reached.clone(), release.clone());
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| super::super::native_facts::facts(&ws).files.len());
+            reached.wait();
+            let (done, finished) = mpsc::channel();
+            let writer = {
+                let (ws, held) = (&ws, held.clone());
+                scope.spawn(move || {
+                    ws.file_index.add_file(
+                        held,
+                        "codeunit 50100 Held { procedure P() begin end; }".to_string(),
+                    );
+                    done.send(()).unwrap();
+                })
+            };
+            let wrote = finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .is_ok();
+            release.wait();
+            writer.join().unwrap();
+            assert!(wrote, "the re-index waited for the facts walk");
+            // The held file was re-indexed during its extraction, so the
+            // walk leaves its facts to the next pass.
+            assert_eq!(walk.join().unwrap(), 20);
+        });
+        let facts = super::super::native_facts::facts(&ws);
+        assert_eq!(facts.files.len(), 21);
+        assert_eq!(facts.files[&held].procedure_names, ["p"]);
+    }
+
+    /// Facts stored while a file had no object row bind its table once the
+    /// row is there.
+    #[test]
+    fn facts_stored_before_the_object_row_bind_the_table_once_it_is_added() {
+        let ws = Workspace::new();
+        let table = std::path::PathBuf::from("/proj/Buffer.al");
+        let caller = std::path::PathBuf::from("/proj/Caller.al");
+        ws.file_index.add_file(
+            table.clone(),
+            "table 50100 Buffer\n{\n    fields\n    {\n        field(1; \"Code\"; Code[20]) { }\n    }\n}\n".to_string(),
+        );
+        ws.file_index.add_file(
+            caller.clone(),
+            "codeunit 50101 Caller\n{\n    trigger OnRun()\n    var\n        Buffer: Record Buffer;\n    begin\n        Buffer.\"Missing\" := '';\n    end;\n}\n".to_string(),
+        );
+        let (_, row) = ws.file_index.object_infos.remove(&table).unwrap();
+        drop(super::super::native_facts::facts(&ws));
+        ws.file_index.object_infos.insert(table.clone(), row);
+        let codes: Vec<String> = native_workspace_diagnostics_impl(
+            &ws,
+            &AlConfig::default(),
+            None,
+            false,
+            Some(&caller),
+        )
+        .into_iter()
+        .map(|(_, diagnostic)| diagnostic.code)
+        .collect();
+        assert!(codes.iter().any(|code| code == "AL0132"), "{codes:?}");
+        assert!(!codes.iter().any(|code| code == "AL0118"), "{codes:?}");
     }
 
     thread_local! {
