@@ -2,13 +2,21 @@
 //!
 //! The size is checked when the file is opened and again after every
 //! `check_every` bytes written. A file past the cap rolls to `<path>.old`,
-//! replacing the previous generation. A path that another process renamed or
-//! removed is reopened, so the writer does not keep writing into a file that is
-//! no longer the log.
+//! replacing the previous generation. The roll holds a `<path>.rolling` lock, so
+//! two writers past the cap roll once. The path is reopened every 256 writes, so
+//! a writer does not keep writing into a file that another process renamed or
+//! removed, including where std offers no file identity to compare.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// A `<path>.rolling` lock older than this was left by a process that died mid-roll.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
+
+/// Writes between reopens of the path.
+const REOPEN_EVERY_WRITES: u32 = 256;
 
 pub struct RotatingLog {
     path: PathBuf,
@@ -17,6 +25,7 @@ pub struct RotatingLog {
     check_every: u64,
     file: File,
     since_check: u64,
+    since_reopen: u32,
 }
 
 impl RotatingLog {
@@ -24,13 +33,7 @@ impl RotatingLog {
     pub fn open(path: &Path, cap: u64, check_every: u64) -> io::Result<Self> {
         let old_path = old_path_of(path);
         if fs::metadata(path).is_ok_and(|m| m.len() > cap) {
-            if let Err(e) = fs::rename(path, &old_path) {
-                report(&format!(
-                    "cannot roll {} to {}: {e}",
-                    path.display(),
-                    old_path.display()
-                ));
-            }
+            roll(path, &old_path, cap);
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -39,6 +42,7 @@ impl RotatingLog {
             check_every,
             file: open_append(path)?,
             since_check: 0,
+            since_reopen: 0,
         })
     }
 
@@ -51,15 +55,14 @@ impl RotatingLog {
             return;
         }
         if past_cap {
-            if let Err(e) = fs::rename(&self.path, &self.old_path) {
-                report(&format!(
-                    "cannot roll {} to {}: {e}",
-                    self.path.display(),
-                    self.old_path.display()
-                ));
-                return;
-            }
+            roll(&self.path, &self.old_path, self.cap);
         }
+        self.reopen();
+    }
+
+    /// Reopens the path for appending, so a writer whose file was renamed away
+    /// moves to the new file.
+    fn reopen(&mut self) {
         match open_append(&self.path) {
             Ok(file) => self.file = file,
             Err(e) => report(&format!("cannot reopen {}: {e}", self.path.display())),
@@ -78,7 +81,8 @@ impl RotatingLog {
     }
 
     /// Std exposes no stable file identity on Windows, so a file renamed by
-    /// another process is not detected there. The size check still runs.
+    /// another process is not detected there. The size check still runs, and
+    /// the reopen every 256 writes covers the rest.
     #[cfg(not(unix))]
     fn path_names_open_file(&self, _on_path: &io::Result<fs::Metadata>) -> bool {
         true
@@ -92,6 +96,11 @@ impl Write for RotatingLog {
             self.since_check = 0;
             self.check();
         }
+        self.since_reopen += 1;
+        if self.since_reopen >= REOPEN_EVERY_WRITES {
+            self.since_reopen = 0;
+            self.reopen();
+        }
         self.file.write(buf)
     }
 
@@ -100,10 +109,83 @@ impl Write for RotatingLog {
     }
 }
 
+/// Rolls `path` to `old_path` when it is past `cap`. The size is checked again
+/// under the lock, so a writer that read the size before another writer rolled
+/// leaves the new file alone. A writer that cannot take the lock does not roll,
+/// and its caller reopens the path.
+fn roll(path: &Path, old_path: &Path, cap: u64) {
+    let Some(_lock) = take_lock(&rolling_path_of(path)) else {
+        return;
+    };
+    if !fs::metadata(path).is_ok_and(|m| m.len() > cap) {
+        return;
+    }
+    if let Err(e) = fs::rename(path, old_path) {
+        report(&format!(
+            "cannot roll {} to {}: {e}",
+            path.display(),
+            old_path.display()
+        ));
+    }
+}
+
+/// A held `<path>.rolling` lock. Dropping it removes the file, so every exit
+/// from `roll` releases the lock.
+struct RollLock(PathBuf);
+
+impl Drop for RollLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Takes the roll lock. A lock older than `STALE_LOCK_AGE` is removed first.
+/// Returns `None` while another writer holds the lock.
+fn take_lock(lock: &Path) -> Option<RollLock> {
+    match create_lock(lock) {
+        Ok(()) => Some(RollLock(lock.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && lock_is_stale(lock) => {
+            let _ = fs::remove_file(lock);
+            create_lock(lock)
+                .ok()
+                .map(|()| RollLock(lock.to_path_buf()))
+        }
+        Err(e) => {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                report(&format!("cannot lock {}: {e}", lock.display()));
+            }
+            None
+        }
+    }
+}
+
+fn create_lock(lock: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock)
+        .map(|_| ())
+}
+
+fn lock_is_stale(lock: &Path) -> bool {
+    fs::metadata(lock)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > STALE_LOCK_AGE)
+}
+
 /// The generation kept after a roll: the log's path with `.old` appended.
 fn old_path_of(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".old");
+    PathBuf::from(name)
+}
+
+/// The roll lock: the log's path with `.rolling` appended.
+fn rolling_path_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".rolling");
     PathBuf::from(name)
 }
 
@@ -126,9 +208,10 @@ fn report(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::RotatingLog;
+    use super::{roll, RotatingLog};
     use std::fs;
     use std::io::Write;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn a_log_past_its_cap_rotates_while_writing() {
@@ -164,5 +247,79 @@ mod tests {
         log.write_all(last.as_bytes()).unwrap();
         assert!(path.exists(), "no new log file at the path");
         assert_eq!(fs::read_to_string(&path).unwrap(), last);
+    }
+
+    #[test]
+    fn two_writers_past_the_cap_roll_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("al-lsp.log");
+        let old = dir.path().join("al-lsp.log.old");
+        let cap = 64;
+        let mut first = RotatingLog::open(&path, cap, 1).unwrap();
+        let mut second = RotatingLog::open(&path, cap, 1).unwrap();
+        let line = b"first writer\n";
+        while fs::metadata(&path).unwrap().len() <= cap {
+            first.write_all(line).unwrap();
+        }
+        let before_roll = fs::read(&path).unwrap();
+        // This write sees the file past the cap, so it rolls the file first.
+        first.write_all(line).unwrap();
+        assert_eq!(
+            fs::read(&old).unwrap(),
+            before_roll,
+            "checkpoint A: .old is not the bytes the first writer wrote before the roll"
+        );
+        second.write_all(b"second writer\n").unwrap();
+        // The roll a second writer makes from a size it read before the first roll.
+        roll(&path, &old, cap);
+        assert_eq!(
+            fs::read(&old).unwrap(),
+            before_roll,
+            "checkpoint B: a second roll replaced .old with the fresh file"
+        );
+        assert!(
+            !dir.path().join("al-lsp.log.rolling").exists(),
+            "the .rolling lock was left behind"
+        );
+    }
+
+    #[test]
+    fn a_writer_whose_file_was_renamed_moves_to_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("al-lsp.log");
+        // check_every is above the bytes written, so only the 256 write reopen can move the writer.
+        let mut log = RotatingLog::open(&path, 1 << 20, 1 << 20).unwrap();
+        log.write_all(b"line before the rename\n").unwrap();
+        fs::rename(&path, dir.path().join("rolled.log")).unwrap();
+        for n in 0..300 {
+            log.write_all(format!("line {n}\n").as_bytes()).unwrap();
+        }
+        let text = fs::read_to_string(&path).expect("no log file at the path");
+        assert!(
+            text.contains("line 299\n"),
+            "the writer stayed on the renamed file; the path holds {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_roll_lock_does_not_block_the_roll() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("al-lsp.log");
+        let old = dir.path().join("al-lsp.log.old");
+        let lock = dir.path().join("al-lsp.log.rolling");
+        let mut log = RotatingLog::open(&path, 64, 1).unwrap();
+        log.write_all(&[b'x'; 100]).unwrap();
+        // A lock left by a process that died mid-roll, 120 s ago.
+        fs::File::create(&lock)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        log.write_all(b"after\n").unwrap();
+        assert_eq!(
+            fs::metadata(&old).expect("no .old generation").len(),
+            100,
+            "the stale lock stopped the roll"
+        );
+        assert!(!lock.exists(), "the stale lock was left behind");
     }
 }
