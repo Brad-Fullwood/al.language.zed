@@ -80,12 +80,17 @@ impl RotatingLog {
         by_path == by_open_file
     }
 
-    /// Std exposes no stable file identity on Windows, so a file renamed by
-    /// another process is not detected there. The size check still runs, and
-    /// the reopen every 256 writes covers the rest.
+    /// Std exposes no stable file identity on Windows, so the lengths stand in
+    /// for it. A file that another writer rolled to `.old` is longer than the
+    /// fresh file at the path, so the writer reopens and does not append to
+    /// `.old`. A write by another writer between the two reads only causes an
+    /// extra reopen. The reopen every 256 writes covers a renamed file of the
+    /// same length.
     #[cfg(not(unix))]
-    fn path_names_open_file(&self, _on_path: &io::Result<fs::Metadata>) -> bool {
-        true
+    fn path_names_open_file(&self, on_path: &io::Result<fs::Metadata>) -> bool {
+        let by_open_file = self.file.metadata().ok().map(|m| m.len());
+        let by_path = on_path.as_ref().ok().map(|m| m.len());
+        by_path == by_open_file
     }
 }
 

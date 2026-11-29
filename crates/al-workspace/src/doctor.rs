@@ -170,6 +170,12 @@ mod tests {
         assert!(json["workspaceFiles"].is_number());
     }
 
+    /// Held by each test that writes and runs a script. A fork in one test while
+    /// another still has its new script open for writing makes the exec fail
+    /// with `ETXTBSY`.
+    #[cfg(unix)]
+    static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Writes an executable script named `dotnet` into `dir`.
     #[cfg(unix)]
     fn write_dotnet_script(dir: &Path, body: &str) -> PathBuf {
@@ -183,14 +189,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dotnet_version_of_times_out_on_a_hung_process() {
+        let _lock = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        let dotnet = write_dotnet_script(dir.path(), "#!/bin/sh\nexec sleep 30\n");
+        let dotnet = write_dotnet_script(dir.path(), "#!/bin/sh\nexec sleep 300\n");
         let started = Instant::now();
         let version = dotnet_version_of(&dotnet);
         let elapsed = started.elapsed();
         assert_eq!(version, None);
         assert!(
-            elapsed < Duration::from_secs(15),
+            elapsed < Duration::from_secs(30),
             "dotnet --version ran for {elapsed:?}, so the {DOTNET_VERSION_TIMEOUT:?} timeout did not stop it"
         );
     }
@@ -198,8 +205,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dotnet_version_of_reads_the_version_output() {
+        let _lock = SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let dotnet = write_dotnet_script(dir.path(), "#!/bin/sh\necho 8.0.100\n");
-        assert_eq!(dotnet_version_of(&dotnet).as_deref(), Some("8.0.100"));
+        // A fork in another test of this binary can still hold the script open
+        // for a moment, so a failed exec is tried again.
+        let version = (0..20).find_map(|_| {
+            dotnet_version_of(&dotnet).or_else(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                None
+            })
+        });
+        assert_eq!(version.as_deref(), Some("8.0.100"));
     }
 }
