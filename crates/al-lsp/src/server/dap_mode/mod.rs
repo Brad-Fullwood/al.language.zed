@@ -779,6 +779,35 @@ pub fn native_dap_object_at_line(
     )
 }
 
+/// The access token the editor's debug adapter uses for `tenant`: a token from the
+/// environment or the request, checked against `tenant`, else a cached or new sign-in.
+pub async fn editor_debug_token(
+    auth_root: &std::path::Path,
+    tenant: &str,
+) -> Result<String, String> {
+    match al_bc::http_auth::access_token_for_tenant(Some(tenant)).map_err(|e| e.to_string())? {
+        Some(token) => Ok(token),
+        None => {
+            let client = reqwest::Client::new();
+            let settings = al_symbols::oauth::AuthSettings::for_project_root(auth_root, tenant)
+                .map_err(|e| format!("Invalid entraIdAuthentication: {e}"))?;
+            al_symbols::oauth::acquire_token_with_settings(
+                &client,
+                tenant,
+                &settings,
+                al_symbols::oauth::SignInMode::Auto,
+                |msg| {
+                    // stderr, so the device code shows in the editor's
+                    // adapter log (stdout carries the DAP stream).
+                    al_symbols::oauth::announce(msg);
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,5 +1625,23 @@ mod tests {
                 "{authentication}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn editor_debug_token_refuses_a_request_token_for_another_tenant() {
+        let tenant_a = "11111111-2222-4333-8444-555555555555";
+        let tenant_b = "99999999-8888-4777-8666-555555555555";
+        let token = al_bc::http_auth::test_jwt(&serde_json::json!({ "tid": tenant_b }));
+        let dir = tempfile::tempdir().unwrap();
+        let result = al_bc::http_auth::scope(
+            al_bc::http_auth::Credentials {
+                access_token: Some(token),
+                basic: None,
+            },
+            super::editor_debug_token(dir.path(), tenant_a),
+        )
+        .await;
+        let err = result.expect_err("a token for another tenant is refused");
+        assert!(err.contains(tenant_a) && err.contains(tenant_b), "{err}");
     }
 }
