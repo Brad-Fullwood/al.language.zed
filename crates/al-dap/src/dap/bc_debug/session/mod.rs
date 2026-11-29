@@ -1047,6 +1047,18 @@ impl BcDebugSession {
         });
         session
     }
+
+    /// A session whose hub reads every call and answers none, for tests of a
+    /// caller's own timeout. Must be built inside a tokio runtime.
+    pub fn test_silent(connection_id: &str) -> Self {
+        let (session, event_tx, completion_tx, break_event_tx, mut ws_rx) =
+            Self::test_wired(connection_id.to_string());
+        tokio::spawn(async move {
+            let _held = (event_tx, completion_tx, break_event_tx);
+            while ws_rx.recv().await.is_some() {}
+        });
+        session
+    }
 }
 
 #[cfg(test)]

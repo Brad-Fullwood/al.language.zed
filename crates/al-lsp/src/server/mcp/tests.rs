@@ -135,6 +135,7 @@ async fn tools_list_exposes_the_registry_and_complete_dispatch_bridge() {
         "sessionId",
         "frameId",
         "path",
+        "forget",
     ] {
         assert!(
             debug_properties.contains_key(property),

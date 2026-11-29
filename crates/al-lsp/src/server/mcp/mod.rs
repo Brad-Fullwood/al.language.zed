@@ -788,6 +788,10 @@ fn tools() -> &'static [ToolDef] {
                             "type": "string",
                             "description": "For eval: AL watch expression evaluated in the paused frame."
                         },
+                        "forget": {
+                            "type": "boolean",
+                            "description": "For stop: send one StopDebugging, wait at most 2 seconds, and remove the session whatever Business Central answers."
+                        },
                         "frameId": {
                             "type": "integer",
                             "description": "For variables, globals, expand, or eval: BC stack-frame ID; defaults to 0."

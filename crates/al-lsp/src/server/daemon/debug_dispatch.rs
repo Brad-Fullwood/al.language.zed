@@ -1134,10 +1134,70 @@ fn stop_can_be_retried(error: &al_dap::dap::DapError) -> bool {
     )
 }
 
-async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value) -> Response {
+/// How long `debug stop --forget` and the daemon's shutdown wait for
+/// StopDebugging before they drop the session.
+const FORGET_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ends the debug session the daemon still holds when it shuts down, so
+/// Business Central does not keep it until its own timeout. Waits at most
+/// [`FORGET_STOP_TIMEOUT`] for the slot and the answer together, and only logs
+/// a failure.
+pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
+    let stop = async {
+        let Some(mut session) = workspace.debug_session.lock().await.take() else {
+            return;
+        };
+        if let Err(message) = guard_retained(&session.config) {
+            tracing::warn!(%message, "daemon: debug session dropped without a stop");
+            return;
+        }
+        if let Err(error) = session.stop().await {
+            tracing::warn!(%error, "daemon: StopDebugging failed during shutdown");
+        }
+    };
+    if tokio::time::timeout(FORGET_STOP_TIMEOUT, stop)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = FORGET_STOP_TIMEOUT.as_secs(),
+            "daemon: debug session stop timed out during shutdown"
+        );
+    }
+}
+
+async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
     use al_protocol::jsonrpc::error_codes;
 
+    let forget = params
+        .get("forget")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let mut guard = workspace.debug_session.lock().await;
+    if forget {
+        // A session on a tenant the guard now refuses is removed without a
+        // request to that tenant.
+        let status = match guard.take() {
+            None => "no active debug session",
+            Some(session) if guard_retained(&session.config).is_err() => "forgotten",
+            Some(mut session) => {
+                match tokio::time::timeout(FORGET_STOP_TIMEOUT, session.stop()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "debug stop --forget: StopDebugging failed");
+                    }
+                    Err(_) => tracing::warn!("debug stop --forget: StopDebugging timed out"),
+                }
+                "forgotten"
+            }
+        };
+        return Response {
+            id,
+            result: Some(serde_json::json!({"cmd": "stop", "status": status})),
+            error: None,
+            ..Default::default()
+        };
+    }
     if let Some(session) = guard.as_ref() {
         if let Err(message) = guard_retained(&session.config) {
             return Response::error(id, error_codes::INVALID_PARAMS, message);
@@ -1166,7 +1226,7 @@ async fn debug_stop(workspace: &Workspace, id: u64, _params: &serde_json::Value)
             Err(e) => {
                 let message = if stop_can_be_retried(&e) {
                     format!(
-                        "stop() failed: {e}. The session is kept, so `debug stop` can be run again."
+                        "stop() failed: {e}. The session is kept, so `debug stop` can be run again. `debug stop --forget` removes it without waiting for Business Central."
                     )
                 } else {
                     *guard = None;
@@ -2482,6 +2542,111 @@ mod review_a2_tests {
             "{message}"
         );
         assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// `debug stop --forget` removes a session Business Central refuses to
+    /// stop, and the refused plain stop names that option.
+    #[tokio::test]
+    async fn forget_removes_a_session_whose_stop_is_refused() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+
+        let refused = debug_stop(&ws, 1, &serde_json::json!({})).await;
+        let message = refused.error.expect("the plain stop failed").message;
+        assert!(message.contains("debug stop --forget"), "{message}");
+
+        let response = debug_stop(&ws, 2, &serde_json::json!({"forget": true})).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// `debug stop --forget` gives up on a hub that never answers after
+    /// [`FORGET_STOP_TIMEOUT`].
+    #[tokio::test]
+    async fn forget_gives_up_on_a_stop_that_never_answers() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": true})).await;
+        let waited = started.elapsed();
+        assert_eq!(response.result.unwrap()["status"], "forgotten");
+        assert!(ws.debug_session.lock().await.is_none());
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+    }
+
+    /// The daemon's shutdown sends StopDebugging for a session it still holds
+    /// and drops the session whatever Business Central answers.
+    #[tokio::test]
+    async fn shutdown_stops_and_drops_the_debug_session() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_refusing_with_config(
+            config,
+            "server busy",
+        ));
+        stop_debug_session_on_shutdown(&ws).await;
+        assert!(ws.debug_session.lock().await.is_none());
+    }
+
+    /// The shutdown stop waits at most [`FORGET_STOP_TIMEOUT`], for a hub that
+    /// never answers and for a slot another request holds.
+    #[tokio::test]
+    async fn shutdown_stop_gives_up_after_the_timeout() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = std::sync::Arc::new(Workspace::new());
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        *ws.debug_session.lock().await = Some(NativeDebugSession::test_silent_with_config(config));
+
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
+
+        let held = ws.debug_session.clone().lock_owned().await;
+        let started = std::time::Instant::now();
+        stop_debug_session_on_shutdown(&ws).await;
+        let waited = started.elapsed();
+        drop(held);
+        assert!(
+            waited >= FORGET_STOP_TIMEOUT && waited < std::time::Duration::from_secs(5),
+            "{waited:?}"
+        );
     }
 
     #[test]

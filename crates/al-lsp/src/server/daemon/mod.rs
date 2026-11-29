@@ -563,6 +563,7 @@ pub async fn run_daemon(
             );
         }
     }
+    debug_dispatch::stop_debug_session_on_shutdown(&workspace).await;
 
     Ok(())
 }

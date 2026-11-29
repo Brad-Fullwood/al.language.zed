@@ -101,7 +101,12 @@ pub enum DebugCommands {
         var: Option<String>,
     },
     /// Stop the debug session
-    Stop,
+    Stop {
+        /// Remove the session even when Business Central does not answer the
+        /// stop within 2 seconds or refuses it
+        #[arg(long)]
+        forget: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -638,6 +638,12 @@ impl NativeDebugSession {
             config,
         )
     }
+
+    /// Test-only: a session with `config` whose hub answers no call. Needs a
+    /// tokio runtime.
+    pub fn test_silent_with_config(config: BcDebugConfig) -> Self {
+        Self::from_parts(BcDebugSession::test_silent("test-connection"), config)
+    }
 }
 
 #[cfg(test)]
