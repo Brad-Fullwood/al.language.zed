@@ -107,6 +107,11 @@ codeunit 50103 "Names"
     procedure "Zahlung Prüfen 2.0-a_b"()
     begin
     end;
+
+    [Test]
+    procedure "ราคาที่ดี"()
+    begin
+    end;
 }
 "#;
 
@@ -173,6 +178,8 @@ fn each_test_procedure_gets_one_runnable_with_its_codeunit_and_method() {
         ("50102", "TestThenHandler"),
         ("50102", "HandlerThenTest"),
         ("50103", "\"Zahlung Prüfen 2.0-a_b\""),
+        // Thai vowel and tone signs are combining marks, not letters.
+        ("50103", "\"ราคาที่ดี\""),
     ]
     .into_iter()
     .map(|(c, m)| (c.to_string(), m.to_string()))

@@ -10,8 +10,9 @@
 ; AL attribute names are case insensitive, so the attribute match is too.
 ;
 ; The task passes both captures to a command. A name gets a button only when
-; it holds letters, digits, spaces, "_", "-" and ".", inside the double quotes
-; of a quoted name, so a name with shell syntax in it gets no button.
+; it holds letters with their combining marks, digits, spaces, "_", "-" and
+; ".", inside the double quotes of a quoted name, so a name with shell syntax
+; in it gets no button.
 
 (object_declaration
   kind: (kw_codeunit)
@@ -23,5 +24,5 @@
         (#match? @_attr "(?i)^test$"))
       name: (name [(identifier) (quoted_identifier)] @run @method)))
   (#match? @codeunit "^[0-9]+$")
-  (#match? @method "^(\"[\\p{L}0-9 _.-]+\"|[\\p{L}0-9_.-]+)$")
+  (#match? @method "^(\"[\\p{L}\\p{M}0-9 _.-]+\"|[\\p{L}\\p{M}0-9_.-]+)$")
   (#set! tag "al-test"))
