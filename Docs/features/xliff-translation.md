@@ -48,10 +48,21 @@ existing `.g.xlf`/language files stay compatible.
   the app.json `features` array) adds the units alc synthesizes for objects, actions and option fields
   without a caption. `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and
   `TranslationsWithNamespaces` are not honoured: locked text stays out, there is no `.lcg` file, and
-  the units have no namespace prefix. `xlf generate` orders the units by id, ignoring case, as the
-  `.g.xlf` inside the native `.app` build does. alc orders them by object type, object name and
-  declaration, so a file alc wrote lists the same units in another order. A target written with a
-  namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
+  the units have no namespace prefix. `xlf generate` orders the units by id, ignoring case, so a file
+  alc wrote lists the same units in another order (see **Unit order** below). A target written with
+  a namespace (`extends Foo.Bar`) is hashed as written and differs from alc.
+
+  **Unit order.** alc 18.1 writes two XLIFF files, checked on a synthetic project with
+  `TranslationFile` set:
+  - `Translations/<app>.g.xlf`, on disk and inside the `.app` with the same bytes. Units are ordered
+    by object type (Table, Codeunit, Page, Enum), then object name ignoring case, not object id.
+    Within an object come its own properties, then its labels by name ignoring case, then its fields,
+    controls or values in declaration order.
+  - `TextData/<app>.TextData.en-US.xliff`, inside the `.app` only. Units are sorted by id and the file
+    holds only table, field, page and control captions, without labels or enum value captions.
+
+  The native `.app` build writes the TextData file in the alc order. It writes no
+  `Translations/<app>.g.xlf` entry (see `Docs/current-limitations.md`).
 
   **Verified against alc 18.1.** `crates/al-analysis/tests/xliff_alc.rs` compares ids and
   `al-object-target` with the `.g.xlf` alc wrote for a synthetic project, for `TranslationFile` and

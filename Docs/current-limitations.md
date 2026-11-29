@@ -103,7 +103,12 @@ live in [ROADMAP.md](../ROADMAP.md).
 - Native XLIFF matches `alc` byte-for-byte on the current self-contained and
   Base Application fixtures, including object/field captions, named page,
   request-page, action, and page-extension change/control captions or ToolTips,
-  trans-unit IDs/order, object targets, notes, and metadata. Report-layout
+  trans-unit IDs/order, object targets, notes, and metadata (order described
+  under **Unit order** in `Docs/features/xliff-translation.md`).
+- The native `.app` holds the `TextData/<app>.TextData.en-US.xliff` entry but no
+  `Translations/<app>.g.xlf` entry, which alc adds when `TranslationFile` is set.
+  `xlf generate` writes the `.g.xlf` on disk, ordered by id where alc orders by
+  object type and object name. Report-layout
   captions are intentionally not extracted because current `alc` 17 omits them.
   Native packages deterministically carry declared app logos and report layouts.
   Undeclared loose files under `res/` are not package resources (`alc` 17 omitted

@@ -205,11 +205,11 @@ fn base_object_kind(kind: ObjectKind) -> Option<&'static str> {
 }
 
 /// The sort key of a trans-unit id, shared by the `.app` build and
-/// `xlf generate` so both write units in one order: the id with ASCII letters
-/// upper-cased, for a stable sort that ignores case. alc 18.1 orders its units
-/// by object type, then object name, then declaration (the `.g.xlf` files in
-/// `crates/al-analysis/tests/fixtures/xliff_alc`), which this key does not
-/// reproduce.
+/// `xlf generate`: the id with ASCII letters upper-cased, for a stable sort
+/// that ignores case. The `TextData` XLIFF in the `.app` follows this order,
+/// as alc's does. alc's `.g.xlf` orders by object type, then object name,
+/// then declaration, which this key does not reproduce for `xlf generate`
+/// (**Unit order** in `Docs/features/xliff-translation.md`).
 pub fn trans_unit_order_key(id: &str) -> String {
     id.to_ascii_uppercase()
 }
