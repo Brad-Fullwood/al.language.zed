@@ -114,7 +114,8 @@ pub fn object_line_shift(source: &str, objects: &[(usize, usize)], index: usize)
         .take(objects[0].0)
         .enumerate()
         .filter(|(_, text)| {
-            let text = text.trim_start();
+            // trim_start keeps a byte order mark, so strip it before the test.
+            let text = text.trim_start_matches('\u{feff}').trim_start();
             text.starts_with("using ") || text.starts_with("namespace ")
         })
         .map(|(row, _)| row + 1)
@@ -140,6 +141,31 @@ mod tests {
         assert_eq!(shift, 1 - 5);
         assert_eq!(8 + shift, 4);
         assert_eq!(object_line_shift(source, &objects[1..], 0), 0);
+    }
+
+    #[test]
+    fn byte_order_mark_before_the_namespace_line_is_a_header() {
+        let with_bom =
+            "\u{feff}namespace X;\n\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let without_bom =
+            "namespace X;\n\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let objects = [(2, 4), (6, 9)];
+        assert_eq!(
+            object_line_shift(with_bom, &objects, 1),
+            object_line_shift(without_bom, &objects, 1)
+        );
+        assert_eq!(object_line_shift(with_bom, &objects, 1), 1 - 5);
+    }
+
+    #[test]
+    fn crlf_lines_give_the_same_shift() {
+        let lf = "using System;\n\ntable 50200 T\n{\n}\n\ncodeunit 50100 C\n{\n    x;\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let objects = [(2, 4), (6, 9)];
+        assert_eq!(
+            object_line_shift(&crlf, &objects, 1),
+            object_line_shift(lf, &objects, 1)
+        );
     }
 
     #[test]
