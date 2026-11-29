@@ -149,12 +149,12 @@ install-files:
 	 fi; \
 	 if [ -z "$$bdir" ]; then \
 	   n=0; \
-	   for d in "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge; do \
+	   for d in "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge "$(TARGET_DIR)"/$(INSTALL_PROFILE)/build/al-semantic/*/out/bridge; do \
 	     if [ -d "$$d" ]; then n=$$((n + 1)); bdir="$$d"; fi; \
 	   done; \
 	   if [ "$$n" -gt 1 ]; then echo "ERROR: $$n semantic bridge builds under $(TARGET_DIR)/$(INSTALL_PROFILE)/build, and no al-lsp build messages in $(INSTALL_BUILD_MESSAGES) name one. Run 'make install-build' first. Nothing was installed."; exit 1; fi; \
 	 fi; \
-	 if [ -z "$$bdir" ]; then echo "ERROR: no semantic bridge under $(TARGET_DIR)/$(INSTALL_PROFILE)/build/al-semantic-*/out/bridge, run 'make install-build' first. Nothing was installed."; exit 1; fi; \
+	 if [ -z "$$bdir" ]; then echo "ERROR: no semantic bridge under $(TARGET_DIR)/$(INSTALL_PROFILE)/build (al-semantic-*/out/bridge or al-semantic/*/out/bridge), run 'make install-build' first. Nothing was installed."; exit 1; fi; \
 	 for dest in "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; do \
 	   stage="$$dest/.al-install.tmp"; \
 	   rm -rf "$$stage"; mkdir -p "$$stage"; \

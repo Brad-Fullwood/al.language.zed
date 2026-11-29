@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # A manual run on a branch runs the semantic-other-os legs before a merge to dev.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -370,7 +372,7 @@ jobs:
     # and the Windows runner's own target (x86_64). al-explorer is built by the
     # ci and windows-native jobs. The archive packaging steps stay in release.yml only.
     name: Semantic build (${{ matrix.os }} ${{ matrix.target || 'host' }})
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40 # the Windows release leg took 7.8 min. 40 matches windows-native, which builds less and took 12.0 min
     strategy:
@@ -431,7 +433,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           BUILD_DIR="target/${TARGET:+$TARGET/}release/build"
-          BRIDGE_SRC="$(find "$BUILD_DIR" -type d -path '*/al-semantic-*/out/bridge' | head -n1)"
+          # Cargo names the build script folder al-semantic-<hash> or,
+          # in its newer build folder layout, al-semantic/<hash>.
+          BRIDGE_SRC="$(find "$BUILD_DIR" -type d -path '*/al-semantic*/out/bridge' | head -n1)"
           if [ -z "$BRIDGE_SRC" ] || [ ! -f "$BRIDGE_SRC/AlBridge.dll" ]; then
             echo "::error::semantic bridge (AlBridge.dll) not found under $BUILD_DIR"
             exit 1
