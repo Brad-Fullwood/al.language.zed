@@ -561,6 +561,12 @@ fn typing_cost(after: &str) -> (PassWork, PassWork) {
     (typed - start, pass_work(&ws) - typed)
 }
 
+/// Each part of the pause read at most two files.
+fn assert_reads_at_most_two(case: &str, paused: PassWork) {
+    assert!(paused.call_sites <= 2, "{case}: call sites of {paused:?}");
+    assert!(paused.effects <= 2, "{case}: effects of {paused:?}");
+}
+
 /// A 60 character statement typed into a body, then a pause, reads the
 /// edited file and no other.
 #[test]
@@ -571,6 +577,7 @@ fn a_statement_typed_into_a_body_reads_only_the_edited_file() {
     );
     let (typing, paused) = typing_cost(&after);
     eprintln!("statement: while typing {typing:?}, after the pause {paused:?}");
+    assert_reads_at_most_two("statement", paused);
 }
 
 /// A local variable declaration typed into a `var` section, then a pause,
@@ -583,4 +590,5 @@ fn a_local_variable_typed_into_a_var_section_reads_only_the_edited_file() {
         .any(|state| !parses(state)));
     let (typing, paused) = typing_cost(&after);
     eprintln!("local variable: while typing {typing:?}, after the pause {paused:?}");
+    assert_reads_at_most_two("local variable", paused);
 }

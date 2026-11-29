@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod call_graph_reuse;
+mod call_rows;
 mod dependency_sources;
 mod doctor;
 mod project_pass_cache;
@@ -15,6 +16,7 @@ mod source_cache;
 mod test_results;
 mod virtual_documents;
 
+pub use call_rows::IndexedFile;
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };
@@ -1244,10 +1246,9 @@ impl Workspace {
             return Ok(());
         }
         let mut resolve = || {
-            al_insight::calls::resolve_all_workspace_call_edges(
-                &self.file_index,
-                &self.symbols,
-                &insight,
+            let rows = self.workspace_call_rows(&insight)?;
+            al_insight::calls::resolve_all_call_edges_from_rows(
+                rows.iter().flat_map(|file| file.iter()),
                 call_graph,
             )
         };

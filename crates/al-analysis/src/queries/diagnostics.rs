@@ -437,6 +437,14 @@ pub(super) struct NativePassCache {
     pub(super) facts: super::native_facts::FactsCache,
     /// The files each part of the project passes read.
     pub(super) work: super::pass_rows::WorkCounts,
+    /// The transaction effects of each workspace file. See
+    /// `compute_transaction_lints`.
+    pub(super) effects: std::sync::Mutex<
+        super::pass_rows::PerFile<
+            super::pass_rows::Same<al_insight::graph::InsightGraph>,
+            Vec<super::transaction_lint::ProcedureEffects<'static>>,
+        >,
+    >,
 }
 
 /// Run a workspace-wide pass once per stamp. Publishing diagnostics for N

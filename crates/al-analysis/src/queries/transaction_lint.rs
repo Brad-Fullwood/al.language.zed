@@ -74,7 +74,7 @@ pub fn transaction_lint_rules() -> &'static [WorkspaceLintRuleInfo] {
 /// The effects of one procedure. Those of a dependency summary borrow its
 /// path and effect sites, those read from a project tree own them.
 #[derive(Debug, Clone)]
-struct ProcedureEffects<'a> {
+pub(crate) struct ProcedureEffects<'a> {
     node: NodeId,
     file: Cow<'a, Path>,
     declaration_range: Range,
@@ -120,33 +120,74 @@ fn compute_transaction_lints(
         None => CallGraph::build_from_insight(&insight),
     };
     drop(cached_call_graph);
-    workspace.note_call_site_files(workspace.file_index.object_infos.len());
-    al_insight::calls::resolve_all_workspace_call_edges(
-        &workspace.file_index,
-        &workspace.symbols,
-        &insight,
+    // The call rows of the last build on this insight graph serve the
+    // files not edited since.
+    let rows = workspace.workspace_call_rows(&insight)?;
+    al_insight::calls::resolve_all_call_edges_from_rows(
+        rows.iter().flat_map(|file| file.iter()),
         &mut call_graph,
     )?;
+    drop(rows);
     // Replays the dependency summary edges of the last pass on the same
     // insight graph when the nodes they read are unchanged.
     workspace.resolve_all_summary_call_edges_reusing(&insight, &mut call_graph)?;
     let dependency_sources = workspace.get_or_build_dependency_source_index()?;
     let dependency_files = dependency_sources.files();
 
-    super::pass_rows::note(
-        workspace,
-        super::pass_rows::Work::Effects,
-        workspace.file_index.object_infos.len(),
-    );
-    let mut effects = collect_effects(&workspace.file_index, &insight, true)?;
-    effects.extend(collect_summary_effects(&dependency_files, &insight, false)?);
+    // A file's effects read its parse, its object entries and the insight
+    // graph (the callable node of each procedure, and whether a subscriber's
+    // event has one). The per file key holds the first two, the inputs key
+    // the insight graph.
+    let files = workspace.indexed_files()?;
+    let cache = super::diagnostics::native_pass_cache(workspace);
+    let rows = super::pass_rows::per_file(
+        &cache.effects,
+        super::pass_rows::Same(std::sync::Arc::clone(&insight)),
+        &files,
+        |file| {
+            super::pass_rows::note(workspace, super::pass_rows::Work::Effects, 1);
+            file_effects(file, &insight)
+        },
+    )?;
+    let summary_effects = collect_summary_effects(&dependency_files, &insight, false)?;
+    let effects: Vec<&ProcedureEffects<'_>> = rows
+        .iter()
+        .flat_map(|file| file.iter())
+        .chain(&summary_effects)
+        .collect();
     Ok(lint_effects(&effects, &call_graph))
+}
+
+/// The effects of each object of `file`, in declaration order, as
+/// [`collect_effects`] reads them.
+fn file_effects(
+    file: &al_workspace::IndexedFile,
+    insight: &InsightGraph,
+) -> Result<Vec<ProcedureEffects<'static>>, al_insight::calls::SourceGraphError> {
+    let (source, tree) = (file.entry.0.as_str(), &file.entry.1);
+    let mut effects = Vec::new();
+    for object in &file.objects {
+        let object_kind = al_insight::calls::declared_object_kind(&file.path, &object.kind)?;
+        al_insight::calls::declared_object_id(&file.path, object.id, object_kind)?;
+        let scope = al_insight::calls::object_node(tree, object);
+        for sites in al_insight::calls::node_effect_sites(scope, tree, source) {
+            effects.extend(procedure_effects(
+                Cow::Owned(file.path.clone()),
+                &object.name,
+                object_kind,
+                Cow::Owned(sites),
+                insight,
+                true,
+            ));
+        }
+    }
+    Ok(effects)
 }
 
 /// Both rules over the effects of every procedure and the resolved graph,
 /// sorted by file and position.
 fn lint_effects(
-    effects: &[ProcedureEffects<'_>],
+    effects: &[&ProcedureEffects<'_>],
     call_graph: &CallGraph,
 ) -> Vec<WorkspaceLintDiagnostic> {
     if effects.is_empty() {
@@ -155,7 +196,7 @@ fn lint_effects(
     // Several procedures can share a node, such as a table's field triggers,
     // so each node keeps every effect.
     let mut by_node: HashMap<NodeId, Vec<&ProcedureEffects<'_>>> = HashMap::new();
-    for effect in effects {
+    for &effect in effects {
         by_node.entry(effect.node).or_default().push(effect);
     }
 
@@ -176,7 +217,7 @@ fn lint_effects(
 }
 
 fn lint_commits(
-    effects: &[ProcedureEffects<'_>],
+    effects: &[&ProcedureEffects<'_>],
     by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
@@ -232,7 +273,7 @@ fn lint_commits(
 }
 
 fn lint_try_stacks(
-    effects: &[ProcedureEffects<'_>],
+    effects: &[&ProcedureEffects<'_>],
     by_node: &HashMap<NodeId, Vec<&ProcedureEffects<'_>>>,
     graph: &CallGraph,
     out: &mut Vec<WorkspaceLintDiagnostic>,
@@ -376,6 +417,7 @@ fn format_path(graph: &CallGraph, path: &[NodeId]) -> String {
         .join(" -> ")
 }
 
+#[cfg(test)]
 fn collect_effects(
     file_index: &al_source::file_index::FileIndex,
     insight: &InsightGraph,
@@ -776,7 +818,10 @@ codeunit 70001 "Dependency Writer"
             )
             .unwrap();
             let effects = collect_effects(&ws.file_index, &insight, true).unwrap();
-            format!("{:?}", lint_effects(&effects, &call_graph))
+            format!(
+                "{:?}",
+                lint_effects(&effects.iter().collect::<Vec<_>>(), &call_graph)
+            )
         };
         open_and_index(
             &ws,
@@ -1134,7 +1179,7 @@ codeunit 50100 "Local"
         .unwrap();
         let mut effects = collect_effects(&ws.file_index, &insight, true).unwrap();
         effects.extend(collect_effects(&trees, &insight, false).unwrap());
-        lint_effects(&effects, &call_graph)
+        lint_effects(&effects.iter().collect::<Vec<_>>(), &call_graph)
     }
 
     #[test]
@@ -1236,7 +1281,7 @@ codeunit 50100 "Local"
             effect(false, 2, "database write Rec.Modify()"),
         ];
 
-        let lines: Vec<u32> = lint_effects(&effects, &CallGraph::new())
+        let lines: Vec<u32> = lint_effects(&effects.iter().collect::<Vec<_>>(), &CallGraph::new())
             .iter()
             .filter(|diagnostic| diagnostic.code == DATABASE_WRITE_IN_TRY_STACK)
             .map(|diagnostic| diagnostic.range.start.line)

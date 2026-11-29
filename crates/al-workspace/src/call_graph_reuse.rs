@@ -6,8 +6,9 @@
 //! workspace and of the dependency summaries. An edit inside a procedure body
 //! changes none of the nodes or entries, only workspace call edges. After
 //! such an edit the build keeps the insight graph and the node table of the
-//! last full build, resolves the workspace edges again, and replays the
-//! recorded dependency summary edges.
+//! last full build, adds the workspace edges from the call rows of each file
+//! (read again only for the edited files, see `call_rows.rs`), and replays
+//! the recorded dependency summary edges.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,8 +54,10 @@ pub(crate) struct CallGraphReuse {
     edited: Mutex<EditedFiles>,
     reused_builds: AtomicU64,
     summary_replays: AtomicU64,
-    /// Files whose call sites a build read, across builds. For tests.
+    /// Files whose call sites a build or a pass read, across builds. For
+    /// tests.
     call_site_files: AtomicU64,
+    pub(crate) rows: Mutex<crate::call_rows::CallRowCache>,
 }
 
 impl Default for CallGraphReuse {
@@ -65,6 +68,7 @@ impl Default for CallGraphReuse {
             reused_builds: AtomicU64::new(0),
             summary_replays: AtomicU64::new(0),
             call_site_files: AtomicU64::new(0),
+            rows: Mutex::default(),
         }
     }
 }
@@ -162,11 +166,9 @@ impl Workspace {
         };
 
         let mut call_graph = CallGraph::with_node_table(&nodes, &insight);
-        self.note_call_site_files(self.file_index.object_infos.len());
-        al_insight::calls::populate_workspace_call_edges(
-            &self.file_index,
-            &self.symbols,
-            &insight,
+        let rows = self.workspace_call_rows(&insight).ok()?;
+        al_insight::calls::populate_call_edges_from_rows(
+            rows.iter().flat_map(|file| file.iter()),
             &mut call_graph,
         )
         .ok()?;
@@ -242,13 +244,12 @@ impl Workspace {
 
         let mut call_graph = CallGraph::build_from_insight(&insight);
         let nodes = call_graph.node_table();
-        self.note_call_site_files(self.file_index.object_infos.len());
-        al_insight::calls::populate_workspace_call_edges(
-            &self.file_index,
-            &self.symbols,
-            &insight,
+        let rows = self.workspace_call_rows(&insight)?;
+        al_insight::calls::populate_call_edges_from_rows(
+            rows.iter().flat_map(|file| file.iter()),
             &mut call_graph,
         )?;
+        drop(rows);
         al_insight::calls::link_interface_implementers(&self.symbols, &insight, &mut call_graph);
         let high_fanout = al_insight::calls::run_summary_pass_recorded(
             dependency_files,

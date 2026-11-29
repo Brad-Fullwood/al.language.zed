@@ -1,9 +1,106 @@
 //! Per file results of the project passes, kept between passes, and the
 //! counts of the per file work the passes do.
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use al_workspace::Workspace;
+use al_source::file_index::CachedObjectInfo;
+use al_workspace::{IndexedFile, Workspace};
+
+type ParseEntry = Arc<(String, tree_sitter::Tree)>;
+
+/// An `Arc` compared by pointer. Holding it keeps the pointer from being
+/// reused by a later value.
+#[derive(Debug)]
+pub(crate) struct Same<T>(pub(crate) Arc<T>);
+
+impl<T> PartialEq for Same<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// One result per file, each kept with the parse entry and object entries it
+/// was computed from, all for one value of the project wide inputs `K`.
+///
+/// A file's result is reused while the file index holds the same parse entry
+/// (by pointer) and object entries (by value) for it and the inputs equal
+/// `K`. Each user says what its results read and why `K` covers it.
+pub(crate) struct PerFile<K, V> {
+    inputs: Option<K>,
+    files: HashMap<PathBuf, Kept<V>>,
+}
+
+struct Kept<V> {
+    entry: ParseEntry,
+    objects: Vec<CachedObjectInfo>,
+    value: Arc<V>,
+}
+
+impl<K, V> Default for PerFile<K, V> {
+    fn default() -> Self {
+        Self {
+            inputs: None,
+            files: HashMap::new(),
+        }
+    }
+}
+
+/// The result of each of `files`, in order, for `inputs`: kept ones where
+/// `cell` holds one for the file's parse and object entries, `compute` for
+/// the others. `compute` runs without the lock, so a caller does not wait on
+/// another's computation, and a failed call stores nothing. Kept results of
+/// files not in `files` are dropped.
+pub(crate) fn per_file<K: PartialEq, V, E>(
+    cell: &Mutex<PerFile<K, V>>,
+    inputs: K,
+    files: &[IndexedFile],
+    mut compute: impl FnMut(&IndexedFile) -> Result<V, E>,
+) -> Result<Vec<Arc<V>>, E> {
+    let mut found: Vec<Option<Arc<V>>> = {
+        let mut kept = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.inputs.as_ref() != Some(&inputs) {
+            kept.files.clear();
+        }
+        files
+            .iter()
+            .map(|file| {
+                kept.files
+                    .get(&file.path)
+                    .filter(|kept| file.is(&kept.entry, &kept.objects))
+                    .map(|kept| Arc::clone(&kept.value))
+            })
+            .collect()
+    };
+    let mut computed = Vec::new();
+    for (file, slot) in files.iter().zip(found.iter_mut()) {
+        if slot.is_none() {
+            let value = Arc::new(compute(file)?);
+            *slot = Some(Arc::clone(&value));
+            computed.push((file, value));
+        }
+    }
+    let mut kept = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.inputs.as_ref() != Some(&inputs) {
+        kept.files.clear();
+        kept.inputs = Some(inputs);
+    }
+    for (file, value) in computed {
+        kept.files.insert(
+            file.path.clone(),
+            Kept {
+                entry: Arc::clone(&file.entry),
+                objects: file.objects.clone(),
+                value,
+            },
+        );
+    }
+    let present: HashSet<&PathBuf> = files.iter().map(|file| &file.path).collect();
+    kept.files.retain(|path, _| present.contains(path));
+    Ok(found.into_iter().flatten().collect())
+}
 
 /// Files each part of the project passes read, across passes. For tests.
 #[derive(Default)]
