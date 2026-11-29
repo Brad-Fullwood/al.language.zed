@@ -8713,6 +8713,41 @@ fn a_flowfield_filter_loop_evaluates_each_formula_once() {
     assert_eq!(evaluations, 50);
 }
 
+const NEG_ZERO_TESTS: &str = r#"codeunit 50198 "Neg Zero Tests"
+{
+    procedure Run(): Text
+    var
+        H: Record "Neg Head";
+        Dec: Decimal;
+    begin
+        H.Code := 'E';
+        H.Insert();
+        H.CalcFields(NegBalance, Balance, NegAvg, NegMin, NegMax);
+        Dec := 0;
+        Dec := -Dec;
+        exit(Format(H.NegBalance) + ' ' + Format(H.NegBalance = 0) + ' ' + Format(H.Balance) + ' '
+            + Format(H.NegAvg) + ' ' + Format(H.NegMin) + ' ' + Format(H.NegMax) + ' ' + Format(Dec));
+    end;
+}
+"#;
+
+/// checks-A5.md round 4, D6-1 to D6-5: a negated FlowField over no lines and a
+/// negated zero Decimal format as `0`.
+#[test]
+fn a_negated_zero_formats_as_zero_as_bc_does() {
+    let got = ok(run(
+        &[
+            ("/ws/NegHead.al", NEG_HEAD_TABLE),
+            ("/ws/NegLine.al", NEG_LINE_TABLE),
+            ("/ws/NegZeroTests.al", NEG_ZERO_TESTS),
+        ],
+        "Neg Zero Tests",
+        "Run",
+        vec![],
+    ));
+    assert_eq!(got, Value::Text("0 Yes 0 0 0 0 0".into()));
+}
+
 /// The probe tables of checks-A5.md round 3, C2: lines A 60, A 40, B 5 and
 /// heads A, B, C.
 const FLOW_HEAD_TABLE: &str = r#"table 50192 "Flow Head"
