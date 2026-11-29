@@ -78,6 +78,7 @@ fn build_state(
         debug_config: Arc::new(Mutex::new(None)),
         breakpoints: Arc::new(Mutex::new(HashMap::new())),
         pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+        known_breakpoints: Arc::default(),
         configured: Arc::new(Mutex::new(false)),
         client_base: Arc::default(),
         variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),

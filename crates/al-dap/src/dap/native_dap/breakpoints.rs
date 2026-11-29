@@ -64,8 +64,29 @@ where
         let session_arc = self.session.lock().await.clone();
 
         let result_bps = if let Some(s) = session_arc {
-            self.apply_breakpoints_to_session(&s, &source_path, &parsed)
-                .await
+            let mut results = self
+                .apply_breakpoints_to_session(&s, &source_path, &parsed)
+                .await;
+            // Every row gets an id, so a later session can report on it.
+            let ids: Vec<u64> = results
+                .iter_mut()
+                .map(|bp| {
+                    bp["id"].as_u64().unwrap_or_else(|| {
+                        let id = next_client_breakpoint_id();
+                        bp["id"] = serde_json::json!(id);
+                        id
+                    })
+                })
+                .collect();
+            self.remember_breakpoints(
+                &source_path,
+                PendingSource {
+                    requests: parsed,
+                    ids,
+                },
+            )
+            .await;
+            results
         } else {
             // DAP clients (Zed included) send `setBreakpoints` during the
             // configuration phase — right after `initialized`, well before
@@ -222,6 +243,14 @@ where
         result_bps
     }
 
+    /// Keep the request armed for a source, see `known_breakpoints`.
+    async fn remember_breakpoints(&self, source_path: &str, requests: PendingSource) {
+        self.known_breakpoints
+            .lock()
+            .await
+            .insert(source_path.to_string(), requests);
+    }
+
     /// Re-apply `setBreakpoints` requests that were queued while no debug
     /// session existed yet (see `handle_set_breakpoints`). Called once after
     /// `launch`/`attach` establishes a session: resolves each queued
@@ -244,6 +273,7 @@ where
                 .apply_breakpoints_to_session(session, &source_path, &queued)
                 .await;
             queued.keep_client_ids(&mut result_bps);
+            self.remember_breakpoints(&source_path, queued).await;
 
             for mut bp in result_bps {
                 bp["source"] = serde_json::json!({ "path": &source_path });
@@ -426,6 +456,7 @@ mod tests {
             debug_config: Arc::new(Mutex::new(None)),
             breakpoints: Arc::new(Mutex::new(HashMap::new())),
             pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+            known_breakpoints: Arc::default(),
             configured: Arc::new(Mutex::new(false)),
             client_base: Arc::default(),
             variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),

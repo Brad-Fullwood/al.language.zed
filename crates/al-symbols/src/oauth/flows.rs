@@ -32,6 +32,9 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// panics) and from pinning a daemon task open indefinitely.
 const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Largest Entra error body read into memory. A larger body comes back empty.
+const MAX_ENTRA_ERROR_BODY_BYTES: u64 = 64 * 1024;
+
 /// Clamp a polling interval into `[MIN_POLL_INTERVAL, MAX_POLL_INTERVAL]`.
 /// Applied to every interval the server can influence — the initial `interval`,
 /// `slow_down` bumps, and `Retry-After` — so the worst-case poll cadence is
@@ -436,7 +439,7 @@ pub(super) async fn device_code_flow(
             continue;
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_entra_error_body(resp).await;
         let err: TokenErrorResponse = match serde_json::from_str(&body) {
             Ok(e) => e,
             Err(_) => return parse_token_error(&body),
@@ -483,6 +486,17 @@ pub(super) async fn refresh_token_flow(
     handle_token_response(resp).await
 }
 
+/// Reads an Entra error body through `MAX_ENTRA_ERROR_BODY_BYTES`. A body over
+/// the cap, or one that fails to read, comes back empty. `read_error_body_capped`
+/// was not used: it cuts the text to 512 bytes, which breaks the JSON of a long
+/// AADSTS description.
+async fn read_entra_error_body(resp: reqwest::Response) -> String {
+    match al_bc::bc_client::read_body_capped(resp, MAX_ENTRA_ERROR_BODY_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
 /// Parse a token endpoint response: deserialize the body as a `TokenResponse`
 /// on success, otherwise surface the OAuth error from the body.
 pub(super) async fn handle_token_response(
@@ -491,7 +505,7 @@ pub(super) async fn handle_token_response(
     if resp.status().is_success() {
         Ok(resp.json().await?)
     } else {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_entra_error_body(resp).await;
         parse_token_error(&body)
     }
 }
@@ -516,7 +530,7 @@ async fn read_device_code_response(
         return Ok(resp.json().await?);
     }
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_entra_error_body(resp).await;
     match serde_json::from_str::<TokenErrorResponse>(&body) {
         Ok(e) => Err(OAuthError::Protocol {
             error: e.error,
@@ -756,6 +770,35 @@ mod tests {
             Err(OAuthError::Protocol { error, description }) => {
                 assert_eq!(error, "unauthorized_client");
                 assert!(description.contains("AADSTS700016"), "{description}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn entra_error_body_over_the_cap_is_not_buffered() {
+        // A 400 body past MAX_ENTRA_ERROR_BODY_BYTES is not read, so its 70 KiB
+        // description does not reach the error. Read whole, it would.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(format!(
+                r#"{{"error":"invalid_request","error_description":"{}"}}"#,
+                "a".repeat(70 * 1024)
+            )))
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .unwrap();
+        match read_device_code_response(resp).await {
+            Err(OAuthError::Protocol { description, .. }) => {
+                assert!(description.chars().count() <= 200, "{description}");
             }
             other => panic!("expected Protocol error, got {other:?}"),
         }

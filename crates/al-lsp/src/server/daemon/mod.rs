@@ -546,9 +546,19 @@ pub async fn run_daemon(
     // build / download in progress completes rather than being cut off
     // mid-write. If the grace period elapses, the tasks are dropped on
     // tokio runtime shutdown — same as before.
-    const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+    finish_shutdown(&workspace, &connection_limit, SHUTDOWN_GRACE).await;
+
+    Ok(())
+}
+
+/// How long the shutdown waits for open connections to finish.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// The steps after the accept loop ends: wait up to `grace` for the open
+/// connections, then stop the debug session the daemon still holds.
+async fn finish_shutdown(workspace: &Workspace, connection_limit: &Semaphore, grace: Duration) {
     let acquire_all = connection_limit.acquire_many(MAX_CONNECTIONS as u32);
-    match tokio::time::timeout(SHUTDOWN_GRACE, acquire_all).await {
+    match tokio::time::timeout(grace, acquire_all).await {
         Ok(Ok(_permits)) => {
             tracing::info!("daemon: all in-flight connections drained");
         }
@@ -558,14 +568,12 @@ pub async fn run_daemon(
         }
         Err(_) => {
             tracing::warn!(
-                grace_secs = SHUTDOWN_GRACE.as_secs(),
+                grace_secs = grace.as_secs(),
                 "daemon: graceful drain timed out, dropping in-flight tasks"
             );
         }
     }
-    debug_dispatch::stop_debug_session_on_shutdown(&workspace).await;
-
-    Ok(())
+    debug_dispatch::stop_debug_session_on_shutdown(workspace).await;
 }
 
 /// Evaluate trust, load the project and start the index warm-up. Runs behind

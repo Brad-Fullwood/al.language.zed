@@ -108,6 +108,9 @@ pub struct ResolvedSource {
     pub path: PathBuf,
     /// See [`ResolvedObject::line_shift`].
     pub line_shift: i64,
+    /// The header rows of the object's compilation unit, see
+    /// [`crate::dap::bc_debug::object_header_rows`]. 0 when `line_shift` is 0.
+    pub header_rows: usize,
 }
 
 const VARIABLE_HANDLE_BASE: i64 = 1 << 18;
@@ -240,6 +243,11 @@ pub(crate) struct NativeDapState<F, R, P, C, A> {
     /// (`apply_pending_breakpoints`), which also emits `breakpoint` events
     /// updating verification for the client's initially-unverified rows.
     pending_breakpoints: Arc<Mutex<PendingBreakpoints>>,
+    /// The last `setBreakpoints` request armed in the current session for
+    /// each source, with the id the client holds for each row. A new session
+    /// takes these over (`replace_session`), as BC drops the breakpoints of
+    /// a stopped session.
+    known_breakpoints: Arc<Mutex<PendingBreakpoints>>,
     /// True once `DebugAdapterConfigurationDone` has been accepted by BC for
     /// the current session. Current BC online rejects it until
     /// `OnAttachedToConnection` fires, so a rejected first attempt must be
@@ -321,6 +329,7 @@ where
         debug_config: Arc::new(Mutex::new(None)),
         breakpoints: Arc::new(Mutex::new(HashMap::new())),
         pending_breakpoints: Arc::new(Mutex::new(HashMap::new())),
+        known_breakpoints: Arc::default(),
         configured: Arc::new(Mutex::new(false)),
         client_base: Arc::default(),
         variable_handles: Arc::new(Mutex::new(VariableHandleStore::default())),

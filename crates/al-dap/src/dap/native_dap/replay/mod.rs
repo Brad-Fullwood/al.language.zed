@@ -94,6 +94,10 @@ pub(super) struct ReplaySession {
     engine: Engine,
     /// Where each object's source was written.
     files: HashMap<(ObjectType, i32), PathBuf>,
+    /// The line shift of objects shown in a workspace file that declares
+    /// several. BC records lines in the object's own unit, see
+    /// [`crate::dap::bc_debug::object_line_shift`].
+    shifts: HashMap<(ObjectType, i32), i64>,
     sources_dir: PathBuf,
     stop: Option<Landing>,
     ended: bool,
@@ -122,6 +126,7 @@ impl ReplaySession {
             archive,
             engine,
             files,
+            shifts: HashMap::new(),
             sources_dir,
             stop: None,
             ended: false,
@@ -135,6 +140,24 @@ impl ReplaySession {
             s.id_of(k);
         }
         s
+    }
+
+    /// Set the line shift of objects shown in workspace files.
+    pub(super) fn with_line_shifts(mut self, shifts: HashMap<(ObjectType, i32), i64>) -> Self {
+        self.shifts = shifts;
+        self
+    }
+
+    fn shift_of(&self, object_type: ObjectType, number: i32) -> i64 {
+        self.shifts
+            .get(&(object_type, number))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A recorded 0-based line of an object to the 1-based line of the file shown.
+    fn client_line(&self, line: u16, object_type: ObjectType, number: i32) -> i64 {
+        i64::from(line) + 1 - self.shift_of(object_type, number)
     }
 
     fn id_of(&mut self, key: LineKey) -> i64 {
@@ -156,7 +179,9 @@ impl ReplaySession {
         }))
     }
 
-    /// `al/updateSnappointsEvent`: the snappoint lines, 0-based as the host sends them.
+    /// `al/updateSnappointsEvent`: the snappoint lines, 0-based as the host
+    /// sends them, in the file shown for the object. Microsoft's service
+    /// takes the object's line offset off these too (`AdjustLineNumber`).
     pub(super) fn snappoints_event(&self, seq: &AtomicU64) -> Value {
         let items: Vec<Value> = self
             .engine
@@ -180,7 +205,7 @@ impl ReplaySession {
                         "sourceReference": 0,
                         "presentationHint": 0,
                     },
-                    "line": k.line,
+                    "line": self.client_line(k.line, t, k.number) - 1,
                     "column": 0,
                     "endLine": 0,
                     "endColumn": 0,
@@ -194,21 +219,28 @@ impl ReplaySession {
         )
     }
 
-    /// The object a client file belongs to: a snapshot source by its file
-    /// name, anything else through the workspace index.
-    fn object_of_path(&self, path: &str, line: i64, resolve: Resolver<'_>) -> Option<(i8, i32)> {
+    /// The recorded line a 1-based client line of a file stands for: a
+    /// snapshot source by its file name, anything else through the workspace
+    /// index, which also gives the object's line shift.
+    fn target_of(&self, path: &str, line: i64, resolve: Resolver<'_>) -> Option<LineKey> {
         let p = Path::new(path);
-        if p.starts_with(&self.sources_dir) {
+        let (object_type, number, shift) = if p.starts_with(&self.sources_dir) {
             let (t, n) = sources::object_of_file_name(&p.file_name()?.to_string_lossy())?;
-            return Some((t.as_i8(), n));
-        }
-        if let Some(r) = resolve(path, line) {
-            return Some((i8::try_from(r.object_type).ok()?, r.object_id));
-        }
-        // A frame file that the workspace index does not know, such as a
-        // dependency package's source.
-        let (t, n) = self.files.iter().find(|(_, f)| f.as_path() == p)?.0;
-        Some((t.as_i8(), *n))
+            (t.as_i8(), n, 0)
+        } else if let Some(r) = resolve(path, line) {
+            (i8::try_from(r.object_type).ok()?, r.object_id, r.line_shift)
+        } else {
+            // A frame file that the workspace index does not know, such as a
+            // dependency package's source.
+            let (t, n) = self.files.iter().find(|(_, f)| f.as_path() == p)?.0;
+            (t.as_i8(), *n, self.shift_of(*t, *n))
+        };
+        let line = u16::try_from(line.checked_sub(1)?.checked_add(shift)?).ok()?;
+        Some(LineKey {
+            object_type,
+            number,
+            line,
+        })
     }
 
     /// Apply a `setBreakpoints` request and build its response body.
@@ -218,16 +250,13 @@ impl ReplaySession {
         lines: &[i64],
         resolve: Resolver<'_>,
     ) -> Value {
-        let object = lines
-            .first()
-            .and_then(|l| self.object_of_path(path, *l, resolve));
-        let results = match object {
-            Some((t, n)) => self.engine.set_user_breakpoints(path, t, n, lines),
-            None => {
-                self.engine.set_user_breakpoints(path, 0, 0, &[]);
-                Vec::new()
-            }
-        };
+        // Each line is resolved on its own: a file can declare several
+        // objects, and each object counts lines in its own unit.
+        let targets: Vec<Option<LineKey>> = lines
+            .iter()
+            .map(|l| self.target_of(path, *l, resolve))
+            .collect();
+        let results = self.engine.set_user_breakpoints(path, &targets);
         let mut out = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let (verified, id) = match results.get(i) {
@@ -415,9 +444,9 @@ impl ReplaySession {
             let mut frame = json!({
                 "id": i,
                 "name": name,
-                "line": u32::from(span.from.line) + 1,
+                "line": self.client_line(span.from.line, id.object_type, id.number),
                 "column": u32::from(span.from.column) + 1,
-                "endLine": u32::from(span.to.line) + 1,
+                "endLine": self.client_line(span.to.line, id.object_type, id.number),
                 "endColumn": u32::from(span.to.column) + 1,
             });
             if let Some(src) = self.source_json(id.object_type, id.number, object_name) {
@@ -428,12 +457,13 @@ impl ReplaySession {
         if frames.is_empty() {
             // A context without recorded frames: show the context itself.
             let span = lc.statement_span;
+            let (t, n) = (ctx.id.object_type, ctx.id.number);
             let mut frame = json!({
                 "id": 0,
                 "name": ctx.method_name,
-                "line": u32::from(span.from.line) + 1,
+                "line": self.client_line(span.from.line, t, n),
                 "column": u32::from(span.from.column) + 1,
-                "endLine": u32::from(span.to.line) + 1,
+                "endLine": self.client_line(span.to.line, t, n),
                 "endColumn": u32::from(span.to.column) + 1,
             });
             if let Some(src) = self.source_json(ctx.id.object_type, ctx.id.number, "") {
@@ -683,12 +713,13 @@ where
         let chosen = frame_sources::choose(
             &archive,
             &extracted,
-            &|t, n| (self.resolve_path)(t, n).map(|source| source.path),
+            &|t, n| (self.resolve_path)(t, n),
             &*self.package_source,
             &|p| std::fs::read_to_string(p).ok(),
         );
         notices.extend(chosen.notices);
-        let mut session = ReplaySession::new(archive, chosen.files, dir);
+        let mut session =
+            ReplaySession::new(archive, chosen.files, dir).with_line_shifts(chosen.shifts);
         // Breakpoints sent before the launch wait in the shared pending map.
         let pending = std::mem::take(&mut *self.pending_breakpoints.lock().await);
         for (path, requests) in pending {

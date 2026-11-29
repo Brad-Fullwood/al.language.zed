@@ -516,15 +516,19 @@ fn build_base_url(config: &BcServerConfig) -> Result<String, String> {
     match config.environment_type {
         EnvironmentType::OnPrem => Ok({
             let server = config.server.as_deref().unwrap_or("localhost");
-            let instance = config.server_instance.as_deref().unwrap_or("BC");
+            let instance =
+                crate::launch::instance_segment(config.server_instance.as_deref().unwrap_or("BC"));
 
             // Same http(s)-or-bare-host allowlist the symbol-download path
             // (`launch.rs::dev_packages_url`) enforces on this same field —
             // refuse to build a request URL from a `file://`/`gopher://`/etc.
             // server value instead of silently embedding it.
-            match crate::launch::onprem_origin(server, config.port, DEFAULT_ONPREM_DEV_PORT) {
-                Some(origin) => format!("{origin}/{instance}"),
-                None => REJECTED_SERVER_BASE_URL.to_string(),
+            match (
+                crate::launch::onprem_origin(server, config.port, DEFAULT_ONPREM_DEV_PORT),
+                instance,
+            ) {
+                (Some(origin), Some(instance)) => format!("{origin}/{instance}"),
+                _ => REJECTED_SERVER_BASE_URL.to_string(),
             }
         }),
         EnvironmentType::Sandbox | EnvironmentType::Production => config.cloud_base_url(),

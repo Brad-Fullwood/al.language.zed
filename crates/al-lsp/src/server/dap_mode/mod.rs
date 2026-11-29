@@ -701,39 +701,65 @@ pub fn native_dap_object_source(
             al_dap::dap::native_dap::kind_to_object_type(&info.kind) == object_type
                 && info.id == Some(i64::from(object_id))
         })?;
-    let line_shift = debugger_line_shift(file_index, &path, &info);
-    Some(al_dap::dap::native_dap::ResolvedSource { path, line_shift })
+    let (line_shift, header_rows) = debugger_unit(file_index, &path, &info);
+    Some(al_dap::dap::native_dap::ResolvedSource {
+        path,
+        line_shift,
+        header_rows,
+    })
 }
 
 /// BC's line for a file line differs by this much for `info`, an object of
-/// `path`: see [`al_dap::dap::bc_debug::object_line_shift`]. The file is read
-/// from disk, which is the text BC compiled. An unreadable file or a file
-/// with one object has shift 0.
+/// `path`: see [`al_dap::dap::bc_debug::object_line_shift`]. The text is the
+/// one the index holds, so the object rows and the header lines come from the
+/// same text. The disk is read only for a file the index does not hold. An
+/// unreadable file or a file with one object has shift 0.
 pub fn debugger_line_shift(
     file_index: &al_source::file_index::FileIndex,
     path: &Path,
     info: &al_source::file_index::CachedObjectInfo,
 ) -> i64 {
+    debugger_unit(file_index, path, info).0
+}
+
+/// The line shift of [`debugger_line_shift`] and the header rows of the
+/// object's compilation unit, see [`al_dap::dap::bc_debug::object_header_rows`].
+fn debugger_unit(
+    file_index: &al_source::file_index::FileIndex,
+    path: &Path,
+    info: &al_source::file_index::CachedObjectInfo,
+) -> (i64, usize) {
     let infos = file_index.object_infos_in(path);
     if infos.len() < 2 {
-        return 0;
+        return (0, 0);
     }
     let Some(index) = infos
         .iter()
         .position(|candidate| candidate.range.start_byte == info.range.start_byte)
     else {
-        return 0;
+        return (0, 0);
     };
-    let source = std::fs::read_to_string(path).unwrap_or_default();
-    shift_for(&source, &infos, index)
+    let source = file_index
+        .get_content(path)
+        .or_else(|| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let rows = object_rows(&infos);
+    (
+        al_dap::dap::bc_debug::object_line_shift(&source, &rows, index),
+        al_dap::dap::bc_debug::object_header_rows(&source, &rows, index),
+    )
 }
 
-fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
-    let rows: Vec<(usize, usize)> = infos
+fn object_rows(infos: &[al_source::file_index::CachedObjectInfo]) -> Vec<(usize, usize)> {
+    infos
         .iter()
         .map(|info| (info.range.start_point.row, info.range.end_point.row))
-        .collect();
-    al_dap::dap::bc_debug::object_line_shift(source, &rows, index)
+        .collect()
+}
+
+#[cfg(test)]
+fn shift_for(source: &str, infos: &[al_source::file_index::CachedObjectInfo], index: usize) -> i64 {
+    al_dap::dap::bc_debug::object_line_shift(source, &object_rows(infos), index)
 }
 
 /// The object a breakpoint on 1-based `line` of `path` belongs to.
@@ -855,6 +881,29 @@ mod tests {
         assert_eq!(shift_for(source, &infos, 0), 0);
         // File row 8 is row 4 of the codeunit's own unit.
         assert_eq!(8 + shift_for(source, &infos, 1), 4);
+    }
+
+    #[test]
+    fn line_shift_uses_the_text_the_index_holds() {
+        // The index parsed a file with a `namespace` line. The disk copy was
+        // saved later without it, so its row 0 is the first codeunit.
+        let indexed_text =
+            "namespace X;\ncodeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n";
+        let disk_text = "codeunit 50100 A\n{\n}\n\ncodeunit 50101 B\n{\n    x;\n}\n\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Two.al");
+        std::fs::write(&path, disk_text).unwrap();
+        let file_index = al_source::file_index::FileIndex::new();
+        file_index.add_file(path.clone(), indexed_text.to_string());
+        let info = file_index.object_infos_in(&path)[1].clone();
+        let from_index =
+            al_dap::dap::bc_debug::object_line_shift(indexed_text, &[(1, 3), (5, 8)], 1);
+        assert_eq!(from_index, 1 - 4);
+        assert_ne!(
+            from_index,
+            al_dap::dap::bc_debug::object_line_shift(disk_text, &[(1, 3), (5, 8)], 1)
+        );
+        assert_eq!(debugger_line_shift(&file_index, &path, &info), from_index);
     }
 
     #[test]

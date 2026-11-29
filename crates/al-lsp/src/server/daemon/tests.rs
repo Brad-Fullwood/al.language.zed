@@ -2735,3 +2735,34 @@ mod review_a2_dispatch {
         );
     }
 }
+
+/// The shutdown after the accept loop stops the debug session once, also
+/// on a customer tenant whose launch configuration has no purpose, and
+/// with no tenant typed, as no request is running.
+#[tokio::test]
+async fn shutdown_sends_one_stop_for_a_customer_tenant_session() {
+    use al_dap::dap::bc_debug::BcDebugConfig;
+    use al_dap::native_debug::NativeDebugSession;
+    al_bc::tenant_guard::install_test_registry();
+    let workspace = Workspace::new();
+    let config = BcDebugConfig {
+        environment_type: "Sandbox".into(),
+        environment_name: Some("SANDBOX".into()),
+        tenant: al_bc::tenant_guard::TEST_CUSTOMER_TENANT.into(),
+        tenant_purpose: None,
+        ..BcDebugConfig::default()
+    };
+    let (session, sent) = NativeDebugSession::test_refusing_recorded_with_config(config, "busy");
+    *workspace.debug_session.lock().await = Some(session);
+    let connections = Semaphore::new(MAX_CONNECTIONS);
+
+    finish_shutdown(&workspace, &connections, SHUTDOWN_GRACE).await;
+
+    assert!(workspace.debug_session.lock().await.is_none());
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|t| *t == "StopDebugging").count(),
+        1,
+        "{sent:?}"
+    );
+}

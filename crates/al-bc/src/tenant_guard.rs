@@ -267,6 +267,11 @@ pub const TEST_DEMO_TENANT: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
 #[cfg(any(test, feature = "test-support"))]
 pub const TEST_UNSIGNED_TENANT: &str = "0d1f5c7e-3b2a-4c6d-9e8f-1a2b3c4d5e6f";
 
+/// A made up customer tenant in the test registry, for tests of the purpose
+/// rule. No machine has a sign-in for it.
+#[cfg(any(test, feature = "test-support"))]
+pub const TEST_CUSTOMER_TENANT: &str = "7c2e9a41-5b3d-4f6e-8a1c-2d3e4f5a6b7c";
+
 /// Write a throwaway registry with the CDX demo tenant, point the guard at it
 /// and return the CDX GUID. Safe to call from every test, it runs once.
 #[cfg(any(test, feature = "test-support"))]
@@ -277,7 +282,7 @@ pub fn install_test_registry() -> &'static str {
             std::env::temp_dir().join(format!("al-bc-test-tenants-{}.json", std::process::id()));
         let body =
             format!(
-            r#"{{"tenants":{{"{TEST_DEMO_TENANT}":{{"name":"CDX","kind":"demo"}},"{TEST_UNSIGNED_TENANT}":{{"name":"Unsigned","kind":"demo"}}}}}}"#
+            r#"{{"tenants":{{"{TEST_DEMO_TENANT}":{{"name":"CDX","kind":"demo"}},"{TEST_UNSIGNED_TENANT}":{{"name":"Unsigned","kind":"demo"}},"{TEST_CUSTOMER_TENANT}":{{"name":"Test customer","kind":"customer"}}}}}}"#
         );
         std::fs::write(&path, body).expect("write the test registry");
         path
@@ -329,6 +334,48 @@ pub fn guard_cloud_connection(
             &registry,
         )?,
         Err(_) => require_from_config(config_tenant, config_purpose, &registry)?,
+    };
+    announce_once(&info);
+    Ok(info)
+}
+
+/// The purpose typed with the current CLI or MCP request, inside
+/// [`scope_declaration`]. `None` outside a scope or when none was typed.
+#[must_use]
+pub fn declared_purpose() -> Option<String> {
+    DECLARED
+        .try_with(|declared| declared.purpose.clone())
+        .ok()
+        .flatten()
+        .map(|purpose| purpose.trim().to_string())
+        .filter(|purpose| !purpose.is_empty())
+}
+
+/// The guard for a request that reaches a session started earlier. The tenant
+/// is checked as [`guard_cloud_connection`] checks it, so a CLI or MCP request
+/// must still type the session's tenant. For a customer tenant the purpose
+/// typed with this request counts when given, else `kept_purpose`, the
+/// purpose that passed the guard when the session started.
+pub fn guard_kept_connection(
+    config_tenant: Option<&str>,
+    kept_purpose: Option<&str>,
+) -> Result<TenantInfo, TenantRefused> {
+    let registry = current_registry()?;
+    let info = match DECLARED.try_with(Clone::clone) {
+        Ok(declared) => {
+            let typed = declared
+                .purpose
+                .as_deref()
+                .map(str::trim)
+                .filter(|purpose| !purpose.is_empty());
+            require(
+                declared.tenant.as_deref(),
+                typed.or(kept_purpose),
+                config_tenant,
+                &registry,
+            )?
+        }
+        Err(_) => require_from_config(config_tenant, kept_purpose, &registry)?,
     };
     announce_once(&info);
     Ok(info)

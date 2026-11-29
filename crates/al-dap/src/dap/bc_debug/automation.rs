@@ -84,12 +84,13 @@ async fn get_json(
             body,
         });
     }
-    let bytes = al_bc::bc_client::read_binary_body_capped(response)
-        .await
-        .map_err(|e| AutomationError::BadResponse {
-            what,
-            message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
-        })?;
+    let bytes =
+        al_bc::bc_client::read_body_capped(response, al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES)
+            .await
+            .map_err(|e| AutomationError::BadResponse {
+                what,
+                message: al_bc::bc_client::sanitize_error_body(&e.to_string()),
+            })?;
     serde_json::from_slice(&bytes).map_err(|e| AutomationError::BadResponse {
         what,
         message: e.to_string(),
@@ -108,7 +109,15 @@ fn first_string(value: &Value, key: &str) -> Option<String> {
 
 async fn first_company_id(http: &reqwest::Client, base: &str, token: &str) -> Result<String> {
     let companies = get_json(http, &format!("{base}/companies"), token, "companies").await?;
-    first_string(&companies, "id").ok_or(AutomationError::NoCompany)
+    let id = first_string(&companies, "id").ok_or(AutomationError::NoCompany)?;
+    // The id goes into the path as `companies({id})`, so only a GUID is used.
+    if !al_bc::bc_client::is_guid(&id) {
+        return Err(AutomationError::BadResponse {
+            what: "companies",
+            message: "the company id is not a GUID".to_string(),
+        });
+    }
+    Ok(id)
 }
 
 /// Same as the config based calls but against an explicit API base, for a proxy or a test server.
@@ -336,6 +345,46 @@ mod tests {
         assert!(base_application_version(&http, &config, TOKEN)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_company_id_that_is_not_a_guid_is_not_put_in_the_path() {
+        for id in ["../users", "x?$filter=1", "x#y", "a/b", ".."] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/companies"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "value": [{ "id": id }] })),
+                )
+                .mount(&server)
+                .await;
+            let err = base_app_version_at(&reqwest::Client::new(), &server.uri(), TOKEN)
+                .await
+                .expect_err("a company id that is not a GUID must fail");
+            assert!(err.to_string().contains("not a GUID"), "{id}: {err}");
+            let requests = server.received_requests().await.unwrap_or_default();
+            assert_eq!(
+                requests.len(),
+                1,
+                "{id}: only the companies request is sent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_answer_over_the_cap_is_refused() {
+        let server = MockServer::start().await;
+        let oversized = vec![b' '; al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES as usize + 1];
+        Mock::given(method("GET"))
+            .and(path("/companies"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .mount(&server)
+            .await;
+        let err = base_app_version_at(&reqwest::Client::new(), &server.uri(), TOKEN)
+            .await
+            .expect_err("a body over the cap must fail");
+        assert!(err.to_string().contains("byte limit"), "{err}");
     }
 
     #[test]

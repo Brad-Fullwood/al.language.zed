@@ -163,6 +163,7 @@ mod tests {
         ResolvedSource {
             path: PathBuf::from(path),
             line_shift,
+            header_rows: 0,
         }
     }
 

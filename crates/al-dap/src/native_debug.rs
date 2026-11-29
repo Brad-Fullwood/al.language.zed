@@ -649,6 +649,16 @@ impl NativeDebugSession {
         )
     }
 
+    /// Test-only: [`Self::test_refusing_with_config`] that also returns the
+    /// targets of the calls the hub received, in order.
+    pub fn test_refusing_recorded_with_config(
+        config: BcDebugConfig,
+        error: &str,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (session, targets) = BcDebugSession::test_refusing_recorded("test-connection", error);
+        (Self::from_parts(session, config), targets)
+    }
+
     /// Test-only: a session with `config` whose hub answers no call. Needs a
     /// tokio runtime.
     pub fn test_silent_with_config(config: BcDebugConfig) -> Self {
