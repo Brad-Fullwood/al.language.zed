@@ -83,10 +83,6 @@ differ	date2dmy.bad	the error text differs from the server
 differ	date2dmy.zero	the error text differs from the server
 differ	date2dwy.year	the result differs from the server
 differ	dmy2date.bad	the error text differs from the server
-differ	calcdate.d	the server raises an error and the local runtime does not
-differ	calcdate.big	the server raises an error and the local runtime does not
-differ	calcdate.undefined	the error text differs from the server
-differ	calcdate.empty	the local runtime raises an error and the server does not
 differ	calcdate.datformula	the local runtime does not support this
 differ	time.minus	the result differs from the server
 differ	format.int.default	the result differs from the server

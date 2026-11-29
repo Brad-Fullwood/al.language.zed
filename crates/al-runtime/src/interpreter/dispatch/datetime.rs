@@ -233,8 +233,16 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
         [Value::Text(f) | Value::Code(f), Value::Date(d)] => (f.as_str(), *d),
         _ => return eval_error("CalcDate expects (Text[, Date])"),
     };
+    let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
+    // Server rows calcdate.undefined and calcdate.empty (builtins_server.txt).
     if date == 0 {
-        return eval_error("CalcDate is undefined for 0D");
+        return eval_error(format!(
+            "You cannot base a date calculation on an undefined date.\r\n\r\nDate: 0D\r\nFormula: \
+             {shown}."
+        ));
+    }
+    if formula.trim().is_empty() {
+        return Eval::Normal(Value::Date(date));
     }
     match calc_date(formula, date) {
         Ok(result) => Eval::Normal(Value::Date(result)),
@@ -253,6 +261,10 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
         DateFormulaError::NoNumber => eval_error(format!(
             "The date formula '{shown}' should include a number."
         )),
+        DateFormulaError::TooLarge => eval_error(format!(
+            "The date formula '{shown}' contains a number that is too large.\r\n\r\nThe number \
+             must be in the range 0 - 9999."
+        )),
         DateFormulaError::NoUnit => eval_error(format!(
             "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
              D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
@@ -266,8 +278,11 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
 
 enum DateFormulaError {
     Invalid(String),
-    /// A `C` with a letter that is no unit (`CX`).
+    /// A `C` with a letter that is no unit (`CX`), or a unit with neither
+    /// a number nor `C` (`D`, server row calcdate.d).
     NoNumber,
+    /// A number above 9999 (server row calcdate.big).
+    TooLarge,
     /// A number with a letter that is no unit (`1X`).
     NoUnit,
     Unsupported(&'static str),
@@ -320,14 +335,14 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         while index < chars.len() && chars[index].is_ascii_digit() {
             index += 1;
         }
+        let missing_number = start == index && !current;
         let count: i64 = if start == index {
             1
         } else {
-            chars[start..index]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0)
+            match chars[start..index].iter().collect::<String>().parse() {
+                Ok(count) if count <= 9999 => count,
+                _ => return Err(DateFormulaError::TooLarge),
+            }
         };
         let Some(&unit) = chars.get(index) else {
             return Err(DateFormulaError::Invalid(format!(
@@ -340,6 +355,9 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         }
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
+        }
+        if missing_number {
+            return Err(DateFormulaError::NoNumber);
         }
         let (year, month, _) = ymd_from_al_days(date);
         date = if current {
