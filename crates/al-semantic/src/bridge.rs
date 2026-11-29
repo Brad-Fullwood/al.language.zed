@@ -404,9 +404,9 @@ fn validate_error_codes(codes: &[ErrorCodeInfo]) -> Result<(), SemanticError> {
 /// once and stays alive for the lifetime of the bridge. All calls go through
 /// function pointers — no subprocess, no JSON-RPC, no stdio.
 ///
-/// Thread-safe: can be shared across tokio tasks via `Arc`. Concurrent bridge
-/// calls are serialized by a `std::sync::Mutex` around the host — the CLR
-/// response buffer is shared, so only one call may be in flight at a time.
+/// Thread-safe: can be shared across tokio tasks via `Arc`. A `std::sync::Mutex`
+/// around the host lets one call run at a time, because the CLR response
+/// buffer is shared.
 pub struct SemanticBridge {
     host: Arc<std::sync::Mutex<Box<dyn BridgeHost>>>,
     state: Arc<CallState>,
