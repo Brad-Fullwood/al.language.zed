@@ -397,11 +397,18 @@ fn run_codeunit_interp(
         };
         let (result, test_coverage) = match run_watched(timeout_dur + DEADLINE_GRACE, body)? {
             Watched::Finished(outcome) => outcome,
-            Watched::Panicked => {
-                return Err(TestRunnerError::WorkerFailed(format!(
-                    "the interpreter thread panicked running '{codeunit_name}.{proc_name}'"
-                )))
-            }
+            // A panic fails this test and the run goes on with the next one,
+            // so the results of the tests before it are kept.
+            Watched::Panicked(panic) => (
+                Eval::Error(al_runtime::interpreter::value::ErrorInfo {
+                    message: format!(
+                        "the interpreter panicked running '{codeunit_name}.{proc_name}': {panic}"
+                    ),
+                    error_type: None,
+                    source: None,
+                }),
+                None,
+            ),
             Watched::Overran => (
                 Eval::Error(al_runtime::interpreter::value::ErrorInfo {
                     message: format!(
@@ -480,7 +487,8 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(5);
 /// How the thread that ran one test's AL body ended.
 enum Watched<T> {
     Finished(T),
-    Panicked,
+    /// The body panicked, with the panic message.
+    Panicked(String),
     /// Still running when [`run_watched`] stopped waiting.
     Overran,
 }
@@ -521,8 +529,11 @@ fn run_watched<T: Send + 'static>(
         }
         // The body panicked, which dropped the sender without a value.
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = thread.join();
-            Ok(Watched::Panicked)
+            let message = match thread.join() {
+                Err(payload) => panic_message(payload.as_ref()),
+                Ok(()) => "the thread ended without a result".to_string(),
+            };
+            Ok(Watched::Panicked(message))
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::Relaxed);
@@ -530,6 +541,23 @@ fn run_watched<T: Send + 'static>(
         }
     }
 }
+
+/// The text of a panic payload: the `&str` or `String` that `panic!` was
+/// given, or a fixed text for any other payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a panic without a message".to_string()
+    }
+}
+
+/// A test procedure of this name panics in the runner, so a unit test can
+/// check what a panic does to the run.
+#[cfg(test)]
+const PANICKING_TEST_PROCEDURE: &str = "RunnerHookPanics";
 
 /// What stops one test's AL body: its deadline, and the cancel flag
 /// [`run_watched`] raises when it stops waiting.
@@ -551,6 +579,10 @@ fn run_procedure_interp(
     dispatch_mode: DispatchMode,
     collect_coverage: bool,
 ) -> (Eval, Option<Coverage>) {
+    #[cfg(test)]
+    if proc_name == PANICKING_TEST_PROCEDURE {
+        panic!("the runner test hook panicked");
+    }
     let cu = match cu {
         Some(c) => c,
         None => {
@@ -1566,7 +1598,73 @@ mod tests {
         assert!(matches!(watched, Watched::Finished(7)));
         let watched = run_watched(Duration::from_secs(60), |_| -> u8 { panic!("body panics") })
             .expect("start the thread");
-        assert!(matches!(watched, Watched::Panicked));
+        assert!(matches!(&watched, Watched::Panicked(message) if message == "body panics"));
+    }
+
+    /// Three tests where the second panics in the runner. The run reports all
+    /// three: the first and third pass, and the second fails with the panic
+    /// message.
+    #[tokio::test]
+    async fn a_panicking_test_fails_and_the_run_continues() {
+        let source = r#"codeunit 50112 "Panic Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure First()
+    begin
+    end;
+
+    [Test]
+    procedure RunnerHookPanics()
+    begin
+    end;
+
+    [Test]
+    procedure Third()
+    begin
+    end;
+}"#;
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/PanicTests.Codeunit.al"),
+            source.to_string(),
+        );
+        let events = collect_events(
+            &InterpMode::new(Arc::new(workspace)),
+            vec![TestId {
+                codeunit_id: 50112,
+                codeunit_name: "Panic Tests".to_string(),
+                method_name: None,
+            }],
+            RunOptions::default(),
+        )
+        .await;
+        let results: Vec<(String, TestStatus, Option<String>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                TestEvent::CaseResult { id, result } => Some((
+                    id.method_name.clone().unwrap_or_default(),
+                    result.status.clone(),
+                    result.error.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 3, "{events:?}");
+        assert_eq!(results[0].0, "First");
+        assert_eq!(results[0].1, TestStatus::Pass);
+        assert_eq!(results[1].0, PANICKING_TEST_PROCEDURE);
+        assert_eq!(results[1].1, TestStatus::Fail);
+        assert_eq!(
+            results[1].2.as_deref(),
+            Some(
+                "the interpreter panicked running 'Panic Tests.RunnerHookPanics': \
+                 the runner test hook panicked"
+            )
+        );
+        assert_eq!(results[2].0, "Third");
+        assert_eq!(results[2].1, TestStatus::Pass);
     }
 
     /// `B.Contains(N)` with `A.Add(B); B.Add(A); N.Add(E)` compares a copy of
