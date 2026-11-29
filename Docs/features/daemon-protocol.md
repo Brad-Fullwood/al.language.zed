@@ -124,8 +124,8 @@ path uses LSP handlers directly and does not go through the daemon. See
 - **Files changed on disk:** `format`, `fix`, `fix.applicationArea`, `fix.tooltips`,
   `fix.dataClassification` and `sortMembers` compare the file on disk with the text they read
   before they write. When the file changed, they write nothing and answer an error that names the
-  file and says to run the command again. The client sends the same request again, and it then
-  works on the new text.
+  file and says to run the command again. The command fails with that error, and the user or
+  agent runs it again, which reads the new text.
 
 ## Dispatch
 
@@ -153,7 +153,8 @@ The complete method list is in the [daemon method reference](../reference/daemon
 Limits: duplicate-detection `minTokens`/`minSimilarity` are clamped, graph export is capped at 50k
 nodes+edges, and trace depth is bounded. JSON-RPC `null` results are serialized explicitly.
 Workspace-scale walks (`deadCode`, `trace`, `traceChain`, `entrypoints`, `graphExport`,
-`insightStats`, `impact`, `tableImpact`, `suggestEvent`, `eventMap`) run on the blocking pool so
+`insightStats`, `impact`, `tableImpact`, `suggestEvent`, `eventMap`, `references`, `rename`,
+`duplicates`, `audit.dataClassification`, `permissions.audit`) run on the blocking pool so
 they do not stall the async worker driving every connection's I/O.
 
 ## One dispatcher, three front ends

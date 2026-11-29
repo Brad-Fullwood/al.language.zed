@@ -193,6 +193,7 @@ pub(super) async fn reindex(server: &AlServer) {
         // A successful reindex sets the state to Ready, which also ends a
         // Failed state from the first initialization.
         let init_state = server.workspace_init_state.clone();
+        let controls = Arc::clone(&server.init_controls);
         let handle = tokio::spawn(async move {
             match workspace::initialize_workspace(
                 ws,
@@ -200,6 +201,7 @@ pub(super) async fn reindex(server: &AlServer) {
                 Some(uri_cloned),
                 Some(init_state),
                 Some(diagnostic_state),
+                &controls,
             )
             .await
             {
@@ -222,8 +224,8 @@ pub(super) async fn reindex(server: &AlServer) {
                 }
             }
         });
-        // Cancel any previous in-flight reindex so rapid clicks
-        // don't run two full scans concurrently.
+        // The abort stops the previous reindex at its next step. The build
+        // lock keeps its blocking scan or load from running beside this one.
         let mut slot = server.reindex_task.lock().await;
         if let Some(prev) = slot.replace(handle) {
             prev.abort();
@@ -500,12 +502,12 @@ pub(super) async fn apply_recommended_settings(server: &AlServer) {
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
     match result {
-        Ok(backup) => {
+        Ok(applied) => {
             server
                 .client
                 .show_message(
                     MessageType::INFO,
-                    crate::server::workspace::applied_settings_message(backup.as_deref()),
+                    crate::server::workspace::applied_settings_message(&applied),
                 )
                 .await;
         }

@@ -8,6 +8,7 @@
 //! communicates with it through the `al-protocol` daemon transport.
 
 pub mod extension_build;
+pub mod log_file;
 pub mod semantic;
 pub mod server;
 pub mod toolchain;

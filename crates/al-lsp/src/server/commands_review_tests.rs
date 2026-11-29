@@ -26,6 +26,7 @@ async fn run_test_runs_a_local_test_without_a_launch_configuration() {
         Some(Url::from_directory_path(root.path()).unwrap()),
         Some(server.workspace_init_state.clone()),
         None,
+        &server.init_controls,
     )
     .await
     .expect("workspace initializes");

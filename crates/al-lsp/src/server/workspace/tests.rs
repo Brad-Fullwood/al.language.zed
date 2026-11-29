@@ -121,7 +121,7 @@ fn comments_and_trailing_commas_together() {
 fn deep_merge_preserves_base_keys() {
     let base = json!({"a": 1, "b": 2});
     let overrides = json!({"c": 3});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"], 1);
     assert_eq!(merged["b"], 2);
     assert_eq!(merged["c"], 3);
@@ -131,25 +131,25 @@ fn deep_merge_preserves_base_keys() {
 fn deep_merge_recurses_objects() {
     let base = json!({"lsp": {"other": {"enabled": true}}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["other"]["enabled"], true);
     assert!(merged["lsp"]["al-lsp"].is_object());
 }
 
 #[test]
-fn deep_merge_replaces_non_objects() {
+fn fill_missing_keeps_user_non_objects() {
     let base = json!({"theme": "dark"});
     let overrides = json!({"theme": "light"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["theme"], "light");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["theme"], "dark");
 }
 
 #[test]
-fn deep_merge_replaces_arrays() {
+fn fill_missing_keeps_user_arrays() {
     let base = json!({"items": [1, 2]});
     let overrides = json!({"items": [3, 4, 5]});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["items"], json!([3, 4, 5]));
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["items"], json!([1, 2]));
 }
 
 #[test]
@@ -685,30 +685,29 @@ fn malformed_json_after_stripping_returns_err() {
 }
 
 #[test]
-fn deep_merge_override_object_replaces_base_scalar() {
-    // base has a scalar where the override has an object: the object wins
-    // (the `(_, override_val)` arm), not a merge attempt.
+fn fill_missing_keeps_base_scalar_over_object() {
+    // base has a scalar where the override has an object: the base scalar stays.
     let base = json!({"al-lsp": "scalar"});
     let overrides = json!({"al-lsp": {"settings": {"x": 1}}});
-    let merged = deep_merge(&base, &overrides);
-    assert!(merged["al-lsp"].is_object());
-    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(merged["al-lsp"], "scalar");
 }
 
 #[test]
-fn deep_merge_override_scalar_replaces_base_object() {
-    // Inverse: base has an object, override has a scalar — scalar replaces.
+fn fill_missing_keeps_base_object_over_scalar() {
+    // Inverse: base has an object, override has a scalar. The base object stays.
     let base = json!({"al-lsp": {"settings": {"x": 1}}});
     let overrides = json!({"al-lsp": "scalar"});
-    let merged = deep_merge(&base, &overrides);
-    assert_eq!(merged["al-lsp"], "scalar");
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
+    assert!(merged["al-lsp"].is_object());
+    assert_eq!(merged["al-lsp"]["settings"]["x"], 1);
 }
 
 #[test]
 fn deep_merge_recurses_three_levels_deep() {
     let base = json!({"a": {"b": {"keep": 1}}});
     let overrides = json!({"a": {"b": {"add": 2}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["a"]["b"]["keep"], 1);
     assert_eq!(merged["a"]["b"]["add"], 2);
 }
@@ -840,6 +839,7 @@ async fn malformed_project_is_returned_as_failed_initialization_state() {
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
         Some(state.clone()),
         None,
+        &server.init_controls,
     )
     .await;
 
@@ -890,6 +890,7 @@ async fn unreadable_package_is_skipped_and_initialization_succeeds() {
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
         Some(state.clone()),
         None,
+        &server.init_controls,
     )
     .await;
 
@@ -935,15 +936,6 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
     if unit_test_sentinel().exists() {
         std::fs::remove_file(unit_test_sentinel()).unwrap();
     }
-    // Other tests in this process send the prompt to a dropped socket. Wait
-    // until such a prompt has closed, so this test's prompt is the one sent.
-    for _ in 0..250 {
-        if !SETTINGS_PROMPT_OPEN.load(Ordering::Acquire) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         initialize_workspace(
@@ -952,6 +944,7 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
             Some(Url::from_directory_path(root.path()).expect("workspace URI")),
             Some(server.workspace_init_state.clone()),
             None,
+            &server.init_controls,
         ),
     )
     .await;
@@ -981,6 +974,84 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
 
     socket_task.abort();
     drop(service);
+}
+
+/// Two servers in one process each send their own settings prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_servers_each_send_their_own_prompt() {
+    if unit_test_sentinel().exists() {
+        std::fs::remove_file(unit_test_sentinel()).unwrap();
+    }
+    let (service_a, mut socket_a) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let (service_b, mut socket_b) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let methods_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let methods_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // Record every request each server sends. No request is answered.
+    let seen_a = Arc::clone(&methods_a);
+    let recorder_a = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket_a).await {
+            seen_a.lock().unwrap().push(request.method().to_string());
+        }
+    });
+    let seen_b = Arc::clone(&methods_b);
+    let recorder_b = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket_b).await {
+            seen_b.lock().unwrap().push(request.method().to_string());
+        }
+    });
+
+    let root_a = tempfile::tempdir().expect("temporary workspace");
+    let root_b = tempfile::tempdir().expect("temporary workspace");
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Lens","publisher":"Test","version":"1.0.0.0"}"#;
+    std::fs::write(root_a.path().join("app.json"), manifest).unwrap();
+    std::fs::write(root_b.path().join("app.json"), manifest).unwrap();
+
+    let server_a = service_a.inner();
+    let server_b = service_b.inner();
+    for (server, root) in [(server_a, &root_a), (server_b, &root_b)] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            initialize_workspace(
+                Arc::clone(&server.workspace),
+                server.client.clone(),
+                Some(Url::from_directory_path(root.path()).expect("workspace URI")),
+                Some(server.workspace_init_state.clone()),
+                None,
+                &server.init_controls,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "initialization waited for the settings prompt: {result:?}"
+        );
+    }
+
+    for (name, methods) in [("first", &methods_a), ("second", &methods_b)] {
+        let mut sent = false;
+        for _ in 0..250 {
+            if methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "window/showMessageRequest")
+            {
+                sent = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            sent,
+            "the {name} server did not send its settings prompt: {:?}",
+            methods.lock().unwrap()
+        );
+    }
+
+    recorder_a.abort();
+    recorder_b.abort();
+    drop(service_a);
+    drop(service_b);
 }
 
 #[tokio::test]
@@ -1015,6 +1086,7 @@ async fn successful_reindex_reapplies_unsaved_open_documents_at_commit() {
         Some(Url::from_directory_path(root.path()).expect("workspace URI")),
         None,
         None,
+        &server.init_controls,
     )
     .await
     .expect("valid generation");
@@ -1179,18 +1251,23 @@ fn line_comment_at_eof_without_newline_is_stripped() {
 
 #[test]
 fn deep_merge_inserts_override_key_absent_in_base() {
-    // The `None => override_val.clone()` arm: a nested object key present in
-    // the override but absent in the base is inserted wholesale.
+    // A nested object key present in the override but absent in the base is
+    // inserted wholesale.
     let base = json!({"lsp": {"existing": 1}});
     let overrides = json!({"lsp": {"al-lsp": {"settings": {"x": 5}}}});
-    let merged = deep_merge(&base, &overrides);
+    let merged = fill_missing(&base, &overrides, &mut Vec::new(), &mut Vec::new());
     assert_eq!(merged["lsp"]["al-lsp"]["settings"]["x"], 5);
     assert_eq!(merged["lsp"]["existing"], 1);
 }
 
 #[test]
 fn deep_merge_into_empty_base_yields_overrides() {
-    let merged = deep_merge(&json!({}), &recommended_al_settings());
+    let merged = fill_missing(
+        &json!({}),
+        &recommended_al_settings(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
     assert!(merged["lsp"]["al-lsp"]["settings"].is_object());
     assert_eq!(merged["languages"]["AL"]["language_servers"][0], "al-lsp");
 }

@@ -16,15 +16,21 @@ use tracing::{info, warn};
 use super::lsp::LspSessionState;
 use super::{diagnostics, AlServer, WorkspaceInitState};
 
-/// True while a settings prompt is open. One prompt at a time per process.
-static SETTINGS_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+/// Initialization state that belongs to one server, not to the process.
+#[derive(Debug, Default)]
+pub(crate) struct InitControls {
+    /// True while a settings prompt is open. One prompt at a time per server.
+    pub(crate) settings_prompt_open: Arc<AtomicBool>,
+    /// Held by each blocking source scan or package load, so at most one runs per server.
+    pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+}
 
-/// Clears `SETTINGS_PROMPT_OPEN` when dropped, so an aborted or panicking prompt task frees the flag.
-struct SettingsPromptGuard;
+/// Clears the prompt flag when dropped, so an aborted or panicking prompt task frees the flag.
+struct SettingsPromptGuard(Arc<AtomicBool>);
 
 impl Drop for SettingsPromptGuard {
     fn drop(&mut self) {
-        SETTINGS_PROMPT_OPEN.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -82,6 +88,7 @@ pub(crate) async fn initialize_workspace(
     root_uri: Option<Url>,
     init_state: Option<tokio::sync::watch::Sender<WorkspaceInitState>>,
     diagnostic_state: Option<diagnostics::DiagnosticPublicationState>,
+    controls: &InitControls,
 ) -> Result<(), WorkspaceInitError> {
     let session = diagnostic_state.as_ref().map(|state| state.session.clone());
     if session_cancelled(&session) {
@@ -169,7 +176,12 @@ pub(crate) async fn initialize_workspace(
             // workspace. A failed reindex must not publish new source files
             // alongside the previous package/project generation.
             let source_root = project.root.clone();
+            // Waits for a blocking scan or load of an earlier reindex to finish. The guard
+            // moves into the closure, so it is released when the closure returns, even if
+            // this task was aborted.
+            let build_lock = controls.index_build.clone().lock_owned().await;
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+                let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
                 staged.scan(&source_root).map(|count| (staged, count))
             })
@@ -209,10 +221,12 @@ pub(crate) async fn initialize_workspace(
             // doesn't strand the editor — but warm starts no longer race
             // package symbol load against the first hover/completion.
             let package_paths = project.packages.clone();
+            let build_lock = controls.index_build.clone().lock_owned().await;
             // One unreadable `.app` (an interrupted download) skips that
             // package only, as the daemon's start does in al-workspace.
             let (staged_symbols, loaded_packages, failures) =
                 match tokio::task::spawn_blocking(move || {
+                    let _build_lock = build_lock;
                     let staged = al_symbols::SymbolIndex::new();
                     let cache = al_symbols::cache::SymbolCache::default_location();
                     let (loaded, failures) =
@@ -344,7 +358,9 @@ pub(crate) async fn initialize_workspace(
                 .await;
 
             let source_root = workspace_root.clone();
+            let build_lock = controls.index_build.clone().lock_owned().await;
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+                let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
                 staged.scan(&source_root).map(|count| (staged, count))
             })
@@ -403,7 +419,7 @@ pub(crate) async fn initialize_workspace(
         .await;
 
     // The prompt is sent from its own task, so project diagnostics do not wait
-    // for the answer. `SETTINGS_PROMPT_OPEN` keeps one prompt open per process.
+    // for the answer. `controls.settings_prompt_open` keeps one prompt open per server.
     let should_prompt = tokio::task::spawn_blocking(settings_prompt_needed)
         .await
         .unwrap_or_else(|e| {
@@ -413,10 +429,10 @@ pub(crate) async fn initialize_workspace(
     if session_cancelled(&session) {
         return Ok(());
     }
-    if should_prompt && !SETTINGS_PROMPT_OPEN.swap(true, Ordering::AcqRel) {
+    if should_prompt && !controls.settings_prompt_open.swap(true, Ordering::AcqRel) {
         // Built before the spawn. A task dropped before its first poll never
         // runs its body, but the captured guard still drops and clears the flag.
-        let guard = SettingsPromptGuard;
+        let guard = SettingsPromptGuard(Arc::clone(&controls.settings_prompt_open));
         let client = client.clone();
         let session = session.clone();
         tokio::spawn(async move {
@@ -447,12 +463,9 @@ pub(crate) async fn initialize_workspace(
                         return;
                     }
                     match tokio::task::spawn_blocking(apply_recommended_settings).await {
-                        Ok(Ok(backup)) => {
+                        Ok(Ok(applied)) => {
                             client
-                                .show_message(
-                                    MessageType::INFO,
-                                    applied_settings_message(backup.as_deref()),
-                                )
+                                .show_message(MessageType::INFO, applied_settings_message(&applied))
                                 .await;
                         }
                         Ok(Err(e)) => {
@@ -1624,63 +1637,137 @@ fn zed_has_al_settings() -> bool {
     has_lsp_section && has_lang_server
 }
 
+/// What one apply changed. `added` and `kept` hold dotted key paths.
+#[derive(Debug)]
+pub(crate) struct AppliedSettings {
+    /// The old file, copied byte for byte. `None` when there was no old file.
+    pub(crate) backup: Option<PathBuf>,
+    /// Keys the recommendation set because the user had no value for them.
+    pub(crate) added: Vec<String>,
+    /// Keys where the user's value differs from the recommendation. The user's value stays.
+    pub(crate) kept: Vec<String>,
+}
+
 /// Apply recommended AL settings to Zed's settings.json.
 ///
-/// Reads the current settings, merges recommended AL-specific settings,
-/// and writes back. Creates the file (and parent directories) if needed.
-/// Returns the path of the backup copy when the old file had comments or
-/// trailing commas, which the rewritten file does not keep.
+/// Keeps every value the user has set and adds the keys that are missing.
+/// Writes through a symbolic link to its target. Creates the file (and parent
+/// directories) if needed. An old file that does not parse is left as it is.
 pub(crate) fn apply_recommended_settings(
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<AppliedSettings, Box<dyn std::error::Error + Send + Sync>> {
     let settings_path = zed_settings_path().ok_or("Cannot determine Zed settings path")?;
     apply_recommended_settings_at(&settings_path)
 }
 
 pub(crate) fn apply_recommended_settings_at(
-    settings_path: &Path,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut backup = None;
-    let current: serde_json::Value = if settings_path.exists() {
-        let content = std::fs::read_to_string(settings_path)?;
+    path: &Path,
+) -> Result<AppliedSettings, Box<dyn std::error::Error + Send + Sync>> {
+    let settings_path = resolve_settings_target(path)?;
+    let (current, backup, mode) = if settings_path.exists() {
+        let content = std::fs::read_to_string(&settings_path)?;
         let stripped = al_types::jsonc::strip_json_comments(&content);
-        if stripped != content {
-            let mut name = settings_path.as_os_str().to_owned();
-            name.push(".bak");
-            let backup_path = PathBuf::from(name);
-            std::fs::write(&backup_path, content.as_bytes())?;
-            backup = Some(backup_path);
+        let current: serde_json::Value = serde_json::from_str(&stripped).map_err(|e| {
+            format!(
+                "{} is not valid JSON, so it was left unchanged: {e}",
+                settings_path.display()
+            )
+        })?;
+        if !current.is_object() {
+            return Err(format!(
+                "{} does not hold a JSON object, so it was left unchanged",
+                settings_path.display()
+            )
+            .into());
         }
-        serde_json::from_str(&stripped)?
+        let mode = std::fs::metadata(&settings_path)?.permissions();
+        let mut name = settings_path.as_os_str().to_owned();
+        name.push(".bak");
+        let backup_path = PathBuf::from(name);
+        std::fs::write(&backup_path, content.as_bytes())?;
+        copy_file_mode(&mode, &backup_path)?;
+        (current, Some(backup_path), Some(mode))
     } else {
-        serde_json::json!({})
+        (serde_json::json!({}), None, None)
     };
 
-    let recommended = recommended_al_settings();
-    let merged = deep_merge(&current, &recommended);
+    let mut added = Vec::new();
+    let mut kept = Vec::new();
+    let mut merged = fill_missing(&current, &recommended_al_settings(), &mut added, &mut kept);
+    put_al_lsp_first(&mut merged, &mut added, &mut kept);
 
-    ensure_parent_dir(settings_path)?;
+    ensure_parent_dir(&settings_path)?;
     let output = serde_json::to_string_pretty(&merged)?;
-    let mut temp_name = settings_path.as_os_str().to_owned();
+    replace_file(&settings_path, &output, mode.as_ref())?;
+
+    Ok(AppliedSettings {
+        backup,
+        added,
+        kept,
+    })
+}
+
+/// The file that is read and written for `path`. A symbolic link resolves to
+/// its target, so the link stays a link. A dangling link is an error.
+fn resolve_settings_target(
+    path: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            format!(
+                "{} is a symbolic link whose target cannot be read, so it was left unchanged: {e}",
+                path.display()
+            )
+            .into()
+        }),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Writes `output` to a temp file beside `target`, gives the temp file the old
+/// file's mode, and renames it over `target`.
+fn replace_file(
+    target: &Path,
+    output: &str,
+    mode: Option<&std::fs::Permissions>,
+) -> std::io::Result<()> {
+    let mut temp_name = target.as_os_str().to_owned();
     temp_name.push(format!(".al-lsp-{}.tmp", std::process::id()));
     let temp_path = PathBuf::from(temp_name);
-    std::fs::write(&temp_path, output)?;
-    if let Err(error) = std::fs::rename(&temp_path, settings_path) {
+    let result = std::fs::write(&temp_path, output)
+        .and_then(|()| mode.map_or(Ok(()), |m| copy_file_mode(m, &temp_path)))
+        .and_then(|()| std::fs::rename(&temp_path, target));
+    if result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
-        return Err(error.into());
     }
+    result
+}
 
-    Ok(backup)
+/// Copies the Unix mode bits of the old file. Windows has no mode bits to copy.
+#[cfg(unix)]
+fn copy_file_mode(from: &std::fs::Permissions, to: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(to, from.clone())
+}
+
+#[cfg(not(unix))]
+fn copy_file_mode(_from: &std::fs::Permissions, _to: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The message shown after the settings were written.
-pub(crate) fn applied_settings_message(backup: Option<&Path>) -> String {
-    match backup {
-        Some(path) => format!(
-            "Applied recommended AL settings. Reload Zed to activate. The new settings.json has no comments, the old file with its comments is in {}.",
-            path.display()
-        ),
-        None => "Applied recommended AL settings. Reload Zed to activate.".to_string(),
+pub(crate) fn applied_settings_message(applied: &AppliedSettings) -> String {
+    let mut parts = vec!["Applied recommended AL settings. Reload Zed to activate.".to_string()];
+    if !applied.added.is_empty() {
+        parts.push(format!("Added: {}.", applied.added.join(", ")));
     }
+    if !applied.kept.is_empty() {
+        parts.push(format!("Kept your value for: {}.", applied.kept.join(", ")));
+    }
+    if let Some(backup) = &applied.backup {
+        parts.push(format!("The old settings.json is in {}.", backup.display()));
+    }
+    parts.join(" ")
 }
 
 fn zed_settings_path() -> Option<PathBuf> {
@@ -1724,23 +1811,96 @@ fn strip_jsonc_comments_and_parse(
     )?)
 }
 
-/// Objects are merged recursively; all other value types are replaced by
-/// the override value.  Existing user settings are never removed.
-fn deep_merge(base: &serde_json::Value, overrides: &serde_json::Value) -> serde_json::Value {
+/// Fills the keys that `base` does not set from `overrides`. Objects merge key
+/// by key. Any other value in `base` stays, even when it differs from the
+/// recommendation. `added` gets the dotted path of each filled key and `kept`
+/// the path of each user value that differs.
+fn fill_missing(
+    base: &serde_json::Value,
+    overrides: &serde_json::Value,
+    added: &mut Vec<String>,
+    kept: &mut Vec<String>,
+) -> serde_json::Value {
+    fill_missing_at("", base, overrides, added, kept)
+}
+
+fn fill_missing_at(
+    path: &str,
+    base: &serde_json::Value,
+    overrides: &serde_json::Value,
+    added: &mut Vec<String>,
+    kept: &mut Vec<String>,
+) -> serde_json::Value {
     match (base, overrides) {
         (serde_json::Value::Object(base_map), serde_json::Value::Object(override_map)) => {
             let mut merged = base_map.clone();
             for (key, override_val) in override_map {
-                let merged_val = match merged.get(key) {
-                    Some(base_val) => deep_merge(base_val, override_val),
-                    None => override_val.clone(),
+                let child = join_key_path(path, key);
+                let value = match base_map.get(key) {
+                    Some(base_val) => fill_missing_at(&child, base_val, override_val, added, kept),
+                    None => {
+                        push_leaf_paths(&child, override_val, added);
+                        override_val.clone()
+                    }
                 };
-                merged.insert(key.clone(), merged_val);
+                merged.insert(key.clone(), value);
             }
             serde_json::Value::Object(merged)
         }
-        (_, override_val) => override_val.clone(),
+        _ => {
+            if base != overrides {
+                kept.push(path.to_string());
+            }
+            base.clone()
+        }
     }
+}
+
+fn join_key_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+/// Pushes the dotted path of each value under `value`, so an added object
+/// names its keys one by one.
+fn push_leaf_paths(path: &str, value: &serde_json::Value, added: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                push_leaf_paths(&join_key_path(path, key), child, added);
+            }
+        }
+        _ => added.push(path.to_string()),
+    }
+}
+
+/// Puts `al-lsp` first in `languages.AL.language_servers` when the list does not
+/// name it. The other servers keep their order. A value that is not a list
+/// stays as it is.
+fn put_al_lsp_first(
+    settings: &mut serde_json::Value,
+    added: &mut Vec<String>,
+    kept: &mut Vec<String>,
+) {
+    const PATH: &str = "languages.AL.language_servers";
+    let Some(servers) = settings
+        .pointer_mut("/languages/AL/language_servers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    if servers
+        .iter()
+        .any(|server| server.as_str() == Some("al-lsp"))
+    {
+        return;
+    }
+    servers.insert(0, serde_json::Value::String("al-lsp".to_string()));
+    kept.retain(|path| path != PATH);
+    added.push(PATH.to_string());
 }
 
 fn recommended_al_settings() -> serde_json::Value {
@@ -1791,16 +1951,16 @@ mod settings_tests {
         let original = "// note\n{\"a\":1}";
         std::fs::write(&path, original).unwrap();
 
-        let backup = apply_recommended_settings_at(&path).unwrap();
+        let applied = apply_recommended_settings_at(&path).unwrap();
 
-        let backup = backup.expect("a file with comments gets a backup");
+        let backup = applied.backup.clone().expect("an old file gets a backup");
         assert_eq!(backup, dir.path().join("settings.json.bak"));
         assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["a"], 1);
         assert_eq!(written["languages"]["AL"]["language_servers"][0], "al-lsp");
-        assert!(applied_settings_message(Some(&backup)).contains("settings.json.bak"));
+        assert!(applied_settings_message(&applied).contains("settings.json.bak"));
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1810,12 +1970,95 @@ mod settings_tests {
     }
 
     #[test]
-    fn settings_without_comments_get_no_backup() {
+    fn settings_without_comments_get_a_backup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{\"a\":1}").unwrap();
 
-        assert!(apply_recommended_settings_at(&path).unwrap().is_none());
-        assert!(!dir.path().join("settings.json.bak").exists());
+        let applied = apply_recommended_settings_at(&path).unwrap();
+
+        let backup = dir.path().join("settings.json.bak");
+        assert_eq!(applied.backup, Some(backup.clone()));
+        assert_eq!(std::fs::read(&backup).unwrap(), "{\"a\":1}".as_bytes());
+    }
+
+    /// Keeps user values, adds missing keys, and puts al-lsp first in the language servers.
+    #[test]
+    fn recommended_settings_keep_user_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"lsp":{"al-lsp":{"settings":{"al.codeAnalyzers":["CodeCop","PerTenantCop"]}}},"languages":{"AL":{"language_servers":["other"]}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let applied = apply_recommended_settings_at(&path).unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let settings = &written["lsp"]["al-lsp"]["settings"];
+        assert_eq!(
+            settings["al.codeAnalyzers"],
+            serde_json::json!(["CodeCop", "PerTenantCop"])
+        );
+        assert_eq!(settings["al.diagnosticsScope"], "project");
+        assert_eq!(
+            written["languages"]["AL"]["language_servers"],
+            serde_json::json!(["al-lsp", "other"])
+        );
+        assert!(applied
+            .added
+            .contains(&"lsp.al-lsp.settings.al.diagnosticsScope".to_string()));
+        assert!(applied
+            .added
+            .contains(&"languages.AL.language_servers".to_string()));
+        assert!(applied
+            .kept
+            .contains(&"lsp.al-lsp.settings.al.codeAnalyzers".to_string()));
+        assert!(!applied
+            .kept
+            .contains(&"languages.AL.language_servers".to_string()));
+        let backup = applied.backup.expect("an old file gets a backup");
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+    }
+
+    /// The link stays a link, and the file it points to gets the settings.
+    #[cfg(unix)]
+    #[test]
+    fn recommended_settings_write_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real").join("settings.json");
+        let link = dir.path().join("zed").join("settings.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        apply_recommended_settings_at(&link).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert!(written["lsp"]["al-lsp"].is_object());
+        assert!(target.with_file_name("settings.json.bak").exists());
+    }
+
+    /// A 0600 file stays 0600, and so does its backup.
+    #[cfg(unix)]
+    #[test]
+    fn recommended_settings_keep_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"a\":1}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        apply_recommended_settings_at(&path).unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.path().join("settings.json.bak")), 0o600);
     }
 }

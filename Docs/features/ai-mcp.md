@@ -25,7 +25,7 @@ answered while a long call (a live-BC `al_testsnapshot`, a full `al_build`) runs
 tell a busy server from a dead one. Responses are written under a single stdout lock and may
 therefore arrive out of request order, which JSON-RPC allows.
 At most 8 `tools/call` requests run at once. Later calls wait in arrival order for a free slot,
-with no limit on how many wait. `ping` and `notifications/cancelled` are answered while they wait,
+with no limit on how many wait. `ping` is answered and `notifications/cancelled` is handled while they wait,
 and a call cancelled while it waits does not start. A `tools/call` that reuses the `id` of a call
 that is still running is refused with error code `-32600`, and the running call goes on and can
 still be cancelled.

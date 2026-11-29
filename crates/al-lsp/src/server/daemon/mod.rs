@@ -4,8 +4,9 @@
 //! - Listens on a deterministic local endpoint
 //! - Initializes a Workspace for the given project
 //! - Accepts JSON-RPC requests and routes them to core queries
-//! - Exits after 30 minutes with no connections and no running work, or as
-//!   soon as its project root stops existing
+//! - Exits after 30 minutes with no request and no load running
+//!   (`AL_DAEMON_IDLE_SECS`, `--idle-timeout-secs`), or once its project root
+//!   has been missing for `MISSING_ROOT_POLLS` checks
 //!
 //! # Platform support
 //!
@@ -956,31 +957,37 @@ static TRUST_INPUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// that changes the files under a probing path, takes effect on the next
 /// request.
 async fn refresh_trust(workspace: &Workspace) {
-    refresh_trust_with(workspace, |project_root| {
-        let evaluated = al_project::trust::evaluate(project_root)?;
-        if let Some(advisory) = evaluated.decision.advisory() {
-            tracing::warn!("daemon: {advisory}");
-        }
-        // A `dotnet` host in the tree is part of the record, so a replaced
-        // one makes the project stale and is dropped here, not only at
-        // startup.
-        if let Some(advisory) = al_project::trust::enforce_dotnet_path(project_root).advisory {
-            tracing::warn!("daemon: {advisory}");
-        }
-        Ok::<_, al_project::config::ConfigLoadError>(evaluated.config)
-    })
+    refresh_trust_with(
+        workspace,
+        al_project::trust::inputs_fingerprint,
+        |project_root| {
+            let evaluated = al_project::trust::evaluate(project_root)?;
+            if let Some(advisory) = evaluated.decision.advisory() {
+                tracing::warn!("daemon: {advisory}");
+            }
+            // A `dotnet` host in the tree is part of the record, so a replaced
+            // one makes the project stale and is dropped here, not only at
+            // startup.
+            if let Some(advisory) = al_project::trust::enforce_dotnet_path(project_root).advisory {
+                tracing::warn!("daemon: {advisory}");
+            }
+            Ok::<_, al_project::config::ConfigLoadError>(evaluated.config)
+        },
+    )
     .await;
 }
 
-/// `refresh_trust` with the evaluation passed in, so a test can check the
-/// order of the steps.
+/// `refresh_trust` with the fingerprint and the evaluation passed in, so a test
+/// can check the order of the steps.
 ///
 /// Refreshes run one at a time. The new fingerprint is stored only after the
 /// configuration evaluated from it is in place, so a request that starts while
 /// a refresh runs waits for it and then runs with the new configuration.
-/// `evaluate` hashes files, so it runs on the blocking pool.
-async fn refresh_trust_with<F, E>(workspace: &Workspace, evaluate: F)
+/// `fingerprint` and `evaluate` both read files, so both run on the blocking
+/// pool.
+async fn refresh_trust_with<G, F, E>(workspace: &Workspace, fingerprint: G, evaluate: F)
 where
+    G: FnOnce(&Path) -> u64 + Send + 'static,
     F: FnOnce(&Path) -> Result<al_project::config::AlConfig, E> + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
@@ -998,10 +1005,25 @@ where
         return;
     };
 
-    let fingerprint = al_project::trust::inputs_fingerprint(&project_root);
-    if TRUST_INPUTS.load(Ordering::Acquire) == fingerprint {
-        return;
-    }
+    // Hashing the trust inputs stats and reads files, so it runs on the
+    // blocking pool, inside the lock, like the evaluation below.
+    let fingerprint_root = project_root.clone();
+    let fingerprint = match tokio::task::spawn_blocking(move || fingerprint(&fingerprint_root))
+        .await
+    {
+        Ok(fingerprint) => {
+            if TRUST_INPUTS.load(Ordering::Acquire) == fingerprint {
+                return;
+            }
+            fingerprint
+        }
+        // A failed fingerprint counts as changed, so the inputs are evaluated.
+        // 0 makes the next call refresh again.
+        Err(error) => {
+            tracing::warn!(%error, "daemon: trust fingerprint worker failed, re-evaluating trust");
+            0
+        }
+    };
 
     let evaluated = tokio::task::spawn_blocking(move || evaluate(&project_root)).await;
     match evaluated {
@@ -1158,6 +1180,19 @@ async fn dispatch_request_inner(
     req: Request,
     shutdown: &Notify,
 ) -> Response {
+    // These answer without the per request refreshes. `status` is not listed
+    // because it reports the launch configuration error those refreshes read.
+    if matches!(req.method.as_str(), "handshake" | "ping" | "shutdown") {
+        let method = req.method.clone();
+        let params = req.params.clone().unwrap_or(serde_json::Value::Null);
+        let declared = DISPATCHERS
+            .iter()
+            .find(|dispatcher| dispatcher.method == method);
+        let response = dispatch_method(workspace, req, shutdown).await;
+        let response = path_refusal_advice(declared, response);
+        let response = scope::apply(workspace, &method, &params, response);
+        return projection::apply(&method, &params, response);
+    }
     // Trust first: it swaps in the configuration whose package folders the
     // project refresh lists.
     refresh_trust(workspace).await;
@@ -1425,11 +1460,11 @@ dispatch_table! {
     (workspace, method, id, params, shutdown)
         "hover" [read] => lsp_dispatch::dispatch_hover(workspace, id, &params).await,
         "definition" [read] => lsp_dispatch::dispatch_definition(workspace, id, &params),
-        "references" [read] => lsp_dispatch::dispatch_references(workspace, id, &params),
+        "references" [read] => lsp_dispatch::dispatch_references(workspace, id, &params).await,
         "implementations" [read] => lsp_dispatch::dispatch_implementations(workspace, id, &params),
         "completions" [read] => lsp_dispatch::dispatch_completions(workspace, id, &params).await,
         "signatureHelp" [read] => lsp_dispatch::dispatch_signature_help(workspace, id, &params),
-        "rename" [read] => lsp_dispatch::dispatch_rename(workspace, id, &params),
+        "rename" [read] => lsp_dispatch::dispatch_rename(workspace, id, &params).await,
         "documentSymbols" [read] => lsp_dispatch::dispatch_document_symbols(workspace, id, &params),
         "foldingRanges" [read] => lsp_dispatch::dispatch_folding_ranges(workspace, id, &params),
         "semanticTokens" [read] => lsp_dispatch::dispatch_semantic_tokens(workspace, id, &params),
@@ -1615,13 +1650,13 @@ dispatch_table! {
         "obsoleteUsages" [] => build_dispatch::dispatch_obsolete_usages(workspace, id),
         "packageDiff" [named] => build_dispatch::dispatch_package_diff(workspace, id, &params),
         "audit.dataClassification" [] => {
-            build_dispatch::dispatch_audit_data_classification(workspace, id)
+            build_dispatch::dispatch_audit_data_classification(workspace, id).await
         },
-        "permissions.audit" [] => build_dispatch::dispatch_permission_set_audit(workspace, id),
+        "permissions.audit" [] => build_dispatch::dispatch_permission_set_audit(workspace, id).await,
         "deps.graph" [] => build_dispatch::dispatch_deps_graph(workspace, id, &params).await,
         "breaking" [] => build_dispatch::dispatch_breaking_changes(workspace, id, &params).await,
         "arch.lint" [] => build_dispatch::dispatch_arch_lint(workspace, id).await,
-        "duplicates" [] => build_dispatch::dispatch_find_duplicates(workspace, id, &params),
+        "duplicates" [] => build_dispatch::dispatch_find_duplicates(workspace, id, &params).await,
         "upgrade" [] => build_dispatch::dispatch_upgrade_report(workspace, id, &params).await,
         "profiler.hints" [] => build_dispatch::dispatch_profiler_hints(workspace, id, &params),
         "diag" [] => dispatch_diag(workspace, id, &params),

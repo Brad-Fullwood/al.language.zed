@@ -283,6 +283,9 @@ pub struct AlServer {
     /// actual failure reason instead of collapsing failed initialization into
     /// the same boolean as success.
     pub(crate) workspace_init_state: watch::Sender<WorkspaceInitState>,
+    /// Settings-prompt flag and build lock for this server's initialization.
+    /// Kept per server so two servers in one process do not share them.
+    pub(crate) init_controls: Arc<workspace::InitControls>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -374,6 +377,7 @@ impl AlServer {
             reindex_task: Mutex::new(None),
             init_done: AtomicBool::new(false),
             workspace_init_state,
+            init_controls: Arc::new(workspace::InitControls::default()),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -859,10 +863,25 @@ impl SessionGate {
     }
 
     /// Whether the trust inputs are as they were when this gate was read.
-    fn is_current(&self) -> bool {
-        self.root.as_ref().is_none_or(|(root, fingerprint)| {
-            al_project::trust::inputs_fingerprint(root) == *fingerprint
+    ///
+    /// The fingerprint walks the repository's probing paths, so it runs on the
+    /// blocking pool. A failed worker counts as not current, which reads the
+    /// gate again.
+    async fn is_current(&self) -> bool {
+        let Some((root, fingerprint)) = self.root.clone() else {
+            return true;
+        };
+        match tokio::task::spawn_blocking(move || {
+            al_project::trust::inputs_fingerprint(&root) == fingerprint
         })
+        .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(%error, "trust inputs check worker failed");
+                false
+            }
+        }
     }
 
     /// Record the fingerprint this gate was read at as the installed
@@ -942,8 +961,21 @@ impl AlServer {
         let Some(root) = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok()) else {
             return;
         };
-        let fingerprint = al_project::trust::inputs_fingerprint(&root);
-        if GATED_TRUST_INPUTS.load(std::sync::atomic::Ordering::Relaxed) == fingerprint {
+        // The fingerprint runs on the blocking pool. A failed worker counts as
+        // changed, so the trust evaluation below runs.
+        let unchanged =
+            match tokio::task::spawn_blocking(move || al_project::trust::inputs_fingerprint(&root))
+                .await
+            {
+                Ok(fingerprint) => {
+                    GATED_TRUST_INPUTS.load(std::sync::atomic::Ordering::Relaxed) == fingerprint
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "trust inputs check worker failed");
+                    false
+                }
+            };
+        if unchanged {
             return;
         }
         // Read before the guard, so requests that read the configuration do
@@ -1251,6 +1283,7 @@ impl LanguageServer for AlLsp {
                 root_uri,
                 Some(init_state.clone()),
                 Some(diagnostic_state),
+                &server.init_controls,
             )
             .await
             {
@@ -1358,8 +1391,12 @@ impl LanguageServer for AlLsp {
         events.retain(|(path, _)| {
             Url::from_file_path(path).map_or(true, |uri| !self.workspace.documents.contains(&uri))
         });
-        let changes = match tokio::task::spawn_blocking(move || {
-            events
+        // The files are read and indexed on the blocking pool. The write guard
+        // stays with this handler until the await returns, so readers wait for
+        // the whole batch.
+        let apply_workspace = Arc::clone(&self.workspace);
+        let count = match tokio::task::spawn_blocking(move || {
+            let changes = events
                 .into_iter()
                 .filter_map(|(path, deleted)| {
                     if deleted {
@@ -1373,21 +1410,23 @@ impl LanguageServer for AlLsp {
                         }
                     }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let count = changes.len();
+            al_workspace::apply_disk_changes(&apply_workspace, changes);
+            count
         })
         .await
         {
-            Ok(changes) => changes,
+            Ok(count) => count,
             Err(error) => {
-                tracing::warn!(%error, "watched file read worker failed");
+                tracing::warn!(%error, "watched file worker failed");
                 return;
             }
         };
-        if changes.is_empty() {
+        if count == 0 {
             return;
         }
-        tracing::info!(files = changes.len(), "files changed on disk");
-        al_workspace::apply_disk_changes(&self.workspace, changes);
+        tracing::info!(files = count, "files changed on disk");
         let scope = self.workspace.config.read().await.diagnostics_scope;
         drop(generation);
         if scope == al_project::config::DiagnosticsScope::Project {
@@ -1848,7 +1887,9 @@ impl LanguageServer for AlLsp {
         if !symbol_paths_changed(&staged_config) {
             let publication = loop {
                 let publication = self.workspace.generation_lock.write().await;
-                if gate.is_current() {
+                // Checked under the write guard, so a revoke that landed while
+                // this waited for the guard is seen.
+                if gate.is_current().await {
                     break Some(publication);
                 }
                 drop(publication);
@@ -1895,7 +1936,8 @@ impl LanguageServer for AlLsp {
                     drop(publication);
                     continue;
                 }
-                if !gate.is_current() {
+                // Checked under the write guard, as above.
+                if !gate.is_current().await {
                     drop(publication);
                     self.regate(&mut gate, &root_uri, &mut staged_config).await;
                     continue;
@@ -1972,7 +2014,8 @@ impl LanguageServer for AlLsp {
                 drop(publication);
                 continue;
             }
-            if !gate.is_current() {
+            // Checked under the write guard, as above.
+            if !gate.is_current().await {
                 // The packages were staged from a copy gated before the trust
                 // inputs moved, so they are staged again from the new gate.
                 drop(publication);
