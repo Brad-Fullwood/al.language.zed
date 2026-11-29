@@ -99,6 +99,24 @@ else
   fail "missing al-explorer, work dir unchanged" "exit $rc: $out"
 fi
 
+# No bridge build stops before anything changes, so an old bridge/ is not kept
+# beside a new al-lsp.
+reset_tree
+mkdir -p "$work_dir/dev/bridge"
+printf 'old' > "$work_dir/dev/al-lsp"
+printf 'old bridge' > "$work_dir/dev/bridge/AlBridge.dll"
+rm -r "$target_dir/editor/build/al-semantic-x"
+before=$(snapshot_work)
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+after=$(snapshot_work)
+if [ "$rc" -ne 0 ] && grep -q "no semantic bridge under" <<<"$out" \
+  && [ -n "$before" ] && [ "$before" = "$after" ] && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "missing bridge build, nothing installed"
+else
+  fail "missing bridge build, nothing installed" "exit $rc: $out"
+fi
+
 # An alias that is not ours is left alone.
 reset_tree
 mkdir -p "$install_dir"
@@ -195,7 +213,9 @@ fi
 reset_tree
 rc=0
 out=$(run_make "$repo" -s install-files UNAME_S=MINGW64_NT 2>&1) || rc=$?
+ext_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/extension.toml" | head -1)
 if [ "$rc" -ne 0 ] && grep -q 'Error 1' <<<"$out" && grep -q 'supports Linux and macOS' <<<"$out" \
+  && grep -qF -- "--branch v$ext_version https://" <<<"$out" && grep -q 'README, Installation' <<<"$out" \
   && [ ! -e "$install_dir" ] && [ ! -e "$work_dir" ]; then
   pass "Windows guard stops install-files"
 else

@@ -19,6 +19,27 @@ pub fn apply_al_settings_to_config(
     config: &serde_json::Value,
     user_settings: &serde_json::Value,
 ) -> serde_json::Value {
+    let mut result = merge_al_settings(config, user_settings);
+
+    // These launch settings are consumed by the extension itself. They are NOT
+    // al-lsp server config, so they must not ride along into the server's
+    // settings. Every input shape (flat, `al.`-dotted, nested `al: {…}`) lands
+    // as a top-level key in `result`, so a top-level remove covers all of them.
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("useOfficialLsp");
+        obj.remove("useOfficialDap");
+        obj.remove("dotnetPath");
+    }
+
+    result
+}
+
+/// `config` with every settings shape of `user_settings` merged in: flat keys,
+/// `al.`-dotted keys and an `al` object whose children may carry the prefix too.
+fn merge_al_settings(
+    config: &serde_json::Value,
+    user_settings: &serde_json::Value,
+) -> serde_json::Value {
     let settings_obj = match user_settings.as_object() {
         Some(obj) => obj,
         None => return config.clone(),
@@ -44,16 +65,6 @@ pub fn apply_al_settings_to_config(
 
         let parts: Vec<&str> = effective_key.split('.').collect();
         set_nested_value(&mut result, &parts, value);
-    }
-
-    // These launch settings are consumed by the extension itself. They are NOT
-    // al-lsp server config, so they must not ride along into the server's
-    // settings. Every input shape (flat, `al.`-dotted, nested `al: {…}`) lands
-    // as a top-level key in `result`, so a top-level remove covers all of them.
-    if let Some(obj) = result.as_object_mut() {
-        obj.remove("useOfficialLsp");
-        obj.remove("useOfficialDap");
-        obj.remove("dotnetPath");
     }
 
     result
@@ -235,20 +246,17 @@ pub fn resolve_dap_backend_flag(user_settings: Option<&serde_json::Value>) -> &'
     }
 }
 
-/// Resolve `al.dotnetPath` from every settings shape accepted by the extension.
+/// Resolve `al.dotnetPath` from every settings shape accepted by the extension,
+/// read after the same merge `apply_al_settings_to_config` applies.
 ///
 /// The value is exported to child processes as `AL_DOTNET_PATH`, keeping the
 /// existing CLI/environment contract while making the same override available
 /// from Zed settings. Empty and non-string values are ignored so they cannot
 /// replace a working `dotnet` lookup with an unusable command.
 pub fn resolve_dotnet_path(user_settings: Option<&serde_json::Value>) -> Option<String> {
-    user_settings
-        .and_then(|settings| {
-            settings
-                .get("dotnetPath")
-                .or_else(|| settings.get("al.dotnetPath"))
-                .or_else(|| settings.get("al").and_then(|al| al.get("dotnetPath")))
-        })
+    let merged = merge_al_settings(&json!({}), user_settings?);
+    merged
+        .get("dotnetPath")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty())

@@ -254,6 +254,7 @@ fn resolve_dotnet_path_honors_all_settings_shapes() {
         serde_json::json!({"dotnetPath": "/opt/dotnet"}),
         serde_json::json!({"al.dotnetPath": "/opt/dotnet"}),
         serde_json::json!({"al": {"dotnetPath": "/opt/dotnet"}}),
+        serde_json::json!({"al": {"al.dotnetPath": "/opt/dotnet"}}),
     ] {
         assert_eq!(
             crate::settings::resolve_dotnet_path(Some(&shape)).as_deref(),

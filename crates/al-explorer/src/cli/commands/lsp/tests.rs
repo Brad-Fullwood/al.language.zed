@@ -108,7 +108,7 @@ pub fn cmd_test_run(
         params["codeunitName"] = serde_json::Value::String(n.to_string());
     }
     if let Some(m) = method {
-        params["method"] = serde_json::Value::String(m.to_string());
+        params["method"] = serde_json::Value::String(method_argument(m));
     }
     if let Some(c) = config {
         params["config"] = serde_json::Value::String(c.to_string());
@@ -135,6 +135,14 @@ pub fn cmd_test_run(
         }
         Err(e) => report_error(&e, json),
     }
+}
+
+/// The `--method` value as test discovery names the method. The inline run
+/// button passes the procedure name as the source spells it, so a quoted name
+/// such as `"Posts Order"` arrives with its quotes.
+fn method_argument(method: &str) -> String {
+    use al_syntax::IdentifierText;
+    method.unquote_identifier().into_owned()
 }
 
 /// The text `test-run` prints: the codeunit's counts and one line per
@@ -485,6 +493,25 @@ mod classify_note_tests {
     #[test]
     fn unknown_decision_has_no_note() {
         assert_eq!(classify_execution_note("???"), "");
+    }
+}
+
+#[cfg(test)]
+mod method_argument_tests {
+    use super::method_argument;
+
+    #[test]
+    fn a_quoted_method_name_loses_its_quotes() {
+        assert_eq!(method_argument("\"Posts Order\""), "Posts Order");
+        assert_eq!(
+            method_argument("\"Cust \"\"Main\"\" Rec\""),
+            "Cust \"Main\" Rec"
+        );
+    }
+
+    #[test]
+    fn a_plain_method_name_is_unchanged() {
+        assert_eq!(method_argument("PostsOrder"), "PostsOrder");
     }
 }
 

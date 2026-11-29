@@ -570,6 +570,8 @@ fn substitute_zed_variables(arg: &str) -> String {
         .replace("$ZED_FILE", &file.to_string_lossy())
         .replace("$ZED_SYMBOL", "Customer")
         .replace("$ZED_ROW", "1")
+        .replace("$ZED_CUSTOM_codeunit", "50100")
+        .replace("$ZED_CUSTOM_method", "\"Posts Order\"")
         .replace("$AL_BC_VERSION", "26.0.0.0")
 }
 
@@ -787,6 +789,57 @@ fn every_runnable_tag_has_a_task_that_subscribes_to_it() {
             "runnable tag {tag:?} has no task in {}; the inline run button would \
              resolve to nothing",
             tasks_path.display()
+        );
+    }
+}
+
+/// The inline run button beside a test procedure runs the task tagged `al-test`.
+/// Each such task must run that one test, so it takes the codeunit and method
+/// captures of `runnables.scm` (Zed exposes them as `$ZED_CUSTOM_<capture>`).
+#[test]
+fn every_al_test_task_runs_the_test_beside_the_button() {
+    let root = workspace_root();
+    let runnables = std::fs::read_to_string(root.join("languages/al/runnables.scm"))
+        .expect("read languages/al/runnables.scm");
+    for capture in ["@codeunit", "@method"] {
+        assert!(
+            runnables.contains(capture),
+            "runnables.scm does not capture {capture}"
+        );
+    }
+
+    let tasks_path = root.join("languages/al/tasks.json");
+    let raw = std::fs::read_to_string(&tasks_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", tasks_path.display()));
+    let tasks: Vec<Value> = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("{} is not valid JSON: {error}", tasks_path.display()));
+    let al_test: Vec<&Value> = tasks
+        .iter()
+        .filter(|task| {
+            task.get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some("al-test")))
+        })
+        .collect();
+    assert!(!al_test.is_empty(), "no task is tagged al-test");
+    for task in al_test {
+        let args: Vec<&str> = task
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|args| args.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            args,
+            [
+                "test-run",
+                "$ZED_CUSTOM_codeunit",
+                "--method",
+                "$ZED_CUSTOM_method"
+            ],
+            "task {} must run the one test the button sits beside",
+            task.get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("<no label>")
         );
     }
 }

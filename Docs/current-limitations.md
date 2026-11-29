@@ -222,6 +222,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   `al-lsp-<tag>` only after every check passes.
   `checksums.txt` still covers the archives for a manual `sha256sum -c` of a
   hand-downloaded asset.
+- The check runs once, when the release is downloaded. A later start uses the
+  `al-lsp-<tag>` directory on disk as it is, without checking it again. Assets
+  uploaded again under the same tag are not picked up. Delete that directory to
+  make the extension download the release again. A fix is released under a new
+  version.
 - That check shows a download arrived intact. It does not show who produced it.
   The digests are fetched over the same TLS connection to the same GitHub
   release as the archive, and the extension holds no key. It catches a
