@@ -236,7 +236,8 @@ pub fn prune_project_data_dirs() -> Option<PruneReport> {
 /// Remove each directory in `al_lsp_data` that is named like a project data
 /// directory, holds a project root marker whose hash matches the directory
 /// name, and whose project root has been missing for 30 days. Anything else is
-/// left alone. See [`prune_project_data_dirs_at`] for the per directory rules.
+/// left alone. A root that exists again clears the record. Any error other
+/// than `NotFound` keeps the directory.
 pub fn prune_project_data_dirs_under(al_lsp_data: &std::path::Path) -> PruneReport {
     prune_project_data_dirs_at(al_lsp_data, SystemTime::now())
 }
