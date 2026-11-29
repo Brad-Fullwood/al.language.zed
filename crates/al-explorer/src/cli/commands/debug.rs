@@ -202,12 +202,10 @@ pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
                         }
                         ExitCode::SUCCESS
                     } else {
-                        let (stdout_json, stderr) = stop_failure_output(status, json);
-                        if let Some(object) = stdout_json {
-                            print_json(&object);
-                        }
-                        if let Some(line) = stderr {
-                            eprintln!("{line}");
+                        if json {
+                            print_json(&stop_failure_json(status));
+                        } else {
+                            eprintln!("{}", stop_failure_line(status));
                         }
                         ExitCode::FAILURE
                     }
@@ -300,18 +298,15 @@ fn stop_params(forget: bool) -> Value {
     serde_json::json!({"cmd": "stop", "forget": forget})
 }
 
-/// Output for a `debug stop` answer that did not stop a session. With `--json`
-/// it is the error object for stdout. Otherwise it is the line for stderr.
-fn stop_failure_output(status: &str, json: bool) -> (Option<Value>, Option<String>) {
-    let message = format!("Debug stop: {}.", terminal_text(status));
-    if json {
-        (
-            Some(serde_json::json!({"error": message, "status": status})),
-            None,
-        )
-    } else {
-        (None, Some(message))
-    }
+/// The stderr line for a `debug stop` answer that did not stop a session.
+fn stop_failure_line(status: &str) -> String {
+    format!("Debug stop: {}.", terminal_text(status))
+}
+
+/// The stdout object for a `debug stop --json` answer that did not stop a
+/// session.
+fn stop_failure_json(status: &str) -> Value {
+    serde_json::json!({"error": stop_failure_line(status), "status": status})
 }
 
 /// What `debug start` prints. The session is bound by opening `browserUrl`,
@@ -862,7 +857,7 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
 
 #[cfg(test)]
 mod debug_stop_exit_code_tests {
-    use super::{debug_stop_actually_stopped, stop_failure_output, stop_params};
+    use super::{debug_stop_actually_stopped, stop_failure_json, stop_failure_line, stop_params};
 
     #[test]
     fn stopped_status_is_success() {
@@ -887,18 +882,14 @@ mod debug_stop_exit_code_tests {
     #[test]
     fn stop_without_a_session_goes_to_stderr() {
         let status = "no active debug session";
-        let (stdout, stderr) = stop_failure_output(status, false);
-        assert!(stdout.is_none(), "{stdout:?}");
-        let line = stderr.expect("a stderr line");
+        let line = stop_failure_line(status);
         assert!(line.contains("no active debug session"), "{line}");
         assert!(!debug_stop_actually_stopped(status));
     }
 
     #[test]
     fn stop_without_a_session_has_an_error_key_in_json() {
-        let (stdout, stderr) = stop_failure_output("no active debug session", true);
-        assert!(stderr.is_none(), "{stderr:?}");
-        let object = stdout.expect("a JSON object for stdout");
+        let object = stop_failure_json("no active debug session");
         let error = object["error"].as_str().expect("an error string");
         assert!(error.contains("no active debug session"), "{error}");
         assert_eq!(object["status"], "no active debug session");
