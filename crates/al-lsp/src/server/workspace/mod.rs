@@ -1645,8 +1645,11 @@ fn zed_has_al_settings() -> bool {
 pub(crate) struct AppliedSettings {
     /// The old file, copied byte for byte. `None` when there was no old file.
     pub(crate) backup: Option<PathBuf>,
-    /// True when `backup` already existed from an earlier apply. This apply kept it and wrote no new backup.
+    /// True when `backup` already existed from an earlier apply. This apply kept it.
     pub(crate) backup_kept: bool,
+    /// A copy of the file as it was before this apply, written when an
+    /// earlier backup was kept and the file has changed since that backup.
+    pub(crate) dated_backup: Option<PathBuf>,
     /// Keys the recommendation set because the user had no value for them.
     pub(crate) added: Vec<String>,
     /// Keys where the user's value differs from the recommendation. The user's value stays.
@@ -1668,7 +1671,7 @@ pub(crate) fn apply_recommended_settings_at(
     path: &Path,
 ) -> Result<AppliedSettings, Box<dyn std::error::Error + Send + Sync>> {
     let settings_path = resolve_settings_target(path)?;
-    let (current, backup, backup_kept, mode) = if settings_path.exists() {
+    let (current, content, backup, backup_kept, mode) = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)?;
         let stripped = al_types::jsonc::strip_json_comments(&content);
         let current: serde_json::Value = serde_json::from_str(&stripped).map_err(|e| {
@@ -1696,9 +1699,15 @@ pub(crate) fn apply_recommended_settings_at(
             std::fs::write(&backup_path, content.as_bytes())?;
             copy_file_mode(&mode, &backup_path)?;
         }
-        (current, Some(backup_path), backup_kept, Some(mode))
+        (
+            current,
+            Some(content),
+            Some(backup_path),
+            backup_kept,
+            Some(mode),
+        )
     } else {
-        (serde_json::json!({}), None, false, None)
+        (serde_json::json!({}), None, None, false, None)
     };
 
     let mut added = Vec::new();
@@ -1708,14 +1717,107 @@ pub(crate) fn apply_recommended_settings_at(
 
     ensure_parent_dir(&settings_path)?;
     let output = serde_json::to_string_pretty(&merged)?;
+    // The rewrite drops comments. When the file changed after the kept
+    // backup, a dated copy keeps what the user added since.
+    let dated_backup = match (&content, &backup, &mode) {
+        (Some(content), Some(backup), Some(mode))
+            if backup_kept
+                && *content != output
+                && std::fs::read(backup).ok().as_deref() != Some(content.as_bytes()) =>
+        {
+            Some(write_dated_backup(&settings_path, content, mode)?)
+        }
+        _ => None,
+    };
     replace_file(&settings_path, &output, mode.as_ref())?;
 
     Ok(AppliedSettings {
         backup,
         backup_kept,
+        dated_backup,
         added,
         kept,
     })
+}
+
+/// How many dated backups of the settings file are kept.
+const DATED_BACKUPS_KEPT: usize = 5;
+
+/// Write `content` to `<settings>.<yyyymmdd-hhmmss>.bak` (UTC) and remove the
+/// oldest dated backups beyond [`DATED_BACKUPS_KEPT`].
+fn write_dated_backup(
+    settings_path: &Path,
+    content: &str,
+    mode: &std::fs::Permissions,
+) -> std::io::Result<PathBuf> {
+    let file_name = settings_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".to_string());
+    let parent = settings_path.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = utc_stamp(std::time::SystemTime::now());
+    let mut path = parent.join(format!("{file_name}.{stamp}.bak"));
+    let mut n = 1;
+    while std::fs::symlink_metadata(&path).is_ok() {
+        path = parent.join(format!("{file_name}.{stamp}-{n}.bak"));
+        n += 1;
+    }
+    std::fs::write(&path, content.as_bytes())?;
+    copy_file_mode(mode, &path)?;
+    prune_dated_backups(parent, &file_name);
+    Ok(path)
+}
+
+/// `yyyymmdd-hhmmss` in UTC.
+fn utc_stamp(time: std::time::SystemTime) -> String {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) =
+        al_runtime::interpreter::value::civil_from_days((secs / 86_400) as i64);
+    let rest = secs % 86_400;
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    )
+}
+
+/// Whether `name` is a dated backup of `file_name`.
+fn is_dated_backup(name: &str, file_name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(file_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".bak"))
+    else {
+        return false;
+    };
+    let bytes = stamp.as_bytes();
+    bytes.len() >= 15
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'-'
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+}
+
+fn prune_dated_backups(parent: &Path, file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut dated: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| is_dated_backup(&entry.file_name().to_string_lossy(), file_name))
+        .map(|entry| entry.path())
+        .collect();
+    dated.sort();
+    let excess = dated.len().saturating_sub(DATED_BACKUPS_KEPT);
+    for old in &dated[..excess] {
+        if let Err(error) = std::fs::remove_file(old) {
+            tracing::debug!(%error, path = %old.display(), "cannot remove an old settings backup");
+        }
+    }
 }
 
 /// The file that is read and written for `path`. A symbolic link resolves to
@@ -1782,6 +1884,12 @@ pub(crate) fn applied_settings_message(applied: &AppliedSettings) -> String {
                 "The backup from the first apply at {} was kept.",
                 backup.display()
             ));
+            if let Some(dated) = &applied.dated_backup {
+                parts.push(format!(
+                    "The settings.json from before this apply is in {}.",
+                    dated.display()
+                ));
+            }
         } else {
             parts.push(format!("The old settings.json is in {}.", backup.display()));
         }
@@ -2015,6 +2123,66 @@ mod settings_tests {
         assert!(text.contains("// comment"), "backup is now: {text}");
         assert!(second.backup_kept);
         assert!(applied_settings_message(&second).contains("from the first apply"));
+    }
+
+    #[test]
+    fn a_change_after_the_first_apply_gets_a_dated_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "// first\n{\"a\":1}").unwrap();
+        apply_recommended_settings_at(&path).unwrap();
+        let november = "// added in November\n{\"a\":1,\"b\":2}";
+        std::fs::write(&path, november).unwrap();
+
+        let second = apply_recommended_settings_at(&path).unwrap();
+
+        let dated = second.dated_backup.clone().expect("a dated backup");
+        assert_eq!(std::fs::read_to_string(&dated).unwrap(), november);
+        let name = dated.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_dated_backup(&name, "settings.json"), "named {name}");
+        assert!(applied_settings_message(&second).contains(&dated.display().to_string()));
+        let first = std::fs::read_to_string(dir.path().join("settings.json.bak")).unwrap();
+        assert!(first.contains("// first"));
+
+        // A third apply with nothing changed since writes no new copy.
+        let third = apply_recommended_settings_at(&path).unwrap();
+        assert!(third.dated_backup.is_none());
+    }
+
+    #[test]
+    fn at_most_five_dated_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for day in 1..=6 {
+            let old = dir
+                .path()
+                .join(format!("settings.json.2026010{day}-000000.bak"));
+            std::fs::write(old, "{}").unwrap();
+        }
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions();
+        std::fs::write(&path, "{}").unwrap();
+        let mode = std::fs::metadata(&path)
+            .map(|m| m.permissions())
+            .unwrap_or(mode);
+        let written = write_dated_backup(&path, "{\"new\":1}", &mode).unwrap();
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_dated_backup(name, "settings.json"))
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 5, "left: {left:?}");
+        assert!(!left.iter().any(|name| name.contains("20260101")));
+        assert!(!left.iter().any(|name| name.contains("20260102")));
+        assert!(written.exists());
+    }
+
+    #[test]
+    fn the_utc_stamp_names_the_date_and_time() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_764_421_445);
+        assert_eq!(utc_stamp(time), "20251129-130405");
     }
 
     /// Keeps user values, adds missing keys, and puts al-lsp first in the language servers.
