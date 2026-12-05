@@ -394,7 +394,9 @@ async fn compute_workspace_push_diagnostics(
         .as_ref()
         .map(|project| project.root.clone());
     let worker_workspace = std::sync::Arc::clone(&workspace);
-    let native = tokio::task::spawn_blocking(move || {
+    // With the cancel flag of the debounced task, so an aborted pass stops
+    // its walk between files.
+    let native = crate::server::cancel::spawn_blocking(move || {
         al_analysis::queries::diagnostics::workspace_syntax_diagnostics_at_root(
             &worker_workspace,
             &config,
@@ -521,7 +523,7 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
             Ok(staged) => staged,
             Err(error) => {
                 drop(generation);
-                if session.is_cancelled() {
+                if session.is_cancelled() || crate::server::cancel::is_cancelled() {
                     return false;
                 }
                 tracing::error!(%error, "project diagnostics generation failed");

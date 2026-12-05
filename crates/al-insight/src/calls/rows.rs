@@ -227,8 +227,22 @@ pub fn resolve_all_call_edges_from_rows<'a>(
     objects: impl IntoIterator<Item = &'a ObjectCallRows>,
     call_graph: &mut CallGraph,
 ) -> Result<usize, SourceGraphError> {
+    resolve_all_call_edges_from_rows_until(objects, call_graph, &|| false)
+}
+
+/// [`resolve_all_call_edges_from_rows`] that returns
+/// [`SourceGraphError::Cancelled`] when `stop` answers true before an object.
+/// The graph then holds part of the edges, so the caller drops it.
+pub fn resolve_all_call_edges_from_rows_until<'a>(
+    objects: impl IntoIterator<Item = &'a ObjectCallRows>,
+    call_graph: &mut CallGraph,
+    stop: &dyn Fn() -> bool,
+) -> Result<usize, SourceGraphError> {
     let mut resolved = 0;
     for object in objects {
+        if stop() {
+            return Err(SourceGraphError::Cancelled);
+        }
         call_graph.note_object_walked();
         let (kind, procedures, heads) = object.members()?;
         for row in procedures {

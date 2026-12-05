@@ -122,10 +122,16 @@ fn compute_transaction_lints(
     drop(cached_call_graph);
     // The call rows of the last build on this insight graph serve the
     // files not edited since.
-    let rows = workspace.workspace_call_rows(&insight)?;
-    al_insight::calls::resolve_all_call_edges_from_rows(
+    // The pass stops between files and between objects once the request
+    // is cancelled. `cached_project_pass` keeps no error, so a request that
+    // waited on this one runs the pass itself. The graph build above runs to
+    // the end, as other requests read its result.
+    let stop = al_project::cancel::cancelled;
+    let rows = workspace.workspace_call_rows_until(&insight, &stop)?;
+    al_insight::calls::resolve_all_call_edges_from_rows_until(
         rows.iter().flat_map(|file| file.iter()),
         &mut call_graph,
+        &stop,
     )?;
     drop(rows);
     // Replays the dependency summary edges of the last pass on the same
@@ -145,10 +151,16 @@ fn compute_transaction_lints(
         super::pass_rows::Same(std::sync::Arc::clone(&insight)),
         &files,
         |file| {
+            if stop() {
+                return Err(al_insight::calls::SourceGraphError::Cancelled);
+            }
             super::pass_rows::note(workspace, super::pass_rows::Work::Effects, 1);
             file_effects(file, &insight)
         },
     )?;
+    if stop() {
+        return Err(al_insight::calls::SourceGraphError::Cancelled.into());
+    }
     let summary_effects = collect_summary_effects(&dependency_files, &insight, false)?;
     let effects: Vec<&ProcedureEffects<'_>> = rows
         .iter()

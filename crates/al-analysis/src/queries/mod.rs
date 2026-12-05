@@ -55,6 +55,9 @@ use url::Url;
 pub enum WorkspaceQueryError {
     #[error("whole-workspace query refused an incomplete source snapshot: {reason}")]
     IncompleteSourceSnapshot { reason: String },
+    /// The request was cancelled before the query finished.
+    #[error("whole-workspace query was cancelled")]
+    Cancelled,
 }
 
 impl From<crate::workspace_sources::WorkspaceSourceError> for WorkspaceQueryError {

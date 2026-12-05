@@ -105,6 +105,19 @@ impl Workspace {
         &self,
         insight: &Arc<InsightGraph>,
     ) -> Result<Vec<Arc<[ObjectCallRows]>>, SourceGraphError> {
+        self.workspace_call_rows_until(insight, &|| false)
+    }
+
+    /// [`Self::workspace_call_rows`] that returns
+    /// [`SourceGraphError::Cancelled`] when `stop` answers true before a file
+    /// it reads, and then keeps none of the files it read. A call graph build
+    /// that other requests wait on does not stop: it calls
+    /// [`Self::workspace_call_rows`].
+    pub fn workspace_call_rows_until(
+        &self,
+        insight: &Arc<InsightGraph>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Arc<[ObjectCallRows]>>, SourceGraphError> {
         let files = self.indexed_files()?;
         let symbols_generation = self.symbols.generation();
         let cache = &self.call_graph_reuse.rows;
@@ -150,6 +163,9 @@ impl Workspace {
         for (file, slot) in files.iter().zip(found.iter_mut()) {
             if slot.is_some() {
                 continue;
+            }
+            if stop() {
+                return Err(SourceGraphError::Cancelled);
             }
             let rows: Arc<[ObjectCallRows]> = file
                 .objects

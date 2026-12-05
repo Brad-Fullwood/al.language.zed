@@ -699,3 +699,42 @@ fn the_kept_syntax_findings_follow_the_lint_rules_of_each_request() {
     );
     assert_eq!(lint_codes(&AlConfig::default()), all);
 }
+
+/// A transaction pass and a project syntax walk that run after their request
+/// was cancelled read no file and keep nothing, so the next request gets the
+/// result of a workspace that never saw the cancelled one.
+#[test]
+fn a_cancelled_pause_reads_no_file_and_keeps_nothing() {
+    let ws = cost_workspace();
+    // A new procedure gives a new insight graph, so the effects of every
+    // file and the syntax findings of the edited one are not kept.
+    let added = EDITED.replace(
+        "    procedure Third()",
+        "    procedure Fourth()\n    begin\n    end;\n\n    procedure Third()",
+    );
+    type_state(&ws, "Edited", &added);
+    // The shared call graph build runs to the end for a cancelled request
+    // too, as other requests read it, so it is built first.
+    drop(ws.get_or_build_call_graph().unwrap());
+    let flag = al_project::cancel::CancelFlag::default();
+    flag.cancel();
+    let config = AlConfig::default();
+    let before = pass_work(&ws);
+    let (transaction, syntax) = al_project::cancel::run_with(&flag, || {
+        (
+            transaction_diagnostics_for_uri(&ws, &uri_of("Edited"), &config, None),
+            workspace_syntax_diagnostics_at_root(&ws, &config, None),
+        )
+    });
+    let read = pass_work(&ws) - before;
+    eprintln!("files read after the cancel: {read:?}");
+    assert_eq!(read, PassWork::default(), "files read after the cancel");
+    assert!(transaction.is_empty(), "{transaction:?}");
+    assert!(
+        matches!(syntax, Err(super::WorkspaceQueryError::Cancelled)),
+        "{syntax:?}"
+    );
+    let fresh = cost_workspace();
+    type_state(&fresh, "Edited", &added);
+    assert_eq!(results(&ws), results(&fresh));
+}

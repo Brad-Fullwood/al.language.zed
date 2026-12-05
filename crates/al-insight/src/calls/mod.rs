@@ -58,6 +58,9 @@ pub enum SourceGraphError {
         object: String,
         member: String,
     },
+    /// The caller cancelled the walk. Nothing it read was kept.
+    #[error("the call graph walk was cancelled")]
+    Cancelled,
 }
 
 fn indexed_object_kind(

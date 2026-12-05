@@ -192,11 +192,14 @@ pub fn workspace_syntax_diagnostics_at_root(
     // which the per file key holds. They are kept with every lint rule on,
     // and the configuration picks the rules on each read.
     let cache = native_pass_cache(workspace);
+    // The walk stops between files once the request is cancelled.
     let found = super::pass_rows::per_file(&cache.syntax, (), &files, |file| {
+        if al_project::cancel::cancelled() {
+            return Err(super::WorkspaceQueryError::Cancelled);
+        }
         super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, 1);
-        Ok::<_, std::convert::Infallible>(all_diagnostics_from_tree(&file.entry.1, &file.entry.0))
-    })
-    .unwrap_or_else(|never| match never {});
+        Ok(all_diagnostics_from_tree(&file.entry.1, &file.entry.0))
+    })?;
     let mut results: Vec<_> = files
         .into_iter()
         .zip(found)
@@ -769,6 +772,10 @@ fn native_transaction_diagnostics(
                     ));
                 }
             }
+            // A cancelled request reads no result.
+            Err(al_workspace::CallGraphBuildError::SourceGraph(
+                al_insight::calls::SourceGraphError::Cancelled,
+            )) => {}
             Err(error) => {
                 diagnostics.push((
                     diagnostic_anchor_path(workspace, project_root),
@@ -1513,12 +1520,21 @@ pub(super) mod tests {
 
         let flag = al_project::cancel::CancelFlag::default();
         flag.cancel();
+        let before = super::super::pass_rows::pass_work(&ws);
         let cancelled = al_project::cancel::run_with(&flag, || {
             syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None)
         });
         assert!(
             cancelled.iter().all(|d| d.code != "AL-NC001"),
             "the cancelled walk went on: {cancelled:?}"
+        );
+        // No file is read after the cancel: the facts walk stops before its
+        // first file, and the per file rules before theirs.
+        let read = super::super::pass_rows::pass_work(&ws) - before;
+        assert_eq!(
+            read,
+            super::super::pass_rows::PassWork::default(),
+            "files read after the cancel"
         );
 
         let complete = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);

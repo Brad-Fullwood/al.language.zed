@@ -122,6 +122,7 @@ pub(crate) fn per_file<K: PartialEq, V, E>(
 /// Files each part of the project passes read, across passes. For tests.
 #[derive(Default)]
 pub(crate) struct WorkCounts {
+    facts: AtomicUsize,
     effects: AtomicUsize,
     syntax: AtomicUsize,
     bound: AtomicUsize,
@@ -132,6 +133,7 @@ pub(crate) struct WorkCounts {
 /// Which part of a pass read a file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Work {
+    Facts,
     Effects,
     Syntax,
     Bound,
@@ -142,6 +144,7 @@ pub(crate) enum Work {
 impl WorkCounts {
     fn counter(&self, work: Work) -> &AtomicUsize {
         match work {
+            Work::Facts => &self.facts,
             Work::Effects => &self.effects,
             Work::Syntax => &self.syntax,
             Work::Bound => &self.bound,
@@ -167,6 +170,8 @@ pub struct PassWork {
     /// Files whose call sites were read, by the call graph builds and the
     /// transaction passes.
     pub call_sites: u64,
+    /// Files whose native rule facts were computed.
+    pub facts: usize,
     /// Files whose effects the transaction pass collected.
     pub effects: usize,
     /// Files whose syntax diagnostics were computed by the project pass.
@@ -185,6 +190,7 @@ impl std::ops::Sub for PassWork {
     fn sub(self, before: PassWork) -> PassWork {
         PassWork {
             call_sites: self.call_sites - before.call_sites,
+            facts: self.facts - before.facts,
             effects: self.effects - before.effects,
             syntax: self.syntax - before.syntax,
             bound: self.bound - before.bound,
@@ -202,6 +208,7 @@ pub fn pass_work(workspace: &Workspace) -> PassWork {
     let read = |work| cache.work.counter(work).load(Ordering::Relaxed);
     PassWork {
         call_sites: workspace.call_site_files_read(),
+        facts: read(Work::Facts),
         effects: read(Work::Effects),
         syntax: read(Work::Syntax),
         bound: read(Work::Bound),

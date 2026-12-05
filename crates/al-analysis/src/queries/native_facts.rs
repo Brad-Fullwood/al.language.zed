@@ -182,11 +182,19 @@ pub(crate) fn facts(workspace: &Workspace) -> Facts {
             None => pending.push((path.clone(), entry)),
         }
     }
+    // The walk stops between files once the request is cancelled. The facts
+    // computed so far are each complete and stored, and the files after them
+    // keep their old facts, whose parse no longer matches, so the next pass
+    // computes them.
     let changed: Vec<(PathBuf, Arc<FileFacts>)> = pending
         .into_iter()
-        .map(|(path, entry)| {
+        .map_while(|(path, entry)| {
+            if al_project::cancel::cancelled() {
+                return None;
+            }
+            super::pass_rows::note(workspace, super::pass_rows::Work::Facts, 1);
             let facts = entry_facts(&path, entry, cache);
-            (path, facts)
+            Some((path, facts))
         })
         .collect();
 

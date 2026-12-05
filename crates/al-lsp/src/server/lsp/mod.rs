@@ -765,21 +765,25 @@ impl AlServer {
         let semantic_diagnostic_cache = Arc::clone(&self.semantic_diagnostic_cache);
         let workspace_diagnostic_uris = Arc::clone(&self.workspace_diagnostic_uris);
         let session = self.session.clone();
-        *guard = Some(tokio::spawn(async move {
-            tokio::time::sleep(WORKSPACE_DIAGNOSTICS_DEBOUNCE).await;
-            if session.is_cancelled() {
-                return;
-            }
-            crate::server::diagnostics::publish_workspace_diagnostics_parts(
-                workspace,
-                client,
-                semantic_diagnostic_cache,
-                workspace_diagnostic_uris,
-                None,
-                &session,
-            )
-            .await;
-        }));
+        // Under `cancellable`, so the abort a newer keystroke sends stops the
+        // blocking walk of a running pass too.
+        *guard = Some(tokio::spawn(crate::server::cancel::cancellable(
+            async move {
+                tokio::time::sleep(WORKSPACE_DIAGNOSTICS_DEBOUNCE).await;
+                if session.is_cancelled() {
+                    return;
+                }
+                crate::server::diagnostics::publish_workspace_diagnostics_parts(
+                    workspace,
+                    client,
+                    semantic_diagnostic_cache,
+                    workspace_diagnostic_uris,
+                    None,
+                    &session,
+                )
+                .await;
+            },
+        )));
     }
 
     /// Cancel a pending project-scope republish (a save or close supersedes it).
