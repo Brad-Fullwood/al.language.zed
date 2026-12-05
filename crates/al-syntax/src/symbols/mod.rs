@@ -11,6 +11,14 @@ mod variables;
 #[cfg(test)]
 mod test_support;
 
+/// How deep the outline nests sections, controls, data items and
+/// executable scopes. A symbol at this depth is listed without its
+/// children. Each level is a native call of about 5 KiB in a debug build,
+/// so a generated or hostile file with thousands of nested `group` or
+/// `begin` blocks would otherwise overflow the thread stack. 64 levels fit
+/// in a 512 KiB stack. AL code written by hand stays far below it.
+pub(crate) const MAX_SYMBOL_DEPTH: usize = 64;
+
 use crate::types::SyntaxDocumentSymbol as DocumentSymbol;
 use object::{extract_namespace_symbol, extract_object_symbol};
 use tracing::debug;

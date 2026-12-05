@@ -282,32 +282,35 @@ pub(crate) fn collect_ast_sections_in(
     Ok(sections)
 }
 
+/// Walks with an explicit stack, so deeply nested blocks cannot overflow the
+/// thread stack. Children are pushed in reverse to keep document order.
 fn collect_ast_sections_from_node(
-    node: tree_sitter::Node<'_>,
+    root: tree_sitter::Node<'_>,
     source: &str,
     target_keywords: &[&str],
     sections: &mut Vec<AstObjectSection>,
 ) -> Result<(), String> {
-    if node.kind() == "object_section" {
-        let keyword_node = node
-            .child_by_field_name("keyword")
-            .ok_or_else(|| "object section has no keyword node".to_string())?;
-        let keyword = keyword_node
-            .utf8_text(source.as_bytes())
-            .map_err(|error| format!("object-section keyword is not UTF-8: {error}"))?
-            .trim()
-            .to_ascii_lowercase();
-        if target_keywords
-            .iter()
-            .any(|target| keyword.eq_ignore_ascii_case(target))
-        {
-            sections.push(parse_ast_section(node, source, keyword)?);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "object_section" {
+            let keyword_node = node
+                .child_by_field_name("keyword")
+                .ok_or_else(|| "object section has no keyword node".to_string())?;
+            let keyword = keyword_node
+                .utf8_text(source.as_bytes())
+                .map_err(|error| format!("object-section keyword is not UTF-8: {error}"))?
+                .trim()
+                .to_ascii_lowercase();
+            if target_keywords
+                .iter()
+                .any(|target| keyword.eq_ignore_ascii_case(target))
+            {
+                sections.push(parse_ast_section(node, source, keyword)?);
+            }
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_ast_sections_from_node(child, source, target_keywords, sections)?;
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
     }
     Ok(())
 }

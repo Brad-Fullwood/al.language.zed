@@ -7,7 +7,11 @@ use crate::ts_range_to_syntax as ts_range_to_lsp;
 use crate::types::{SyntaxDocumentSymbol as DocumentSymbol, SyntaxSymbolKind as SymbolKind};
 use tree_sitter::Node;
 
-pub(super) fn extract_section_symbol(node: Node, source: &[u8]) -> Option<DocumentSymbol> {
+pub(super) fn extract_section_symbol(
+    node: Node,
+    source: &[u8],
+    depth: usize,
+) -> Option<DocumentSymbol> {
     let keyword_node = node.child_by_field_name("keyword")?;
     let keyword = keyword_node
         .utf8_text(source)
@@ -26,7 +30,7 @@ pub(super) fn extract_section_symbol(node: Node, source: &[u8]) -> Option<Docume
     // (the grammar's key_declaration rule only matches `key(...)` in tables).
     // The dataitem name is the first identifier in the parenthesized block.
     if keyword.eq_ignore_ascii_case("dataitem") {
-        return extract_dataitem_from_section(node, source);
+        return extract_dataitem_from_section(node, source, depth);
     }
 
     // Table `field(ID; "Name"; Type) { }` — extract the field name from the
@@ -39,7 +43,7 @@ pub(super) fn extract_section_symbol(node: Node, source: &[u8]) -> Option<Docume
             let selection_range = ts_range_to_lsp(&paren.range(), source);
             let mut children = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                extract_section_body_children(body, source, &mut children);
+                extract_section_body_children(body, source, &mut children, depth + 1);
             }
             return Some(DocumentSymbol {
                 name,
@@ -85,7 +89,7 @@ pub(super) fn extract_section_symbol(node: Node, source: &[u8]) -> Option<Docume
 
     let mut children = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
-        extract_section_body_children(body, source, &mut children);
+        extract_section_body_children(body, source, &mut children, depth + 1);
     }
 
     Some(DocumentSymbol {
@@ -178,7 +182,11 @@ pub(super) fn extract_enum_value_from_section(node: Node, source: &[u8]) -> Opti
 /// Children of the parenthesized_block: `(`, identifier(name), `;`, quoted_identifier(source), `)`.
 /// We take the first identifier/quoted_identifier as the dataitem name and recurse into the
 /// body for nested triggers/sections.
-pub(super) fn extract_dataitem_from_section(node: Node, source: &[u8]) -> Option<DocumentSymbol> {
+pub(super) fn extract_dataitem_from_section(
+    node: Node,
+    source: &[u8],
+    depth: usize,
+) -> Option<DocumentSymbol> {
     let range = ts_range_to_lsp(&node.range(), source);
 
     let mut paren_node = None;
@@ -214,7 +222,7 @@ pub(super) fn extract_dataitem_from_section(node: Node, source: &[u8]) -> Option
 
     let mut children = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
-        extract_section_body_children(body, source, &mut children);
+        extract_section_body_children(body, source, &mut children, depth + 1);
     }
 
     Some(DocumentSymbol {
@@ -235,9 +243,14 @@ pub(super) fn extract_section_body_children(
     body: Node,
     source: &[u8],
     symbols: &mut Vec<DocumentSymbol>,
+    depth: usize,
 ) {
-    // Use an explicit frame stack so deeply nested blocks cannot overflow the
-    // native stack. Frames preserve depth-first emission order.
+    // A section, control or data item body is walked by a call per level,
+    // so the depth is capped. Plain braced blocks use the frame stack below,
+    // which keeps depth-first emission order.
+    if depth >= super::MAX_SYMBOL_DEPTH {
+        return;
+    }
     struct Frame<'t> {
         children: Vec<Node<'t>>,
         idx: usize,
@@ -265,7 +278,7 @@ pub(super) fn extract_section_body_children(
         top.idx += 1;
         match child.kind() {
             "object_section" | "key_section" => {
-                if let Some(sym) = extract_section_symbol(child, source) {
+                if let Some(sym) = extract_section_symbol(child, source, depth) {
                     symbols.push(sym);
                 }
             }
@@ -294,7 +307,7 @@ pub(super) fn extract_section_body_children(
                 }
             }
             "metadata_keyword" => {
-                if let Some(sym) = try_extract_page_control(child, source) {
+                if let Some(sym) = try_extract_page_control(child, source, depth) {
                     // Skip siblings consumed by the page control (paren +
                     // braced_block): advance past the body block.
                     while let Some(&sibling) = top.children.get(top.idx) {
@@ -717,7 +730,7 @@ report 50102 "R2" { rendering { layout(L) { } } requestpage { layout { } } datas
             .and_then(|kw| kw.parent())
             .expect("dataitem object_section");
         let sym =
-            extract_dataitem_from_section(section, src.as_bytes()).expect("dataitem has a name");
+            extract_dataitem_from_section(section, src.as_bytes(), 0).expect("dataitem has a name");
         assert_eq!(sym.name, "StagingRec");
         assert_eq!(sym.kind, SymbolKind::Class);
         assert_eq!(sym.detail.as_deref(), Some("dataitem"));

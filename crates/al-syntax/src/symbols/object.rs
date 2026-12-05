@@ -111,7 +111,7 @@ fn extract_body_children(body: Node, source: &[u8], symbols: &mut Vec<DocumentSy
             // field (`kw_keys`, text "keys") maps to SymbolKind::Key and its
             // body's key_declarations become child key symbols.
             "object_section" | "key_section" => {
-                if let Some(sym) = extract_section_symbol(child, source) {
+                if let Some(sym) = extract_section_symbol(child, source, 0) {
                     symbols.push(sym);
                 }
             }
