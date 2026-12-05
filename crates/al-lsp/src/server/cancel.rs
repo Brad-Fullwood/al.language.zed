@@ -66,8 +66,16 @@ pub(crate) mod test_pause {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    pub(super) struct Pause {
-        semaphore: usize,
+    #[derive(PartialEq, Eq)]
+    enum Key {
+        /// The semaphore whose permit the work holds.
+        Semaphore(usize),
+        /// The daemon method whose offloaded work it is.
+        Method(&'static str),
+    }
+
+    pub(crate) struct Pause {
+        key: Key,
         released: Mutex<bool>,
         wake: Condvar,
         arrived: AtomicUsize,
@@ -96,10 +104,9 @@ pub(crate) mod test_pause {
         }
     }
 
-    /// Pause the blocking work started under a permit of `semaphore`.
-    pub(crate) fn pause_work_of(semaphore: &Arc<tokio::sync::Semaphore>) -> PauseGuard {
+    fn register(key: Key) -> PauseGuard {
         let pause = Arc::new(Pause {
-            semaphore: Arc::as_ptr(semaphore) as usize,
+            key,
             released: Mutex::new(false),
             wake: Condvar::new(),
             arrived: AtomicUsize::new(0),
@@ -108,20 +115,38 @@ pub(crate) mod test_pause {
         PauseGuard(pause)
     }
 
-    pub(super) fn pause_for(held: Option<&Arc<dyn Any + Send + Sync>>) -> Option<Arc<Pause>> {
-        let permit =
-            held.and_then(|held| held.downcast_ref::<tokio::sync::OwnedSemaphorePermit>())?;
-        let semaphore = Arc::as_ptr(permit.semaphore()) as usize;
+    fn find(key: &Key) -> Option<Arc<Pause>> {
         PAUSES
             .lock()
             .unwrap()
             .iter()
-            .find(|pause| pause.semaphore == semaphore)
+            .find(|pause| pause.key == *key)
             .cloned()
     }
 
+    /// Pause the blocking work started under a permit of `semaphore`.
+    pub(crate) fn pause_work_of(semaphore: &Arc<tokio::sync::Semaphore>) -> PauseGuard {
+        register(Key::Semaphore(Arc::as_ptr(semaphore) as usize))
+    }
+
+    /// Pause the offloaded work of the daemon `method`. A test that uses it
+    /// owns that method name: no other test may offload it meanwhile.
+    pub(crate) fn pause_method(method: &'static str) -> PauseGuard {
+        register(Key::Method(method))
+    }
+
+    pub(crate) fn pause_for_method(method: &'static str) -> Option<Arc<Pause>> {
+        find(&Key::Method(method))
+    }
+
+    pub(super) fn pause_for(held: Option<&Arc<dyn Any + Send + Sync>>) -> Option<Arc<Pause>> {
+        let permit =
+            held.and_then(|held| held.downcast_ref::<tokio::sync::OwnedSemaphorePermit>())?;
+        find(&Key::Semaphore(Arc::as_ptr(permit.semaphore()) as usize))
+    }
+
     impl Pause {
-        pub(super) fn wait(&self) {
+        pub(crate) fn wait(&self) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
             let released = self.released.lock().unwrap();
             let _ = self

@@ -1486,3 +1486,57 @@ fn unit_tests_keep_summaries_out_of_the_user_data_dir() {
     let _ = std::fs::remove_file(unit_test_sentinel());
     assert!(settings_prompt_needed());
 }
+
+/// `al.reindex` aborts the running reindex task, but its blocking scan runs
+/// on. The scan holds the build lock until it returns, so a second reindex
+/// cannot start its scan beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_reindex_waits_for_the_first_scan() {
+    let root = tempfile::tempdir().expect("temporary workspace");
+    std::fs::write(
+        root.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Twice","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(root.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+    let service = test_server();
+    let server = service.inner();
+    let hold = Arc::new(std::sync::Barrier::new(2));
+    *server.init_controls.scan_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let start = || {
+        let workspace = Arc::clone(&server.workspace);
+        let client = server.client.clone();
+        let controls = Arc::clone(&server.init_controls);
+        let uri = Url::from_directory_path(root.path()).expect("workspace URI");
+        tokio::spawn(async move {
+            initialize_workspace(workspace, client, Some(uri), None, None, &controls).await
+        })
+    };
+    let barrier_wait = |hold: &Arc<std::sync::Barrier>| {
+        let hold = Arc::clone(hold);
+        tokio::task::spawn_blocking(move || {
+            hold.wait();
+        })
+    };
+
+    let first = start();
+    barrier_wait(&hold).await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(
+        server.init_controls.index_build.try_lock().is_err(),
+        "the aborted reindex let go of the build lock while its scan runs"
+    );
+
+    *server.init_controls.scan_hold.lock().unwrap() = None;
+    let second = start();
+    barrier_wait(&hold).await.unwrap();
+    second.await.unwrap().expect("the second reindex succeeds");
+    assert_eq!(
+        server
+            .init_controls
+            .scans_started
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+}

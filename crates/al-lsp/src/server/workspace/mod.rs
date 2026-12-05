@@ -23,6 +23,13 @@ pub(crate) struct InitControls {
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
     /// Held by each blocking source scan or package load, so at most one runs per server.
     pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+    /// Tests hold the source scan here: two waits, one when it starts and
+    /// one before it scans.
+    #[cfg(test)]
+    pub(crate) scan_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// How many source scans have started.
+    #[cfg(test)]
+    pub(crate) scans_started: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Clears the prompt flag when dropped, so an aborted or panicking prompt task frees the flag.
@@ -183,8 +190,21 @@ pub(crate) async fn initialize_workspace(
             // moves into the closure, so it is released when the closure returns, even if
             // this task was aborted.
             let build_lock = controls.index_build.clone().lock_owned().await;
+            #[cfg(test)]
+            let (scan_hold, scans_started) = (
+                controls.scan_hold.lock().unwrap().clone(),
+                Arc::clone(&controls.scans_started),
+            );
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
                 let _build_lock = build_lock;
+                #[cfg(test)]
+                {
+                    scans_started.fetch_add(1, Ordering::SeqCst);
+                    if let Some(hold) = scan_hold {
+                        hold.wait();
+                        hold.wait();
+                    }
+                }
                 let staged = al_source::file_index::FileIndex::new();
                 staged.scan(&source_root).map(|count| (staged, count))
             })
