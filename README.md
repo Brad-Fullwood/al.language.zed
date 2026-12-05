@@ -142,7 +142,7 @@ Current MCP tools:
 - `al_suggestevent` - suggest integration event publishers to subscribe to, by tracing the call/event graph from a procedure, table, or event.
 - `al_testclassify` - classify every discovered AL test by where it runs (local interpreter or live BC), with the reasons behind each decision.
 - `al_testcoverage` - report conservative qualified/transitive static coverage across the workspace. Ambiguous overload targets are returned in `unresolvedCalls` and are not credited. No live BC required.
-- `al_testsnapshot` - capture breakpoint-sampled variables while one exact test method runs on live BC.
+- `al_testsnapshot` - meant to capture breakpoint-sampled variables while one exact test method runs on live BC. It needs the TestRunnerHub client and returns a "not implemented" error.
 - `al_testsnapshotreplay` - meant to re-run the test recorded by a baseline snapshot on live BC and return field-level divergences. It needs the TestRunnerHub client and returns a "not implemented" error.
 - `al_depgraph` - build a GUID-keyed graph from the current `app.json` and loaded `.app` manifests, including implicit/transitive dependencies, missing packages, and real minimum-version conflicts, as JSON or Graphviz `dot`.
 - `al_freeids` - pick the next free object ID, table field number or enum value ordinal inside the `app.json` idRanges, counting every object in the workspace and every dependency package object in the same range. A table extension's fields are checked against the base table and the other extensions of it.
@@ -707,4 +707,4 @@ cover.
 
 ## License
 
-MIT.
+MIT, see [LICENSE](LICENSE).
