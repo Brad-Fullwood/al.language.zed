@@ -1,10 +1,27 @@
-//! Replays the server results of `tests/fixtures/builtins_server.txt` through
-//! the interpreter. Each row is one AL procedure that sets `Res: Text`. A row
-//! whose local result differs from the server's must be listed under `differ`
-//! in `tests/fixtures/builtins_open.txt`, and a listed row that stops differing
-//! fails the test, so that file is the list of open differences. A second test
-//! checks that every builtin the dispatch knows has a server row or a
-//! `no-server-row` entry in the same file.
+//! Replays the server results of `tests/fixtures/builtins_server.txt` and
+//! `tests/fixtures/runtime_server.txt` through the interpreter. Each row is one
+//! AL procedure that sets `Res: Text`, and the tables, enums and codeunits the
+//! rows name are in `tests/fixtures/runtime_server_objects.al`. A row whose
+//! local result differs from the server's must be listed under `differ` in
+//! `tests/fixtures/builtins_open.txt`, and a row the runtime reports as not run
+//! locally (the tagged gap) under `gap`. A listed row that matches, or that
+//! changes from one kind to the other, fails the test, so that file is the
+//! list of open items. The text of
+//! an error is compared in full, and its code too when the local error carries
+//! one. A second test checks that every builtin the dispatch knows has a
+//! passing server row or a `no-server-row` entry in the same file.
+//!
+//! Server checks that need a test runner or a second session cannot be
+//! replayed here. They are pinned by these tests:
+//! - S6 and the T8 test runner rows (asserterror around an unhandled Confirm,
+//!   Message or StrMenu, the ConfirmHandler question text, globals of a test
+//!   codeunit across test methods, asserterror with no error inside a test):
+//!   `unhandled_ui_errors_follow_the_server_text` in `dispatch/routing.rs` and
+//!   the router tests of `al-test` that route an unhandled UI call.
+//! - S1 cases with local procedures of the probe codeunit (S1-1 to S1-3, S1-7,
+//!   S1-8): `try_function_tests.rs`.
+//! - S5 and D4, D5 (rows changed during a loop): `records_tests.rs`.
+//! - D7 (recursion depth): `gap_tests.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,32 +36,48 @@ use crate::interpreter::records::{
     DICTIONARY_METHODS, LIST_METHODS, RECORD_METHODS, TEXTBUILDER_METHODS, TEXT_METHODS,
 };
 use crate::interpreter::scope::Eval;
-use crate::interpreter::value::Value;
+use crate::interpreter::value::{Value, ERROR_TYPE_UNSUPPORTED};
 use crate::test_support::MockSource as Workspace;
 
-const SERVER_ROWS: &str = include_str!("../../tests/fixtures/builtins_server.txt");
+/// The fixture files, each with its own locals.
+const SERVER_FILES: &[&str] = &[
+    include_str!("../../tests/fixtures/builtins_server.txt"),
+    include_str!("../../tests/fixtures/runtime_server.txt"),
+];
 const OPEN_ITEMS: &str = include_str!("../../tests/fixtures/builtins_open.txt");
-
-/// The enum the fixture's `Col` local refers to, as the server probe declared it.
-const COLOR_ENUM: &str = r#"enum 50170 "Chk Color"
-{
-    Extensible = false;
-    value(0; Red) { Caption = 'Red Cap'; }
-    value(1; "Light Blue") { Caption = 'Light Blue Cap'; }
-}
-"#;
+/// The objects the server probe declared next to its cases.
+const SERVER_OBJECTS: &str = include_str!("../../tests/fixtures/runtime_server_objects.al");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Ok(String),
-    Error(String),
+    /// The error text and its code. A local error with no code has `None`.
+    Error(String, Option<String>),
+    /// A local tagged gap: the runtime reports the test as not run locally.
+    Gap(String),
+}
+
+impl Outcome {
+    /// Whether the local result matches this server result. The code is
+    /// compared when the local error carries one.
+    fn matched_by(&self, local: &Outcome) -> bool {
+        match (self, local) {
+            (Outcome::Ok(server), Outcome::Ok(local)) => server == local,
+            (Outcome::Error(server, server_code), Outcome::Error(local, local_code)) => {
+                server == local && (local_code.is_none() || local_code == server_code)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Outcome::Ok(text) => write!(f, "ok {text:?}"),
-            Outcome::Error(text) => write!(f, "error {text:?}"),
+            Outcome::Error(text, Some(code)) => write!(f, "error {text:?} {code}"),
+            Outcome::Error(text, None) => write!(f, "error {text:?} (no code)"),
+            Outcome::Gap(text) => write!(f, "not run locally: {text:?}"),
         }
     }
 }
@@ -53,11 +86,11 @@ struct Row {
     id: String,
     statements: String,
     server: Outcome,
+    /// `(name, declaration)` of each local of the row's fixture file.
+    locals: Arc<Vec<(String, String)>>,
 }
 
 struct Fixture {
-    /// `(name, declaration)` of each local, in fixture order.
-    locals: Vec<(String, String)>,
     rows: Vec<Row>,
 }
 
@@ -72,45 +105,60 @@ fn parse_json_string(text: &str) -> (String, &str) {
 }
 
 fn fixture() -> Fixture {
-    let mut locals = Vec::new();
     let mut rows = Vec::new();
-    for line in SERVER_ROWS.lines() {
-        if let Some(local) = line.strip_prefix("# local ") {
-            let name = local.split(':').next().expect("a local name").trim();
-            locals.push((name.to_string(), local.to_string()));
-            continue;
+    for file in SERVER_FILES {
+        let mut locals = Vec::new();
+        for line in file.lines() {
+            if let Some(local) = line.strip_prefix("# local ") {
+                let name = local.split(':').next().expect("a local name").trim();
+                locals.push((name.to_string(), local.to_string()));
+            }
         }
-        if line.starts_with('#') || line.trim().is_empty() {
-            continue;
+        let locals = Arc::new(locals);
+        for line in file.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let mut fields = line.splitn(3, '\t');
+            let id = fields.next().expect("an id").to_string();
+            let statements = fields.next().expect("statements").to_string();
+            let outcome = fields.next().expect("an outcome");
+            let server = if let Some(rest) = outcome.strip_prefix("ok ") {
+                let (text, rest) = parse_json_string(rest);
+                assert!(rest.trim().is_empty(), "row {id}: text after the result");
+                Outcome::Ok(text)
+            } else if let Some(rest) = outcome.strip_prefix("error ") {
+                let (text, rest) = parse_json_string(rest);
+                let code = rest.trim();
+                assert!(
+                    !code.is_empty() && !code.contains(char::is_whitespace),
+                    "row {id}: an error needs one code after its text"
+                );
+                Outcome::Error(text, Some(code.to_string()))
+            } else {
+                panic!("row {id}: unknown outcome {outcome}");
+            };
+            rows.push(Row {
+                id,
+                statements,
+                server,
+                locals: locals.clone(),
+            });
         }
-        let mut fields = line.splitn(3, '\t');
-        let id = fields.next().expect("an id").to_string();
-        let statements = fields.next().expect("statements").to_string();
-        let outcome = fields.next().expect("an outcome");
-        let server = if let Some(rest) = outcome.strip_prefix("ok ") {
-            Outcome::Ok(parse_json_string(rest).0)
-        } else if let Some(rest) = outcome.strip_prefix("error ") {
-            Outcome::Error(parse_json_string(rest).0)
-        } else {
-            panic!("row {id}: unknown outcome {outcome}");
-        };
-        rows.push(Row {
-            id,
-            statements,
-            server,
-        });
     }
-    Fixture { locals, rows }
+    Fixture { rows }
 }
 
-/// The `differ` and `no-server-row` entries of `builtins_open.txt`.
+/// The `differ`, `gap` and `no-server-row` entries of `builtins_open.txt`.
 struct OpenItems {
     differ: BTreeMap<String, String>,
+    gap: BTreeMap<String, String>,
     no_server_row: BTreeMap<String, String>,
 }
 
 fn open_items() -> OpenItems {
     let mut differ = BTreeMap::new();
+    let mut gap = BTreeMap::new();
     let mut no_server_row = BTreeMap::new();
     for line in OPEN_ITEMS.lines() {
         if line.starts_with('#') || line.trim().is_empty() {
@@ -123,6 +171,7 @@ fn open_items() -> OpenItems {
         assert!(!reason.trim().is_empty(), "{kind} {key} needs a reason");
         let target = match kind {
             "differ" => &mut differ,
+            "gap" => &mut gap,
             "no-server-row" => &mut no_server_row,
             other => panic!("unknown entry kind {other}"),
         };
@@ -130,6 +179,7 @@ fn open_items() -> OpenItems {
     }
     OpenItems {
         differ,
+        gap,
         no_server_row,
     }
 }
@@ -157,7 +207,7 @@ fn cases_codeunit(fixture: &Fixture) -> String {
             "    procedure {}() Res: Text\n",
             procedure_name(index)
         ));
-        let declared: Vec<&String> = fixture
+        let declared: Vec<&String> = row
             .locals
             .iter()
             .filter(|(name, _)| used.contains(&name.to_ascii_lowercase()))
@@ -181,8 +231,8 @@ fn cases_codeunit(fixture: &Fixture) -> String {
 fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
     let workspace = Arc::new(Workspace::new());
     workspace.file_index.add_file(
-        std::path::PathBuf::from("/ws/ChkColor.al"),
-        COLOR_ENUM.to_string(),
+        std::path::PathBuf::from("/ws/ServerObjects.al"),
+        SERVER_OBJECTS.to_string(),
     );
     workspace.file_index.add_file(
         std::path::PathBuf::from("/ws/ChkBuiltinCases.al"),
@@ -199,8 +249,13 @@ fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
             ) {
                 Eval::Normal(Value::Text(text) | Value::Code(text))
                 | Eval::Exit(Value::Text(text) | Value::Code(text)) => Outcome::Ok(text),
-                Eval::Error(error) => Outcome::Error(error.message),
-                other => Outcome::Error(format!("the procedure ended with {other:?}")),
+                Eval::Error(error)
+                    if error.error_type.as_deref() == Some(ERROR_TYPE_UNSUPPORTED) =>
+                {
+                    Outcome::Gap(error.message)
+                }
+                Eval::Error(error) => Outcome::Error(error.message, error.code),
+                other => Outcome::Error(format!("the procedure ended with {other:?}"), None),
             }
         })
         .collect()
@@ -212,31 +267,54 @@ fn every_server_row_matches_or_is_listed_as_an_open_difference() {
     let open = open_items();
     let ids: BTreeSet<&str> = fixture.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids.len(), fixture.rows.len(), "fixture ids are unique");
-    for id in open.differ.keys() {
-        assert!(ids.contains(id.as_str()), "differ entry {id} has no row");
+    for id in open.differ.keys().chain(open.gap.keys()) {
+        assert!(ids.contains(id.as_str()), "open entry {id} has no row");
     }
     let mut unlisted = Vec::new();
     let mut stale = Vec::new();
     for (row, local) in fixture.rows.iter().zip(local_outcomes(&fixture)) {
-        let same = row.server == local;
-        let listed = open.differ.contains_key(&row.id);
-        if !same && !listed {
-            unlisted.push(format!(
-                "{}\n    AL: {}\n    server: {}\n    local:  {}",
+        let same = row.server.matched_by(&local);
+        let gap = matches!(local, Outcome::Gap(_));
+        let listed_differ = open.differ.contains_key(&row.id);
+        let listed_gap = open.gap.contains_key(&row.id);
+        let kind = if gap {
+            "gap"
+        } else if same {
+            "match"
+        } else {
+            "differ"
+        };
+        let listed_kind = match (listed_differ, listed_gap) {
+            (true, false) => "differ",
+            (false, true) => "gap",
+            (false, false) => "match",
+            (true, true) => panic!("{} is listed as differ and as gap", row.id),
+        };
+        if kind != listed_kind {
+            let entry = format!(
+                "{} (now {kind}, listed {listed_kind})\n    AL: {}\n    server: {}\n    local:  {}",
                 row.id, row.statements, row.server, local
-            ));
-        }
-        if same && listed {
-            stale.push(row.id.clone());
+            );
+            if listed_kind == "match" {
+                unlisted.push(entry);
+            } else {
+                stale.push(entry);
+            }
         }
     }
     assert!(
         unlisted.is_empty() && stale.is_empty(),
-        "{} rows differ from the server and are not listed:\n{}\n{} listed rows match now: {:?}",
+        "{} rows are not listed with the kind they have:\n{}\n{} listed rows have another kind now:\n{}",
         unlisted.len(),
         unlisted.join("\n"),
         stale.len(),
-        stale
+        stale.join("\n")
+    );
+    eprintln!(
+        "{} of {} server rows differ and {} are not run locally (tagged gap)",
+        open.differ.len(),
+        fixture.rows.len(),
+        open.gap.len()
     );
 }
 
@@ -271,17 +349,22 @@ fn local_family(fixture_local: &str) -> Option<&'static str> {
 const NILADIC_BUILTINS: &[&str] = &["today", "time", "workdate", "currentdatetime"];
 
 /// `family.method` for each method call on a fixture local, and
-/// `global.name` for each call the statements make outside a method call.
-fn covered_names(fixture: &Fixture) -> BTreeSet<String> {
-    let families: BTreeMap<String, &str> = fixture
-        .locals
-        .iter()
-        .filter_map(|(name, declaration)| {
-            Some((name.to_ascii_lowercase(), local_family(declaration)?))
-        })
-        .collect();
+/// `global.name` for each call the statements make outside a method call,
+/// counted from the rows whose local result matches the server.
+fn covered_names(fixture: &Fixture, passing: &BTreeSet<&str>) -> BTreeSet<String> {
     let mut covered = BTreeSet::new();
-    for row in &fixture.rows {
+    for row in fixture
+        .rows
+        .iter()
+        .filter(|row| passing.contains(row.id.as_str()))
+    {
+        let families: BTreeMap<String, &str> = row
+            .locals
+            .iter()
+            .filter_map(|(name, declaration)| {
+                Some((name.to_ascii_lowercase(), local_family(declaration)?))
+            })
+            .collect();
         let text = row.statements.to_ascii_lowercase();
         let chars: Vec<char> = text.chars().collect();
         let mut index = 0;
@@ -321,7 +404,8 @@ fn covered_names(fixture: &Fixture) -> BTreeSet<String> {
 fn every_dispatched_builtin_has_a_server_row_or_an_entry() {
     let fixture = fixture();
     let open = open_items();
-    let covered = covered_names(&fixture);
+    let passing: BTreeSet<&str> = fixture.rows.iter().map(|row| row.id.as_str()).collect();
+    let covered = covered_names(&fixture, &passing);
     let mut known: Vec<String> = Vec::new();
     for (family, names) in [
         ("global", GLOBAL_BUILTINS),

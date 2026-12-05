@@ -11,6 +11,7 @@ fn err(message: impl Into<String>) -> Eval {
         message: message.into(),
         error_type: Some("AssertionError".to_string()),
         source: Some("Library Assert".to_string()),
+        code: None,
     })
 }
 
@@ -371,6 +372,7 @@ mod tests {
             message: "The order must have a customer".to_string(),
             error_type: None,
             source: None,
+            code: None,
         };
         assert_pass(expected_error(
             &[Value::Text("must have a customer".into())],

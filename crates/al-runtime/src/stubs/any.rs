@@ -47,6 +47,7 @@ fn err(message: impl Into<String>) -> Eval {
         message: message.into(),
         error_type: None,
         source: Some("Any".to_string()),
+        code: None,
     })
 }
 

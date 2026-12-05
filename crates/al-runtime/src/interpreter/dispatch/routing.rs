@@ -672,6 +672,7 @@ mod tests {
             message: "boom".into(),
             error_type: None,
             source: None,
+            code: None,
         });
         assert_eq!(
             ok(dispatch_call(None, "GetLastErrorText", vec![], &mut ctx)),

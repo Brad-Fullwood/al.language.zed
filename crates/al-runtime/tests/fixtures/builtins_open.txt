@@ -1,5 +1,6 @@
 # Open items of the builtin replay test (src/interpreter/builtin_replay_tests.rs).
 # differ TAB fixture row id TAB reason: the local runtime gives another result than the server.
+# gap TAB fixture row id TAB reason: the local runtime reports the row as not run locally.
 # no-server-row TAB family.method TAB reason: a builtin the dispatch knows with no row in builtins_server.txt.
 
 # Builtins with no row in builtins_server.txt.
@@ -9,12 +10,10 @@ no-server-row	global.strmenu	needs a client session to answer a dialog, and the 
 no-server-row	global.hyperlink	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.indexof	no case in the first slice
 no-server-row	global.currentdatetime	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	global.today	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.time	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
 no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
 no-server-row	global.createguid	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	global.workdate	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	record.init	record methods are left for a later slice
@@ -54,25 +53,195 @@ no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
-differ	maxstrlen.text	MaxStrLen of an unbounded Text is not implemented, the runtime keeps no declared length (server 2147483647)
 differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
 differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.99999999999999999
-differ	calcdate.datformula	the replay harness declares no DateFormula variable
-differ	format.dur.2	format 2 of a Duration is not implemented, the server gives "1 2 30 5"
-differ	format.opt.default	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
-differ	format.opt.1	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
-differ	format.opt.2	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
-differ	format.opt.9	the replay harness declares no Option variable with members, so Opt::"Beta Two" is unbound
-differ	format.dateformula	the replay harness declares no DateFormula variable
-differ	format.enum	the replay harness declares no enum object, so the member caption is not known
-differ	format.enum.name	the replay harness declares no enum object, so the member ordinal is not known
-differ	evaluate.option.name	the replay harness declares no Option variable with members
-differ	evaluate.option.ordinal	the replay harness declares no Option variable with members
-differ	evaluate.option.bad	the replay harness declares no Option variable with members
-differ	evaluate.dateformula	the replay harness declares no DateFormula variable
-differ	evaluate.dateformula.bad	the replay harness declares no DateFormula variable
-differ	enum.asinteger	the replay harness declares no enum object, so the member ordinal is not known
 differ	enum.fromint	the replay harness declares no enum object, so Format shows the member name where the server shows its caption
 differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
-differ	json.value.asdate	JsonValue.AsDate is not implemented
 differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
+
+differ	rec.get.miss	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.get.miss.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.get.miss.intkey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.get.miss.twokey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.insert.dup	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.insert.dup.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.insert.dup.twokey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.insert.dup.intkey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.modify.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.modify.missing.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.delete.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.findfirst.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
+differ	rec.findfirst.miss.filter	the server says there is no record within the filter and lists the filters (DB:NothingInsideFilter), the local text is invented and has no code
+differ	rec.findfirst.miss.twofilters	the server says there is no record within the filter and lists the filters (DB:NothingInsideFilter), the local text is invented and has no code
+differ	rec.findfirst.miss.nocap	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
+differ	rec.findlast.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
+differ	rec.findset.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
+differ	rec.find.minus.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
+differ	rec.find.eq.miss	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.testfield.empty.text	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.inserted	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.int	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.decimal	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.date	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.bool	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.option	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.nokey	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.nocap	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.empty.twokey	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.text	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.int	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.nocap	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.bool	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.date	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.emptyexpected	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.validate.relation.miss	the server text names the table and field captions, the local text the names, and the local error has no code
+differ	rec.rename.existing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.rename.existing.if	Rename to an existing key raises on the server even when its value is used, the local runtime returns false
+differ	rec.rename.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	filter.openupper	the server accepts this filter form, the local parser refuses it with a plain error
+differ	filter.openlower	the server accepts this filter form, the local parser refuses it with a plain error
+differ	filter.empty	the server accepts this filter form, the local parser refuses it with a plain error
+differ	filter.empty.text	the server accepts this filter form, the local parser refuses it with a plain error
+differ	filter.unquoted.space	the server accepts this filter form, the local parser refuses it with a plain error
+differ	filter.placeholder.space	the server accepts this filter form, the local parser refuses it with a plain error
+differ	opt.field.int	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
+differ	opt.field.fresh	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
+differ	enum.cap.typed	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
+differ	enum.cap.fresh	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
+differ	json.asinteger.big	the server refuses a value beyond the Integer range with a Conversion error, the local text differs
+differ	padstr.emptyfill	the server raises its OutsidePermittedRange text for an empty fill, the local text differs
+differ	calcdate.pastmax	the server raises "The date is not valid." past 9999, the local runtime returns a date in year 10000
+differ	evaluate.date.day	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
+differ	evaluate.date.t	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
+differ	evaluate.date.w	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
+differ	format.int.3	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
+differ	format.int.4	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
+differ	time.ms.default	the server drops milliseconds in the default Time format, the local runtime shows them
+differ	time.ms.strsubstno	the server drops milliseconds in the default Time format, the local runtime shows them
+differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
+differ	rec.insert.dup.deferred.flushed	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
+differ	rec.rename.existing.used	Rename to an existing key raises on the server even when its value is used, the local runtime returns false
+differ	asserterror.noerror.text	the server text is "An error was expected inside an ASSERTERROR statement.", the local text differs
+
+# Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
+gap	session.globallanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
+gap	session.windowslanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: WindowsLanguage)
+gap	rec.testfield.wrong.option	not run locally: the enum member 'RI::Closed', which no workspace object declares
+gap	rec.testfield.wrong.enum	not run locally: the enum member 'RI::Light Blue', which no workspace object declares
+gap	rec.fielderror.plain	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
+gap	rec.fielderror.text	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
+gap	rec.fielderror.value	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
+gap	rec.fielderror.nocap	Record.FieldError is not implemented (not run locally: unbound identifier: Name)
+gap	rec.tablecaption	Record.TableCaption is not implemented (not run locally: a call to object 'RI', which the workspace does not declare)
+gap	rec.fieldcaption	Record.FieldCaption is not implemented (not run locally: unbound identifier: Description)
+gap	rec.tablename	Record.TableName is not implemented (not run locally: a call to object 'RI', which the workspace does not declare)
+gap	filter.spaces.around	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.range.spaces	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.or	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.ne	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.and	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.paren	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.int.bad	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.placeholder.amp	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.placeholder.pipe	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.placeholder.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.placeholder.star	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.placeholder.at	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.literal.star	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.literal.at	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.literal.question	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.literal.wild.case	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.ne.blank	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.eq.blank	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.quoted.space	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.date.text.ge	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.date.text.eq	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.date.placeholder	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.date.placeholder.range	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.date.blank	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.code.range	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.code.range.lower	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.code.eq.lower	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.code.wild	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	filter.text.range.mixedcase	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.placeholder.ten	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.placeholder.int	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.placeholder.missing	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.id.range.or	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
+gap	filter.decimal.text	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.setrange.space	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.setrange.amp	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
+gap	filter.setrange.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	filter.getfilters	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	opt.field.default	not run locally: the enum member 'RI::In Progress', which no workspace object declares
+gap	opt.field.0	not run locally: the enum member 'RI::In Progress', which no workspace object declares
+gap	opt.field.1	not run locally: the enum member 'RI::In Progress', which no workspace object declares
+gap	opt.field.2	not run locally: the enum member 'RI::In Progress', which no workspace object declares
+gap	opt.field.9	not run locally: the enum member 'RI::In Progress', which no workspace object declares
+gap	opt.field.nocap.default	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
+gap	opt.field.nocap.1	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
+gap	opt.field.nocap.9	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
+gap	opt.field.strsubstno	not run locally: the enum member 'RI::Closed', which no workspace object declares
+gap	opt.local.0	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	opt.local.fresh	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	opt.local.strsubstno	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	opt.local.int	an Option local gets no value, Value::default_for has no Option type (not run locally: assignment to unbound identifier 'opt')
+gap	opt.local.asint	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	enum.cap.0	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	enum.cap.1	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	enum.cap.9	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	enum.cap.strsubstno	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	enum.cap.field	not run locally: the enum member 'RI::Light Blue', which no workspace object declares
+gap	enum.nocap.default	not run locally: the enum member 'NC::Second One', which no workspace object declares
+gap	enum.nocap.1	not run locally: the enum member 'NC::Second One', which no workspace object declares
+gap	enum.nocap.2	not run locally: the enum member 'NC::Second One', which no workspace object declares
+gap	enum.nocap.9	not run locally: the enum member 'NC::Second One', which no workspace object declares
+gap	enum.nozero.two	not run locally: the enum member 'NZ::Two', which no workspace object declares
+gap	evaluate.opt.local.name	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.opt.local.lower	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.opt.local.num	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.opt.field.caption	not run locally: Evaluate into Option
+gap	evaluate.opt.field.name	not run locally: Evaluate into Option
+gap	evaluate.opt.field.num	not run locally: Evaluate into Option
+gap	evaluate.enum.name	not run locally: Evaluate into Option
+gap	evaluate.enum.caption	not run locally: Evaluate into Option
+gap	evaluate.enum.num	not run locally: Evaluate into Option
+gap	evaluate.enum.bad	not run locally: Evaluate into Option
+gap	evaluate.enum.nocap.name	not run locally: Evaluate into Option
+gap	df.format.brackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.format.nobrackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.format.9	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.format.empty	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.format.neg	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.calcdate	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.calcdate.empty	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.evaluate.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.evaluate.if	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	df.evaluate.lower	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	calcdate.closing.plus	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
+gap	calcdate.closing.minus	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
+gap	calcdate.closing.cm	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
+gap	closingdate.format	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
+gap	try.codeunit.run	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
+gap	try.iface	not run locally: assignment to unbound identifier 'ifc'
+gap	codeunit.run.used	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
+gap	enum.cap.language	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
+gap	codeunit.run.used.nowrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
+gap	codeunit.run.used.afterwrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
+gap	maxstrlen.text	not run locally: MaxStrLen, as the declared text length is not kept
+gap	calcdate.datformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	format.dur.2	not run locally: Format: standard format 2 of a Duration
+gap	format.opt.default	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	format.opt.1	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	format.opt.2	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	format.opt.9	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
+gap	format.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	format.enum	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	format.enum.name	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	evaluate.option.name	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.option.ordinal	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.option.bad	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
+gap	evaluate.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	evaluate.dateformula.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
+gap	enum.asinteger	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
+gap	json.value.asdate	not run locally: a call to object 'JV', which the workspace does not declare

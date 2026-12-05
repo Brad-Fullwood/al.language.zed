@@ -42,6 +42,7 @@ pub(crate) fn error_info(message: impl Into<String>) -> ErrorInfo {
         message: message.into(),
         error_type: None,
         source: None,
+        code: None,
     }
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn unsupported_info(construct: impl AsRef<str>) -> ErrorInfo {
         message: format!("{}{}", value::UNSUPPORTED_PREFIX, construct.as_ref()),
         error_type: Some(value::ERROR_TYPE_UNSUPPORTED.to_string()),
         source: None,
+        code: None,
     }
 }
 

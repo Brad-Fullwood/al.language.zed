@@ -467,6 +467,7 @@ mod tests {
             message: "boom".into(),
             error_type: None,
             source: None,
+            code: None,
         });
         assert!(err.is_error());
         assert!(err.into_value().is_none());

@@ -848,6 +848,9 @@ pub struct ErrorInfo {
     pub error_type: Option<String>,
     /// Optional source codeunit/procedure for diagnostic purposes.
     pub source: Option<String>,
+    /// The code `GetLastErrorCode` gives on a server for this error, where
+    /// the local runtime knows it from a recorded server result.
+    pub code: Option<String>,
 }
 
 /// `ErrorInfo::error_type` for an interpreter deadline. `asserterror` passes it through.
@@ -1233,6 +1236,7 @@ mod tests {
                 message: String::new(),
                 error_type: None,
                 source: None,
+                code: None,
             })),
         ];
         for win in ascending.windows(2) {
@@ -1333,6 +1337,7 @@ mod tests {
                 message: msg.into(),
                 error_type: Some("Internal".into()),
                 source: Some("CU 50000".into()),
+                code: None,
             }))
         };
         assert!(err("aaa") < err("bbb"));
@@ -1393,6 +1398,7 @@ mod tests {
                 message: String::new(),
                 error_type: None,
                 source: None,
+                code: None,
             }))
             .type_name(),
             "ErrorInfo"

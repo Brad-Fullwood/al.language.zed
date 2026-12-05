@@ -1,0 +1,260 @@
+# Results of runtime cases on a Business Central server, replayed by
+# crates/al-runtime/src/interpreter/builtin_replay_tests.rs together with builtins_server.txt.
+# Platform 29.1.57326.58624, run on 2026-11-29. Session: GlobalLanguage and WindowsLanguage 1033,
+# English (United States) number and date forms, time zone UTC (rows session.*).
+# Each case is one AL procedure with the locals below. Its statements set Res: Text.
+# The server ran each procedure as a [TryFunction] and read GetLastErrorText and GetLastErrorCode when it returned false.
+# The tables, enums and codeunits the cases name are in runtime_server_objects.al.
+# Row: id TAB statements TAB outcome, the same form as builtins_server.txt.
+# local L: List of [Text];
+# local L2: List of [Text];
+# local LT: List of [Text];
+# local LI: List of [Integer];
+# local D: Dictionary of [Text, Integer];
+# local TB: TextBuilder;
+# local T: Text;
+# local T2: Text;
+# local I: Integer;
+# local Dec: Decimal;
+# local Dt: Date;
+# local Tm: Time;
+# local DTm: DateTime;
+# local B: Boolean;
+# local Dur: Duration;
+# local BI: BigInteger;
+# local Cd: Code[20];
+# local JO: JsonObject;
+# local JO2: JsonObject;
+# local JA: JsonArray;
+# local JT: JsonToken;
+# local JV: JsonValue;
+# local Gd: Guid;
+# local Arr: array[3] of Integer;
+# local Ch: Char;
+# local Col: Enum "Chk Color";
+# local Opt: Option Alpha,"Beta Two";
+# local DF: DateFormula;
+# local RI: Record "Chk Rec Item";
+# local RG: Record "Chk Rec Group";
+# local RN: Record "Chk Rec NoCap";
+# local RL: Record "Chk Rec Line";
+# local FR: Record "Chk Find Row";
+# local Fill: Codeunit "Chk Fill";
+# local TH: Codeunit "Chk Try Helper";
+# local Impl: Codeunit "Chk Iface Impl";
+# local Ifc: Interface "Chk Iface";
+# local NZ: Enum "Chk NoZero";
+# local NC: Enum "Chk NoCap";
+# local Ok: Boolean;
+session.globallanguage	Res := Format(GlobalLanguage());	ok "1033"
+session.windowslanguage	Res := Format(WindowsLanguage());	ok "1033"
+session.decimal	Res := Format(1234567.89);	ok "1,234,567.89"
+session.date	Res := Format(20260105D);	ok "01/05/26"
+session.datetime.default	Res := Format(CreateDateTime(20260105D, 003000T));	ok "01/05/26 12:30 AM"
+session.datetime.9	Res := Format(CreateDateTime(20260105D, 003000T), 0, 9);	ok "2026-01-05T00:30:00Z"
+session.datetime.dt2time	Res := Format(DT2Time(CreateDateTime(20260105D, 003000T)), 0, 9);	ok "00:30:00"
+session.datetime.dt2date	Res := Format(DT2Date(CreateDateTime(20260105D, 003000T)), 0, 9);	ok "2026-01-05"
+rec.get.miss	Fill.Clean(); RI.Get('NONE');	error "The Rec Item Cap does not exist. Identification fields and values: No. Cap='NONE'" DB:RecordNotFound
+rec.get.miss.if	Fill.Clean(); if RI.Get('NONE') then Res := 'true' else Res := 'false';	ok "false"
+rec.get.miss.nocap	Fill.Clean(); RN.Get('NONE');	error "The Chk Rec NoCap does not exist. Identification fields and values: No.='NONE'" DB:RecordNotFound
+rec.get.miss.intkey	Fill.Clean(); FR.Get(5);	error "The Chk Find Row does not exist. Identification fields and values: Id='5'" DB:RecordNotFound
+rec.get.miss.twokey	Fill.Clean(); RL.Get('D1', 10000);	error "The Rec Line Cap does not exist. Identification fields and values: Doc No. Cap='D1',Line No. Cap='10000'" DB:RecordNotFound
+rec.get.hit	Fill.Clean(); Fill.AddItem('A'); if RI.Get('a') then Res := RI."No." else Res := 'false';	ok "A"
+rec.insert.dup	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Insert(); RI.Insert(); Fill.Flush();	error "The record in table Rec Item Cap already exists. Identification fields and values: No. Cap='A'" DB:RecordExists
+rec.insert.dup.if	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Insert(); if RI.Insert() then Res := 'true' else Res := 'false';	ok "false"
+rec.insert.dup.nocap	Fill.Clean(); RN.Init(); RN."No." := 'A'; RN.Insert(); RN.Insert(); Fill.Flush();	error "The record in table Chk Rec NoCap already exists. Identification fields and values: No.='A'" DB:RecordExists
+rec.insert.dup.twokey	Fill.Clean(); RL.Init(); RL."Doc No." := 'D1'; RL."Line No." := 10000; RL.Insert(); RL.Insert(); Fill.Flush();	error "The record in table Rec Line Cap already exists. Identification fields and values: Doc No. Cap='D1',Line No. Cap='10000'" DB:RecordExists
+rec.insert.dup.intkey	Fill.Clean(); FR.Init(); FR.Id := 7; FR.Insert(); FR.Insert(); Fill.Flush();	error "The record in table Chk Find Row already exists. Identification fields and values: Id='7'" DB:RecordExists
+rec.modify.missing	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Modify();	error "The Rec Item Cap does not exist. Identification fields and values: No. Cap='A'" DB:RecordNotFound
+rec.modify.missing.if	Fill.Clean(); RI.Init(); RI."No." := 'A'; if RI.Modify() then Res := 'true' else Res := 'false';	ok "false"
+rec.modify.missing.nocap	Fill.Clean(); RN.Init(); RN."No." := 'A'; RN.Modify();	error "The Chk Rec NoCap does not exist. Identification fields and values: No.='A'" DB:RecordNotFound
+rec.delete.missing	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Delete();	error "The Rec Item Cap does not exist. Identification fields and values: No. Cap='A'" DB:RecordNotFound
+rec.delete.missing.if	Fill.Clean(); RI.Init(); RI."No." := 'A'; if RI.Delete() then Res := 'true' else Res := 'false';	ok "false"
+rec.findfirst.miss	Fill.Clean(); RI.FindFirst();	error "The Rec Item Cap table is empty." DB:TableIsEmpty
+rec.findfirst.miss.if	Fill.Clean(); if RI.FindFirst() then Res := 'true' else Res := 'false';	ok "false"
+rec.findfirst.miss.filter	Fill.Clean(); Fill.AddItem('A'); RI.SetRange("No.", 'X'); RI.FindFirst();	error "There is no Rec Item Cap within the filter.\r\n\r\nFilters: No. Cap: X" DB:NothingInsideFilter
+rec.findfirst.miss.twofilters	Fill.Clean(); Fill.AddItem('A'); RI.SetRange("No.", 'X'); RI.SetRange(Qty, 5); RI.FindFirst();	error "There is no Rec Item Cap within the filter.\r\n\r\nFilters: No. Cap: X, Qty: 5" DB:NothingInsideFilter
+rec.findfirst.miss.nocap	Fill.Clean(); RN.FindFirst();	error "The Chk Rec NoCap table is empty." DB:TableIsEmpty
+rec.findlast.miss	Fill.Clean(); RI.FindLast();	error "The Rec Item Cap table is empty." DB:TableIsEmpty
+rec.findlast.miss.if	Fill.Clean(); if RI.FindLast() then Res := 'true' else Res := 'false';	ok "false"
+rec.findset.miss	Fill.Clean(); RI.FindSet();	error "The Rec Item Cap table is empty." DB:TableIsEmpty
+rec.findset.miss.if	Fill.Clean(); if RI.FindSet() then Res := 'true' else Res := 'false';	ok "false"
+rec.find.minus.miss	Fill.Clean(); RI.Find('-');	error "The Rec Item Cap table is empty." DB:TableIsEmpty
+rec.find.minus.miss.if	Fill.Clean(); if RI.Find('-') then Res := 'true' else Res := 'false';	ok "false"
+rec.find.eq.miss	Fill.Clean(); RI."No." := 'A'; RI.Find('=');	error "The Rec Item Cap does not exist. Identification fields and values: No. Cap='A'" DB:RecordNotFound
+rec.find.eq.miss.if	Fill.Clean(); RI."No." := 'A'; if RI.Find('=') then Res := 'true' else Res := 'false';	ok "false"
+rec.next.empty	Fill.Clean(); Res := Format(RI.Next());	ok "0"
+rec.testfield.empty.text	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Description);	error "Desc Cap must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.inserted	Fill.Clean(); Fill.AddItem('A'); RI.Get('A'); RI.TestField(Description);	error "Desc Cap must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.int	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Qty);	error "Qty must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.decimal	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Amount);	error "Amount Cap must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.date	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField("Posting Date");	error "Posting Date Cap must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.bool	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Flag);	error "Flag Cap must have a value in Rec Item Cap: No. Cap=A. It cannot be zero or empty." TestField
+rec.testfield.empty.option	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Status);	error "Status Cap must not be Open Cap in Rec Item Cap: No. Cap=A" TestField
+rec.testfield.empty.nokey	Fill.Clean(); RI.Init(); RI.TestField(Description);	error "Desc Cap must have a value in Rec Item Cap: No. Cap=. It cannot be zero or empty." TestField
+rec.testfield.empty.nocap	Fill.Clean(); RN.Init(); RN."No." := 'A'; RN.TestField(Name);	error "Name must have a value in Chk Rec NoCap: No.=A. It cannot be zero or empty." TestField
+rec.testfield.empty.twokey	Fill.Clean(); RL.Init(); RL."Doc No." := 'D1'; RL."Line No." := 10000; RL.TestField(Qty);	error "Qty must have a value in Rec Line Cap: Doc No. Cap=D1, Line No. Cap=10000. It cannot be zero or empty." TestField
+rec.testfield.wrong.text	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Description := 'x'; RI.TestField(Description, 'y');	error "Desc Cap must be equal to 'y'  in Rec Item Cap: No. Cap=A. Current value is 'x'." TestField
+rec.testfield.wrong.int	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Qty := 3; RI.TestField(Qty, 5);	error "Qty must be equal to '5'  in Rec Item Cap: No. Cap=A. Current value is '3'." TestField
+rec.testfield.wrong.nocap	Fill.Clean(); RN.Init(); RN."No." := 'A'; RN.Qty := 3; RN.TestField(Qty, 5);	error "Qty must be equal to '5'  in Chk Rec NoCap: No.=A. Current value is '3'." TestField
+rec.testfield.wrong.bool	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Flag, true);	error "Flag Cap must be equal to 'Yes'  in Rec Item Cap: No. Cap=A. Current value is 'No'." TestField
+rec.testfield.wrong.option	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Status, RI.Status::Closed);	error "Status Cap must be equal to 'Closed Cap'  in Rec Item Cap: No. Cap=A. Current value is 'Open Cap'." TestField
+rec.testfield.wrong.enum	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.TestField(Color, RI.Color::"Light Blue");	error "Color Cap must be equal to 'Light Blue Cap'  in Rec Item Cap: No. Cap=A. Current value is 'Red Cap'." TestField
+rec.testfield.wrong.date	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI."Posting Date" := 20260105D; RI.TestField("Posting Date", 20260106D);	error "Posting Date Cap must be equal to '01/06/26'  in Rec Item Cap: No. Cap=A. Current value is '01/05/26'." TestField
+rec.testfield.wrong.emptyexpected	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Description := 'x'; RI.TestField(Description, '');	error "Desc Cap must be equal to ''  in Rec Item Cap: No. Cap=A. Current value is 'x'." TestField
+rec.testfield.ok	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Qty := 5; RI.TestField(Qty, 5); RI.TestField(Qty); Res := 'passed';	ok "passed"
+rec.fielderror.plain	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.FieldError(Description);	error "You must specify Desc Cap in Rec Item Cap No. Cap='A'." NCLCSRTS:TableErrorStr
+rec.fielderror.text	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.FieldError(Description, 'must be x');	error "Desc Cap must be x in Rec Item Cap No. Cap='A'." NCLCSRTS:TableErrorStr
+rec.fielderror.value	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Description := 'abc'; RI.FieldError(Description);	error "Desc Cap must not be abc in Rec Item Cap No. Cap='A'." NCLCSRTS:TableErrorStr
+rec.fielderror.nocap	Fill.Clean(); RN.Init(); RN."No." := 'A'; RN.FieldError(Name, 'is wrong');	error "Name is wrong in Chk Rec NoCap No.='A'." NCLCSRTS:TableErrorStr
+rec.validate.relation.miss	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Validate("Group Code", 'NOPE');	error "The field Group Code Cap of table Rec Item Cap contains a value (NOPE) that cannot be found in the related table (Rec Group Cap)." DB:PrimRecordNotFound
+rec.validate.relation.hit	Fill.Clean(); RG.Init(); RG.Code := 'G1'; RG.Insert(); RI.Init(); RI.Validate("Group Code", 'g1'); Res := RI."Group Code";	ok "G1"
+rec.validate.relation.empty	Fill.Clean(); RI.Init(); RI.Validate("Group Code", ''); Res := '[' + RI."Group Code" + ']';	ok "[]"
+rec.rename.existing	Fill.Clean(); Fill.AddItem('A'); Fill.AddItem('B'); RI.Get('A'); RI.Rename('B');	error "The record in table Rec Item Cap already exists. Identification fields and values: No. Cap='B'" DB:RecordExists
+rec.rename.existing.if	Fill.Clean(); Fill.AddItem('A'); Fill.AddItem('B'); RI.Get('A'); if RI.Rename('B') then Res := 'true' else Res := 'false';	error "The record in table Rec Item Cap already exists. Identification fields and values: No. Cap='B'" DB:RecordExists
+rec.rename.missing	Fill.Clean(); RI.Init(); RI."No." := 'Z'; RI.Rename('Y');	error "The Rec Item Cap does not exist. Identification fields and values: No. Cap='Z'" DB:RecordNotFound
+rec.rename.ok	Fill.Clean(); Fill.AddItem('A'); RI.Get('A'); RI.Rename('C'); Res := Format(RI.Get('C')) + ' ' + Format(RI.Get('A'));	ok "Yes No"
+rec.tablecaption	Res := RI.TableCaption() + '|' + RN.TableCaption() + '|' + RL.TableCaption();	ok "Rec Item Cap|Chk Rec NoCap|Rec Line Cap"
+rec.fieldcaption	Res := RI.FieldCaption(Description) + '|' + RI.FieldCaption(Qty) + '|' + RN.FieldCaption(Name);	ok "Desc Cap|Qty|Name"
+rec.tablename	Res := RI.TableName() + '|' + RN.TableName();	ok "Chk Rec Item|Chk Rec NoCap"
+rec.modifyall.empty	Fill.Clean(); RI.ModifyAll(Qty, 5); Res := Format(RI.Count());	ok "0"
+rec.deleteall.empty	Fill.Clean(); RI.DeleteAll(); Res := Format(RI.Count());	ok "0"
+rec.calcsums.empty	Fill.Clean(); RI.CalcSums(Amount); Res := Format(RI.Amount);	ok "0"
+rec.init.keeps.key	Fill.Clean(); RI."No." := 'A'; RI.Qty := 4; RI.Init(); Res := RI."No." + '|' + Format(RI.Qty);	ok "A|0"
+filter.openupper	Fill.Fill(); FR.SetFilter(Amount, '..100'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[1,2] ..100"
+filter.openlower	Fill.Fill(); FR.SetFilter(Amount, '500..'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[10,11,12] 500.."
+filter.empty	Fill.Fill(); FR.SetFilter(Amount, ''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[1,2,3,4,5,6,7,8,9,10,11,12] "
+filter.empty.text	Fill.Fill(); FR.SetFilter(Txt, ''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1,2,3,4,5,6,7,8,9,10,11,12] "
+filter.spaces.around	Fill.Fill(); FR.SetFilter(Amount, ' 100 '); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[2] 100"
+filter.range.spaces	Fill.Fill(); FR.SetFilter(Amount, '100 .. 200'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[2,3,4] 100..200"
+filter.or	Fill.Fill(); FR.SetFilter(Amount, '50|100'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[1,2] 50|100"
+filter.ne	Fill.Fill(); FR.SetFilter(Amount, '<>100'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[1,3,4,5,6,7,8,9,10,11,12] <>100"
+filter.and	Fill.Fill(); FR.SetFilter(Amount, '>100&<300'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[3,4,5] >100&<300"
+filter.paren	Fill.Fill(); FR.SetFilter(Amount, '(50|100)&<>50'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[2] (50|100)&<>50"
+filter.int.bad	Fill.Fill(); FR.SetFilter(Amount, 'abc'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	error "The filter \"abc\" is not valid for the Amount field on the Chk Find Row table. The value \"abc\" can't be evaluated into type Decimal." Filter:CSide
+filter.unquoted.space	Fill.Fill(); FR.SetFilter(Txt, 'Blue Chair'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1] Blue Chair"
+filter.placeholder.space	Fill.Fill(); FR.SetFilter(Txt, '%1', 'Blue Chair'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1] Blue Chair"
+filter.placeholder.amp	Fill.Fill(); FR.SetFilter(Txt, '%1', 'A&B'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[2] 'A&B'"
+filter.placeholder.pipe	Fill.Fill(); FR.SetFilter(Txt, '%1', 'x|y'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[7] 'x|y'"
+filter.placeholder.range	Fill.Fill(); FR.SetFilter(Txt, '%1', 'a..b'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[8] 'a..b'"
+filter.placeholder.star	Fill.Fill(); FR.SetFilter(Txt, '%1', 'a*b'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[6,8] a*b"
+filter.placeholder.at	Fill.Fill(); FR.SetFilter(Txt, '%1', '@a'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[] @a"
+filter.literal.star	Fill.Fill(); FR.SetFilter(Txt, 'a*b'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[6,8] a*b"
+filter.literal.at	Fill.Fill(); FR.SetFilter(Txt, '@a*'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[2,6,8,10,11] @a*"
+filter.literal.question	Fill.Fill(); FR.SetFilter(Txt, 'a?c'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[10] a?c"
+filter.literal.wild.case	Fill.Fill(); FR.SetFilter(Txt, 'A*'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[2,11] A*"
+filter.ne.blank	Fill.Fill(); FR.SetFilter(Txt, '<>'''''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1,2,3,5,6,7,8,9,10,11,12] <>''"
+filter.eq.blank	Fill.Fill(); FR.SetFilter(Txt, ''''''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[4] ''"
+filter.quoted.space	Fill.Fill(); FR.SetFilter(Txt, '''Blue Chair'''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1] Blue Chair"
+filter.date.text.ge	Fill.Fill(); FR.SetFilter(Dt, '>=' + Format(20260111D)); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Dt);	ok "[6,7,8,9,10,11,12] >=01/11/26"
+filter.date.text.eq	Fill.Fill(); FR.SetFilter(Dt, Format(20260106D)); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Dt);	ok "[2] 01/06/26"
+filter.date.placeholder	Fill.Fill(); FR.SetFilter(Dt, '%1', 20260106D); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Dt);	ok "[2] 01/06/26"
+filter.date.placeholder.range	Fill.Fill(); FR.SetFilter(Dt, '%1..%2', 20260106D, 20260110D); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Dt);	ok "[2,3,5] 01/06/26..01/10/26"
+filter.date.blank	Fill.Fill(); FR.SetFilter(Dt, ''''''); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Dt);	ok "[4] ''"
+filter.code.range	Fill.Fill(); FR.SetFilter(Cd, 'A..B'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Cd);	ok "[1,2,3,6,8,9] A..B"
+filter.code.range.lower	Fill.Fill(); FR.SetFilter(Cd, 'a..b'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Cd);	ok "[1,2,3,6,8,9] A..B"
+filter.code.eq.lower	Fill.Fill(); FR.SetFilter(Cd, 'ab'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Cd);	ok "[2] AB"
+filter.code.wild	Fill.Fill(); FR.SetFilter(Cd, 'A*'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Cd);	ok "[1,2,6,8,9] A*"
+filter.text.range.mixedcase	Fill.Fill(); FR.SetFilter(Txt, 'a..M'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1,2,3,6,8,10,11,12] a..M"
+filter.placeholder.ten	Fill.Fill(); FR.SetFilter(Amount, '%1|%10', 50, 2, 3, 4, 5, 6, 7, 8, 9, 100); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[1,2] 50|100"
+filter.placeholder.int	Fill.Fill(); FR.SetFilter(Amount, '>%1', 500); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[11,12] >500"
+filter.placeholder.missing	Fill.Fill(); FR.SetFilter(Amount, '%2', 50); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	error "The filter \"%2\" is not valid for the Amount field on the Chk Find Row table. The variable \"%2\" was not understood." Filter:CSide
+filter.id.range.or	Fill.Fill(); FR.SetFilter(Id, '1..3|5'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Id);	ok "[1,2,3,5] 1..3|5"
+filter.decimal.text	Fill.Fill(); FR.SetFilter(Amount, '100.0'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[2] 100"
+filter.setrange.space	Fill.Fill(); FR.SetRange(Txt, 'Blue Chair'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[1] Blue Chair"
+filter.setrange.amp	Fill.Fill(); FR.SetRange(Txt, 'A&B'); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Txt);	ok "[2] 'A&B'"
+filter.setrange.range	Fill.Fill(); FR.SetRange(Amount, 100, 200); Res := Fill.Ids(FR) + ' ' + FR.GetFilter(Amount);	ok "[2,3,4] 100..200"
+filter.getfilters	Fill.Fill(); FR.SetRange(Amount, 100, 200); FR.SetFilter(Txt, '<>%1', 'b'); Res := FR.GetFilters();	ok "Amount: 100..200, Txt: <>b"
+opt.field.default	RI.Status := RI.Status::"In Progress"; Res := Format(RI.Status);	ok "In Progress Cap"
+opt.field.0	RI.Status := RI.Status::"In Progress"; Res := Format(RI.Status, 0, 0);	ok "In Progress Cap"
+opt.field.1	RI.Status := RI.Status::"In Progress"; Res := Format(RI.Status, 0, 1);	ok "In Progress Cap"
+opt.field.2	RI.Status := RI.Status::"In Progress"; Res := Format(RI.Status, 0, 2);	ok "1"
+opt.field.9	RI.Status := RI.Status::"In Progress"; Res := Format(RI.Status, 0, 9);	ok "1"
+opt.field.int	RI.Status := 2; Res := Format(RI.Status);	ok "Closed Cap"
+opt.field.nocap.default	RI.Plain := RI.Plain::"Beta Two"; Res := Format(RI.Plain);	ok "Beta Two"
+opt.field.nocap.1	RI.Plain := RI.Plain::"Beta Two"; Res := Format(RI.Plain, 0, 1);	ok "Beta Two"
+opt.field.nocap.9	RI.Plain := RI.Plain::"Beta Two"; Res := Format(RI.Plain, 0, 9);	ok "1"
+opt.field.strsubstno	RI.Status := RI.Status::Closed; Res := StrSubstNo('%1', RI.Status);	ok "Closed Cap"
+opt.field.fresh	Res := Format(RI.Status);	ok "Open Cap"
+opt.local.0	Opt := Opt::"Beta Two"; Res := Format(Opt, 0, 0);	ok "Beta Two"
+opt.local.fresh	Res := Format(Opt);	ok "Alpha"
+opt.local.strsubstno	Opt := Opt::"Beta Two"; Res := StrSubstNo('%1', Opt);	ok "Beta Two"
+opt.local.int	Opt := 1; Res := Format(Opt);	ok "Beta Two"
+opt.local.asint	Opt := Opt::"Beta Two"; I := Opt; Res := Format(I);	ok "1"
+enum.cap.0	Col := Col::"Light Blue"; Res := Format(Col, 0, 0);	ok "Light Blue Cap"
+enum.cap.1	Col := Col::"Light Blue"; Res := Format(Col, 0, 1);	ok "Light Blue Cap"
+enum.cap.9	Col := Col::"Light Blue"; Res := Format(Col, 0, 9);	ok "1"
+enum.cap.typed	Col := "Chk Color"::"Light Blue"; Res := Format(Col);	ok "Light Blue Cap"
+enum.cap.strsubstno	Col := Col::"Light Blue"; Res := StrSubstNo('%1', Col);	ok "Light Blue Cap"
+enum.cap.fresh	Res := Format(Col);	ok "Red Cap"
+enum.cap.names	Res := Col.Names().Get(2);	ok "Light Blue"
+enum.cap.field	RI.Color := RI.Color::"Light Blue"; Res := Format(RI.Color);	ok "Light Blue Cap"
+enum.nocap.default	NC := NC::"Second One"; Res := Format(NC);	ok "Second One"
+enum.nocap.1	NC := NC::"Second One"; Res := Format(NC, 0, 1);	ok "Second One"
+enum.nocap.2	NC := NC::"Second One"; Res := Format(NC, 0, 2);	ok "1"
+enum.nocap.9	NC := NC::"Second One"; Res := Format(NC, 0, 9);	ok "1"
+enum.nozero.fresh	Res := Format(NZ);	ok "0"
+enum.nozero.fresh.asint	Res := Format(NZ.AsInteger());	ok "0"
+enum.nozero.fresh.9	Res := Format(NZ, 0, 9);	ok "0"
+enum.nozero.two	NZ := NZ::Two; Res := Format(NZ) + '|' + Format(NZ, 0, 9) + '|' + Format(NZ.AsInteger());	ok "Two Cap|2|2"
+evaluate.opt.local.name	Res := Format(Evaluate(Opt, 'Beta Two')) + ' ' + Format(Opt, 0, 9);	ok "Yes 1"
+evaluate.opt.local.lower	Res := Format(Evaluate(Opt, 'beta two')) + ' ' + Format(Opt, 0, 9);	ok "Yes 1"
+evaluate.opt.local.num	Res := Format(Evaluate(Opt, '1')) + ' ' + Format(Opt, 0, 9);	ok "Yes 1"
+evaluate.opt.field.caption	Res := Format(Evaluate(RI.Status, 'In Progress Cap')) + ' ' + Format(RI.Status, 0, 9);	ok "Yes 1"
+evaluate.opt.field.name	Res := Format(Evaluate(RI.Status, 'In Progress')) + ' ' + Format(RI.Status, 0, 9);	ok "Yes 1"
+evaluate.opt.field.num	Res := Format(Evaluate(RI.Status, '2')) + ' ' + Format(RI.Status, 0, 9);	ok "Yes 2"
+evaluate.enum.name	Res := Format(Evaluate(Col, 'Light Blue')) + ' ' + Format(Col, 0, 9);	ok "Yes 1"
+evaluate.enum.caption	Res := Format(Evaluate(Col, 'Light Blue Cap')) + ' ' + Format(Col, 0, 9);	ok "Yes 1"
+evaluate.enum.num	Res := Format(Evaluate(Col, '1')) + ' ' + Format(Col, 0, 9);	ok "Yes 1"
+evaluate.enum.bad	Evaluate(Col, 'Green');	error "'Green' is not an option. The existing options are: Red Cap,Light Blue Cap" InvalidOptionString
+evaluate.enum.nocap.name	Res := Format(Evaluate(NC, 'Second One')) + ' ' + Format(NC, 0, 9);	ok "Yes 1"
+df.format.brackets	Evaluate(DF, '<1M>'); Res := Format(DF);	ok "1M"
+df.format.nobrackets	Evaluate(DF, '1M'); Res := Format(DF);	ok "1M"
+df.format.9	Evaluate(DF, '<CM+1D>'); Res := Format(DF, 0, 9);	ok "CM+1D"
+df.format.empty	Res := '[' + Format(DF) + ']';	ok "[]"
+df.format.neg	Evaluate(DF, '<-1W>'); Res := Format(DF);	ok "-1W"
+df.calcdate	Evaluate(DF, '<CM+1D>'); Res := Format(CalcDate(DF, 20260105D), 0, 9);	ok "2026-02-01"
+df.calcdate.empty	Res := Format(CalcDate(DF, 20260105D), 0, 9);	ok "2026-01-05"
+df.evaluate.bad	Evaluate(DF, '<X>');	error "The date formula 'X' should include a time unit.\r\n\r\nTime units can be: D,WD,W,M,Q, or Y.\r\nC, meaning current time unit based on date, can be specified as a prefix to the time unit." Evaluate
+df.evaluate.if	if Evaluate(DF, '<X>') then Res := 'true' else Res := 'false';	ok "false"
+df.evaluate.lower	Evaluate(DF, '<cm>'); Res := Format(DF);	ok "CM"
+json.asinteger.big	BI := 3000000; BI := BI * 1000; JV.SetValue(BI); I := JV.AsInteger(); Res := Format(I);	error "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32." Conversion
+json.asinteger.texthalf	JV.SetValue('5.5'); I := JV.AsInteger(); Res := Format(I);	error "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32." Conversion
+json.asinteger.textint	JV.SetValue('5'); I := JV.AsInteger(); Res := Format(I);	ok "5"
+padstr.emptyfill	Res := '[' + PadStr('A', 3, '') + ']';	error "The value of PADSTR parameter 3 is outside of the permitted range. The current value is: 0. The permitted range is: from 1 to 1." OutsidePermittedRange
+calcdate.closing.plus	Res := Format(CalcDate('<1D>', ClosingDate(20261231D)), 0, 9);	ok "2027-01-01"
+calcdate.closing.minus	Res := Format(CalcDate('<-1D>', ClosingDate(20261231D)), 0, 9);	ok "2026-12-30"
+calcdate.closing.cm	Res := Format(CalcDate('<CM>', ClosingDate(20261130D)), 0, 9);	ok "2026-11-30"
+calcdate.pastmax	Res := Format(CalcDate('<1Y>', 99991231D), 0, 9);	error "The date is not valid." DateInvalid
+closingdate.format	Res := Format(ClosingDate(20261231D)) + '|' + Format(ClosingDate(20261231D), 0, 9);	ok "C12/31/26|2026-12-31"
+try.var.arg	Fill.Clean(); I := 0; if TH.TryVar(I) then Res := 'true' else Res := 'false'; Res += ' X=' + Format(I) + ' rows=' + Format(FR.Count()) + ' text=' + GetLastErrorText();	ok "false X=5 rows=1 text=E var"
+try.nested.statement	if TH.TryOuter() then Res := 'true' else Res := 'false'; Res += ' log=' + TH.GetLog() + ' text=' + GetLastErrorText();	ok "false log=inner; text=E inner"
+try.nested.used	if TH.TryOuterUsed() then Res := 'true' else Res := 'false'; Res += ' log=' + TH.GetLog() + ' text=' + GetLastErrorText();	ok "true log=inner;inner caught;outer done; text=E inner"
+try.codeunit.run	Fill.Clean(); if TH.TryRunCodeunit() then Res := 'true' else Res := 'false'; Res += ' log=' + TH.GetLog() + ' rows=' + Format(FR.Count()) + ' text=' + GetLastErrorText();	ok "false log= rows=1 text=E run"
+try.event	if TH.TryRaiseEvent() then Res := 'true' else Res := 'false'; Res += ' log=' + TH.GetLog() + ' text=' + GetLastErrorText();	ok "false log= text=E event"
+try.iface	Ifc := Impl; I := 0; if TH.TryIface(Ifc, I) then Res := 'true' else Res := 'false'; Res += ' X=' + Format(I) + ' text=' + GetLastErrorText();	ok "false X=7 text=E iface"
+codeunit.run.used	Fill.Clean(); Ok := Codeunit.Run(Codeunit::"Chk Err Cu"); Res := Format(Ok) + ' rows=' + Format(FR.Count()) + ' text=' + GetLastErrorText();	error "An error occurred and the transaction is stopped. Contact your administrator or partner for further assistance." DB:Ok
+evaluate.date.day	Evaluate(Dt, '15'); Res := Format(Date2DMY(Dt, 1)) + ' ' + Format(Date2DMY(Dt, 2) = Date2DMY(WorkDate(), 2)) + ' ' + Format(Date2DMY(Dt, 3) = Date2DMY(WorkDate(), 3));	ok "15 Yes Yes"
+evaluate.date.t	Evaluate(Dt, 't'); Res := Format(Dt = Today());	ok "Yes"
+evaluate.date.w	Evaluate(Dt, 'w'); Res := Format(Dt = WorkDate());	ok "Yes"
+evaluate.date.daymonth	Evaluate(Dt, '1502'); Res := Format(Date2DMY(Dt, 1)) + ' ' + Format(Date2DMY(Dt, 2));	error "The format of the Date '1502' does not match your device's date settings.\r\n\r\nMake sure that the day, month, and year are in the correct order and use the correct separator (such as - or /). Alternatively, you can always use the format 'yyyy-mm-dd'." Evaluate
+format.int.literal.1	Res := Format(-1234567, 0, 1);	ok "-1234567"
+format.int.literal.2	Res := Format(-1234567, 0, 2);	ok "-1234567"
+format.int.3	Res := Format(-1234567, 0, 3);	error "Standard format number 3 does not exist for the type 'Integer'." InvalidStandardFormat
+format.int.4	Res := Format(-1234567, 0, 4);	error "Standard format number 4 does not exist for the type 'Integer'." InvalidStandardFormat
+format.dec.3	Res := Format(-1234.5, 0, 3);	ok "1,234.5-"
+format.dec.4	Res := Format(-1234.5, 0, 4);	ok "1234.5-"
+time.ms.default	Tm := 120000T + 123; Res := Format(Tm);	ok "12:00:00 PM"
+time.ms.9	Tm := 120000T + 123; Res := Format(Tm, 0, 9);	ok "12:00:00.123"
+time.ms.1	Tm := 120000T + 123; Res := Format(Tm, 0, 1);	ok "12:00:00.123 PM"
+time.ms.strsubstno	Tm := 120000T + 123; Res := StrSubstNo('%1', Tm);	ok "12:00:00 PM"
+datetime.ms.default	DTm := CreateDateTime(20260105D, 120000T + 123); Res := Format(DTm);	ok "01/05/26 12:00 PM"
+datetime.ms.9	DTm := CreateDateTime(20260105D, 120000T + 123); Res := Format(DTm, 0, 9);	ok "2026-01-05T12:00:00.123Z"
+datetime.ms.1	DTm := CreateDateTime(20260105D, 120000T + 123); Res := Format(DTm, 0, 1);	ok "01/05/26 12:00:00.123 PM"
+enum.cap.language	GlobalLanguage(1030); Col := Col::"Light Blue"; RI.Status := RI.Status::"In Progress"; Res := Format(Col) + '|' + Format(RI.Status) + '|' + Format(GlobalLanguage()); GlobalLanguage(1033);	ok "Lyseblaa DA|I gang DA|1030"
+rec.insert.dup.deferred	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Insert(); RI.Insert(); Res := 'after second insert';	ok "after second insert"
+rec.insert.dup.deferred.flushed	Fill.Clean(); RI.Init(); RI."No." := 'A'; RI.Insert(); RI.Insert(); Res := 'after second insert'; if RI.FindFirst() then Res += ' after read';	error "The record in table Rec Item Cap already exists. Identification fields and values: No. Cap='A'" DB:RecordExists
+codeunit.run.used.nowrite	Ok := Codeunit.Run(Codeunit::"Chk Err Only"); Res := Format(Ok) + ' text=' + GetLastErrorText();	error "An error occurred and the transaction is stopped. Contact your administrator or partner for further assistance." DB:Ok
+codeunit.run.used.afterwrite	Fill.Clean(); Ok := Codeunit.Run(Codeunit::"Chk Err Only"); Res := Format(Ok) + ' text=' + GetLastErrorText();	error "An error occurred and the transaction is stopped. Contact your administrator or partner for further assistance." DB:Ok
+rec.rename.existing.used	Fill.Clean(); Fill.AddItem('A'); Fill.AddItem('B'); RI.Get('A'); Ok := RI.Rename('B'); Res := Format(Ok);	error "The record in table Rec Item Cap already exists. Identification fields and values: No. Cap='B'" DB:RecordExists
+asserterror.noerror.text	asserterror I := 1;	error "An error was expected inside an ASSERTERROR statement." AssertError

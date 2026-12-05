@@ -406,6 +406,7 @@ fn run_codeunit_interp(
                     ),
                     error_type: None,
                     source: None,
+                    code: None,
                 }),
                 None,
             ),
@@ -419,6 +420,7 @@ fn run_codeunit_interp(
                     ),
                     error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
                     source: None,
+                    code: None,
                 }),
                 None,
             ),
@@ -591,6 +593,7 @@ fn run_procedure_interp(
                     message: format!("codeunit '{codeunit_name}' not found in workspace"),
                     error_type: None,
                     source: None,
+                    code: None,
                 }),
                 None,
             );
@@ -604,6 +607,7 @@ fn run_procedure_interp(
                 message: format!("could not parse file for codeunit '{codeunit_name}'"),
                 error_type: None,
                 source: None,
+                code: None,
             }),
             None,
         );
@@ -626,6 +630,7 @@ fn run_procedure_interp(
                     message,
                     error_type: Some("UnsupportedLocalTestHandler".to_string()),
                     source: None,
+                    code: None,
                 }),
                 None,
             );
@@ -689,6 +694,7 @@ fn run_procedure_interp(
                 ),
                 error_type: None,
                 source: None,
+                code: None,
             });
         }
     }
@@ -846,6 +852,7 @@ fn eval_named_procedure(
             message: format!("procedure '{proc_name}' not found in '{codeunit_name}'"),
             error_type: None,
             source: None,
+            code: None,
         });
     };
     let Some(body) = procedure_body(proc_node) else {
@@ -853,6 +860,7 @@ fn eval_named_procedure(
             message: format!("procedure '{proc_name}' in '{codeunit_name}' has no body"),
             error_type: None,
             source: None,
+            code: None,
         });
     };
     let mut frame = CallFrame::new(codeunit_name, proc_name);

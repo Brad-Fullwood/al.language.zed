@@ -403,6 +403,7 @@ fn run_declaration_body(
                 message: format!("type mismatch for parameter '{}': {}", param.name, err),
                 error_type: None,
                 source: None,
+                code: None,
             });
         }
     }
