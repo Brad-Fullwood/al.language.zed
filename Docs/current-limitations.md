@@ -90,6 +90,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   States) does: `Format` gives a Date as `MM/DD/YY` and a Time as ` 1:30:01 PM`, and `Evaluate`
   reads those forms. A test that asserts on such text for another language passes on a server
   in that language and fails in the native run.
+- A call to a workspace procedure in the local runtime uses the cached parse of the file, then finds
+  the procedure node and collects its parameters and return type again on every call
+  (`crates/al-runtime/src/interpreter/dispatch/workspace_procedure.rs`). A test that calls one
+  procedure many thousands of times pays for that repeated walk.
 
 ## Debugging and Business Central
 
