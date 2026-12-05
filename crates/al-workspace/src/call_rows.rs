@@ -23,6 +23,13 @@ use crate::Workspace;
 
 type ParseEntry = Arc<(String, tree_sitter::Tree)>;
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to make the row walk fail at its first file to read,
+    /// as a file whose parse went missing does.
+    pub(crate) static FAIL_ROW_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// One indexed file: its parse and its object entries, in declaration order.
 pub struct IndexedFile {
     pub path: PathBuf,
@@ -166,6 +173,12 @@ impl Workspace {
             }
             if stop() {
                 return Err(SourceGraphError::Cancelled);
+            }
+            #[cfg(test)]
+            if FAIL_ROW_WALK.get() {
+                return Err(SourceGraphError::MissingCachedParse {
+                    path: file.path.clone(),
+                });
             }
             let rows: Arc<[ObjectCallRows]> = file
                 .objects
