@@ -186,8 +186,31 @@ pub fn workspace_syntax_diagnostics_at_root(
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
-    let files = crate::workspace_sources::coherent_entries(workspace)
-        .map_err(super::WorkspaceQueryError::from)?;
+    let files = project_snapshot(workspace)?;
+    workspace_syntax_diagnostics_of(workspace, files, config, project_root)
+}
+
+/// The parse entry of every indexed file, in path order, read in one
+/// workspace generation. A caller that holds the generation read guard while
+/// it takes the snapshot can release the guard before
+/// [`workspace_syntax_diagnostics_of`] computes from it.
+pub fn project_snapshot(
+    workspace: &Workspace,
+) -> Result<Vec<al_workspace::IndexedFile>, super::WorkspaceQueryError> {
+    crate::workspace_sources::coherent_entries(workspace).map_err(super::WorkspaceQueryError::from)
+}
+
+/// [`workspace_syntax_diagnostics_at_root`] over the files of a
+/// [`project_snapshot`]. The native rules read the live workspace, so a
+/// result computed while an edit landed mixes two generations: the caller
+/// compares the generation revision before and after and drops it when it
+/// moved.
+pub fn workspace_syntax_diagnostics_of(
+    workspace: &Workspace,
+    files: Vec<al_workspace::IndexedFile>,
+    config: &AlConfig,
+    project_root: Option<&std::path::Path>,
+) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
     // A file's parse errors and lint findings read its text and tree alone,
     // which the per file key holds. They are kept with every lint rule on,
     // and the configuration picks the rules on each read.

@@ -371,19 +371,61 @@ impl StagedInput {
 struct StagedPass {
     /// Every URI with diagnostics, with the input they were computed from.
     reports: Vec<(Url, StagedInput, Vec<Diagnostic>)>,
-    /// The input of every URI the publish step may clear: each one in the
-    /// published set, or the forced clear, that has no report.
+    /// The input of every other URI the snapshot read: each indexed file
+    /// without a report, each URI in the published set, and the forced clear.
+    /// The publish step clears a URI only with its input from here.
     clears: std::collections::HashMap<Url, StagedInput>,
 }
 
-/// Compute the bridge-free project diagnostic generation used by push
-/// diagnostics. Cached semantic diagnostics are merged only when they belong
-/// to the exact current open-document `Arc` and client version.
-async fn compute_workspace_push_diagnostics(
-    workspace: std::sync::Arc<al_workspace::Workspace>,
-    semantic_cache: &tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
+/// What the project pass reads under the generation read guard: the parse
+/// entries it computes from, and the input of each URI it may report or
+/// clear, all from one generation.
+struct ProjectSnapshot {
+    files: Vec<al_workspace::IndexedFile>,
+    inputs: std::collections::HashMap<Url, StagedInput>,
+}
+
+/// Take the [`ProjectSnapshot`]. The caller holds the generation read guard.
+async fn take_project_snapshot(
+    workspace: &al_workspace::Workspace,
     published_uris: &tokio::sync::Mutex<std::collections::HashSet<Url>>,
     force_clear_uri: Option<&Url>,
+) -> Result<ProjectSnapshot, WorkspaceDiagnosticError> {
+    let files = al_analysis::queries::diagnostics::project_snapshot(workspace)
+        .map_err(|error| WorkspaceDiagnosticError::Analysis(error.to_string()))?;
+    let mut inputs = std::collections::HashMap::new();
+    for file in &files {
+        let Ok(uri) = Url::from_file_path(&file.path) else {
+            return Err(WorkspaceDiagnosticError::InvalidFilePath(file.path.clone()));
+        };
+        let document = workspace.documents.get_text_and_client_version(&uri);
+        inputs.insert(
+            uri,
+            StagedInput {
+                path: Some(file.path.clone()),
+                source: Some(Arc::clone(&file.entry)),
+                document,
+            },
+        );
+    }
+    let published: Vec<Url> = published_uris.lock().await.iter().cloned().collect();
+    for uri in published.into_iter().chain(force_clear_uri.cloned()) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(uri) {
+            let input = StagedInput::read(workspace, entry.key().to_file_path().ok(), entry.key());
+            entry.insert(input);
+        }
+    }
+    Ok(ProjectSnapshot { files, inputs })
+}
+
+/// Compute the bridge-free project diagnostic generation used by push
+/// diagnostics from `snapshot`. Cached semantic diagnostics are merged only
+/// when they belong to the exact current open-document `Arc` and client
+/// version.
+async fn compute_workspace_push_diagnostics(
+    workspace: std::sync::Arc<al_workspace::Workspace>,
+    snapshot: ProjectSnapshot,
+    semantic_cache: &tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
 ) -> Result<StagedPass, WorkspaceDiagnosticError> {
     let config = workspace.config.read().await.clone();
     let config = native_lint_config(&workspace, config).await;
@@ -394,11 +436,13 @@ async fn compute_workspace_push_diagnostics(
         .as_ref()
         .map(|project| project.root.clone());
     let worker_workspace = std::sync::Arc::clone(&workspace);
+    let ProjectSnapshot { files, mut inputs } = snapshot;
     // With the cancel flag of the debounced task, so an aborted pass stops
     // its walk between files.
     let native = crate::server::cancel::spawn_blocking(move || {
-        al_analysis::queries::diagnostics::workspace_syntax_diagnostics_at_root(
+        al_analysis::queries::diagnostics::workspace_syntax_diagnostics_of(
             &worker_workspace,
+            files,
             &config,
             project_root.as_deref(),
         )
@@ -425,27 +469,19 @@ async fn compute_workspace_push_diagnostics(
         if diagnostics.is_empty() && !semantic_uris.contains(&uri) {
             continue;
         }
-        let input = StagedInput::read(&workspace, Some(path), &uri);
+        // A finding on a path the snapshot did not hold (a configuration
+        // file) is sent only while that path has no parse and no document.
+        let input = inputs.remove(&uri).unwrap_or(StagedInput {
+            path: Some(path),
+            source: None,
+            document: None,
+        });
         reports.push((uri, input, diagnostics));
     }
-
-    let reported: std::collections::HashSet<&Url> = reports.iter().map(|(uri, _, _)| uri).collect();
-    let candidates: Vec<Url> = published_uris
-        .lock()
-        .await
-        .iter()
-        .chain(force_clear_uri)
-        .filter(|uri| !reported.contains(uri))
-        .cloned()
-        .collect();
-    let clears = candidates
-        .into_iter()
-        .map(|uri| {
-            let input = StagedInput::read(&workspace, uri.to_file_path().ok(), &uri);
-            (uri, input)
-        })
-        .collect();
-    Ok(StagedPass { reports, clears })
+    Ok(StagedPass {
+        reports,
+        clears: inputs,
+    })
 }
 
 /// Publish the workspace diagnostic generation: each file whose list differs
@@ -479,29 +515,32 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
     force_clear_uri: Option<Url>,
     session: &LspSessionState,
 ) -> bool {
-    // Compute from one immutable workspace generation. didOpen/didChange/
-    // didClose and reindex all take the generation write lock while mutating
-    // the document store, file index, and parse caches. Dropping this read lock
-    // before `compute_workspace_push_diagnostics` used to let those mutations
-    // interleave with `coherent_snapshot`, producing MissingCachedParse or
-    // GenerationChanged errors during ordinary editor traffic.
+    // The snapshot is taken under the generation read lock. didOpen,
+    // didChange, didClose and reindex take the write lock while they change
+    // the document store, the file index and the parse caches, and
+    // `coherent_snapshot` read without the lock met a half applied edit and
+    // failed with MissingCachedParse or GenerationChanged during ordinary
+    // typing. The lock is released before the pass computes, so an edit is
+    // applied while it runs: the parse entries of the snapshot do not change,
+    // and the native rules, which read the live workspace, are checked by the
+    // revision. A pass whose revision moved computes again. The last attempt
+    // holds the lock through its compute, as every attempt did before, so a
+    // pass that keeps meeting edits (a close and reopen loop, a reindex)
+    // still publishes one coherent generation.
     //
-    // The lock is released before publishing over the client transport, and
-    // the pass retries if a newer generation won the race between computation
-    // and publication. Each send holds `diagnostic_publication` instead,
-    // with the URI's `is_current` check right before it, so an edit is
-    // applied while the notifications go out and a close's clear cannot be
-    // followed by a report this pass checked before the close. A URI whose
-    // list is the one the pass last sent, with nothing sent for it since, is
-    // not sent again.
+    // Each send holds `diagnostic_publication`, with the URI's `is_current`
+    // check right before it, so an edit is applied while the notifications
+    // go out and a close's clear cannot be followed by a report this pass
+    // checked before the close. A URI whose list is the one the pass last
+    // sent, with nothing sent for it since, is not sent again.
     //
     // The retry is bounded. `on_document_change` bumps the revision on every
     // keystroke, so on a project where the pass takes longer than the typing
     // gaps an unbounded loop recomputed forever and published nothing: with
     // `diagnosticsScope: "project"` the user saw no diagnostics at all while
-    // typing. After MAX_STAGING_ATTEMPTS the newest computed result is
-    // published for every URI whose input is unchanged since staging. A URI
-    // that changed is left to whatever changed it: the document's own
+    // typing. After MAX_STAGING_ATTEMPTS the last computed result is
+    // published for every URI whose input is unchanged since the snapshot. A
+    // URI that changed is left to whatever changed it: the document's own
     // publish, the pass `did_close` runs, or the debounced pass that the last
     // keystroke or file change on disk armed.
     const MAX_STAGING_ATTEMPTS: u32 = 3;
@@ -511,19 +550,41 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         }
         let generation = workspace.generation_lock.read().await;
         let revision = workspace.generation_revision();
+        let snapshot =
+            take_project_snapshot(&workspace, &published_uris, force_clear_uri.as_ref()).await;
+        let held = if attempt == MAX_STAGING_ATTEMPTS {
+            Some(generation)
+        } else {
+            drop(generation);
+            None
+        };
 
-        let staged = match compute_workspace_push_diagnostics(
-            std::sync::Arc::clone(&workspace),
-            &semantic_cache,
-            &published_uris,
-            force_clear_uri.as_ref(),
-        )
-        .await
-        {
+        let staged = match snapshot {
+            Ok(snapshot) => {
+                compute_workspace_push_diagnostics(
+                    std::sync::Arc::clone(&workspace),
+                    snapshot,
+                    &semantic_cache,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        drop(held);
+        let staged = match staged {
             Ok(staged) => staged,
             Err(error) => {
-                drop(generation);
                 if session.is_cancelled() || crate::server::cancel::is_cancelled() {
+                    return false;
+                }
+                // An edit during the compute can fail a native rule's own
+                // read. The pass that edit armed computes again.
+                if workspace.generation_revision() != revision {
+                    if attempt < MAX_STAGING_ATTEMPTS {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    tracing::debug!(%error, "project diagnostics: generation moved, pass dropped");
                     return false;
                 }
                 tracing::error!(%error, "project diagnostics generation failed");
@@ -536,7 +597,6 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                 return false;
             }
         };
-        drop(generation);
 
         if session.is_cancelled() {
             return false;
@@ -600,7 +660,12 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                 tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, clear skipped");
                 continue;
             }
-            let version = workspace.documents.get_client_version(&uri);
+            // The version the snapshot read, which `is_current` just found
+            // unchanged, so the client can tell which text the clear is for.
+            let version = staged
+                .clears
+                .get(&uri)
+                .and_then(StagedInput::client_version);
             client
                 .publish_diagnostics(uri.clone(), Vec::new(), version)
                 .await;
@@ -2720,5 +2785,96 @@ mod tests {
         );
         assert_eq!(server.workspace_diagnostic_uris.lock().await.len(), FILES);
         reader.abort();
+    }
+
+    /// The project pass holds the generation read guard only while it takes
+    /// its snapshot, so an edit's write lock is taken while the pass
+    /// computes, and the pass computes again from the edited generation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_is_applied_while_the_project_pass_computes() {
+        use tower_service::Service;
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        let mut sent = SentNotifications::start(socket, server.client.clone());
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        let broken = |n: usize, body: &str| {
+            format!(
+                "codeunit {} Ghost{n}\n{{\n    procedure Broken(\n    begin\n{body}    end;\n}}\n",
+                50100 + n
+            )
+        };
+        let uris: Vec<Url> = (0..3)
+            .map(|n| Url::parse(&format!("file:///proj/Ghost{n}.Codeunit.al")).unwrap())
+            .collect();
+        for (n, uri) in uris.iter().enumerate() {
+            let text = broken(n, "");
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.clone(), 1)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, uri, &text);
+        }
+
+        // The pass reads the semantic cache after its native compute, so it
+        // waits here while the test holds the cache.
+        let semantic = server.semantic_diagnostic_cache.lock().await;
+        let syntax_read = || al_analysis::queries::pass_rows::pass_work(&server.workspace).syntax;
+        let before = syntax_read();
+        let pass = tokio::spawn({
+            let workspace = Arc::clone(&server.workspace);
+            let client = server.client.clone();
+            let cache = Arc::clone(&server.semantic_diagnostic_cache);
+            let published = Arc::clone(&server.workspace_diagnostic_uris);
+            let session = server.session.clone();
+            async move {
+                publish_workspace_diagnostics_parts(
+                    workspace, client, cache, published, None, &session,
+                )
+                .await
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while syntax_read() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass did not compute"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // What `did_change` does under the write lock.
+        let edited = broken(0, "        Message('typed');\n");
+        let edit = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _generation = server.workspace.generation_lock.write().await;
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uris[0].clone(), edited.clone(), 2)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, &uris[0], &edited);
+        })
+        .await;
+        drop(semantic);
+        assert!(edit.is_ok(), "the edit waited for the project pass");
+        assert!(pass.await.unwrap(), "the pass publishes");
+
+        let sent_uris: Vec<Url> = sent.sent().await.into_iter().map(|(uri, _)| uri).collect();
+        assert_eq!(sent_uris, uris, "every file is sent once");
+        assert!(server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .contains(&uris[0]));
     }
 }
