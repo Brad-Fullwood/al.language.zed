@@ -1,6 +1,7 @@
 # Open items of the builtin replay test (src/interpreter/builtin_replay_tests.rs).
 # differ TAB fixture row id TAB reason: the local runtime gives another result than the server.
 # gap TAB fixture row id TAB reason: the local runtime reports the row as not run locally.
+# no-code TAB fixture row id TAB server code: the error text matches, the local error carries no code.
 # no-server-row TAB family.method TAB reason: a builtin the dispatch knows with no row in builtins_server.txt.
 
 # Builtins with no row in builtins_server.txt.
@@ -51,6 +52,10 @@ no-server-row	jsonarray.getdecimal	no case in the first slice
 no-server-row	jsonarray.getboolean	no case in the first slice
 no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
+no-server-row	global.error	every row of Error matches in text, and the local error carries no code
+no-server-row	global.today	its only row (evaluate.date.t) differs, and the result changes per day
+no-server-row	global.workdate	its rows (evaluate.date.day, evaluate.date.w) differ, and the result depends on the session work date
+no-server-row	jsontoken.asobject	its only row (json.token.asobject.wrong) matches in text with no local code
 
 # Fixture rows where the local runtime differs from the server.
 differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
@@ -243,3 +248,54 @@ gap	evaluate.dateformula	a DateFormula local gets no value, Value::default_for h
 gap	evaluate.dateformula.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	enum.asinteger	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
 gap	json.value.asdate	not run locally: a call to object 'JV', which the workspace does not declare
+
+# Error rows whose text matches while the local error carries no code.
+no-code	copystr.zero	the server code is OutsidePermittedRange
+no-code	copystr.neglen	the server code is OutsidePermittedRange
+no-code	delchr.badwhere	the server code is ALSystemString
+no-code	convertstr.badlen	the server code is InvalidStringFormat
+no-code	padstr.longfill	the server code is OutsidePermittedRange
+no-code	selectstr.out	the server code is InvalidStringFormat
+no-code	selectstr.zero	the server code is InvalidStringFormat
+no-code	delstr.zero	the server code is OutsidePermittedRange
+no-code	text.substring.zero	the server code is ArgumentOutOfRange
+no-code	text.remove.pastend	the server code is ArgumentOutOfRange
+no-code	round.badprec	the server code is OutsidePermittedRange
+no-code	round.baddir	the server code is InvalidValue
+no-code	div.zero	the server code is AL:DivideByZero
+no-code	int.overflow	the server code is AL:Overflow
+no-code	date2dmy.bad	the server code is OutsidePermittedRange
+no-code	date2dmy.zero	the server code is DateInvalid
+no-code	dmy2date.bad	the server code is OutsidePermittedRange
+no-code	calcdate.d	the server code is Evaluate
+no-code	calcdate.big	the server code is Evaluate
+no-code	calcdate.undefined	the server code is Argument
+no-code	evaluate.int.bad.stmt	the server code is Evaluate
+no-code	evaluate.int.decimal	the server code is Evaluate
+no-code	evaluate.int.overflow	the server code is Evaluate
+no-code	evaluate.dec.xml.comma	the server code is Evaluate
+no-code	evaluate.bool.bad	the server code is Evaluate
+no-code	evaluate.date.bad	the server code is Evaluate
+no-code	error.args	the server code is Dialog
+no-code	error.plain	the server code is Dialog
+no-code	error.empty	the server code is Dialog
+no-code	list.get.out	the server code is ArgumentOutOfRange
+no-code	list.getrange.out	the server code is Argument
+no-code	list.get.zero	the server code is ArgumentOutOfRange
+no-code	dict.add.dup	the server code is Argument
+no-code	dict.get.missing	the server code is KeyNotFound
+no-code	json.object.add.dup	the server code is DuplicateJsonProperty
+no-code	json.object.get.missing	the server code is JsonPropertyNotFound
+no-code	json.object.replace.missing	the server code is JsonPropertyNotFound
+no-code	json.object.gettext.missing	the server code is JsonPropertyNotFound
+no-code	json.object.getinteger.text	the server code is Conversion
+no-code	json.readfrom.bad.stmt	the server code is InvalidJsonData
+no-code	json.array.get.out	the server code is IndexOutOfBounds
+no-code	json.token.asobject.wrong	the server code is Conversion
+no-code	error.int	the server code is Dialog
+no-code	copystr.zero.var	the server code is OutsidePermittedRange
+no-code	copystr.zero.code	the server code is OutsidePermittedRange
+no-code	dmy2date.day32	the server code is OutsidePermittedRange
+no-code	dmy2date.month13	the server code is OutsidePermittedRange
+no-code	json.asinteger.texthalf	the server code is Conversion
+no-code	evaluate.date.daymonth	the server code is Evaluate

@@ -5,12 +5,13 @@
 //! rows name are in `tests/fixtures/runtime_server_objects.al`. A row whose
 //! local result differs from the server's must be listed under `differ` in
 //! `tests/fixtures/builtins_open.txt`, and a row the runtime reports as not run
-//! locally (the tagged gap) under `gap`. A listed row that matches, or that
+//! locally (the tagged gap) under `gap`, and an error row whose text matches
+//! while the local error carries no code under `no-code`. A listed row that matches, or that
 //! changes from one kind to the other, fails the test, so that file is the
-//! list of open items. The text of
-//! an error is compared in full, and its code too when the local error carries
-//! one. A second test checks that every builtin the dispatch knows has a
-//! passing server row or a `no-server-row` entry in the same file.
+//! list of open items. An error matches when its text and its code are the
+//! server's. A second test checks that every builtin the dispatch knows has a
+//! passing server row (a row that matches) or a `no-server-row` entry in the
+//! same file.
 //!
 //! Server checks that need a test runner or a second session cannot be
 //! replayed here. They are pinned by these tests:
@@ -60,13 +61,13 @@ enum Outcome {
 }
 
 impl Outcome {
-    /// Whether the local result matches this server result. The code is
-    /// compared when the local error carries one.
+    /// Whether the local result matches this server result: the same value,
+    /// or the same error text with the same code.
     fn matched_by(&self, local: &Outcome) -> bool {
         match (self, local) {
             (Outcome::Ok(server), Outcome::Ok(local)) => server == local,
             (Outcome::Error(server, server_code), Outcome::Error(local, local_code)) => {
-                server == local && (local_code.is_none() || local_code == server_code)
+                server == local && local_code == server_code
             }
             _ => false,
         }
@@ -155,12 +156,14 @@ fn fixture() -> Fixture {
 struct OpenItems {
     differ: BTreeMap<String, String>,
     gap: BTreeMap<String, String>,
+    no_code: BTreeMap<String, String>,
     no_server_row: BTreeMap<String, String>,
 }
 
 fn open_items() -> OpenItems {
     let mut differ = BTreeMap::new();
     let mut gap = BTreeMap::new();
+    let mut no_code = BTreeMap::new();
     let mut no_server_row = BTreeMap::new();
     for line in OPEN_ITEMS.lines() {
         if line.starts_with('#') || line.trim().is_empty() {
@@ -174,6 +177,7 @@ fn open_items() -> OpenItems {
         let target = match kind {
             "differ" => &mut differ,
             "gap" => &mut gap,
+            "no-code" => &mut no_code,
             "no-server-row" => &mut no_server_row,
             other => panic!("unknown entry kind {other}"),
         };
@@ -182,6 +186,7 @@ fn open_items() -> OpenItems {
     OpenItems {
         differ,
         gap,
+        no_code,
         no_server_row,
     }
 }
@@ -269,7 +274,12 @@ fn every_server_row_matches_or_is_listed_as_an_open_difference() {
     let open = open_items();
     let ids: BTreeSet<&str> = fixture.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids.len(), fixture.rows.len(), "fixture ids are unique");
-    for id in open.differ.keys().chain(open.gap.keys()) {
+    for id in open
+        .differ
+        .keys()
+        .chain(open.gap.keys())
+        .chain(open.no_code.keys())
+    {
         assert!(ids.contains(id.as_str()), "open entry {id} has no row");
     }
     let mut unlisted = Vec::new();
@@ -277,21 +287,30 @@ fn every_server_row_matches_or_is_listed_as_an_open_difference() {
     for (row, local) in fixture.rows.iter().zip(local_outcomes(&fixture)) {
         let same = row.server.matched_by(&local);
         let gap = matches!(local, Outcome::Gap(_));
-        let listed_differ = open.differ.contains_key(&row.id);
-        let listed_gap = open.gap.contains_key(&row.id);
+        let code_only = matches!(
+            (&row.server, &local),
+            (Outcome::Error(server, Some(_)), Outcome::Error(text, None)) if server == text
+        );
         let kind = if gap {
             "gap"
         } else if same {
             "match"
+        } else if code_only {
+            "no-code"
         } else {
             "differ"
         };
-        let listed_kind = match (listed_differ, listed_gap) {
-            (true, false) => "differ",
-            (false, true) => "gap",
-            (false, false) => "match",
-            (true, true) => panic!("{} is listed as differ and as gap", row.id),
-        };
+        let listed: Vec<&str> = [
+            ("differ", &open.differ),
+            ("gap", &open.gap),
+            ("no-code", &open.no_code),
+        ]
+        .into_iter()
+        .filter(|(_, entries)| entries.contains_key(&row.id))
+        .map(|(name, _)| name)
+        .collect();
+        assert!(listed.len() <= 1, "{} is listed as {listed:?}", row.id);
+        let listed_kind = listed.first().copied().unwrap_or("match");
         if kind != listed_kind {
             let entry = format!(
                 "{} (now {kind}, listed {listed_kind})\n    AL: {}\n    server: {}\n    local:  {}",
@@ -313,9 +332,10 @@ fn every_server_row_matches_or_is_listed_as_an_open_difference() {
         stale.join("\n")
     );
     eprintln!(
-        "{} of {} server rows differ and {} are not run locally (tagged gap)",
+        "{} of {} server rows differ, {} match in text with no local code, {} are not run locally (tagged gap)",
         open.differ.len(),
         fixture.rows.len(),
+        open.no_code.len(),
         open.gap.len()
     );
 }
@@ -406,7 +426,13 @@ fn covered_names(fixture: &Fixture, passing: &BTreeSet<&str>) -> BTreeSet<String
 fn every_dispatched_builtin_has_a_server_row_or_an_entry() {
     let fixture = fixture();
     let open = open_items();
-    let passing: BTreeSet<&str> = fixture.rows.iter().map(|row| row.id.as_str()).collect();
+    let passing: BTreeSet<&str> = fixture
+        .rows
+        .iter()
+        .zip(local_outcomes(&fixture))
+        .filter(|(row, local)| row.server.matched_by(local))
+        .map(|(row, _)| row.id.as_str())
+        .collect();
     let covered = covered_names(&fixture, &passing);
     let mut known: Vec<String> = Vec::new();
     for (family, names) in [
