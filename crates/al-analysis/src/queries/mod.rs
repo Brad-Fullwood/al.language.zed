@@ -12,6 +12,8 @@ pub mod code_actions;
 pub mod code_lens;
 pub mod completions;
 pub mod complexity;
+#[cfg(test)]
+mod dangling_extension_tests;
 pub mod dead_code;
 pub mod definition;
 pub mod deps;
