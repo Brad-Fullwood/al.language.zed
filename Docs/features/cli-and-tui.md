@@ -33,7 +33,7 @@ The [CLI command reference](../reference/cli-commands.md) lists every command an
 - **Debug/profiling:** `debug {start|breakpoint|state|eval|continue|step|history|stop}`,
   `snapshot {start|status|finish|list|show}`, `profile {start|status|stop|analyze}`.
 - **Tests:** `tests`, `test-run`, `test-run-all`, `test-coverage`, `test-mutate`, `test-affected`,
-  `test-classify`, `test-snapshot {capture|validate|replay|diff}`, `test-results`.
+  `test-classify`, `test-snapshot {validate|diff}` (`capture` and `replay` are not available yet), `test-results`.
 - **Translation:** `xlf {generate|refresh|untranslated|suggest}`.
 
 ### `--json` mode
@@ -130,11 +130,10 @@ native Windows host, so they exercise the named-pipe code instead of only cross-
   Zed task JSON cannot resolve a path inside the extension's directory, so a task cannot reach the
   copy of `al-explorer` the extension downloaded. See
   [Language assets](language-assets.md#al-explorer-must-be-on-path). The checkout's
-  contributor-only `.zed/tasks.json` also has affected tests, snapshot diff/validation/live replay,
+  contributor-only `.zed/tasks.json` also has affected tests, snapshot diff and validation,
   `deps-graph`, XLIFF refresh/untranslated/suggestions, and table impact.
   `crates/al-test-harness/tests/extension_smoke.rs` runs every task in both files as
   `al-explorer <args> --help` with sample Zed variables, which checks that each names a real
-  subcommand with valid arguments. The replay task reads the Business Central version it needs
-  from `AL_BC_VERSION`.
+  subcommand with valid arguments.
 - Call sites and event subscribers come from workspace source and from the AL source embedded in
   loaded packages. A package without embedded source contributes declarations and no bodies.

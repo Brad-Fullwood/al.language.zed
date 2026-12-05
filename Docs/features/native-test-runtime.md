@@ -330,8 +330,10 @@ al-explorer test-coverage        al-explorer test-classify    al-explorer test-r
 al-explorer test-affected <files...>    al-explorer test-mutate [--files ...] [--parallel]
 al-explorer test-snapshot validate <snapshot>
 al-explorer test-snapshot diff <baseline> <actual>
+# capture: not available yet (needs the TestRunnerHub client, which is not built)
 al-explorer test-snapshot capture <codeunit-id> <codeunit-name> <method> \
     --bc-version <version> --breakpoint <file:line> --output <snapshot>
+# replay: not available yet (needs the TestRunnerHub client, which is not built)
 al-explorer test-snapshot replay <snapshot> --bc-version <current-version> [--config <name>]
 ```
 
@@ -367,8 +369,9 @@ tests from blocked server tests.
   error instead of being ignored.
 - `MaxStrLen` is exact for bounded `Text[N]` and `Code[N]` variables and parameters. Unbounded text
   and computed expressions have no finite declaration capacity in the native value model.
-- Live capture composes the native debug hub and live test runner, records explicitly configured
-  breakpoint locations plus variables, and fails if BC rejects a breakpoint or the test hits none.
+- Live capture is not available yet: it needs the TestRunnerHub client, which is not built, and returns a
+  "not implemented" error. The design composes the native debug hub and live test runner, records explicitly
+  configured breakpoint locations plus variables, and fails if BC rejects a breakpoint or the test hits none.
   Capture and replay require explicit BC-version metadata because the debug hub does not report it.
   Replay requires the recorded codeunit and method to resolve uniquely in the current workspace,
   recreates the recorded breakpoint conditions, and compares by project-relative file/line rather
