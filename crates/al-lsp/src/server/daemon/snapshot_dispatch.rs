@@ -20,8 +20,8 @@ use std::time::Duration;
 use al_bc::snapshot::archive::{render_stops, RenderOptions, SnapshotArchive};
 use al_bc::snapshot::state::{SessionRecord, SessionStore, SnappointRecord};
 use al_dap::dap::bc_debug::snapshot_capture::{
-    self, environment_version_warnings, parse_client_type, parse_verbosity, CaptureError,
-    FinishResult, StartRequest, VersionInfo,
+    self, environment_version_warnings, not_armed_error, parse_client_type, parse_verbosity,
+    CaptureError, Deadline, FinishResult, Reserved, StartRequest, VersionInfo,
 };
 use al_dap::dap::bc_debug::snapshot_debugger::{
     guard_production, SnapshotDebuggerError, SnapshotProfile, SnapshotProfileKind,
@@ -74,6 +74,20 @@ fn capture_failure(error: CaptureError) -> Failure {
 thread_local! {
     pub(super) static TEST_STORE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(super) static TEST_AUTOMATION_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Milliseconds a test adds to the clock the start deadline reads. The
+/// returned counter is shared with mock answers that move it forward.
+#[cfg(test)]
+pub(super) fn use_test_clock() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    TEST_CLOCK.with(|cell| *cell.borrow_mut() = Some(clock.clone()));
+    clock
 }
 
 /// Point the session store of the current test thread at `dir`.
@@ -176,6 +190,74 @@ fn load_config(root: &Path, name: Option<&str>) -> Result<(BcDebugConfig, String
     let config = debug_config_from_server_config(picked);
     config.validate_native().map_err(invalid)?;
     Ok((config, picked.name.clone()))
+}
+
+/// Kept back from the client's wait so the answer reaches the client before
+/// it stops waiting.
+const REPLY_MARGIN: Duration = Duration::from_secs(15);
+/// The client wait assumed when a start carries no `budgetMs`: the CLI's
+/// default for a snapshot start.
+const DEFAULT_BUDGET: Duration = Duration::from_secs(600);
+
+/// A monotonic clock for the start deadline. Tests move it forward with
+/// `use_test_clock`.
+fn daemon_clock() -> Duration {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let real = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
+    #[cfg(test)]
+    let real = real
+        + Duration::from_millis(TEST_CLOCK.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map_or(0, |clock| clock.load(std::sync::atomic::Ordering::SeqCst))
+        }));
+    real
+}
+
+/// The deadline of a start: `budgetMs` (the client's wait) less the reply
+/// margin.
+fn start_deadline(params: &Value) -> Result<Deadline, Failure> {
+    let budget = match params.get("budgetMs") {
+        None | Some(Value::Null) => DEFAULT_BUDGET,
+        Some(value) => Duration::from_millis(
+            value
+                .as_u64()
+                .filter(|ms| *ms > 0)
+                .ok_or_else(|| invalid("'budgetMs' must be a positive integer"))?,
+        ),
+    };
+    Ok(Deadline::after(
+        budget.saturating_sub(REPLY_MARGIN),
+        daemon_clock,
+    ))
+}
+
+/// Run a lookup of a start inside the deadline.
+async fn within<T>(
+    deadline: &Deadline,
+    step: impl std::future::Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    deadline
+        .run(step)
+        .await
+        .unwrap_or_else(|| Err(capture_failure(not_armed_error())))
+}
+
+/// Run `prepare` for a reserved start. When it fails, the reserved record is
+/// removed while its lock is still held, since nothing was armed.
+async fn prepared_or_released<T>(
+    store: &SessionStore,
+    reserved: Reserved,
+    prepare: impl std::future::Future<Output = Result<T, Failure>>,
+) -> Result<(T, Reserved), Failure> {
+    match prepare.await {
+        Ok(value) => Ok((value, reserved)),
+        Err(error) => {
+            let _ = store.remove(reserved.context());
+            drop(reserved);
+            Err(error)
+        }
+    }
 }
 
 fn http_client(config: &BcDebugConfig) -> Result<reqwest::Client, Failure> {
@@ -302,48 +384,67 @@ async fn start(workspace: &Workspace, params: &Value) -> Result<Value, Failure> 
         })
         .collect::<Vec<_>>();
 
+    let deadline = start_deadline(params)?;
     let store = session_store()?;
-    let token = token_for(workspace, &config, params).await?;
-    let http = http_client(&config)?;
-    let user_id = match user {
-        Some(user) => Some(
-            snapshot_capture::resolve_user(
-                &http,
-                &config,
-                &token,
-                automation_base_override().as_deref(),
-                user,
-            )
+    let reserved =
+        snapshot_capture::reserve(&store, &config, &root, Some(config_name.clone()), None)
             .await
-            .map_err(capture_failure)?,
-        ),
-        None => None,
-    };
-
-    // The version lookup is a service tier request by the same user. Made after
-    // the attach it would be the next session on the tenant that a
-    // WebServiceClient attach waits for, and the server would end the session
-    // before the caller's first status. It runs first.
-    let mut warnings = Vec::new();
-    if !points.is_empty() {
-        let info = VersionInfo {
-            package_version: points.iter().find_map(|point| match &point.source {
-                SnapSource::PackageSource { version, .. } => version.clone(),
-                _ => None,
-            }),
-            alpackages_base_app: alpackages_app_version(&root, "Microsoft", "Base Application"),
-        };
-        warnings.extend(
-            environment_version_warnings(
-                &http,
-                &config,
-                &token,
-                automation_base_override().as_deref(),
-                &info,
-            )
-            .await,
-        );
-    }
+            .map_err(capture_failure)?;
+    let ((token, http, user_id, warnings), reserved) =
+        prepared_or_released(&store, reserved, async {
+            let token = token_for(workspace, &config, params).await?;
+            let http = http_client(&config)?;
+            let user_id = match user {
+                Some(user) => Some(
+                    within(&deadline, async {
+                        snapshot_capture::resolve_user(
+                            &http,
+                            &config,
+                            &token,
+                            automation_base_override().as_deref(),
+                            user,
+                        )
+                        .await
+                        .map_err(capture_failure)
+                    })
+                    .await?,
+                ),
+                None => None,
+            };
+            // The version lookup is a service tier request by the same user.
+            // Made after the attach it would be the next session on the tenant
+            // that a WebServiceClient attach waits for, and the server would
+            // end the session before the caller's first status. It runs first.
+            let mut warnings = Vec::new();
+            if !points.is_empty() {
+                let info = VersionInfo {
+                    package_version: points.iter().find_map(|point| match &point.source {
+                        SnapSource::PackageSource { version, .. } => version.clone(),
+                        _ => None,
+                    }),
+                    alpackages_base_app: alpackages_app_version(
+                        &root,
+                        "Microsoft",
+                        "Base Application",
+                    ),
+                };
+                warnings.extend(
+                    within(&deadline, async {
+                        Ok(environment_version_warnings(
+                            &http,
+                            &config,
+                            &token,
+                            automation_base_override().as_deref(),
+                            &info,
+                        )
+                        .await)
+                    })
+                    .await?,
+                );
+            }
+            Ok((token, http, user_id, warnings))
+        })
+        .await?;
 
     let started = snapshot_capture::start(
         &http,
@@ -360,12 +461,12 @@ async fn start(workspace: &Workspace, params: &Value) -> Result<Value, Failure> 
             snappoints,
             allow_production,
             profile: None,
+            reserved: Some(reserved),
+            deadline: Some(deadline),
         },
     )
     .await
     .map_err(capture_failure)?;
-
-    warnings.extend(started.save_error);
 
     Ok(json!({
         "cmd": "start",
@@ -431,14 +532,19 @@ fn pick_record(
     let noun = kind.noun();
     match opt_str(params, "context")? {
         Some(context) => {
-            let record = store
+            let stored = store
                 .load(context)
-                .map_err(|error| invalid(format!("context `{context}`: {error}")))?
-                .ok_or_else(|| {
+                .map_err(|error| invalid(format!("context `{context}`: {error}")))?;
+            let Some(record) = stored else {
+                // A context the store does not hold, for example one a start
+                // armed before its record could be written.
+                let root = root.ok_or_else(|| {
                     invalid(format!(
-                        "no remembered {noun} session for context `{context}`"
+                        "no remembered {noun} session for context `{context}`, and no active project to take the configuration from"
                     ))
                 })?;
+                return unremembered_record(params, kind, root, context);
+            };
             if kind.matches(&record) {
                 Ok(record)
             } else {
@@ -466,6 +572,43 @@ fn pick_record(
                 ))
             }),
     }
+}
+
+/// A record for a context the store does not hold, built from the project's
+/// configuration `config` (the first one when absent). It has no affinity
+/// cookie.
+fn unremembered_record(
+    params: &Value,
+    kind: SessionKind,
+    root: &Path,
+    context: &str,
+) -> Result<SessionRecord, Failure> {
+    let (config, name) = load_config(root, opt_str(params, "config")?)?;
+    Ok(SessionRecord {
+        debugging_context: context.to_ascii_lowercase(),
+        affinity_cookie: None,
+        attach_kind: String::new(),
+        created_at: al_bc::snapshot::state::now_secs(),
+        project_root: root.to_path_buf(),
+        configuration_name: Some(name),
+        tenant: config.tenant.clone(),
+        environment_type: config.environment_type.clone(),
+        environment_name: config.environment_name.clone(),
+        server: config.server.clone(),
+        server_instance: config.server_instance.clone(),
+        snapshot_port: config.snapshot_port,
+        client_type: String::new(),
+        user_id: None,
+        session_id: -1,
+        verbosity: String::new(),
+        snappoints: Vec::new(),
+        last_status: None,
+        last_status_at: None,
+        started_at: None,
+        zip_path: None,
+        finished_at: None,
+        profile: (kind == SessionKind::Profile).then(|| "Unknown".to_string()),
+    })
 }
 
 /// `stop` for the JSON output, with `locals` and `globals` cut to the names in
@@ -774,23 +917,40 @@ pub(in crate::server::daemon) async fn profile_start(
 
     let (config, config_name) = load_config(&root, opt_str(params, "config")?)?;
     guard_production(&config, allow_production).map_err(snapshot_failure)?;
+    let deadline = start_deadline(params)?;
     let store = session_store()?;
-    let token = token_for(workspace, &config, params).await?;
-    let http = http_client(&config)?;
-    let user_id = match user {
-        Some(user) => Some(
-            snapshot_capture::resolve_user(
-                &http,
-                &config,
-                &token,
-                automation_base_override().as_deref(),
-                user,
-            )
-            .await
-            .map_err(capture_failure)?,
-        ),
-        None => None,
-    };
+    let reserved = snapshot_capture::reserve(
+        &store,
+        &config,
+        &root,
+        Some(config_name.clone()),
+        Some(format!("{kind:?}")),
+    )
+    .await
+    .map_err(capture_failure)?;
+    let ((token, http, user_id), reserved) = prepared_or_released(&store, reserved, async {
+        let token = token_for(workspace, &config, params).await?;
+        let http = http_client(&config)?;
+        let user_id = match user {
+            Some(user) => Some(
+                within(&deadline, async {
+                    snapshot_capture::resolve_user(
+                        &http,
+                        &config,
+                        &token,
+                        automation_base_override().as_deref(),
+                        user,
+                    )
+                    .await
+                    .map_err(capture_failure)
+                })
+                .await?,
+            ),
+            None => None,
+        };
+        Ok((token, http, user_id))
+    })
+    .await?;
     let started = snapshot_capture::start(
         &http,
         &token,
@@ -805,6 +965,8 @@ pub(in crate::server::daemon) async fn profile_start(
             user_id,
             snappoints: Vec::new(),
             allow_production,
+            reserved: Some(reserved),
+            deadline: Some(deadline),
             profile: Some(SnapshotProfile {
                 kind,
                 sampling_interval,
@@ -820,7 +982,7 @@ pub(in crate::server::daemon) async fn profile_start(
         "profile": started.record.profile,
         "samplingIntervalMs": sampling_interval.map(|i| i as u8),
         "status": "profiling",
-        "warnings": started.save_error.into_iter().collect::<Vec<_>>(),
+        "warnings": Vec::<String>::new(),
     }))
 }
 

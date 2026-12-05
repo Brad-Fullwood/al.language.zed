@@ -19,7 +19,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use al_bc::snapshot::state::{now_secs, SessionRecord, SessionStore, SnappointRecord};
+use al_bc::output_file::OutputDir;
+use al_bc::snapshot::state::{
+    now_secs, ContextLock, SessionRecord, SessionStore, SnappointRecord, ATTACHING_STATUS,
+};
 
 use super::automation;
 use super::snapshot_debugger::{
@@ -267,14 +270,130 @@ pub struct StartRequest<'a> {
     pub allow_production: bool,
     /// Attach for profiling (ExecutionContext 2) instead of debugging.
     pub profile: Option<SnapshotProfile>,
+    /// The record [`reserve`] wrote. `None` makes `start` reserve one itself.
+    pub reserved: Option<Reserved>,
+    /// No attach is sent once this has passed.
+    pub deadline: Option<Deadline>,
 }
 
 pub struct Started {
     pub record: SessionRecord,
     pub attach_kind: &'static str,
-    /// The record could not be saved, so a later status or finish will not
-    /// find it unless the context is passed explicitly.
-    pub save_error: Option<String>,
+}
+
+/// How long a finish waits for another command on the same context to end.
+pub const FINISH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a status waits to save its answer while another command holds
+/// the context.
+pub const STATUS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The least time left at which an attach is still sent.
+const MIN_ATTACH_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The time a start must be done by, read from `clock`. The daemon passes a
+/// monotonic clock, a test passes one it moves itself.
+#[derive(Clone, Copy)]
+pub struct Deadline {
+    end: std::time::Duration,
+    clock: fn() -> std::time::Duration,
+}
+
+impl Deadline {
+    /// `budget` from now on `clock`.
+    pub fn after(budget: std::time::Duration, clock: fn() -> std::time::Duration) -> Self {
+        Self {
+            end: clock().saturating_add(budget),
+            clock,
+        }
+    }
+
+    /// The time left, `None` once the deadline has passed.
+    pub fn left(&self) -> Option<std::time::Duration> {
+        self.end
+            .checked_sub((self.clock)())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Run `step` with the time left as its limit. `None` when no time was
+    /// left or the step did not end in it.
+    pub async fn run<T>(&self, step: impl std::future::Future<Output = T>) -> Option<T> {
+        let left = self.left()?;
+        let value = tokio::time::timeout(left, step).await.ok()?;
+        // A step can end inside the real time limit and still pass the clock.
+        self.left().map(|_| value)
+    }
+}
+
+/// The error of a start that ran out of time before the attach was sent.
+pub fn not_armed_error() -> CaptureError {
+    invalid(
+        "snapshot start ran out of time before the attach request, the client stops waiting before the answer could come back. The server was not armed. Run start again.",
+    )
+}
+
+/// A record written for a new context before any request that can arm the
+/// server, with the lock of that context.
+pub struct Reserved {
+    record: SessionRecord,
+    _lock: ContextLock,
+}
+
+impl Reserved {
+    pub fn context(&self) -> &str {
+        &self.record.debugging_context
+    }
+}
+
+/// Write the record of a new context with `lastStatus` `Attaching` and keep
+/// its lock. A store that cannot be written stops the start here, before any
+/// request is sent.
+pub async fn reserve(
+    store: &SessionStore,
+    config: &BcDebugConfig,
+    project_root: &Path,
+    configuration_name: Option<String>,
+    profile: Option<String>,
+) -> Result<Reserved> {
+    let refused = |error: &dyn std::fmt::Display| {
+        invalid(format!(
+            "the snapshot session store {} cannot be written: {error}. Nothing was sent to the server.",
+            store.dir().display()
+        ))
+    };
+    let debugging_context = new_debugging_context();
+    let lock = store
+        .lock_context(&debugging_context, FINISH_LOCK_WAIT)
+        .await
+        .map_err(|e| refused(&e))?;
+    let record = SessionRecord {
+        debugging_context,
+        affinity_cookie: None,
+        attach_kind: String::new(),
+        created_at: now_secs(),
+        project_root: project_root.to_path_buf(),
+        configuration_name,
+        tenant: config.tenant.clone(),
+        environment_type: config.environment_type.clone(),
+        environment_name: config.environment_name.clone(),
+        server: config.server.clone(),
+        server_instance: config.server_instance.clone(),
+        snapshot_port: config.snapshot_port,
+        client_type: String::new(),
+        user_id: None,
+        session_id: -1,
+        verbosity: String::new(),
+        snappoints: Vec::new(),
+        last_status: Some(ATTACHING_STATUS.to_string()),
+        last_status_at: Some(now_secs()),
+        started_at: None,
+        zip_path: None,
+        finished_at: None,
+        profile,
+    };
+    store.save(&record).map_err(|e| refused(&e))?;
+    Ok(Reserved {
+        record,
+        _lock: lock,
+    })
 }
 
 fn attach_kind_text(kind: SnapshotAttachKind) -> &'static str {
@@ -320,6 +439,11 @@ async fn ensure_sampling_supported(
 
 /// Attach the snappoints and remember the session. With `profile` set it
 /// attaches a profiling session (no snappoints) instead.
+///
+/// The record is reserved before the attach ([`reserve`]). When the attach
+/// fails the reserved record is removed. When the attach succeeds and the
+/// record cannot be updated, the error says the server is armed and names
+/// the context.
 pub async fn start(
     http: &reqwest::Client,
     token: &str,
@@ -332,6 +456,35 @@ pub async fn start(
     let (client, client_name) = parse_client_type(request.client_type).map_err(invalid)?;
     let (verbosity, verbosity_name) = parse_verbosity(request.verbosity).map_err(invalid)?;
     let locations = group_snappoints(&request.snappoints)?;
+    let config = request.config;
+    let reserved = match request.reserved {
+        Some(reserved) => reserved,
+        None => {
+            reserve(
+                store,
+                config,
+                request.project_root,
+                request.configuration_name.clone(),
+                request.profile.map(|p| format!("{:?}", p.kind)),
+            )
+            .await?
+        }
+    };
+    let context = reserved.record.debugging_context.clone();
+    let drop_reserved = |error: CaptureError| {
+        let removed = match store.remove(&context) {
+            Ok(_) => String::new(),
+            Err(remove_error) => {
+                format!(", and its reserved session record could not be removed: {remove_error}")
+            }
+        };
+        with_note(
+            error,
+            &format!(
+                "the server did not confirm the attach of debugging context {context}{removed}. If it armed anyway, `snapshot finish --context {context}` ends it"
+            ),
+        )
+    };
 
     if matches!(
         request.profile,
@@ -340,11 +493,18 @@ pub async fn start(
             ..
         })
     ) {
-        ensure_sampling_supported(http, request.config, token, request.allow_production).await?;
+        let checked = ensure_sampling_supported(http, config, token, request.allow_production);
+        let checked = match request.deadline {
+            Some(deadline) => deadline.run(checked).await.ok_or_else(not_armed_error),
+            None => Ok(checked.await),
+        };
+        if let Err(error) = checked.and_then(|checked| checked) {
+            let _ = store.remove(&context);
+            return Err(error);
+        }
     }
 
-    let debugging_context = new_debugging_context();
-    let mut attach = SnapshotAttachRequest::new(debugging_context.clone());
+    let mut attach = SnapshotAttachRequest::new(context.clone());
     if let Some(profile) = request.profile {
         attach.execution_context = EXECUTION_CONTEXT_PROFILING;
         attach.profile = Some(profile);
@@ -354,51 +514,45 @@ pub async fn start(
     attach.locations = locations;
     attach.verbosity = verbosity;
     attach.session_id = request.session_id;
-    let attached = snapshot_attach(
-        http,
-        request.config,
-        token,
-        request.allow_production,
-        &attach,
-    )
-    .await?;
+    let attaching = snapshot_attach(http, config, token, request.allow_production, &attach);
+    let attached = match request.deadline {
+        Some(deadline) => {
+            if deadline.left().is_none_or(|left| left < MIN_ATTACH_TIME) {
+                let _ = store.remove(&context);
+                return Err(not_armed_error());
+            }
+            match deadline.run(attaching).await {
+                Some(attached) => attached.map_err(|e| drop_reserved(e.into()))?,
+                None => {
+                    return Err(internal(format!(
+                        "the attach request of debugging context {context} did not answer in the time left, so the server may be armed. `snapshot finish --context {context}` ends it"
+                    )))
+                }
+            }
+        }
+        None => attaching.await.map_err(|e| drop_reserved(e.into()))?,
+    };
     let attach_kind = attach_kind_text(attached.kind);
 
-    let config = request.config;
-    let record = SessionRecord {
-        debugging_context,
-        affinity_cookie: attached.affinity_cookie,
-        attach_kind: attach_kind.to_string(),
-        created_at: now_secs(),
-        project_root: request.project_root.to_path_buf(),
-        configuration_name: request.configuration_name,
-        tenant: config.tenant.clone(),
-        environment_type: config.environment_type.clone(),
-        environment_name: config.environment_name.clone(),
-        server: config.server.clone(),
-        server_instance: config.server_instance.clone(),
-        snapshot_port: config.snapshot_port,
-        client_type: client_name.to_string(),
-        user_id: request.user_id,
-        session_id: request.session_id,
-        verbosity: verbosity_name.to_string(),
-        snappoints: request.snappoints,
-        last_status: None,
-        last_status_at: None,
-        started_at: None,
-        zip_path: None,
-        finished_at: None,
-        profile: request.profile.map(|p| format!("{:?}", p.kind)),
-    };
-    let save_error = store.save(&record).err().map(|error| {
-        format!(
-            "The session could not be saved, so status and finish need the context passed explicitly and will not find it: {error}"
-        )
-    });
+    let mut record = reserved.record.clone();
+    record.affinity_cookie = attached.affinity_cookie;
+    record.attach_kind = attach_kind.to_string();
+    record.client_type = client_name.to_string();
+    record.user_id = request.user_id;
+    record.session_id = request.session_id;
+    record.verbosity = verbosity_name.to_string();
+    record.snappoints = request.snappoints;
+    record.last_status = None;
+    record.last_status_at = None;
+    store.save(&record).map_err(|error| {
+        internal(format!(
+            "The server is armed with debugging context {context}, but its session record could not be updated: {error}. Run `snapshot finish --context {context}` from this project to end it"
+        ))
+    })?;
+    drop(reserved);
     Ok(Started {
         record,
         attach_kind,
-        save_error,
     })
 }
 
@@ -420,10 +574,11 @@ pub struct StatusOutcome {
     pub save_error: Option<String>,
 }
 
-/// Poll the server, note the answer in `record` and save it. A finish that
-/// another process saved to the store is kept. There is no lock across
-/// processes, so a finish saved between the load and the save can still be
-/// overwritten.
+/// Poll the server, note the answer in `record` and save it. The reload,
+/// merge and save run under the context's lock, so a finish that another
+/// command saved is kept. While another command holds the lock past
+/// [`STATUS_LOCK_WAIT`], the answer is returned and the record is not
+/// written.
 pub async fn status(
     http: &reqwest::Client,
     token: &str,
@@ -431,6 +586,27 @@ pub async fn status(
     config: &BcDebugConfig,
     allow_production: bool,
     record: &mut SessionRecord,
+) -> Result<StatusOutcome> {
+    status_with(
+        http,
+        token,
+        store,
+        config,
+        allow_production,
+        record,
+        STATUS_LOCK_WAIT,
+    )
+    .await
+}
+
+async fn status_with(
+    http: &reqwest::Client,
+    token: &str,
+    store: &SessionStore,
+    config: &BcDebugConfig,
+    allow_production: bool,
+    record: &mut SessionRecord,
+    lock_wait: std::time::Duration,
 ) -> Result<StatusOutcome> {
     let result = snapshot_status(
         http,
@@ -444,19 +620,30 @@ pub async fn status(
     let now = now_secs();
     let status = result.status.to_string();
     record.note_status(&status, now);
-    if let Ok(Some(stored)) = store.load(&record.debugging_context) {
-        if stored.finished_at.is_some() {
-            record.finished_at = stored.finished_at;
-            record.zip_path = stored.zip_path;
+    let save_error = match store
+        .lock_context(&record.debugging_context, lock_wait)
+        .await
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Some(
+            "The session record was not updated, because a finish or another status for this context is running".to_string(),
+        ),
+        Err(error) => Some(format!("The session could not be updated: {error}")),
+        Ok(_lock) => {
+            if let Ok(Some(stored)) = store.load(&record.debugging_context) {
+                if stored.finished_at.is_some() {
+                    record.finished_at = stored.finished_at;
+                    record.zip_path = stored.zip_path;
+                }
+                if record.profile.is_none() {
+                    record.profile = stored.profile;
+                }
+            }
+            store
+                .save(record)
+                .err()
+                .map(|error| format!("The session could not be updated: {error}"))
         }
-        if record.profile.is_none() {
-            record.profile = stored.profile;
-        }
-    }
-    let save_error = store
-        .save(record)
-        .err()
-        .map(|error| format!("The session could not be updated: {error}"));
+    };
     let seconds_since_started = record.seconds_since_started(now);
     let warning = seconds_since_started
         .filter(|seconds| status == "Started" && *seconds >= START_WARN_SECS)
@@ -531,48 +718,45 @@ pub fn resolve_output_dir(project_root: &Path, requested: Option<&Path>) -> Resu
     Ok(resolved)
 }
 
-/// Check `dir`, the output directory `resolve_output_dir` returned. A missing
-/// directory is created and given a `.gitignore` holding `*`, because snapshot
-/// zips hold customer data. An existing entry must be a real directory, not a
-/// symbolic link or a file. Either way it must resolve to itself under the
-/// project root, which catches a link planted after the first check.
-async fn prepare_output_dir(dir: &Path, project_root: &Path) -> Result<()> {
-    match tokio::fs::symlink_metadata(dir).await {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(invalid(format!(
-                    "snapshot output directory '{}' is not a real directory",
-                    dir.display()
-                )));
-            }
-            ensure_resolves_to(dir, project_root)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Private to the user, as the zips are. A folder the user made
-            // keeps the mode they gave it.
-            let mut builder = tokio::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder
-                .create(dir)
-                .await
-                .map_err(|error| internal(format!("cannot create {}: {error}", dir.display())))?;
-            ensure_resolves_to(dir, project_root)?;
-            al_bc::output_file::write_no_follow(&dir.join(".gitignore"), b"*\n".to_vec())
-                .await
-                .map_err(|error| {
-                    internal(format!(
-                        "cannot write the .gitignore in {}: {error}",
-                        dir.display()
-                    ))
-                })
-        }
-        Err(error) => Err(internal(format!("cannot read {}: {error}", dir.display()))),
+/// Open `dir`, the output directory `resolve_output_dir` returned, as an
+/// [`OutputDir`]: a missing directory is created (mode 0700) and given a
+/// `.gitignore` holding `*`, because snapshot zips hold customer data. On Unix
+/// the open walks from the project root without following a link, so a link
+/// or a file anywhere on the path below the root is refused, and later writes
+/// go to the folder that was opened even if its path changes. On Windows the
+/// folder is checked by path, and it must resolve to itself under the root.
+async fn open_output_dir(dir: &Path, project_root: &Path) -> Result<std::sync::Arc<OutputDir>> {
+    let root = project_root.canonicalize().map_err(|error| {
+        internal(format!(
+            "cannot resolve {}: {error}",
+            project_root.display()
+        ))
+    })?;
+    let path = dir.to_path_buf();
+    let (out, created) = tokio::task::spawn_blocking(move || OutputDir::open(&root, &path))
+        .await
+        .map_err(|error| internal(format!("cannot open {}: {error}", dir.display())))?
+        .map_err(|error| {
+            invalid(format!(
+                "snapshot output directory '{}' is not a real directory inside the project: {error}",
+                dir.display()
+            ))
+        })?;
+    #[cfg(not(unix))]
+    ensure_resolves_to(dir, project_root)?;
+    if created {
+        out.write(".gitignore", b"*\n").map_err(|error| {
+            internal(format!(
+                "cannot write the .gitignore in {}: {error}",
+                dir.display()
+            ))
+        })?;
     }
+    Ok(std::sync::Arc::new(out))
 }
 
 /// Refuse `dir` unless `resolve_output_dir` returns it unchanged.
+#[cfg(not(unix))]
 fn ensure_resolves_to(dir: &Path, project_root: &Path) -> Result<()> {
     let resolved = resolve_output_dir(project_root, Some(dir))?;
     if resolved != dir {
@@ -608,8 +792,8 @@ async fn save_zip(
     zip: Vec<u8>,
     sampling: bool,
 ) -> Result<al_bc::snapshot::SavedSnapshot> {
-    prepare_output_dir(dir, &record.project_root).await?;
-    al_bc::snapshot::save_finished_snapshot(dir, &record.debugging_context, zip, sampling)
+    let out = open_output_dir(dir, &record.project_root).await?;
+    al_bc::snapshot::save_finished_snapshot(out, &record.debugging_context, zip, sampling)
         .await
         .map_err(|error| internal(format!("cannot save the snapshot: {error}")))
 }
@@ -630,6 +814,8 @@ struct FinishPlaces<F> {
     fallback_dir: F,
     /// Writes the zip bytes into the open staging file.
     write_staging: fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    /// How long to wait for another command on the same context.
+    lock_wait: std::time::Duration,
 }
 
 fn write_and_sync(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -638,19 +824,48 @@ fn write_and_sync(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()>
     file.sync_all()
 }
 
-/// The staging file of `context`, in the store dir. Used by both
-/// `create_staging_file` and `rescue_staged_zip`.
-fn staging_path(store: &SessionStore, context: &str) -> PathBuf {
-    store
-        .dir()
-        .join(format!(".{}.zip.partial", context.to_ascii_lowercase()))
+/// Distinguishes the staging names of finish calls in one process.
+static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `name` is a staging file name of `context`: the name of this
+/// version, `.<context>.<pid>.<n>.zip.partial`, or `.<context>.zip.partial`,
+/// which earlier versions used.
+fn is_staging_name(name: &str, context: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(context))
+        .and_then(|rest| rest.strip_suffix(".zip.partial"))
+        .is_some_and(|middle| middle.is_empty() || middle.starts_with('.'))
 }
 
-/// `<store dir>/.<context>.zip.partial`, created empty with mode 0600. A stale
-/// regular file left by an earlier run is replaced. A link or any other entry
-/// at that name is refused.
+/// The staging files of `context` in the store dir. Called with the context's
+/// lock held, so every one of them was left by an earlier finish.
+fn staged_files(store: &SessionStore, context: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(store.dir()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_staging_name(name, context))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// A new staging file `<store dir>/.<context>.<pid>.<n>.zip.partial`, created
+/// empty with mode 0600. `create_new` refuses any entry at the name, a link
+/// included, so no other call's file is touched.
 fn create_staging_file(store: &SessionStore, context: &str) -> Result<(PathBuf, std::fs::File)> {
-    let path = staging_path(store, context);
+    let path = store.dir().join(format!(
+        ".{context}.{}.{}.zip.partial",
+        std::process::id(),
+        STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let fail = |error: &dyn std::fmt::Display| {
         invalid(format!(
             "cannot create the staging file {} in the session store {}: {error}. The capture was not finished.",
@@ -659,16 +874,7 @@ fn create_staging_file(store: &SessionStore, context: &str) -> Result<(PathBuf, 
         ))
     };
     store.ensure_dir().map_err(|e| fail(&e))?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            std::fs::remove_file(&path).map_err(|e| fail(&e))?
-        }
-        Ok(_) => return Err(fail(&"an entry that is not a regular file is in the way")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(fail(&error)),
-    }
     let mut options = std::fs::OpenOptions::new();
-    // `create_new` refuses any entry at the name, a link included.
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -677,6 +883,13 @@ fn create_staging_file(store: &SessionStore, context: &str) -> Result<(PathBuf, 
     }
     let file = options.open(&path).map_err(|e| fail(&e))?;
     Ok((path, file))
+}
+
+/// Whether `path` is a regular file holding exactly `bytes`.
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && std::fs::read(path).is_ok_and(|read| read == bytes)
 }
 
 fn remove_staging(path: &Path) -> Option<String> {
@@ -698,10 +911,10 @@ fn save_with_note(store: &SessionStore, record: &SessionRecord, note: String) ->
     }
 }
 
-/// Move a valid zip that an earlier finish left at `staging` to `recovery`,
-/// before `create_staging_file` deletes the staging file. Anything else at
-/// `staging` returns `Ok`, and `create_staging_file` handles it as before. An
-/// `Err` stops finish before the server call, so the zip stays on disk.
+/// Judge a staging file an earlier finish left, with the context's lock
+/// held. A valid zip is moved to `recovery` and finish stops with an `Err`
+/// that names it, so the zip stays on disk and no request is sent. Any other
+/// regular file is removed. A link or other entry is refused.
 fn rescue_staged_zip(
     store: &SessionStore,
     record: &mut SessionRecord,
@@ -712,7 +925,11 @@ fn rescue_staged_zip(
         return Ok(());
     };
     if !meta.is_file() {
-        return Ok(());
+        return Err(invalid(format!(
+            "cannot use the session store {}: an entry that is not a regular file is in the way at {}. The capture was not finished.",
+            store.dir().display(),
+            staging.display()
+        )));
     }
     let bytes = std::fs::read(staging).map_err(|error| {
         invalid(format!(
@@ -721,7 +938,10 @@ fn rescue_staged_zip(
         ))
     })?;
     if al_bc::snapshot::check_zip(&bytes).is_err() {
-        return Ok(());
+        return match remove_staging(staging) {
+            None => Ok(()),
+            Some(error) => Err(invalid(format!("{error}. The capture was not finished."))),
+        };
     }
     match std::fs::symlink_metadata(recovery) {
         Ok(_) => {
@@ -784,6 +1004,7 @@ pub async fn finish(
     let places = FinishPlaces {
         fallback_dir: al_bc::snapshot::private_recovery_dir,
         write_staging: write_and_sync,
+        lock_wait: FINISH_LOCK_WAIT,
     };
     finish_with(
         http,
@@ -817,7 +1038,24 @@ where
     let recovery = store
         .recovery_path(&record.debugging_context)
         .map_err(|error| invalid(error.to_string()))?;
-    rescue_staged_zip(store, record, &staging_path(store, &context), &recovery)?;
+    // Held from the staging recovery through the last record save.
+    let _lock = match store.lock_context(&context, places.lock_wait).await {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Err(invalid(format!(
+                "a finish for this context is running, so this one stopped. Run finish again after it ends. No finish request was sent to the server ({context})"
+            )))
+        }
+        Err(error) => {
+            return Err(invalid(format!(
+                "cannot lock the session in the session store {}: {error}. The capture was not finished.",
+                store.dir().display()
+            )))
+        }
+    };
+    for staged in staged_files(store, &context) {
+        rescue_staged_zip(store, record, &staged, &recovery)?;
+    }
     let (staging, mut staging_file) = create_staging_file(store, &context)?;
     let finished = match snapshot_finish(
         http,
@@ -910,23 +1148,29 @@ where
 {
     let bytes = zip.len();
     let stage_error = match staged {
-        Ok(()) => {
-            let note = match std::fs::rename(staging, recovery) {
-                Ok(()) => {
-                    record.zip_path = Some(recovery.to_path_buf());
-                    format!("the snapshot zip was kept at {}", recovery.display())
-                }
-                Err(rename_error) => {
-                    record.zip_path = Some(staging.to_path_buf());
-                    format!(
-                        "the snapshot zip was kept at {} (renaming it to {} failed: {rename_error})",
-                        staging.display(),
-                        recovery.display()
-                    )
-                }
-            };
-            return with_note(error, &save_with_note(store, record, note));
-        }
+        Ok(()) => match std::fs::rename(staging, recovery) {
+            Ok(()) => {
+                record.zip_path = Some(recovery.to_path_buf());
+                let note = format!("the snapshot zip was kept at {}", recovery.display());
+                return with_note(error, &save_with_note(store, record, note));
+            }
+            Err(rename_error) if holds(staging, &zip) => {
+                record.zip_path = Some(staging.to_path_buf());
+                let note = format!(
+                    "the snapshot zip was kept at {} (renaming it to {} failed: {rename_error})",
+                    staging.display(),
+                    recovery.display()
+                );
+                return with_note(error, &save_with_note(store, record, note));
+            }
+            Err(rename_error) => std::io::Error::new(
+                rename_error.kind(),
+                format!(
+                    "the staging file could not be moved to {} ({rename_error}) and no longer holds the zip",
+                    recovery.display()
+                ),
+            ),
+        },
         Err(stage_error) => stage_error,
     };
     // The staging file holds a partial zip.
@@ -1085,12 +1329,12 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         let dir = resolve_output_dir(&root, None).unwrap();
-        prepare_output_dir(&dir, &root).await.unwrap();
+        open_output_dir(&dir, &root).await.unwrap();
         assert_eq!(std::fs::read(dir.join(".gitignore")).unwrap(), b"*\n");
 
         let existing = root.join("mine");
         std::fs::create_dir(&existing).unwrap();
-        prepare_output_dir(&existing, &root).await.unwrap();
+        open_output_dir(&existing, &root).await.unwrap();
         assert!(!existing.join(".gitignore").exists());
     }
 
@@ -1101,7 +1345,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         let dir = resolve_output_dir(&root, None).unwrap();
-        prepare_output_dir(&dir, &root).await.unwrap();
+        open_output_dir(&dir, &root).await.unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "mode is {mode:o}");
     }
@@ -1120,13 +1364,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn existing_symlink_output_dir_is_refused_by_prepare() {
+    async fn existing_symlink_output_dir_is_refused_by_the_open() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("real")).unwrap();
         let link = root.join(".snapshots");
         std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
-        let error = prepare_output_dir(&link, &root).await.unwrap_err();
+        let error = open_output_dir(&link, &root).await.unwrap_err();
         assert!(matches!(error, CaptureError::Invalid(_)), "{error}");
     }
 
@@ -1473,6 +1717,7 @@ mod tests {
             FinishPlaces {
                 fallback_dir: move || Ok(fallback_path),
                 write_staging: failing_write,
+                lock_wait: FINISH_LOCK_WAIT,
             },
         )
         .await
@@ -1507,6 +1752,7 @@ mod tests {
             FinishPlaces {
                 fallback_dir: || Err(std::io::Error::other("no runtime folder")),
                 write_staging: failing_write,
+                lock_wait: FINISH_LOCK_WAIT,
             },
         )
         .await
@@ -1518,14 +1764,17 @@ mod tests {
             text.contains(&format!("({} bytes)", served.len())),
             "{text}"
         );
-        let staging = staging_in(store_dir.path());
-        assert!(text.contains(&staging.display().to_string()), "{text}");
+        let staging_prefix = store_dir.path().join(format!(".{CTX}."));
+        assert!(
+            text.contains(&staging_prefix.display().to_string()) && text.contains(".zip.partial"),
+            "{text}"
+        );
         assert!(
             text.contains(&root.join("out.txt").display().to_string()),
             "{text}"
         );
         assert!(text.contains("recovery folder"), "{text}");
-        assert!(!staging.exists());
+        assert!(staged_files(&store, CTX).is_empty());
     }
 
     #[tokio::test]
@@ -1553,5 +1802,434 @@ mod tests {
         let reloaded = store.load(CTX).unwrap().unwrap();
         assert_eq!(reloaded.finished_at, Some(5));
         assert_eq!(reloaded.zip_path, stored.zip_path);
+    }
+
+    /// A finish holds the context (its lock) while a status answers. The
+    /// status returns its answer with a warning and does not write the
+    /// record, which the finish is about to save.
+    #[tokio::test]
+    async fn status_while_a_finish_holds_the_context_leaves_the_record() {
+        let server = serve(b"Started".to_vec()).await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        store.save(&record_in(&root)).unwrap();
+        let record_file = store_dir.path().join(format!("{CTX}.json"));
+        let before = std::fs::read(&record_file).unwrap();
+        let held = store
+            .lock_context(CTX, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut record = record_in(&root);
+        let outcome = status_with(
+            &reqwest::Client::new(),
+            "token",
+            &store,
+            &config_for(&server),
+            false,
+            &mut record,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, "Started");
+        let warning = outcome.save_error.expect("a warning");
+        assert!(warning.contains("not updated"), "{warning}");
+        assert_eq!(std::fs::read(&record_file).unwrap(), before);
+        drop(held);
+    }
+
+    /// The store is a file, so no record can be reserved: start stops before
+    /// any request.
+    #[tokio::test]
+    async fn start_with_an_unwritable_store_sends_nothing() {
+        let server = serve_nothing().await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let store_path = other.path().join("store");
+        std::fs::write(&store_path, b"a file").unwrap();
+        let store = SessionStore::at(&store_path);
+        let config = config_for(&server);
+        let error = start(
+            &reqwest::Client::new(),
+            "token",
+            &store,
+            start_request(&config, &root),
+        )
+        .await
+        .err()
+        .expect("start refuses");
+        assert!(error.to_string().contains("Nothing was sent"), "{error}");
+        server.verify().await;
+    }
+
+    fn start_request<'a>(config: &'a BcDebugConfig, root: &'a Path) -> StartRequest<'a> {
+        StartRequest {
+            config,
+            configuration_name: None,
+            project_root: root,
+            client_type: "WebClient",
+            verbosity: "SnapPoint",
+            session_id: -1,
+            user_id: None,
+            snappoints: Vec::new(),
+            allow_production: false,
+            profile: None,
+            reserved: None,
+            deadline: None,
+        }
+    }
+
+    /// A refused attach removes the reserved record and names the context.
+    #[tokio::test]
+    async fn a_refused_attach_removes_the_reserved_record() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        let config = config_for(&server);
+        let error = start(
+            &reqwest::Client::new(),
+            "token",
+            &store,
+            start_request(&config, &root),
+        )
+        .await
+        .err()
+        .expect("start fails");
+        assert!(
+            error.to_string().contains("did not confirm the attach"),
+            "{error}"
+        );
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    /// The attach succeeds and the record update fails: the error says the
+    /// server is armed and carries the context, and the reserved record stays
+    /// so status and finish find it.
+    #[tokio::test]
+    async fn a_failed_update_after_the_attach_names_the_armed_context() {
+        let server = serve(b"UserSession".to_vec()).await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        let config = config_for(&server);
+        let reserved = reserve(&store, &config, &root, None, None).await.unwrap();
+        let context = reserved.context().to_string();
+        // A non empty folder at the record name: the rename of the update fails.
+        let blocker = store_dir.path().join(format!("{context}.json"));
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("x"), b"").unwrap();
+        let mut request = start_request(&config, &root);
+        request.reserved = Some(reserved);
+        let error = start(&reqwest::Client::new(), "token", &store, request)
+            .await
+            .err()
+            .expect("start fails");
+        let text = error.to_string();
+        assert!(text.contains("is armed"), "{text}");
+        assert!(text.contains(&context), "{text}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    fn test_clock() -> std::time::Duration {
+        TEST_NOW.with(|now| now.get())
+    }
+
+    thread_local! {
+        static TEST_NOW: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    }
+
+    /// A deadline that has passed by the time of the attach: no attach is
+    /// sent, the error says the server was not armed and the reserved record
+    /// is removed.
+    #[tokio::test]
+    async fn no_attach_is_sent_after_the_deadline() {
+        let server = serve_nothing().await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        let config = config_for(&server);
+        TEST_NOW.with(|now| now.set(std::time::Duration::ZERO));
+        let deadline = Deadline::after(std::time::Duration::from_secs(45), test_clock);
+        TEST_NOW.with(|now| now.set(std::time::Duration::from_secs(60)));
+        let mut request = start_request(&config, &root);
+        request.deadline = Some(deadline);
+        let error = start(&reqwest::Client::new(), "token", &store, request)
+            .await
+            .err()
+            .expect("start fails");
+        assert!(error.to_string().contains("was not armed"), "{error}");
+        assert!(store.list().unwrap().is_empty());
+        server.verify().await;
+    }
+
+    /// An empty zip with a one byte comment, so its bytes differ from
+    /// `EMPTY_ZIP`.
+    fn other_zip() -> Vec<u8> {
+        let mut bytes = EMPTY_ZIP.to_vec();
+        bytes[20] = 1;
+        bytes.push(b'b');
+        bytes
+    }
+
+    /// A server that answers its first request with `first` only after
+    /// `release` is notified, and every later request with `later` at once.
+    /// `arrived` is notified when the first request is in.
+    struct HeldServer {
+        uri: String,
+        arrived: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn held_server(first: Vec<u8>, later: Vec<u8>) -> HeldServer {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (a, r, n) = (arrived.clone(), release.clone(), requests.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (a, r, n) = (a.clone(), r.clone(), n.clone());
+                let (first, later) = (first.clone(), later.clone());
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let head_end = loop {
+                        let read = socket.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                        if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    while seen.len() < head_end + length {
+                        let read = socket.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                    }
+                    let body = if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                        a.notify_one();
+                        r.notified().await;
+                        first
+                    } else {
+                        later
+                    };
+                    let mut answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    answer.extend_from_slice(&body);
+                    let _ = socket.write_all(&answer).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        HeldServer {
+            uri,
+            arrived,
+            release,
+            requests,
+        }
+    }
+
+    fn config_at(uri: &str) -> BcDebugConfig {
+        let url = url::Url::parse(uri).unwrap();
+        BcDebugConfig {
+            environment_type: "OnPrem".to_string(),
+            server: Some(format!("{}://{}", url.scheme(), url.host_str().unwrap())),
+            server_instance: Some("BC".to_string()),
+            snapshot_port: url.port(),
+            tenant: "00000000-0000-0000-0000-000000000000".to_string(),
+            ..BcDebugConfig::default()
+        }
+    }
+
+    /// Two finish calls for one context overlap: the first waits for the
+    /// server while the second runs. The output folder is a file, so both
+    /// keep their zip in the store. The first call's zip must be on disk at
+    /// the path it reports, and the second call must not touch it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_finish_calls_keep_the_first_zip() {
+        let first_zip = EMPTY_ZIP.to_vec();
+        let server = held_server(first_zip.clone(), other_zip()).await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("out.txt"), b"not a directory").unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        store.save(&record_in(&root)).unwrap();
+        let config = config_at(&server.uri);
+
+        let first = {
+            let (store, config, root) = (store.clone(), config.clone(), root.clone());
+            tokio::spawn(async move {
+                let mut record = record_in(&root);
+                let result = finish(
+                    &reqwest::Client::new(),
+                    "token",
+                    &store,
+                    &config,
+                    false,
+                    &mut record,
+                    Some(Path::new("out.txt")),
+                )
+                .await;
+                (result.err().map(|e| e.to_string()), record)
+            })
+        };
+        server.arrived.notified().await;
+        let mut second_record = record_in(&root);
+        let second = finish_with(
+            &reqwest::Client::new(),
+            "token",
+            &store,
+            &config,
+            false,
+            &mut second_record,
+            Some(Path::new("out.txt")),
+            FinishPlaces {
+                fallback_dir: al_bc::snapshot::private_recovery_dir,
+                write_staging: write_and_sync,
+                lock_wait: std::time::Duration::from_millis(200),
+            },
+        )
+        .await;
+        server.release.notify_one();
+        let (first_error, first_record) = first.await.unwrap();
+
+        let kept = first_record
+            .zip_path
+            .clone()
+            .expect("the first finish names where its zip is");
+        assert_eq!(
+            std::fs::read(&kept).ok(),
+            Some(first_zip),
+            "the first finish reports {} ({first_error:?}), which does not hold its zip",
+            kept.display()
+        );
+        let second_text = second.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            second_text.contains("finish for this context is running"),
+            "{second_text}"
+        );
+        assert_eq!(
+            server.requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second finish sent no request"
+        );
+    }
+
+    /// The output folder's parent is replaced by a link to a folder outside
+    /// the project while the finish request waits for the server. The open
+    /// after the answer refuses the link, the zip is kept in the store and
+    /// nothing is written outside the project.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_folder_replaced_during_finish_is_not_followed() {
+        let zip = EMPTY_ZIP.to_vec();
+        let server = held_server(zip.clone(), zip.clone()).await;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("snaps")).unwrap();
+        std::fs::create_dir_all(root.join("out").join("snaps")).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        let config = config_at(&server.uri);
+        let finishing = {
+            let (store, root) = (store.clone(), root.clone());
+            tokio::spawn(async move {
+                let mut record = record_in(&root);
+                let result = finish(
+                    &reqwest::Client::new(),
+                    "token",
+                    &store,
+                    &config,
+                    false,
+                    &mut record,
+                    Some(Path::new("out/snaps")),
+                )
+                .await;
+                (result.err().map(|e| e.to_string()), record)
+            })
+        };
+        server.arrived.notified().await;
+        std::fs::rename(root.join("out"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+        server.release.notify_one();
+        let (error, record) = finishing.await.unwrap();
+        assert!(
+            !outside
+                .path()
+                .join("snaps")
+                .join(format!("{CTX}.zip"))
+                .exists(),
+            "the zip was written outside the project"
+        );
+        let kept = record.zip_path.expect("the zip is kept somewhere");
+        assert_eq!(std::fs::read(&kept).unwrap(), zip, "{error:?}");
+        assert!(kept.starts_with(store_dir.path()), "{}", kept.display());
+    }
+
+    /// The parent is replaced after the folder was opened: the zip lands in
+    /// the folder that was opened. On the base commit the same two steps
+    /// (`prepare_output_dir`, then the path based save) wrote the zip outside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_folder_replaced_after_the_open_is_not_followed() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("snaps")).unwrap();
+        let dir = root.join("out").join("snaps");
+        let out = open_output_dir(&dir, &root).await.unwrap();
+        std::fs::rename(root.join("out"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+        al_bc::snapshot::save_finished_snapshot(out, CTX, EMPTY_ZIP.to_vec(), false)
+            .await
+            .unwrap();
+        assert!(
+            !outside
+                .path()
+                .join("snaps")
+                .join(format!("{CTX}.zip"))
+                .exists(),
+            "the zip was written outside the project"
+        );
+        assert!(root
+            .join("moved")
+            .join("snaps")
+            .join(format!("{CTX}.zip"))
+            .exists());
     }
 }

@@ -133,6 +133,17 @@ live in [ROADMAP.md](../ROADMAP.md).
   Undeclared loose files under `res/` are not package resources (`alc` 17 omitted
   the measured `.res` input). Unmeasured resource shapes use
   `pack-native --validate` or official `alc`.
+- Snapshot sessions: commands on one debugging context take turns through a lock
+  file `.<context>.lock` in the session store, which stays after the command.
+  On Windows the output folder of `snapshot finish` is checked and written by
+  path. On Linux and macOS it is opened from the project root without following
+  a link and written relative to that open folder, so a folder renamed or
+  replaced on its path during the finish does not redirect the zip. Windows
+  does not have that protection.
+- `snapshot status` and `snapshot finish --context <id>` for a context the store
+  does not hold use the project's debug configuration and send no affinity
+  cookie. Whether a cloud gateway then routes the request to the server node
+  that holds the session was not tested against Business Central.
 
 ## Translation and generated assets
 

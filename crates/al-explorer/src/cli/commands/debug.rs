@@ -9,8 +9,8 @@ use serde_json::Value;
 use super::super::{DebugCommands, ProfileCommands, SnapshotCommands};
 
 use super::{
-    absolutize_path, connect, file_to_uri, print_json, report_error, request_checked,
-    set_command_timeout, terminal_lines, terminal_text, text_field,
+    absolutize_path, command_timeout, connect, file_to_uri, print_json, report_error,
+    request_checked, set_command_timeout, terminal_lines, terminal_text, text_field,
 };
 
 pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
@@ -585,6 +585,10 @@ pub fn cmd_snapshot(subcmd: &SnapshotCommands, json: bool) -> ExitCode {
     };
     if let Some(timeout) = snapshot_timeout(subcmd) {
         set_command_timeout(&mut client, timeout);
+        if let SnapshotCommands::Start { .. } = subcmd {
+            // The daemon sends no attach it could not answer within this wait.
+            params["budgetMs"] = serde_json::json!(command_timeout(timeout).as_millis() as u64);
+        }
     }
     match request_checked(&mut client, "snapshot", Some(params)) {
         Ok(result) => {
@@ -694,10 +698,11 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
+            let budget = profile_timeout(subcmd).map(command_timeout);
             if let Some(timeout) = profile_timeout(subcmd) {
                 set_command_timeout(&mut client, timeout);
             }
-            let params = snapshot_params(
+            let mut params = snapshot_params(
                 "start",
                 vec![
                     ("config", config.as_ref().map(|c| serde_json::json!(c))),
@@ -712,6 +717,9 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                     ),
                 ],
             );
+            if let Some(budget) = budget {
+                params["budgetMs"] = serde_json::json!(budget.as_millis() as u64);
+            }
             match request_checked(&mut client, "profiling", Some(params)) {
                 Ok(result) => {
                     if json {
