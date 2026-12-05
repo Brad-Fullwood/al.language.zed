@@ -83,8 +83,8 @@ jobs:
         run: cargo check --workspace --exclude zed-al
 
       # al-test-harness starts these exact executables from target/debug. A
-      # workspace `cargo test` only guarantees hashed test-harness binaries
-      # under target/debug/deps, so build the production entrypoints explicitly
+      # workspace `cargo test` only guarantees cargo's hashed test
+      # executables, so build the production entrypoints explicitly
       # instead of relying on a warm CI cache.
       - name: Build binaries used by end-to-end tests
         run: cargo build -p al-lsp -p al-explorer

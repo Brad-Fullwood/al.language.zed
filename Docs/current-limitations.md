@@ -109,11 +109,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,
   `CalcFormula` text, method parameter `Temporary`, XLIFF units and entry names for folders with
   spaces are dropped or wrong. The `TargetObject` app id of extensions and manifest `Features` were
-  fixed after that measurement (emitter-02).
+  fixed after that measurement.
   Builds use `alc` by default when the toolchain is found, so this applies to the native fallback and `al.useOfficialCompiler: false`. The native
   verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`, `Continue`
-  and record fields only warn (ALN2202 to ALN2210). Findings `emitter-01-native-verifier-rejects-valid-dms-project` and
-  `emitter-02-native-app-differs-from-alc-on-dms`.
+  and record fields only warn (ALN2202 to ALN2210).
 - Native `.app` output has current `alc` 17 differential coverage for the small
   through XL generated Base Application benchmark projects plus an env-gated fixture for
   base-page modification/customization bindings, a report layout, and an app

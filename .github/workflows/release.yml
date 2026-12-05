@@ -173,6 +173,8 @@ jobs:
           OUT="al-${{ matrix.artifact_name }}"
           STAGE="$(mktemp -d)"
           cp "$BIN_DIR/al-lsp" "$BIN_DIR/al-explorer" "$STAGE/"
+          # The MIT terms ask every copy to carry the license text.
+          cp LICENSE "$STAGE/"
           BRIDGE_SRC="$(find "$BIN_DIR/build" -type d -path '*/out/bridge' | head -n1)"
           if [ -z "$BRIDGE_SRC" ] || [ ! -f "$BRIDGE_SRC/AlBridge.dll" ]; then
             echo "::error::semantic bridge (AlBridge.dll) not found under $BIN_DIR/build — al-lsp would ship without semantic analysis"
@@ -217,6 +219,7 @@ jobs:
           $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "stage") -Force
           Copy-Item "$binDir/al-lsp.exe" $stage
           Copy-Item "$binDir/al-explorer.exe" $stage
+          Copy-Item "LICENSE" $stage
           $bridgeSrc = Get-ChildItem -Path "$binDir/build" -Recurse -Directory -Filter bridge |
             Where-Object { Test-Path (Join-Path $_.FullName 'AlBridge.dll') } | Select-Object -First 1
           if (-not $bridgeSrc) {

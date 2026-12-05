@@ -69,8 +69,9 @@ hide implementation or verification work this project can do.
 - The native test router follows transitive workspace calls/events and routes
   unsupported platform behavior to live BC.
 - Local execution covers pure logic and the supported workspace-record subset,
-  deterministic lifecycle/handlers, statement/path/MC/DC coverage, scoped
-  mutation testing, and live snapshot capture orchestration.
+  deterministic lifecycle/handlers, statement/path/MC/DC coverage and scoped
+  mutation testing. Test snapshot capture on live BC is not built: it needs
+  the TestRunnerHub client.
 - File snapshot validation/diff remain BC-free. Platform-object behavior runs
   on live Business Central.
 
@@ -138,8 +139,10 @@ The full generated-assets profile sets `AL_EXTENSION_PATH` to a pinned
 Microsoft extension and runs
 `scripts/check-release-hygiene.sh --full-regenerate`. The Microsoft differential
 profile sets `AL_TOOL_PATH`/package-cache inputs and runs the emitter, verifier,
-and semantic bridge comparisons. Live BC credentials enable publish, DAP, test,
-and snapshot-capture integration profiles. Each profile reports missing
+and semantic bridge comparisons. Live BC credentials enable the publish, symbol
+download, snapshot debugging and profiling integration profiles. The DAP
+breakpoint step and the live test run report SKIP until a TestRunnerHub client
+exists. Each profile reports missing
 external inputs as unavailable, not passed.
 
 `make crates-publish-dryrun` is the separate strict crates.io-resolution gate.
