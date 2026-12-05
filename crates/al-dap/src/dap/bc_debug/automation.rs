@@ -31,6 +31,9 @@ pub enum AutomationError {
     },
     #[error("automation API {what} sent a reply that could not be read: {message}")]
     BadResponse { what: &'static str, message: String },
+    /// A launch setting that cannot be a URL path segment, named in the text.
+    #[error("{0}")]
+    BadSetting(String),
     #[error("no company found in the environment")]
     NoCompany,
     #[error(
@@ -50,8 +53,9 @@ fn automation_base(config: &BcDebugConfig) -> Result<String> {
     if config.environment_type.eq_ignore_ascii_case("OnPrem") {
         return Err(AutomationError::OnPrem);
     }
-    let tenant = percent_encode_url(&config.tenant);
-    let env = percent_encode_url(config.environment_name.as_deref().unwrap_or("sandbox"));
+    let (tenant, env) = config
+        .cloud_segments()
+        .map_err(AutomationError::BadSetting)?;
     Ok(format!(
         "https://api.businesscentral.dynamics.com/v2.0/{tenant}/{env}/api/microsoft/automation/v2.0"
     ))
@@ -385,6 +389,18 @@ mod tests {
             .await
             .expect_err("a body over the cap must fail");
         assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+
+    #[test]
+    fn saas_base_refuses_a_dot_environment() {
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".into(),
+            tenant: "t".into(),
+            environment_name: Some("..".into()),
+            ..BcDebugConfig::default()
+        };
+        let error = automation_base(&config).unwrap_err().to_string();
+        assert!(error.contains("environmentName"), "{error}");
     }
 
     #[test]

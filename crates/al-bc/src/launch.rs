@@ -94,11 +94,11 @@ impl BcServerConfig {
                     .map(str::trim)
                     .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("default"))?;
                 let env_name = self.environment_name.as_deref()?;
+                let (tenant, env_name) = cloud_segments(tenant, env_name)
+                    .inspect_err(|reason| warn!("refusing a request URL: {reason}"))
+                    .ok()?;
                 Some(format!(
-                    "https://api.businesscentral.dynamics.com/v2.0/{}/{}/dev/packages?{}",
-                    urlencoding::encode(tenant),
-                    urlencoding::encode(env_name),
-                    query
+                    "https://api.businesscentral.dynamics.com/v2.0/{tenant}/{env_name}/dev/packages?{query}"
                 ))
             }
         }
@@ -124,11 +124,12 @@ impl BcServerConfig {
                     self.name
                 ))
             })?;
-        let env_name = self.environment_name.as_deref().unwrap_or("Sandbox");
+        let (tenant, env_name) = cloud_segments(
+            tenant,
+            self.environment_name.as_deref().unwrap_or("Sandbox"),
+        )?;
         Ok(format!(
-            "https://api.businesscentral.dynamics.com/v2.0/{}/{}",
-            urlencoding::encode(tenant),
-            urlencoding::encode(env_name)
+            "https://api.businesscentral.dynamics.com/v2.0/{tenant}/{env_name}"
         ))
     }
 
@@ -337,17 +338,33 @@ pub fn is_safe_http_server(server: &str) -> bool {
     }
 }
 
-/// `serverInstance` as one percent encoded path segment, or `None` for an
-/// empty value, `.` or `..`. `url::Url` reads a `..` segment, encoded or not,
-/// as a step up the path, so those are refused instead of encoded.
+/// A setting value as one percent encoded URL path segment. An empty value,
+/// `.` and `..` are refused with a text that names `setting`: `url::Url`
+/// reads a `.` or `..` segment, encoded or not, as a step in the path, so
+/// encoding cannot keep it in place.
+pub fn setting_segment(setting: &str, value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value == "." || value == ".." {
+        return Err(format!("{setting} must be a name, not empty, `.` or `..`"));
+    }
+    Ok(urlencoding::encode(value).into_owned())
+}
+
+/// `serverInstance` through [`setting_segment`], or `None` with a warning.
 #[must_use]
 pub fn instance_segment(instance: &str) -> Option<String> {
-    let instance = instance.trim();
-    if instance.is_empty() || instance == "." || instance == ".." {
-        warn!(%instance, "refusing a serverInstance that is empty, `.` or `..`");
-        return None;
-    }
-    Some(urlencoding::encode(instance).into_owned())
+    setting_segment("serverInstance", instance)
+        .inspect_err(|reason| warn!("refusing a request URL: {reason}"))
+        .ok()
+}
+
+/// The cloud `tenant` and `environmentName` segments of a request URL, in that
+/// order, or the refusal of the first one that fails [`setting_segment`].
+pub fn cloud_segments(tenant: &str, environment: &str) -> Result<(String, String), String> {
+    Ok((
+        setting_segment("tenant", tenant)?,
+        setting_segment("environmentName", environment)?,
+    ))
 }
 
 /// Why an on-premises `server` holding user information is refused.
@@ -636,6 +653,30 @@ mod tests {
             config.cloud_base_url().unwrap(),
             "https://api.businesscentral.dynamics.com/v2.0/1b7a9471-d313-4aa4-99e8-7a6c762c8e7d/Sbx"
         );
+    }
+
+    #[test]
+    fn cloud_urls_refuse_a_dot_segment_and_name_the_setting() {
+        const TENANT: &str = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d";
+        for bad in [".", "..", " .. "] {
+            let mut config = named_config("Sbx");
+            config.tenant = Some(TENANT.to_string());
+            config.environment_name = Some(bad.to_string());
+            let error = config.cloud_base_url().unwrap_err();
+            assert!(error.contains("environmentName"), "{error}");
+            assert!(config.dev_packages_url(&make_dep()).is_none());
+
+            let mut config = named_config("Sbx");
+            config.tenant = Some(bad.to_string());
+            let error = config.cloud_base_url().unwrap_err();
+            assert!(error.contains("tenant"), "{error}");
+            assert!(config.dev_packages_url(&make_dep()).is_none());
+        }
+        assert_eq!(
+            setting_segment("environmentName", "").unwrap_err(),
+            "environmentName must be a name, not empty, `.` or `..`"
+        );
+        assert_eq!(setting_segment("tenant", "a.b").unwrap(), "a.b");
     }
 
     fn named_config(name: &str) -> BcServerConfig {

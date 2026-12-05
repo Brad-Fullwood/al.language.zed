@@ -117,7 +117,8 @@ pub enum SnapshotCommands {
         #[arg(long)]
         config: Option<String>,
         /// Snappoint: `<type>:<id|name>:<line>[?condition]` or `<file>:<line>[?condition]`.
-        /// A name with a space or colon goes in double quotes. In the object
+        /// A name with a space, colon, `/`, `\`, `?` or an `.al` ending goes in
+        /// double quotes, for example `table:"G/L Account":42`. In the object
         /// form the line is counted in the object's own unit, as `snapshot show`
         /// prints it. In the file form it is the file's line.
         /// Repeat for several snappoints. Optional: the default SnapPoint

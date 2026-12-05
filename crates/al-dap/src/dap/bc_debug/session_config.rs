@@ -422,11 +422,12 @@ impl BcDebugConfig {
             {
                 return Err(format!("{reason}."));
             }
-            if al_bc::launch::instance_segment(self.server_instance.as_deref().unwrap_or("BC"))
-                .is_none()
-            {
-                return Err("serverInstance must be a name, not empty, `.` or `..`".to_string());
-            }
+            al_bc::launch::setting_segment(
+                "serverInstance",
+                self.server_instance.as_deref().unwrap_or("BC"),
+            )?;
+        } else {
+            self.cloud_segments()?;
         }
         if !matches!(
             self.startup_object_type.to_ascii_lowercase().as_str(),
@@ -508,15 +509,40 @@ impl BcDebugConfig {
         }
     }
 
+    /// The cloud `tenant` and `environmentName` (default `sandbox`) as path
+    /// segments, or the refusal of [`al_bc::launch::setting_segment`] that
+    /// names the setting.
+    pub(crate) fn cloud_segments(&self) -> Result<(String, String), String> {
+        al_bc::launch::cloud_segments(
+            &self.tenant,
+            self.environment_name.as_deref().unwrap_or("sandbox"),
+        )
+    }
+
+    /// The cloud environment segment, or `None` with a warning for a value
+    /// [`al_bc::launch::setting_segment`] refuses.
+    fn environment_segment(&self) -> Option<String> {
+        al_bc::launch::setting_segment(
+            "environmentName",
+            self.environment_name.as_deref().unwrap_or("sandbox"),
+        )
+        .inspect_err(|reason| tracing::warn!("refusing a request URL: {reason}"))
+        .ok()
+    }
+
     pub fn base_url(&self) -> String {
         if self.environment_type.eq_ignore_ascii_case("OnPrem") {
             format!("{}/dev", self.onprem_base())
         } else {
-            // URL-encode tenant and environment name so values containing special
-            // characters (spaces, dots, slashes) produce valid URLs.
-            let tenant = percent_encode_url(&self.tenant);
-            let env = percent_encode_url(self.environment_name.as_deref().unwrap_or("sandbox"));
-            format!("https://api.businesscentral.dynamics.com/v2.0/{tenant}/{env}/dev")
+            match self.cloud_segments() {
+                Ok((tenant, env)) => {
+                    format!("https://api.businesscentral.dynamics.com/v2.0/{tenant}/{env}/dev")
+                }
+                Err(reason) => {
+                    tracing::warn!("refusing a request URL: {reason}");
+                    al_bc::bc_client::REJECTED_SERVER_BASE_URL.to_string()
+                }
+            }
         }
     }
 
@@ -530,8 +556,12 @@ impl BcDebugConfig {
             let port = self.snapshot_port.unwrap_or(SNAPSHOT_SERVICES_PORT);
             format!("{}/snapshotdebugger", self.onprem_base_on_port(port))
         } else {
-            let env = percent_encode_url(self.environment_name.as_deref().unwrap_or("sandbox"));
-            format!("https://api.businesscentral.dynamics.com/v2.0/{env}/snapshotdebugger")
+            match self.environment_segment() {
+                Some(env) => {
+                    format!("https://api.businesscentral.dynamics.com/v2.0/{env}/snapshotdebugger")
+                }
+                None => al_bc::bc_client::REJECTED_SERVER_BASE_URL.to_string(),
+            }
         }
     }
 
@@ -549,8 +579,12 @@ impl BcDebugConfig {
         if self.environment_type.eq_ignore_ascii_case("OnPrem") {
             format!("{}/dev/DebuggerHub", self.onprem_base())
         } else {
-            let env = percent_encode_url(self.environment_name.as_deref().unwrap_or("sandbox"));
-            format!("https://api.businesscentral.dynamics.com/v2.0/{env}/dev/DebuggerHub")
+            match self.environment_segment() {
+                Some(env) => {
+                    format!("https://api.businesscentral.dynamics.com/v2.0/{env}/dev/DebuggerHub")
+                }
+                None => al_bc::bc_client::REJECTED_SERVER_BASE_URL.to_string(),
+            }
         }
     }
 
@@ -608,6 +642,24 @@ mod tests {
             server_instance: Some(instance.to_string()),
             port,
             ..BcDebugConfig::default()
+        }
+    }
+
+    #[test]
+    fn cloud_dot_segments_are_refused_before_any_request() {
+        let rejected = al_bc::bc_client::REJECTED_SERVER_BASE_URL;
+        for bad in [".", ".."] {
+            let env = cloud_config("1b7a9471-d313-4aa4-99e8-7a6c762c8e7d", bad);
+            let error = env.validate_native().unwrap_err();
+            assert!(error.contains("environmentName"), "{error}");
+            assert_eq!(env.base_url(), rejected);
+            assert_eq!(env.snapshot_base_url(), rejected);
+            assert_eq!(env.debug_hub_url(), rejected);
+
+            let tenant = cloud_config(bad, "Sbx");
+            let error = tenant.validate_native().unwrap_err();
+            assert!(error.contains("tenant"), "{error}");
+            assert_eq!(tenant.base_url(), rejected);
         }
     }
 

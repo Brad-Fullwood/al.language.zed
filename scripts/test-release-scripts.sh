@@ -133,10 +133,10 @@ test_glibc_floor() {
 make_hygiene_fixture() {
     local dir="$1" f
     assert_in_t "${dir}"
-    mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts"
+    mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts" "${dir}/.github/workflows"
     for f in scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
         examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml README.md \
-        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh; do
+        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml; do
         cp -p "${REPO}/${f}" "${dir}/${f}"
     done
     git_fx "${dir}" init -q -b main
@@ -162,6 +162,25 @@ test_hygiene_fixtures() {
     local version
     version="v$(awk -F'"' '/^version = / { print $2; exit }' "${REPO}/extension.toml")"
     expect_in stdout "install text and plugin scripts name ${version}" "hygiene fixture: unmodified copy passes the tag text check"
+    expect_in stdout "LICENSE present and staged into both release archives" "hygiene fixture: unmodified copy passes the license check"
+
+    # License: the file is gone.
+    fx="$t/hyg-license"
+    make_hygiene_fixture "${fx}"
+    rm "${fx}/LICENSE"
+    commit_fixture_change "${fx}" "LICENSE removed"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: a missing LICENSE is refused"
+    expect_in stderr "missing LICENSE at the repository root" "hygiene fixture: refusal names the license check"
+
+    # License: the Windows archive no longer gets it.
+    fx="$t/hyg-license-stage"
+    make_hygiene_fixture "${fx}"
+    grep -v 'Copy-Item "LICENSE"' "${REPO}/.github/workflows/release.yml" > "${fx}/.github/workflows/release.yml"
+    commit_fixture_change "${fx}" "Windows archive without LICENSE"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: an archive without LICENSE is refused"
+    expect_in stderr "found 1 of 2 copy lines" "hygiene fixture: refusal counts the copy lines"
 
     # Schema URL: rewrite the first versioned schema URL to v0.3.0.
     fx="$t/hyg-schema"
@@ -417,36 +436,50 @@ test_bash32_portability() {
     fi
 }
 
-# run_printed_checksum <label> <asset> <printed step> <PATH>
-# Runs the checksum line that al-bin.sh prints, in a directory with the archive and a
-# checksums.txt that also lists a second asset. The printed grep has to leave that line
-# out, or sha256sum -c fails on the file that is not there.
+# run_printed_checksum <label> <asset> <printed step> <PATH> <extract folder>
+# Runs the line that al-bin.sh prints (checksum, mkdir, extract), in a directory with the
+# archive and a checksums.txt that also lists a second asset. The printed grep has to leave
+# that line out, or sha256sum -c fails on the file that is not there. After each refused
+# run the extract folder must not hold the archive's file.
 run_printed_checksum() {
-    local label="$1" asset="$2" printed="$3" run_path="$4" fx
+    local label="$1" asset="$2" printed="$3" run_path="$4" data_bin="$5" fx
     fx="$t/printed-checksum-${asset}"
     assert_in_t "${fx}"
-    mkdir -p "${fx}"
-    printf 'archive bytes\n' > "${fx}/${asset}"
+    assert_in_t "${data_bin}"
+    mkdir -p "${fx}/payload"
+    rm -rf "${data_bin}"
+    printf 'stand-in\n' > "${fx}/payload/al-lsp"
+    tar -czf "${fx}/${asset}" -C "${fx}/payload" al-lsp
+    cp -p "${fx}/${asset}" "${fx}/good-archive"
     (cd "${fx}" && sha256sum "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_exit 0 "${label}: printed checksum step passes"
     expect_in stdout "${asset}: OK" "${label}: printed checksum step checks ${asset}"
+    [ -f "${data_bin}/al-lsp" ] || fail "${label}: the printed step did not extract into ${data_bin}"
+    pass "${label}: printed step extracts after a passed check"
+    rm -rf "${data_bin}"
     # The step has to stop on each of these, also with a checksum tool that accepts an
     # empty list (the old shasum stub does).
-    printf 'other bytes\n' > "${fx}/${asset}"
+    # A valid archive with other content: the extract would work if it ran.
+    printf 'changed\n' > "${fx}/payload/al-lsp"
+    tar -czf "${fx}/${asset}" -C "${fx}/payload" al-lsp
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_nonzero "${label}: printed checksum step refuses a changed archive"
+    [ ! -e "${data_bin}/al-lsp" ] || fail "${label}: a changed archive was extracted"
+    pass "${label}: a changed archive is not extracted"
     rm -f "${fx}/${asset}"
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_nonzero "${label}: printed checksum step refuses a missing archive"
-    printf 'archive bytes\n' > "${fx}/${asset}"
+    cp -p "${fx}/good-archive" "${fx}/${asset}"
     printf '%064d  %s\n' 0 al-other-platform.tar.gz > "${fx}/checksums.txt"
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_nonzero "${label}: printed checksum step refuses a checksums.txt without the asset"
+    [ ! -e "${data_bin}/al-lsp" ] || fail "${label}: an archive with no checksum line was extracted"
+    pass "${label}: an archive with no checksum line is not extracted"
 }
 
 # al-bin.sh prints the manual install steps when it finds no binaries. They name the
@@ -454,7 +487,7 @@ run_printed_checksum() {
 # A copy of the script runs with a stub uname, a PATH without al-explorer and a data
 # directory under $t, so nothing on this machine is found.
 test_plugin_manual_install() {
-    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum
+    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum extract_cmd
     assert_in_t "${dir}"
     mkdir -p "${dir}/plugin/scripts" "${dir}/stub" "${dir}/home"
     cp -p "${REPO}/plugin/scripts/al-bin.sh" "${dir}/plugin/scripts/al-bin.sh"
@@ -497,6 +530,14 @@ STUB
         printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
         [ -n "${printed}" ] || fail "plugin manual install ${case_os}: no checksum step printed: ${ERR}"
         expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
+        case "${printed}" in
+            *" -c ${asset}.sha256 && mkdir -p \"${dir}/data/bin\" && "*"${extract}"*) pass "plugin manual install ${case_os}: check, mkdir and extract are one line joined by &&" ;;
+            *) fail "plugin manual install ${case_os}: the extract is not on the checksum line: ${printed}" ;;
+        esac
+        extract_cmd="${extract}"
+        [ "${extract}" != tar ] || extract_cmd="tar -xzf"
+        [ "$(grep -cF "${extract_cmd}" <<< "${ERR}")" -eq 1 ] || fail "plugin manual install ${case_os}: ${extract_cmd} is printed on more than one line: ${ERR}"
+        pass "plugin manual install ${case_os}: one line holds ${extract_cmd}"
         if grep -qF "releases/latest" <<< "${ERR}"; then
             fail "plugin manual install ${case_os}: names releases/latest: ${ERR}"
         fi
@@ -508,14 +549,14 @@ STUB
         # Last, because run_printed_checksum calls run_cmd, which overwrites ERR.
         if [ "${extract}" = tar ]; then
             if [ "${sum}" = shasum ]; then
-                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:/usr/bin:/bin"
+                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:/usr/bin:/bin" "${dir}/data/bin"
                 if command -v shasum >/dev/null 2>&1; then
-                    run_printed_checksum "plugin manual install ${case_os} with this machine's shasum" "${asset}" "${printed}" "$(dirname "$(command -v shasum)"):/usr/bin:/bin"
+                    run_printed_checksum "plugin manual install ${case_os} with this machine's shasum" "${asset}" "${printed}" "$(dirname "$(command -v shasum)"):/usr/bin:/bin" "${dir}/data/bin"
                 else
                     echo "NOTE: no shasum on PATH, skipped the real shasum run for ${case_os}"
                 fi
             else
-                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "/usr/bin:/bin"
+                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "/usr/bin:/bin" "${dir}/data/bin"
             fi
         fi
     done

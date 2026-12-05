@@ -47,7 +47,9 @@ use tokio::sync::Mutex;
 use crate::dap::Result;
 
 use self::engine::{Engine, Landing, LineKey, Step};
-use super::{make_event, make_response, write_dap, NativeDapState, ResolvedObject};
+use super::{
+    make_event, make_response, write_dap, NativeDapState, PendingBreakpoints, ResolvedObject,
+};
 
 const THREAD_ID: i64 = 1;
 const THREAD_NAME: &str = "Session Id";
@@ -722,10 +724,8 @@ where
             ReplaySession::new(archive, chosen.files, dir).with_line_shifts(chosen.shifts);
         // Breakpoints sent before the launch wait in the shared pending map.
         let pending = std::mem::take(&mut *self.pending_breakpoints.lock().await);
-        for (path, requests) in pending {
-            let lines: Vec<i64> = requests.iter().map(|(l, _)| *l).collect();
-            session.set_breakpoints(&path, &lines, &self.resolve_object);
-        }
+        let breakpoint_events =
+            queued_breakpoint_events(&mut session, pending, &self.resolve_object, &self.seq);
         let event = session.snappoints_event(&self.seq);
         *self.replay.session.lock().await = Some(session);
         write_dap(
@@ -734,6 +734,9 @@ where
         )
         .await?;
         write_dap(out, &event).await?;
+        for breakpoint in &breakpoint_events {
+            write_dap(out, breakpoint).await?;
+        }
         for text in &notices {
             write_dap(out, &text_event(&self.seq, text)).await?;
         }
@@ -741,4 +744,30 @@ where
         self.send_initialized(out).await?;
         Ok(())
     }
+}
+
+/// Sets the breakpoints queued before the launch in the replay and returns one
+/// `breakpoint` event per row. Each row keeps the id the queued answer gave
+/// it, as `apply_pending_breakpoints` does for a live session.
+pub(super) fn queued_breakpoint_events(
+    session: &mut ReplaySession,
+    pending: PendingBreakpoints,
+    resolve: Resolver<'_>,
+    seq: &AtomicU64,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    for (path, queued) in pending {
+        let lines: Vec<i64> = queued.iter().map(|(line, _)| *line).collect();
+        let body = session.set_breakpoints(&path, &lines, resolve);
+        let mut rows = body["breakpoints"].as_array().cloned().unwrap_or_default();
+        queued.keep_client_ids(&mut rows);
+        events.extend(rows.into_iter().map(|row| {
+            make_event(
+                seq,
+                "breakpoint",
+                Some(json!({ "reason": "changed", "breakpoint": row })),
+            )
+        }));
+    }
+    events
 }

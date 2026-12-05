@@ -228,6 +228,18 @@ check_release_notes() {
     ok "release notes ${notes} present"
 }
 
+# README, Cargo.toml and the plugin manifest say MIT. The repository root and
+# each release archive carry the text, which the MIT terms ask of every copy.
+check_license() {
+    local workflow=".github/workflows/release.yml" staged
+    [ -s LICENSE ] || fail "missing LICENSE at the repository root: README and Cargo.toml say MIT"
+    [ "$(head -n 1 LICENSE)" = "MIT License" ] || fail "LICENSE does not start with 'MIT License', and Cargo.toml says license = \"MIT\""
+    [ -f "${workflow}" ] || fail "missing ${workflow}"
+    staged="$(grep -cE '^[[:space:]]*(cp LICENSE "\$STAGE/"|Copy-Item "LICENSE" \$stage)$' "${workflow}" || true)"
+    [ "${staged}" -eq 2 ] || fail "${workflow} must copy LICENSE into the Unix and the Windows archive (found ${staged} of 2 copy lines)"
+    ok "LICENSE present and staged into both release archives"
+}
+
 # examples/zed-settings.jsonc tells users which schema to load. A URL that names an
 # older tag loads a schema that no longer matches this release, so every tag in
 # those URLs must equal the extension version.
@@ -694,6 +706,7 @@ check_versions
 check_release_notes
 check_example_schema_tag
 check_release_tag_text
+check_license
 check_submodule_and_grammar_rev
 check_actions_sha_pinned
 check_generated_files_exist

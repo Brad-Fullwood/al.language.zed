@@ -99,14 +99,17 @@ async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
             ));
         }
     }
+    // The folder and each parent must be this user's or root's: with no cache
+    // folder the parent is a fixed name under the temp dir, and another user
+    // who owns it could swap the sources the replay shows.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut builder = tokio::fs::DirBuilder::new();
-        builder.recursive(true);
-        builder.mode(0o700);
-        builder.create(dir).await?;
-        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            al_types::private_dir::ensure_private_dir(&dir, "the replay sources folder")
+        })
+        .await
+        .map_err(std::io::Error::other)??;
     }
     #[cfg(not(unix))]
     tokio::fs::create_dir_all(dir).await?;

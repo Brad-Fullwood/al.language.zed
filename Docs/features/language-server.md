@@ -150,8 +150,7 @@ extension runs (`Microsoft.Dynamics.Nav.EditorServices.Host.dll`). It gives hove
 definition, references, rename, formatting and completion. It does not give diagnostics, code
 actions, code lens or inlay hints, and the Zed extension does not forward `al.*` settings to it.
 
-Starting `Microsoft.Dynamics.Nav.EditorServices.Host` (the VS Code server) is queued as a
-follow-up, see finding `delegation-03-official-lsp-is-not-the-editor-server.md`.
+Starting `Microsoft.Dynamics.Nav.EditorServices.Host` (the VS Code server) is not built.
 
 ## Cache root and index threads
 

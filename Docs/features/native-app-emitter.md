@@ -7,7 +7,7 @@ Builds use Microsoft's `alc` when the toolchain is found and fall back to the na
 is not. `al.useOfficialCompiler` forces either: `true` is `alc` (an error without a toolchain),
 `false` is native. The native package still drops page extension variables, `ActionChanges`,
 `DocComments.xml` and option members, so on a real customer project it differs from the `alc` package
-(see the coverage boundary below and the audit finding `emitter-02-native-app-differs-from-alc-on-dms`).
+(see the coverage boundary below).
 Every build result names the backend that ran. When auto mode fell back to native it also says why.
 
 The pure-Rust compiler back end produces a Business Central `.app` directly from source without
@@ -239,13 +239,12 @@ package-semantic-equivalence check.
 > entry names for source folders with
 > spaces (`alc` writes `%2520`, native writes a raw space). The `TargetObject` app id of extensions
 > (wrong in 13 cases) and manifest `Features` were fixed after that measurement. Do not give a native package to Business
-> Central. Builds therefore use `alc` by default when it is installed. Details: finding
-> `emitter-02-native-app-differs-from-alc-on-dms`.
+> Central. Builds therefore use `alc` by default when it is installed.
 >
 > **The verifier warns, it does not prove.** The text checks for local procedure calls, return
 > values, overloads, `Exit`, `Break`, `Continue` and identifiers in field triggers (ALN2201 to
 > ALN2211, and the assignment check ALN2403) cannot be exact without a binder. They are reported as warnings and do not stop the
-> build (finding `emitter-01-native-verifier-rejects-valid-dms-project`). A clean native build does
+> build. A clean native build does
 > not mean `alc` would accept the project.
 >
 > **What the binding pass checks (`AL0118`, `AL0132`).** It runs on the syntax tree of codeunits,

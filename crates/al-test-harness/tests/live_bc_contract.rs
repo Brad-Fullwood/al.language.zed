@@ -1084,12 +1084,12 @@ async fn step_publish(contract: &LiveContract) -> AnyResult<Outcome> {
 /// DAP attach, breakpoint, stepping and evaluate (Debugger hub, dev/debug).
 /// The breakpoint is hit by running the test codeunit through
 /// `TestRunnerClient::run_codeunit`, which returns `LiveBcNotImplemented`
-/// until the TestRunnerHub client exists (testing-01). The step cannot pass,
+/// until the TestRunnerHub client exists. The step cannot pass,
 /// so it is reported SKIP. `AL_LIVE_BC_TRY_DAP=1` runs it.
 async fn step_dap(contract: &LiveContract) -> AnyResult<Outcome> {
     if std::env::var("AL_LIVE_BC_TRY_DAP").as_deref() != Ok("1") {
         return Ok(Outcome::Skip(
-            "testing-01: the breakpoint needs a live test run, and TestRunnerClient::run_codeunit \
+            "the breakpoint needs a live test run, and TestRunnerClient::run_codeunit \
              returns LiveBcNotImplemented"
                 .to_string(),
         ));
@@ -1098,13 +1098,13 @@ async fn step_dap(contract: &LiveContract) -> AnyResult<Outcome> {
     pass("breakpoint verified, hit, locals and evaluate answered")
 }
 
-/// live test run (TestRunnerHub). The client does not exist (finding
-/// testing-01, Docs/testing-guide.md), so the step is reported SKIP and never
+/// live test run (TestRunnerHub). The client does not exist
+/// (Docs/testing-guide.md), so the step is reported SKIP and never
 /// counted as a pass. `AL_LIVE_BC_TRY_TEST_RUN=1` runs the old CLI route.
 fn step_test_run(contract: &LiveContract) -> AnyResult<Outcome> {
     if std::env::var("AL_LIVE_BC_TRY_TEST_RUN").as_deref() != Ok("1") {
         return Ok(Outcome::Skip(
-            "testing-01: no TestRunnerHub client, so a live test run is not attempted".to_string(),
+            "no TestRunnerHub client, so a live test run is not attempted".to_string(),
         ));
     }
     exercise_cli_live_test_and_snapshots(contract)?;
@@ -1329,11 +1329,9 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
         "debugger hub, dev/debug breakpoints",
         step_dap(&contract)
     );
-    step!(
-        "live test run",
-        "TestRunnerHub (no client, testing-01)",
-        async { step_test_run(&contract) }
-    );
+    step!("live test run", "TestRunnerHub (no client)", async {
+        step_test_run(&contract)
+    });
     step!(
         "snapshot debugging",
         "v2.0/{env}/snapshotdebugger/attach|status|finish",
