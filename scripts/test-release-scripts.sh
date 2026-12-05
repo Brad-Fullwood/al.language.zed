@@ -460,8 +460,26 @@ test_bash32_portability() {
 # archive and a checksums.txt that also lists a second asset. The printed grep has to leave
 # that line out, or sha256sum -c fails on the file that is not there. After each refused
 # run the extract folder must not hold the archive's file.
+# Makes ${t}/sum-tool/sha256sum, a wrapper for this machine's checksum tool: GNU
+# sha256sum where it exists, else `shasum -a 256` (stock macOS). The fixtures and
+# the simulated Linux run call it, so the suite runs on both.
+make_sum_tool() {
+    local dir="$t/sum-tool" real
+    [ ! -x "${dir}/sha256sum" ] || return 0
+    mkdir -p "${dir}"
+    if real="$(command -v sha256sum)"; then
+        printf '#!/bin/sh\nexec "%s" "$@"\n' "${real}" > "${dir}/sha256sum"
+    elif real="$(command -v shasum)"; then
+        printf '#!/bin/sh\nexec "%s" -a 256 "$@"\n' "${real}" > "${dir}/sha256sum"
+    else
+        fail "neither sha256sum nor shasum is on PATH"
+    fi
+    chmod 755 "${dir}/sha256sum"
+}
+
 run_printed_checksum() {
     local label="$1" asset="$2" printed="$3" run_path="$4" data_bin="$5" fx
+    make_sum_tool
     fx="$t/printed-checksum-${asset}"
     assert_in_t "${fx}"
     assert_in_t "${data_bin}"
@@ -470,7 +488,7 @@ run_printed_checksum() {
     printf 'stand-in\n' > "${fx}/payload/al-lsp"
     tar -czf "${fx}/${asset}" -C "${fx}/payload" al-lsp
     cp -p "${fx}/${asset}" "${fx}/good-archive"
-    (cd "${fx}" && sha256sum "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
+    (cd "${fx}" && "$t/sum-tool/sha256sum" "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_exit 0 "${label}: printed checksum step passes"
@@ -506,7 +524,7 @@ run_printed_checksum() {
 # A copy of the script runs with a stub uname, a PATH without al-explorer and a data
 # directory under $t, so nothing on this machine is found.
 test_plugin_manual_install() {
-    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum extract_cmd
+    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum extract_cmd program
     assert_in_t "${dir}"
     mkdir -p "${dir}/plugin/scripts" "${dir}/stub" "${dir}/home"
     cp -p "${REPO}/plugin/scripts/al-bin.sh" "${dir}/plugin/scripts/al-bin.sh"
@@ -550,7 +568,7 @@ STUB
         [ -n "${printed}" ] || fail "plugin manual install ${case_os}: no checksum step printed: ${ERR}"
         expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
         case "${printed}" in
-            *" -c ${asset}.sha256 && mkdir -p \"${dir}/data/bin\" && "*"${extract}"*) pass "plugin manual install ${case_os}: check, mkdir and extract are one line joined by &&" ;;
+            *" -c ${asset}.sha256 && mkdir -p '${dir}/data/bin' && "*"${extract}"*) pass "plugin manual install ${case_os}: check, mkdir and extract are one line joined by &&" ;;
             *) fail "plugin manual install ${case_os}: the extract is not on the checksum line: ${printed}" ;;
         esac
         extract_cmd="${extract}"
@@ -568,14 +586,14 @@ STUB
         # Last, because run_printed_checksum calls run_cmd, which overwrites ERR.
         if [ "${extract}" = tar ]; then
             if [ "${sum}" = shasum ]; then
-                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:/usr/bin:/bin" "${dir}/data/bin"
+                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:$t/sum-tool:/usr/bin:/bin" "${dir}/data/bin"
                 if command -v shasum >/dev/null 2>&1; then
                     run_printed_checksum "plugin manual install ${case_os} with this machine's shasum" "${asset}" "${printed}" "$(dirname "$(command -v shasum)"):/usr/bin:/bin" "${dir}/data/bin"
                 else
                     echo "NOTE: no shasum on PATH, skipped the real shasum run for ${case_os}"
                 fi
             else
-                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "/usr/bin:/bin" "${dir}/data/bin"
+                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "$t/sum-tool:/usr/bin:/bin" "${dir}/data/bin"
             fi
         fi
     done
@@ -589,7 +607,10 @@ STUB
     run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
         bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
     expect_exit 127 "plugin manual install with cygpath: no binaries found"
-    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" "plugin manual install with cygpath: Expand-Archive gets the Windows path"
+    program="$(printed_powershell_program "${dir}/stub")"
+    [ "${program}" = "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" ] \
+        || fail "plugin manual install with cygpath: PowerShell would get: ${program}"
+    pass "plugin manual install with cygpath: Expand-Archive gets the Windows path"
     rm -f "${dir}/stub/cygpath"
     # A single quote in the Windows path is doubled inside the PowerShell string.
     cat > "${dir}/stub/cygpath" <<'STUB'
@@ -601,12 +622,45 @@ STUB
     run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
         bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
     expect_exit 127 "plugin manual install with an apostrophe in the Windows path: no binaries found"
-    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\Users\\O''Brien\\al-bc\\bin'" "plugin manual install with an apostrophe: PowerShell doubles the quote"
+    program="$(printed_powershell_program "${dir}/stub")"
+    [ "${program}" = "Expand-Archive -Force al-windows-x86_64.zip 'C:\\Users\\O''Brien\\al-bc\\bin'" ] \
+        || fail "plugin manual install with an apostrophe: PowerShell would get: ${program}"
+    pass "plugin manual install with an apostrophe: PowerShell doubles the quote"
     if grep -qF "command not found" <<< "${ERR}"; then
         fail "plugin manual install with an apostrophe: a printed step failed to run: ${ERR}"
     fi
     pass "plugin manual install with an apostrophe: every step prints"
-    rm -f "${dir}/stub/cygpath"
+    rm -f "${dir}/stub/cygpath" "${dir}/stub/powershell"
+
+    # A data folder whose name holds a space, an apostrophe, a dollar sign before a
+    # name and a double quote. The pasted line has to extract into that folder.
+    local odd="${dir}/da ta'\$HOME\"x"
+    # shellcheck disable=SC2016 # $1 belongs to the stub script
+    printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "${dir}/stub/uname"
+    run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${odd}" \
+        bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
+    expect_exit 127 "plugin manual install into a folder with shell characters: no binaries found"
+    printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
+    [ -n "${printed}" ] || fail "plugin manual install into a folder with shell characters: no checksum step printed: ${ERR}"
+    run_printed_checksum "plugin manual install into a folder with shell characters" al-linux-x86_64.tar.gz "${printed}" "$t/sum-tool:/usr/bin:/bin" "${odd}/bin"
+}
+
+# Runs the extract step of the manual install line in ERR (the part after the last
+# " && ") with a stub powershell in $1, and prints the program PowerShell would get.
+printed_powershell_program() {
+    local stub_dir="$1" printed step
+    printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
+    step="${printed##* && }"
+    cat > "${stub_dir}/powershell" <<'STUB'
+#!/bin/sh
+if [ "$#" -ne 3 ] || [ "$1" != -NoProfile ] || [ "$2" != -Command ]; then
+    echo "unexpected arguments: $*" >&2
+    exit 2
+fi
+printf '%s\n' "$3"
+STUB
+    chmod 755 "${stub_dir}/powershell"
+    env -i PATH="${stub_dir}:/usr/bin:/bin" bash -c "${step}"
 }
 
 main() {
