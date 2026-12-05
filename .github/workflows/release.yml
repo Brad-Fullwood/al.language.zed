@@ -183,7 +183,10 @@ jobs:
           mkdir -p "$STAGE/bridge"
           cp "$BRIDGE_SRC"/AlBridge.dll "$BRIDGE_SRC"/AlBridge.runtimeconfig.json "$STAGE/bridge/"
           cp "$BRIDGE_SRC"/*.dll "$STAGE/bridge/" 2>/dev/null || true
-          tar -czf "$OUT.tar.gz" -C "$STAGE" .
+          # COPYFILE_DISABLE keeps macOS tar from adding ._ entries for extended
+          # attributes. The extension and the plugin refuse an archive member
+          # that the digest list below does not name.
+          COPYFILE_DISABLE=1 tar -czf "$OUT.tar.gz" -C "$STAGE" .
           # Digests of every file INSIDE the archive, keyed <archive>/<path>:
           # the two executables and every file under bridge/, which al-lsp
           # loads into its own process. The extension checks these after
