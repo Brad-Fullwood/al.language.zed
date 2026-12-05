@@ -30,6 +30,11 @@ pub struct CallState {
     /// Monotonic process seconds when the running call reached the runtime,
     /// 0 while no call runs.
     busy_since_secs: std::sync::atomic::AtomicU64,
+    /// Counts the reports that files under a project folder changed on disk.
+    disk_epoch: std::sync::atomic::AtomicU64,
+    /// Set once the server receives watched file events. Until then every
+    /// request says that files may have changed.
+    watched: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CallState {
@@ -38,6 +43,8 @@ impl Default for CallState {
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
             last_timeout_secs: std::sync::atomic::AtomicU64::new(0),
             busy_since_secs: std::sync::atomic::AtomicU64::new(0),
+            disk_epoch: std::sync::atomic::AtomicU64::new(0),
+            watched: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -48,6 +55,31 @@ impl CallState {
         static STATE: std::sync::OnceLock<Arc<CallState>> = std::sync::OnceLock::new();
         Arc::clone(STATE.get_or_init(Arc::default))
     }
+
+    /// Record that a file under a project folder changed on disk, so the next
+    /// request of each bridge value lets the runtime list the folder again.
+    pub fn note_disk_change(&self) {
+        self.disk_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Record that the server receives watched file events, so a request
+    /// with no event since the last one tells the runtime to keep its file
+    /// list.
+    pub fn watch_disk_changes(&self) {
+        self.watched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// [`CallState::note_disk_change`] for the runtime of this process.
+pub fn note_disk_change() {
+    CallState::global().note_disk_change();
+}
+
+/// [`CallState::watch_disk_changes`] for the runtime of this process.
+pub fn watch_disk_changes() {
+    CallState::global().watch_disk_changes();
 }
 
 /// Clears `busy_since_secs` when the runtime call returns or panics.
@@ -419,6 +451,9 @@ pub struct SemanticBridge {
     /// value starts empty, and a call that fails empties it, unless the call
     /// gate refused it before the runtime saw it.
     confirmed: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+    /// The disk event count the runtime last listed the project folder at,
+    /// `u64::MAX` before the first request of this value.
+    synced: std::sync::atomic::AtomicU64,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -575,7 +610,17 @@ impl SemanticBridge {
             generation: NEXT_BRIDGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             answered: std::sync::atomic::AtomicBool::new(false),
             confirmed: std::sync::Mutex::default(),
+            synced: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Whether a request sent at disk event count `epoch` must let the
+    /// runtime list the project folder again: no watched events reach the
+    /// server, an event came after the last listing, or this value has not
+    /// listed yet (a new value after a restart).
+    fn disk_changed(&self, epoch: u64) -> bool {
+        !self.state.watched.load(std::sync::atomic::Ordering::SeqCst)
+            || self.synced.load(std::sync::atomic::Ordering::SeqCst) != epoch
     }
 
     fn confirmed(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, u64>> {
@@ -628,6 +673,41 @@ impl SemanticBridge {
     /// already holds is left out. When the runtime no longer holds one, the
     /// request is sent again once with every text.
     async fn call_with_documents(
+        &self,
+        method: &str,
+        mut params: serde_json::Value,
+        documents: &[OpenDocument],
+        queue_wait: Duration,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SemanticError> {
+        if params.get("projectRoot").is_none() {
+            return self
+                .call_with_buffers(method, params, documents, queue_wait, timeout)
+                .await;
+        }
+        // Read before the send: an event that arrives while the call runs
+        // leaves the count ahead of what the runtime listed.
+        let epoch = self
+            .state
+            .disk_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        params["diskChanged"] = serde_json::Value::Bool(self.disk_changed(epoch));
+        let result = self
+            .call_with_buffers(method, params, documents, queue_wait, timeout)
+            .await;
+        match &result {
+            Ok(_) => self
+                .synced
+                .store(epoch, std::sync::atomic::Ordering::SeqCst),
+            Err(SemanticError::Busy(_) | SemanticError::Cooldown(_)) => {}
+            Err(_) => self
+                .synced
+                .store(u64::MAX, std::sync::atomic::Ordering::SeqCst),
+        }
+        result
+    }
+
+    async fn call_with_buffers(
         &self,
         method: &str,
         params: serde_json::Value,
@@ -1020,6 +1100,12 @@ impl SemanticBridge {
         let types: Vec<BuiltinType> = Self::parse_response(result)?;
         validate_builtins(&types)?;
         Ok(types)
+    }
+
+    /// The runtime's counters, for tests: `projectListings` counts how often
+    /// a project folder was listed for its `.al` files.
+    pub async fn stats(&self) -> Result<serde_json::Value, SemanticError> {
+        self.call("stats", serde_json::Value::Null).await
     }
 
     /// Set `AL_ERROR_CODES_LIVE=1` for fresh extraction (bypasses disk cache).
@@ -2097,6 +2183,59 @@ mod tests {
             restarted.analyze(request(open)).await.unwrap();
             assert_eq!(f.requests.lock().unwrap().len(), 2);
             assert_eq!(sent_texts(&f.requests, 1).len(), 1);
+        }
+
+        /// The `diskChanged` flag of request `index`.
+        fn disk_changed(requests: &Requests, index: usize) -> serde_json::Value {
+            requests.lock().unwrap()[index]["diskChanged"].clone()
+        }
+
+        /// With watched events, a request says the files changed only after
+        /// an event since the last request that succeeded, and on the first
+        /// request of a value.
+        #[tokio::test]
+        async fn the_disk_flag_follows_watched_events() {
+            let f = fixture();
+            f.bridge.state.watch_disk_changes();
+            let open = documents(&[("A", "codeunit 1 A { }")]);
+            for _ in 0..2 {
+                f.bridge.analyze(request(open.clone())).await.unwrap();
+            }
+            assert_eq!(disk_changed(&f.requests, 0), true, "first request");
+            assert_eq!(disk_changed(&f.requests, 1), false, "no event since");
+
+            f.bridge.state.note_disk_change();
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            f.bridge.analyze(request(open)).await.unwrap();
+            assert_eq!(disk_changed(&f.requests, 2), true, "after an event");
+            assert_eq!(disk_changed(&f.requests, 3), false, "cleared after success");
+        }
+
+        /// A request the runtime failed may have stopped part way through its
+        /// listing, so the next one lists the folder again.
+        #[tokio::test]
+        async fn a_failed_request_sets_the_disk_flag() {
+            let f = fixture();
+            f.bridge.state.watch_disk_changes();
+            let open = documents(&[("A", "codeunit 1 A { }")]);
+            f.bridge.analyze(request(open.clone())).await.unwrap();
+            f.fail_next.store(true, Ordering::SeqCst);
+            assert!(f.bridge.analyze(request(open.clone())).await.is_err());
+            f.bridge.analyze(request(open)).await.unwrap();
+            let last = f.requests.lock().unwrap().len() - 1;
+            assert_eq!(disk_changed(&f.requests, last), true);
+        }
+
+        /// Without watched events the server cannot know, so every request
+        /// lets the runtime list the folder.
+        #[tokio::test]
+        async fn without_watched_events_every_request_lists_the_folder() {
+            let f = fixture();
+            let open = documents(&[("A", "codeunit 1 A { }")]);
+            for _ in 0..2 {
+                f.bridge.analyze(request(open.clone())).await.unwrap();
+            }
+            assert_eq!(disk_changed(&f.requests, 1), true);
         }
     }
 }
