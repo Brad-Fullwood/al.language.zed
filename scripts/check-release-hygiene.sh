@@ -604,20 +604,30 @@ path_state_fingerprint() {
     } | git hash-object --stdin
 }
 
-# The generators rewrite languages/al and tree-sitter-al. Uncommitted edits there
-# would be overwritten, and the before/after comparison could not show them.
-# `git status --porcelain` also lists untracked files.
+# A generator rewrites its outputs in place. Uncommitted edits there would be
+# overwritten, and the before/after comparison could not show them.
+# `git status --porcelain` also lists untracked files. The arguments are the
+# paths the mode about to run can write.
 refuse_uncommitted_generated_paths() {
     local dirty
-    dirty="$(git status --porcelain -- languages/al tree-sitter-al)"
+    dirty="$(git status --porcelain -- "$@")"
     if [ -n "${dirty}" ]; then
         printf '%s\n' "${dirty}" >&2
-        fail "uncommitted changes under languages/al or tree-sitter-al (listed above); commit or revert them before running a generator"
+        fail "uncommitted changes under $* (listed above); commit or revert them before running a generator"
+    fi
+}
+
+# `make grammar` and the full regeneration write the theme file as well as the
+# grammar and the language folder. The refusal runs before every other check, so
+# a refused run has changed no file.
+refuse_uncommitted_regeneration_outputs() {
+    if [ "${REGENERATE}" -eq 1 ] || [ "${FULL_REGENERATE}" -eq 1 ]; then
+        refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     fi
 }
 
 check_zed_language_generated() {
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al
     local before after
     before="$(path_state_fingerprint languages/al)"
     cargo run --manifest-path tree-sitter-al/generator/Cargo.toml --release --bin al-gen -- --zed-language-only
@@ -632,7 +642,7 @@ check_zed_language_generated() {
 
 check_regenerate_clean() {
     [ "${REGENERATE}" -eq 1 ] || return 0
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     local paths=(
         tree-sitter-al/grammar.js tree-sitter-al/src tree-sitter-al/queries
         tree-sitter-al/data themes/bc-themes.json languages/al
@@ -650,7 +660,7 @@ check_regenerate_clean() {
 
 check_full_regenerate_clean() {
     [ "${FULL_REGENERATE}" -eq 1 ] || return 0
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     [ -n "${AL_EXTENSION_PATH:-}" ] \
         || fail "--full-regenerate requires AL_EXTENSION_PATH to name a pinned unpacked Microsoft AL extension"
     [ -d "${AL_EXTENSION_PATH}" ] \
@@ -703,6 +713,7 @@ elif [ -z "${CHANGED_SINCE}" ] && [ -n "${TAG_NAME}" ]; then
     CHANGED_SINCE="$(previous_tag_before "${TAG_NAME}" || true)"
 fi
 
+refuse_uncommitted_regeneration_outputs
 check_versions
 check_release_notes
 check_example_schema_tag

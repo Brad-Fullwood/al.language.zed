@@ -182,6 +182,25 @@ test_hygiene_fixtures() {
     expect_nonzero "hygiene fixture: an archive without LICENSE is refused"
     expect_in stderr "found 1 of 2 copy lines" "hygiene fixture: refusal counts the copy lines"
 
+    # Regeneration modes rewrite the theme file. An uncommitted theme is refused
+    # before any check or generator runs, and keeps its bytes.
+    local mode
+    for mode in --regenerate --full-regenerate; do
+        fx="$t/hyg-theme${mode}"
+        make_hygiene_fixture "${fx}"
+        mkdir -p "${fx}/themes"
+        printf '{"committed": true}\n' > "${fx}/themes/bc-themes.json"
+        commit_fixture_change "${fx}" "theme file"
+        printf '{"local edit": true}\n' > "${fx}/themes/bc-themes.json"
+        run_cmd bash "${fx}/scripts/check-release-hygiene.sh" "${mode}"
+        expect_nonzero "hygiene fixture ${mode}: an uncommitted theme is refused"
+        expect_in stderr "themes/bc-themes.json" "hygiene fixture ${mode}: refusal lists the theme file"
+        expect_in stderr "commit or revert them before running a generator" "hygiene fixture ${mode}: refusal comes from the uncommitted output check"
+        [ "$(cat "${fx}/themes/bc-themes.json")" = '{"local edit": true}' ] \
+            || fail "hygiene fixture ${mode}: the uncommitted theme lost its bytes"
+        pass "hygiene fixture ${mode}: the uncommitted theme keeps its bytes"
+    done
+
     # Schema URL: rewrite the first versioned schema URL to v0.3.0.
     fx="$t/hyg-schema"
     make_hygiene_fixture "${fx}"
