@@ -176,6 +176,8 @@ repository, `PATH`, then `$CLAUDE_PLUGIN_DATA/bin`. The two binaries have to
 sit in the same directory, because `al-explorer` starts the daemon by looking
 next to itself first.
 
+The skill recipes use `jq` to filter results, and every recipe also works without it by dropping the `| jq ...` part.
+
 If none of those has both binaries, the `SessionStart` hook
 (`plugin/scripts/al-session-context.sh`) runs `plugin/scripts/al-fetch-release.sh`
 before `al-bin.sh` has to print installation instructions. That script first

@@ -1,6 +1,8 @@
-# Project Audit Backlog — 2026-07-31
+# Project Audit Backlog, 2026-07-31
 
-A full-repository audit intended as an implementation backlog. Seven parallel subsystem audits
+Historical record. This audit was written on 2026-07-31 against commit `80e9fcfac4f7ac3f2e9210a8039a2578f4aab5a6`. File paths and line numbers are those of that commit and many no longer exist. `audit-backlog-triage.md` in this folder gives the state of each finding. Open work is tracked in `ROADMAP.md` and `Docs/gaps-and-future-work.md`.
+
+Seven parallel subsystem audits
 were run across the workspace; **every finding below was verified against the actual code**
 (several were additionally reproduced by parsing real AL through the built grammar). The
 baseline is healthy — `cargo clippy --workspace --all-targets` is clean and the full workspace
@@ -14,9 +16,7 @@ incomplete functionality · **[PERF]** measurable performance problem · **[TEST
 coverage that would have caught a listed bug · **[DOCS]** documentation contradicting shipped
 behavior.
 
-Each finding is self-contained (file:line + failure scenario) and sized to be picked up
-independently by an implementation agent. Fixes for BUG entries should generally land with the
-matching TEST entry from the same section.
+Each finding gives file:line and a failure scenario.
 
 ## Start here — highest-impact items
 

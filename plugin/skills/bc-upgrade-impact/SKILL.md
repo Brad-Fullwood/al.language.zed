@@ -16,6 +16,8 @@ directory is not the project.
   | jq -c '[.[] | {name, publisher, version, object_count}]'
 ```
 
+Without `jq`, run the same command without the `| jq` part and read the full JSON.
+
 ```json
 [{"name":"Base Application","publisher":"Microsoft","version":"28.1.49838.51422","object_count":9343},
  {"name":"System Application","publisher":"Microsoft","version":"28.1.49838.50794","object_count":2371}]

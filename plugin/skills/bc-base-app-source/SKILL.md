@@ -80,6 +80,8 @@ Filter it when the object is large:
   | jq -r '.members[] | select(.name | test("post.*sales"; "i")) | .signature'
 ```
 
+Without `jq`, run the same command without the `| jq` part and read the full JSON.
+
 ## Never read a whole package object
 
 `source "Sales-Post"` with no `--procedure` returns 837,509 bytes, the entire
