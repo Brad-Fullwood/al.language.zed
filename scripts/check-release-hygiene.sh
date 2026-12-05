@@ -235,6 +235,7 @@ check_license() {
     [ -s LICENSE ] || fail "missing LICENSE at the repository root: README and Cargo.toml say MIT"
     [ "$(head -n 1 LICENSE)" = "MIT License" ] || fail "LICENSE does not start with 'MIT License', and Cargo.toml says license = \"MIT\""
     [ -f "${workflow}" ] || fail "missing ${workflow}"
+    # shellcheck disable=SC2016 # $STAGE and $stage are text of the workflow file
     staged="$(grep -cE '^[[:space:]]*(cp LICENSE "\$STAGE/"|Copy-Item "LICENSE" \$stage)$' "${workflow}" || true)"
     [ "${staged}" -eq 2 ] || fail "${workflow} must copy LICENSE into the Unix and the Windows archive (found ${staged} of 2 copy lines)"
     ok "LICENSE present and staged into both release archives"
