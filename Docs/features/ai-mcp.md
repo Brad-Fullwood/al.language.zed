@@ -20,8 +20,14 @@ a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 
 At startup (`run_mcp`) the server applies [project trust](project-trust.md) before it reads the
 project: until `al-explorer trust` records the project, its privileged settings are dropped and
-named in the log and in the `instructions` the agent gets. It then indexes the AL files and symbol
-packages. It starts no program at startup. The toolchain search reads `AL_TOOL_PATH`, the dotnet
+named in the log and in the `instructions` the agent gets. At startup the server holds only that
+configuration and the tool list. `initialize`, `tools/list` and `ping` answer without reading the
+project's AL files. The first `tools/call` builds the index: the AL files, the symbol packages and
+the toolchain search. Calls that arrive while it runs wait for the same build, and a cancelled
+first call does not stop it. When the build ends, the dependency source index and call graph build
+in the background. Without `--project`, the server uses its working folder, and when neither that
+folder nor a folder above it holds an `app.json` it indexes nothing: every tool call answers with
+an error that says no AL project was found. It starts no program at startup. The toolchain search reads `AL_TOOL_PATH`, the dotnet
 tool store and then the `PATH` folders itself. It skips a relative `PATH` entry and a toolchain
 inside the project folder, or inside the working folder when there is no project. Zed was seen to start this server
 and let it index the project while Zed still had the project in Restricted Mode.
@@ -40,10 +46,12 @@ still be cancelled.
 The tools that write files (format, the fix methods and `sortMembers`) write nothing when the file
 changed on disk after the daemon read it, and answer an error that says to run the command again.
 See "Files changed on disk" under [Transport](daemon-protocol.md#transport-al-protocol).
-`notifications/cancelled` aborts the matching in-flight `tools/call` by `requestId`. Cancellation
-aborts the MCP task but does not roll back work already handed to an external process: a running
-`alc` build or a live BC test run continues to completion. Everything other than `tools/call` is
-handled in order on the reader loop.
+`notifications/cancelled` aborts the matching in-flight `tools/call` by `requestId` and sets a
+cancel flag that the workspace file walks read between files. Work that has no such check finishes
+after the cancel: a query running on a blocking thread, a running `alc` build or a live BC test
+run. A cancelled call keeps its slot until its blocking work has returned, so the limit of 8 counts
+that work too. Nothing is rolled back. Everything other than `tools/call` is handled in order on
+the reader loop.
 
 Message framing follows the daemon transport: one JSON object per line, with a 64 MB cap enforced
 *while* reading so an oversized client line cannot force an unbounded allocation before parsing.

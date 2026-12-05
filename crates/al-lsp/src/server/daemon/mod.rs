@@ -937,7 +937,9 @@ pub(in crate::server::daemon) async fn offload<F>(
 where
     F: FnOnce() -> Response + Send + 'static,
 {
-    match tokio::task::spawn_blocking(work).await {
+    // The cancel module's spawn: a cancelled MCP call sets the flag the file
+    // walks read, and its call slot stays taken until this work returns.
+    match crate::server::cancel::spawn_blocking(work).await {
         Ok(response) => response,
         Err(error) => rpc_error(
             id,

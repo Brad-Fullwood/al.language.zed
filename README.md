@@ -115,8 +115,8 @@ Zed was seen to start `al-lsp mcp` and let it index the project while the projec
 Restricted Mode, although Zed's dialog says Restricted Mode prevents MCP server integrations.
 `al-lsp` applies its own [project trust](Docs/features/project-trust.md) there: until
 `al-explorer trust` records the project, the MCP server drops the project's privileged settings
-and names them in its log and in the `instructions` it hands the agent. At startup it reads the
-project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
+and names them in its log and in the `instructions` it hands the agent. On the first tool call
+it reads the project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
 dotnet tool store, then in the `PATH` folders, which it reads itself without starting a program.
 It skips a relative `PATH` entry and a toolchain inside the project folder. It starts no program at
 startup and runs no program or assembly the project names.
