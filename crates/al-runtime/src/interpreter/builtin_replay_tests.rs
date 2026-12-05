@@ -1,5 +1,6 @@
-//! Replays the server results of `tests/fixtures/builtins_server.txt` and
-//! `tests/fixtures/runtime_server.txt` through the interpreter. Each row is one
+//! Replays the server results of `tests/fixtures/builtins_server.txt`,
+//! `tests/fixtures/runtime_server.txt` and `tests/fixtures/checks_server.txt`
+//! through the interpreter. Each row is one
 //! AL procedure that sets `Res: Text`, and the tables, enums and codeunits the
 //! rows name are in `tests/fixtures/runtime_server_objects.al`. A row whose
 //! local result differs from the server's must be listed under `differ` in
@@ -43,6 +44,7 @@ use crate::test_support::MockSource as Workspace;
 const SERVER_FILES: &[&str] = &[
     include_str!("../../tests/fixtures/builtins_server.txt"),
     include_str!("../../tests/fixtures/runtime_server.txt"),
+    include_str!("../../tests/fixtures/checks_server.txt"),
 ];
 const OPEN_ITEMS: &str = include_str!("../../tests/fixtures/builtins_open.txt");
 /// The objects the server probe declared next to its cases.

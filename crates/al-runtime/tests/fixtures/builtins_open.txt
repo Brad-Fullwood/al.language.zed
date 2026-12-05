@@ -116,8 +116,6 @@ differ	evaluate.date.t	the server reads a day number, t (today) and w (work date
 differ	evaluate.date.w	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
 differ	format.int.3	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
 differ	format.int.4	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
-differ	time.ms.default	the server drops milliseconds in the default Time format, the local runtime shows them
-differ	time.ms.strsubstno	the server drops milliseconds in the default Time format, the local runtime shows them
 differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
 differ	rec.insert.dup.deferred.flushed	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
 differ	rec.rename.existing.used	Rename to an existing key raises on the server even when its value is used, the local runtime returns false
