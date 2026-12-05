@@ -711,7 +711,9 @@ impl AlServer {
         // The generation read lock and `diagnostic_publication` are held through
         // the clears, so a project pass cannot send between them.
         let generation = self.workspace.generation_lock.read().await;
-        let publication = self.workspace.diagnostic_publication.lock().await;
+        let mut publication = self.workspace.diagnostic_publication.lock().await;
+        // The settings may change every list, so the next pass sends each one.
+        publication.forget_all();
         let stale: Vec<Url> = {
             let mut published = self.workspace_diagnostic_uris.lock().await;
             published.drain().collect()
@@ -1583,9 +1585,12 @@ impl LanguageServer for AlLsp {
                     format!("AL language server could not open {uri}: {error}"),
                 )
                 .await;
+            let mut publication = self.workspace.diagnostic_publication.lock().await;
+            publication.forget(uri.as_str());
             self.client
                 .publish_diagnostics(uri, Vec::new(), Some(client_version))
                 .await;
+            drop(publication);
             return;
         }
         // The file's last Microsoft diagnostics stay until the pass this open

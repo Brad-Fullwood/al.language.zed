@@ -12,6 +12,7 @@ mod doctor;
 mod project_pass_cache;
 mod semantic_lifecycle;
 mod semantic_project;
+mod sent_diagnostics;
 mod source_cache;
 mod test_results;
 mod virtual_documents;
@@ -26,6 +27,7 @@ pub use semantic_lifecycle::{
     restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
+pub use sent_diagnostics::SentDiagnostics;
 pub use source_cache::{PackageKey, SourceSummaryCache};
 pub use test_results::{
     project_data_dir, prune_project_data_dirs, prune_project_data_dirs_under, PruneReport,
@@ -456,8 +458,10 @@ pub struct Workspace {
     /// Held by every diagnostics publish around its "is the input still
     /// current" check and its send, and by the clear a document close sends.
     /// So a report checked before a close reaches the client before the
-    /// close's clear, without holding edits behind client I/O.
-    pub diagnostic_publication: tokio::sync::Mutex<()>,
+    /// close's clear, without holding edits behind client I/O. It holds what
+    /// the project pass last sent, which a holder that sends anything else
+    /// for a URI forgets.
+    pub diagnostic_publication: tokio::sync::Mutex<SentDiagnostics>,
     /// Monotonic publication revision used by operations that stage work under
     /// a read guard and then upgrade by reacquiring the write lock.
     pub generation_revision: std::sync::atomic::AtomicU64,
@@ -643,7 +647,7 @@ impl Workspace {
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
             generation_lock: tokio::sync::RwLock::new(()),
-            diagnostic_publication: tokio::sync::Mutex::new(()),
+            diagnostic_publication: tokio::sync::Mutex::default(),
             generation_revision: std::sync::atomic::AtomicU64::new(0),
             package_revision: std::sync::atomic::AtomicU64::new(0),
             config: RwLock::new(AlConfig::default()),
