@@ -169,7 +169,7 @@ and writes paths only inside the project it has loaded. See
 | `test-affected <files…>` | | Tests affected by changed files |
 | `test-results` | `--codeunit --method` | Persisted result history |
 | `test-mutate` | `--files … --parallel --timeout-ms N` | Mutation testing |
-| `test-snapshot` | `capture <id> <codeunit-name> <method> …`, `validate <path>`, `replay <path> --bc-version V`, `diff <a> <b>` | Capture, validate, live-replay, or compare test snapshots |
+| `test-snapshot` | `capture <id> <codeunit-name> <method> …`, `validate <path>`, `replay <path> --bc-version V`, `diff <a> <b>` | Validate or compare test snapshot files offline. For `capture` and `replay`: not available yet, needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. |
 
 ## Translation
 
