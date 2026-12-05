@@ -314,3 +314,99 @@ async fn a_did_change_is_accepted_while_a_code_action_runs() {
     let (_, accepted) = tokio::join!(action, change);
     assert!(accepted, "the didChange waited for the code action");
 }
+
+fn held_code_action_server() -> (LspService<AlLsp>, Url, Arc<std::sync::Barrier>) {
+    let (service, _socket) = LspService::new(AlLsp::new);
+    let server = service.inner();
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let uri = Url::parse("file:///tmp/review_a2_cancel_map/Held.al").unwrap();
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), "codeunit 50100 Held { }".to_string(), 1)
+        .unwrap();
+    let hold = Arc::new(std::sync::Barrier::new(2));
+    *server.code_action_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    (service, uri, hold)
+}
+
+fn code_action_params(uri: &Url) -> CodeActionParams {
+    CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        context: CodeActionContext::default(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }
+}
+
+fn running_flag(server: &AlLsp, uri: &Url) -> Option<al_project::cancel::CancelFlag> {
+    server.code_action_cancels.lock().unwrap().get(uri).cloned()
+}
+
+async fn barrier_wait(hold: &Arc<std::sync::Barrier>) {
+    let hold = Arc::clone(hold);
+    tokio::task::spawn_blocking(move || hold.wait())
+        .await
+        .unwrap();
+}
+
+/// A client cancel drops the request future. Its flag is set, so the scan
+/// stops, and its entry leaves the map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_code_action_sets_its_flag_and_leaves_the_map() {
+    let (service, uri, hold) = held_code_action_server();
+    let server = service.inner();
+    {
+        // `async_trait` boxes the future, so dropping it drops the request.
+        let mut action = server.code_action(code_action_params(&uri));
+        tokio::select! {
+            _ = &mut action => panic!("the held code action finished"),
+            () = barrier_wait(&hold) => {}
+        }
+        let flag = running_flag(server, &uri).expect("the running request is in the map");
+        assert!(!flag.is_set());
+        // `action` is dropped here, as a `$/cancelRequest` drops it.
+        drop(action);
+        assert!(flag.is_set(), "the dropped request did not set its flag");
+    }
+    assert!(
+        running_flag(server, &uri).is_none(),
+        "the dropped request kept its entry"
+    );
+    // Let the blocking producer finish.
+    barrier_wait(&hold).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_code_action_leaves_the_map() {
+    let (service, uri, _hold) = held_code_action_server();
+    let server = service.inner();
+    *server.code_action_hold.lock().unwrap() = None;
+    server.code_action(code_action_params(&uri)).await.unwrap();
+    assert!(server.code_action_cancels.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn did_close_removes_the_code_action_entry() {
+    let (service, uri, hold) = held_code_action_server();
+    let server = service.inner();
+    let action = server.code_action(code_action_params(&uri));
+    let close = async {
+        barrier_wait(&hold).await;
+        let flag = running_flag(server, &uri).expect("the running request is in the map");
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            })
+            .await;
+        let removed = running_flag(server, &uri).is_none();
+        barrier_wait(&hold).await;
+        (removed, flag.is_set())
+    };
+    let (_, (removed, set)) = tokio::join!(action, close);
+    assert!(removed, "did_close kept the code action entry");
+    assert!(set, "did_close did not cancel the running code action");
+}

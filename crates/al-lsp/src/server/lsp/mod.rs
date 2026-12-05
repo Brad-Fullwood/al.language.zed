@@ -291,7 +291,8 @@ pub struct AlServer {
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
     /// The cancel flag of the running code action request per document. A
     /// newer request for the document sets the older one's, which stops its
-    /// Make Local caller scan.
+    /// Make Local caller scan. A request sets its own flag when it ends or is
+    /// dropped and then removes its entry, and `did_close` removes the entry.
     pub(crate) code_action_cancels:
         std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
     /// Tests hold the code action producers here: two waits, one when they
@@ -1110,6 +1111,29 @@ fn gate_repository_settings(
     advisory
 }
 
+/// One running code action request in `code_action_cancels`.
+struct CodeActionRun<'a> {
+    cancels: &'a std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
+    uri: Url,
+    flag: al_project::cancel::CancelFlag,
+}
+
+impl Drop for CodeActionRun<'_> {
+    fn drop(&mut self) {
+        self.flag.cancel();
+        let mut cancels = self
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancels
+            .get(&self.uri)
+            .is_some_and(|newest| newest.same(&self.flag))
+        {
+            cancels.remove(&self.uri);
+        }
+    }
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for AlLsp {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
@@ -1752,6 +1776,14 @@ impl LanguageServer for AlLsp {
         self.transaction_diagnostic_cache.lock().await.remove(&uri);
         if let Some(task) = self.transaction_tasks.lock().await.remove(&uri) {
             task.abort();
+        }
+        if let Some(flag) = self
+            .code_action_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uri)
+        {
+            flag.cancel();
         }
 
         // Cancel this document's pending debounced diagnostics task. Without
@@ -2428,6 +2460,13 @@ impl LanguageServer for AlLsp {
         {
             older.cancel();
         }
+        // Sets the flag when the request ends or is dropped, as on a client
+        // cancel, and removes the entry while it is still this request's.
+        let _run = CodeActionRun {
+            cancels: &self.code_action_cancels,
+            uri: uri.clone(),
+            flag: flag.clone(),
+        };
         let server = Arc::clone(&self.0);
         let start = std::time::Instant::now();
         let task_uri = uri.clone();
