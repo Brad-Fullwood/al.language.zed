@@ -117,6 +117,21 @@ else
   fail "missing bridge build, nothing installed" "exit $rc: $out"
 fi
 
+# The build folder layout of newer cargo, build/al-semantic/<hash>/out, with no
+# build messages: the bridge is found and installed.
+reset_tree
+rm -rf "$target_dir/editor/build/al-semantic-x"
+mkdir -p "$target_dir/editor/build/al-semantic/0123abcd/out/bridge"
+echo "bridge new layout" > "$target_dir/editor/build/al-semantic/0123abcd/out/bridge/AlBridge.dll"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$work_dir/dev/bridge/AlBridge.dll")" = "bridge new layout" ] \
+  && [ "$(cat "$install_dir/bridge/AlBridge.dll")" = "bridge new layout" ]; then
+  pass "bridge under build/al-semantic/<hash>/out is installed"
+else
+  fail "bridge under build/al-semantic/<hash>/out is installed" "exit $rc: $out"
+fi
+
 # Two bridge builds: the one the al-lsp build messages name is installed, even
 # when the other directory is newer.
 reset_tree

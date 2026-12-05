@@ -730,14 +730,20 @@ fn collect_objects(workspace: &Workspace, ranges: &[IdRange]) -> Vec<ObjectRecor
 /// declarations in a multi-object file.
 fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
     let mut objects = Vec::new();
-    for entry in workspace.file_index.object_infos.iter() {
-        let path = entry.key();
-        let Some(parsed) = workspace.file_index.cached_parse_entry(path) else {
+    // The iterator holds a shard of the map, so the work runs after it.
+    let rows: Vec<_> = workspace
+        .file_index
+        .object_infos
+        .iter()
+        .map(|entry| (entry.key().clone(), entry.value().clone()))
+        .collect();
+    for (path, infos) in rows {
+        let Some(parsed) = workspace.file_index.cached_parse_entry(&path) else {
             continue;
         };
         let (text, tree) = (parsed.0.as_str(), &parsed.1);
         let source = text.as_bytes();
-        for info in entry.value() {
+        for info in &infos {
             let Ok(kind) = info.kind.parse::<ObjectKind>() else {
                 continue;
             };

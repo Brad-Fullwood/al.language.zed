@@ -73,14 +73,14 @@ done
 # (Makefile install-files): the newest al-semantic build output. journey-lsp, journey-rpc and al-explorer
 # all start this al-lsp, so stages 04 and 10 run with the bridge when a `semantic` build produced one.
 # shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
-BRIDGE_SRC=$(ls -dt "$TARGET_DIR"/debug/build/al-semantic-*/out/bridge 2>/dev/null | head -1 || true)
+BRIDGE_SRC=$(ls -dt "$TARGET_DIR"/debug/build/al-semantic-*/out/bridge "$TARGET_DIR"/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1 || true)
 if [[ -n "$BRIDGE_SRC" && -f "$BRIDGE_SRC/AlBridge.dll" ]]; then
   rm -rf "$(dirname "$ALLSP")/bridge" && cp -rp "$BRIDGE_SRC" "$(dirname "$ALLSP")/bridge"
   BUILD_TAG="$BUILD_TAG bridge=found"
   jlog "bridge: copied $BRIDGE_SRC beside $ALLSP"
 else
   BUILD_TAG="$BUILD_TAG bridge=none"
-  jlog "bridge: none found under $TARGET_DIR/debug/build/al-semantic-*/out/bridge, semantic checks run without it"
+  jlog "bridge: none found under $TARGET_DIR/debug/build (al-semantic-*/out/bridge or al-semantic/*/out/bridge), semantic checks run without it"
 fi
 if [[ -n "$HEAD_HASH" ]]; then
   for bin in "$ALX" "$ALLSP"; do

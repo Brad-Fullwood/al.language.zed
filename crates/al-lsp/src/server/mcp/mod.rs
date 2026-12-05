@@ -847,7 +847,7 @@ fn tools() -> &'static [ToolDef] {
                         "snaps": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based. A name with a space or colon goes in double quotes. In the object form the line is counted in the object's own unit, as `snapshot show` prints it. In the file form it is the file's line."
+                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based. A name with a space, colon, slash, backslash or question mark goes in double quotes, for example `table:\"G/L Account\":42`. In the object form the line is counted in the object's own unit, as `snapshot show` prints it. In the file form it is the file's line."
                         },
                         "breakOnNext": {
                             "type": "string",
@@ -1104,7 +1104,9 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshot",
             method: "tests.snapshot_capture",
-            description: "Capture breakpoint-sampled variables while one exact [Test] method \
+            description: "Not available yet: it needs the TestRunnerHub client, which is not \
+                          built, and returns a 'not implemented' error. Meant to capture \
+                          breakpoint-sampled variables while one exact [Test] method \
                           runs on live Business Central. This is a live mutation and requires \
                           a launch configuration; snapshot validation and file-to-file diff \
                           remain separate daemon methods available through al_call.",
@@ -1147,7 +1149,9 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshotreplay",
             method: "tests.snapshot_replay",
-            description: "Re-run the exact test recorded by a baseline snapshot on live \
+            description: "Not available yet: it needs the TestRunnerHub client, which is not \
+                          built, and returns a 'not implemented' error. Meant to re-run the \
+                          exact test recorded by a baseline snapshot on live \
                           Business Central, recapture the same source breakpoints, and return \
                           field-level divergences. The baseline must be inside the project and \
                           the current BC runtime version is required explicitly.",

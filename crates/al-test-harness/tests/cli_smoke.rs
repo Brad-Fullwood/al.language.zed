@@ -624,7 +624,7 @@ fn test_run_by_id_alone_resolves_a_sibling_call() {
 /// A project with a local test and a test that routes to live BC, and no
 /// launch config. `test-run-all` used to abort with "No launch config found"
 /// before running anything. Now the local test runs, the live test is reported
-/// as skipped and the exit code stays zero (testing-01).
+/// as skipped and the exit code stays zero.
 #[test]
 fn test_run_all_runs_local_tests_and_skips_live_bc_tests_without_a_launch_config() {
     let project = isolated_test_project();

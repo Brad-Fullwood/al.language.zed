@@ -76,7 +76,7 @@ rm -rf "$HOME/.local/share/zed/extensions/work/al"; mkdir -p "$DEV"
 cp -p "$REPO/target/debug/al-lsp" "$DEV/al-lsp"
 [ -x "$REPO/target/debug/al-explorer" ] && cp -p "$REPO/target/debug/al-explorer" "$DEV/al-explorer"
 # shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
-bridge=$(ls -dt "$REPO"/target/debug/build/al-semantic-*/out/bridge 2>/dev/null | head -1)
+bridge=$(ls -dt "$REPO"/target/debug/build/al-semantic-*/out/bridge "$REPO"/target/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1)
 [ -n "$bridge" ] && cp -rp "$bridge" "$DEV/bridge"
 "$DEV/al-lsp" --version > "$DEV/BUILD" 2>/dev/null || true
 echo "  dev/BUILD: $(cat "$DEV/BUILD")"

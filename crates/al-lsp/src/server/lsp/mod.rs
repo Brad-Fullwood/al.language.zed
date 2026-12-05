@@ -2619,7 +2619,8 @@ impl LanguageServer for AlLsp {
         let uri = &params.text_document.uri;
         let position = params.position;
         let start = std::time::Instant::now();
-        let result = definition::handle_prepare_rename(self, uri, position);
+        let result = definition::handle_prepare_rename(self, uri, position)
+            .map_err(tower_lsp::jsonrpc::Error::invalid_params)?;
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, line = position.line, col = position.character, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "prepare_rename");
         Ok(result)

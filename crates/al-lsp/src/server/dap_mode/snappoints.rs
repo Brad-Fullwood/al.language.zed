@@ -134,20 +134,25 @@ fn check_line(line: i64) -> Result<u32, SnapError> {
 }
 
 /// Parse `codeunit:22:176`, `codeunit 22:176`, `page:42:2570?cond`,
-/// `page:"Sales Order":2570`, `path/file.al:120` or `file.al:120?cond`. The
-/// condition is everything after the first `?`. In the object form the type
-/// is the word before the first colon or space and the line is the text after
-/// the last colon. An all digit middle is the id, any other text is the
-/// object's name, with surrounding double quotes removed.
+/// `page:"Sales Order":2570`, `table:"G/L Account":42`, `path/file.al:120` or
+/// `file.al:120?cond`. The condition is everything after the first `?` outside
+/// double quotes. In the object form the type is the word before the first
+/// colon or space and the line is the text after the last colon. An all digit
+/// middle is the id. A middle in double quotes is the object's name whatever
+/// it holds, with the quotes removed. Any other middle is a name unless it
+/// reads as a file path.
 pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
     let input = input.trim();
     if input.is_empty() {
         return Err(SnapError::Empty);
     }
-    let (head, condition) = match input.split_once('?') {
-        Some((head, cond)) => {
-            let cond = cond.trim();
-            (head.trim(), (!cond.is_empty()).then(|| cond.to_string()))
+    let (head, condition) = match find_unquoted(input, '?') {
+        Some(at) => {
+            let cond = input[at + 1..].trim();
+            (
+                input[..at].trim(),
+                (!cond.is_empty()).then(|| cond.to_string()),
+            )
         }
         None => (input, None),
     };
@@ -174,11 +179,11 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
                     condition,
                 });
             }
-            // A known kind and a name: the name form. A middle that reads as
-            // a file path stays a path.
+            // A known kind and a name: the name form. An unquoted middle that
+            // reads as a file path stays a path.
             Some((middle, line_text))
                 if !middle.trim().is_empty()
-                    && !looks_like_path(middle.trim())
+                    && (is_quoted(middle.trim()) || !looks_like_path(middle.trim()))
                     && !matches!(
                         object_type_for_kind(kind_word),
                         Err(SnapError::UnknownKind(_))
@@ -217,7 +222,25 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
     })
 }
 
-/// A name that holds a folder separator or ends in `.al` is a file path.
+/// The byte index of the first `wanted` that is not inside double quotes.
+fn find_unquoted(text: &str, wanted: char) -> Option<usize> {
+    let mut quoted = false;
+    for (at, c) in text.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if c == wanted && !quoted {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn is_quoted(text: &str) -> bool {
+    text.len() >= 2 && text.starts_with('"') && text.ends_with('"')
+}
+
+/// An unquoted name that holds a folder separator or ends in `.al` is a file
+/// path.
 fn looks_like_path(text: &str) -> bool {
     text.contains(['/', '\\']) || text.to_ascii_lowercase().ends_with(".al")
 }
@@ -683,6 +706,53 @@ mod tests {
             parse_snap_spec("enum:Colour:2"),
             Err(SnapError::NoCodeLines(_))
         ));
+    }
+
+    #[test]
+    fn a_quoted_name_is_a_name_whatever_it_holds() {
+        assert_eq!(
+            parse_snap_spec("table:\"G/L Account\":42"),
+            Ok(named(TABLE, "table", "G/L Account", 42))
+        );
+        assert_eq!(
+            parse_snap_spec("codeunit:\"Thing.al\":5"),
+            Ok(named(CODEUNIT, "codeunit", "Thing.al", 5))
+        );
+        assert_eq!(
+            parse_snap_spec("codeunit:\"A\\B\":5"),
+            Ok(named(CODEUNIT, "codeunit", "A\\B", 5))
+        );
+        // The condition starts at the first `?` outside the quotes.
+        assert_eq!(
+            parse_snap_spec("codeunit:\"A?B\":10?x > 1"),
+            Ok(SnapSpec::ObjectName {
+                object_type: CODEUNIT,
+                kind: "codeunit".into(),
+                name: "A?B".into(),
+                line1: 10,
+                condition: Some("x > 1".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn file_paths_keep_the_file_form() {
+        assert_eq!(
+            parse_snap_spec("C:\\src\\Thing.al:12"),
+            Ok(SnapSpec::File {
+                path: "C:\\src\\Thing.al".into(),
+                line1: 12,
+                condition: None,
+            })
+        );
+        assert_eq!(
+            parse_snap_spec("src/Thing.al:12?x = 1"),
+            Ok(SnapSpec::File {
+                path: "src/Thing.al".into(),
+                line1: 12,
+                condition: Some("x = 1".into()),
+            })
+        );
     }
 
     /// A workspace index with `TWO_OBJECTS` and a package symbol index with

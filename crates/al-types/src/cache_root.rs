@@ -12,7 +12,7 @@ pub const CACHE_DIR_ENV: &str = "AL_LSP_CACHE_DIR";
 /// Root of every al-lsp cache (`index`, `symbols`, `semantic`, `oauth`, `reports`).
 /// `None` when neither the override nor a platform cache directory exists.
 ///
-/// A cargo test binary (it lives in a `deps` directory) with no override gets a private
+/// A cargo test binary (it lives where cargo puts test executables) with no override gets a private
 /// temp directory per process. Library tests in al-symbols, al-workspace and al-lsp reach
 /// the cache through production code, and before this they wrote into the editor's
 /// real `~/.cache/al-lsp`.
@@ -28,14 +28,32 @@ pub fn cache_root() -> Option<PathBuf> {
 
 fn is_cargo_test_binary() -> bool {
     std::env::current_exe()
-        .map(|exe| in_deps_dir(&exe))
+        .map(|exe| is_cargo_test_path(&exe))
         .unwrap_or(false)
 }
 
-fn in_deps_dir(exe: &std::path::Path) -> bool {
-    exe.parent()
-        .and_then(|dir| dir.file_name())
-        .is_some_and(|name| name == "deps")
+/// Cargo puts a test executable in `target/<profile>/deps`, or, with the build
+/// folder layout of newer cargo, in `target/<profile>/build/<package>/<hash>/out`
+/// under the name `<target>-<16 hex digits>`. An installed executable and the
+/// one `cargo build` leaves in `target/<profile>` match neither form.
+fn is_cargo_test_path(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        return true;
+    }
+    let hashed_name = exe
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    hashed_name
+        && dir.file_name().is_some_and(|name| name == "out")
+        && dir
+            .ancestors()
+            .nth(3)
+            .is_some_and(|build| build.file_name().is_some_and(|name| name == "build"))
 }
 
 /// `cache_root()`, else a private folder under the temp dir.
@@ -128,13 +146,35 @@ mod tests {
 
     #[test]
     fn a_binary_in_a_deps_directory_is_a_cargo_test_binary() {
-        assert!(in_deps_dir(std::path::Path::new(
+        assert!(is_cargo_test_path(Path::new(
             "/w/target/debug/deps/al_lsp-1a2b"
         )));
-        assert!(!in_deps_dir(std::path::Path::new("/w/target/debug/al-lsp")));
-        assert!(!in_deps_dir(std::path::Path::new(
-            "/home/u/.local/bin/al-lsp"
+        assert!(!is_cargo_test_path(Path::new("/w/target/debug/al-lsp")));
+        assert!(!is_cargo_test_path(Path::new("/home/u/.local/bin/al-lsp")));
+    }
+
+    #[test]
+    fn a_test_binary_of_the_newer_cargo_layout_is_a_cargo_test_binary() {
+        // The path cargo 1.100 printed for a test run on CI.
+        assert!(is_cargo_test_path(Path::new(
+            "/w/target/debug/build/al-analysis/4fe1b0b34ad8ae09/out/al_analysis-4fe1b0b34ad8ae09"
         )));
+        assert!(is_cargo_test_path(Path::new(
+            r"/w/target/x86_64-pc-windows-msvc/debug/build/al-lsp/175ccd4c9032654a/out/lsp_smoke-175ccd4c9032654a.exe"
+        )));
+        // A file a build script wrote into its `out` folder has no hash in its name.
+        assert!(!is_cargo_test_path(Path::new(
+            "/w/target/release/build/al-semantic/82185248c7a6811f/out/al-lsp"
+        )));
+        // An `out` folder that is not three levels under `build`.
+        assert!(!is_cargo_test_path(Path::new(
+            "/home/u/out/tool-0123456789abcdef"
+        )));
+    }
+
+    #[test]
+    fn this_test_binary_is_a_cargo_test_binary() {
+        assert!(is_cargo_test_binary(), "{:?}", std::env::current_exe());
     }
 
     #[test]
