@@ -294,8 +294,12 @@ gates its settings again only when a settings file or the trust store changes, s
 record went stale it still held the repository's entry, and the search loaded the changed
 file. The search now refuses it the same way as a file inside the project.
 
-A semantic pass checks the repository and the analyzer search again after 10 s, or at once
-when a settings file or a watched file changes.
+A semantic pass reads the settings files on every pass. It walks the probing paths and runs the
+analyzer search again after 10 s, after a configuration change, and after a watched file event:
+an `.al` file, `app.json`, `.zed/debug.json` or `.vscode/launch.json`. An analyzer DLL or a
+probing folder sends no event. A resolved analyzer is reused only while its file keeps the size
+and modification time it had when it was resolved, so a replaced file goes through the search and
+its hash check again.
 
 The rule holds through a link in the project. A copy found under `.netpackages`, `packages`
 or a probing path relative to or spelled inside the project, and the file a path such as
@@ -441,7 +445,7 @@ al-explorer --tenant <GUID> --purpose "ticket 1234" publish
 ```
 
 **Editor.** Inside Zed there is no command line to type a tenant on, so the launch
-configuration is the declaration. The first connection per session logs the tenant name, GUID
+configuration is the declaration. The first connection to each tenant in a process logs the tenant name, GUID
 and kind. A customer tenant is refused unless the configuration carries `tenantPurpose`. A
 tenant that is not in the registry is refused in the editor too.
 
