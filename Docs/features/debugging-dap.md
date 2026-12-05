@@ -56,7 +56,7 @@ MCP client ── al_debug ─────► debug_dispatch.rs
 explicit error, because **BC's debug hub has no pause-while-running API**. Requests for
 `setFunctionBreakpoints`, `setVariable`, `completions`, `restart`, and `stepBack` also receive
 command-specific failure responses. They are never silently acknowledged. Events emitted: `initialized`,
-`stopped`, `output`, `al/openUri` (browser launch), `terminated`.
+`stopped`, `output`, `al/openUri` (browser launch), `breakpoint` (reason `changed`), `terminated`.
 
 Advertised capabilities include conditional breakpoints, evaluate-for-hovers, terminate, and delayed
 stack-trace loading (`stackTrace`'s `startFrame`/`levels` are honored: the response pages the real
