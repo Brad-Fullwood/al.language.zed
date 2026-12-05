@@ -65,7 +65,7 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | --- | --- | --- | --- |
 | `al_call` | selected at call time | `method` (string, required), `params` (object, default `{}`) | Call any method in the daemon's method catalog through one generic entry point. |
 | `al_debug` | `debug` | `cmd` (required) plus command-specific debug parameters | Drive a persistent BC debug session: start, breakpoint, state, stack, locals/globals/expansion, evaluate, continue, step, history, and stop. |
-| `al_snapshot` | `snapshot` | `action` (required) plus action-specific parameters | Snapshot debugging of a BC environment, see [snapshot-debugging](./snapshot-debugging.md): `start` needs `breakOnNext` and takes optional snappoints, status, finish to save the zip under `.snapshots`, list the sessions, show the stops of a zip. Production needs `allowProduction`. |
+| `al_snapshot` | `snapshot` | `action` (required) plus action-specific parameters | Snapshot debugging of a BC environment, see [snapshot-debugging](./snapshot-debugging.md): `start` needs `breakOnNext` and takes optional snappoints in `snaps`, status, finish to save the zip under `.snapshots`, list the sessions, show the stops of a zip. Production needs `allowProduction`. |
 | `al_build` | `compile` | | Compile the project. Uses Microsoft's `alc` when the AL toolchain is found and the native emitter otherwise. `al.useOfficialCompiler` forces either. Returns success, diagnostics, `.app` path. |
 | `al_downloadsymbols` | `downloadSymbols` | `source` (`nuget` or `server`, default `nuget`), `config` (launch configuration for `server`) | Download dependency symbol packages into `.alpackages`. |
 | `al_symbolsearch` | `search` | `query` (string), `limit` (number, default 50 through MCP), `summary` (default true: name, kind, id and package only, false adds every member) | Fuzzy-search symbols across workspace and packages. |
@@ -103,7 +103,8 @@ own.
 
 Named tools publish result-specific output schemas. Successful and failed calls can also include
 structured agent diagnostics with stable codes, reasons, and recovery actions for missing package
-symbols, missing live-BC configuration, unavailable semantic-bridge enrichment, and package
+symbols, missing live-BC configuration, a launch configuration that does not parse, unavailable
+semantic-bridge enrichment, and package
 navigation where the original AL source was not shipped. `al_call` has a generic result schema
 because it forwards every method in the daemon catalog, each with its own result shape.
 

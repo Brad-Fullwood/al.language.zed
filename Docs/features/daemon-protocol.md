@@ -32,7 +32,8 @@ path uses LSP handlers directly and does not go through the daemon. See
   When a request deadline expires the client remembers that id and drains the daemon's late answer
   before reading the next response, so one slow request does not skew the connection.
 - **Build identity (`identity.rs`, `handshake`):** a daemon outlives the command that started it, so
-  `connect` asks a daemon it did not start which build it came from and compares that with its own.
+  `connect` asks every daemon it reaches, one it just started included, which build it came from
+  and compares that with its own.
   A mismatch, or a daemon too old to answer `handshake`, is asked to shut down. The client waits for
   the endpoint to stop accepting, starts the `al-lsp` beside its own executable, and retries
   once. `AL_ALLOW_MISMATCHED_DAEMON` keeps the running daemon instead.
@@ -99,8 +100,8 @@ path uses LSP handlers directly and does not go through the daemon. See
   file URI) is skipped the same way. Daemon and MCP startup continue, and a skipped file is read
   again on the next request. A file that changes while it is read keeps its previous indexed text
   and is read again on the next request.
-- **Changes on disk:** before each request the daemon reads what changed in the project since
-  the last one. A metadata walk reads each `.al` file that is new or whose size or mtime moved,
+- **Changes on disk:** before each request other than `handshake`, `ping` and `shutdown` the
+  daemon reads what changed in the project since the last one. A metadata walk reads each `.al` file that is new or whose size or mtime moved,
   and drops deleted ones. `app.json`, `.zed/debug.json` and `.vscode/launch.json` are hashed by
   content and read into the project again when the hash changed, so an edit to `application` or a
   dependency reaches the next `deps` or `download-symbols`. A manifest that no longer parses
@@ -116,8 +117,8 @@ path uses LSP handlers directly and does not go through the daemon. See
 - **Requests on one connection:** the daemon runs each request on a connection as its own task, up
   to 8 at once, and writes each response when its request finishes, so a `ping` sent behind a long
   `tests.run` on the same connection is answered first. A client matches responses to requests by
-  `id`. While 8 requests are running, the daemon reads nothing more from that connection until one
-  finishes. The shipped client (`DaemonClient`) sends one request and waits for its response, so a
+  `id`. While 8 requests are running, the daemon reads one more request from that connection and
+  holds it until one finishes, and reads nothing after it. The shipped client (`DaemonClient`) sends one request and waits for its response, so a
   caller that wants two requests running at once through it opens a second connection. Up to 64
   connections are served at once. There is no per-request cancellation, so a request already
   dispatched runs to completion even if its client gives up waiting.
@@ -150,8 +151,9 @@ focused submodules:
   expand/eval, continue/step, history, stop), used by both CLI and MCP `al_debug`.
 
 The complete method list is in the [daemon method reference](../reference/daemon-methods.md).
-Limits: duplicate-detection `minTokens`/`minSimilarity` are clamped, graph export is capped at 50k
-nodes+edges, and trace depth is bounded. JSON-RPC `null` results are serialized explicitly.
+Limits: a duplicate-detection `minTokens` or `minSimilarity` out of range is refused with an
+invalid parameter error, a graph export over 50,000 nodes and edges answers an error that says how
+to narrow it, and trace depth is bounded. JSON-RPC `null` results are serialized explicitly.
 Workspace-scale walks (`deadCode`, `trace`, `traceChain`, `entrypoints`, `graphExport`,
 `insightStats`, `impact`, `tableImpact`, `suggestEvent`, `eventMap`, `references`, `rename`,
 `duplicates`, `audit.dataClassification`, `permissions.audit`) run on the blocking pool so
