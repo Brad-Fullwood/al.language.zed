@@ -398,9 +398,10 @@ where
                     .await?;
 
                     if !open_browser(&web_url) {
-                        tracing::warn!(url = %web_url,
-                                    "DAP launch: could not auto-open browser for AAD \
-                                     device-code; user must navigate manually");
+                        tracing::warn!(
+                            url = %web_url,
+                            "DAP launch: could not open the web client for the debug session, open the URL by hand"
+                        );
                     }
                 }
             }
