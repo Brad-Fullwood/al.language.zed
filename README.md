@@ -23,7 +23,7 @@ This project reimplements a large part of that tooling in Rust:
 - Symbol discovery reads an in-memory index instead of scanning packages on each request.
 - Native `.app` compilation is implemented in Rust: source is syntax/project/declaration/binding verified, packaged into NAVX/ZIP `.app` artifacts, reopened for integrity checks, and atomically handed off only after all blocking checks pass.
 - Business Central-specific workflows such as impact analysis, event tracing, subscriber lookup, dead-code detection, SQL anti-pattern detection, audit checks, and upgrade reports are exposed through the CLI, daemon JSON-RPC, and MCP tools.
-- Batch test execution includes native interpreter paths for pure-logic codeunits and the supported workspace-record subset, with conservative routing to `liveBc` for base-app/package records, unsupported record behavior, mixed/unknown codeunits, and platform-dependent behavior. `liveBc` tests are reported as skipped until a client for BC's TestRunnerHub exists (finding testing-01-live-bc-dev-tests-endpoint-invented.md).
+- Batch test execution includes native interpreter paths for pure-logic codeunits and the supported workspace-record subset, with conservative routing to `liveBc` for base-app/package records, unsupported record behavior, mixed/unknown codeunits, and platform-dependent behavior. `liveBc` tests are reported as skipped until a client for BC's TestRunnerHub exists.
 - Zed talks to the same engine through LSP, DAP, and the `al-tools` MCP context server. The language package also ships an AL task list and inline test runnables that drive `al-explorer`, and repository contributors have extra CLI tasks in `.zed/tasks.json`.
 
 The goal is full native implementation where that is realistic, with Microsoft compatibility and fallback where exact compiler or runtime behavior still belongs to Microsoft.
@@ -142,7 +142,7 @@ Current MCP tools:
 - `al_suggestevent` - suggest integration event publishers to subscribe to, by tracing the call/event graph from a procedure, table, or event.
 - `al_testclassify` - classify every discovered AL test by where it runs (local interpreter or live BC), with the reasons behind each decision.
 - `al_testcoverage` - report conservative qualified/transitive static coverage across the workspace. Ambiguous overload targets are returned in `unresolvedCalls` and are not credited. No live BC required.
-- `al_testsnapshot` - capture breakpoint-sampled variables while one exact test method runs on live BC.
+- `al_testsnapshot` - meant to capture breakpoint-sampled variables while one exact test method runs on live BC. It needs the TestRunnerHub client and returns a "not implemented" error.
 - `al_testsnapshotreplay` - meant to re-run the test recorded by a baseline snapshot on live BC and return field-level divergences. It needs the TestRunnerHub client and returns a "not implemented" error.
 - `al_depgraph` - build a GUID-keyed graph from the current `app.json` and loaded `.app` manifests, including implicit/transitive dependencies, missing packages, and real minimum-version conflicts, as JSON or Graphviz `dot`.
 - `al_freeids` - pick the next free object ID, table field number or enum value ordinal inside the `app.json` idRanges, counting every object in the workspace and every dependency package object in the same range. A table extension's fields are checked against the base table and the other extensions of it.
@@ -175,6 +175,8 @@ The plugin drives `al-lsp` and `al-explorer` and does not ship them.
 repository, `PATH`, then `$CLAUDE_PLUGIN_DATA/bin`. The two binaries have to
 sit in the same directory, because `al-explorer` starts the daemon by looking
 next to itself first.
+
+The skill recipes use `jq` to filter results, and every recipe also works without it by dropping the `| jq ...` part.
 
 If none of those has both binaries, the `SessionStart` hook
 (`plugin/scripts/al-session-context.sh`) runs `plugin/scripts/al-fetch-release.sh`
@@ -402,7 +404,7 @@ The CLI command surface includes:
 - Tests: `tests`, `test-run`, `test-run-all`, `test-coverage`, `test-mutate`, `test-affected`, `test-classify`, `test-snapshot`, `test-results`.
 - Translation: `xlf`.
 
-Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot capture|validate|replay|diff`, and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
+Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot validate|diff` (`capture` and `replay` are not available yet), and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
 
 ### Daemon Protocol
 
@@ -707,4 +709,4 @@ cover.
 
 ## License
 
-MIT.
+MIT, see [LICENSE](LICENSE).

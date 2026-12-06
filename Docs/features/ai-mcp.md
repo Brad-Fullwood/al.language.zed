@@ -28,7 +28,7 @@ and let it index the project while Zed still had the project in Restricted Mode.
 ### Concurrency and cancellation
 
 `tools/call` is dispatched as its own task, so lifecycle traffic, `ping` above all, is still
-answered while a long call (a live-BC `al_testsnapshot`, a full `al_build`) runs, and a client can
+answered while a long call (a full `al_build`, a workspace wide `al_runtests`) runs, and a client can
 tell a busy server from a dead one. Responses are written under a single stdout lock and may
 therefore arrive out of request order, which JSON-RPC allows.
 At most 8 `tools/call` requests run at once. Later calls wait for a free slot,
@@ -70,8 +70,8 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | `al_suggestevent` | `suggestEvent` | `query` (structured source/filter object) | Suggest integration events along an object, table, procedure, or event path. |
 | `al_testclassify` | `tests.classify` | | Explain where every test runs and why. |
 | `al_testcoverage` | `tests.coverage` | | Report qualified/transitive static call-graph coverage, including explicit unresolved overload targets. |
-| `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints` (`file`, `line`, optional `condition`), `outputPath`. Optional `config`, `timeoutMs` | Capture explicit breakpoint samples while one exact test method runs on live BC. Returns "not implemented" until the TestRunnerHub client exists. |
-| `al_testsnapshotreplay` | `tests.snapshot_replay` | `snapshotPath`, `bcVersion`. Optional `config`, `timeoutMs` | Re-run a baseline snapshot's exact test method on live BC and return divergences. Returns "not implemented" until the TestRunnerHub client exists. |
+| `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints` (`file`, `line`, optional `condition`), `outputPath`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: capture explicit breakpoint samples while one exact test method runs on live BC. |
+| `al_testsnapshotreplay` | `tests.snapshot_replay` | `snapshotPath`, `bcVersion`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: re-run a baseline snapshot's exact test method on live BC and return divergences. |
 | `al_depgraph` | `deps.graph` | `format` (`json` or `dot`) | Return the GUID-keyed current-manifest/package dependency graph. |
 | `al_freeids` | `freeIds` | `kind` (object-kind keyword, omit for a per-kind summary), `object` (table/tableextension/enum/enumextension, wins over `kind`), `count` (1 to 100, default 1), `includeUsed` (default false) | Pick the next free object ID, table field number or enum value ordinal inside the `app.json` idRanges. |
 

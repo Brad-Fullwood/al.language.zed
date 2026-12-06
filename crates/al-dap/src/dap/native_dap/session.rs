@@ -480,7 +480,10 @@ where
             let msg: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!("Bad JSON from client: {e}");
+                    tracing::warn!(
+                        "Bad JSON from client: {}",
+                        crate::dap::json_error_position(&e)
+                    );
                     continue;
                 }
             };
@@ -516,7 +519,10 @@ where
         };
         match tokio::time::timeout(EXIT_STOP_TIMEOUT, session.stop_debugging()).await {
             Ok(Ok(())) => info!("Debug session stopped at adapter exit"),
-            Ok(Err(error)) => debug!(%error, "StopDebugging at adapter exit failed"),
+            Ok(Err(error)) => debug!(
+                error = %error.log_text(),
+                "StopDebugging at adapter exit failed"
+            ),
             Err(_) => debug!("StopDebugging at adapter exit did not answer in time"),
         }
     }
@@ -540,7 +546,7 @@ where
         match tokio::time::timeout(EXIT_STOP_TIMEOUT, old.stop_debugging()).await {
             Ok(Ok(())) => None,
             Ok(Err(error)) => {
-                debug!(%error, "StopDebugging of the replaced session failed");
+                debug!(error = %error.log_text(), "StopDebugging of the replaced session failed");
                 Some(
                     "The previous debug session did not stop. Business Central can still hold it and its breakpoints.\r\n"
                         .to_string(),
@@ -566,7 +572,7 @@ const EXIT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// fails, so a refused stop is only logged.
 async fn stop_unused_session(session: &BcDebugSession) {
     if let Err(error) = session.stop_debugging().await {
-        debug!(%error, "stopping the unused debug session failed");
+        debug!(error = %error.log_text(), "stopping the unused debug session failed");
     }
 }
 

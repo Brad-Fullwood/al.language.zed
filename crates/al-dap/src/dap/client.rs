@@ -85,7 +85,10 @@ impl DapClient {
                                 tracing::debug!(command = %req.command, "Ignoring reverse request from adapter");
                             }
                             Err(e) => {
-                                tracing::warn!(error = %e, "Failed to parse DAP message");
+                                tracing::warn!(
+                                    error = %crate::dap::json_error_position(&e),
+                                    "Failed to parse DAP message"
+                                );
                             }
                         }
                     }

@@ -163,7 +163,7 @@ where
             if let Err(e) = session.remove_breakpoint(id).await {
                 tracing::warn!(
                     breakpoint_id = id,
-                    error = %e,
+                    error = %e.log_text(),
                     "DAP setBreakpoints: removing prior breakpoint failed; \
                      keeping its id tracked for this file"
                 );
@@ -214,7 +214,9 @@ where
                         None => {
                             tracing::warn!(
                                 line = line,
-                                ?result,
+                                keys = ?result
+                                    .as_object()
+                                    .map(|map| map.keys().cloned().collect::<Vec<_>>()),
                                 "DAP setBreakpoints: BC accepted the breakpoint \
                                          but returned no usable id; not tracking it"
                             );

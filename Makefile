@@ -12,7 +12,7 @@
 #   make record-methods: regenerate the Microsoft-derived Record method catalog
 #   make check-record-methods: prove the catalog matches the pinned Microsoft DLL
 #   make repro-artifacts: regenerate generated artifacts; fail on any diff (CI drift guard)
-#   make live-bc-contracts: strict tenant-backed publish/DAP/snapshot/profiling/symbols profile (live test run is SKIP)
+#   make live-bc-contracts: strict tenant-backed publish/snapshot/profiling/symbols profile (DAP and live test run are SKIP)
 #   make release-dryrun : release-readiness gate, never publishes (regenerates languages/al in the checkout)
 #   make plugin-validate: check the Claude Code plugin under plugin/
 #   make clean    : clean all build artifacts
@@ -119,6 +119,11 @@ install-lsp:
 # install. The check runs before al-explorer is replaced. On machines with
 # Microsoft's AL dotnet tool, `al` is Microsoft's altool wrapper and is left
 # alone. Use `al-explorer` in scripts.
+#
+# The install replaces the `bridge` folder beside each al-lsp. An existing
+# `bridge` is replaced only when it is a folder that holds AlBridge.dll (an
+# earlier install) or an empty folder. Any other `bridge` (a folder with other
+# content, a file, a link) stops the install before anything is copied.
 install-files:
 	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
 	@set -e; \
@@ -133,6 +138,18 @@ install-files:
 	 fi; \
 	 [ -x "$$lsp" ] || { echo "ERROR: $$lsp missing, run 'make install-build' first."; exit 1; }; \
 	 [ -x "$$explorer" ] || { echo "ERROR: $$explorer missing, run 'make install-build' first."; exit 1; }; \
+	 for dest in "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; do \
+	   b="$$dest/bridge"; foreign=0; \
+	   if [ -L "$$b" ]; then foreign=1; \
+	   elif [ -d "$$b" ]; then \
+	     if [ ! -f "$$b/AlBridge.dll" ] && [ -n "$$(ls -A "$$b")" ]; then foreign=1; fi; \
+	   elif [ -e "$$b" ]; then foreign=1; \
+	   fi; \
+	   if [ "$$foreign" = 1 ]; then \
+	     echo "ERROR: $$b exists and is not the bridge folder of an earlier 'make install' (a folder that holds AlBridge.dll). The install would replace it, so it stops here. Move $$b away and run the install again, or choose another folder with 'make install INSTALL_DIR=<folder>'. Nothing was installed."; \
+	     exit 1; \
+	   fi; \
+	 done; \
 	 mkdir -p "$(INSTALL_DIR)" "$(ZED_WORK_DIR)/dev"; \
 	 a="$(INSTALL_DIR)/al"; claim_alias=0; \
 	 if [ -L "$$a" ]; then \

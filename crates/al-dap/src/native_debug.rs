@@ -187,7 +187,7 @@ impl NativeDebugSession {
         let mut failed = Vec::new();
         for bp_id in &old_ids {
             if let Err(e) = self.session.remove_breakpoint(*bp_id).await {
-                warn!(bp_id, error = %e, "Failed to remove old breakpoint");
+                warn!(bp_id, error = %e.log_text(), "Failed to remove old breakpoint");
                 failed.push(*bp_id);
             }
         }
@@ -240,7 +240,7 @@ impl NativeDebugSession {
                             line, "BC armed the breakpoint for a different object; removing it"
                         );
                         if let Err(e) = self.session.remove_breakpoint(bp_id).await {
-                            warn!(bp_id, error = %e, "Failed to remove mis-targeted breakpoint");
+                            warn!(bp_id, error = %e.log_text(), "Failed to remove mis-targeted breakpoint");
                         }
                     }
                     let message = if !verified {
@@ -260,7 +260,7 @@ impl NativeDebugSession {
                     ));
                 }
                 Err(e) => {
-                    warn!(line, error = %e, "Failed to add breakpoint");
+                    warn!(line, error = %e.log_text(), "Failed to add breakpoint");
                     // The server error text is the reason the CLI shows (journey-08).
                     results.push(make_bp_info(
                         file,
@@ -385,7 +385,7 @@ impl NativeDebugSession {
                     if info.verified {
                         info!(file = %info.file, line = info.line, id = info.id, "queued breakpoint armed");
                     } else {
-                        warn!(file = %info.file, line = info.line, message = ?info.message, "queued breakpoint not armed");
+                        warn!(file = %info.file, line = info.line, "queued breakpoint not armed");
                     }
                 }
             }
@@ -395,7 +395,7 @@ impl NativeDebugSession {
                     info!("Native debug session configured after client attach");
                 }
                 Err(error) => {
-                    warn!(%error, "configurationDone rejected; breakpoints stay inert");
+                    warn!(error = %error.log_text(), "configurationDone rejected; breakpoints stay inert");
                     self.configure_error = Some(error.to_string());
                 }
             }
@@ -417,7 +417,7 @@ impl NativeDebugSession {
     /// daemon calls this on a timer instead of waiting for the next command.
     pub async fn bind_pending(&mut self) -> bool {
         if let Err(error) = self.drain_events().await {
-            tracing::debug!(%error, "debug session bind failed");
+            tracing::debug!(error = %error.log_text(), "debug session bind failed");
         }
         self.configured || self.configure_error.is_some()
     }
@@ -600,7 +600,7 @@ impl NativeDebugSession {
     /// caller instead of being logged and discarded.
     pub async fn stop(&mut self) -> Result<()> {
         self.session.stop_debugging().await.inspect_err(|error| {
-            warn!(%error, "stop_debugging failed during shutdown");
+            warn!(error = %error.log_text(), "stop_debugging failed during shutdown");
         })?;
         info!("Native debug session stopped");
         Ok(())

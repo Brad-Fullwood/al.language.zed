@@ -53,36 +53,21 @@ mod transport;
 
 use transport::*;
 
-/// Value-free text for a log line about a frame that did not parse. A frame
-/// that parses as an object with a `type` field logs that type and its byte
-/// length, so arguments and targets stay out of the log. Any other frame keeps
-/// its first 200 characters. The result is capped at 500 characters.
+/// A log text for a frame that did not parse as a SignalR message, with no
+/// text of the frame: `type=<n> length=<bytes>` when the frame is a JSON
+/// object whose `type` is a number, else `length=<bytes>`. The parse error
+/// position is logged beside it by [`parse_error_position`].
 fn frame_excerpt(part: &str) -> String {
-    const EXCERPT_CHARS: usize = 200;
-    const MAX_CHARS: usize = 500;
-    let text = match serde_json::from_str::<serde_json::Value>(part) {
-        Ok(serde_json::Value::Object(map)) if map.contains_key("type") => {
-            format!("type={} length={}", map["type"], part.len())
-        }
-        _ if part.chars().count() > EXCERPT_CHARS => {
-            let head: String = part.chars().take(EXCERPT_CHARS).collect();
-            format!("{head}… ({} bytes)", part.len())
-        }
-        _ => part.to_string(),
-    };
-    text.chars().take(MAX_CHARS).collect()
+    let message_type = serde_json::from_str::<serde_json::Value>(part)
+        .ok()
+        .and_then(|value| value.get("type").and_then(serde_json::Value::as_i64));
+    match message_type {
+        Some(message_type) => format!("type={message_type} length={}", part.len()),
+        None => format!("length={}", part.len()),
+    }
 }
 
-/// The kind and position of a parse error. serde's own text can quote a
-/// value of the frame, such as `invalid type: string "..."`.
-fn parse_error_position(error: &serde_json::Error) -> String {
-    format!(
-        "{:?} error at line {} column {}",
-        error.classify(),
-        error.line(),
-        error.column()
-    )
-}
+use crate::dap::json_error_position as parse_error_position;
 
 async fn route_signalr_message(
     msg: SignalRMessage,
@@ -322,9 +307,9 @@ impl BcDebugSession {
         };
         let resp_text: String = within(deadline_at, deadline, "negotiate", read_body).await??;
         debug!(
-            "Negotiate response (HTTP {}): {}",
+            "Negotiate response (HTTP {}): {} bytes",
             status,
-            negotiate_body_excerpt(&resp_text, 500)
+            resp_text.len()
         );
 
         if !is_success {
@@ -413,7 +398,7 @@ impl BcDebugSession {
             within(deadline_at, deadline, "handshake reply", ws_source.next()).await?;
         let initial_frames = if let Some(msg) = first_reply {
             let msg = msg.map_err(|e| DapError::ConnectionFailed(format!("WS read error: {e}")))?;
-            debug!("SignalR handshake response: {:?}", msg);
+            debug!("SignalR handshake response: {} bytes", msg.len());
             if let tokio_tungstenite::tungstenite::Message::Text(text) = &msg {
                 validate_handshake_and_take_frames(text)?
             } else {
@@ -570,7 +555,7 @@ impl BcDebugSession {
         info!("SignalR invoke: {target} (timeout {}s)", timeout.as_secs());
         debug!(
             target = %target,
-            args = %serde_json::to_string(&arguments).unwrap_or_default(),
+            bytes = serde_json::to_string(&arguments).map_or(0, |text| text.len()),
             "SignalR invoke arguments"
         );
         // Compute the deadline BEFORE the lock + send so the budget
@@ -593,10 +578,18 @@ impl BcDebugSession {
                 Ok(Some(msg)) => {
                     if msg.invocation_id.as_deref() == Some(&id) {
                         if let Some(ref err) = msg.error {
-                            error!("SignalR error for {target}: {err}");
+                            error!(
+                                "SignalR error for {target}: {} bytes of text not logged",
+                                err.len()
+                            );
                             return Err(DapError::ServerError(err.clone()));
                         }
-                        debug!("SignalR result for {target}: {:?}", msg.result);
+                        debug!(
+                            "SignalR result for {target}: {} bytes",
+                            msg.result
+                                .as_ref()
+                                .map_or(0, |value| value.to_string().len())
+                        );
                         return Ok(msg.result);
                     }
                     warn!(
@@ -638,7 +631,7 @@ impl BcDebugSession {
                         if args.len() >= 3 {
                             let message = args[2].as_str().unwrap_or("");
                             if !message.is_empty() {
-                                debug!("Break message: {message}");
+                                debug!("Break message: {} bytes", message.len());
                             }
                         }
                     }
@@ -671,7 +664,8 @@ impl BcDebugSession {
                 }
                 "OnFatalDebuggerException" => {
                     let message = fatal_exception_message(&msg.arguments);
-                    error!("Fatal debugger exception: {message}");
+                    // The message reaches the client through `signalr_to_bc_event`.
+                    error!("Fatal debugger exception: {} bytes", message.len());
                 }
                 _ => {
                     debug!("Unhandled server callback: {target}");
@@ -1212,6 +1206,15 @@ mod frame_excerpt_tests {
         let text = super::parse_error_position(&error);
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("line 1"), "{text}");
+    }
+
+    #[test]
+    fn a_short_broken_frame_logs_no_value() {
+        let part =
+            r#"{"type":1,"target":"Break","arguments":[{"value":"GB29NWBK60161331926819\q"}"#;
+        assert!(serde_json::from_str::<serde_json::Value>(part).is_err());
+        let excerpt = frame_excerpt(part);
+        assert_eq!(excerpt, format!("length={}", part.len()));
     }
 
     #[test]

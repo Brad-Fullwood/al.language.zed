@@ -20,9 +20,12 @@ pub(super) fn is_valid_tenant(s: &str) -> bool {
         return true;
     }
     // Domain-shaped: alphanumeric segments separated by dots, optional
-    // hyphens / underscores. No `/`, `?`, `#`, ':', '@', whitespace.
-    let domain_chars = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_';
-    s.chars().all(domain_chars) && s.contains('.')
+    // hyphens / underscores. No `/`, `?`, `#`, ':', '@', whitespace, and no
+    // empty segment, so `.` and `..` cannot become a path step.
+    let domain_chars = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    s.contains('.')
+        && s.split('.')
+            .all(|label| !label.is_empty() && label.chars().all(domain_chars))
 }
 
 /// True iff `s` is a 36-character hyphenated GUID
@@ -124,6 +127,13 @@ mod tenant_tests {
         assert!(is_valid_tenant("contoso.onmicrosoft.com"));
         assert!(is_valid_tenant("my-org.example.com"));
         assert!(is_valid_tenant("a.b.c.d"));
+    }
+
+    #[test]
+    fn rejects_dot_segments() {
+        for tenant in [".", "..", "a..b", ".contoso.com"] {
+            assert!(!is_valid_tenant(tenant), "{tenant}");
+        }
     }
 
     #[test]

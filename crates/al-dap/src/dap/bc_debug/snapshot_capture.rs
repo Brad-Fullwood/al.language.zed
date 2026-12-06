@@ -548,7 +548,14 @@ async fn prepare_output_dir(dir: &Path, project_root: &Path) -> Result<()> {
             ensure_resolves_to(dir, project_root)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tokio::fs::create_dir_all(dir)
+            // Private to the user, as the zips are. A folder the user made
+            // keeps the mode they gave it.
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder
+                .create(dir)
                 .await
                 .map_err(|error| internal(format!("cannot create {}: {error}", dir.display())))?;
             ensure_resolves_to(dir, project_root)?;
@@ -651,14 +658,7 @@ fn create_staging_file(store: &SessionStore, context: &str) -> Result<(PathBuf, 
             store.dir().display()
         ))
     };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(store.dir()).map_err(|e| fail(&e))?;
+    store.ensure_dir().map_err(|e| fail(&e))?;
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_file() => {
             std::fs::remove_file(&path).map_err(|e| fail(&e))?
@@ -1092,6 +1092,18 @@ mod tests {
         std::fs::create_dir(&existing).unwrap();
         prepare_output_dir(&existing, &root).await.unwrap();
         assert!(!existing.join(".gitignore").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_output_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let dir = resolve_output_dir(&root, None).unwrap();
+        prepare_output_dir(&dir, &root).await.unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode is {mode:o}");
     }
 
     #[cfg(unix)]

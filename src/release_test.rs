@@ -5,8 +5,8 @@
 //! a network or a Zed host.
 
 use crate::{
-    check_bridge_files, checksums_asset, commit_release_dir, expected_sha256, is_safe_version,
-    release_tag,
+    check_bridge_files, check_stage_files, checksums_asset, commit_release_dir, expected_sha256,
+    is_safe_version, read_stage_digests, release_tag,
 };
 use std::{fs, path::Path};
 use zed_extension_api as zed;
@@ -131,6 +131,129 @@ fn a_listing_without_bridge_entries_is_refused() {
     let error = check_bridge_files(&listing, "al-linux-x86_64.tar.gz", &files)
         .expect_err("a listing without bridge entries must be refused");
     assert!(error.contains("al-linux-x86_64.tar.gz/bridge/"), "{error}");
+}
+
+fn stage_listing() -> String {
+    let archive = "al-linux-x86_64.tar.gz";
+    format!(
+        "{}  {archive}/LICENSE\n{}  {archive}/al-explorer\n{}  {archive}/al-lsp\n{}  {archive}/bridge/AlBridge.dll\n",
+        digest(b"license"),
+        digest(b"explorer"),
+        digest(b"server"),
+        digest(b"bridge"),
+    )
+}
+
+fn stage_files() -> Vec<(String, String)> {
+    vec![
+        ("LICENSE".to_string(), digest(b"license")),
+        ("al-explorer".to_string(), digest(b"explorer")),
+        ("al-lsp".to_string(), digest(b"server")),
+        ("bridge/AlBridge.dll".to_string(), digest(b"bridge")),
+    ]
+}
+
+#[test]
+fn the_published_archive_passes_the_whole_stage_check() {
+    assert_eq!(
+        check_stage_files(&stage_listing(), "al-linux-x86_64.tar.gz", &stage_files()),
+        Ok(())
+    );
+}
+
+/// The release notes say every file of the download is checked, so a root file
+/// that is not a program counts as well.
+#[test]
+fn a_missing_license_is_refused() {
+    let mut files = stage_files();
+    files.retain(|(name, _)| name != "LICENSE");
+    let error = check_stage_files(&stage_listing(), "al-linux-x86_64.tar.gz", &files)
+        .expect_err("a listed file that was not extracted must be refused");
+    assert!(error.contains("LICENSE"), "{error}");
+    assert!(error.contains("not extracted"), "{error}");
+}
+
+#[test]
+fn a_changed_license_is_refused() {
+    let mut files = stage_files();
+    files[0].1 = digest(b"other terms");
+    let error = check_stage_files(&stage_listing(), "al-linux-x86_64.tar.gz", &files)
+        .expect_err("a changed root file must be refused");
+    assert!(error.contains("Checksum mismatch for LICENSE"), "{error}");
+}
+
+#[test]
+fn a_root_file_the_listing_does_not_name_is_refused() {
+    let mut files = stage_files();
+    files.push(("extra-tool".to_string(), digest(b"added")));
+    let error = check_stage_files(&stage_listing(), "al-linux-x86_64.tar.gz", &files)
+        .expect_err("an unlisted root file must be refused");
+    assert!(
+        error.contains("al-linux-x86_64.tar.gz/extra-tool"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_changed_program_is_refused_by_the_whole_stage_check() {
+    let mut files = stage_files();
+    files[2].1 = digest(b"substituted");
+    let error = check_stage_files(&stage_listing(), "al-linux-x86_64.tar.gz", &files)
+        .expect_err("a changed al-lsp must be refused");
+    assert!(error.contains("Checksum mismatch for al-lsp"), "{error}");
+}
+
+#[test]
+fn a_stage_listing_without_bridge_entries_is_refused() {
+    let listing = format!("{}  al-linux-x86_64.tar.gz/al-lsp\n", digest(b"server"));
+    let files = vec![("al-lsp".to_string(), digest(b"server"))];
+    let error = check_stage_files(&listing, "al-linux-x86_64.tar.gz", &files)
+        .expect_err("a listing without bridge entries must be refused");
+    assert!(error.contains("al-linux-x86_64.tar.gz/bridge/"), "{error}");
+}
+
+/// The walk gives paths relative to the archive root with their digests, and
+/// leaves out the downloaded listing itself.
+#[test]
+fn the_stage_walk_hashes_every_file_and_skips_the_listing() {
+    let root = scratch_dir("stage-walk");
+    fs::create_dir_all(format!("{root}/bridge")).expect("the bridge directory is created");
+    fs::write(format!("{root}/al-lsp"), b"server").expect("al-lsp is written");
+    fs::write(format!("{root}/LICENSE"), b"license").expect("LICENSE is written");
+    fs::write(format!("{root}/bridge/AlBridge.dll"), b"bridge").expect("the bridge is written");
+    fs::write(format!("{root}/binary-checksums.txt"), b"listing").expect("the listing is written");
+    // Larger than one read block, so the block loop is exercised.
+    let large = vec![7u8; 200_000];
+    fs::write(format!("{root}/al-explorer"), &large).expect("al-explorer is written");
+
+    let mut files = read_stage_digests(&root).expect("the stage is read");
+    files.sort();
+
+    assert_eq!(
+        files,
+        vec![
+            ("LICENSE".to_string(), digest(b"license")),
+            ("al-explorer".to_string(), digest(&large)),
+            ("al-lsp".to_string(), digest(b"server")),
+            ("bridge/AlBridge.dll".to_string(), digest(b"bridge")),
+        ]
+    );
+    fs::remove_dir_all(&root).expect("the scratch directory is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_stage_walk_refuses_a_link() {
+    let root = scratch_dir("stage-link");
+    fs::create_dir_all(&root).expect("the stage is created");
+    fs::write(format!("{root}/al-lsp"), b"server").expect("al-lsp is written");
+    std::os::unix::fs::symlink("/etc/hostname", format!("{root}/notes"))
+        .expect("the link is created");
+
+    let error = read_stage_digests(&root).expect_err("a link in the stage must be refused");
+
+    assert!(error.contains("is a link"), "{error}");
+    fs::remove_dir_all(&root).expect("the scratch directory is removed");
 }
 
 #[test]

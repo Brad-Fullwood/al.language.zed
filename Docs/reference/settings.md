@@ -46,14 +46,14 @@ and `insertSpaces`. `al-explorer format` reads `.alformat.json` in the project r
 takes the same four keys plus `tabSize`, `insertSpaces` and `keywordCasing` (`preserve`, `lower`, `upper`).
 `keywordCasing` folds keyword tokens chosen by syntax tree node, so identifiers and type names such as
 `Code`, `Date`, `Text` and `Record` stay as written, while `field`, `fields`, `begin` and `procedure` are
-folded (audit finding `formatting-04-keyword-casing-rewrites-identifiers.md`). The editor has no
+folded. The editor has no
 setting for it.
 
 | Setting | Type | Default | Status |
 | --- | --- | --- | --- |
 | `al.formatting.blankLinesBetweenProcedures` | `preserve`\|`one`\|`two` | `preserve` | ✅ |
-| `al.formatting.maxLineLength` | integer | `0` (no wrapping) | ✅ wraps long single-line object properties such as `Permissions` at top-level commas only, not code, signatures or expressions (audit finding `formatting-02-max-line-length-properties-only.md`) |
-| `al.formatting.braceStyle` | `sameLine`\|`nextLine` | `nextLine` | ✅ `nextLine` moves a `{` that ends a header line onto its own line, `sameLine` merges it up. Affects `{` only, never `begin` (audit finding `formatting-01-brace-style-nextline-is-noop.md`) |
+| `al.formatting.maxLineLength` | integer | `0` (no wrapping) | ✅ wraps long single-line object properties such as `Permissions` at top-level commas only, not code, signatures or expressions |
+| `al.formatting.braceStyle` | `sameLine`\|`nextLine` | `nextLine` | ✅ `nextLine` moves a `{` that ends a header line onto its own line, `sameLine` merges it up. Affects `{` only, never `begin` |
 | `al.formatting.sortProperties` | boolean | `false` | ✅ sorts contiguous object-level property runs |
 
 ## Native lint
@@ -99,7 +99,8 @@ setting for it.
 
 For CI, custom templates, and troubleshooting: `AL_TOOL_PATH`, `AL_DOTNET_PATH`,
 `AL_TEMPLATES_DIR`, `AL_COMPILE_TIMEOUT_SECS`, `AL_LOG_FILE_LEVEL`, `AL_LSP_ALLOW_HTTP_FEED`,
-`AL_EDITOR_SERVICES_PATH`, `AL_BRIDGE_DIR`, `AL_ERROR_CODES_LIVE`, `AL_DAP_CAPTURE`,
+`AL_EDITOR_SERVICES_PATH`, `AL_BRIDGE_DIR`, `AL_ERROR_CODES_LIVE`, `AL_DAP_CAPTURE` (a file that receives
+every debug adapter message, variable values included, created readable by the owner only),
 `AL_OAUTH_DISABLE_KEYRING`, `AL_LSP_CACHE_DIR` (the al-lsp cache directory, default `<user cache dir>/al-lsp`), and `AL_EXPLORER_PATH` (the `al-explorer` that
 `experimental/runnables` answers name, by default the one beside `al-lsp`).
 

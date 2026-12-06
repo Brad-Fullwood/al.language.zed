@@ -52,7 +52,7 @@ live in [ROADMAP.md](../ROADMAP.md).
   triggers and procedures, and workspace event subscribers. Transactions,
   permissions, locking, `RecordRef`/`FieldRef`, package-only table schemas, manual
   event subscriptions, UI, HTTP, reports, sessions, and other platform behavior
-  route to `liveBc`, where they are reported as skipped. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet (see testing-01-live-bc-dev-tests-endpoint-invented.md).
+  route to `liveBc`, where they are reported as skipped. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet.
 - Routing remains conservative, but production classification now walks resolved syntax bodies
   across the transitive call/event graph and includes lifecycle, configured handlers, and
   codeunit-shared state. The enforced runtime capability boundary still prevents a missed record
@@ -90,6 +90,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   States) does: `Format` gives a Date as `MM/DD/YY` and a Time as ` 1:30:01 PM`, and `Evaluate`
   reads those forms. A test that asserts on such text for another language passes on a server
   in that language and fails in the native run.
+- A call to a workspace procedure in the local runtime uses the cached parse of the file, then finds
+  the procedure node and collects its parameters and return type again on every call
+  (`crates/al-runtime/src/interpreter/dispatch/workspace_procedure.rs`). A test that calls one
+  procedure many thousands of times pays for that repeated walk.
 
 ## Debugging and Business Central
 
@@ -99,21 +103,24 @@ live in [ROADMAP.md](../ROADMAP.md).
   family. Deployment against a specific BC service tier is a live-environment
   integration profile. `make live-bc-contracts` is that strict profile:
   absent tenant/environment/version/token inputs report `UNAVAILABLE` with exit
-  2, while the repository fixture must pass publish and the live DAP control
-  loop (attach, breakpoint verification, stack, evaluation, step, continue and
-  disconnect). The `liveBc`-routed test and snapshot
-  capture/replay steps wait for the TestRunnerHub client. A complete caller-supplied project contract remains available
-  for app-specific validation.
+  2, while the repository fixture must pass publish, snapshot debugging,
+  profiling and the symbol download. The live DAP control loop (attach,
+  breakpoint verification, stack, evaluation, step, continue and disconnect) is
+  reported SKIP in the default profile: its breakpoint is reached by starting a
+  test, which needs the TestRunnerHub client. `AL_LIVE_BC_TRY_DAP=1` runs that
+  step. The `liveBc`-routed test run is SKIP for the same reason. The profile
+  ends with a count of the steps passed, skipped and failed, and a skipped step
+  is no evidence that the step works. A complete caller-supplied project
+  contract remains available for app-specific validation.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
   measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
   107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,
   `CalcFormula` text, method parameter `Temporary`, XLIFF units and entry names for folders with
   spaces are dropped or wrong. The `TargetObject` app id of extensions and manifest `Features` were
-  fixed after that measurement (emitter-02).
+  fixed after that measurement.
   Builds use `alc` by default when the toolchain is found, so this applies to the native fallback and `al.useOfficialCompiler: false`. The native
   verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`, `Continue`
-  and record fields only warn (ALN2202 to ALN2210). Findings `emitter-01-native-verifier-rejects-valid-dms-project` and
-  `emitter-02-native-app-differs-from-alc-on-dms`.
+  and record fields only warn (ALN2202 to ALN2210).
 - Native `.app` output has current `alc` 17 differential coverage for the small
   through XL generated Base Application benchmark projects plus an env-gated fixture for
   base-page modification/customization bindings, a report layout, and an app
