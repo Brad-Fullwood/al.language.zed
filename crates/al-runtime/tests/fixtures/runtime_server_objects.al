@@ -219,6 +219,13 @@ codeunit 50177 "Chk Try Helper"
     var
         Log: Text;
 
+    procedure ExitEarly(X: Integer): Integer
+    begin
+        if X < 0 then
+            exit(0);
+        exit(X * 2);
+    end;
+
     [TryFunction]
     procedure TryVar(var X: Integer)
     var

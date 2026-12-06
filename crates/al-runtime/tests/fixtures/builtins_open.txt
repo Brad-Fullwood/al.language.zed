@@ -10,11 +10,9 @@ no-server-row	global.confirm	needs a client session to answer a dialog, and the 
 no-server-row	global.strmenu	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.hyperlink	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.indexof	no case in the first slice
-no-server-row	global.currentdatetime	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.time	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
 no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
-no-server-row	global.createguid	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	record.init	record methods are left for a later slice
@@ -53,8 +51,6 @@ no-server-row	jsonarray.getboolean	no case in the first slice
 no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
 no-server-row	global.error	every row of Error matches in text, and the local error carries no code
-no-server-row	global.today	its only row (evaluate.date.t) differs, and the result changes per day
-no-server-row	global.workdate	its rows (evaluate.date.day, evaluate.date.w) differ, and the result depends on the session work date
 no-server-row	jsontoken.asobject	its only row (json.token.asobject.wrong) matches in text with no local code
 
 # Fixture rows where the local runtime differs from the server.
@@ -299,3 +295,24 @@ no-code	dmy2date.day32	the server code is OutsidePermittedRange
 no-code	dmy2date.month13	the server code is OutsidePermittedRange
 no-code	json.asinteger.texthalf	the server code is Conversion
 no-code	evaluate.date.daymonth	the server code is Evaluate
+
+# Rows of the third server batch that differ or are not run locally.
+gap	rec.init.status	Var::Member on a record field is not resolved (not run locally: the enum member 'RI::Closed', which no workspace object declares)
+differ	rec.findset.order.txt	a Text key sorts in the server collation (lower case before upper case, symbols first), the local store sorts by code point
+gap	rec.setrange.one	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
+gap	rec.setrange.clear	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
+gap	rec.setrange.reversed	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
+gap	rec.setrange.code.case	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	rec.reset	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	rec.copy	Record.GetFilter is not implemented, and Record.Copy is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
+gap	rec.transferfields	Record.TransferFields is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
+gap	rec.mark	Record.Mark is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	rec.fieldno	Record.FieldNo is not implemented (not run locally: unbound identifier: Txt)
+gap	rec.getfilter.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
+gap	rec.getfilter.date	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+gap	rec.getfilters.order	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
+differ	stmt.for.empty	a for loop whose range is empty sets the counter to the start value on the server, the local runtime leaves it unchanged
+differ	op.text.compare.case	the server orders text by its collation ignoring case, so a < B, the local runtime compares code points
+differ	op.decimal.divide	Dec / 3 * 3 gives 18 decimal places on the server and 28 locally
+gap	op.char.int	not run locally: the binary operator `+` on (Text, Integer)
+gap	enum.asinteger.field	Var::Member on a record field is not resolved (not run locally: the enum member 'RI::Light Blue', which no workspace object declares)
