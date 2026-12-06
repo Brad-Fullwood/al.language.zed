@@ -103,11 +103,15 @@ live in [ROADMAP.md](../ROADMAP.md).
   family. Deployment against a specific BC service tier is a live-environment
   integration profile. `make live-bc-contracts` is that strict profile:
   absent tenant/environment/version/token inputs report `UNAVAILABLE` with exit
-  2, while the repository fixture must pass publish and the live DAP control
-  loop (attach, breakpoint verification, stack, evaluation, step, continue and
-  disconnect). The `liveBc`-routed test and snapshot
-  capture/replay steps wait for the TestRunnerHub client. A complete caller-supplied project contract remains available
-  for app-specific validation.
+  2, while the repository fixture must pass publish, snapshot debugging,
+  profiling and the symbol download. The live DAP control loop (attach,
+  breakpoint verification, stack, evaluation, step, continue and disconnect) is
+  reported SKIP in the default profile: its breakpoint is reached by starting a
+  test, which needs the TestRunnerHub client. `AL_LIVE_BC_TRY_DAP=1` runs that
+  step. The `liveBc`-routed test run is SKIP for the same reason. The profile
+  ends with a count of the steps passed, skipped and failed, and a skipped step
+  is no evidence that the step works. A complete caller-supplied project
+  contract remains available for app-specific validation.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
   measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
   107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,

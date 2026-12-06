@@ -784,8 +784,31 @@ test_release_archive() {
     expect_in stderr "holds a link" "archive check: refusal names the link"
 }
 
+# The live contract wrapper counts the rows of the harness summary table, so a
+# run with skipped steps does not read as a pass for them.
+test_live_contract_summary() {
+    local script="${REPO}/scripts/live-bc-contracts.sh" table
+    table="$(printf '%s\n' \
+        "--- step publish ---" \
+        "" \
+        "=== Live BC contract summary ===" \
+        "$(printf '%-20s %-6s %-46s detail' step result 'BC API')" \
+        "$(printf '%-20s %-6s %-46s %s' publish PASS 'POST /dev/apps' 'published')" \
+        "$(printf '%-20s %-6s %-46s %s' 'dap attach' SKIP 'debugger hub, dev/debug breakpoints' 'needs a test run')" \
+        "$(printf '%-20s %-6s %-46s %s' 'live test run' SKIP 'TestRunnerHub (no client)' 'no client')" \
+        "$(printf '%-20s %-6s %-46s %s' 'symbol download' PASS 'GET /dev/packages (server route)' 'ok')" \
+        "test result: ok. 1 passed; 0 failed")"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd bash -c 'printf "%s\n" "$1" | bash "$2" --summarise-steps' _ "${table}" "${script}"
+    expect_exit 0 "live contract summary: the filter runs without live inputs"
+    expect_in stdout "publish              PASS" "live contract summary: the test output passes through"
+    expect_in stdout "Live BC contract steps: 2 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
+    expect_in stdout "no evidence for them: dap attach, live test run." "live contract summary: names the skipped steps"
+}
+
 main() {
     test_plugin_manual_install
+    test_live_contract_summary
     test_release_archive
     test_bash32_portability
     test_grammar_ancestry

@@ -12,7 +12,7 @@
 #   make record-methods: regenerate the Microsoft-derived Record method catalog
 #   make check-record-methods: prove the catalog matches the pinned Microsoft DLL
 #   make repro-artifacts: regenerate generated artifacts; fail on any diff (CI drift guard)
-#   make live-bc-contracts: strict tenant-backed publish/DAP/snapshot/profiling/symbols profile (live test run is SKIP)
+#   make live-bc-contracts: strict tenant-backed publish/snapshot/profiling/symbols profile (DAP and live test run are SKIP)
 #   make release-dryrun : release-readiness gate, never publishes (regenerates languages/al in the checkout)
 #   make plugin-validate: check the Claude Code plugin under plugin/
 #   make clean    : clean all build artifacts

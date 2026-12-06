@@ -17,6 +17,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Passes the output of the contract test through and adds a count of its
+# summary table: steps passed, skipped and failed, and the skipped steps by
+# name. A skipped step was not run, so "no step failed" is not a pass for it.
+# The table has the step name in columns 1 to 20 and the result in 22 to 27.
+summarise_steps() {
+    awk '
+        { print }
+        /^=== Live BC contract summary ===$/ { on = 1; next }
+        on && /^step +result/ { next }
+        on {
+            status = substr($0, 22, 6); gsub(/ /, "", status)
+            name = substr($0, 1, 20); sub(/ +$/, "", name)
+            if (status == "PASS") passed++
+            else if (status == "SKIP") { skipped++; names = names (names == "" ? "" : ", ") name }
+            else if (status == "FAIL") failed++
+            else on = 0
+        }
+        END {
+            printf "\nLive BC contract steps: %d passed, %d skipped, %d failed.\n", passed, skipped, failed
+            if (skipped > 0)
+                printf "Skipped steps were not run, so this run is no evidence for them: %s.\n", names
+        }'
+}
+
+# Reads a contract test output on stdin and prints it with the count. Used by
+# scripts/test-release-scripts.sh.
+if [[ "${1:-}" == "--summarise-steps" ]]; then
+    summarise_steps
+    exit 0
+fi
+
 require_non_blank() {
     local name="$1"
     [[ -n "${!name:-}" ]] || unavailable "$name must be set and non-blank"
@@ -159,8 +190,9 @@ echo "Test:    $AL_LIVE_BC_TEST_CODEUNIT_ID $AL_LIVE_BC_TEST_CODEUNIT_NAME::$AL_
 echo "The bearer token is present and will not be printed."
 
 cargo build -p al-lsp --bin al-lsp -p al-explorer --bin al-explorer
+# With pipefail a failing test run ends the script here, after the count.
 cargo test -p al-test-harness --test live_bc_contract \
     live_bc_publish_dap_test_and_snapshot_contract \
-    -- --ignored --nocapture --test-threads=1
+    -- --ignored --nocapture --test-threads=1 | summarise_steps
 
-echo "Live Business Central contract profile passed."
+echo "Live Business Central contract profile: no step failed. See the count above for the steps that were skipped."
