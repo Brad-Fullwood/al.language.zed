@@ -273,9 +273,6 @@ enum Binding {
     Active,
 }
 
-/// Judge a `Receiver.Method(args)` call against the overloads of the package
-/// object `Receiver` is declared as. `None` when the receiver is not a plain
-/// variable of a known package object that has a method of this name.
 /// The methods of each workspace object, by kind and lowercase name, from
 /// the current facts.
 pub(crate) struct WorkspaceMethods {
@@ -321,6 +318,8 @@ fn workspace_methods(facts: &super::native_facts::Facts) -> WorkspaceMethods {
 /// object: a package object's from the symbol index, a workspace object's
 /// from the current facts. The index's own `workspace` entries change only
 /// on a call graph build, so after an edit they kept a removed `[Obsolete]`.
+/// `None` when the receiver is not a plain variable of a known object that
+/// has a method of this name.
 fn bound_call(
     workspace: &Workspace,
     workspace_methods: &WorkspaceMethods,

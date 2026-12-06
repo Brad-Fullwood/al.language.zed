@@ -15,7 +15,7 @@ symbols, folding, formatting, and analysis all consume. It is transport-agnostic
 | Semantic token extraction | `tokens.rs` | 47 AL-aware token classes, delta-encoded for LSP |
 | AST navigation | `navigation.rs` | node-at-position, object/procedure info, reference collection |
 | Folding | `folding.rs` | foldable regions (blocks, procedures, comments) |
-| Document symbols | `symbols/` | hierarchical outline (objects → members) |
+| Document symbols | `symbols/` | hierarchical outline (objects → members). Sections, controls, data items and executable scopes nest at most 64 levels: a symbol at that depth is listed without its children, so a generated file with thousands of nested blocks does not overflow the thread stack |
 | Completion context | `context.rs` | member/enum/type/default context detection |
 | Type resolution | `type_resolver.rs` | variable/field type inference in scope |
 | Member sort | `sort.rs` | canonical member ordering |
@@ -113,9 +113,10 @@ its own. Inside a body it splits members by line and orders them: the preamble f
 properties and sections such as `fields` and `keys`, which alc rejects after a procedure), then
 `var` blocks in source order, then triggers alphabetically, then procedures alphabetically
 (including local/internal/protected). A doc comment or attribute moves with the member below it.
-Headers, braces and text between objects stay as they are. Returns `None` when the file has syntax
-errors, a brace shares a line with other code, or the result is not a pure reordering of the input
-lines.
+Headers, braces and text between objects stay as they are. Returns `None` when the text is empty,
+the file has syntax errors or no object, an object has no body, a directive or inactive block sits
+directly between the members of a body, a body's braces share a line with other code or with each
+other, two bodies share a line, or the result is not a pure reordering of the input lines.
 
 ### Language data (`language_data.rs`)
 

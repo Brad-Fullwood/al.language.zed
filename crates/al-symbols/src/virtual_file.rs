@@ -414,6 +414,7 @@ pub fn app_has_source(app_path: &Path) -> std::io::Result<bool> {
         ));
     }
     std::io::Seek::rewind(&mut file)?;
+    crate::app_reader::check_archive_directory(&mut file)?;
     let mut archive = zip::ZipArchive::new(file)?;
     if archive.len() > super::app_reader::MAX_ARCHIVE_ENTRIES {
         return Err(std::io::Error::new(
@@ -1131,6 +1132,18 @@ fn parse_name_token(line: &str, bytes: &[u8], mut i: usize) -> Option<(String, u
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn app_has_source_counts_central_headers_before_the_parse() {
+        let mut package = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut package,
+            &crate::app_reader::zip64_app_with_uncounted_headers(),
+        )
+        .unwrap();
+        let error = app_has_source(package.path()).unwrap_err().to_string();
+        assert!(error.contains("too many entries"), "{error}");
+    }
 
     fn write_app_with_raw_source(source: &[u8]) -> tempfile::NamedTempFile {
         let mut zip_bytes = Vec::new();

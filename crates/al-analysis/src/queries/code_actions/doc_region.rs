@@ -8,9 +8,9 @@ pub(super) fn source_action_add_doc_comment(
     workspace: &Workspace,
     uri: &Url,
     text: &str,
+    tree: &tree_sitter::Tree,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
     // Reuse the file-index's cached symbol extraction when the file has
     // already been processed — extract_document_symbols re-walks the tree
     // and is wasted work on every keystroke-triggered code action.
@@ -20,7 +20,7 @@ pub(super) fn source_action_add_doc_comment(
         .and_then(|p| workspace.file_index.get_cached_symbols(p))
         .map(|syms| syms.into_iter().map(Into::into).collect())
         .unwrap_or_else(|| {
-            al_syntax::extract_document_symbols(&tree, text)
+            al_syntax::extract_document_symbols(tree, text)
                 .into_iter()
                 .map(Into::into)
                 .collect()

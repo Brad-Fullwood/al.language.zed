@@ -717,6 +717,8 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
     display_name: &str,
     expected: Option<(&str, &str)>,
 ) -> Result<PathBuf, NuGetError> {
+    let mut reader = reader;
+    crate::app_reader::check_archive_directory(&mut reader)?;
     let mut archive = zip::ZipArchive::new(reader)?;
     const MAX_ARCHIVE_ENTRIES: usize = 200_000;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
@@ -843,6 +845,16 @@ fn nuget_manifest_satisfies(path: &Path, package: &PackageRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nupkg_counts_central_headers_before_the_parse() {
+        let dest = tempfile::tempdir().unwrap();
+        let nupkg = crate::app_reader::zip64_archive_with_uncounted_headers();
+        let error = extract_app_from_nupkg(&nupkg, dest.path(), "Test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too many entries"), "{error}");
+    }
 
     #[test]
     fn loopback_http_base_address_is_accepted() {

@@ -109,6 +109,7 @@ impl AppSourceIndex {
             ));
         }
         file.rewind()?;
+        crate::app_reader::check_archive_directory(&mut file)?;
 
         // zip infers the archive offset from the central directory, so the
         // prefixed NAVX package can be read directly from the file without an
@@ -289,6 +290,8 @@ impl AppSourceIndex {
                 "package changed after its source index was built",
             ));
         }
+        let mut file = file;
+        crate::app_reader::check_archive_directory(&mut file)?;
         let mut archive = ZipArchive::new(file)?;
         let file = match archive.by_name(zip_path) {
             Ok(file) => file,
@@ -353,6 +356,8 @@ impl AppSourceIndex {
             ));
         }
 
+        let mut file = file;
+        crate::app_reader::check_archive_directory(&mut file)?;
         let mut archive = ZipArchive::new(file)?;
         read_indexed_sources(
             &mut archive,
@@ -792,6 +797,34 @@ pub(crate) fn is_ident_char(b: u8) -> bool {
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    /// A package file whose central directory holds more headers than the
+    /// entry limit, with an index that matches its size and time, so each
+    /// read reaches the archive open.
+    fn oversized_directory_index() -> (tempfile::NamedTempFile, AppSourceIndex) {
+        let mut package = tempfile::NamedTempFile::new().unwrap();
+        package
+            .write_all(&crate::app_reader::zip64_app_with_uncounted_headers())
+            .unwrap();
+        let metadata = package.as_file().metadata().unwrap();
+        let mut index = make_index_with(&[], &[]);
+        index.app_path = package.path().to_path_buf();
+        index.file_size = metadata.len();
+        index.modified = metadata.modified().unwrap();
+        (package, index)
+    }
+
+    #[test]
+    fn every_package_read_counts_central_headers_before_the_parse() {
+        let (package, index) = oversized_directory_index();
+        let built = AppSourceIndex::from_app_path(package.path()).map(|_| ());
+        let one = index.extract_source_by_path("a").map(|_| ());
+        let all = index.extract_all_sources().map(|_| ());
+        for (read, result) in [("build", built), ("one", one), ("all", all)] {
+            let error = result.expect_err(read).to_string();
+            assert!(error.contains("too many entries"), "{read}: {error}");
+        }
+    }
 
     fn entry(kind: ObjectKind, id: i32, name: &str) -> SymbolEntry {
         SymbolEntry {

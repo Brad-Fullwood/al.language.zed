@@ -17,7 +17,7 @@ use super::members::{builtin_for, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
     extract_doc_comment, format_builtin_signature, format_method_signature, format_type_detail,
 };
-use super::workspace_objects::resolve_object_path;
+use super::workspace_objects::{resolve_object_path, workspace_extensions_of};
 use super::xml_doc::format_xml_doc;
 use super::ResolvedType;
 
@@ -57,6 +57,29 @@ type ProcDocs = std::sync::Arc<std::collections::HashMap<String, String>>;
 static SYMBOL_PACKAGE_DOCS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<PathBuf, (u64, ProcDocs)>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+/// How many source files `SYMBOL_PACKAGE_DOCS` keeps. A package reload moves
+/// the generation but leaves the paths of older package versions, so without
+/// a cap the map grows for the whole session.
+const MAX_SYMBOL_PACKAGE_DOC_FILES: usize = 1024;
+
+/// Insert into a documentation cache of at most `cap` files. At the cap it
+/// drops the files of other generations first, then every file.
+fn insert_capped_docs(
+    cache: &mut std::collections::HashMap<PathBuf, (u64, ProcDocs)>,
+    path: &Path,
+    generation: u64,
+    docs: ProcDocs,
+    cap: usize,
+) {
+    if !cache.contains_key(path) && cache.len() >= cap {
+        cache.retain(|_, (cached_generation, _)| *cached_generation == generation);
+        if cache.len() >= cap {
+            cache.clear();
+        }
+    }
+    cache.insert(path.to_path_buf(), (generation, docs));
+}
 
 /// The documentation map for one already-extracted symbol-package source file.
 ///
@@ -98,9 +121,12 @@ fn proc_docs_for_file(path: &Path, generation: u64, symbols: &[String]) -> ProcD
     let mut cache = SYMBOL_PACKAGE_DOCS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(
-        path.to_path_buf(),
-        (generation, std::sync::Arc::clone(&docs)),
+    insert_capped_docs(
+        &mut cache,
+        path,
+        generation,
+        std::sync::Arc::clone(&docs),
+        MAX_SYMBOL_PACKAGE_DOC_FILES,
     );
     docs
 }
@@ -272,6 +298,15 @@ pub(crate) fn completion_items_for_receiver(
                     sort_text: None,
                 });
             }
+        }
+
+        for (path, object_range) in workspace_extensions_of(workspace, &receiver.type_name, subtype)
+        {
+            let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) else {
+                continue;
+            };
+            workspace_symbols +=
+                extension_member_items(&file_text, &tree, object_range, &mut items);
         }
     }
 
@@ -477,10 +512,58 @@ pub(crate) fn enum_completion_items(
     Ok(items)
 }
 
+/// The procedures and fields a workspace extension object declares, read from
+/// its source: the object of `tree` that starts at `object_range`. Returns how
+/// many it added.
+fn extension_member_items(
+    content: &str,
+    tree: &tree_sitter::Tree,
+    object_range: tree_sitter::Range,
+    items: &mut Vec<CompletionCandidate>,
+) -> usize {
+    let before = items.len();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let Some(object) = root
+        .children(&mut cursor)
+        .find(|object| object.start_byte() == object_range.start_byte)
+    else {
+        return 0;
+    };
+    for symbol in al_syntax::extract_document_symbols_under(object, content) {
+        for child in symbol.children.into_iter().flatten() {
+            if crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)) {
+                items.push(CompletionCandidate {
+                    label: child.name,
+                    kind: CompletionCandidateKind::Method,
+                    detail: child.detail,
+                    documentation: None,
+                    insert_text: None,
+                    sort_text: None,
+                });
+            }
+        }
+    }
+    let within = object_range.start_byte..object_range.end_byte;
+    items.extend(workspace_field_items_where(content, tree, |node| {
+        within.contains(&node.start_byte())
+    }));
+    items.len() - before
+}
+
 fn workspace_field_items(content: &str, tree: &tree_sitter::Tree) -> Vec<CompletionCandidate> {
+    workspace_field_items_where(content, tree, |_| true)
+}
+
+fn workspace_field_items_where(
+    content: &str,
+    tree: &tree_sitter::Tree,
+    keep: impl Fn(tree_sitter::Node) -> bool,
+) -> Vec<CompletionCandidate> {
     let src = content.as_bytes();
     field_decl_nodes(tree, src)
         .into_iter()
+        .filter(|node| keep(*node))
         .filter_map(|node| {
             let (name_part, ty, _, _) = parse_field_node(node, content)?;
             Some(CompletionCandidate {
@@ -531,6 +614,28 @@ mod tests {
         // A new package generation drops what the old one produced.
         let after_reload = proc_docs_for_file(&path, 8, &[]);
         assert!(after_reload.is_empty());
+    }
+
+    /// At the cap the files of older generations go first, then all files.
+    #[test]
+    fn the_package_doc_cache_stays_under_its_cap() {
+        let mut cache = std::collections::HashMap::new();
+        let docs = || ProcDocs::default();
+        let path = |i: usize| PathBuf::from(format!("/pkg/{i}.al"));
+        for i in 0..3 {
+            insert_capped_docs(&mut cache, &path(i), 1, docs(), 4);
+        }
+        insert_capped_docs(&mut cache, &path(3), 2, docs(), 4);
+        insert_capped_docs(&mut cache, &path(4), 2, docs(), 4);
+        let mut kept: Vec<_> = cache.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, vec![path(3), path(4)]);
+        for i in 5..7 {
+            insert_capped_docs(&mut cache, &path(i), 2, docs(), 4);
+        }
+        insert_capped_docs(&mut cache, &path(7), 2, docs(), 4);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.len() <= 4);
     }
 
     #[test]

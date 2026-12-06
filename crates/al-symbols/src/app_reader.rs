@@ -166,7 +166,10 @@ fn reject_oversized_directory(trailer: Option<&ZipTrailer>) -> Result<(), AppRea
 /// The end records are within 64 KiB of the end, so this costs one seek and
 /// one small read, and a scan of the file only when the tail has zip64
 /// markers. A tail that cannot be read is left to the zip reader.
-fn reject_oversized_file(file: &mut std::fs::File, size: u64) -> Result<(), AppReaderError> {
+pub(crate) fn reject_oversized_file<R: Read + Seek>(
+    file: &mut R,
+    size: u64,
+) -> Result<(), AppReaderError> {
     let tail_len = size.min((EOCD_SEARCH_WINDOW + ZIP64_EOCD_MIN_LEN) as u64);
     let mut tail = vec![0u8; tail_len as usize];
     let read = file
@@ -177,6 +180,15 @@ fn reject_oversized_file(file: &mut std::fs::File, size: u64) -> Result<(), AppR
         return Ok(());
     }
     reject_oversized_archive(&tail, file)
+}
+
+/// Refuse an archive whose central directory is over the entry limit before
+/// `ZipArchive::new` parses it. For readers outside this module that open a
+/// package themselves. Rewinds `reader` on success.
+pub(crate) fn check_archive_directory<R: Read + Seek>(reader: &mut R) -> std::io::Result<()> {
+    let size = reader.seek(std::io::SeekFrom::End(0))?;
+    reject_oversized_file(reader, size)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 pub fn read_app_file(path: &std::path::Path) -> Result<SymbolPackage, AppReaderError> {
@@ -561,6 +573,77 @@ fn find_file_in_archive<R: Read + Seek>(archive: &ZipArchive<R>, target: &str) -
         .unwrap_or_default()
 }
 
+/// A plain zip with two zip64 end records, holding `count` central headers
+/// named by `name`. The locator points at the first record, which claims
+/// `count` entries, and the zip reader takes it. The second record sits just
+/// before the locator and claims one entry, and the trailer reads that one.
+#[cfg(test)]
+pub(crate) fn zip64_archive(count: usize, name: impl Fn(usize) -> String) -> Vec<u8> {
+    let mut zip = Vec::new();
+    zip.extend_from_slice(b"PK\x03\x04");
+    zip.extend_from_slice(&[0u8; 22]);
+    zip.extend_from_slice(&1u16.to_le_bytes());
+    zip.extend_from_slice(&[0u8; 2]);
+    zip.extend_from_slice(b"a");
+    let cd_offset = zip.len() as u64;
+    for i in 0..count {
+        let name = name(i);
+        zip.extend_from_slice(CENTRAL_DIRECTORY_SIGNATURE);
+        zip.extend_from_slice(&[0u8; 24]);
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&[0u8; 16]);
+        zip.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = zip.len() as u64 - cd_offset;
+    let zip64_record = |entries: u64, extensible: &[u8]| {
+        let mut record = Vec::new();
+        record.extend_from_slice(ZIP64_EOCD_SIGNATURE);
+        record.extend_from_slice(&(44 + extensible.len() as u64).to_le_bytes());
+        record.extend_from_slice(&45u16.to_le_bytes());
+        record.extend_from_slice(&45u16.to_le_bytes());
+        record.extend_from_slice(&[0u8; 8]);
+        record.extend_from_slice(&entries.to_le_bytes());
+        record.extend_from_slice(&entries.to_le_bytes());
+        record.extend_from_slice(&cd_size.to_le_bytes());
+        record.extend_from_slice(&cd_offset.to_le_bytes());
+        record.extend_from_slice(extensible);
+        record
+    };
+    // The zip reader wants the record it takes to end at the locator, so
+    // the second record is the extensible data of the first.
+    let first = zip.len() as u64;
+    zip.extend(zip64_record(count as u64, &zip64_record(1, &[])));
+    zip.extend_from_slice(b"PK\x06\x07");
+    zip.extend_from_slice(&[0u8; 4]);
+    zip.extend_from_slice(&first.to_le_bytes());
+    zip.extend_from_slice(&1u32.to_le_bytes());
+    zip.extend_from_slice(EOCD_SIGNATURE);
+    zip.extend_from_slice(&[0u8; 4]);
+    zip.extend_from_slice(&u16::MAX.to_le_bytes());
+    zip.extend_from_slice(&u16::MAX.to_le_bytes());
+    zip.extend_from_slice(&u32::MAX.to_le_bytes());
+    zip.extend_from_slice(&u32::MAX.to_le_bytes());
+    zip.extend_from_slice(&[0u8; 2]);
+    zip
+}
+
+/// [`zip64_archive`] with `MAX_ARCHIVE_ENTRIES + 1` central headers under one
+/// name. A plain zip, as in a nupkg, that the entry limit must refuse.
+#[cfg(test)]
+pub(crate) fn zip64_archive_with_uncounted_headers() -> Vec<u8> {
+    zip64_archive(MAX_ARCHIVE_ENTRIES + 1, |_| "a".to_string())
+}
+
+/// [`zip64_archive_with_uncounted_headers`] behind a 40 byte NAVX header, as
+/// an `.app` file.
+#[cfg(test)]
+pub(crate) fn zip64_app_with_uncounted_headers() -> Vec<u8> {
+    let mut data = b"NAVX".to_vec();
+    data.extend_from_slice(&[0u8; 36]);
+    data.extend(zip64_archive_with_uncounted_headers());
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,65 +929,6 @@ mod tests {
         assert!(find_zip_offset(&data).is_none());
     }
 
-    /// A NAVX package whose archive holds `count` central headers named by
-    /// `name`, and two zip64 end records. The locator points at the first,
-    /// which claims `count` entries, and the zip reader takes it. The second
-    /// sits just before the locator and claims one entry, and the trailer
-    /// reads that one.
-    fn app_with_two_zip64_records(count: usize, name: impl Fn(usize) -> String) -> Vec<u8> {
-        let mut zip = Vec::new();
-        zip.extend_from_slice(b"PK\x03\x04");
-        zip.extend_from_slice(&[0u8; 22]);
-        zip.extend_from_slice(&1u16.to_le_bytes());
-        zip.extend_from_slice(&[0u8; 2]);
-        zip.extend_from_slice(b"a");
-        let cd_offset = zip.len() as u64;
-        for i in 0..count {
-            let name = name(i);
-            zip.extend_from_slice(CENTRAL_DIRECTORY_SIGNATURE);
-            zip.extend_from_slice(&[0u8; 24]);
-            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            zip.extend_from_slice(&[0u8; 16]);
-            zip.extend_from_slice(name.as_bytes());
-        }
-        let cd_size = zip.len() as u64 - cd_offset;
-        let zip64_record = |entries: u64, extensible: &[u8]| {
-            let mut record = Vec::new();
-            record.extend_from_slice(ZIP64_EOCD_SIGNATURE);
-            record.extend_from_slice(&(44 + extensible.len() as u64).to_le_bytes());
-            record.extend_from_slice(&45u16.to_le_bytes());
-            record.extend_from_slice(&45u16.to_le_bytes());
-            record.extend_from_slice(&[0u8; 8]);
-            record.extend_from_slice(&entries.to_le_bytes());
-            record.extend_from_slice(&entries.to_le_bytes());
-            record.extend_from_slice(&cd_size.to_le_bytes());
-            record.extend_from_slice(&cd_offset.to_le_bytes());
-            record.extend_from_slice(extensible);
-            record
-        };
-        // The zip reader wants the record it takes to end at the locator, so
-        // the second record is the extensible data of the first.
-        let first = zip.len() as u64;
-        zip.extend(zip64_record(count as u64, &zip64_record(1, &[])));
-        zip.extend_from_slice(b"PK\x06\x07");
-        zip.extend_from_slice(&[0u8; 4]);
-        zip.extend_from_slice(&first.to_le_bytes());
-        zip.extend_from_slice(&1u32.to_le_bytes());
-        zip.extend_from_slice(EOCD_SIGNATURE);
-        zip.extend_from_slice(&[0u8; 4]);
-        zip.extend_from_slice(&u16::MAX.to_le_bytes());
-        zip.extend_from_slice(&u16::MAX.to_le_bytes());
-        zip.extend_from_slice(&u32::MAX.to_le_bytes());
-        zip.extend_from_slice(&u32::MAX.to_le_bytes());
-        zip.extend_from_slice(&[0u8; 2]);
-
-        let mut data = Vec::new();
-        data.extend_from_slice(b"NAVX");
-        data.extend_from_slice(&[0u8; 36]);
-        data.extend(zip);
-        data
-    }
-
     /// The zip reader parses the count of the zip64 record the locator
     /// points at, which the trailer does not read. With every entry under one
     /// name, `len()` after the parse stays at one, so the count of central
@@ -912,12 +936,12 @@ mod tests {
     #[test]
     fn a_zip64_record_the_trailer_does_not_read_is_counted_before_the_parse() {
         let count = MAX_ARCHIVE_ENTRIES + 1;
-        let distinct = app_with_two_zip64_records(count, |i| format!("f{i}"));
+        let distinct = zip64_archive(count, |i| format!("f{i}"));
         assert_eq!(read_zip_trailer(&distinct).unwrap().entries, 1);
-        let parsed = ZipArchive::new(Cursor::new(&distinct[40..])).unwrap();
+        let parsed = ZipArchive::new(Cursor::new(&distinct)).unwrap();
         assert_eq!(parsed.len(), count, "the zip reader takes the first record");
 
-        let one_name = app_with_two_zip64_records(count, |_| "a".to_string());
+        let one_name = zip64_app_with_uncounted_headers();
         assert!(matches!(
             read_app_bytes(&one_name),
             Err(AppReaderError::TooManyEntries(_))
@@ -939,7 +963,7 @@ mod tests {
     /// A zip64 package with entries under the limit still opens.
     #[test]
     fn a_zip64_package_under_the_entry_limit_is_not_refused() {
-        let data = app_with_two_zip64_records(3, |i| format!("f{i}"));
+        let data = zip64_archive(3, |i| format!("f{i}"));
         assert!(tail_may_be_zip64(&data));
         assert!(reject_oversized_archive(&data, &mut Cursor::new(&data)).is_ok());
     }

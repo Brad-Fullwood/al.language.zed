@@ -18,7 +18,8 @@ pub fn prepare_rename(
 }
 
 /// [`prepare_rename`], with an error for a symbol that has a name but cannot
-/// be renamed: a procedure that implements a method of a package interface.
+/// be renamed: a procedure that implements a method of a package interface,
+/// or an interface method with an implementation that cannot be read.
 pub fn prepare_rename_checked(
     workspace: &Workspace,
     uri: &Url,
@@ -48,96 +49,8 @@ pub fn prepare_rename_checked(
     if !declared_in_workspace_source(workspace, &decl) {
         return Ok(None);
     }
-    if let Some(refusal) = package_interface_method(workspace, &decl) {
-        return Err(refusal);
-    }
+    interface_family::interface_family(workspace, &decl)?;
     Ok(Some((range, clean_name)))
-}
-
-/// The refusal for a rename of the procedure declared at `decl` when its
-/// object implements an interface from a package that declares a method of
-/// the same name. The package cannot be edited, so after the rename the
-/// object no longer implements the interface. An interface in the workspace
-/// gives no refusal here.
-fn package_interface_method(workspace: &Workspace, decl: &BindKey) -> Option<RenameError> {
-    let url = Url::parse(&decl.0).ok()?;
-    let path = url.to_file_path().ok()?;
-    let entry = workspace.file_index.cached_parse_entry(&path).or_else(|| {
-        al_source::parsing::get_or_parse(&workspace.documents, &url)
-            .map(|(text, tree)| std::sync::Arc::new((text.to_string(), tree)))
-    })?;
-    let (text, tree) = (entry.0.as_str(), &entry.1);
-    let at = Position {
-        line: decl.1,
-        character: decl.2,
-    };
-    let node = al_syntax::find_node_at_position(tree, text, at.into())?;
-    let procedure = std::iter::successors(Some(node), |n| n.parent())
-        .find(|n| n.kind() == "procedure_declaration")?;
-    let name_node = procedure.child_by_field_name("name")?;
-    let name_start: Range =
-        al_syntax::ts_range_to_syntax(&name_node.range(), text.as_bytes()).into();
-    if name_start.start != at {
-        return None;
-    }
-    let procedure_name = al_syntax::node_text_clean(name_node, text.as_bytes())?;
-    let interfaces = std::iter::successors(procedure.parent(), |n| n.parent())
-        .map(|object| implemented_interfaces(object, text))
-        .find(|names| !names.is_empty())?;
-    interfaces.into_iter().find_map(|interface| {
-        let short = interface.rsplit('.').next().unwrap_or(&interface);
-        workspace
-            .symbols
-            .get_by_name(short)
-            .into_iter()
-            .filter(|entry| {
-                entry.kind == al_symbols::ObjectKind::Interface
-                    && !entry.synthetic
-                    && !al_symbols::source_availability::is_workspace_package(&entry.package)
-            })
-            .find(|entry| {
-                entry
-                    .methods
-                    .iter()
-                    .any(|method| method.name.eq_ignore_ascii_case(&procedure_name))
-            })
-            .map(|entry| RenameError::InterfaceMethod {
-                procedure: procedure_name.clone(),
-                interface: entry.name.clone(),
-                package: entry.package.clone(),
-            })
-    })
-}
-
-/// The interface names in the `implements` clauses of `object`, without
-/// quotes. An `extends` or `customizes` clause names no interface.
-fn implemented_interfaces(object: tree_sitter::Node, text: &str) -> Vec<String> {
-    let source = text.as_bytes();
-    let mut names = Vec::new();
-    let mut cursor = object.walk();
-    for clause in object.children(&mut cursor) {
-        if clause.kind() != "implements_clause" {
-            continue;
-        }
-        let mut clause_cursor = clause.walk();
-        let children: Vec<_> = clause.children(&mut clause_cursor).collect();
-        let implements = children.iter().any(|child| {
-            child.kind() == "metadata_keyword"
-                && child
-                    .utf8_text(source)
-                    .is_ok_and(|keyword| keyword.eq_ignore_ascii_case("implements"))
-        });
-        if !implements {
-            continue;
-        }
-        names.extend(
-            children
-                .iter()
-                .filter(|child| matches!(child.kind(), "name" | "name_or_keyword"))
-                .filter_map(|child| al_syntax::node_text_clean(*child, source)),
-        );
-    }
-    names
 }
 
 /// Whether `uri` is a package object's source under the virtual file cache.
@@ -180,6 +93,14 @@ pub enum RenameError {
         procedure: String,
         interface: String,
         package: String,
+    },
+    /// An object that implements the interface has a syntax error, so its
+    /// procedure for the method cannot be found and renamed.
+    #[error("'{procedure}' is an interface method, and '{object}' in '{path}' implements the interface but has a syntax error; fix it and rename again")]
+    UnreadableImplementation {
+        procedure: String,
+        object: String,
+        path: String,
     },
 }
 
@@ -322,9 +243,16 @@ pub fn rename(
     if !declared_in_workspace_source(workspace, &cursor_decl) {
         return Ok(None);
     }
-    if let Some(refusal) = package_interface_method(workspace, &cursor_decl) {
-        return Err(refusal);
-    }
+    // A procedure that declares or implements an interface method of the
+    // workspace is renamed with every other declaration of that method.
+    let targets = interface_family::interface_family(workspace, &cursor_decl)?;
+    interface_family::check_collisions(
+        workspace,
+        &cursor_decl,
+        &targets,
+        clean_name,
+        &new_name.clean,
+    )?;
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = binding::DeclLocCache::new();
@@ -339,7 +267,7 @@ pub fn rename(
     let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
     let mut edits = Vec::new();
     for r in &refs {
-        if binder.decl_loc_for_reference(workspace, uri, &text, &tree, r)? != cursor_decl {
+        if !targets.contains(&binder.decl_loc_for_reference(workspace, uri, &text, &tree, r)?) {
             continue;
         }
         if let Some(matched_text) = text.get(r.start_byte..r.end_byte) {
@@ -382,9 +310,9 @@ pub fn rename(
         let file_source_bytes = file_text.as_bytes();
         let mut edits = Vec::new();
         for r in &refs {
-            if binder.decl_loc_for_reference(workspace, &file_uri, file_text, file_tree, r)?
-                != cursor_decl
-            {
+            if !targets.contains(
+                &binder.decl_loc_for_reference(workspace, &file_uri, file_text, file_tree, r)?,
+            ) {
                 continue;
             }
             if let Some(matched_text) = file_text.get(r.start_byte..r.end_byte) {
@@ -415,6 +343,8 @@ pub fn rename(
 }
 
 use super::binding::{self, decl_loc, BindKey};
+
+mod interface_family;
 
 fn node_decl_loc(
     workspace: &Workspace,
@@ -1079,6 +1009,235 @@ mod tests {
             );
             assert!(rename(&ws, uri, RUN_DECL, "Execute").is_some(), "{uri}");
         }
+        // The workspace interface is renamed with its implementation.
+        let edit = rename(&ws, &local_interface, RUN_DECL, "Execute").unwrap();
+        let interface_file = Url::parse("file:///test/src/WsRunner.al").unwrap();
+        let (_, edits) = edit
+            .changes
+            .iter()
+            .find(|(uri, _)| *uri == interface_file)
+            .expect("the interface file is edited");
+        assert_eq!(
+            apply_edits(
+                "interface \"Ws Runner\"\n{\n    procedure Run();\n}\n",
+                edits
+            ),
+            "interface \"Ws Runner\"\n{\n    procedure Execute();\n}\n"
+        );
+    }
+
+    const WS_INTERFACE: &str = "interface \"Ws Runner\"\n{\n    procedure Run();\n    procedure Stop(Value: Integer);\n}\n";
+    const WS_IMPL_A: &str = "codeunit 50120 \"Impl A\" implements \"Ws Runner\"\n{\n    procedure Run()\n    begin\n    end;\n\n    procedure Stop(Value: Integer)\n    begin\n    end;\n\n    local procedure Run(Value: Integer)\n    begin\n    end;\n}\n";
+    const WS_IMPL_B: &str = "codeunit 50121 \"Impl B\" implements \"Ws Runner\"\n{\n    procedure Run()\n    begin\n    end;\n\n    procedure Stop(Value: Integer)\n    begin\n    end;\n}\n";
+    const WS_CALLERS: &str = "codeunit 50122 \"Ws Callers\"\n{\n    procedure ByInterface(Runner: Interface \"Ws Runner\")\n    begin\n        Runner.Run();\n    end;\n\n    procedure ByCodeunit()\n    var\n        Impl: Codeunit \"Impl B\";\n    begin\n        Impl.Run();\n    end;\n}\n";
+
+    /// The four files of a workspace interface with two implementations and
+    /// two callers, opened and indexed.
+    fn workspace_interface_files(ws: &Workspace) -> Vec<(Url, &'static str)> {
+        let files = vec![
+            (
+                Url::parse("file:///test/src/WsRunner.al").unwrap(),
+                WS_INTERFACE,
+            ),
+            (Url::parse("file:///test/src/ImplA.al").unwrap(), WS_IMPL_A),
+            (Url::parse("file:///test/src/ImplB.al").unwrap(), WS_IMPL_B),
+            (
+                Url::parse("file:///test/src/WsCallers.al").unwrap(),
+                WS_CALLERS,
+            ),
+        ];
+        for (uri, text) in &files {
+            open_and_index(ws, uri, text);
+        }
+        files
+    }
+
+    /// Every file after `edit`, in the order of `files`.
+    fn after_edit(files: &[(Url, &'static str)], edit: &WorkspaceEdit) -> Vec<String> {
+        files
+            .iter()
+            .map(
+                |(uri, text)| match edit.changes.iter().find(|(edited, _)| edited == uri) {
+                    Some((_, edits)) => apply_edits(text, edits),
+                    None => text.to_string(),
+                },
+            )
+            .collect()
+    }
+
+    /// A rename of a workspace interface method, started on the interface,
+    /// on an implementation, on a call through the interface or on a call
+    /// through a codeunit, renames the interface method, both
+    /// implementations and both calls. The local overload with another
+    /// signature and the other method keep their names.
+    #[test]
+    fn a_workspace_interface_method_is_renamed_with_every_implementation() {
+        let ws = Workspace::new();
+        let files = workspace_interface_files(&ws);
+        let expected = vec![
+            WS_INTERFACE.replacen("procedure Run()", "procedure Execute()", 1),
+            WS_IMPL_A.replacen("procedure Run()", "procedure Execute()", 1),
+            WS_IMPL_B.replacen("procedure Run()", "procedure Execute()", 1),
+            WS_CALLERS
+                .replace("Runner.Run()", "Runner.Execute()")
+                .replace("Impl.Run()", "Impl.Execute()"),
+        ];
+        let starts = [
+            (
+                &files[0].0,
+                Position {
+                    line: 2,
+                    character: 14,
+                },
+            ),
+            (
+                &files[1].0,
+                Position {
+                    line: 2,
+                    character: 14,
+                },
+            ),
+            (
+                &files[3].0,
+                Position {
+                    line: 4,
+                    character: 16,
+                },
+            ),
+            (
+                &files[3].0,
+                Position {
+                    line: 11,
+                    character: 13,
+                },
+            ),
+        ];
+        for (uri, at) in starts {
+            assert!(
+                prepare_rename_checked(&ws, uri, at).unwrap().is_some(),
+                "{uri} {at:?}"
+            );
+            let edit = rename(&ws, uri, at, "Execute").expect("rename edits");
+            assert_eq!(after_edit(&files, &edit), expected, "from {uri} {at:?}");
+        }
+    }
+
+    /// An interface that extends another passes the method on: an object
+    /// that implements the extending interface is renamed too.
+    #[test]
+    fn an_implementation_through_an_extending_interface_is_renamed() {
+        let ws = Workspace::new();
+        let mut files = workspace_interface_files(&ws);
+        let child = (
+            Url::parse("file:///test/src/WsChild.al").unwrap(),
+            "interface \"Ws Child\" extends \"Ws Runner\"\n{\n}\n",
+        );
+        let child_impl = (
+            Url::parse("file:///test/src/ChildImpl.al").unwrap(),
+            "codeunit 50123 \"Child Impl\" implements \"Ws Child\"\n{\n    procedure Run()\n    begin\n    end;\n}\n",
+        );
+        for (uri, text) in [&child, &child_impl] {
+            open_and_index(&ws, uri, text);
+        }
+        files.push(child);
+        files.push(child_impl);
+        let edit = rename(
+            &ws,
+            &files[0].0,
+            Position {
+                line: 2,
+                character: 14,
+            },
+            "Execute",
+        )
+        .unwrap();
+        let after = after_edit(&files, &edit);
+        assert_eq!(
+            after[4], files[4].1,
+            "the extending interface declares nothing"
+        );
+        assert_eq!(
+            after[5],
+            files[5]
+                .1
+                .replacen("procedure Run()", "procedure Execute()", 1)
+        );
+    }
+
+    /// A new name that an object of the edit already declares with the same
+    /// parameters is refused, and so is a rename when an implementation has
+    /// a syntax error.
+    #[test]
+    fn an_interface_method_rename_refuses_a_collision_and_an_unreadable_implementation() {
+        let ws = Workspace::new();
+        let files = workspace_interface_files(&ws);
+        let at = Position {
+            line: 2,
+            character: 14,
+        };
+        let free =
+            super::rename(&ws, &files[0].0, at, "Stop").expect("Stop() has other parameters");
+        assert!(free.is_some());
+        let taken = Url::parse("file:///test/src/Taken.al").unwrap();
+        open_and_index(
+            &ws,
+            &taken,
+            "codeunit 50124 Taken implements \"Ws Runner\"\n{\n    procedure Run()\n    begin\n    end;\n\n    procedure Halt()\n    begin\n    end;\n}\n",
+        );
+        let error = super::rename(&ws, &files[0].0, at, "Halt").expect_err("Halt() is taken");
+        assert!(matches!(error, RenameError::Collision { .. }), "{error}");
+        let broken = Url::parse("file:///test/src/Broken.al").unwrap();
+        open_and_index(
+            &ws,
+            &broken,
+            "codeunit 50125 Broken implements \"Ws Runner\"\n{\n    procedure Ru(\n    begin\n    end;\n}\n",
+        );
+        for result in [
+            prepare_rename_checked(&ws, &files[0].0, at).map(|_| ()),
+            super::rename(&ws, &files[0].0, at, "Execute").map(|_| ()),
+        ] {
+            let error = result.expect_err("the broken implementation refuses");
+            assert!(
+                matches!(&error, RenameError::UnreadableImplementation { object, .. } if object == "Broken"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A local procedure, or an overload with other parameters, beside the
+    /// implementation of a package interface method renames.
+    #[test]
+    fn a_local_or_overloaded_procedure_beside_a_package_interface_method_renames() {
+        let ws = Workspace::new();
+        add_package_interface(&ws);
+        let implementation = Url::parse("file:///test/src/RunnerImpl.al").unwrap();
+        let source = "codeunit 50110 \"Runner Impl\" implements \"Pkg Runner\"\n{\n    procedure Run()\n    begin\n    end;\n\n    local procedure Run(Value: Integer)\n    begin\n    end;\n\n    procedure Run(Value: Text)\n    begin\n    end;\n\n    internal procedure Run(Value: Boolean)\n    begin\n    end;\n}\n";
+        open_and_index(&ws, &implementation, source);
+        for line in [6u32, 10, 14] {
+            let character = source
+                .lines()
+                .nth(line as usize)
+                .unwrap()
+                .find("Run")
+                .unwrap() as u32;
+            let at = Position { line, character };
+            assert!(
+                prepare_rename_checked(&ws, &implementation, at)
+                    .unwrap()
+                    .is_some(),
+                "line {line}"
+            );
+            assert!(
+                rename(&ws, &implementation, at, "Helper").is_some(),
+                "line {line}"
+            );
+        }
+        let error =
+            prepare_rename_checked(&ws, &implementation, RUN_DECL).expect_err("Run() refuses");
+        assert!(
+            matches!(error, RenameError::InterfaceMethod { .. }),
+            "{error}"
+        );
     }
 
     fn open_doc(ws: &Workspace, uri: &Url, al_code: &str) {

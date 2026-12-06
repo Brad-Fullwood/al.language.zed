@@ -24,7 +24,7 @@ pub(super) fn extract_callable_symbol(
                 extract_var_section_children(child, source, &mut children);
             }
             "begin_end_block" => {
-                children.push(extract_executable_scope(child, source));
+                children.push(extract_executable_scope(child, source, 0));
             }
             _ => {}
         }
@@ -89,7 +89,7 @@ fn executable_scope_name(node: Node, source: &[u8], keyword: &str, field: Option
     format!("{keyword} {truncated}")
 }
 
-fn extract_executable_scope(node: Node, source: &[u8]) -> DocumentSymbol {
+fn extract_executable_scope(node: Node, source: &[u8], depth: usize) -> DocumentSymbol {
     let (keyword, keyword_kind, field, kind) = executable_scope_metadata(node.kind())
         .expect("extract_executable_scope must receive a supported executable scope");
     let name = executable_scope_name(node, source, keyword, field);
@@ -104,7 +104,7 @@ fn extract_executable_scope(node: Node, source: &[u8]) -> DocumentSymbol {
         selected
     };
     let mut children = Vec::new();
-    collect_immediate_executable_scopes(node, source, &mut children);
+    collect_immediate_executable_scopes(node, source, &mut children, depth + 1);
 
     DocumentSymbol {
         name,
@@ -125,14 +125,18 @@ fn collect_immediate_executable_scopes(
     root: Node,
     source: &[u8],
     symbols: &mut Vec<DocumentSymbol>,
+    depth: usize,
 ) {
+    if depth >= super::MAX_SYMBOL_DEPTH {
+        return;
+    }
     let mut cursor = root.walk();
     let mut stack: Vec<Node> = root.children(&mut cursor).collect();
     stack.reverse();
 
     while let Some(node) = stack.pop() {
         if executable_scope_metadata(node.kind()).is_some() {
-            symbols.push(extract_executable_scope(node, source));
+            symbols.push(extract_executable_scope(node, source, depth));
             continue;
         }
 
