@@ -41,6 +41,10 @@ Each entry point has a `_with_symbols` form that defines preprocessor symbols. T
 `FileIndex` parse a file with the `preprocessorSymbols` of the `app.json` that owns it
 (`FileIndex::preprocessor_symbols_for`), so `#if` blocks on those symbols are active.
 Embedded package sources are parsed with the symbols listed in the package's `NavxManifest.xml`.
+Note that the Wasm grammar loaded by Zed cannot read `app.json` and therefore evaluates `#if`
+directives with no project symbols (default branch) for query-driven highlighting, outline and
+indentation, while `al-lsp` diagnostics, document symbols, folding and navigation follow the
+owning app's `preprocessorSymbols`.
 
 Errors are collected from `is_error()` nodes, `is_missing()` nodes (reported as
 `Missing {kind}`), and grammar recovery nodes (`legacy_local_incomplete_procedure_pair`
@@ -55,8 +59,9 @@ LSP types plus 35 AL-specific ones (e.g. `OBJECT_KEYWORD`, `BUILTIN_TYPE`, `TABL
 `PAGE_CONTROL`, `PAGE_ACTION`, `TRIGGER_NAME`, `EVENT_CREATION`, `EVENT_SUBSCRIPTION`,
 `QUERY_DATA_ITEM`, `XMLPORT_FIELD_ELEMENT`, `EXCLUDED_CODE`, …). Tokens are delta-encoded per the LSP
 spec, and byte offsets are converted to UTF-16 columns via a per-line lookup table. Multi-line block
-comments and strings emit one token per line. Context-sensitive cases (e.g. `key_declaration`
-classified as `QUERY_DATA_ITEM` vs `TABLE_KEY` vs `XMLPORT_TABLE_ELEMENT` based on its keyword child)
+comments and strings emit one token per line. Context-sensitive cases (such as `key_declaration`
+classified as `TABLE_KEY`, and `object_section` headers classified as `QUERY_DATA_ITEM`,
+`QUERY_COLUMN`, or `XMLPORT_TABLE_ELEMENT` based on their keyword child)
 are handled by inspecting siblings rather than guessing from text. The traversal collects children
 via a cursor and walks them in reverse for a stack-based DFS to avoid O(n²) behavior.
 
