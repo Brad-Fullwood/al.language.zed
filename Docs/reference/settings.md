@@ -23,7 +23,7 @@ without trust. Written in the clone it is dropped, with one message naming it, u
 | --- | --- | --- | --- |
 | `al.enableCodeAnalysis` | boolean | `true` | ✅ gates the .NET CodeAnalysis bridge |
 | `al.backgroundCodeAnalysis` | boolean | `true` | ✅ |
-| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ |
+| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ `project` recomputes only the edited files after a typing pause and sends only the files whose diagnostics changed |
 | `al.diagnosticsTrigger` | `continuous`\|`onSave` | `continuous` | ✅ |
 | `al.codeAnalyzers` | string[] | unset: `["CodeCop","PerTenantExtensionCop","UICop"]`, or `["CodeCop","AppSourceCop","UICop"]` for an AppSource project (`AppSourceCop.json` in the project root, or every `app.json` ID range inside 1,000,000 to 74,999,999) | ✅ (incl. 3rd-party DLL paths), 🔒 entries that are not built-in tokens. A list you set always wins, `[]` runs none. Microsoft's VS Code extension has no default and runs no analyzer unless you list it |
 | `al.enableExternalRulesets` | boolean | `false` | ✅ official `alc` backend only |

@@ -19,6 +19,14 @@ both package symbols and your code contribute.
 | Helpers | `analysis.rs` | table-impact, TableRelation parsing, record-type matching |
 | Discovery | `discovery.rs` | full publisher/subscriber map + orphan subscribers |
 
+The language server keeps the call edges of each workspace file (`calls/rows.rs`, stored by
+`al-workspace/src/call_rows.rs`) and rebuilds the call graph from them, reading only the files whose
+parse changed. After an edit that changes a file's declarations, the next build compares that
+file's declarations with the kept build. Typing often passes through states that lose a declaration
+(an open string, `var` typed above a procedure) and ends with the declarations it started with, and
+then the build reuses the kept call graph. When the declarations differ, the build is a full one. See
+[What the project pass reuses](language-server.md#what-the-project-pass-reuses).
+
 `Insert`, `Modify` and `Delete` on a record variable produce edges to the table's
 `OnBefore/OnAfter{Op}Event` and on to their subscribers whatever the `RunTrigger` argument is.
 Business Central raises those events either way. `RunTrigger` decides only whether the table's own
