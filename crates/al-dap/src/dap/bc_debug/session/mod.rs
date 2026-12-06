@@ -1108,6 +1108,46 @@ impl BcDebugSession {
         });
         session
     }
+
+    /// A session that is already attached and whose hub answers every call
+    /// at once except `DebugAdapterConfigurationDone`, which it never
+    /// answers. Returns the targets the hub received, in order. Must be built
+    /// inside a tokio runtime.
+    pub fn test_bind_stalled(connection_id: &str) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (mut session, event_tx, completion_tx, break_event_tx, mut ws_rx) =
+            Self::test_wired(connection_id.to_string());
+        *session.is_attached.get_mut() = true;
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&targets);
+        tokio::spawn(async move {
+            let _held = (event_tx, break_event_tx);
+            while let Some(frame) = ws_rx.recv().await {
+                let parsed = serde_json::from_str::<serde_json::Value>(&frame).ok();
+                let target = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("target")?.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(target.clone());
+                if target == "DebugAdapterConfigurationDone" {
+                    continue;
+                }
+                let id = parsed.and_then(|v| v.get("invocationId")?.as_str().map(str::to_string));
+                let Some(id) = id else { continue };
+                let reply = SignalRMessage {
+                    type_: 3,
+                    target: None,
+                    arguments: None,
+                    invocation_id: Some(id),
+                    result: None,
+                    error: None,
+                };
+                if completion_tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (session, targets)
+    }
 }
 
 #[cfg(test)]

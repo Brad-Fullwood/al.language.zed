@@ -127,7 +127,8 @@ Current MCP tools:
 - `al_call` - invoke any method in the shared daemon tool catalog, so every daemon method is reachable from MCP.
 - `al_snapshot` - snapshot debugging: start (with optional snappoints), status, finish, list, show.
 - `al_debug` - retain and drive a Business Central debug session across agent calls (`start` launches
-  the session in launch style. There is no `attach` command. The session supports conditional
+  the session in launch style and refuses `breakOnNext` and `sessionId`. There is no `attach`
+  command. The session supports conditional
   breakpoints, state, stack, locals/globals/expansion, evaluate, step, continue, history and stop).
 - `al_build` - compile the project and return success, diagnostics, and `.app` path.
 - `al_downloadsymbols` - download dependency symbol packages into `.alpackages`.

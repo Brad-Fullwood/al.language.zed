@@ -104,6 +104,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   disconnect). The `liveBc`-routed test and snapshot
   capture/replay steps wait for the TestRunnerHub client. A complete caller-supplied project contract remains available
   for app-specific validation.
+- `debug start` from the CLI and the `al_debug` MCP tool runs in launch style and waits for the
+  next Web client session. It has no attach, so a request with `breakOnNext` or `sessionId` is
+  refused. A named launch configuration that holds either field is accepted, and the field is not
+  used.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
   measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
   107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,

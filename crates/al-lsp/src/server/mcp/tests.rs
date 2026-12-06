@@ -132,8 +132,6 @@ async fn tools_list_exposes_the_registry_and_complete_dispatch_bridge() {
         "environmentName",
         "server",
         "accessToken",
-        "breakOnNext",
-        "sessionId",
         "frameId",
         "path",
         "forget",
@@ -141,6 +139,13 @@ async fn tools_list_exposes_the_registry_and_complete_dispatch_bridge() {
         assert!(
             debug_properties.contains_key(property),
             "al_debug schema missing {property}"
+        );
+    }
+    // `debug start` refuses both, so the schema does not offer them.
+    for property in ["breakOnNext", "sessionId"] {
+        assert!(
+            !debug_properties.contains_key(property),
+            "al_debug schema offers {property}"
         );
     }
     for t in list {
@@ -1159,15 +1164,13 @@ async fn a_tool_error_carries_repository_controls_as_escapes() {
 
 #[test]
 fn session_id_minus_one_passes_schema_validation() {
-    for (name, verb) in [("al_debug", "cmd"), ("al_snapshot", "action")] {
-        let tool = tools()
-            .iter()
-            .find(|tool| tool.name == name)
-            .expect("ToolDef");
-        let args = |session: i64| serde_json::json!({ verb: "start", "sessionId": session });
-        assert_eq!(validate_tool_arguments(tool, &args(-1)), Ok(()), "{name}");
-        assert!(validate_tool_arguments(tool, &args(-2)).is_err(), "{name}");
-    }
+    let tool = tools()
+        .iter()
+        .find(|tool| tool.name == "al_snapshot")
+        .expect("ToolDef");
+    let args = |session: i64| serde_json::json!({ "action": "start", "sessionId": session });
+    assert_eq!(validate_tool_arguments(tool, &args(-1)), Ok(()));
+    assert!(validate_tool_arguments(tool, &args(-2)).is_err());
 }
 
 /// A2-neon-04: every tool that reaches Business Central takes the tenant
