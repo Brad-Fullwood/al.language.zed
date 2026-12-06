@@ -704,10 +704,7 @@ impl BcDebugSession {
                     error!("Fatal debugger exception: {} bytes", message.len());
                 }
                 _ => {
-                    debug!(
-                        "Unhandled server callback: {}",
-                        target_label(Some(target))
-                    );
+                    debug!("Unhandled server callback: {}", target_label(Some(target)));
                 }
             }
         }

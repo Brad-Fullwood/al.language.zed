@@ -177,7 +177,9 @@ pub(crate) fn eval_scope_access(
                     format!("the member '{member}' of an Option whose declaration is not known"),
                 )),
                 None if crate::interpreter::enums::option_lists(value_type).is_some() => {
-                    crate::interpreter::eval_error(format!("'{member}' is not a member of the Option"))
+                    crate::interpreter::eval_error(format!(
+                        "'{member}' is not a member of the Option"
+                    ))
                 }
                 None => Eval::Error(crate::interpreter::unsupported_info(format!(
                     "the enum member '{value_type}::{member}', which no workspace object declares"

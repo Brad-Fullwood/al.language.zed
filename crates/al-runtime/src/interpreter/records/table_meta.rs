@@ -133,14 +133,12 @@ fn parse_table_meta(
             }
             if let Some(default) = Value::default_for(base) {
                 field_defaults.insert(no, default);
-            } else if let Some(default) =
-                option_field_default(
-                    base,
-                    &type_text,
-                    (option_members.as_deref(), option_captions.as_deref()),
-                    workspace,
-                )
-            {
+            } else if let Some(default) = option_field_default(
+                base,
+                &type_text,
+                (option_members.as_deref(), option_captions.as_deref()),
+                workspace,
+            ) {
                 field_defaults.insert(no, default);
             }
         }

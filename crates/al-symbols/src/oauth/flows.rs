@@ -593,7 +593,8 @@ mod tests {
         let small = MockServer::start().await;
         Mock::given(any())
             .respond_with(
-                ResponseTemplate::new(200).set_body_string(r#"{"access_token":"t","expires_in":60}"#),
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"access_token":"t","expires_in":60}"#),
             )
             .mount(&small)
             .await;

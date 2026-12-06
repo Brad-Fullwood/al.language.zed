@@ -976,7 +976,11 @@ impl Value {
                 Value::Option { ordinal: n, .. },
             ) if slot_type.starts_with(crate::interpreter::enums::OPTION_TYPE_PREFIX) => {
                 let member = crate::interpreter::enums::option_lists(slot_type)
-                    .and_then(|(members, _)| usize::try_from(*n).ok().and_then(|i| members.get(i).cloned()))
+                    .and_then(|(members, _)| {
+                        usize::try_from(*n)
+                            .ok()
+                            .and_then(|i| members.get(i).cloned())
+                    })
                     .unwrap_or_else(|| n.to_string());
                 Value::Option {
                     type_name: slot_type.clone(),

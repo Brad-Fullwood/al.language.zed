@@ -92,7 +92,9 @@ fn property_text(node: tree_sitter::Node<'_>, source: &[u8], name: &str) -> Opti
                 .is_some_and(|n| n.trim().eq_ignore_ascii_case(name));
             if matches {
                 let mut cursor = current.walk();
-                let values: Vec<_> = current.children_by_field_name("value", &mut cursor).collect();
+                let values: Vec<_> = current
+                    .children_by_field_name("value", &mut cursor)
+                    .collect();
                 let start = values.first()?.start_byte();
                 let end = values.last()?.end_byte();
                 return std::str::from_utf8(source.get(start..end)?)
@@ -159,7 +161,10 @@ fn option_list(text: &str) -> Vec<String> {
         }
     }
     items.push(current);
-    items.into_iter().map(|item| item.trim().to_string()).collect()
+    items
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .collect()
 }
 
 /// The members and, where known, the captions of an Option type name made by
@@ -572,6 +577,9 @@ mod tests {
             option_lists(&option_type_name(" ,\"Beta, Two\"", Some("Blank,Beta Two"))).unwrap();
         assert_eq!(members, vec!["", "Beta, Two"]);
         assert_eq!(captions.unwrap(), vec!["Blank", "Beta Two"]);
-        assert_eq!(first_string_literal("'It''s', Comment = 'x'").as_deref(), Some("It's"));
+        assert_eq!(
+            first_string_literal("'It''s', Comment = 'x'").as_deref(),
+            Some("It's")
+        );
     }
 }

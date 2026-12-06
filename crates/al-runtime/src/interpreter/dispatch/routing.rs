@@ -284,8 +284,12 @@ pub(crate) fn dispatch_call_scoped(
                         Eval::Normal(Value::Boolean(true))
                     }
                     Ok(None) if statement => {
-                        match crate::interpreter::enums::evaluate_option_failure(ctx, &args[0], &text) {
-                            Ok(message) => crate::interpreter::coded_error(message, "InvalidOptionString"),
+                        match crate::interpreter::enums::evaluate_option_failure(
+                            ctx, &args[0], &text,
+                        ) {
+                            Ok(message) => {
+                                crate::interpreter::coded_error(message, "InvalidOptionString")
+                            }
                             Err(construct) => crate::interpreter::unsupported_error(construct),
                         }
                     }
