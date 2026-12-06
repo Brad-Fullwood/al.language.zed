@@ -125,14 +125,28 @@ fn signature_keywords(
     None
 }
 
-/// Make method local — offer to add `local` keyword when procedure has no external callers.
+/// [`source_action_make_local_in`] with the document's current text and tree, for tests.
+#[cfg(test)]
 pub(super) fn source_action_make_local(
     workspace: &Workspace,
     uri: &Url,
     text: &str,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
+        Some((_, tree)) => source_action_make_local_in(workspace, uri, text, &tree, range),
+        None => None,
+    }
+}
+
+/// Make method local — offer to add `local` keyword when procedure has no external callers.
+pub(super) fn source_action_make_local_in(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    range: Range,
+) -> Option<CodeActionEntry> {
     let root = tree.root_node();
 
     // LSP positions use UTF-16 code units; tree-sitter uses byte offsets.

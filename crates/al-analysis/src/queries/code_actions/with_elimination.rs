@@ -126,16 +126,30 @@ fn extract_record_subtype(type_node: tree_sitter::Node, source: &[u8]) -> Option
     None
 }
 
-/// Eliminate a `with` statement by qualifying field references with the record variable.
-/// Detects `with X do begin...end` and replaces with the body, prefixing unqualified
-/// identifiers with `X.` (AA0205 compliance).
+/// [`source_action_eliminate_with_in`] with the document's current text and tree, for tests.
+#[cfg(test)]
 pub(super) fn source_action_eliminate_with(
     workspace: &Workspace,
     uri: &Url,
     text: &str,
     range: Range,
 ) -> Option<CodeActionEntry> {
-    let (_, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
+        Some((_, tree)) => source_action_eliminate_with_in(workspace, uri, text, &tree, range),
+        None => None,
+    }
+}
+
+/// Eliminate a `with` statement by qualifying field references with the record variable.
+/// Detects `with X do begin...end` and replaces with the body, prefixing unqualified
+/// identifiers with `X.` (AA0205 compliance).
+pub(super) fn source_action_eliminate_with_in(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    range: Range,
+) -> Option<CodeActionEntry> {
     let root = tree.root_node();
     let source = text.as_bytes();
 
@@ -158,7 +172,7 @@ pub(super) fn source_action_eliminate_with(
 
     let indent = detect_indent(text, with_node.start_position().row as u32);
 
-    let field_names = resolve_with_field_names(workspace, &tree, text, &record_var);
+    let field_names = resolve_with_field_names(workspace, tree, text, &record_var);
     let own_procedures = collect_own_procedure_names(root, source);
 
     let keep_block = is_begin_end && fills_a_single_statement_slot(with_node);
