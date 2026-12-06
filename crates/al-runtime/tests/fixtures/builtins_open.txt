@@ -56,7 +56,6 @@ no-server-row	jsontoken.asobject	its only row (json.token.asobject.wrong) matche
 # Fixture rows where the local runtime differs from the server.
 differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
 differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.99999999999999999
-differ	enum.fromint	the replay harness declares no enum object, so Format shows the member name where the server shows its caption
 differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
 differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
 
@@ -105,10 +104,6 @@ differ	filter.empty	the server accepts this filter form, the local parser refuse
 differ	filter.empty.text	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.unquoted.space	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.placeholder.space	the server accepts this filter form, the local parser refuses it with a plain error
-differ	opt.field.int	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
-differ	opt.field.fresh	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
-differ	enum.cap.typed	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
-differ	enum.cap.fresh	Format of an Option or enum value gives the caption on the server, the local runtime gives the member name or ordinal
 differ	json.asinteger.big	the server refuses a value beyond the Integer range with a Conversion error, the local text differs
 differ	padstr.emptyfill	the server raises its OutsidePermittedRange text for an empty fill, the local text differs
 differ	calcdate.pastmax	the server raises "The date is not valid." past 9999, the local runtime returns a date in year 10000
@@ -125,8 +120,8 @@ differ	asserterror.noerror.text	the server text is "An error was expected inside
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
 gap	session.globallanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
 gap	session.windowslanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: WindowsLanguage)
-gap	rec.testfield.wrong.option	not run locally: the enum member 'RI::Closed', which no workspace object declares
-gap	rec.testfield.wrong.enum	not run locally: the enum member 'RI::Light Blue', which no workspace object declares
+differ	rec.testfield.wrong.option	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
+differ	rec.testfield.wrong.enum	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
 gap	rec.fielderror.plain	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
 gap	rec.fielderror.text	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
 gap	rec.fielderror.value	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
@@ -172,41 +167,6 @@ gap	filter.setrange.space	Record.GetFilter is not implemented (not run locally: 
 gap	filter.setrange.amp	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
 gap	filter.setrange.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
 gap	filter.getfilters	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	opt.field.default	not run locally: the enum member 'RI::In Progress', which no workspace object declares
-gap	opt.field.0	not run locally: the enum member 'RI::In Progress', which no workspace object declares
-gap	opt.field.1	not run locally: the enum member 'RI::In Progress', which no workspace object declares
-gap	opt.field.2	not run locally: the enum member 'RI::In Progress', which no workspace object declares
-gap	opt.field.9	not run locally: the enum member 'RI::In Progress', which no workspace object declares
-gap	opt.field.nocap.default	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
-gap	opt.field.nocap.1	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
-gap	opt.field.nocap.9	not run locally: the enum member 'RI::Beta Two', which no workspace object declares
-gap	opt.field.strsubstno	not run locally: the enum member 'RI::Closed', which no workspace object declares
-gap	opt.local.0	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	opt.local.fresh	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	opt.local.strsubstno	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	opt.local.int	an Option local gets no value, Value::default_for has no Option type (not run locally: assignment to unbound identifier 'opt')
-gap	opt.local.asint	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	enum.cap.0	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	enum.cap.1	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	enum.cap.9	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	enum.cap.strsubstno	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	enum.cap.field	not run locally: the enum member 'RI::Light Blue', which no workspace object declares
-gap	enum.nocap.default	not run locally: the enum member 'NC::Second One', which no workspace object declares
-gap	enum.nocap.1	not run locally: the enum member 'NC::Second One', which no workspace object declares
-gap	enum.nocap.2	not run locally: the enum member 'NC::Second One', which no workspace object declares
-gap	enum.nocap.9	not run locally: the enum member 'NC::Second One', which no workspace object declares
-gap	enum.nozero.two	not run locally: the enum member 'NZ::Two', which no workspace object declares
-gap	evaluate.opt.local.name	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	evaluate.opt.local.lower	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	evaluate.opt.local.num	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	evaluate.opt.field.caption	not run locally: Evaluate into Option
-gap	evaluate.opt.field.name	not run locally: Evaluate into Option
-gap	evaluate.opt.field.num	not run locally: Evaluate into Option
-gap	evaluate.enum.name	not run locally: Evaluate into Option
-gap	evaluate.enum.caption	not run locally: Evaluate into Option
-gap	evaluate.enum.num	not run locally: Evaluate into Option
-gap	evaluate.enum.bad	not run locally: Evaluate into Option
-gap	evaluate.enum.nocap.name	not run locally: Evaluate into Option
 gap	df.format.brackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	df.format.nobrackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	df.format.9	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
@@ -230,19 +190,9 @@ gap	codeunit.run.used.afterwrite	not run locally: the enum member 'Codeunit::Chk
 gap	maxstrlen.text	not run locally: MaxStrLen, as the declared text length is not kept
 gap	calcdate.datformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	format.dur.2	not run locally: Format: standard format 2 of a Duration
-gap	format.opt.default	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	format.opt.1	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	format.opt.2	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
-gap	format.opt.9	not run locally: the enum member 'Opt::Beta Two', which no workspace object declares
 gap	format.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	format.enum	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	format.enum.name	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
-gap	evaluate.option.name	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	evaluate.option.ordinal	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
-gap	evaluate.option.bad	an Option local gets no value, Value::default_for has no Option type (not run locally: unbound identifier: Opt)
 gap	evaluate.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	evaluate.dateformula.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	enum.asinteger	not run locally: the enum member 'Col::Light Blue', which no workspace object declares
 gap	json.value.asdate	not run locally: a call to object 'JV', which the workspace does not declare
 
 # Error rows whose text matches while the local error carries no code.
@@ -297,7 +247,6 @@ no-code	json.asinteger.texthalf	the server code is Conversion
 no-code	evaluate.date.daymonth	the server code is Evaluate
 
 # Rows of the third server batch that differ or are not run locally.
-gap	rec.init.status	Var::Member on a record field is not resolved (not run locally: the enum member 'RI::Closed', which no workspace object declares)
 differ	rec.findset.order.txt	a Text key sorts in the server collation (lower case before upper case, symbols first), the local store sorts by code point
 gap	rec.setrange.one	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
 gap	rec.setrange.clear	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
@@ -315,4 +264,3 @@ differ	stmt.for.empty	a for loop whose range is empty sets the counter to the st
 differ	op.text.compare.case	the server orders text by its collation ignoring case, so a < B, the local runtime compares code points
 differ	op.decimal.divide	Dec / 3 * 3 gives 18 decimal places on the server and 28 locally
 gap	op.char.int	not run locally: the binary operator `+` on (Text, Integer)
-gap	enum.asinteger.field	Var::Member on a record field is not resolved (not run locally: the enum member 'RI::Light Blue', which no workspace object declares)

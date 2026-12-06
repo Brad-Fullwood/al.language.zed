@@ -120,6 +120,8 @@ fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
         // Server row tb.appendline: formats 1 and 2 of a Char are the character.
         (Value::Char(_), 1 | 2) => render_value(value),
         (Value::Boolean(b), 2) => if *b { "1" } else { "0" }.to_string(),
+        // Server rows format.opt.2, enum.nocap.2: the ordinal.
+        (Value::Option { ordinal, .. }, 2) => ordinal.to_string(),
         (Value::Date(0) | Value::UndefinedTime | Value::DateTime(0), 1 | 2) => String::new(),
         (Value::Date(_), 1) => render_value(value),
         (Value::Time(t), 1) => render_clock(*t, true, true, false),
@@ -202,6 +204,8 @@ pub(crate) fn render_value_xml(v: &Value) -> String {
             format!("{y:04}-{m:02}-{day:02}T{time}Z")
         }
         Value::Duration(d) => render_duration_xml(*d),
+        // Server rows format.opt.9, enum.cap.9: the ordinal.
+        Value::Option { ordinal, .. } => ordinal.to_string(),
         other => render_value(other),
     }
 }

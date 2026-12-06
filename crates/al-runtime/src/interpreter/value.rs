@@ -948,6 +948,9 @@ impl Value {
                 }
                 Value::Integer(*n)
             }
+            // Server row opt.local.asint: an Option assigned to an Integer is
+            // its ordinal.
+            (Value::Integer(_), Value::Option { ordinal, .. }) => Value::Integer(*ordinal),
             (Value::Decimal(_), Value::Integer(n) | Value::BigInteger(n)) => {
                 Value::Decimal(Decimal::from(*n))
             }
@@ -955,6 +958,32 @@ impl Value {
             // (builtins_server.txt): a number assigned to a Duration is its
             // milliseconds.
             (Value::Duration(_), Value::Integer(n) | Value::BigInteger(n)) => Value::Duration(*n),
+            // Server rows opt.field.int and opt.local.int: an Integer assigned
+            // to an Option is its ordinal. An Option assigned to an Option
+            // keeps the ordinal and takes the slot's type.
+            (
+                Value::Option {
+                    type_name: slot_type,
+                    ..
+                },
+                Value::Integer(n),
+            )
+            | (
+                Value::Option {
+                    type_name: slot_type,
+                    ..
+                },
+                Value::Option { ordinal: n, .. },
+            ) if slot_type.starts_with(crate::interpreter::enums::OPTION_TYPE_PREFIX) => {
+                let member = crate::interpreter::enums::option_lists(slot_type)
+                    .and_then(|(members, _)| usize::try_from(*n).ok().and_then(|i| members.get(i).cloned()))
+                    .unwrap_or_else(|| n.to_string());
+                Value::Option {
+                    type_name: slot_type.clone(),
+                    member,
+                    ordinal: *n,
+                }
+            }
             // Server row format.char: `Ch := 65` holds 'A'.
             (Value::Char(_), Value::Integer(n)) => {
                 match u32::try_from(*n).ok().and_then(char::from_u32) {

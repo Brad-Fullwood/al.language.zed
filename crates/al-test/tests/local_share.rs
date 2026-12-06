@@ -151,7 +151,7 @@ fn print_grouped(label: &str, reasons: Vec<String>) {
         *grouped.entry(key).or_default() += 1;
     }
     let mut grouped: Vec<_> = grouped.into_iter().collect();
-    grouped.sort_by(|a, b| b.1.cmp(&a.1));
+    grouped.sort_by_key(|group| std::cmp::Reverse(group.1));
     for (reason, count) in grouped.iter().take(8) {
         println!("    {label} {count}: {reason}");
     }
