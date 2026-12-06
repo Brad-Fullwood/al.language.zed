@@ -21,11 +21,32 @@ fn failure(id: u64, message: String) -> Response {
     }
 }
 
+/// `config` and `incremental` from the request. A value of the wrong type
+/// is an error: read as absent, a malformed `config` published the first
+/// configuration of the project.
+fn publish_params(params: &serde_json::Value) -> Result<(Option<String>, bool), String> {
+    let config = match params.get("config") {
+        None => None,
+        Some(serde_json::Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
+        Some(_) => return Err("'config' must be a non-empty string when supplied".to_string()),
+    };
+    let incremental = match params.get("incremental") {
+        None => false,
+        Some(serde_json::Value::Bool(incremental)) => *incremental,
+        Some(_) => return Err("'incremental' must be a boolean when supplied".to_string()),
+    };
+    Ok((config, incremental))
+}
+
 pub(in crate::server::daemon) async fn dispatch_publish(
     workspace: &Workspace,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
+    let (config_name, incremental) = match publish_params(params) {
+        Ok(read) => read,
+        Err(message) => return Response::error(id, error_codes::INVALID_PARAMS, message),
+    };
     let project = match workspace.project.try_read() {
         Ok(guard) => guard.clone(),
         Err(_) => return failure(id, ERR_INITIALIZING.to_string()),
@@ -35,14 +56,8 @@ pub(in crate::server::daemon) async fn dispatch_publish(
     };
 
     let mut config = al_publish::PublishConfig::new(project_root);
-    config.config_name = params
-        .get("config")
-        .and_then(|value| value.as_str())
-        .map(str::to_string);
-    config.incremental = params
-        .get("incremental")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+    config.config_name = config_name;
+    config.incremental = incremental;
 
     match al_publish::publish(workspace, &config).await {
         Ok(result) => match serde_json::to_value(&result) {
@@ -55,5 +70,33 @@ pub(in crate::server::daemon) async fn dispatch_publish(
             Err(error) => failure(id, format!("serializing publish result: {error}")),
         },
         Err(error) => failure(id, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `config` or `incremental` of the wrong type stops the publish before
+    /// the project is looked up, so nothing is compiled or uploaded.
+    #[tokio::test]
+    async fn a_malformed_config_or_incremental_is_refused() {
+        let workspace = Workspace::new();
+        for (params, field) in [
+            (serde_json::json!({"config": 5}), "config"),
+            (serde_json::json!({"config": null}), "config"),
+            (serde_json::json!({"config": " "}), "config"),
+            (serde_json::json!({"incremental": "yes"}), "incremental"),
+            (serde_json::json!({"incremental": null}), "incremental"),
+        ] {
+            let response = dispatch_publish(&workspace, 1, &params).await;
+            let error = response.error.expect("refused");
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{params}");
+            assert!(error.message.contains(field), "{params}: {}", error.message);
+        }
+        assert_eq!(
+            publish_params(&serde_json::json!({"config": "Cloud", "incremental": true})),
+            Ok((Some("Cloud".to_string()), true))
+        );
     }
 }

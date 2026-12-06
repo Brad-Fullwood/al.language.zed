@@ -227,7 +227,8 @@ async fn start_refuses_a_request_token_for_another_tenant() {
         "{message}"
     );
     assert!(requests(&env).await.is_empty());
-    assert!(!env.store.exists());
+    // The record reserved before the token check is removed again.
+    assert!(SessionStore::at(&env.store).list().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1401,4 +1402,133 @@ async fn snapshot_http_client_does_not_follow_redirects() {
     let response = client.get(server.uri()).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 302);
     target.verify().await;
+}
+
+#[tokio::test]
+async fn start_with_a_store_that_cannot_be_written_sends_nothing() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    // A regular file where the store folder belongs.
+    std::fs::write(&env.store, b"not a folder").unwrap();
+    let response = call(&env, start_params()).await;
+    let sent = requests(&env).await;
+    assert!(
+        sent.is_empty(),
+        "{} request(s) sent, answer {:?}",
+        sent.len(),
+        response.result
+    );
+    let message = response.error.expect("an error").message;
+    assert!(message.contains("session store"), "{message}");
+}
+
+#[tokio::test]
+async fn start_past_the_client_budget_sends_no_attach() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    let mut params = start_params();
+    // Less than the time kept back for the reply, so no time is left.
+    params["budgetMs"] = json!(1000);
+    let response = call(&env, params).await;
+    let attached = requests(&env)
+        .await
+        .iter()
+        .any(|r| r.url.path().ends_with("/attach"));
+    assert!(!attached, "attach sent, answer {:?}", response.result);
+    let message = response.error.expect("an error").message;
+    assert!(message.contains("was not armed"), "{message}");
+}
+
+/// Answers like `template` and moves the test clock forward by `step`, as a
+/// lookup that took that long would.
+struct SlowAnswer {
+    template: ResponseTemplate,
+    clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    step: std::time::Duration,
+}
+
+impl wiremock::Respond for SlowAnswer {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        self.clock.fetch_add(
+            self.step.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.template.clone()
+    }
+}
+
+/// The user lookup answers, but takes longer than the request's budget. No
+/// attach may follow, and the error says the server was not armed.
+#[tokio::test]
+async fn a_lookup_chain_past_the_budget_sends_no_attach() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionForUserOnTenant").await;
+    let clock = super::use_test_clock();
+    let company = "11111111-aaaa-bbbb-cccc-000000000001";
+    Mock::given(method("GET"))
+        .and(path("/companies"))
+        .respond_with(SlowAnswer {
+            template: ResponseTemplate::new(200)
+                .set_body_json(json!({ "value": [{ "id": company }] })),
+            clock: clock.clone(),
+            step: std::time::Duration::from_secs(30),
+        })
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/companies({company})/users")))
+        .respond_with(SlowAnswer {
+            template: ResponseTemplate::new(200).set_body_json(
+                json!({ "value": [{ "userSecurityId": "aaaaaaaa-0000-0000-0000-00000000000a" }] }),
+            ),
+            clock: clock.clone(),
+            step: std::time::Duration::from_secs(30),
+        })
+        .mount(&env.server)
+        .await;
+    TEST_AUTOMATION_BASE.with(|cell| *cell.borrow_mut() = Some(env.server.uri()));
+    let mut params = start_params();
+    params["userId"] = json!("ALICE");
+    // 60 s budget: 45 s after the reply margin, the two lookups take 60 s.
+    params["budgetMs"] = json!(60_000);
+    let response = call(&env, params).await;
+    let attached = requests(&env)
+        .await
+        .iter()
+        .any(|r| r.url.path().ends_with("/attach"));
+    assert!(!attached, "attach sent, answer {:?}", response.result);
+    let message = response.error.expect("an error").message;
+    assert!(message.contains("was not armed"), "{message}");
+}
+
+/// A context the store does not hold (armed by a start whose record could
+/// not be written) is finished from the project's configuration.
+#[tokio::test]
+async fn finish_takes_an_explicit_context_that_has_no_record() {
+    let env = env().await;
+    mock_op(
+        &env,
+        "finish",
+        ResponseTemplate::new(200).set_body_bytes(SYNTHETIC_ZIP.to_vec()),
+    )
+    .await;
+    let context = "6f8c96da-be0d-49d3-bb86-d43729d6dce7";
+    let result = ok(
+        &env,
+        json!({ "cmd": "finish", "context": context, "accessToken": TOKEN }),
+    )
+    .await;
+    let zip = PathBuf::from(result["zipPath"].as_str().unwrap());
+    assert_eq!(
+        zip,
+        env.root.join(".snapshots").join(format!("{context}.zip"))
+    );
+    let finish = requests(&env).await.pop().unwrap();
+    assert!(
+        finish.url.query().unwrap_or_default().contains(context),
+        "{:?}",
+        finish.url
+    );
+    let record = SessionStore::at(&env.store).load(context).unwrap().unwrap();
+    assert!(record.finished_at.is_some());
 }

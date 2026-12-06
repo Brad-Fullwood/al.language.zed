@@ -99,6 +99,7 @@ fn err(message: impl Into<String>) -> Eval {
         message: message.into(),
         error_type: None,
         source: Some("Library Variable Storage".to_string()),
+        code: None,
     })
 }
 

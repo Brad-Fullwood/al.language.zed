@@ -1893,7 +1893,10 @@ mod project_diagnostics_close_tests {
     /// it broken. A write that breaks it also sends the document's own publish,
     /// as the debounced per document task does in project scope. Whatever
     /// the pass sends between two writes must agree with the text the first
-    /// of them left.
+    /// of them left. The pass computes without the guard, so it can also
+    /// stage after the last write: every clear it sends carries the version
+    /// of its snapshot, which must be the document's version when the clear
+    /// arrives, with clean text.
     #[tokio::test]
     async fn a_project_pass_never_clears_a_document_edited_after_staging() {
         tokio::time::timeout(
@@ -1904,10 +1907,41 @@ mod project_diagnostics_close_tests {
         .expect("the pass and the writes finish instead of waiting on each other");
     }
 
+    /// Each publish for one URI: its diagnostics and its version.
+    type VersionedPublishes = Arc<std::sync::Mutex<Vec<(Vec<serde_json::Value>, Option<i64>)>>>;
+
+    /// [`record_publishes`] with the version of each publish.
+    fn record_versioned_publishes(
+        mut socket: tower_lsp::ClientSocket,
+        uri: Url,
+    ) -> VersionedPublishes {
+        let publishes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&publishes);
+        tokio::spawn(async move {
+            while let Some(message) = socket.next().await {
+                let Some(params) = message.params() else {
+                    continue;
+                };
+                if message.method() == "textDocument/publishDiagnostics"
+                    && params["uri"].as_str() == Some(uri.as_str())
+                {
+                    let diagnostics = params["diagnostics"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    sink.lock()
+                        .unwrap()
+                        .push((diagnostics, params["version"].as_i64()));
+                }
+            }
+        });
+        publishes
+    }
+
     async fn edit_during_a_project_pass() {
         let (mut service, socket) = LspService::new(AlLsp::new);
         let uri = Url::parse("file:///proj/Ghost.Codeunit.al").unwrap();
-        let publishes = record_publishes(socket, uri.clone());
+        let publishes = record_versioned_publishes(socket, uri.clone());
         let take_publishes = || std::mem::take(&mut *publishes.lock().unwrap());
         initialize(&mut service).await;
         let server = service.inner();
@@ -1946,13 +1980,14 @@ mod project_diagnostics_close_tests {
         });
 
         let mut is_broken = false;
+        let mut cleared = false;
         let mut sequence = Vec::new();
         for _ in 0..32 {
             settle().await;
             drop(writer);
             writer = lock.write().await;
             settle().await;
-            for diagnostics in take_publishes() {
+            for (diagnostics, sent_version) in take_publishes() {
                 assert_eq!(
                     is_broken,
                     !diagnostics.is_empty(),
@@ -1960,6 +1995,14 @@ mod project_diagnostics_close_tests {
                      {state}; publishes so far: {sequence:?}",
                     state = if is_broken { "broken" } else { "clean" },
                 );
+                if diagnostics.is_empty() {
+                    assert_eq!(
+                        sent_version,
+                        Some(i64::from(version)),
+                        "a clear from an older snapshot"
+                    );
+                    cleared = true;
+                }
                 sequence.push(diagnostics.len());
             }
             if pass.is_finished() {
@@ -1985,7 +2028,11 @@ mod project_diagnostics_close_tests {
                     .publish_diagnostics(uri.clone(), vec![own], Some(version))
                     .await;
                 settle().await;
-                sequence.extend(take_publishes().iter().map(Vec::len));
+                sequence.extend(
+                    take_publishes()
+                        .iter()
+                        .map(|(diagnostics, _)| diagnostics.len()),
+                );
             } else {
                 edit(SAVED, version);
             }
@@ -2002,16 +2049,24 @@ mod project_diagnostics_close_tests {
             "the pass must publish"
         );
         settle().await;
-        for diagnostics in take_publishes() {
+        for (diagnostics, sent_version) in take_publishes() {
             assert_eq!(
                 is_broken,
                 !diagnostics.is_empty(),
                 "the project pass published {diagnostics:?} for {uri} after the last write; \
                  publishes so far: {sequence:?}"
             );
+            if diagnostics.is_empty() {
+                assert_eq!(
+                    sent_version,
+                    Some(i64::from(version)),
+                    "a clear from an older snapshot"
+                );
+                cleared = true;
+            }
         }
         assert!(
-            server.workspace_diagnostic_uris.lock().await.contains(&uri),
+            cleared || server.workspace_diagnostic_uris.lock().await.contains(&uri),
             "a skipped clear keeps {uri} in the published set so a later pass clears it"
         );
     }
@@ -2714,6 +2769,59 @@ mod trust_cache_tests {
         });
         assert_eq!(after.probing_walks, before.probing_walks + 1);
         assert_eq!(after.analyzer_searches, before.analyzer_searches + 1);
+    }
+
+    /// The trust cache work of one pass, an event for `changed`, and a
+    /// second pass.
+    fn work_around_event(
+        changed: &str,
+    ) -> (
+        crate::server::trust_cache::TrustWork,
+        crate::server::trust_cache::TrustWork,
+    ) {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = project_with_probing_path();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let changed = project.path().join(changed);
+        with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let service = server_for(project.path()).await;
+                let server = service.inner();
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+                pass(server, project.path()).await.ok();
+                let before = server.trust_cache.work();
+                server
+                    .did_change_watched_files(DidChangeWatchedFilesParams {
+                        changes: vec![FileEvent {
+                            uri: Url::from_file_path(&changed).unwrap(),
+                            typ: FileChangeType::CHANGED,
+                        }],
+                    })
+                    .await;
+                pass(server, project.path()).await.ok();
+                (before, server.trust_cache.work())
+            })
+        })
+    }
+
+    /// An editor save of an ordinary `.al` file keeps the probing stamp and
+    /// the resolved analyzers.
+    #[test]
+    #[serial_test::serial]
+    fn a_saved_al_file_causes_no_new_probe() {
+        let (before, after) = work_around_event("src/Customer.al");
+        assert_eq!(after.probing_walks, before.probing_walks);
+        assert_eq!(after.analyzer_searches, before.analyzer_searches);
+    }
+
+    /// An `.al` file under a probing path is part of the probing stamp.
+    #[test]
+    #[serial_test::serial]
+    fn an_al_file_under_a_probing_path_clears_the_trust_cache() {
+        let (before, after) = work_around_event("probe/Helper.al");
+        assert_eq!(after.probing_walks, before.probing_walks + 1);
     }
 
     /// Each server keeps the fingerprint its own configuration was gated at.

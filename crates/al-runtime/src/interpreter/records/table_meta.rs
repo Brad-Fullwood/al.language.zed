@@ -105,6 +105,9 @@ fn parse_table_meta(
     for fdef in sections_with_keyword(fields_body, "field", source) {
         let (no, name, type_text, calc) = parse_field_def(fdef, source)?;
         let option_members = parse_option_members(fdef, source);
+        let option_captions = field_property_text(fdef, source, "OptionCaption")
+            .as_deref()
+            .and_then(crate::interpreter::enums::first_string_literal);
         if no <= 0 {
             return Err(format!("field '{name}' has non-positive number {no}"));
         }
@@ -130,9 +133,12 @@ fn parse_table_meta(
             }
             if let Some(default) = Value::default_for(base) {
                 field_defaults.insert(no, default);
-            } else if let Some(default) =
-                option_field_default(base, &type_text, option_members.as_deref(), workspace)
-            {
+            } else if let Some(default) = option_field_default(
+                base,
+                &type_text,
+                (option_members.as_deref(), option_captions.as_deref()),
+                workspace,
+            ) {
                 field_defaults.insert(no, default);
             }
         }
@@ -437,7 +443,7 @@ fn field_property_text(section: Node<'_>, source: &[u8], property: &str) -> Opti
 fn option_field_default(
     base_type: &str,
     type_text: &str,
-    option_members: Option<&str>,
+    (option_members, option_captions): (Option<&str>, Option<&str>),
     workspace: &dyn al_types::ProcedureSource,
 ) -> Option<Value> {
     if base_type.eq_ignore_ascii_case("option") {
@@ -445,8 +451,13 @@ fn option_field_default(
             .and_then(|members| members.split(',').next())
             .map(|m| m.unquote_identifier().into_owned())
             .unwrap_or_default();
+        // The members and captions travel in the type name, so Format and
+        // StrSubstNo show the caption (server rows opt.field.*).
+        let type_name = option_members
+            .map(|members| crate::interpreter::enums::option_type_name(members, option_captions))
+            .unwrap_or_default();
         return Some(Value::Option {
-            type_name: String::new(),
+            type_name,
             member,
             ordinal: 0,
         });

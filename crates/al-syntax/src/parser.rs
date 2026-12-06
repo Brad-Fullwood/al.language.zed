@@ -687,7 +687,7 @@ mod tests {
         )));
     }
 
-    /// A4-opus-r3-11: `#if` levels past the scanner's 64 tracked frames are
+    /// `#if` levels past the scanner's 64 tracked frames are
     /// counted. Their `#else` and `#endif` leave the tracked frames alone, so
     /// level 64 stays inactive and the levels around it keep their state. The
     /// source nests 66 levels: 63 active, an inactive 64th, two past the limit.

@@ -82,14 +82,18 @@ pub fn source_actions_filtered(
     if !quick_fix && !refactor {
         return Vec::new();
     }
-    let Some(text) = workspace.documents.get_text_arc(uri) else {
+    // One read of the text and its tree for every producer, so no producer
+    // computes an edit from a tree of a newer version than the text.
+    let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Vec::new();
     };
+    #[cfg(test)]
+    tests_hook::after_read(workspace, uri);
     let mut actions = Vec::new();
 
     if refactor {
         if let Some(action) =
-            doc_region::source_action_add_doc_comment(workspace, uri, &text, range)
+            doc_region::source_action_add_doc_comment(workspace, uri, &text, &tree, range)
         {
             actions.push(action);
         }
@@ -109,22 +113,24 @@ pub fn source_actions_filtered(
         return actions;
     }
 
-    if let Some(action) = if_to_case::source_action_if_to_case(workspace, uri, &text, range) {
+    if let Some(action) = if_to_case::source_action_if_to_case_in(uri, &text, &tree, range) {
         actions.push(action);
     }
 
     if let Some(action) =
-        with_elimination::source_action_eliminate_with(workspace, uri, &text, range)
+        with_elimination::source_action_eliminate_with_in(workspace, uri, &text, &tree, range)
     {
         actions.push(action);
     }
 
-    if let Some(action) = make_local::source_action_make_local(workspace, uri, &text, range) {
+    if let Some(action) =
+        make_local::source_action_make_local_in(workspace, uri, &text, &tree, range)
+    {
         actions.push(action);
     }
 
-    actions.extend(implement_interface::source_action_implement_interface(
-        workspace, uri, &text, range,
+    actions.extend(implement_interface::source_action_implement_interface_in(
+        workspace, uri, &text, &tree, range,
     ));
 
     if let Some(action) = add_parens::source_action_add_parens(workspace, uri, &text, range) {
@@ -733,6 +739,8 @@ mod namespace;
 mod promoted;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod tests_hook;
 mod with_elimination;
 
 #[cfg(test)]

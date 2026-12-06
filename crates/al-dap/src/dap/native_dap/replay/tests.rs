@@ -1484,10 +1484,7 @@ fn a_stop_in_the_second_object_after_header_rows_shows_its_file_line() {
     assert_eq!(lines, vec![(json!(8), json!(8)), (json!(16), json!(16))]);
 }
 
-#[test]
-fn breakpoints_queued_before_a_replay_launch_get_events_with_their_ids() {
-    let mut s = two_objects_session();
-    let seq = AtomicU64::new(1);
+fn queued_snap_lines() -> crate::dap::native_dap::PendingBreakpoints {
     let mut pending = HashMap::new();
     pending.insert(
         SNAP_FILE.to_string(),
@@ -1496,24 +1493,149 @@ fn breakpoints_queued_before_a_replay_launch_get_events_with_their_ids() {
             ids: vec![901, 902],
         },
     );
-    let events = queued_breakpoint_events(&mut s, pending, &snap_object, &seq);
-    let rows: Vec<(String, i64, bool, i64)> = events
+    pending
+}
+
+/// A replay launch with a queued breakpoint writes the response, the
+/// snappoints event, the breakpoint events with the queued ids, then the
+/// notices, and the sequence numbers rise in that order.
+#[test]
+fn a_replay_launch_writes_its_messages_in_sequence_order() {
+    let mut s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    let messages = launch_messages(
+        &mut s,
+        queued_snap_lines(),
+        &snap_object,
+        &seq,
+        (4, "launch"),
+        &["a notice".to_string()],
+    );
+    let kinds: Vec<String> = messages
         .iter()
-        .map(|e| {
-            (
-                e["event"].as_str().unwrap().to_string(),
-                e["body"]["breakpoint"]["id"].as_i64().unwrap(),
-                e["body"]["breakpoint"]["verified"].as_bool().unwrap(),
-                e["body"]["breakpoint"]["line"].as_i64().unwrap(),
-            )
+        .map(|m| {
+            m["event"]
+                .as_str()
+                .or(m["command"].as_str())
+                .unwrap()
+                .to_string()
         })
         .collect();
     assert_eq!(
-        rows,
-        vec![
-            ("breakpoint".to_string(), 901, true, 5),
-            ("breakpoint".to_string(), 902, true, 13)
+        kinds,
+        [
+            "launch",
+            "al/updateSnappointsEvent",
+            "breakpoint",
+            "breakpoint",
+            "output"
         ]
     );
-    assert!(events.iter().all(|e| e["body"]["reason"] == "changed"));
+    let seqs: Vec<i64> = messages
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    let rows: Vec<(i64, bool, i64)> = messages[2..4]
+        .iter()
+        .map(|e| {
+            assert_eq!(e["body"]["reason"], "changed");
+            let row = &e["body"]["breakpoint"];
+            (
+                row["id"].as_i64().unwrap(),
+                row["verified"].as_bool().unwrap(),
+                row["line"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(901, true, 5), (902, true, 13)]);
+}
+
+/// After the launch, a `setBreakpoints` that sends a queued line again
+/// answers it with the queued id. A line taken out loses its id.
+#[test]
+fn queued_ids_are_kept_by_later_requests() {
+    let mut s = two_objects_session();
+    let seq = AtomicU64::new(1);
+    launch_messages(
+        &mut s,
+        queued_snap_lines(),
+        &snap_object,
+        &seq,
+        (4, "launch"),
+        &[],
+    );
+    let mut ids = |lines: &[i64]| -> Vec<i64> {
+        let request = json!({
+            "source": {"path": SNAP_FILE},
+            "breakpoints": lines.iter().map(|l| json!({"line": l})).collect::<Vec<_>>(),
+        });
+        let reply = s
+            .handle(&seq, 9, "setBreakpoints", &request, &snap_object)
+            .unwrap();
+        reply.messages[0]["body"]["breakpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect()
+    };
+    assert_eq!(ids(&[5, 13]), [901, 902]);
+    assert_eq!(ids(&[13, 5]), [902, 901]);
+    assert_eq!(ids(&[5]), [901]);
+    let again = ids(&[5, 13]);
+    assert_eq!(again[0], 901);
+    assert!(again[1] != 902 && again[1] != 0, "{again:?}");
+}
+
+/// A named pipe with no writer as the snapshot file fails the launch instead
+/// of waiting for a writer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_named_pipe_as_the_snapshot_fails_the_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.zip");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let st = test_state();
+    let launch = run_request_on(
+        &st,
+        "launch",
+        json!({"snapshotFileName": fifo.display().to_string()}),
+    );
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), launch).await;
+    let Ok((_, frames)) = outcome else {
+        // Let the blocked read finish so the runtime can shut down.
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        panic!("the launch waited 30 seconds on a named pipe with no writer");
+    };
+    assert_eq!(frames[0]["success"], false);
+    let message = frames[0]["message"].as_str().unwrap();
+    assert!(message.contains("not a regular file"), "{message}");
+}
+
+/// A snapshot file over the size cap fails the launch before it is read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_snapshot_over_the_size_cap_fails_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.zip");
+    // Sparse: no data blocks are written.
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(al_bc::bc_client::MAX_BC_BINARY_RESPONSE_BYTES + 1)
+        .unwrap();
+    let st = test_state();
+    let (_, frames) = run_request_on(
+        &st,
+        "launch",
+        json!({"snapshotFileName": big.display().to_string()}),
+    )
+    .await;
+    assert_eq!(frames[0]["success"], false);
+    let message = frames[0]["message"].as_str().unwrap();
+    assert!(message.contains("larger than"), "{message}");
 }

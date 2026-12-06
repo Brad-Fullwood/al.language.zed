@@ -173,55 +173,40 @@ fn scan_file_for_obsolete(
     counts: Option<&HashMap<String, u32>>,
     results: &mut Vec<ObsoleteEntry>,
 ) {
-    scan_node(
-        file_tree.root_node(),
-        file_text.as_bytes(),
-        file_path,
-        "",
-        counts,
-        results,
-    );
-}
-
-/// Walk one file, reporting every declaration that carries an obsoletion.
-///
-/// `object_name` is the object enclosing `node`, tracked as the walk descends
-/// so a file holding several objects attributes each element to its own.
-fn scan_node(
-    node: tree_sitter::Node,
-    source: &[u8],
-    file_path: &str,
-    object_name: &str,
-    counts: Option<&HashMap<String, u32>>,
-    results: &mut Vec<ObsoleteEntry>,
-) {
-    let mut object_name = object_name;
-    let owned_object_name;
-    if node.kind() == "object_declaration" {
-        owned_object_name = node
-            .child_by_field_name("name")
-            .and_then(|name| al_syntax::node_text_clean(name, source))
-            .unwrap_or_default();
-        object_name = &owned_object_name;
-    }
-
-    if let Some((kind, symbol, obsoletion)) = declared_obsoletion(node, source, object_name) {
-        results.push(ObsoleteEntry {
-            object: object_name.to_string(),
-            caller_count: Some(caller_count(counts, &symbol)),
-            symbol,
-            kind,
-            state: obsoletion.state,
-            reason: obsoletion.reason,
-            tag: obsoletion.tag,
-            file: Some(file_path.to_string()),
-            line: Some(node.start_position().row as u32 + 1),
-        });
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        scan_node(child, source, file_path, object_name, counts, results);
+    let source = file_text.as_bytes();
+    // An explicit stack, so a file with deeply nested blocks cannot overflow
+    // the thread stack. Each entry carries the name of the object that
+    // encloses the node, so a file holding several objects attributes each
+    // element to its own. Children are pushed in reverse to keep the
+    // document order of a recursive walk.
+    let mut names: Vec<String> = vec![String::new()];
+    let mut stack: Vec<(tree_sitter::Node, usize)> = vec![(file_tree.root_node(), 0)];
+    while let Some((node, mut name_index)) = stack.pop() {
+        if node.kind() == "object_declaration" {
+            names.push(
+                node.child_by_field_name("name")
+                    .and_then(|name| al_syntax::node_text_clean(name, source))
+                    .unwrap_or_default(),
+            );
+            name_index = names.len() - 1;
+        }
+        let object_name = names[name_index].as_str();
+        if let Some((kind, symbol, obsoletion)) = declared_obsoletion(node, source, object_name) {
+            results.push(ObsoleteEntry {
+                object: object_name.to_string(),
+                caller_count: Some(caller_count(counts, &symbol)),
+                symbol,
+                kind,
+                state: obsoletion.state,
+                reason: obsoletion.reason,
+                tag: obsoletion.tag,
+                file: Some(file_path.to_string()),
+                line: Some(node.start_position().row as u32 + 1),
+            });
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, name_index)));
     }
 }
 

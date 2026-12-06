@@ -6,8 +6,9 @@
 //! workspace and of the dependency summaries. An edit inside a procedure body
 //! changes none of the nodes or entries, only workspace call edges. After
 //! such an edit the build keeps the insight graph and the node table of the
-//! last full build, resolves the workspace edges again, and replays the
-//! recorded dependency summary edges.
+//! last full build, adds the workspace edges from the call rows of each file
+//! (read again only for the edited files, see `call_rows.rs`), and replays
+//! the recorded dependency summary edges.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,10 @@ pub(crate) struct CallGraphReuse {
     edited: Mutex<EditedFiles>,
     reused_builds: AtomicU64,
     summary_replays: AtomicU64,
+    /// Files whose call sites a build or a pass read, across builds. For
+    /// tests.
+    call_site_files: AtomicU64,
+    pub(crate) rows: Mutex<crate::call_rows::CallRowCache>,
 }
 
 impl Default for CallGraphReuse {
@@ -62,6 +67,8 @@ impl Default for CallGraphReuse {
             edited: Mutex::new(EditedFiles::Unknown),
             reused_builds: AtomicU64::new(0),
             summary_replays: AtomicU64::new(0),
+            call_site_files: AtomicU64::new(0),
+            rows: Mutex::default(),
         }
     }
 }
@@ -81,6 +88,24 @@ impl CallGraphReuse {
     /// Drop the kept build, so its graph is freed before the next full build.
     pub(crate) fn forget(&self) {
         *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Tag the kept build with insight revision `to` when it is tagged with
+    /// `from`.
+    pub(crate) fn advance_kept_revision(&self, from: u64, to: u64) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = kept.as_mut().filter(|kept| kept.insight_revision == from) {
+            kept.insight_revision = to;
+        }
+    }
+
+    /// Take the edits for a build. The returned guard puts them back unless
+    /// the build keeps them.
+    fn take_edits(&self) -> TakenEdits<'_> {
+        TakenEdits {
+            reuse: self,
+            taken: Some(self.take_edited()),
+        }
     }
 
     fn take_edited(&self) -> EditedFiles {
@@ -107,6 +132,33 @@ impl CallGraphReuse {
     }
 }
 
+/// The edits a build took. Dropped without [`TakenEdits::keep`], on every
+/// early return and error of the build, it puts them back, so the build after
+/// a failed one still checks them.
+struct TakenEdits<'a> {
+    reuse: &'a CallGraphReuse,
+    taken: Option<EditedFiles>,
+}
+
+impl TakenEdits<'_> {
+    fn edits(&self) -> &EditedFiles {
+        self.taken.as_ref().unwrap_or(&EditedFiles::Unknown)
+    }
+
+    /// The build succeeded and the edits are its own.
+    fn keep(mut self) {
+        self.taken = None;
+    }
+}
+
+impl Drop for TakenEdits<'_> {
+    fn drop(&mut self) {
+        if let Some(taken) = self.taken.take() {
+            self.reuse.restore_edited(taken);
+        }
+    }
+}
+
 /// A call graph and the insight graph it was built from.
 pub(crate) type BuiltGraphs = (Arc<InsightGraph>, CallGraph);
 
@@ -122,8 +174,8 @@ impl Workspace {
         dependency_fingerprint: &DependencyFingerprint,
         dependency_files: &[SummarizedFile<'_>],
     ) -> Option<BuiltGraphs> {
-        let edited = self.call_graph_reuse.take_edited();
-        let EditedFiles::Known(edited) = edited else {
+        let taken = self.call_graph_reuse.take_edits();
+        let EditedFiles::Known(edited) = taken.edits() else {
             return None;
         };
         let (insight, nodes, high_fanout) = {
@@ -139,7 +191,7 @@ impl Workspace {
             {
                 return None;
             }
-            for path in &edited {
+            for path in edited {
                 let objects =
                     al_insight::calls::collect_workspace_objects_in(&self.file_index, path).ok()?;
                 let now = al_insight::calls::workspace_objects_fingerprint(&objects);
@@ -159,10 +211,9 @@ impl Workspace {
         };
 
         let mut call_graph = CallGraph::with_node_table(&nodes, &insight);
-        al_insight::calls::populate_workspace_call_edges(
-            &self.file_index,
-            &self.symbols,
-            &insight,
+        let rows = self.workspace_call_rows(&insight).ok()?;
+        al_insight::calls::populate_call_edges_from_rows(
+            rows.iter().flat_map(|file| file.iter()),
             &mut call_graph,
         )
         .ok()?;
@@ -198,6 +249,7 @@ impl Workspace {
         self.call_graph_reuse
             .reused_builds
             .fetch_add(1, Ordering::Relaxed);
+        taken.keep();
         Some((insight, call_graph))
     }
 
@@ -211,14 +263,8 @@ impl Workspace {
     ) -> Result<(BuiltGraphs, FullBuildRecord), CallGraphBuildError> {
         // Edits from here on are checked by the next build. A build that
         // fails puts them back, so the build after it still checks them.
-        let taken = self.call_graph_reuse.take_edited();
-        let objects = match al_insight::calls::collect_workspace_objects(&self.file_index) {
-            Ok(objects) => objects,
-            Err(error) => {
-                self.call_graph_reuse.restore_edited(taken);
-                return Err(error.into());
-            }
-        };
+        let taken = self.call_graph_reuse.take_edits();
+        let objects = al_insight::calls::collect_workspace_objects(&self.file_index)?;
         al_insight::calls::write_workspace_entries(&self.symbols, &objects);
         let symbols_generation = self.symbols.generation();
         let mut fingerprints: HashMap<PathBuf, Vec<u8>> = HashMap::new();
@@ -238,12 +284,12 @@ impl Workspace {
 
         let mut call_graph = CallGraph::build_from_insight(&insight);
         let nodes = call_graph.node_table();
-        al_insight::calls::populate_workspace_call_edges(
-            &self.file_index,
-            &self.symbols,
-            &insight,
+        let rows = self.workspace_call_rows(&insight)?;
+        al_insight::calls::populate_call_edges_from_rows(
+            rows.iter().flat_map(|file| file.iter()),
             &mut call_graph,
         )?;
+        drop(rows);
         al_insight::calls::link_interface_implementers(&self.symbols, &insight, &mut call_graph);
         let high_fanout = al_insight::calls::run_summary_pass_recorded(
             dependency_files,
@@ -252,6 +298,7 @@ impl Workspace {
             &mut call_graph,
             SummaryPass::HighFanout,
         )?;
+        taken.keep();
         Ok((
             (insight, call_graph),
             FullBuildRecord {
@@ -365,6 +412,23 @@ impl Workspace {
         )
     }
 
+    /// Count `files` whose call sites a build or a pass read.
+    #[doc(hidden)]
+    pub fn note_call_site_files(&self, files: usize) {
+        self.call_graph_reuse
+            .call_site_files
+            .fetch_add(files as u64, Ordering::Relaxed);
+    }
+
+    /// How many files have had their call sites read, across the call graph
+    /// builds and the transaction passes of this workspace. For tests.
+    #[doc(hidden)]
+    pub fn call_site_files_read(&self) -> u64 {
+        self.call_graph_reuse
+            .call_site_files
+            .load(Ordering::Relaxed)
+    }
+
     /// Bytes held by the recorded dependency summary passes of the kept
     /// build, without allocator overhead. For tests.
     #[doc(hidden)]
@@ -430,5 +494,54 @@ mod tests {
             paths.contains(&missing),
             "the failed build dropped {missing:?}"
         );
+    }
+
+    /// A full build that fails inside the row walk, after the objects and the
+    /// insight graph were built, puts the edits it took back.
+    #[test]
+    fn a_full_build_that_fails_in_the_row_walk_keeps_the_edited_paths() {
+        let workspace = Workspace::new();
+        let path = PathBuf::from("/ws/Real.al");
+        workspace.file_index.add_file(
+            path.clone(),
+            "codeunit 50000 Real\n{\n    procedure Run()\n    begin\n    end;\n}".to_string(),
+        );
+        drop(workspace.call_graph_reuse.take_edited());
+        workspace.call_graph_reuse.note_edit(&path);
+
+        crate::call_rows::FAIL_ROW_WALK.set(true);
+        let built = workspace.full_call_graph_build(&[]);
+        crate::call_rows::FAIL_ROW_WALK.set(false);
+        assert!(
+            matches!(
+                built,
+                Err(CallGraphBuildError::SourceGraph(
+                    al_insight::calls::SourceGraphError::MissingCachedParse { .. }
+                ))
+            ),
+            "the build fails in the row walk"
+        );
+
+        let EditedFiles::Known(paths) = workspace.call_graph_reuse.take_edited() else {
+            panic!("the failed build left the edits unknown");
+        };
+        assert!(paths.contains(&path), "the failed build dropped {path:?}");
+    }
+
+    /// A reuse that finds no kept build gives the edits back, so the full
+    /// build after it still sees them.
+    #[test]
+    fn a_reuse_that_falls_back_keeps_the_edited_paths() {
+        let workspace = Workspace::new();
+        let path = PathBuf::from("/ws/Real.al");
+        drop(workspace.call_graph_reuse.take_edited());
+        workspace.call_graph_reuse.note_edit(&path);
+
+        assert!(workspace.reuse_call_graph(0, &Vec::new(), &[]).is_none());
+
+        let EditedFiles::Known(paths) = workspace.call_graph_reuse.take_edited() else {
+            panic!("the reuse left the edits unknown");
+        };
+        assert!(paths.contains(&path), "the reuse dropped {path:?}");
     }
 }

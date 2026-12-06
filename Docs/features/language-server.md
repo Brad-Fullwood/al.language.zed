@@ -46,12 +46,12 @@ Each feature below names the query module that implements the (transport-agnosti
 | **Rename / prepare rename** | `queries/rename.rs` | Produces a `WorkspaceEdit`. Local variables/parameters are renamed only within their procedure to avoid clobbering same-named identifiers elsewhere. Cross-file symbols rename workspace-wide. Symbols declared in a symbol package (objects, fields and procedures of dependencies) are not renamed, since their declaration is read only. Preserves `"quoted"` identifiers. |
 | **Document symbols** | `queries/symbols.rs` (+ `al-syntax/src/symbols/`) | Hierarchical outline (object → procedures/triggers/events/fields/keys/enum values/controls). |
 | **Workspace symbols** | `queries/search.rs` | Case-insensitive substring search across objects and child members. |
-| **Semantic tokens** | `queries/semantic_tokens.rs` (+ `syntax/tokens.rs`) | Full-document, delta-encoded. `spawn_blocking`. |
+| **Semantic tokens** | `queries/semantic_tokens.rs` (+ `al-syntax/src/tokens.rs`) | Full-document, delta-encoded. `spawn_blocking`. |
 | **Inlay hints** | `queries/inlay_hints.rs` | Parameter-name hints at call sites (default on) and return-type hints on procedures (default off), with type-aware overload resolution. Uses cached doc symbols where available. |
 | **CodeLens** | `queries/code_lens/` | Reference-count lenses on procedures/triggers/events. Profiler lenses (`⏱ Xms · N calls`) when an `.alcpuprofile` is loaded. Test status lenses (NotRun/Running/Pass/Fail/Skip) on `[Test]` procedures, carrying a `TestTarget`. |
 | **Signature help** | `queries/signature.rs` | Parameter list with active-parameter highlight. Overload picked by parameter count, widest as fallback. |
 | **Formatting / range formatting** | `server/formatting.rs` (+ `al-syntax/src/formatting/`) | Takes indentation from the request's `tabSize`/`insertSpaces` and the rest from the `al.formatting.*` settings. Range formatting uses whole-document indent context. `al-explorer format` reads `.alformat.json` through `queries/format.rs` instead. |
-| **Folding** | `queries/folding.rs` (+ `syntax/folding.rs`) | Blocks, procedures, comment runs. |
+| **Folding** | `queries/folding.rs` (+ `al-syntax/src/folding.rs`) | Blocks, procedures, comment runs. |
 | **Diagnostics** | `queries/diagnostics.rs` + `server/diagnostics.rs` | Two-phase (below). |
 
 ### Two-phase diagnostics
@@ -68,7 +68,38 @@ Each feature below names the query module that implements the (transport-agnosti
 
 With `al.diagnosticsScope: "project"`, a keystroke refreshes only the edited file on the 400 ms
 debounce. The whole-workspace republish runs on a longer (5 s) debounce after a typing burst and on
-every save, so typing no longer costs O(workspace) per pause.
+every save.
+
+### What the project pass reuses
+
+The project pass keeps each rule's result per file and recomputes only the files whose parse
+changed. A file's entry is keyed on the parse the parse cache holds for it (an `Arc`, compared by
+pointer) and on the inputs the rule reads from other files. When those inputs change, every file
+is recomputed once.
+
+| Result | Read from other files | Code |
+| --- | --- | --- |
+| Call rows of the call graph | the insight graph, the symbol index generation | `al-workspace/src/call_rows.rs` |
+| Transaction effects (`AL-NL003/4`) | the insight graph | `queries/transaction_lint.rs` |
+| Parse errors and file lint rules | nothing | `queries/diagnostics.rs` |
+| Table binding findings | package tables, workspace table names | `queries/diagnostics.rs` |
+| Obsolete call findings | obsolete names, workspace methods, package generation | `queries/obsolete_usage.rs` |
+| Architecture violations | the `.alarch.json` rules | `queries/arch_lint.rs` |
+| Code lens declarations and reference sites | package and symbol generations, every file's declarations | `queries/code_lens/references.rs` |
+
+A body edit keeps the insight graph, so the call graph is rebuilt from the stored rows of the other
+files. The pass takes its snapshot under the workspace generation read guard and computes without
+it, so a `didChange` is applied while it runs. A result computed while the workspace moved is
+dropped and the pass runs again. Its third attempt holds the guard. A cancelled pass stops between
+files and stores nothing.
+
+The pass sends `publishDiagnostics` only for a file whose diagnostics or document version changed
+since the last send (`al-workspace/src/sent_diagnostics.rs` keeps one hash per URI), and an empty
+list for a file whose findings went away. Reopening a document and a settings change send every
+file again. Each send takes the publication lock on its own, so a single document publish waits for
+one send and not the whole pass.
+
+Code lens reference counts use the same per file entries and run without the generation read guard.
 
 The server pushes diagnostics (`publishDiagnostics`). It does not advertise pull
 (`textDocument/diagnostic`) or workspace diagnostics, for the reason given in
@@ -106,7 +137,7 @@ startup and on `al.reindex`, and the other packages load.
 
 ## LSP execute commands
 
-Handled in `server/commands.rs`:
+`execute_command` in `server/lsp/mod.rs` matches the command. The handlers are in `server/commands.rs` and `server/workspace/`:
 
 | Command | Effect |
 | --- | --- |

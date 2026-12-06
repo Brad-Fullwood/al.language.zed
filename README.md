@@ -115,10 +115,11 @@ Zed was seen to start `al-lsp mcp` and let it index the project while the projec
 Restricted Mode, although Zed's dialog says Restricted Mode prevents MCP server integrations.
 `al-lsp` applies its own [project trust](Docs/features/project-trust.md) there: until
 `al-explorer trust` records the project, the MCP server drops the project's privileged settings
-and names them in its log and in the `instructions` it hands the agent. At startup it reads the
-project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
-dotnet tool store. Only when neither has it does it run `which al` (`where al` on Windows) from
-`PATH`. It starts no other program at startup and runs no program or assembly the project names.
+and names them in its log and in the `instructions` it hands the agent. On the first tool call
+it reads the project's AL files and symbol packages and looks for the AL toolchain in `AL_TOOL_PATH` and the
+dotnet tool store, then in the `PATH` folders, which it reads itself without starting a program.
+It skips a relative `PATH` entry and a toolchain inside the project folder. It starts no program at
+startup and runs no program or assembly the project names.
 The .NET bridge loads later, on a tool call that needs it, from the al-lsp install and the AL
 toolchain. A tool call that builds runs `alc` without the dropped settings.
 
@@ -127,7 +128,8 @@ Current MCP tools:
 - `al_call` - invoke any method in the shared daemon tool catalog, so every daemon method is reachable from MCP.
 - `al_snapshot` - snapshot debugging: start (with optional snappoints), status, finish, list, show.
 - `al_debug` - retain and drive a Business Central debug session across agent calls (`start` launches
-  the session in launch style. There is no `attach` command. The session supports conditional
+  the session in launch style and refuses `breakOnNext` and `sessionId`. There is no `attach`
+  command. The session supports conditional
   breakpoints, state, stack, locals/globals/expansion, evaluate, step, continue, history and stop).
 - `al_build` - compile the project and return success, diagnostics, and `.app` path.
 - `al_downloadsymbols` - download dependency symbol packages into `.alpackages`.
@@ -175,6 +177,8 @@ The plugin drives `al-lsp` and `al-explorer` and does not ship them.
 repository, `PATH`, then `$CLAUDE_PLUGIN_DATA/bin`. The two binaries have to
 sit in the same directory, because `al-explorer` starts the daemon by looking
 next to itself first.
+
+The skill recipes use `jq` to filter results, and every recipe also works without it by dropping the `| jq ...` part.
 
 If none of those has both binaries, the `SessionStart` hook
 (`plugin/scripts/al-session-context.sh`) runs `plugin/scripts/al-fetch-release.sh`
@@ -402,7 +406,7 @@ The CLI command surface includes:
 - Tests: `tests`, `test-run`, `test-run-all`, `test-coverage`, `test-mutate`, `test-affected`, `test-classify`, `test-snapshot`, `test-results`.
 - Translation: `xlf`.
 
-Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot capture|validate|replay|diff`, and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
+Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot validate|diff` (`capture` and `replay` are not available yet), and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
 
 ### Daemon Protocol
 

@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// A2-neon-07: the Run Test lens runs a local test and stores its result,
+/// The Run Test lens runs a local test and stores its result,
 /// with no launch configuration in the project.
 #[tokio::test]
 async fn run_test_runs_a_local_test_without_a_launch_configuration() {
@@ -60,7 +60,7 @@ fn a_skipped_lens_run_says_live_business_central() {
     assert!(message.contains(al_test::test_runner::LIVE_BC_SKIP_MESSAGE));
 }
 
-/// A2-codex-18: a report that runs past its timeout is killed.
+/// A report that runs past its timeout is killed.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_timed_out_report_process_is_killed() {

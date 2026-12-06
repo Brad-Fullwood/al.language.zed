@@ -554,6 +554,8 @@ where
                 snappoints: points,
                 allow_production: request.4,
                 profile: None,
+                reserved: None,
+                deadline: None,
             },
         )
         .await;
@@ -574,7 +576,6 @@ where
         };
         let context = started.record.debugging_context.clone();
         let attach_kind = started.attach_kind;
-        let save_error = started.save_error.clone();
         let record = Arc::new(Mutex::new(started.record));
         let poll = self.spawn_status_poll(record.clone(), config.clone(), request.4);
         if let Some(state) = self.capture.slot.lock().await.as_mut() {
@@ -597,10 +598,6 @@ where
                 self.emit_output(out, "console", format!("{warning}\r\n"))
                     .await?;
             }
-        }
-        if let Some(error) = save_error {
-            self.emit_output(out, "stderr", format!("{error}\r\n"))
-                .await?;
         }
         self.emit_output(
             out,

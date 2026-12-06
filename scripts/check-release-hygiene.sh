@@ -231,7 +231,7 @@ check_release_notes() {
 # README, Cargo.toml and the plugin manifest say MIT. The repository root and
 # each release archive carry the text, which the MIT terms ask of every copy.
 check_license() {
-    local workflow=".github/workflows/release.yml" staged
+    local workflow=".github/workflows/release.yml" staged notices="THIRD-PARTY-NOTICES.txt" allowed accepted
     [ -s LICENSE ] || fail "missing LICENSE at the repository root: README and Cargo.toml say MIT"
     [ "$(head -n 1 LICENSE)" = "MIT License" ] || fail "LICENSE does not start with 'MIT License', and Cargo.toml says license = \"MIT\""
     [ -f "${workflow}" ] || fail "missing ${workflow}"
@@ -239,6 +239,27 @@ check_license() {
     staged="$(grep -cE '^[[:space:]]*(cp LICENSE "\$STAGE/"|Copy-Item "LICENSE" \$stage)$' "${workflow}" || true)"
     [ "${staged}" -eq 2 ] || fail "${workflow} must copy LICENSE into the Unix and the Windows archive (found ${staged} of 2 copy lines)"
     ok "LICENSE present and staged into both release archives"
+
+    # The notices file is written by scripts/gen-third-party-notices.sh. CI runs
+    # that script with --check, which compares the file with Cargo.lock.
+    [ -s "${notices}" ] || fail "missing ${notices}: run scripts/gen-third-party-notices.sh and commit the file"
+    [ "$(head -n 1 "${notices}")" = "Third party notices for al-lsp and al-explorer" ] \
+        || fail "${notices} does not start with the heading scripts/gen-third-party-notices.sh writes"
+    # shellcheck disable=SC2016 # $STAGE and $stage are text of the workflow file
+    staged="$(grep -cE '^[[:space:]]*(cp THIRD-PARTY-NOTICES\.txt "\$STAGE/"|Copy-Item "THIRD-PARTY-NOTICES\.txt" \$stage)$' "${workflow}" || true)"
+    [ "${staged}" -eq 2 ] || fail "${workflow} must copy ${notices} into the Unix and the Windows archive (found ${staged} of 2 copy lines)"
+    # A licence cargo-deny allows and cargo-about does not accept stops the
+    # notices at the next dependency change, so the two lists are kept equal.
+    allowed="$(awk '/^allow = \[/ { on = 1; next } on && /^\]/ { exit } on' deny.toml | sed -n 's/^[[:space:]]*"\(.*\)",[[:space:]]*$/\1/p' | LC_ALL=C sort)"
+    accepted="$(awk '/^accepted = \[/ { on = 1; next } on && /^\]/ { exit } on' about.toml | sed -n 's/^[[:space:]]*"\(.*\)",[[:space:]]*$/\1/p' | LC_ALL=C sort)"
+    [ -n "${allowed}" ] || fail "no licence found in the allow list of deny.toml"
+    [ "${allowed}" = "${accepted}" ] || fail "the accepted list of about.toml differs from the allow list of deny.toml"
+    ok "${notices} present, staged into both release archives, licence lists agree"
+    # The workflow text shows the copy lines. What an archive really holds is
+    # checked by scripts/check-release-archive.sh at packaging time.
+    staged="$(grep -cE '^[[:space:]]*(run: )?bash scripts/check-release-archive\.sh "' "${workflow}" || true)"
+    [ "${staged}" -eq 2 ] || fail "${workflow} must run scripts/check-release-archive.sh on the Unix and the Windows archive (found ${staged} of 2 calls)"
+    ok "both release archives are checked against their digest list before upload"
 }
 
 # examples/zed-settings.jsonc tells users which schema to load. A URL that names an
@@ -604,20 +625,30 @@ path_state_fingerprint() {
     } | git hash-object --stdin
 }
 
-# The generators rewrite languages/al and tree-sitter-al. Uncommitted edits there
-# would be overwritten, and the before/after comparison could not show them.
-# `git status --porcelain` also lists untracked files.
+# A generator rewrites its outputs in place. Uncommitted edits there would be
+# overwritten, and the before/after comparison could not show them.
+# `git status --porcelain` also lists untracked files. The arguments are the
+# paths the mode about to run can write.
 refuse_uncommitted_generated_paths() {
     local dirty
-    dirty="$(git status --porcelain -- languages/al tree-sitter-al)"
+    dirty="$(git status --porcelain -- "$@")"
     if [ -n "${dirty}" ]; then
         printf '%s\n' "${dirty}" >&2
-        fail "uncommitted changes under languages/al or tree-sitter-al (listed above); commit or revert them before running a generator"
+        fail "uncommitted changes under $* (listed above); commit or revert them before running a generator"
+    fi
+}
+
+# `make grammar` and the full regeneration write the theme file as well as the
+# grammar and the language folder. The refusal runs before every other check, so
+# a refused run has changed no file.
+refuse_uncommitted_regeneration_outputs() {
+    if [ "${REGENERATE}" -eq 1 ] || [ "${FULL_REGENERATE}" -eq 1 ]; then
+        refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     fi
 }
 
 check_zed_language_generated() {
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al
     local before after
     before="$(path_state_fingerprint languages/al)"
     cargo run --manifest-path tree-sitter-al/generator/Cargo.toml --release --bin al-gen -- --zed-language-only
@@ -632,7 +663,7 @@ check_zed_language_generated() {
 
 check_regenerate_clean() {
     [ "${REGENERATE}" -eq 1 ] || return 0
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     local paths=(
         tree-sitter-al/grammar.js tree-sitter-al/src tree-sitter-al/queries
         tree-sitter-al/data themes/bc-themes.json languages/al
@@ -650,7 +681,7 @@ check_regenerate_clean() {
 
 check_full_regenerate_clean() {
     [ "${FULL_REGENERATE}" -eq 1 ] || return 0
-    refuse_uncommitted_generated_paths
+    refuse_uncommitted_generated_paths languages/al tree-sitter-al themes/bc-themes.json
     [ -n "${AL_EXTENSION_PATH:-}" ] \
         || fail "--full-regenerate requires AL_EXTENSION_PATH to name a pinned unpacked Microsoft AL extension"
     [ -d "${AL_EXTENSION_PATH}" ] \
@@ -703,6 +734,7 @@ elif [ -z "${CHANGED_SINCE}" ] && [ -n "${TAG_NAME}" ]; then
     CHANGED_SINCE="$(previous_tag_before "${TAG_NAME}" || true)"
 fi
 
+refuse_uncommitted_regeneration_outputs
 check_versions
 check_release_notes
 check_example_schema_tag

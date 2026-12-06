@@ -371,19 +371,61 @@ impl StagedInput {
 struct StagedPass {
     /// Every URI with diagnostics, with the input they were computed from.
     reports: Vec<(Url, StagedInput, Vec<Diagnostic>)>,
-    /// The input of every URI the publish step may clear: each one in the
-    /// published set, or the forced clear, that has no report.
+    /// The input of every other URI the snapshot read: each indexed file
+    /// without a report, each URI in the published set, and the forced clear.
+    /// The publish step clears a URI only with its input from here.
     clears: std::collections::HashMap<Url, StagedInput>,
 }
 
-/// Compute the bridge-free project diagnostic generation used by push
-/// diagnostics. Cached semantic diagnostics are merged only when they belong
-/// to the exact current open-document `Arc` and client version.
-async fn compute_workspace_push_diagnostics(
-    workspace: std::sync::Arc<al_workspace::Workspace>,
-    semantic_cache: &tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
+/// What the project pass reads under the generation read guard: the parse
+/// entries it computes from, and the input of each URI it may report or
+/// clear, all from one generation.
+struct ProjectSnapshot {
+    files: Vec<al_workspace::IndexedFile>,
+    inputs: std::collections::HashMap<Url, StagedInput>,
+}
+
+/// Take the [`ProjectSnapshot`]. The caller holds the generation read guard.
+async fn take_project_snapshot(
+    workspace: &al_workspace::Workspace,
     published_uris: &tokio::sync::Mutex<std::collections::HashSet<Url>>,
     force_clear_uri: Option<&Url>,
+) -> Result<ProjectSnapshot, WorkspaceDiagnosticError> {
+    let files = al_analysis::queries::diagnostics::project_snapshot(workspace)
+        .map_err(|error| WorkspaceDiagnosticError::Analysis(error.to_string()))?;
+    let mut inputs = std::collections::HashMap::new();
+    for file in &files {
+        let Ok(uri) = Url::from_file_path(&file.path) else {
+            return Err(WorkspaceDiagnosticError::InvalidFilePath(file.path.clone()));
+        };
+        let document = workspace.documents.get_text_and_client_version(&uri);
+        inputs.insert(
+            uri,
+            StagedInput {
+                path: Some(file.path.clone()),
+                source: Some(Arc::clone(&file.entry)),
+                document,
+            },
+        );
+    }
+    let published: Vec<Url> = published_uris.lock().await.iter().cloned().collect();
+    for uri in published.into_iter().chain(force_clear_uri.cloned()) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(uri) {
+            let input = StagedInput::read(workspace, entry.key().to_file_path().ok(), entry.key());
+            entry.insert(input);
+        }
+    }
+    Ok(ProjectSnapshot { files, inputs })
+}
+
+/// Compute the bridge-free project diagnostic generation used by push
+/// diagnostics from `snapshot`. Cached semantic diagnostics are merged only
+/// when they belong to the exact current open-document `Arc` and client
+/// version.
+async fn compute_workspace_push_diagnostics(
+    workspace: std::sync::Arc<al_workspace::Workspace>,
+    snapshot: ProjectSnapshot,
+    semantic_cache: &tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
 ) -> Result<StagedPass, WorkspaceDiagnosticError> {
     let config = workspace.config.read().await.clone();
     let config = native_lint_config(&workspace, config).await;
@@ -394,9 +436,13 @@ async fn compute_workspace_push_diagnostics(
         .as_ref()
         .map(|project| project.root.clone());
     let worker_workspace = std::sync::Arc::clone(&workspace);
-    let native = tokio::task::spawn_blocking(move || {
-        al_analysis::queries::diagnostics::workspace_syntax_diagnostics_at_root(
+    let ProjectSnapshot { files, mut inputs } = snapshot;
+    // With the cancel flag of the debounced task, so an aborted pass stops
+    // its walk between files.
+    let native = crate::server::cancel::spawn_blocking(move || {
+        al_analysis::queries::diagnostics::workspace_syntax_diagnostics_of(
             &worker_workspace,
+            files,
             &config,
             project_root.as_deref(),
         )
@@ -423,31 +469,24 @@ async fn compute_workspace_push_diagnostics(
         if diagnostics.is_empty() && !semantic_uris.contains(&uri) {
             continue;
         }
-        let input = StagedInput::read(&workspace, Some(path), &uri);
+        // A finding on a path the snapshot did not hold (a configuration
+        // file) is sent only while that path has no parse and no document.
+        let input = inputs.remove(&uri).unwrap_or(StagedInput {
+            path: Some(path),
+            source: None,
+            document: None,
+        });
         reports.push((uri, input, diagnostics));
     }
-
-    let reported: std::collections::HashSet<&Url> = reports.iter().map(|(uri, _, _)| uri).collect();
-    let candidates: Vec<Url> = published_uris
-        .lock()
-        .await
-        .iter()
-        .chain(force_clear_uri)
-        .filter(|uri| !reported.contains(uri))
-        .cloned()
-        .collect();
-    let clears = candidates
-        .into_iter()
-        .map(|uri| {
-            let input = StagedInput::read(&workspace, uri.to_file_path().ok(), &uri);
-            (uri, input)
-        })
-        .collect();
-    Ok(StagedPass { reports, clears })
+    Ok(StagedPass {
+        reports,
+        clears: inputs,
+    })
 }
 
-/// Re-publish the complete workspace diagnostic generation, including empty
-/// arrays for files that became clean.
+/// Publish the workspace diagnostic generation: each file whose list differs
+/// from the one the client shows, and an empty list for each file that became
+/// clean.
 ///
 /// Cross-file native rules (duplicate identities, dependency and architecture
 /// checks) can change on an open, close, save, or reindex of a *different*
@@ -476,27 +515,32 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
     force_clear_uri: Option<Url>,
     session: &LspSessionState,
 ) -> bool {
-    // Compute from one immutable workspace generation. didOpen/didChange/
-    // didClose and reindex all take the generation write lock while mutating
-    // the document store, file index, and parse caches. Dropping this read lock
-    // before `compute_workspace_push_diagnostics` used to let those mutations
-    // interleave with `coherent_snapshot`, producing MissingCachedParse or
-    // GenerationChanged errors during ordinary editor traffic.
+    // The snapshot is taken under the generation read lock. didOpen,
+    // didChange, didClose and reindex take the write lock while they change
+    // the document store, the file index and the parse caches, and
+    // `coherent_snapshot` read without the lock met a half applied edit and
+    // failed with MissingCachedParse or GenerationChanged during ordinary
+    // typing. The lock is released before the pass computes, so an edit is
+    // applied while it runs: the parse entries of the snapshot do not change,
+    // and the native rules, which read the live workspace, are checked by the
+    // revision. A pass whose revision moved computes again. The last attempt
+    // holds the lock through its compute, as every attempt did before, so a
+    // pass that keeps meeting edits (a close and reopen loop, a reindex)
+    // still publishes one coherent generation.
     //
-    // The lock is released before publishing over the client transport, and
-    // the pass retries if a newer generation won the race between computation
-    // and publication. The sends hold `diagnostic_publication` instead, with
-    // each URI's `is_current` check right before its send, so an edit is
-    // applied while the notifications go out and a close's clear cannot be
-    // followed by a report this pass checked before the close.
+    // Each send holds `diagnostic_publication`, with the URI's `is_current`
+    // check right before it, so an edit is applied while the notifications
+    // go out and a close's clear cannot be followed by a report this pass
+    // checked before the close. A URI whose list is the one the pass last
+    // sent, with nothing sent for it since, is not sent again.
     //
     // The retry is bounded. `on_document_change` bumps the revision on every
     // keystroke, so on a project where the pass takes longer than the typing
     // gaps an unbounded loop recomputed forever and published nothing: with
     // `diagnosticsScope: "project"` the user saw no diagnostics at all while
-    // typing. After MAX_STAGING_ATTEMPTS the newest computed result is
-    // published for every URI whose input is unchanged since staging. A URI
-    // that changed is left to whatever changed it: the document's own
+    // typing. After MAX_STAGING_ATTEMPTS the last computed result is
+    // published for every URI whose input is unchanged since the snapshot. A
+    // URI that changed is left to whatever changed it: the document's own
     // publish, the pass `did_close` runs, or the debounced pass that the last
     // keystroke or file change on disk armed.
     const MAX_STAGING_ATTEMPTS: u32 = 3;
@@ -506,19 +550,41 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         }
         let generation = workspace.generation_lock.read().await;
         let revision = workspace.generation_revision();
+        let snapshot =
+            take_project_snapshot(&workspace, &published_uris, force_clear_uri.as_ref()).await;
+        let held = if attempt == MAX_STAGING_ATTEMPTS {
+            Some(generation)
+        } else {
+            drop(generation);
+            None
+        };
 
-        let staged = match compute_workspace_push_diagnostics(
-            std::sync::Arc::clone(&workspace),
-            &semantic_cache,
-            &published_uris,
-            force_clear_uri.as_ref(),
-        )
-        .await
-        {
+        let staged = match snapshot {
+            Ok(snapshot) => {
+                compute_workspace_push_diagnostics(
+                    std::sync::Arc::clone(&workspace),
+                    snapshot,
+                    &semantic_cache,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        drop(held);
+        let staged = match staged {
             Ok(staged) => staged,
             Err(error) => {
-                drop(generation);
-                if session.is_cancelled() {
+                if session.is_cancelled() || crate::server::cancel::is_cancelled() {
+                    return false;
+                }
+                // An edit during the compute can fail a native rule's own
+                // read. The pass that edit armed computes again.
+                if workspace.generation_revision() != revision {
+                    if attempt < MAX_STAGING_ATTEMPTS {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    tracing::debug!(%error, "project diagnostics: generation moved, pass dropped");
                     return false;
                 }
                 tracing::error!(%error, "project diagnostics generation failed");
@@ -531,7 +597,6 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                 return false;
             }
         };
-        drop(generation);
 
         if session.is_cancelled() {
             return false;
@@ -553,21 +618,14 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                 }
             }
         }
-        // Taken before `published_uris`: a holder of this lock may take
-        // `published_uris`, never the other way round.
-        let publication = workspace.diagnostic_publication.lock().await;
-        // The scope can change while the pass computes, so it is checked under the lock.
-        if workspace.config.read().await.diagnostics_scope
-            != al_project::config::DiagnosticsScope::Project
-        {
-            drop(publication);
-            return false;
-        }
-        let mut published = published_uris.lock().await;
-        let mut stale: Vec<Url> = published
-            .difference(&current.keys().cloned().collect())
-            .cloned()
-            .collect();
+        let mut stale: Vec<Url> = {
+            let published = published_uris.lock().await;
+            published
+                .iter()
+                .filter(|uri| !current.contains_key(*uri))
+                .cloned()
+                .collect()
+        };
         if let Some(uri) = &force_clear_uri {
             if !current.contains_key(uri) && !stale.contains(uri) {
                 stale.push(uri.clone());
@@ -575,9 +633,17 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         }
         stale.sort();
 
-        let mut kept = Vec::new();
+        // `diagnostic_publication` is taken per URI, around its check and
+        // its send, so an edit or a per file publish waits for one send, not
+        // for the whole pass. It is taken before `published_uris`: a holder
+        // of this lock may take `published_uris`, never the other way round.
         for uri in stale {
             if session.is_cancelled() {
+                return false;
+            }
+            let mut sent = workspace.diagnostic_publication.lock().await;
+            // The scope can change while the pass runs, so it is checked under the lock.
+            if !project_scope(&workspace).await {
                 return false;
             }
             // A clear is sent only while the URI's input is the one this pass
@@ -592,14 +658,27 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
                 .is_some_and(|input| input.is_current(&workspace, &uri))
             {
                 tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, clear skipped");
-                kept.push(uri);
                 continue;
             }
-            let version = workspace.documents.get_client_version(&uri);
-            client.publish_diagnostics(uri, Vec::new(), version).await;
+            // The version the snapshot read, which `is_current` just found
+            // unchanged, so the client can tell which text the clear is for.
+            let version = staged
+                .clears
+                .get(&uri)
+                .and_then(StagedInput::client_version);
+            client
+                .publish_diagnostics(uri.clone(), Vec::new(), version)
+                .await;
+            sent.forget(uri.as_str());
+            published_uris.lock().await.remove(&uri);
         }
-        for (uri, (input, diagnostics)) in &current {
+        for (uri, (input, diagnostics)) in current {
             if session.is_cancelled() {
+                return false;
+            }
+            let payload = payload_hash(&diagnostics, input.client_version());
+            let mut sent = workspace.diagnostic_publication.lock().await;
+            if !project_scope(&workspace).await {
                 return false;
             }
             // On the last attempt the revision may have moved since staging.
@@ -608,20 +687,42 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
             // sent its clear, and a report staged before the close would land
             // after it. The URI stays in `published`, so a later pass clears
             // it if it has no diagnostics by then.
-            if !input.is_current(&workspace, uri) {
+            let current_input = input.is_current(&workspace, &uri);
+            if !current_input {
                 tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, report skipped");
-                continue;
+            } else if payload.is_some_and(|payload| sent.is_sent(uri.as_str(), payload)) {
+                // The client shows this list already: the pass sent it last
+                // and every other sender forgets the URI when it sends.
+            } else {
+                client
+                    .publish_diagnostics(uri.clone(), diagnostics, input.client_version())
+                    .await;
+                match payload {
+                    Some(payload) => sent.record(uri.as_str(), payload),
+                    None => sent.forget(uri.as_str()),
+                }
             }
-            client
-                .publish_diagnostics(uri.clone(), diagnostics.clone(), input.client_version())
-                .await;
+            published_uris.lock().await.insert(uri);
         }
-        *published = current.into_keys().chain(kept).collect();
-        drop(published);
-        drop(publication);
         return true;
     }
     false
+}
+
+/// Whether the configured diagnostics scope is the project.
+async fn project_scope(workspace: &al_workspace::Workspace) -> bool {
+    workspace.config.read().await.diagnostics_scope == al_project::config::DiagnosticsScope::Project
+}
+
+/// A hash of the list and version a publish sends, `None` when the list does
+/// not serialize, which then is always sent.
+fn payload_hash(diagnostics: &[Diagnostic], version: Option<i32>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = serde_json::to_vec(diagnostics).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    version.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 pub(crate) async fn publish_diagnostics(
@@ -907,13 +1008,14 @@ pub(crate) async fn publish_if_current(
     client_version: i32,
     diagnostics: Vec<Diagnostic>,
 ) -> bool {
-    let publication = workspace.diagnostic_publication.lock().await;
+    let mut publication = workspace.diagnostic_publication.lock().await;
     if !snapshot_is_current(workspace, uri, text, client_version) {
         return false;
     }
     client
         .publish_diagnostics(uri.clone(), diagnostics, Some(client_version))
         .await;
+    publication.forget(uri.as_str());
     drop(publication);
     true
 }
@@ -926,7 +1028,8 @@ pub(crate) async fn publish_clear(
     client: &tower_lsp::Client,
     uri: Url,
 ) {
-    let _publication = workspace.diagnostic_publication.lock().await;
+    let mut publication = workspace.diagnostic_publication.lock().await;
+    publication.forget(uri.as_str());
     client.publish_diagnostics(uri, Vec::new(), None).await;
 }
 
@@ -1333,7 +1436,7 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             return;
         }
     };
-    // A2-neon-17 item 2: the scope may have changed while the pass ran.
+    // The scope may have changed while the pass ran.
     if server.workspace.config.read().await.diagnostics_scope
         != al_project::config::DiagnosticsScope::Project
     {
@@ -1597,62 +1700,6 @@ pub fn test_diag_to_lsp(
         message: format!("[{}] {}", td.test_name, td.message),
         ..Default::default()
     })
-}
-
-/// Files the previous [`publish_test_diagnostics`] call published to.
-///
-/// LSP clears diagnostics by publishing an empty list to a URI, so a caller
-/// that only wants to clear has no file list to work from. Remembering the
-/// previous set is what makes "pass an empty slice to clear" actually clear;
-/// without it an empty slice grouped to an empty map and the publish loop
-/// never ran.
-static LAST_TEST_DIAGNOSTIC_FILES: std::sync::Mutex<Vec<Url>> = std::sync::Mutex::new(Vec::new());
-
-/// Publish test-result diagnostics for all affected files.
-///
-/// Groups the flat list by file and calls `publishDiagnostics` once per file.
-/// A file that had diagnostics on the previous call and has none now is
-/// published an empty list, so passing an empty `diagnostics` slice clears
-/// every file the last call touched.
-pub async fn publish_test_diagnostics(
-    client: &tower_lsp::Client,
-    diagnostics: &[al_analysis::queries::test_diagnostics::TestDiagnostic],
-) {
-    use al_analysis::queries::test_diagnostics::group_by_file;
-
-    let grouped = group_by_file(diagnostics.to_vec());
-
-    let mut published: Vec<Url> = Vec::new();
-    for (file, tds) in grouped {
-        let uri = match Url::from_file_path(&file) {
-            Ok(u) => u,
-            Err(_) => {
-                tracing::warn!(file = %file, "publish_test_diagnostics: cannot convert path to URI");
-                continue;
-            }
-        };
-        let lsp_diags: Vec<Diagnostic> = tds.iter().filter_map(test_diag_to_lsp).collect();
-        client
-            .publish_diagnostics(uri.clone(), lsp_diags, None)
-            .await;
-        published.push(uri);
-    }
-
-    let stale: Vec<Url> = match LAST_TEST_DIAGNOSTIC_FILES.lock() {
-        Ok(mut last) => {
-            let stale = last
-                .iter()
-                .filter(|uri| !published.contains(uri))
-                .cloned()
-                .collect();
-            *last = published;
-            stale
-        }
-        Err(_) => Vec::new(),
-    };
-    for uri in stale {
-        client.publish_diagnostics(uri, Vec::new(), None).await;
-    }
 }
 
 pub fn semantic_to_diagnostic(entry: &crate::semantic::DiagnosticEntry) -> Diagnostic {
@@ -2398,5 +2445,380 @@ mod tests {
 
         assert!(!published);
         assert!(server.workspace_diagnostic_uris.lock().await.is_empty());
+    }
+
+    /// The URIs of the `publishDiagnostics` notifications the client gets
+    /// between two calls of `sent`, with each list's length.
+    struct SentNotifications {
+        seen: Arc<std::sync::Mutex<Vec<(Url, usize)>>>,
+        client: tower_lsp::Client,
+        marks: u32,
+    }
+
+    impl SentNotifications {
+        fn start(mut socket: tower_lsp::ClientSocket, client: tower_lsp::Client) -> Self {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            tokio::spawn(async move {
+                use futures::StreamExt;
+                while let Some(request) = socket.next().await {
+                    let params = request.params().cloned().unwrap_or_default();
+                    let entry = match request.method() {
+                        "textDocument/publishDiagnostics" => {
+                            let uri = Url::parse(params["uri"].as_str().unwrap_or_default());
+                            let count = params["diagnostics"].as_array().map_or(0, Vec::len);
+                            uri.ok().map(|uri| (uri, count))
+                        }
+                        "window/logMessage" => {
+                            Url::parse(params["message"].as_str().unwrap_or_default())
+                                .ok()
+                                .map(|mark| (mark, usize::MAX))
+                        }
+                        _ => None,
+                    };
+                    if let Some(entry) = entry {
+                        sink.lock().unwrap().push(entry);
+                    }
+                }
+            });
+            Self {
+                seen,
+                client,
+                marks: 0,
+            }
+        }
+
+        /// The notifications since the last call, after every one sent
+        /// before this call has arrived: the client channel keeps order, so
+        /// a mark sent last arrives last.
+        async fn sent(&mut self) -> Vec<(Url, usize)> {
+            self.marks += 1;
+            let mark = Url::parse(&format!("mark:{}", self.marks)).unwrap();
+            self.client
+                .log_message(MessageType::LOG, mark.as_str())
+                .await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                {
+                    let mut seen = self.seen.lock().unwrap();
+                    if let Some(at) = seen.iter().position(|(uri, _)| *uri == mark) {
+                        let sent: Vec<_> = seen.drain(..=at).take(at).collect();
+                        return sent;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no mark from the client"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// A project pass sends a file again only when its list changed or
+    /// another sender sent the file since, and clears a file that became
+    /// clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_pass_sends_only_the_files_whose_diagnostics_changed() {
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        use tower_service::Service;
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        let mut sent = SentNotifications::start(socket, server.client.clone());
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+
+        let broken = |n: usize, body: &str| {
+            format!(
+                "codeunit {} Ghost{n}\n{{\n    procedure Broken(\n    begin\n{body}    end;\n}}\n",
+                50100 + n
+            )
+        };
+        let uris: Vec<Url> = (0..3)
+            .map(|n| Url::parse(&format!("file:///proj/Ghost{n}.Codeunit.al")).unwrap())
+            .collect();
+        let edit = |uri: &Url, text: String, version: i32| {
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.clone(), version)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, uri, &text);
+        };
+        for (n, uri) in uris.iter().enumerate() {
+            edit(uri, broken(n, ""), 1);
+        }
+        let pass = || {
+            publish_workspace_diagnostics_parts(
+                Arc::clone(&server.workspace),
+                server.client.clone(),
+                Arc::clone(&server.semantic_diagnostic_cache),
+                Arc::clone(&server.workspace_diagnostic_uris),
+                None,
+                &server.session,
+            )
+        };
+        let uris_of =
+            |sent: &[(Url, usize)]| sent.iter().map(|(uri, _)| uri.clone()).collect::<Vec<_>>();
+
+        assert!(pass().await);
+        let first = sent.sent().await;
+        assert_eq!(uris_of(&first), uris, "the first pass sends every file");
+        assert!(first.iter().all(|(_, count)| *count > 0), "{first:?}");
+
+        edit(&uris[1], broken(1, "        Message('typed');\n"), 2);
+        assert!(pass().await);
+        assert_eq!(
+            uris_of(&sent.sent().await),
+            [uris[1].clone()],
+            "a body edit sends the edited file only"
+        );
+
+        assert!(pass().await);
+        assert_eq!(sent.sent().await, [], "nothing changed, nothing is sent");
+
+        // A per file publish replaces what the pass sent, so the next pass
+        // sends that file again.
+        let (text, version) = server
+            .workspace
+            .documents
+            .get_text_and_client_version(&uris[0])
+            .unwrap();
+        assert!(
+            publish_if_current(
+                &server.workspace,
+                &server.client,
+                &uris[0],
+                &text,
+                version,
+                Vec::new()
+            )
+            .await
+        );
+        assert_eq!(uris_of(&sent.sent().await), [uris[0].clone()]);
+        assert!(pass().await);
+        assert_eq!(
+            uris_of(&sent.sent().await),
+            [uris[0].clone()],
+            "the pass restores the file another publish replaced"
+        );
+
+        let clean = format!(
+            "codeunit {} Ghost2\n{{\n    procedure Fine()\n    begin\n    end;\n}}\n",
+            50102
+        );
+        edit(&uris[2], clean, 2);
+        assert!(pass().await);
+        assert_eq!(
+            sent.sent().await,
+            [(uris[2].clone(), 0)],
+            "a file that became clean is cleared"
+        );
+        assert!(!server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .contains(&uris[2]));
+    }
+
+    /// The project pass holds `diagnostic_publication` for one send at a
+    /// time, so a publish that waits on it goes out between two of the
+    /// pass's sends, not after all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publish_waits_for_one_send_of_the_project_pass() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower_service::Service;
+        let (mut service, mut socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        // The reader stops taking messages while `hold` is set, so a send
+        // blocks, as with a client that is slow to read.
+        let hold = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reader = tokio::spawn({
+            let (hold, release) = (Arc::clone(&hold), Arc::clone(&release));
+            async move {
+                use futures::StreamExt;
+                loop {
+                    while hold.load(Ordering::Acquire) {
+                        release.notified().await;
+                    }
+                    if socket.next().await.is_none() {
+                        break;
+                    }
+                }
+            }
+        });
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        const FILES: usize = 8;
+        for n in 0..FILES {
+            let uri = Url::parse(&format!("file:///proj/Ghost{n}.Codeunit.al")).unwrap();
+            let text = format!(
+                "codeunit {} Ghost{n}\n{{\n    procedure Broken(\n    begin\n    end;\n}}\n",
+                50100 + n
+            );
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.clone(), 1)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, &uri, &text);
+        }
+        hold.store(true, Ordering::Release);
+
+        let pass = tokio::spawn({
+            let workspace = Arc::clone(&server.workspace);
+            let client = server.client.clone();
+            let cache = Arc::clone(&server.semantic_diagnostic_cache);
+            let published = Arc::clone(&server.workspace_diagnostic_uris);
+            let session = server.session.clone();
+            async move {
+                publish_workspace_diagnostics_parts(
+                    workspace, client, cache, published, None, &session,
+                )
+                .await
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while server.workspace.diagnostic_publication.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass did not reach its sends"
+            );
+            assert!(!pass.is_finished(), "the pass finished without blocking");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Queued behind the blocked send. The tokio mutex hands the lock out
+        // in order, so this waiter gets it when the pass lets it go.
+        let waiter = tokio::spawn({
+            let workspace = Arc::clone(&server.workspace);
+            let published = Arc::clone(&server.workspace_diagnostic_uris);
+            async move {
+                let _publication = workspace.diagnostic_publication.lock().await;
+                published.lock().await.len()
+            }
+        });
+        // The reader is held, so the pass cannot move on while the waiter
+        // gets its first poll, which queues it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        hold.store(false, Ordering::Release);
+        release.notify_one();
+
+        let sent_before = waiter.await.unwrap();
+        assert!(pass.await.unwrap(), "the pass publishes");
+        assert!(
+            sent_before < FILES,
+            "the waiter got the lock after {sent_before} of {FILES} sends"
+        );
+        assert_eq!(server.workspace_diagnostic_uris.lock().await.len(), FILES);
+        reader.abort();
+    }
+
+    /// The project pass holds the generation read guard only while it takes
+    /// its snapshot, so an edit's write lock is taken while the pass
+    /// computes, and the pass computes again from the edited generation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_is_applied_while_the_project_pass_computes() {
+        use tower_service::Service;
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        let mut sent = SentNotifications::start(socket, server.client.clone());
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        let broken = |n: usize, body: &str| {
+            format!(
+                "codeunit {} Ghost{n}\n{{\n    procedure Broken(\n    begin\n{body}    end;\n}}\n",
+                50100 + n
+            )
+        };
+        let uris: Vec<Url> = (0..3)
+            .map(|n| Url::parse(&format!("file:///proj/Ghost{n}.Codeunit.al")).unwrap())
+            .collect();
+        for (n, uri) in uris.iter().enumerate() {
+            let text = broken(n, "");
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), text.clone(), 1)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, uri, &text);
+        }
+
+        // The pass reads the semantic cache after its native compute, so it
+        // waits here while the test holds the cache.
+        let semantic = server.semantic_diagnostic_cache.lock().await;
+        let syntax_read = || al_analysis::queries::pass_rows::pass_work(&server.workspace).syntax;
+        let before = syntax_read();
+        let pass = tokio::spawn({
+            let workspace = Arc::clone(&server.workspace);
+            let client = server.client.clone();
+            let cache = Arc::clone(&server.semantic_diagnostic_cache);
+            let published = Arc::clone(&server.workspace_diagnostic_uris);
+            let session = server.session.clone();
+            async move {
+                publish_workspace_diagnostics_parts(
+                    workspace, client, cache, published, None, &session,
+                )
+                .await
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while syntax_read() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass did not compute"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // What `did_change` does under the write lock.
+        let edited = broken(0, "        Message('typed');\n");
+        let edit = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _generation = server.workspace.generation_lock.write().await;
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uris[0].clone(), edited.clone(), 2)
+                .unwrap();
+            al_workspace::on_document_change(&server.workspace, &uris[0], &edited);
+        })
+        .await;
+        drop(semantic);
+        assert!(edit.is_ok(), "the edit waited for the project pass");
+        assert!(pass.await.unwrap(), "the pass publishes");
+
+        let sent_uris: Vec<Url> = sent.sent().await.into_iter().map(|(uri, _)| uri).collect();
+        assert_eq!(sent_uris, uris, "every file is sent once");
+        assert!(server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .contains(&uris[0]));
     }
 }

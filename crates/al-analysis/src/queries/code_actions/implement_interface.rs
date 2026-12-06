@@ -7,15 +7,27 @@ use super::{detect_indent, quote_al_identifier, single_edit_ws};
 use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
 use al_workspace::Workspace;
 
+/// [`source_action_implement_interface_in`] with the document's current text and tree, for tests.
+#[cfg(test)]
 pub(super) fn source_action_implement_interface(
     workspace: &Workspace,
     uri: &Url,
     text: &str,
     range: Range,
 ) -> Vec<CodeActionEntry> {
-    let Some((_, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
-        return Vec::new();
-    };
+    match al_source::parsing::get_or_parse(&workspace.documents, uri) {
+        Some((_, tree)) => source_action_implement_interface_in(workspace, uri, text, &tree, range),
+        None => Vec::new(),
+    }
+}
+
+pub(super) fn source_action_implement_interface_in(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    range: Range,
+) -> Vec<CodeActionEntry> {
     let root = tree.root_node();
     let source = text.as_bytes();
 

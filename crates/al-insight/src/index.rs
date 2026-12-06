@@ -130,6 +130,9 @@ pub struct CallGraph {
     workspace_edges_complete: bool,
     /// Workspace objects that resolution walk read. For tests.
     objects_walked: usize,
+    /// Every edge insert since [`CallGraph::capture_edges`] began, duplicates
+    /// included, in place of inserting it.
+    captured: Option<Vec<CallEdge>>,
 }
 
 /// One change to a [`CallGraph`]: an edge inserted (a duplicate is not one)
@@ -228,6 +231,21 @@ impl CallGraph {
     pub fn with_shared_nodes(&self, graph: &InsightGraph) -> Self {
         debug_assert_eq!(self.nodes.len(), graph.graph.node_count());
         Self::with_nodes(Arc::clone(&self.nodes), graph)
+    }
+
+    /// A graph of `graph` with its subscription edges and no node table, for
+    /// [`capture_edges`](Self::capture_edges). Resolving a procedure's calls
+    /// reads only those edges from the graph it adds to.
+    pub(crate) fn edge_sink(graph: &InsightGraph) -> Self {
+        Self::with_nodes(Arc::default(), graph)
+    }
+
+    /// The edges `add` inserts, in order and with duplicates, which this
+    /// graph does not take.
+    pub(crate) fn capture_edges(&mut self, add: impl FnOnce(&mut Self)) -> Box<[CallEdge]> {
+        self.captured = Some(Vec::new());
+        add(self);
+        self.captured.take().unwrap_or_default().into_boxed_slice()
     }
 
     /// This graph's node table, to build later graphs of the same insight
@@ -496,7 +514,11 @@ impl CallGraph {
         self.resolution.insert(node, state);
     }
 
-    fn insert_edge(&mut self, edge: CallEdge) {
+    pub(crate) fn insert_edge(&mut self, edge: CallEdge) {
+        if let Some(captured) = self.captured.as_mut() {
+            captured.push(edge);
+            return;
+        }
         let already = self
             .outgoing
             .get(&edge.from)

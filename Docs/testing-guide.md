@@ -366,7 +366,7 @@ lists any change, so commit or revert those paths first. Its numbered output is 
    submodule/grammar-revision alignment, commit-SHA pinning of every workflow
    action, required generated assets, and `languages/al` currency:
    `scripts/check-release-hygiene.sh`.
-9. Release script tests: `scripts/test-release-scripts.sh`.
+9. Release script tests: `scripts/test-release-scripts.sh`. This step needs `jq` on the `PATH`.
 10. Dev-install script tests: `scripts/test-dev-install.sh`.
 11. Reproducible generated artifacts: `make repro-artifacts`, including
     language-package regeneration/diff and deterministic Zed-index generation.

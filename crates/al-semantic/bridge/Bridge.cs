@@ -164,6 +164,7 @@ public static class Bridge
                     "typeAt" => _bridge?.HandleTypeAt(prms),
                     "completions" => _bridge?.HandleCompletions(prms),
                     "errorCodes" => _bridge?.HandleErrorCodes(),
+                    "stats" => _bridge?.HandleStats(),
                     _ => throw new Exception($"Unknown method: {method}"),
                 };
 
@@ -347,7 +348,8 @@ internal class CodeAnalysisBridge
         var projectRoot = GetOptionalString(prms, "projectRoot");
         if (!string.IsNullOrEmpty(projectRoot))
         {
-            var inProject = AnalyzeInProject(projectRoot, pkgCache, file, source, ReadOpenDocuments(prms), analyzers);
+            var inProject = AnalyzeInProject(projectRoot, pkgCache, file, source, ReadOpenDocuments(prms), analyzers,
+                ReadDiskChanged(prms));
             if (inProject != null) return inProject;
         }
 
@@ -384,9 +386,10 @@ internal class CodeAnalysisBridge
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         if (!File.Exists(Path.Combine(root, "app.json"))) return Array.Empty<object>();
 
-        var project = GetOrCreateProject(root, pkgCache);
+        var diskChanged = ReadDiskChanged(prms);
+        var project = GetOrCreateProject(root, pkgCache, diskChanged);
         if (project == null) return Array.Empty<object>();
-        UpdateProjectTrees(project, root, openDocuments);
+        UpdateProjectTrees(project, root, openDocuments, diskChanged);
 
         var diagnostics = ExtractDiagnostics(project.Compilation, "", anyTree: true);
         if (analyzers.Count > 0)
@@ -411,6 +414,22 @@ internal class CodeAnalysisBridge
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private readonly Dictionary<string, ProjectCompilation> _projects = new(PathComparer);
     private long _projectClock;
+    // How many times a project folder was listed for its .al files.
+    private long _projectListings;
+
+    /// <summary>Counters a test reads to see what the bridge did.</summary>
+    public object? HandleStats() => new { projectListings = _projectListings };
+
+    /// <summary>
+    /// Whether files under the project folder may have changed on disk since
+    /// the last request. The server sets <c>diskChanged</c> from its watched
+    /// file events. A request without it lists the folder, as before.
+    /// </summary>
+    private static bool ReadDiskChanged(JsonElement prms) =>
+        !prms.TryGetProperty("diskChanged", out var changed) || changed.ValueKind != JsonValueKind.False;
+
+    private static string CacheRootOf(string pkgCache) =>
+        string.IsNullOrEmpty(pkgCache) ? "" : Path.TrimEndingDirectorySeparator(Path.GetFullPath(pkgCache));
 
     private sealed class ProjectCompilation
     {
@@ -427,6 +446,10 @@ internal class CodeAnalysisBridge
         public object? ParseOptions { get; }
         public object Compilation { get; set; }
         public Dictionary<string, ProjectTree> Trees { get; } = new(PathComparer);
+        // The package cache folder the stamp was read for.
+        public string CacheRoot { get; set; } = "";
+        // The .al files the last listing of the project folder found.
+        public HashSet<string>? DiskPaths { get; set; }
         public long LastUsed { get; set; }
     }
 
@@ -493,7 +516,7 @@ internal class CodeAnalysisBridge
     /// alone.
     /// </summary>
     private List<object>? AnalyzeInProject(string root, string pkgCache, string file, string source,
-        Dictionary<string, string> openDocuments, List<string> analyzers)
+        Dictionary<string, string> openDocuments, List<string> analyzers, bool diskChanged)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         if (!File.Exists(Path.Combine(root, "app.json"))) return null;
@@ -501,9 +524,9 @@ internal class CodeAnalysisBridge
         if (!IsUnder(target, root)) return null;
         openDocuments[target] = source;
 
-        var project = GetOrCreateProject(root, pkgCache);
+        var project = GetOrCreateProject(root, pkgCache, diskChanged);
         if (project == null) return null;
-        UpdateProjectTrees(project, root, openDocuments);
+        UpdateProjectTrees(project, root, openDocuments, diskChanged);
 
         if (!project.Trees.TryGetValue(target, out var entry))
             throw new ArgumentException("target is not an AL file in the project");
@@ -536,11 +559,12 @@ internal class CodeAnalysisBridge
         if (!File.Exists(Path.Combine(root, "app.json"))) return null;
         var target = Path.GetFullPath(file);
         if (!IsUnder(target, root)) return null;
-        var project = GetOrCreateProject(root, GetOptionalString(prms, "packageCache"));
+        var diskChanged = ReadDiskChanged(prms);
+        var project = GetOrCreateProject(root, GetOptionalString(prms, "packageCache"), diskChanged);
         if (project == null) return null;
 
         openDocuments[target] = source;
-        UpdateProjectTrees(project, root, openDocuments);
+        UpdateProjectTrees(project, root, openDocuments, diskChanged);
         if (!project.Trees.TryGetValue(target, out var entry))
             throw new ArgumentException("target is not an AL file in the project");
         var tree = entry.Tree;
@@ -569,9 +593,7 @@ internal class CodeAnalysisBridge
     private static string ProjectStamp(string root, string pkgCache)
     {
         var stamp = new StringBuilder(File.ReadAllText(Path.Combine(root, "app.json")));
-        var cacheRoot = string.IsNullOrEmpty(pkgCache)
-            ? ""
-            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(pkgCache));
+        var cacheRoot = CacheRootOf(pkgCache);
         stamp.Append("\npackage cache|").Append(cacheRoot);
         if (!string.IsNullOrEmpty(pkgCache) && Directory.Exists(pkgCache))
         {
@@ -585,8 +607,15 @@ internal class CodeAnalysisBridge
         return stamp.ToString();
     }
 
-    private ProjectCompilation? GetOrCreateProject(string root, string pkgCache)
+    private ProjectCompilation? GetOrCreateProject(string root, string pkgCache, bool diskChanged)
     {
+        // With no change on disk since the last request, app.json and the
+        // package cache are as they were, so the stamp is not read again.
+        if (!diskChanged && _projects.TryGetValue(root, out var kept) && kept.CacheRoot == CacheRootOf(pkgCache))
+        {
+            kept.LastUsed = ++_projectClock;
+            return kept;
+        }
         var stamp = ProjectStamp(root, pkgCache);
         if (_projects.TryGetValue(root, out var cached) && cached.Stamp == stamp)
         {
@@ -678,7 +707,11 @@ internal class CodeAnalysisBridge
 
         if (_projects.Count >= MaxCachedProjects)
             _projects.Remove(_projects.MinBy(kv => kv.Value.LastUsed).Key);
-        var project = new ProjectCompilation(stamp, Prop(arguments, "ParseOptions"), comp) { LastUsed = ++_projectClock };
+        var project = new ProjectCompilation(stamp, Prop(arguments, "ParseOptions"), comp)
+        {
+            LastUsed = ++_projectClock,
+            CacheRoot = CacheRootOf(pkgCache),
+        };
         _projects[root] = project;
         return project;
     }
@@ -704,13 +737,23 @@ internal class CodeAnalysisBridge
     /// <summary>
     /// Bring the project's syntax trees in line with the .al files under
     /// <paramref name="root"/> (as alc enumerates them) and the editor
-    /// buffers in <paramref name="openDocuments"/>.
+    /// buffers in <paramref name="openDocuments"/>. Without
+    /// <paramref name="diskChanged"/> the folder is not listed again and a
+    /// file read from disk before is not checked again. A file that was an
+    /// editor buffer and is closed now is read from disk.
     /// </summary>
-    private void UpdateProjectTrees(ProjectCompilation project, string root, Dictionary<string, string> openDocuments)
+    private void UpdateProjectTrees(ProjectCompilation project, string root, Dictionary<string, string> openDocuments,
+        bool diskChanged)
     {
-        var paths = new HashSet<string>(PathComparer);
-        foreach (var path in Directory.EnumerateFiles(root, "*.al", SearchOption.AllDirectories))
-            paths.Add(Path.GetFullPath(path));
+        if (diskChanged || project.DiskPaths == null)
+        {
+            var listed = new HashSet<string>(PathComparer);
+            foreach (var path in Directory.EnumerateFiles(root, "*.al", SearchOption.AllDirectories))
+                listed.Add(Path.GetFullPath(path));
+            project.DiskPaths = listed;
+            _projectListings++;
+        }
+        var paths = new HashSet<string>(project.DiskPaths, PathComparer);
         foreach (var path in openDocuments.Keys)
             if (IsUnder(path, root) && path.EndsWith(".al", StringComparison.OrdinalIgnoreCase)) paths.Add(path);
 
@@ -741,6 +784,7 @@ internal class CodeAnalysisBridge
             {
                 FileInfo info;
                 string text;
+                if (!diskChanged && existing != null && existing.Length >= 0) continue;
                 try
                 {
                     info = new FileInfo(path);

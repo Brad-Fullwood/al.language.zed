@@ -217,7 +217,7 @@ pub(super) async fn dispatch_deps_graph(
     let root_dependencies = project.all_dependencies();
     let project_root = project.root.clone();
     let package_paths = project.packages.clone();
-    let packages = match tokio::task::spawn_blocking(move || {
+    let packages = match crate::server::cancel::spawn_blocking(move || {
         package_paths
             .into_iter()
             .map(|path| {

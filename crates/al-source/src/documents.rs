@@ -962,7 +962,7 @@ mod tests {
         ));
     }
 
-    /// A4-opus-r3-07: a parse that read the symbols before they changed does
+    /// A parse that read the symbols before they changed does
     /// not cache its tree, so the next request parses with the new symbols.
     #[test]
     fn a_tree_parsed_before_a_symbol_change_is_not_cached() {

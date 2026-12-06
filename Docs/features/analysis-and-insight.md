@@ -19,6 +19,14 @@ both package symbols and your code contribute.
 | Helpers | `analysis.rs` | table-impact, TableRelation parsing, record-type matching |
 | Discovery | `discovery.rs` | full publisher/subscriber map + orphan subscribers |
 
+The language server keeps the call edges of each workspace file (`calls/rows.rs`, stored by
+`al-workspace/src/call_rows.rs`) and rebuilds the call graph from them, reading only the files whose
+parse changed. After an edit that changes a file's declarations, the next build compares that
+file's declarations with the kept build. Typing often passes through states that lose a declaration
+(an open string, `var` typed above a procedure) and ends with the declarations it started with, and
+then the build reuses the kept call graph. When the declarations differ, the build is a full one. See
+[What the project pass reuses](language-server.md#what-the-project-pass-reuses).
+
 `Insert`, `Modify` and `Delete` on a record variable produce edges to the table's
 `OnBefore/OnAfter{Op}Event` and on to their subscribers whatever the `RunTrigger` argument is.
 Business Central raises those events either way. `RunTrigger` decides only whether the table's own
@@ -60,7 +68,7 @@ ends with a step whose `edge_type` is `truncated`.
 | **Obsolete usage** | `queries/obsolete_usage.rs` | `obsolete --used`: the workspace's calls to obsolete procedures, each with file, range, reason and tag. A call on a package object's variable is matched to its overloads by argument count and argument types. |
 | **Package diff** | `queries/package_diff.rs` | `package-diff <old.app> <new.app>`: the changes between two versions of a dependency, kept to the ones the workspace's code uses (`--all` for every change), each with its consumers in `impact`'s row shape. |
 | **Free IDs** | `queries/free_ids.rs` | `free-ids`: the next free object ID, table field number or enum ordinal inside `app.json` `idRanges`, counting every workspace object and the package objects inside the same range. |
-| **Native check** | `queries/native_check.rs` | `native-check`: `AL-NC000` project configuration that cannot be read or parsed, `AL-NC001` duplicate object IDs, `AL-NC002` IDs outside `idRanges`, `AL-NC003` duplicate object names, `AL-NC004` names without a mandatory affix from `AppSourceCop.json`, `AL-NC005` an extension whose target is in neither the workspace nor a loaded package, `AL-NC006` duplicate field or enum value IDs within one object. |
+| **Native check** | `queries/native_check.rs` | `native-check`: `AL-NC000` project configuration that cannot be read or parsed, `AL-NC001` duplicate object IDs, `AL-NC002` IDs outside `idRanges`, `AL-NC003` duplicate object names, `AL-NC004` names without a mandatory affix from `AppSourceCop.json`, `AL-NC005` an extension whose target is in neither the workspace nor a loaded package, `AL-NC006` duplicate field or enum value IDs within one object. It runs only when at least one package is loaded, since without the base app every extension of a standard object would be reported. |
 | **Data-classification audit** | `queries/audit.rs` | GDPR posture: every table field's `DataClassification` (a field with none inherits the table's) and a risk level. CustomerContent is reported as itself, not as personal data. |
 | **Permission audit** | `queries/audit.rs` | Permission-set coverage plus unused object grants (`overBroad`) and granted I/M/D rights without a corresponding observed write (`overGrantedRights`). |
 | **Dependency graph** | `queries/deps.rs` | GUID-keyed transitive tree from the typed current `app.json` and loaded `.app` manifests. Implicit dependencies, missing packages, duplicate versions, unsatisfied minimum versions, deterministic JSON/DOT export. |

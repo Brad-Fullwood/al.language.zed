@@ -559,11 +559,31 @@ fn matching_type_symbols(
     prefix: &str,
 ) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
     let prefix_lower = prefix.to_lowercase();
+    // Workspace objects come from the file index, which an edit updates. The
+    // symbol index's own workspace entries change only on a call graph build.
+    let workspace_objects = workspace.file_index.object_infos.iter().flat_map(|entry| {
+        entry
+            .value()
+            .iter()
+            .filter(|info| info.kind.parse::<al_symbols::ObjectKind>().ok() == Some(kind))
+            .map(|info| {
+                std::sync::Arc::new(al_symbols::SymbolEntry {
+                    kind,
+                    id: info.id.and_then(|id| i32::try_from(id).ok()).unwrap_or(0),
+                    name: info.name.clone(),
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>()
+    });
     let mut ranked: Vec<(u8, String, std::sync::Arc<al_symbols::SymbolEntry>)> = workspace
         .symbols
         .get_by_kind(kind)
         .into_iter()
-        .filter(|arc| !arc.synthetic)
+        .filter(|arc| {
+            !arc.synthetic && !al_symbols::source_availability::is_workspace_package(&arc.package)
+        })
+        .chain(workspace_objects)
         .filter_map(|arc| {
             let name_lower = arc.name.to_lowercase();
             let rank = if prefix_lower.is_empty() {
@@ -1280,5 +1300,31 @@ mod tests {
     fn report_extension_offers_curr_report_only() {
         let src = "reportextension 50100 X extends \"Standard Sales - Invoice\"\n{\n    trigger OnPreReport()\n    begin\n        \n    end;\n}\n";
         assert_curr(src, 4, false, true);
+    }
+
+    /// A table added to the workspace is offered before any call graph
+    /// build, and a workspace table the index holds from the last build but
+    /// the source no longer declares is not.
+    #[test]
+    fn type_completion_offers_workspace_tables_from_the_file_index() {
+        let workspace = Workspace::new();
+        workspace.symbols.add_entries(&[al_symbols::SymbolEntry {
+            kind: al_symbols::ObjectKind::Table,
+            id: 50100,
+            name: "Old Table".to_string(),
+            package: "workspace".to_string(),
+            ..Default::default()
+        }]);
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/proj/NewTable.al"),
+            "table 50101 \"New Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20]) { }\n    }\n}\n"
+                .to_string(),
+        );
+        let names: Vec<String> =
+            matching_type_symbols(&workspace, al_symbols::ObjectKind::Table, "")
+                .into_iter()
+                .map(|arc| arc.name.clone())
+                .collect();
+        assert_eq!(names, vec!["New Table".to_string()]);
     }
 }

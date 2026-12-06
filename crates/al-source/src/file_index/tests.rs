@@ -1616,7 +1616,7 @@ fn fifo_app_json_does_not_block_the_refresh() {
     assert!(scanned, "the scan completes past the FIFO app.json");
 }
 
-/// A4-opus-r3-03: a scan that fails after an `app.json` edit keeps the old
+/// A scan that fails after an `app.json` edit keeps the old
 /// identity, so the next scan still reparses the app's files with the new
 /// symbols.
 #[test]

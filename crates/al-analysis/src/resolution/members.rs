@@ -177,8 +177,15 @@ pub(super) struct ComposedMembers {
 /// happen to share the name are returned with their raw members (composition
 /// would return `None` for them).
 pub(super) fn composed_members_for(workspace: &Workspace, name: &str) -> Vec<ComposedMembers> {
+    use al_symbols::source_availability::is_workspace_package;
     let mut out = Vec::new();
     for entry in workspace.symbols.get_by_name(name) {
+        // The index's workspace entries change only on a call graph build, so
+        // after an edit they hold removed or renamed members. Callers read
+        // workspace objects and their extensions from source.
+        if is_workspace_package(&entry.package) {
+            continue;
+        }
         if entry.kind.is_extension() {
             out.push(ComposedMembers {
                 package: entry.package.clone(),
@@ -189,6 +196,31 @@ pub(super) fn composed_members_for(workspace: &Workspace, name: &str) -> Vec<Com
             continue;
         }
         match workspace.symbols.get_composed_for_entry(&entry) {
+            Some(composed)
+                if composed
+                    .extensions
+                    .iter()
+                    .any(|extension| is_workspace_package(&extension.package)) =>
+            {
+                let package_extensions = composed
+                    .extensions
+                    .iter()
+                    .filter(|extension| !is_workspace_package(&extension.package));
+                let mut members = ComposedMembers {
+                    package: entry.package.clone(),
+                    methods: composed.base.methods.clone(),
+                    fields: composed.base.fields.clone(),
+                    enum_values: composed.base.enum_values.clone(),
+                };
+                for extension in package_extensions {
+                    members.methods.extend(extension.methods.iter().cloned());
+                    members.fields.extend(extension.fields.iter().cloned());
+                    members
+                        .enum_values
+                        .extend(extension.enum_values.iter().cloned());
+                }
+                out.push(members);
+            }
             Some(composed) => out.push(ComposedMembers {
                 package: entry.package.clone(),
                 methods: composed.all_methods.clone(),

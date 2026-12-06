@@ -237,6 +237,84 @@ mod dispatch_tests {
         let _ = server.await;
     }
 
+    /// An offloaded query runs on the blocking pool, so on a current thread
+    /// runtime the connection still answers a `ping` while the query runs.
+    /// Run inline, the query blocked the only runtime thread.
+    #[tokio::test]
+    async fn a_ping_is_answered_while_an_offloaded_query_runs() {
+        use super::handle_connection;
+        use interprocess::local_socket::tokio::prelude::*;
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("daemon.sock");
+        let listener = ListenerOptions::new()
+            .name(endpoint.as_path().to_fs_name::<GenericFilePath>().unwrap())
+            .create_tokio()
+            .expect("listener");
+        let workspace = std::sync::Arc::new(al_workspace::Workspace::new());
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let _ = handle_connection(
+                stream,
+                workspace,
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(Notify::new()),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .await;
+        });
+        let client = interprocess::local_socket::tokio::Stream::connect(
+            endpoint.as_path().to_fs_name::<GenericFilePath>().unwrap(),
+        )
+        .await
+        .expect("connect");
+        let (reader, mut writer) = client.split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        async fn read_id<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> serde_json::Value {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+                .await
+                .expect("an answer within 30 seconds")
+                .expect("read");
+            let frame: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+            frame["id"].clone()
+        }
+
+        let pause = crate::server::cancel::test_pause::pause_method("composed");
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"composed\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while pause.arrived() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the query never reached its blocking work"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(
+            read_id(&mut reader).await,
+            99,
+            "the ping waited for the query"
+        );
+
+        drop(pause);
+        assert_eq!(read_id(&mut reader).await, 1);
+        drop(writer);
+        drop(reader);
+        let _ = server.await;
+    }
+
     /// The daemon binds its endpoint before it loads the project, and a client
     /// connects as soon as the endpoint exists. The lifecycle methods answer
     /// during the load, and everything else is told to try again, which
@@ -2597,7 +2675,7 @@ mod review_a2_dispatch {
             .unwrap_or_default()
     }
 
-    /// A2-codex-11, A2-neon-11 part 1: supplied text for one URI is held by
+    /// Supplied text for one URI is held by
     /// one request at a time, and a request without text never reads it.
     #[test]
     fn supplied_text_is_not_shared_between_requests() {
@@ -2634,7 +2712,7 @@ mod review_a2_dispatch {
         assert!(again.is_some());
     }
 
-    /// A2-neon-19 item 2: the document methods are the list the protocol
+    /// The document methods are the list the protocol
     /// crate shares with the client.
     #[test]
     fn reads_document_matches_the_protocol_list() {
@@ -2648,7 +2726,7 @@ mod review_a2_dispatch {
         }
     }
 
-    /// A2-codex-15, A2-neon-03: the configuration is in place before the new
+    /// The configuration is in place before the new
     /// fingerprint is stored, so a request that sees the new fingerprint runs
     /// with the new configuration.
     #[tokio::test]

@@ -179,7 +179,28 @@ pub(super) fn workspace_extension_member(
     base: &str,
     member_name: &str,
 ) -> Option<ResolvedMember> {
-    let extension_kind = extension_keyword_for(receiver_type)?;
+    for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base) {
+        if let Some(member) = workspace_member(workspace, &path, member_name) {
+            let lines = object_range.start_point.row..=object_range.end_point.row;
+            if member_line(&member).is_some_and(|line| lines.contains(&line)) {
+                return Some(member);
+            }
+        }
+    }
+    None
+}
+
+/// The workspace extension objects of `base`, as their file and range, in
+/// file and source order. Read from the current file index, which an edit
+/// updates.
+pub(super) fn workspace_extensions_of(
+    workspace: &Workspace,
+    receiver_type: &str,
+    base: &str,
+) -> Vec<(PathBuf, tree_sitter::Range)> {
+    let Some(extension_kind) = extension_keyword_for(receiver_type) else {
+        return Vec::new();
+    };
     let base = base.unquote_identifier();
     let mut candidates: Vec<(PathBuf, tree_sitter::Range)> = workspace
         .file_index
@@ -199,9 +220,9 @@ pub(super) fn workspace_extension_member(
         left.cmp(right)
             .then(left_range.start_byte.cmp(&right_range.start_byte))
     });
-    for (path, object_range) in candidates {
-        let Some((content, tree)) = workspace.file_index.get_cached_parse(&path) else {
-            continue;
+    candidates.retain(|(path, object_range)| {
+        let Some((content, tree)) = workspace.file_index.get_cached_parse(path) else {
+            return false;
         };
         let root = tree.root_node();
         let mut cursor = root.walk();
@@ -212,17 +233,9 @@ pub(super) fn workspace_extension_member(
                 al_syntax::object_extends_target(object, content.as_bytes())
                     .is_some_and(|target| target.eq_ignore_ascii_case(&base))
             });
-        if !extends_base {
-            continue;
-        }
-        if let Some(member) = workspace_member(workspace, &path, member_name) {
-            let lines = object_range.start_point.row..=object_range.end_point.row;
-            if member_line(&member).is_some_and(|line| lines.contains(&line)) {
-                return Some(member);
-            }
-        }
-    }
-    None
+        extends_base
+    });
+    candidates
 }
 
 /// The extension keyword for a receiver type: `Record` → `tableextension`.

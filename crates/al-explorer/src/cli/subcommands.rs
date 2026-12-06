@@ -9,7 +9,7 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum TestSnapshotCommands {
-    /// Capture breakpoint-sampled state while a test runs on live BC.
+    /// Not available yet: capture state at breakpoints while a test runs on live BC. Needs the TestRunnerHub client and returns a "not implemented" error.
     Capture {
         /// Test codeunit object ID
         codeunit: i32,
@@ -38,7 +38,7 @@ pub enum TestSnapshotCommands {
         /// Path to the .snap.json file
         path: String,
     },
-    /// Re-run the captured test on live BC and compare sampled state.
+    /// Not available yet: run the captured test again on live BC and compare the state. Needs the TestRunnerHub client and returns a "not implemented" error.
     Replay {
         /// Path to the baseline .snap.json file
         path: String,
@@ -117,8 +117,9 @@ pub enum SnapshotCommands {
         #[arg(long)]
         config: Option<String>,
         /// Snappoint: `<type>:<id|name>:<line>[?condition]` or `<file>:<line>[?condition]`.
-        /// A name with a space, colon, `/`, `\`, `?` or an `.al` ending goes in
-        /// double quotes, for example `table:"G/L Account":42`. In the object
+        /// Quote a name with double quotes when it has a space, colon, `/`, `\`, `?`, `"`
+        /// or an `.al` ending. Write each `"` inside the quotes as `""`, for example
+        /// `table:"G/L Account":42` or `table:"My ""X"" Table":3`. In the object
         /// form the line is counted in the object's own unit, as `snapshot show`
         /// prints it. In the file form it is the file's line.
         /// Repeat for several snappoints. Optional: the default SnapPoint

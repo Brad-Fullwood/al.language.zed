@@ -309,11 +309,11 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
             ObjectKind::Page => {
                 page_controls = section_with_keyword(body, src, "layout")
                     .and_then(|s| s.child_by_field_name("body"))
-                    .map(|b| extract_page_nodes(b, src))
+                    .map(|b| extract_page_nodes(b, src, 0))
                     .unwrap_or_default();
                 page_actions = section_with_keyword(body, src, "actions")
                     .and_then(|s| s.child_by_field_name("body"))
-                    .map(|b| extract_page_nodes(b, src))
+                    .map(|b| extract_page_nodes(b, src, 0))
                     .unwrap_or_default();
                 entry.methods = extract_methods(body, src);
                 entry.properties = extract_object_properties(body, src);
@@ -333,7 +333,7 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                     .and_then(|s| s.child_by_field_name("body"))
                     .and_then(|rb| section_with_keyword(rb, src, "layout"))
                     .and_then(|s| s.child_by_field_name("body"))
-                    .map(|b| extract_page_nodes(b, src))
+                    .map(|b| extract_page_nodes(b, src, 0))
                     .unwrap_or_default();
                 report_layouts = extract_report_layouts(body, src);
                 entry.variables = extract_global_variables(body, src);
@@ -430,7 +430,9 @@ fn extract_control_changes(layout_body: Node, src: &[u8]) -> Vec<ControlChange> 
         let properties = body
             .map(|body| extract_object_properties(body, src))
             .unwrap_or_default();
-        let controls = body.map(|b| extract_page_nodes(b, src)).unwrap_or_default();
+        let controls = body
+            .map(|b| extract_page_nodes(b, src, 0))
+            .unwrap_or_default();
         out.push(ControlChange {
             kind: kw,
             anchor,
@@ -516,7 +518,7 @@ fn extract_dataset_changes(dataset_body: Node, src: &[u8]) -> Vec<DatasetChange>
                             .unwrap_or_else(|| cname.clone());
                         columns.push((cname, source));
                     }
-                    "dataitem" => dataitems.push(extract_dataitem(sub, src)),
+                    "dataitem" => dataitems.push(extract_dataitem(sub, src, 0)),
                     _ => {}
                 }
             }
@@ -554,8 +556,18 @@ fn is_page_node_keyword(kw: &str) -> bool {
     )
 }
 
-fn extract_page_nodes(parent_body: Node, src: &[u8]) -> Vec<PageControl> {
+/// How deep page controls and data items nest in the extracted symbols. A
+/// control or data item at this depth is kept without its children. Each
+/// level is a native call, so a file with thousands of nested `group` or
+/// `dataitem` blocks would otherwise overflow the thread stack. AL code
+/// written by hand stays far below it.
+const MAX_NESTING: usize = 64;
+
+fn extract_page_nodes(parent_body: Node, src: &[u8], depth: usize) -> Vec<PageControl> {
     let mut out = Vec::new();
+    if depth >= MAX_NESTING {
+        return out;
+    }
     let mut c = parent_body.walk();
     for child in parent_body.children(&mut c) {
         if child.kind() != "object_section" {
@@ -566,13 +578,13 @@ fn extract_page_nodes(parent_body: Node, src: &[u8]) -> Vec<PageControl> {
             .map(|k| text(k, src).to_ascii_lowercase())
             .unwrap_or_default();
         if is_page_node_keyword(&kw) {
-            out.push(extract_page_node(child, &kw, src));
+            out.push(extract_page_node(child, &kw, src, depth));
         }
     }
     out
 }
 
-fn extract_page_node(section: Node, keyword: &str, src: &[u8]) -> PageControl {
+fn extract_page_node(section: Node, keyword: &str, src: &[u8], depth: usize) -> PageControl {
     // parenthesized_block: `(Name)` for containers, `(Name; <expr tokens>)` for
     // fields. The expression is the tokens after the first `;`.
     let mut name = String::new();
@@ -598,7 +610,9 @@ fn extract_page_node(section: Node, keyword: &str, src: &[u8]) -> PageControl {
     let properties = body
         .map(|b| extract_object_properties(b, src))
         .unwrap_or_default();
-    let children = body.map(|b| extract_page_nodes(b, src)).unwrap_or_default();
+    let children = body
+        .map(|b| extract_page_nodes(b, src, depth + 1))
+        .unwrap_or_default();
     PageControl {
         keyword: keyword.to_string(),
         name,
@@ -714,12 +728,12 @@ fn collect_dataitems(parent_body: Node, src: &[u8]) -> Vec<QueryElement> {
         if kw != "dataitem" {
             continue;
         }
-        out.push(extract_dataitem(child, src));
+        out.push(extract_dataitem(child, src, 0));
     }
     out
 }
 
-fn extract_dataitem(section: Node, src: &[u8]) -> QueryElement {
+fn extract_dataitem(section: Node, src: &[u8], depth: usize) -> QueryElement {
     let parts = child_of_kind(section, "parenthesized_block")
         .map(|p| paren_parts(p, src))
         .unwrap_or_default();
@@ -749,7 +763,9 @@ fn extract_dataitem(section: Node, src: &[u8]) -> QueryElement {
                         .unwrap_or_else(|| cname.clone());
                     columns.push((cname, source));
                 }
-                "dataitem" => children.push(extract_dataitem(child, src)),
+                "dataitem" if depth + 1 < MAX_NESTING => {
+                    children.push(extract_dataitem(child, src, depth + 1))
+                }
                 _ => {}
             }
         }

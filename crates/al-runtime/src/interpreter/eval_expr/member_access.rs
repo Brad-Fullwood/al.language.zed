@@ -44,7 +44,7 @@ pub(super) fn eval_postfix(
             .collect()
     };
     if !scope_members.is_empty() {
-        return eval_scope_access(node, &scope_members, source, ctx);
+        return eval_scope_access(node, &scope_members, source, stack, ctx);
     }
 
     // Record field read: `Rec."Field"` (a `member_suffix`, not a call) where the
@@ -120,7 +120,8 @@ pub(crate) fn eval_scope_access(
     node: Node<'_>,
     scope_members: &[Node<'_>],
     source: &[u8],
-    ctx: &DispatchCtx,
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
 ) -> Eval {
     let member_name = |n: Node<'_>| -> Option<String> {
         n.child_by_field_name("member")
@@ -154,6 +155,39 @@ pub(crate) fn eval_scope_access(
         (primary_text, member)
     };
 
+    // `Var::Member` and `Rec.Field::Member`: the type is the variable's or
+    // the field's own (server rows opt.local.*, opt.field.*).
+    if let Some(typed) = typed_value_for_scope(node, &type_name, source, stack, ctx) {
+        let typed = match typed {
+            Eval::Normal(value) => value,
+            other => return other,
+        };
+        if let Value::Option {
+            type_name: value_type,
+            ..
+        } = &typed
+        {
+            return match crate::interpreter::enums::member_of_type(ctx, value_type, &member) {
+                Some((member, ordinal)) => Eval::Normal(Value::Option {
+                    type_name: value_type.clone(),
+                    member,
+                    ordinal,
+                }),
+                None if value_type.is_empty() => Eval::Error(crate::interpreter::unsupported_info(
+                    format!("the member '{member}' of an Option whose declaration is not known"),
+                )),
+                None if crate::interpreter::enums::option_lists(value_type).is_some() => {
+                    crate::interpreter::eval_error(format!(
+                        "'{member}' is not a member of the Option"
+                    ))
+                }
+                None => Eval::Error(crate::interpreter::unsupported_info(format!(
+                    "the enum member '{value_type}::{member}', which no workspace object declares"
+                ))),
+            };
+        }
+    }
+
     let Some(ordinal) = resolve_workspace_enum_ordinal(ctx, &type_name, &member) else {
         return Eval::Error(crate::interpreter::unsupported_info(format!(
             "the enum member '{type_name}::{member}', which no workspace object declares"
@@ -164,6 +198,44 @@ pub(crate) fn eval_scope_access(
         member,
         ordinal,
     })
+}
+
+/// The current value of the variable or record field on the left of `::`,
+/// `None` when the left side is a type name. `RI.Status::X` reads field
+/// `Status` of record `RI`, `Opt::X` the variable `Opt`, and in table code a
+/// bare field name the field of the implicit record.
+fn typed_value_for_scope(
+    node: Node<'_>,
+    primary_text: &str,
+    source: &[u8],
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Option<Eval> {
+    let mut cursor = node.walk();
+    let fields: Vec<String> = node
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "member_suffix")
+        .filter_map(|suffix| {
+            suffix
+                .child_by_field_name("member")
+                .or_else(|| suffix.named_child(0))
+                .and_then(|member| member.utf8_text(source).ok())
+                .map(|text| text.unquote_identifier().into_owned())
+        })
+        .collect();
+    match fields.as_slice() {
+        [] => {
+            if let Some(value) = stack.lookup(primary_text) {
+                return matches!(value, Value::Option { .. }).then(|| Eval::Normal(value.clone()));
+            }
+            records::implicit_field_get(primary_text, stack, ctx)
+        }
+        [field] => {
+            let (table, handle) = records::record_binding(primary_text, stack, ctx)?;
+            Some(records::field_get(&table, handle, field, ctx))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn resolve_workspace_enum_ordinal(

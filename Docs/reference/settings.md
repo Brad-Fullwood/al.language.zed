@@ -23,7 +23,7 @@ without trust. Written in the clone it is dropped, with one message naming it, u
 | --- | --- | --- | --- |
 | `al.enableCodeAnalysis` | boolean | `true` | ✅ gates the .NET CodeAnalysis bridge |
 | `al.backgroundCodeAnalysis` | boolean | `true` | ✅ |
-| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ |
+| `al.diagnosticsScope` | `project`\|`openFiles` | `project` | ✅ `project` recomputes only the edited files after a typing pause and sends only the files whose diagnostics changed |
 | `al.diagnosticsTrigger` | `continuous`\|`onSave` | `continuous` | ✅ |
 | `al.codeAnalyzers` | string[] | unset: `["CodeCop","PerTenantExtensionCop","UICop"]`, or `["CodeCop","AppSourceCop","UICop"]` for an AppSource project (`AppSourceCop.json` in the project root, or every `app.json` ID range inside 1,000,000 to 74,999,999) | ✅ (incl. 3rd-party DLL paths), 🔒 entries that are not built-in tokens. A list you set always wins, `[]` runs none. Microsoft's VS Code extension has no default and runs no analyzer unless you list it |
 | `al.enableExternalRulesets` | boolean | `false` | ✅ official `alc` backend only |
@@ -164,7 +164,10 @@ Yes adds those of these values that Zed's `settings.json` does not set yet (the 
 The one change to a value the user set is `languages.AL.language_servers`: a list without `al-lsp` gets
 `al-lsp` put first, and the user's other servers follow in their order. The file is parsed with comments
 removed and written back with `serde_json::to_string_pretty`, so the new file has no comments. The old file
-is copied byte for byte to `settings.json.bak` with the same file mode. A `settings.json` that is a symbolic
+is copied byte for byte to `settings.json.bak` with the same file mode. A later apply keeps that first
+`settings.json.bak`. When the file changed after it, the apply first copies the file to
+`settings.json.<yyyymmdd-hhmmss>.bak` (UTC) and names that copy in its message. The five newest dated copies
+are kept. A `settings.json` that is a symbolic
 link is written at its target, and the link stays. A file that does not parse is left as it is. The editor end to end harness pre-creates the sentinel
 (`drive.sh --no-settings-prompt`) so the prompt does not cover screenshots.
 

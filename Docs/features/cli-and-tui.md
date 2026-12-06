@@ -33,7 +33,7 @@ The [CLI command reference](../reference/cli-commands.md) lists every command an
 - **Debug/profiling:** `debug {start|breakpoint|state|eval|continue|step|history|stop}`,
   `snapshot {start|status|finish|list|show}`, `profile {start|status|stop|analyze}`.
 - **Tests:** `tests`, `test-run`, `test-run-all`, `test-coverage`, `test-mutate`, `test-affected`,
-  `test-classify`, `test-snapshot {capture|validate|replay|diff}`, `test-results`.
+  `test-classify`, `test-snapshot {validate|diff}` (`capture` and `replay` are not available yet), `test-results`.
 - **Translation:** `xlf {generate|refresh|untranslated|suggest}`.
 
 ### `--json` mode
@@ -49,7 +49,8 @@ character in error text and in the names `search`, `object`, `by-id`, `packages`
 mode escapes the same characters as JSON does (`\u001b`).
 
 Human and JSON modes also share exit codes. `0` means the requested check passed, `1` means an
-error or blocking findings, `3` means the tenant guard refused the connection, `4` means
+error or blocking findings, `2` means the command line did not parse (in JSON mode the usage error
+is printed as the `{ "error": "…" }` object on stdout), `3` means the tenant guard refused the connection, `4` means
 `test-run` selected tests and none of them ran (each was skipped or none was found), and `75` is
 `doctor`'s answer while the daemon is still loading the workspace. Complexity hotspots, any
 dead-code finding, SQL anti-patterns,
@@ -130,11 +131,10 @@ native Windows host, so they exercise the named-pipe code instead of only cross-
   Zed task JSON cannot resolve a path inside the extension's directory, so a task cannot reach the
   copy of `al-explorer` the extension downloaded. See
   [Language assets](language-assets.md#al-explorer-must-be-on-path). The checkout's
-  contributor-only `.zed/tasks.json` also has affected tests, snapshot diff/validation/live replay,
+  contributor-only `.zed/tasks.json` also has affected tests, snapshot diff and validation,
   `deps-graph`, XLIFF refresh/untranslated/suggestions, and table impact.
   `crates/al-test-harness/tests/extension_smoke.rs` runs every task in both files as
   `al-explorer <args> --help` with sample Zed variables, which checks that each names a real
-  subcommand with valid arguments. The replay task reads the Business Central version it needs
-  from `AL_BC_VERSION`.
+  subcommand with valid arguments.
 - Call sites and event subscribers come from workspace source and from the AL source embedded in
   loaded packages. A package without embedded source contributes declarations and no bodies.

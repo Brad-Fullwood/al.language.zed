@@ -65,16 +65,47 @@ pub enum OAuthError {
 }
 
 impl OAuthError {
-    /// The error for a log line. `Protocol` gives only the OAuth error code,
-    /// as its description can name the user. `Json` gives the parse error's
+    /// The error for a log line. `Protocol` gives only a known OAuth error
+    /// code, and the length of any other, as its description can name the
+    /// user and the server chooses the code. `Json` gives the parse error's
     /// kind and position, as serde's text can quote a token.
     pub fn log_text(&self) -> String {
         match self {
-            Self::Protocol { error, .. } => format!("OAuth error: {error}"),
+            Self::Protocol { error, .. } => match known_oauth_code(error) {
+                Some(code) => format!("OAuth error: {code}"),
+                None => format!("OAuth error: an unknown code of {} bytes", error.len()),
+            },
             Self::Json(error) => json_error_position(error),
             other => other.to_string(),
         }
     }
+}
+
+/// The error codes of RFC 6749, RFC 8628 and OpenID Connect, and `unknown`,
+/// which this crate sets for an error body that does not parse.
+fn known_oauth_code(code: &str) -> Option<&'static str> {
+    [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "access_denied",
+        "unsupported_response_type",
+        "server_error",
+        "temporarily_unavailable",
+        "authorization_pending",
+        "slow_down",
+        "expired_token",
+        "bad_verification_code",
+        "interaction_required",
+        "login_required",
+        "consent_required",
+        "unknown",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
 }
 
 /// The kind and position of a JSON parse error, with no text of the input.
@@ -99,6 +130,14 @@ mod log_text_tests {
                 .to_string(),
         };
         assert_eq!(error.log_text(), "OAuth error: invalid_grant");
+        let unknown = OAuthError::Protocol {
+            error: "user someone@example.com".to_string(),
+            description: String::new(),
+        };
+        assert_eq!(
+            unknown.log_text(),
+            "OAuth error: an unknown code of 24 bytes"
+        );
         let parse = serde_json::from_str::<u32>(r#""eyJ0eXAiOiJKV1QiSECRET""#).unwrap_err();
         let text = OAuthError::Json(parse).log_text();
         assert!(!text.contains("SECRET"), "{text}");

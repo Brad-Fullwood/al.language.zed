@@ -937,11 +937,11 @@ fn modified_nanos(metadata: &std::fs::Metadata) -> u64 {
 }
 
 /// The probing paths the project's settings files add to the user's, the
-/// ones [`privileged_changes`] records, read without hashing anything.
+/// ones `privileged_changes` records, read without hashing anything.
 ///
 /// A settings file that cannot be read adds nothing here. Its own stamp in
 /// [`inputs_fingerprint`] moves when it changes.
-fn repository_probing_paths(project_root: &Path) -> Vec<PathBuf> {
+pub fn repository_probing_paths(project_root: &Path) -> Vec<PathBuf> {
     let mut config = AlConfig::default_settings_path()
         .and_then(|path| AlConfig::load(&path).ok().flatten())
         .unwrap_or_default();
@@ -1112,7 +1112,7 @@ pub(crate) fn spelled_inside_project(project_root: &Path, path: &Path) -> bool {
 
 /// Whether `path` names a file the project supplies: it is spelled inside the
 /// project, or it resolves inside it.
-fn names_a_project_file(path: &Path, project_root: &Path) -> bool {
+pub(crate) fn names_a_project_file(path: &Path, project_root: &Path) -> bool {
     spelled_inside_project(project_root, path) || stays_inside_project(path, project_root)
 }
 

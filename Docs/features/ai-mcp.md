@@ -20,15 +20,22 @@ a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 
 At startup (`run_mcp`) the server applies [project trust](project-trust.md) before it reads the
 project: until `al-explorer trust` records the project, its privileged settings are dropped and
-named in the log and in the `instructions` the agent gets. It then indexes the AL files and symbol
-packages. The only program it may start at startup is `which al` (`where al` on Windows), when the
-toolchain is not in `AL_TOOL_PATH` or the dotnet tool store. Zed was seen to start this server
+named in the log and in the `instructions` the agent gets. At startup the server holds only that
+configuration and the tool list. `initialize`, `tools/list` and `ping` answer without reading the
+project's AL files. The first `tools/call` builds the index: the AL files, the symbol packages and
+the toolchain search. Calls that arrive while it runs wait for the same build, and a cancelled
+first call does not stop it. When the build ends, the dependency source index and call graph build
+in the background. Without `--project`, the server uses its working folder, and when neither that
+folder nor a folder above it holds an `app.json` it indexes nothing: every tool call answers with
+an error that says no AL project was found. It starts no program at startup. The toolchain search reads `AL_TOOL_PATH`, the dotnet
+tool store and then the `PATH` folders itself. It skips a relative `PATH` entry and a toolchain
+inside the project folder, or inside the working folder when there is no project. Zed was seen to start this server
 and let it index the project while Zed still had the project in Restricted Mode.
 
 ### Concurrency and cancellation
 
 `tools/call` is dispatched as its own task, so lifecycle traffic, `ping` above all, is still
-answered while a long call (a live-BC `al_testsnapshot`, a full `al_build`) runs, and a client can
+answered while a long call (a full `al_build`, a workspace wide `al_runtests`) runs, and a client can
 tell a busy server from a dead one. Responses are written under a single stdout lock and may
 therefore arrive out of request order, which JSON-RPC allows.
 At most 8 `tools/call` requests run at once. Later calls wait for a free slot,
@@ -39,10 +46,12 @@ still be cancelled.
 The tools that write files (format, the fix methods and `sortMembers`) write nothing when the file
 changed on disk after the daemon read it, and answer an error that says to run the command again.
 See "Files changed on disk" under [Transport](daemon-protocol.md#transport-al-protocol).
-`notifications/cancelled` aborts the matching in-flight `tools/call` by `requestId`. Cancellation
-aborts the MCP task but does not roll back work already handed to an external process: a running
-`alc` build or a live BC test run continues to completion. Everything other than `tools/call` is
-handled in order on the reader loop.
+`notifications/cancelled` aborts the matching in-flight `tools/call` by `requestId` and sets a
+cancel flag that the workspace file walks read between files. Work that has no such check finishes
+after the cancel: a query running on a blocking thread, a running `alc` build or a live BC test
+run. A cancelled call keeps its slot until its blocking work has returned, so the limit of 8 counts
+that work too. Nothing is rolled back. Everything other than `tools/call` is handled in order on
+the reader loop.
 
 Message framing follows the daemon transport: one JSON object per line, with a 64 MB cap enforced
 *while* reading so an oversized client line cannot force an unbounded allocation before parsing.
@@ -56,7 +65,7 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | --- | --- | --- | --- |
 | `al_call` | selected at call time | `method` (string, required), `params` (object, default `{}`) | Call any method in the daemon's method catalog through one generic entry point. |
 | `al_debug` | `debug` | `cmd` (required) plus command-specific debug parameters | Drive a persistent BC debug session: start, breakpoint, state, stack, locals/globals/expansion, evaluate, continue, step, history, and stop. |
-| `al_snapshot` | `snapshot` | `action` (required) plus action-specific parameters | Snapshot debugging of a BC environment, see [snapshot-debugging](./snapshot-debugging.md): `start` needs `breakOnNext` and takes optional snappoints, status, finish to save the zip under `.snapshots`, list the sessions, show the stops of a zip. Production needs `allowProduction`. |
+| `al_snapshot` | `snapshot` | `action` (required) plus action-specific parameters | Snapshot debugging of a BC environment, see [snapshot-debugging](./snapshot-debugging.md): `start` needs `breakOnNext` and takes optional snappoints in `snaps`, status, finish to save the zip under `.snapshots`, list the sessions, show the stops of a zip. Production needs `allowProduction`. |
 | `al_build` | `compile` | | Compile the project. Uses Microsoft's `alc` when the AL toolchain is found and the native emitter otherwise. `al.useOfficialCompiler` forces either. Returns success, diagnostics, `.app` path. |
 | `al_downloadsymbols` | `downloadSymbols` | `source` (`nuget` or `server`, default `nuget`), `config` (launch configuration for `server`) | Download dependency symbol packages into `.alpackages`. |
 | `al_symbolsearch` | `search` | `query` (string), `limit` (number, default 50 through MCP), `summary` (default true: name, kind, id and package only, false adds every member) | Fuzzy-search symbols across workspace and packages. |
@@ -70,8 +79,8 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | `al_suggestevent` | `suggestEvent` | `query` (structured source/filter object) | Suggest integration events along an object, table, procedure, or event path. |
 | `al_testclassify` | `tests.classify` | | Explain where every test runs and why. |
 | `al_testcoverage` | `tests.coverage` | | Report qualified/transitive static call-graph coverage, including explicit unresolved overload targets. |
-| `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints` (`file`, `line`, optional `condition`), `outputPath`. Optional `config`, `timeoutMs` | Capture explicit breakpoint samples while one exact test method runs on live BC. Returns "not implemented" until the TestRunnerHub client exists. |
-| `al_testsnapshotreplay` | `tests.snapshot_replay` | `snapshotPath`, `bcVersion`. Optional `config`, `timeoutMs` | Re-run a baseline snapshot's exact test method on live BC and return divergences. Returns "not implemented" until the TestRunnerHub client exists. |
+| `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints` (`file`, `line`, optional `condition`), `outputPath`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: capture explicit breakpoint samples while one exact test method runs on live BC. |
+| `al_testsnapshotreplay` | `tests.snapshot_replay` | `snapshotPath`, `bcVersion`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: re-run a baseline snapshot's exact test method on live BC and return divergences. |
 | `al_depgraph` | `deps.graph` | `format` (`json` or `dot`) | Return the GUID-keyed current-manifest/package dependency graph. |
 | `al_freeids` | `freeIds` | `kind` (object-kind keyword, omit for a per-kind summary), `object` (table/tableextension/enum/enumextension, wins over `kind`), `count` (1 to 100, default 1), `includeUsed` (default false) | Pick the next free object ID, table field number or enum value ordinal inside the `app.json` idRanges. |
 
@@ -94,7 +103,8 @@ own.
 
 Named tools publish result-specific output schemas. Successful and failed calls can also include
 structured agent diagnostics with stable codes, reasons, and recovery actions for missing package
-symbols, missing live-BC configuration, unavailable semantic-bridge enrichment, and package
+symbols, missing live-BC configuration, a launch configuration that does not parse, unavailable
+semantic-bridge enrichment, and package
 navigation where the original AL source was not shipped. `al_call` has a generic result schema
 because it forwards every method in the daemon catalog, each with its own result shape.
 

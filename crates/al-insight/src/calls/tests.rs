@@ -2005,3 +2005,48 @@ fn page_rec_modify_links_source_table() {
     .expect("subscriber node");
     assert!(cg.reachable_callers([after_modify]).contains(&open));
 }
+
+/// The head of a section with 10,000 nested parentheses is read on a thread
+/// with a 512 KiB stack, and a call inside it is found.
+#[test]
+fn head_call_sites_of_deeply_nested_parentheses_fit_a_small_stack() {
+    let levels = 10_000;
+    let source = format!(
+        "page 50100 Deep\n{{\n    layout\n    {{\n        area(Content)\n        {{\n            field(Cost; {}Calc(){})\n            {{\n            }}\n        }}\n    }}\n}}\n",
+        "(".repeat(levels),
+        ")".repeat(levels)
+    );
+    let sites = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let result = al_syntax::AlParser::parse_quick(&source);
+            let object = result.tree.root_node().named_child(0).unwrap();
+            head_call_sites(object, &source)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        sites
+            .iter()
+            .any(|site| matches!(site, CallSite::BareCall { name } if name == "Calc")),
+        "{sites:?}"
+    );
+}
+
+/// Calls in nested blocks come in source order, before the calls after the
+/// block.
+#[test]
+fn head_call_sites_keep_source_order_across_nested_blocks() {
+    let source = "page 50100 Order\n{\n    layout\n    {\n        area(Content)\n        {\n            field(Cost; First(Second(Third())) + Fourth())\n            {\n            }\n        }\n    }\n}\n";
+    let result = al_syntax::AlParser::parse_quick(source);
+    let object = result.tree.root_node().named_child(0).unwrap();
+    let names: Vec<String> = head_call_sites(object, source)
+        .into_iter()
+        .filter_map(|site| match site {
+            CallSite::BareCall { name } => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["First", "Second", "Third", "Fourth"]);
+}

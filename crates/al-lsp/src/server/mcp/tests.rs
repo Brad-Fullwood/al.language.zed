@@ -132,8 +132,6 @@ async fn tools_list_exposes_the_registry_and_complete_dispatch_bridge() {
         "environmentName",
         "server",
         "accessToken",
-        "breakOnNext",
-        "sessionId",
         "frameId",
         "path",
         "forget",
@@ -141,6 +139,13 @@ async fn tools_list_exposes_the_registry_and_complete_dispatch_bridge() {
         assert!(
             debug_properties.contains_key(property),
             "al_debug schema missing {property}"
+        );
+    }
+    // `debug start` refuses both, so the schema does not offer them.
+    for property in ["breakOnNext", "sessionId"] {
+        assert!(
+            !debug_properties.contains_key(property),
+            "al_debug schema offers {property}"
         );
     }
     for t in list {
@@ -1159,18 +1164,16 @@ async fn a_tool_error_carries_repository_controls_as_escapes() {
 
 #[test]
 fn session_id_minus_one_passes_schema_validation() {
-    for (name, verb) in [("al_debug", "cmd"), ("al_snapshot", "action")] {
-        let tool = tools()
-            .iter()
-            .find(|tool| tool.name == name)
-            .expect("ToolDef");
-        let args = |session: i64| serde_json::json!({ verb: "start", "sessionId": session });
-        assert_eq!(validate_tool_arguments(tool, &args(-1)), Ok(()), "{name}");
-        assert!(validate_tool_arguments(tool, &args(-2)).is_err(), "{name}");
-    }
+    let tool = tools()
+        .iter()
+        .find(|tool| tool.name == "al_snapshot")
+        .expect("ToolDef");
+    let args = |session: i64| serde_json::json!({ "action": "start", "sessionId": session });
+    assert_eq!(validate_tool_arguments(tool, &args(-1)), Ok(()));
+    assert!(validate_tool_arguments(tool, &args(-2)).is_err());
 }
 
-/// A2-neon-04: every tool that reaches Business Central takes the tenant
+/// Every tool that reaches Business Central takes the tenant
 /// guard parameters.
 #[test]
 fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
@@ -1209,7 +1212,7 @@ fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
     );
 }
 
-/// A2-neon-16: the structured content of `al_getdiagnostics` and of both
+/// The structured content of `al_getdiagnostics` and of both
 /// `al_build` backends matches the advertised output schema.
 #[test]
 fn structured_content_matches_output_schema() {
@@ -1249,7 +1252,7 @@ fn structured_content_matches_output_schema() {
     }
 }
 
-/// A2-neon-19: `al_symbolsearch` states the limit MCP applies and keeps its
+/// `al_symbolsearch` states the limit MCP applies and keeps its
 /// maximum.
 #[test]
 fn symbol_search_limit_says_default_50_and_keeps_its_maximum() {
@@ -1262,7 +1265,7 @@ fn symbol_search_limit_says_default_50_and_keeps_its_maximum() {
     assert!(!tool.description.contains("default 20"));
 }
 
-/// A2-neon-18: with background analysis off, a diagnostic note for `hover`
+/// With background analysis off, a diagnostic note for `hover`
 /// does not start the semantic bridge.
 #[tokio::test]
 async fn agent_diagnostics_do_not_start_the_bridge_without_background_analysis() {
@@ -1293,6 +1296,14 @@ struct McpPipe {
 }
 
 fn start_server(workspace: Arc<Workspace>, call_permits: Arc<tokio::sync::Semaphore>) -> McpPipe {
+    start_server_with(workspace, call_permits, McpIndex::ready())
+}
+
+fn start_server_with(
+    workspace: Arc<Workspace>,
+    call_permits: Arc<tokio::sync::Semaphore>,
+    index: McpIndex,
+) -> McpPipe {
     let (input, server_input) = tokio::io::duplex(1 << 20);
     let (server_output, output) = tokio::io::duplex(1 << 20);
     let server = tokio::spawn(serve_mcp(
@@ -1301,6 +1312,7 @@ fn start_server(workspace: Arc<Workspace>, call_permits: Arc<tokio::sync::Semaph
         BufReader::new(server_input),
         server_output,
         call_permits,
+        Arc::new(index),
     ));
     McpPipe {
         input,
@@ -1512,5 +1524,239 @@ async fn a_call_without_a_permit_does_not_start() {
     assert!(
         frames.iter().all(|frame| frame["id"] != 5),
         "call 5 answered without a permit: {frames:?}"
+    );
+}
+
+fn tools_list(id: u64) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
+}
+
+/// The next frame that answers `id`, skipping any other.
+async fn answer_to(output: &mut BufReader<DuplexStream>, id: u64) -> serde_json::Value {
+    loop {
+        let frame = next_frame(output).await.expect("an answer before EOF");
+        if frame["id"] == id {
+            return frame;
+        }
+    }
+}
+
+/// An index whose build counts its runs and waits for `release` before it
+/// ends, so two first calls overlap.
+fn counted_index(builds: &Arc<std::sync::atomic::AtomicUsize>, release: &Arc<Notify>) -> McpIndex {
+    let builds = Arc::clone(builds);
+    let release = Arc::clone(release);
+    McpIndex::new(move || {
+        Box::pin(async move {
+            builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            release.notified().await;
+            Ok(())
+        })
+    })
+}
+
+#[tokio::test]
+async fn initialize_and_tools_list_build_no_index() {
+    let workspace = ws();
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let mut pipe = start_server_with(
+        Arc::clone(&workspace),
+        permits(MAX_MCP_CALLS_IN_FLIGHT),
+        counted_index(&builds, &release),
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, tools_list(2)).await;
+    let listed = answer_to(&mut pipe.output, 2).await;
+    assert!(
+        listed["result"]["tools"].is_array(),
+        "tools/list answers: {listed}"
+    );
+    send(&mut pipe.input, ping(3)).await;
+    answer_to(&mut pipe.output, 3).await;
+    assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    send(&mut pipe.input, status_call(4)).await;
+    release.notify_one();
+    answer_to(&mut pipe.output, 4).await;
+    assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    finish(pipe).await;
+}
+
+#[tokio::test]
+async fn two_first_calls_build_the_index_once() {
+    let workspace = ws();
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let mut pipe = start_server_with(
+        Arc::clone(&workspace),
+        permits(MAX_MCP_CALLS_IN_FLIGHT),
+        counted_index(&builds, &release),
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(1)).await;
+    send(&mut pipe.input, status_call(2)).await;
+    // The reader handles messages in order, so both calls have been spawned
+    // once the ping is answered. The build is still waiting for `release`.
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    release.notify_one();
+    let frames = finish(pipe).await;
+    for id in [1, 2] {
+        assert!(
+            frames.iter().any(|frame| frame["id"] == id),
+            "call {id} answers, got {frames:?}"
+        );
+    }
+    assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_without_app_json_indexes_nothing() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let nested = folder.path().join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("A.al"), "codeunit 50100 A { }").unwrap();
+    // An app.json below the folder does not count: only the folder and the
+    // folders above it are looked at.
+    let child = folder.path().join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(
+        child.join("app.json"),
+        serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000003",
+            "name": "Child",
+            "publisher": "Test",
+            "version": "1.0.0.0"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(child.join("B.al"), "codeunit 50101 B { }").unwrap();
+    if folder
+        .path()
+        .ancestors()
+        .any(|dir| dir.join("app.json").is_file())
+    {
+        // A stray app.json above the temporary folder would make it a project.
+        return;
+    }
+    let workspace = ws();
+    let index = McpIndex::for_project(Arc::clone(&workspace), folder.path().to_path_buf(), false);
+    let mut pipe = start_server_with(
+        Arc::clone(&workspace),
+        permits(MAX_MCP_CALLS_IN_FLIGHT),
+        index,
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(5)).await;
+    let answer = answer_to(&mut pipe.output, 5).await;
+    assert_eq!(answer["result"]["isError"], true, "got {answer}");
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("no AL project was found"), "got {text}");
+    assert_eq!(workspace.file_index.files.len(), 0, "files were indexed");
+    assert!(workspace.project.read().await.is_none());
+    finish(pipe).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_indexed_on_the_first_call_and_not_before() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        folder.path().join("app.json"),
+        serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000002",
+            "name": "Lazy",
+            "publisher": "Test",
+            "version": "1.0.0.0"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+    let workspace = ws();
+    let index = McpIndex::for_project(Arc::clone(&workspace), folder.path().to_path_buf(), false);
+    let mut pipe = start_server_with(
+        Arc::clone(&workspace),
+        permits(MAX_MCP_CALLS_IN_FLIGHT),
+        index,
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, tools_list(2)).await;
+    answer_to(&mut pipe.output, 2).await;
+    assert_eq!(
+        workspace.file_index.files.len(),
+        0,
+        "indexed before a tool call"
+    );
+    assert!(workspace.project.read().await.is_none());
+
+    send(&mut pipe.input, status_call(3)).await;
+    let answer = answer_to(&mut pipe.output, 3).await;
+    assert_ne!(answer["result"]["isError"], true, "got {answer}");
+    assert_eq!(workspace.file_index.files.len(), 1);
+    assert!(workspace.project.read().await.is_some());
+    finish(pipe).await;
+}
+
+fn object_call(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "al_call", "arguments": {"method": "object", "params": {"name": "A"}}}
+    })
+}
+
+/// A cancel aborts the call task, but blocking work that has started runs on.
+/// The slot stays taken until that work returns, so at most 8 calls run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eight_cancelled_calls_hold_eight_slots_until_their_work_ends() {
+    let workspace = ws();
+    let call_permits = permits(MAX_MCP_CALLS_IN_FLIGHT);
+    let pause = crate::server::cancel::test_pause::pause_work_of(&call_permits);
+    let mut pipe = start_server(Arc::clone(&workspace), Arc::clone(&call_permits));
+    handshake(&mut pipe).await;
+    let calls = MAX_MCP_CALLS_IN_FLIGHT as u64;
+    for id in 1..=calls {
+        send(&mut pipe.input, object_call(id)).await;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while pause.arrived() < MAX_MCP_CALLS_IN_FLIGHT {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {} calls reached their blocking work",
+            pause.arrived()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    for id in 1..=calls {
+        send(&mut pipe.input, cancelled(id)).await;
+    }
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    assert_eq!(
+        call_permits.available_permits(),
+        0,
+        "a cancelled call gave up its slot while its work ran"
+    );
+
+    drop(pause);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while call_permits.available_permits() != MAX_MCP_CALLS_IN_FLIGHT {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slots did not come back after the work ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let frames = finish(pipe).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !(1..=calls).any(|id| frame["id"] == id)),
+        "a cancelled call answered: {frames:?}"
     );
 }

@@ -535,7 +535,7 @@ mod tests {
         lines
     }
 
-    /// A4-opus-r3-06: references from the event literal of a subscriber that
+    /// References from the event literal of a subscriber that
     /// writes the id list the subscriber that writes the name.
     #[test]
     fn references_from_an_id_subscriber_list_a_named_subscriber() {
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(lines, vec![2, 6]);
     }
 
-    /// A4-opus-r3-06: the reverse, from the subscriber that writes the name.
+    /// The reverse, from the subscriber that writes the name.
     #[test]
     fn references_from_a_named_subscriber_list_an_id_subscriber() {
         let lines = subscriber_lines_from(Position {

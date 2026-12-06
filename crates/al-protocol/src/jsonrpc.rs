@@ -234,6 +234,9 @@ pub mod error_codes {
     /// supplies and the daemon analyses without opening the path. A request
     /// that writes the file cannot: it is refused and stays refused.
     pub const PATH_NOT_AUTHORIZED: i32 = -32002;
+    /// The document changed while the request was computed, so the result
+    /// would be for text the client no longer has. The client asks again.
+    pub const CONTENT_MODIFIED: i32 = -32801;
 }
 
 #[cfg(test)]

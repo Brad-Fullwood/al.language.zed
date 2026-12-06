@@ -291,13 +291,18 @@ pub struct AlServer {
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
     /// The cancel flag of the running code action request per document. A
     /// newer request for the document sets the older one's, which stops its
-    /// Make Local caller scan.
+    /// Make Local caller scan. A request sets its own flag when it ends or is
+    /// dropped and then removes its entry, and `did_close` removes the entry.
     pub(crate) code_action_cancels:
         std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
     /// Tests hold the code action producers here: two waits, one when they
     /// start and one before they run.
     #[cfg(test)]
     pub(crate) code_action_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Tests hold the code lens count here: two waits, one when it starts
+    /// and one before it runs.
+    #[cfg(test)]
+    pub(crate) code_lens_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -394,6 +399,8 @@ impl AlServer {
             code_action_cancels: std::sync::Mutex::default(),
             #[cfg(test)]
             code_action_hold: std::sync::Mutex::default(),
+            #[cfg(test)]
+            code_lens_hold: std::sync::Mutex::default(),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -711,7 +718,9 @@ impl AlServer {
         // The generation read lock and `diagnostic_publication` are held through
         // the clears, so a project pass cannot send between them.
         let generation = self.workspace.generation_lock.read().await;
-        let publication = self.workspace.diagnostic_publication.lock().await;
+        let mut publication = self.workspace.diagnostic_publication.lock().await;
+        // The settings may change every list, so the next pass sends each one.
+        publication.forget_all();
         let stale: Vec<Url> = {
             let mut published = self.workspace_diagnostic_uris.lock().await;
             published.drain().collect()
@@ -763,21 +772,25 @@ impl AlServer {
         let semantic_diagnostic_cache = Arc::clone(&self.semantic_diagnostic_cache);
         let workspace_diagnostic_uris = Arc::clone(&self.workspace_diagnostic_uris);
         let session = self.session.clone();
-        *guard = Some(tokio::spawn(async move {
-            tokio::time::sleep(WORKSPACE_DIAGNOSTICS_DEBOUNCE).await;
-            if session.is_cancelled() {
-                return;
-            }
-            crate::server::diagnostics::publish_workspace_diagnostics_parts(
-                workspace,
-                client,
-                semantic_diagnostic_cache,
-                workspace_diagnostic_uris,
-                None,
-                &session,
-            )
-            .await;
-        }));
+        // Under `cancellable`, so the abort a newer keystroke sends stops the
+        // blocking walk of a running pass too.
+        *guard = Some(tokio::spawn(crate::server::cancel::cancellable(
+            async move {
+                tokio::time::sleep(WORKSPACE_DIAGNOSTICS_DEBOUNCE).await;
+                if session.is_cancelled() {
+                    return;
+                }
+                crate::server::diagnostics::publish_workspace_diagnostics_parts(
+                    workspace,
+                    client,
+                    semantic_diagnostic_cache,
+                    workspace_diagnostic_uris,
+                    None,
+                    &session,
+                )
+                .await;
+            },
+        )));
     }
 
     /// Cancel a pending project-scope republish (a save or close supersedes it).
@@ -1065,6 +1078,7 @@ impl AlServer {
     /// project keeps `packages_dir` and `packages` until this runs, and the
     /// build and semantic analysis read them.
     async fn reload_symbol_packages(&self) {
+        al_semantic::bridge::note_disk_change();
         match workspace::refresh_current_symbol_generation(&self.workspace).await {
             Ok((loaded, symbols, failures)) => {
                 tracing::info!(
@@ -1108,6 +1122,29 @@ fn gate_repository_settings(
     let advisory = gate.apply(config);
     gate.record(cache);
     advisory
+}
+
+/// One running code action request in `code_action_cancels`.
+struct CodeActionRun<'a> {
+    cancels: &'a std::sync::Mutex<std::collections::HashMap<Url, al_project::cancel::CancelFlag>>,
+    uri: Url,
+    flag: al_project::cancel::CancelFlag,
+}
+
+impl Drop for CodeActionRun<'_> {
+    fn drop(&mut self) {
+        self.flag.cancel();
+        let mut cancels = self
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancels
+            .get(&self.uri)
+            .is_some_and(|newest| newest.same(&self.flag))
+        {
+            cancels.remove(&self.uri);
+        }
+    }
 }
 
 #[tower_lsp::async_trait]
@@ -1378,8 +1415,11 @@ impl LanguageServer for AlLsp {
                     method: "workspace/didChangeWatchedFiles".to_string(),
                     register_options: serde_json::to_value(options).ok(),
                 };
-                if let Err(error) = client.register_capability(vec![registration]).await {
-                    tracing::warn!(%error, "could not register the file watchers");
+                match client.register_capability(vec![registration]).await {
+                    // From now on a request with no watched event since the
+                    // last one lets the semantic runtime keep its file list.
+                    Ok(()) => al_semantic::bridge::watch_disk_changes(),
+                    Err(error) => tracing::warn!(%error, "could not register the file watchers"),
                 }
             });
         }
@@ -1390,8 +1430,48 @@ impl LanguageServer for AlLsp {
     /// project's `app.json` or debug configuration reads those files into the
     /// loaded project again.
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        // A file under a probing path or an analyzer folder may have changed.
-        self.trust_cache.clear();
+        // The semantic runtime lists the project folder again on its next
+        // request.
+        al_semantic::bridge::note_disk_change();
+        // An editor save of an ordinary `.al` file does not touch the trust
+        // inputs, so it keeps the probing stamp and the resolved analyzers.
+        {
+            // The project, or without one the editor's workspace folder.
+            let project_root = self
+                .workspace
+                .project
+                .read()
+                .await
+                .as_ref()
+                .map(|project| project.root.clone());
+            let root = match project_root {
+                Some(root) => Some(root),
+                None => self
+                    .root_uri
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|uri| uri.to_file_path().ok()),
+            };
+            let probing = self
+                .workspace
+                .config
+                .read()
+                .await
+                .assembly_probing_paths
+                .clone();
+            if params.changes.iter().any(|event| {
+                event.uri.to_file_path().map_or(true, |path| {
+                    crate::server::trust_cache::event_changes_trust(
+                        root.as_deref(),
+                        &probing,
+                        &path,
+                    )
+                })
+            }) {
+                self.trust_cache.clear();
+            }
+        }
         match self.await_ready().await {
             Ok(generation) => drop(generation),
             Err(_) => return,
@@ -1583,9 +1663,12 @@ impl LanguageServer for AlLsp {
                     format!("AL language server could not open {uri}: {error}"),
                 )
                 .await;
+            let mut publication = self.workspace.diagnostic_publication.lock().await;
+            publication.forget(uri.as_str());
             self.client
                 .publish_diagnostics(uri, Vec::new(), Some(client_version))
                 .await;
+            drop(publication);
             return;
         }
         // The file's last Microsoft diagnostics stay until the pass this open
@@ -1752,6 +1835,14 @@ impl LanguageServer for AlLsp {
         self.transaction_diagnostic_cache.lock().await.remove(&uri);
         if let Some(task) = self.transaction_tasks.lock().await.remove(&uri) {
             task.abort();
+        }
+        if let Some(flag) = self
+            .code_action_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uri)
+        {
+            flag.cancel();
         }
 
         // Cancel this document's pending debounced diagnostics task. Without
@@ -2428,6 +2519,13 @@ impl LanguageServer for AlLsp {
         {
             older.cancel();
         }
+        // Sets the flag when the request ends or is dropped, as on a client
+        // cancel, and removes the entry while it is still this request's.
+        let _run = CodeActionRun {
+            cancels: &self.code_action_cancels,
+            uri: uri.clone(),
+            flag: flag.clone(),
+        };
         let server = Arc::clone(&self.0);
         let start = std::time::Instant::now();
         let task_uri = uri.clone();
@@ -2565,8 +2663,28 @@ impl LanguageServer for AlLsp {
         let position = params.text_document_position.position;
         let new_name = params.new_name.clone();
         let start = std::time::Instant::now();
-        let result = definition::handle_rename(self, uri, position, params.new_name)
-            .map_err(internal_error)?;
+        let result = match definition::handle_rename(self, uri, position, params.new_name) {
+            Ok(result) => result,
+            // A refusal (a collision, an interface method) is the user's to
+            // act on, like a refusal of prepare_rename. Only a workspace state
+            // error is internal. The message is a string here, so the same
+            // rename is asked again for the kind of error.
+            Err(message) => {
+                return Err(
+                    match al_analysis::queries::rename::rename(
+                        &self.workspace,
+                        uri,
+                        position.into(),
+                        &new_name,
+                    ) {
+                        Err(al_analysis::queries::rename::RenameError::State(_)) | Ok(_) => {
+                            internal_error(message)
+                        }
+                        Err(_) => tower_lsp::jsonrpc::Error::invalid_params(message),
+                    },
+                )
+            }
+        };
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, new_name = %new_name, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "rename");
         Ok(result)
@@ -2624,11 +2742,32 @@ impl LanguageServer for AlLsp {
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
-        let _generation = self.await_ready().await?;
+        // The reference counts read the document store and the file index,
+        // which need no generation guard, and walk the files whose counts
+        // are not kept. Held across that walk, the guard made a `didChange`
+        // wait for it. The walk runs on the blocking pool under the
+        // request's cancel flag, which a cancelled request sets.
+        drop(self.await_ready().await?);
         let uri = &params.text_document.uri;
         let start = std::time::Instant::now();
-        let entries = al_analysis::queries::code_lens::code_lens(&self.workspace, uri)
-            .map_err(internal_error)?;
+        let workspace = Arc::clone(&self.workspace);
+        let task_uri = uri.clone();
+        #[cfg(test)]
+        let hold = self.code_lens_hold.lock().unwrap().clone();
+        let entries = crate::server::cancel::cancellable(async move {
+            crate::server::cancel::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    hold.wait();
+                    hold.wait();
+                }
+                al_analysis::queries::code_lens::code_lens(&workspace, &task_uri)
+            })
+            .await
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+        .map_err(internal_error)?;
         let elapsed = start.elapsed();
         let count = entries.len();
         tracing::debug!(uri = %uri, lenses = count, elapsed_us = elapsed.as_micros() as u64, "code_lens");
@@ -2984,6 +3123,8 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
     }
 }
 
+#[cfg(test)]
+mod code_lens_tests;
 #[cfg(test)]
 mod review_a2_tests;
 #[cfg(test)]

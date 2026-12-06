@@ -120,8 +120,11 @@ fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
         // Server row tb.appendline: formats 1 and 2 of a Char are the character.
         (Value::Char(_), 1 | 2) => render_value(value),
         (Value::Boolean(b), 2) => if *b { "1" } else { "0" }.to_string(),
+        // Server rows format.opt.2, enum.nocap.2: the ordinal.
+        (Value::Option { ordinal, .. }, 2) => ordinal.to_string(),
         (Value::Date(0) | Value::UndefinedTime | Value::DateTime(0), 1 | 2) => String::new(),
-        (Value::Date(_) | Value::Time(_), 1) => render_value(value),
+        (Value::Date(_), 1) => render_value(value),
+        (Value::Time(t), 1) => render_clock(*t, true, true, false),
         (Value::Date(d), 2) => {
             let (y, m, day) = ymd_from_al_days(*d);
             format!("{m:02}{day:02}{:02}D", y.rem_euclid(100))
@@ -135,7 +138,7 @@ fn render_standard_by_type(value: &Value, number: i64) -> Option<String> {
             let date = render_date_short(dt.div_euclid(MS_PER_DAY));
             format!(
                 "{date} {}",
-                render_clock(dt.rem_euclid(MS_PER_DAY), true, true)
+                render_clock(dt.rem_euclid(MS_PER_DAY), true, true, true)
             )
         }
         (Value::DateTime(_), 2) => render_value(value),
@@ -152,9 +155,11 @@ fn render_date_short(days: i64) -> String {
 
 /// A milliseconds carrier as a 12 hour clock with AM or PM. `zero_pad_hour`
 /// gives `01:30` (DateTime rows) where a Time shows ` 1:30` (row
-/// format.time.default). No server row covers milliseconds, so they show as
-/// `.fff` after the seconds when the value has them.
-fn render_clock(ms: i64, with_seconds: bool, zero_pad_hour: bool) -> String {
+/// format.time.default). `with_millis` adds `.fff` after the seconds when the
+/// value has milliseconds: format 1 keeps them (rows time.ms.1,
+/// datetime.ms.1), the default format and `StrSubstNo` drop them (rows
+/// time.ms.default, time.ms.strsubstno, S3-5).
+fn render_clock(ms: i64, with_seconds: bool, with_millis: bool, zero_pad_hour: bool) -> String {
     let seconds = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
     let (h, m, s) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
@@ -171,7 +176,7 @@ fn render_clock(ms: i64, with_seconds: bool, zero_pad_hour: bool) -> String {
     };
     if with_seconds {
         text.push_str(&format!(":{s:02}"));
-        if millis != 0 {
+        if with_millis && millis != 0 {
             text.push_str(&format!(".{millis:03}"));
         }
     }
@@ -199,6 +204,8 @@ pub(crate) fn render_value_xml(v: &Value) -> String {
             format!("{y:04}-{m:02}-{day:02}T{time}Z")
         }
         Value::Duration(d) => render_duration_xml(*d),
+        // Server rows format.opt.9, enum.cap.9: the ordinal.
+        Value::Option { ordinal, .. } => ordinal.to_string(),
         other => render_value(other),
     }
 }
@@ -251,7 +258,7 @@ pub(crate) fn render_value(v: &Value) -> String {
         Value::Date(0) | Value::UndefinedTime | Value::DateTime(0) => String::new(),
         Value::Date(d) => render_date_short(*d),
         // Server row format.time.default: ` 1:30:01 PM`.
-        Value::Time(t) => render_clock(*t, true, false),
+        Value::Time(t) => render_clock(*t, true, false, false),
         // Server row format.datetime.default: `01/05/26 01:30 PM`.
         Value::DateTime(dt) => {
             let day = dt.div_euclid(crate::interpreter::value::MS_PER_DAY);
@@ -259,7 +266,7 @@ pub(crate) fn render_value(v: &Value) -> String {
             format!(
                 "{} {}",
                 render_date_short(day),
-                render_clock(ms, false, true)
+                render_clock(ms, false, false, true)
             )
         }
         Value::Duration(d) => render_duration(*d),

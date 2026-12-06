@@ -848,6 +848,9 @@ pub struct ErrorInfo {
     pub error_type: Option<String>,
     /// Optional source codeunit/procedure for diagnostic purposes.
     pub source: Option<String>,
+    /// The code `GetLastErrorCode` gives on a server for this error, where
+    /// the local runtime knows it from a recorded server result.
+    pub code: Option<String>,
 }
 
 /// `ErrorInfo::error_type` for an interpreter deadline. `asserterror` passes it through.
@@ -945,6 +948,9 @@ impl Value {
                 }
                 Value::Integer(*n)
             }
+            // Server row opt.local.asint: an Option assigned to an Integer is
+            // its ordinal.
+            (Value::Integer(_), Value::Option { ordinal, .. }) => Value::Integer(*ordinal),
             (Value::Decimal(_), Value::Integer(n) | Value::BigInteger(n)) => {
                 Value::Decimal(Decimal::from(*n))
             }
@@ -952,6 +958,36 @@ impl Value {
             // (builtins_server.txt): a number assigned to a Duration is its
             // milliseconds.
             (Value::Duration(_), Value::Integer(n) | Value::BigInteger(n)) => Value::Duration(*n),
+            // Server rows opt.field.int and opt.local.int: an Integer assigned
+            // to an Option is its ordinal. An Option assigned to an Option
+            // keeps the ordinal and takes the slot's type.
+            (
+                Value::Option {
+                    type_name: slot_type,
+                    ..
+                },
+                Value::Integer(n),
+            )
+            | (
+                Value::Option {
+                    type_name: slot_type,
+                    ..
+                },
+                Value::Option { ordinal: n, .. },
+            ) if slot_type.starts_with(crate::interpreter::enums::OPTION_TYPE_PREFIX) => {
+                let member = crate::interpreter::enums::option_lists(slot_type)
+                    .and_then(|(members, _)| {
+                        usize::try_from(*n)
+                            .ok()
+                            .and_then(|i| members.get(i).cloned())
+                    })
+                    .unwrap_or_else(|| n.to_string());
+                Value::Option {
+                    type_name: slot_type.clone(),
+                    member,
+                    ordinal: *n,
+                }
+            }
             // Server row format.char: `Ch := 65` holds 'A'.
             (Value::Char(_), Value::Integer(n)) => {
                 match u32::try_from(*n).ok().and_then(char::from_u32) {
@@ -1233,6 +1269,7 @@ mod tests {
                 message: String::new(),
                 error_type: None,
                 source: None,
+                code: None,
             })),
         ];
         for win in ascending.windows(2) {
@@ -1333,6 +1370,7 @@ mod tests {
                 message: msg.into(),
                 error_type: Some("Internal".into()),
                 source: Some("CU 50000".into()),
+                code: None,
             }))
         };
         assert!(err("aaa") < err("bbb"));
@@ -1393,6 +1431,7 @@ mod tests {
                 message: String::new(),
                 error_type: None,
                 source: None,
+                code: None,
             }))
             .type_name(),
             "ErrorInfo"

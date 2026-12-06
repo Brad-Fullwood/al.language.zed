@@ -16,6 +16,8 @@ pub(crate) mod workspace_objects;
 pub(crate) mod xml_doc;
 
 #[cfg(test)]
+mod stale_entry_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 use url::Url;

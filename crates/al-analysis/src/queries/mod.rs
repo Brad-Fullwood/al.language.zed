@@ -12,7 +12,11 @@ pub mod code_actions;
 pub mod code_lens;
 pub mod completions;
 pub mod complexity;
+#[cfg(test)]
+mod dangling_extension_tests;
 pub mod dead_code;
+#[cfg(test)]
+mod deep_nesting_tests;
 pub mod definition;
 pub mod deps;
 pub mod diagnostics;
@@ -30,6 +34,7 @@ pub(crate) mod native_facts;
 pub mod obsolescence;
 pub mod obsolete_usage;
 pub mod package_diff;
+pub mod pass_rows;
 pub mod profiler_hints;
 pub mod references;
 pub mod rename;
@@ -54,6 +59,9 @@ use url::Url;
 pub enum WorkspaceQueryError {
     #[error("whole-workspace query refused an incomplete source snapshot: {reason}")]
     IncompleteSourceSnapshot { reason: String },
+    /// The request was cancelled before the query finished.
+    #[error("whole-workspace query was cancelled")]
+    Cancelled,
 }
 
 impl From<crate::workspace_sources::WorkspaceSourceError> for WorkspaceQueryError {
@@ -385,6 +393,9 @@ impl From<Range> for al_syntax::types::SyntaxRange {
         }
     }
 }
+
+#[cfg(test)]
+mod load_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // From<Syntax*> impls follow (relocated in extraction)

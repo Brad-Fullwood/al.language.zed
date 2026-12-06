@@ -1303,9 +1303,11 @@ pub fn find_al_lsp_binary() -> Result<PathBuf, String> {
 
     // Search PATH directories directly — avoids spawning a subprocess and
     // works on every supported system regardless of whether `which`/`where`
-    // is installed.
+    // is installed. An empty or relative entry names a folder under the
+    // working directory, which can be a repository, and is skipped.
     let on_path = std::env::var_os("PATH").and_then(|path_var| {
         std::env::split_paths(&path_var)
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(&binary_name))
             .find(|candidate| candidate.is_file())
     });
@@ -2828,6 +2830,31 @@ mod startup_error_tests {
             Some("al-lsp"),
             "found path must end in al-lsp: {found:?}"
         );
+    }
+
+    /// A relative PATH entry names a folder under the working directory, which
+    /// can be a repository the client was started in.
+    #[test]
+    fn a_relative_path_entry_is_not_searched() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if has_sibling_al_lsp() {
+            return;
+        }
+
+        let bin_dir = unique_dir("relative");
+        fake_al_lsp(&bin_dir, identity::DAEMON_VERSION);
+        let working_dir = std::env::current_dir().expect("working directory");
+        let mut relative = PathBuf::new();
+        for _ in working_dir.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(bin_dir.strip_prefix("/").expect("absolute temp dir"));
+        assert!(working_dir.join(&relative).join("al-lsp").is_file());
+        let result = find_with_path(&relative);
+        let _ = std::fs::remove_dir_all(&bin_dir);
+
+        let err = result.expect_err("an al-lsp named through a relative entry must not be used");
+        assert!(err.contains("Cannot find al-lsp"), "got: {err}");
     }
 
     /// The client used to fall back to whatever `al-lsp` was on PATH and start

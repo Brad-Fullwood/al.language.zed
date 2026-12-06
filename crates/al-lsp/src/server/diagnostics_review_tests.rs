@@ -7,7 +7,7 @@ use tower_service::Service;
 
 const BROKEN: &str = "codeunit 50100 Ghost\n{\n    procedure Broken(\n    begin\n    end;\n}\n";
 
-/// A2-codex-07: a result is cached only when the URI's open state and version
+/// A result is cached only when the URI's open state and version
 /// did not change during the pass.
 #[test]
 fn project_result_is_current_needs_the_same_open_state_and_version() {
@@ -27,7 +27,7 @@ fn project_result_is_current_needs_the_same_open_state_and_version() {
     );
 }
 
-/// A2-codex-08, A2-neon-06: an edit is applied while a project pass waits on
+/// An edit is applied while a project pass waits on
 /// the client to take its notifications.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edit_is_not_blocked_by_workspace_publish() {

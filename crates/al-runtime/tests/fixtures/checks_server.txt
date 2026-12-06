@@ -1,0 +1,8 @@
+# Results of the earlier runtime checks on a Business Central server (rows D1 to D9 and S1 to S7),
+# replayed by crates/al-runtime/src/interpreter/builtin_replay_tests.rs together with builtins_server.txt.
+# Session: GlobalLanguage 1033, English (United States) number and date forms, time zone UTC.
+# Each row id is the check row it comes from. A check with several results has one row per result,
+# with a suffix. Row: id TAB statements TAB outcome, the same form as builtins_server.txt.
+# local Tm: Time;
+S3-5	Tm := 120000T + 123; Res := Format(Tm);	ok "12:00:00 PM"
+S3-5.9	Tm := 120000T + 123; Res := Format(Tm, 0, 9);	ok "12:00:00.123"

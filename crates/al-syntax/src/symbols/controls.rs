@@ -56,7 +56,11 @@ pub(super) fn try_extract_inline_trigger(kw_node: Node, source: &[u8]) -> Option
     })
 }
 
-pub(super) fn try_extract_page_control(kw_node: Node, source: &[u8]) -> Option<DocumentSymbol> {
+pub(super) fn try_extract_page_control(
+    kw_node: Node,
+    source: &[u8],
+    depth: usize,
+) -> Option<DocumentSymbol> {
     let kw_text = kw_node.utf8_text(source).ok()?;
 
     if !crate::language_data::is_page_control_keyword(kw_text) {
@@ -108,7 +112,7 @@ pub(super) fn try_extract_page_control(kw_node: Node, source: &[u8]) -> Option<D
     // identifier rather than a trigger_declaration node).
     let mut nested = Vec::new();
     if let Some(body) = body_node {
-        extract_section_body_children(body, source, &mut nested);
+        extract_section_body_children(body, source, &mut nested, depth + 1);
     }
 
     Some(DocumentSymbol {
@@ -274,7 +278,7 @@ mod tests {
         );
         let kw = find_node_kind_text(tree.root_node(), "metadata_keyword", "area", &src)
             .expect("area metadata_keyword node");
-        let sym = try_extract_page_control(kw, src.as_bytes())
+        let sym = try_extract_page_control(kw, src.as_bytes(), 0)
             .expect("area is a page-control keyword -> Some(symbol)");
         // Name comes from the parenthesized_block (Content).
         assert_eq!(sym.name, "Content");
@@ -293,7 +297,7 @@ mod tests {
         let kw = find_node_kind_text(tree.root_node(), "metadata_keyword", "fields", &src)
             .expect("fields metadata_keyword");
         assert!(
-            try_extract_page_control(kw, src.as_bytes()).is_none(),
+            try_extract_page_control(kw, src.as_bytes(), 0).is_none(),
             "a section keyword is not a page control -> None"
         );
     }

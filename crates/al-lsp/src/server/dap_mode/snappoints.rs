@@ -27,6 +27,10 @@ const MAX_LINE1: u32 = u16::MAX as u32 + 1;
 pub enum SnapError {
     #[error("empty snappoint")]
     Empty,
+    #[error("the quoted object name has no closing double quote")]
+    UnclosedQuote,
+    #[error("the object name is empty")]
+    EmptyName,
     #[error("unknown object kind '{0}' (use table, report, codeunit, xmlport, page, query, pageextension, tableextension or reportextension)")]
     UnknownKind(String),
     #[error("'{0}' objects hold no code lines, so they cannot take a snappoint")]
@@ -133,20 +137,30 @@ fn check_line(line: i64) -> Result<u32, SnapError> {
     }
 }
 
-/// Parse `codeunit:22:176`, `codeunit 22:176`, `page:42:2570?cond`,
-/// `page:"Sales Order":2570`, `table:"G/L Account":42`, `path/file.al:120` or
-/// `file.al:120?cond`. The condition is everything after the first `?` outside
-/// double quotes. In the object form the type is the word before the first
-/// colon or space and the line is the text after the last colon. An all digit
-/// middle is the id. A middle in double quotes is the object's name whatever
-/// it holds, with the quotes removed. Any other middle is a name unless it
-/// reads as a file path.
+/// Parse one snappoint spec. The forms, tried in this order:
+///
+/// - Quoted name: `table:"G/L Account":42?cond`. A kind word, then the name in
+///   double quotes, where `""` stands for one `"`. The line follows the closing
+///   quote and a colon. A `?` or `:` inside the quotes is part of the name.
+/// - Id: `codeunit:22:176` or `codeunit 22:176`, a kind word and an all digit id.
+/// - Unquoted name: `page:SalesOrder:2530`, a known kind and a name that does
+///   not read as a file path.
+/// - File: anything else, such as `path/file.al:120` or `C:\src\Thing.al:12`.
+///   The line follows the last colon, so a drive letter stays in the path.
+///
+/// Outside the quoted name, the condition is the text after the first `?` in
+/// the input, whatever quotes it sits in. Empty means no condition.
 pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
     let input = input.trim();
     if input.is_empty() {
         return Err(SnapError::Empty);
     }
-    let (head, condition) = match find_unquoted(input, '?') {
+    let (kind_word, rest) = split_kind(input);
+    if is_kind_word(kind_word) && rest.starts_with('"') {
+        return parse_quoted_name(input, kind_word, rest);
+    }
+
+    let (head, condition) = match input.find('?') {
         Some(at) => {
             let cond = input[at + 1..].trim();
             (
@@ -156,59 +170,45 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
         }
         None => (input, None),
     };
-
-    let kind_end = head
-        .find(|c: char| c == ':' || c.is_whitespace())
-        .unwrap_or(head.len());
-    let (kind_word, rest) = head.split_at(kind_end);
-    let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-    let is_digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
-    if !kind_word.is_empty() && kind_word.chars().all(|c| c.is_ascii_alphabetic()) {
-        match rest.rsplit_once(':') {
-            // A word followed by a numeric id is not a file path.
-            Some((middle, line_text)) if is_digits(middle.trim()) => {
-                let id_text = middle.trim();
-                let object_type = object_type_for_kind(kind_word)?;
-                let object_id: i32 = id_text
-                    .parse()
-                    .map_err(|_| SnapError::BadObjectId(id_text.to_string()))?;
-                return Ok(SnapSpec::Object {
-                    object_type,
-                    object_id,
-                    line1: parse_line(line_text)?,
-                    condition,
-                });
+    let (kind_word, rest) = split_kind(head);
+    if is_kind_word(kind_word) {
+        if let Some((middle, line_text)) = rest
+            .split_once(':')
+            .filter(|(middle, _)| is_digits(middle.trim()))
+        {
+            let object_type = object_type_for_kind(kind_word)?;
+            let id_text = middle.trim();
+            let object_id: i32 = id_text
+                .parse()
+                .map_err(|_| SnapError::BadObjectId(id_text.to_string()))?;
+            return Ok(SnapSpec::Object {
+                object_type,
+                object_id,
+                line1: parse_line(line_text)?,
+                condition,
+            });
+        }
+        if let Some((middle, line_text)) = rest.rsplit_once(':') {
+            let name = middle.trim();
+            if !name.is_empty() && !looks_like_path(name) {
+                match object_type_for_kind(kind_word) {
+                    Err(SnapError::UnknownKind(_)) => {}
+                    Err(error) => return Err(error),
+                    Ok(object_type) => {
+                        return Ok(SnapSpec::ObjectName {
+                            object_type,
+                            kind: kind_word.to_ascii_lowercase(),
+                            name: name.to_string(),
+                            line1: parse_line(line_text)?,
+                            condition,
+                        });
+                    }
+                }
             }
-            // A known kind and a name: the name form. An unquoted middle that
-            // reads as a file path stays a path.
-            Some((middle, line_text))
-                if !middle.trim().is_empty()
-                    && (is_quoted(middle.trim()) || !looks_like_path(middle.trim()))
-                    && !matches!(
-                        object_type_for_kind(kind_word),
-                        Err(SnapError::UnknownKind(_))
-                    ) =>
-            {
-                let object_type = object_type_for_kind(kind_word)?;
-                let name = middle.trim();
-                let name = name
-                    .strip_prefix('"')
-                    .and_then(|n| n.strip_suffix('"'))
-                    .unwrap_or(name)
-                    .to_string();
-                return Ok(SnapSpec::ObjectName {
-                    object_type,
-                    kind: kind_word.to_ascii_lowercase(),
-                    name,
-                    line1: parse_line(line_text)?,
-                    condition,
-                });
-            }
-            None if is_digits(rest.trim()) => {
-                object_type_for_kind(kind_word)?;
-                return Err(SnapError::MissingLine(head.to_string()));
-            }
-            _ => {}
+        }
+        if is_digits(rest.trim()) {
+            object_type_for_kind(kind_word)?;
+            return Err(SnapError::MissingLine(head.to_string()));
         }
     }
 
@@ -222,21 +222,60 @@ pub fn parse_snap_spec(input: &str) -> Result<SnapSpec, SnapError> {
     })
 }
 
-/// The byte index of the first `wanted` that is not inside double quotes.
-fn find_unquoted(text: &str, wanted: char) -> Option<usize> {
-    let mut quoted = false;
-    for (at, c) in text.char_indices() {
-        if c == '"' {
-            quoted = !quoted;
-        } else if c == wanted && !quoted {
-            return Some(at);
+/// The quoted name form. `input` is the whole trimmed spec, `kind_word` the
+/// word before the name and `rest` the text from the opening quote on.
+fn parse_quoted_name(input: &str, kind_word: &str, rest: &str) -> Result<SnapSpec, SnapError> {
+    let bytes = rest.as_bytes();
+    let mut at = 1;
+    let close = loop {
+        match bytes.get(at).copied() {
+            None => return Err(SnapError::UnclosedQuote),
+            Some(b'"') if bytes.get(at + 1) == Some(&b'"') => at += 2,
+            Some(b'"') => break at,
+            Some(_) => at += 1,
         }
-    }
-    None
+    };
+    let object_type = object_type_for_kind(kind_word)?;
+    // Standard route: clean_identifier_text strips the quotes and unescapes `""`.
+    let name = al_syntax::clean_identifier_text(&rest[..=close])
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(SnapError::EmptyName)?;
+    let line_part = rest[close + 1..]
+        .trim_start()
+        .strip_prefix(':')
+        .ok_or_else(|| SnapError::MissingLine(input.to_string()))?;
+    let (line_text, condition) = match line_part.split_once('?') {
+        Some((line_text, cond)) => (line_text, cond.trim()),
+        None => (line_part, ""),
+    };
+    Ok(SnapSpec::ObjectName {
+        object_type,
+        kind: kind_word.to_ascii_lowercase(),
+        name,
+        line1: parse_line(line_text)?,
+        condition: (!condition.is_empty()).then(|| condition.to_string()),
+    })
 }
 
-fn is_quoted(text: &str) -> bool {
-    text.len() >= 2 && text.starts_with('"') && text.ends_with('"')
+/// The kind word, the text up to the first `:` or whitespace, and the text
+/// after it with the leading separators removed.
+fn split_kind(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| c == ':' || c.is_whitespace())
+        .unwrap_or(text.len());
+    let (kind_word, rest) = text.split_at(end);
+    (
+        kind_word,
+        rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace()),
+    )
+}
+
+fn is_kind_word(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
 /// An unquoted name that holds a folder separator or ends in `.al` is a file
@@ -755,6 +794,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_quote_in_a_file_path_keeps_the_condition() {
+        assert_eq!(
+            parse_snap_spec("src/My\"File.al:12?Rec.Amount > 5"),
+            Ok(SnapSpec::File {
+                path: "src/My\"File.al".into(),
+                line1: 12,
+                condition: Some("Rec.Amount > 5".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_doubled_quote_in_a_name_is_one_quote() {
+        assert_eq!(
+            parse_snap_spec("table:\"My \"\"X\"\" Table\":3"),
+            Ok(named(TABLE, "table", "My \"X\" Table", 3))
+        );
+        assert_eq!(
+            parse_snap_spec("table:\"Quote\"\"\":3"),
+            Ok(named(TABLE, "table", "Quote\"", 3))
+        );
+        assert_eq!(
+            parse_snap_spec("table:\"A\"\"?B\":3?Amount > 1"),
+            Ok(SnapSpec::ObjectName {
+                object_type: TABLE,
+                kind: "table".into(),
+                name: "A\"?B".into(),
+                line1: 3,
+                condition: Some("Amount > 1".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_quoted_names_have_their_own_errors() {
+        assert_eq!(
+            parse_snap_spec("table:\"G/L Account:42"),
+            Err(SnapError::UnclosedQuote)
+        );
+        assert_eq!(parse_snap_spec("table:\"\":3"), Err(SnapError::EmptyName));
+        assert_eq!(parse_snap_spec("table:\"  \":3"), Err(SnapError::EmptyName));
+        assert!(matches!(
+            parse_snap_spec("table:\"X\""),
+            Err(SnapError::MissingLine(_))
+        ));
+        assert!(matches!(
+            parse_snap_spec("table:\"X\":"),
+            Err(SnapError::BadLine(_))
+        ));
+        assert!(matches!(
+            parse_snap_spec("widget:\"X\":3"),
+            Err(SnapError::UnknownKind(_))
+        ));
+    }
+
     /// A workspace index with `TWO_OBJECTS` and a package symbol index with
     /// a codeunit named "Poster" under another id, and a page "Item Card".
     fn name_indexes(dir: &Path) -> (FileIndex, al_symbols::SymbolIndex) {
@@ -808,6 +903,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!((table.object_type, table.object_id), (TABLE, 50200));
+    }
+
+    #[test]
+    fn a_doubled_quote_name_resolves_to_its_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = FileIndex::new();
+        index.add_file(
+            dir.path().join("Quoted.al"),
+            "table 50100 \"My \"\"X\"\" Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20]) { }\n    }\n}\n"
+                .to_string(),
+        );
+        let symbols = al_symbols::SymbolIndex::new();
+        let spec = parse_snap_spec("table:\"My \"\"X\"\" Table\":3").unwrap();
+        let resolved = resolve_snappoint(&index, &symbols, dir.path(), &spec).unwrap();
+        assert_eq!((resolved.object_type, resolved.object_id), (TABLE, 50100));
     }
 
     #[test]

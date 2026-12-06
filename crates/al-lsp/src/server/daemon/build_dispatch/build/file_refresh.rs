@@ -312,7 +312,7 @@ mod tests {
         Workspace::new()
     }
 
-    /// A2-codex-02: a write whose input text no longer matches the file on
+    /// A write whose input text no longer matches the file on
     /// disk changes nothing.
     #[test]
     fn write_refuses_when_disk_changed() {
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2");
     }
 
-    /// A2-neon-05 part 2: a daemon write drops composed views built from the
+    /// A daemon write drops composed views built from the
     /// old text.
     #[test]
     fn write_invalidates_composed_cache() {
@@ -464,7 +464,7 @@ mod tests {
         dir
     }
 
-    /// A4-opus-r3-01: an open document renamed into another app takes the
+    /// An open document renamed into another app takes the
     /// symbols of the new app.
     #[test]
     fn rename_into_another_app_takes_its_preprocessor_symbols() {
@@ -489,7 +489,7 @@ mod tests {
         assert!(ws.documents.preprocessor_symbols(&old_uri).is_empty());
     }
 
-    /// A4-opus-r3-01: a file the daemon writes takes the symbols of its app.
+    /// A file the daemon writes takes the symbols of its app.
     #[test]
     fn write_helper_sets_the_apps_preprocessor_symbols() {
         let ws = empty_ws();

@@ -774,7 +774,7 @@ fn action_titles(response: &Response) -> Vec<String> {
 
 const TABLE_WITHOUT_CLASSIFICATION: &str = "table 50140 \"Review Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20])\n        {\n        }\n    }\n}\n";
 
-/// A2-neon-15: the daemon returns the quick fix for a native diagnostic at
+/// The daemon returns the quick fix for a native diagnostic at
 /// the position, as the editor does.
 #[tokio::test]
 async fn dispatch_code_actions_returns_the_diagnostic_quick_fix() {
@@ -800,7 +800,7 @@ async fn dispatch_code_actions_returns_the_diagnostic_quick_fix() {
     );
 }
 
-/// A2-neon-15: `endLine` makes the request a selection, which offers Wrap in
+/// `endLine` makes the request a selection, which offers Wrap in
 /// region.
 #[tokio::test]
 async fn dispatch_code_actions_with_an_end_line_offers_wrap_in_region() {
