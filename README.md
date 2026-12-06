@@ -176,6 +176,8 @@ repository, `PATH`, then `$CLAUDE_PLUGIN_DATA/bin`. The two binaries have to
 sit in the same directory, because `al-explorer` starts the daemon by looking
 next to itself first.
 
+The skill recipes use `jq` to filter results, and every recipe also works without it by dropping the `| jq ...` part.
+
 If none of those has both binaries, the `SessionStart` hook
 (`plugin/scripts/al-session-context.sh`) runs `plugin/scripts/al-fetch-release.sh`
 before `al-bin.sh` has to print installation instructions. That script first
@@ -402,7 +404,7 @@ The CLI command surface includes:
 - Tests: `tests`, `test-run`, `test-run-all`, `test-coverage`, `test-mutate`, `test-affected`, `test-classify`, `test-snapshot`, `test-results`.
 - Translation: `xlf`.
 
-Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot capture|validate|replay|diff`, and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
+Nested command groups include `debug start|breakpoint|state|eval|continue|step|history|stop`, `snapshot start|status|finish|list|show`, `profile start|status|stop|analyze`, `test-snapshot validate|diff` (`capture` and `replay` are not available yet), and `xlf generate|refresh|untranslated|suggest`. `daemon-shutdown` stops an existing daemon for the current project without starting one, so a cold-start check can begin with no daemon running.
 
 ### Daemon Protocol
 

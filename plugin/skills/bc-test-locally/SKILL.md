@@ -16,6 +16,8 @@ directory is not the project.
   | jq -c '[.classifications[] | {codeunitName, methodName, decision, runsLocally}]'
 ```
 
+Without `jq`, run the same command without the `| jq` part and read the full JSON.
+
 ```json
 [{"codeunitName":"Pure Logic Test","methodName":"TestAddition","decision":"interp","runsLocally":true},
  {"codeunitName":"Pure Logic Test","methodName":"TestStringConcat","decision":"interp","runsLocally":true}]

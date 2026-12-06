@@ -93,13 +93,6 @@
     "reveal": "always"
   },
   {
-    "label": "AL: Replay test snapshot on live BC (current .snap.json)",
-    "command": "al-explorer",
-    "args": ["test-snapshot", "replay", "$ZED_FILE", "--bc-version", "$AL_BC_VERSION"],
-    "cwd": "$ZED_WORKTREE_ROOT",
-    "reveal": "always"
-  },
-  {
     "label": "AL: Table impact (symbol under cursor)",
     "command": "al-explorer",
     "args": ["impact", "$ZED_SYMBOL", "--table"],

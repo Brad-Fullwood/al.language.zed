@@ -4,8 +4,8 @@ Snapshot debugging records what a Business Central session does at the lines you
 while the session runs, then lets you read the call stack and variables afterwards. It needs no
 stopped session and no paused user, so it suits a Production-like error that is hard to reproduce
 while you watch. This page covers Business Central's snapshot debugger. The `test-snapshot` commands and the
-`al_testsnapshot` tools are a separate feature: they record variables while one test method runs and
-are described in [native-test-runtime](./native-test-runtime.md).
+`al_testsnapshot` tools are a separate feature, described in [native-test-runtime](./native-test-runtime.md). Their
+`validate` and `diff` work offline. Live capture and replay are not available yet.
 
 Code: `crates/al-dap/src/dap/bc_debug/snapshot_debugger.rs` (REST calls),
 `snapshot_capture.rs` (the steps the daemon and Zed share), `native_dap/capture.rs` (capture in Zed),

@@ -31,6 +31,12 @@ Edit sources, not generated output:
 | grammar, parser, queries, and language data in `tree-sitter-al/` | `tree-sitter-al/generator/` | `make grammar` |
 | `themes/bc-themes.json` | Microsoft theme inputs consumed by the full generator | `make grammar` |
 | semantic bridge DLL/PDB | `crates/al-semantic/bridge/` | `make bridges` |
+| `THIRD-PARTY-NOTICES.txt` | `Cargo.lock`, `about.toml`, `about.hbs` | `scripts/gen-third-party-notices.sh` (needs `cargo-about` 0.9.3) |
+
+A change to `Cargo.lock` that adds, removes or updates a crate of `al-lsp` or
+`al-explorer` changes `THIRD-PARTY-NOTICES.txt`. CI runs the script with
+`--check` and fails when the committed file is not current. A licence added to
+the allow list of `deny.toml` goes into the accepted list of `about.toml` too.
 
 `make language` is intentionally narrow: it does not regenerate grammar data or
 themes. Use the full grammar command when generator inputs outside the Zed

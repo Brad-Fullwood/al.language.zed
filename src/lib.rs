@@ -162,21 +162,68 @@ pub fn check_bridge_files(
     asset_name: &str,
     files: &[(String, Vec<u8>)],
 ) -> std::result::Result<(), String> {
-    let prefix = format!("{asset_name}/bridge/");
-    let listed: Vec<&str> = listing
+    require_bridge_entries(listing, asset_name)?;
+    let digests: Vec<(String, String)> = files
+        .iter()
+        .map(|(relative, bytes)| (relative.clone(), sha256_hex(bytes)))
+        .collect();
+    check_listed_files(
+        listing,
+        asset_name,
+        &format!("{asset_name}/bridge/"),
+        &digests,
+    )
+}
+
+/// Check every extracted file of `asset_name` against the listing.
+///
+/// `files` holds each regular file of the extracted archive as `(path relative
+/// to the archive root, SHA-256 in lower case hex)`. Every file must be listed
+/// with that digest, and every file the listing names for this archive must be
+/// there. A file the listing does not name is refused, whichever folder it is
+/// in, so the installed directory holds the published files and nothing else.
+/// The bridge rule of [`check_bridge_files`] applies as well.
+pub fn check_stage_files(
+    listing: &str,
+    asset_name: &str,
+    files: &[(String, String)],
+) -> std::result::Result<(), String> {
+    require_bridge_entries(listing, asset_name)?;
+    check_listed_files(listing, asset_name, &format!("{asset_name}/"), files)
+}
+
+/// The names the listing gives that start with `prefix`.
+fn listed_names<'a>(listing: &'a str, prefix: &str) -> Vec<&'a str> {
+    listing
         .lines()
         .filter_map(|line| {
             let (_, rest) = line.trim().split_once(' ')?;
             let name = rest.trim_start_matches([' ', '*']);
-            name.starts_with(&prefix).then_some(name)
+            name.starts_with(prefix).then_some(name)
         })
-        .collect();
-    if listed.is_empty() {
+        .collect()
+}
+
+fn require_bridge_entries(listing: &str, asset_name: &str) -> std::result::Result<(), String> {
+    let prefix = format!("{asset_name}/bridge/");
+    if listed_names(listing, &prefix).is_empty() {
         return Err(format!(
             "{BINARY_CHECKSUMS_ASSET} lists no file under {prefix}, so the bridge cannot be verified and is not loaded"
         ));
     }
-    for (relative, bytes) in files {
+    Ok(())
+}
+
+/// `files` are `(path relative to the archive root, SHA-256 hex)`. Each must be
+/// listed with that digest, and each listed name under `prefix` must be in
+/// `files`.
+fn check_listed_files(
+    listing: &str,
+    asset_name: &str,
+    prefix: &str,
+    files: &[(String, String)],
+) -> std::result::Result<(), String> {
+    for (relative, actual) in files {
         let key = format!("{asset_name}/{relative}");
         let expected = expected_sha256(listing, &key).ok_or_else(|| {
             format!(
@@ -184,7 +231,6 @@ pub fn check_bridge_files(
                  loaded"
             )
         })?;
-        let actual = sha256_hex(bytes);
         if actual != expected {
             return Err(format!(
                 "Checksum mismatch for {relative} from {asset_name}: expected {expected}, got \
@@ -192,7 +238,7 @@ pub fn check_bridge_files(
             ));
         }
     }
-    for name in listed {
+    for name in listed_names(listing, prefix) {
         if !files
             .iter()
             .any(|(relative, _)| format!("{asset_name}/{relative}") == name)
@@ -205,21 +251,18 @@ pub fn check_bridge_files(
     Ok(())
 }
 
-/// Every regular file below `dir`, as `(path relative to dir's parent, bytes)`,
-/// or nothing when `dir` does not exist.
-fn read_extracted_tree(dir: &str) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
+/// Every file below the extracted archive `dir`, as `(path relative to dir,
+/// SHA-256 hex)`. The downloaded listing at the root is left out: it is the
+/// list the others are checked against. A link is refused, because the digest
+/// of the file it points at says nothing about what the archive holds. Each
+/// file is hashed in blocks, so a large member is never held in memory whole.
+pub fn read_stage_digests(dir: &str) -> std::result::Result<Vec<(String, String)>, String> {
     let base = std::path::Path::new(dir);
-    let Some(parent) = base.parent() else {
-        return Ok(Vec::new());
-    };
     let mut files = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     while let Some(directory) = stack.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("Failed to read {}: {error}", directory.display())),
-        };
+        let entries = fs::read_dir(&directory)
+            .map_err(|e| format!("Failed to read {}: {e}", directory.display()))?;
         for entry in entries {
             let entry =
                 entry.map_err(|e| format!("Failed to read {}: {e}", directory.display()))?;
@@ -227,25 +270,53 @@ fn read_extracted_tree(dir: &str) -> std::result::Result<Vec<(String, Vec<u8>)>,
             let file_type = entry
                 .file_type()
                 .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "{} is a link, so the downloaded archive is refused",
+                    path.display()
+                ));
+            }
             if file_type.is_dir() {
                 stack.push(path);
                 continue;
             }
             let relative = path
-                .strip_prefix(parent)
+                .strip_prefix(base)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let bytes =
-                fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            files.push((relative, bytes));
+            if relative == BINARY_CHECKSUMS_ASSET {
+                continue;
+            }
+            files.push((relative, sha256_file(&path)?));
         }
     }
     Ok(files)
 }
 
+fn sha256_file(path: &std::path::Path) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut block)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&block[..read]);
+    }
+    Ok(hex_digest(&hasher.finalize()))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest {
         hex.push_str(&format!("{byte:02x}"));
@@ -319,13 +390,14 @@ impl AlExtension {
         }
     }
 
-    /// Compare the extracted executables against the release's published
-    /// digests before anything is made executable or spawned.
+    /// Compare every extracted file against the release's published digests
+    /// before anything is made executable or spawned. A file the list does not
+    /// name, a missing file and a changed file each refuse the install.
     ///
     /// `download_file` extracts a `.tar.gz`/`.zip` and does not keep the
     /// archive, and the 0.7 extension API has no way to unpack a local file,
     /// so the archive digests in `checksums.txt` cannot be checked on this
-    /// path. `binary-checksums.txt` covers the extracted executables instead,
+    /// path. `binary-checksums.txt` covers the extracted files instead,
     /// which is a stronger check: it is the bytes that actually run.
     ///
     /// Returns an error when the release publishes no such asset. The asset list
@@ -349,33 +421,24 @@ impl AlExtension {
         let listing = fs::read_to_string(&listing_path)
             .map_err(|e| format!("Failed to read {listing_path}: {e}"))?;
 
-        for (member, path) in extracted {
+        // The listing has to name both programs. Their digests are compared
+        // below with every other file of the archive.
+        for (member, _) in extracted {
             let key = format!("{asset_name}/{member}");
-            let expected = expected_sha256(&listing, &key).ok_or_else(|| {
-                format!(
+            if expected_sha256(&listing, &key).is_none() {
+                return Err(format!(
                     "{BINARY_CHECKSUMS_ASSET} for release {} has no SHA-256 for {key}, so the \
                      downloaded {member} cannot be verified",
-                    release.version
-                )
-            })?;
-            let bytes =
-                fs::read(path).map_err(|e| format!("Failed to read downloaded {path}: {e}"))?;
-            let actual = sha256_hex(&bytes);
-            if actual != expected {
-                return Err(format!(
-                    "Checksum mismatch for {member} from {asset_name}: expected {expected}, got \
-                     {actual}. The downloaded archive does not match the digest published with \
-                     release {}. Nothing was made executable.",
                     release.version
                 ));
             }
         }
 
-        let bridge = read_extracted_tree(&format!("{version_dir}/bridge"))?;
-        check_bridge_files(&listing, asset_name, &bridge).map_err(|error| {
+        let stage = read_stage_digests(version_dir)?;
+        check_stage_files(&listing, asset_name, &stage).map_err(|error| {
             format!(
-                "{error} The semantic bridge from {asset_name} does not match the digests \
-                 published with release {}. Nothing was made executable.",
+                "{error} The files from {asset_name} do not match the digests published with \
+                 release {}. Nothing was made executable.",
                 release.version
             )
         })?;

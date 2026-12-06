@@ -55,6 +55,8 @@ the compiler.
   | jq -c '[.[] | {table, field, risk}]'
 ```
 
+Without `jq`, run the same command without the `| jq` part and read the full JSON.
+
 ```json
 [{"table":"Test Customer","field":"No.","risk":"unclassified"}]
 ```

@@ -136,7 +136,8 @@ make_hygiene_fixture() {
     mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts" "${dir}/.github/workflows"
     for f in scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
         examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml README.md \
-        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml; do
+        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml \
+        THIRD-PARTY-NOTICES.txt deny.toml about.toml; do
         cp -p "${REPO}/${f}" "${dir}/${f}"
     done
     git_fx "${dir}" init -q -b main
@@ -181,6 +182,61 @@ test_hygiene_fixtures() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
     expect_nonzero "hygiene fixture: an archive without LICENSE is refused"
     expect_in stderr "found 1 of 2 copy lines" "hygiene fixture: refusal counts the copy lines"
+
+    # Notices: the file is gone.
+    fx="$t/hyg-notices"
+    make_hygiene_fixture "${fx}"
+    rm "${fx}/THIRD-PARTY-NOTICES.txt"
+    commit_fixture_change "${fx}" "notices removed"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: a missing notices file is refused"
+    expect_in stderr "missing THIRD-PARTY-NOTICES.txt" "hygiene fixture: refusal names the notices file"
+
+    # Notices: the Unix archive no longer gets the file.
+    fx="$t/hyg-notices-stage"
+    make_hygiene_fixture "${fx}"
+    grep -v 'cp THIRD-PARTY-NOTICES.txt' "${REPO}/.github/workflows/release.yml" > "${fx}/.github/workflows/release.yml"
+    commit_fixture_change "${fx}" "Unix archive without notices"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: an archive without the notices file is refused"
+    expect_in stderr "must copy THIRD-PARTY-NOTICES.txt into the Unix and the Windows archive (found 1 of 2 copy lines)" "hygiene fixture: refusal counts the notices copy lines"
+
+    # Notices: cargo-deny allows a licence that cargo-about does not accept.
+    fx="$t/hyg-notices-lists"
+    make_hygiene_fixture "${fx}"
+    grep -v '"Zlib",' "${REPO}/about.toml" > "${fx}/about.toml"
+    commit_fixture_change "${fx}" "about.toml without Zlib"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: differing licence lists are refused"
+    expect_in stderr "accepted list of about.toml differs from the allow list of deny.toml" "hygiene fixture: refusal names the two lists"
+
+    # The archive check is no longer called for the Windows archive.
+    fx="$t/hyg-archive-check"
+    make_hygiene_fixture "${fx}"
+    grep -v 'run: bash scripts/check-release-archive.sh' "${REPO}/.github/workflows/release.yml" > "${fx}/.github/workflows/release.yml"
+    commit_fixture_change "${fx}" "Windows archive not checked"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: an archive that is not checked before upload is refused"
+    expect_in stderr "found 1 of 2 calls" "hygiene fixture: refusal counts the archive check calls"
+
+    # Regeneration modes rewrite the theme file. An uncommitted theme is refused
+    # before any check or generator runs, and keeps its bytes.
+    local mode
+    for mode in --regenerate --full-regenerate; do
+        fx="$t/hyg-theme${mode}"
+        make_hygiene_fixture "${fx}"
+        mkdir -p "${fx}/themes"
+        printf '{"committed": true}\n' > "${fx}/themes/bc-themes.json"
+        commit_fixture_change "${fx}" "theme file"
+        printf '{"local edit": true}\n' > "${fx}/themes/bc-themes.json"
+        run_cmd bash "${fx}/scripts/check-release-hygiene.sh" "${mode}"
+        expect_nonzero "hygiene fixture ${mode}: an uncommitted theme is refused"
+        expect_in stderr "themes/bc-themes.json" "hygiene fixture ${mode}: refusal lists the theme file"
+        expect_in stderr "commit or revert them before running a generator" "hygiene fixture ${mode}: refusal comes from the uncommitted output check"
+        [ "$(cat "${fx}/themes/bc-themes.json")" = '{"local edit": true}' ] \
+            || fail "hygiene fixture ${mode}: the uncommitted theme lost its bytes"
+        pass "hygiene fixture ${mode}: the uncommitted theme keeps its bytes"
+    done
 
     # Schema URL: rewrite the first versioned schema URL to v0.3.0.
     fx="$t/hyg-schema"
@@ -441,8 +497,26 @@ test_bash32_portability() {
 # archive and a checksums.txt that also lists a second asset. The printed grep has to leave
 # that line out, or sha256sum -c fails on the file that is not there. After each refused
 # run the extract folder must not hold the archive's file.
+# Makes ${t}/sum-tool/sha256sum, a wrapper for this machine's checksum tool: GNU
+# sha256sum where it exists, else `shasum -a 256` (stock macOS). The fixtures and
+# the simulated Linux run call it, so the suite runs on both.
+make_sum_tool() {
+    local dir="$t/sum-tool" real
+    [ ! -x "${dir}/sha256sum" ] || return 0
+    mkdir -p "${dir}"
+    if real="$(command -v sha256sum)"; then
+        printf '#!/bin/sh\nexec "%s" "$@"\n' "${real}" > "${dir}/sha256sum"
+    elif real="$(command -v shasum)"; then
+        printf '#!/bin/sh\nexec "%s" -a 256 "$@"\n' "${real}" > "${dir}/sha256sum"
+    else
+        fail "neither sha256sum nor shasum is on PATH"
+    fi
+    chmod 755 "${dir}/sha256sum"
+}
+
 run_printed_checksum() {
     local label="$1" asset="$2" printed="$3" run_path="$4" data_bin="$5" fx
+    make_sum_tool
     fx="$t/printed-checksum-${asset}"
     assert_in_t "${fx}"
     assert_in_t "${data_bin}"
@@ -451,7 +525,7 @@ run_printed_checksum() {
     printf 'stand-in\n' > "${fx}/payload/al-lsp"
     tar -czf "${fx}/${asset}" -C "${fx}/payload" al-lsp
     cp -p "${fx}/${asset}" "${fx}/good-archive"
-    (cd "${fx}" && sha256sum "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
+    (cd "${fx}" && "$t/sum-tool/sha256sum" "${asset}" && printf '%064d  %s\n' 0 al-other-platform.tar.gz) > "${fx}/checksums.txt"
     # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
     run_cmd env -i PATH="${run_path}" bash -c 'cd "$1" && eval "$2"' _ "${fx}" "${printed}"
     expect_exit 0 "${label}: printed checksum step passes"
@@ -487,7 +561,7 @@ run_printed_checksum() {
 # A copy of the script runs with a stub uname, a PATH without al-explorer and a data
 # directory under $t, so nothing on this machine is found.
 test_plugin_manual_install() {
-    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum extract_cmd
+    local dir="$t/plugin-manual" version case_os case_arch asset sum extract printed want_sum extract_cmd program
     assert_in_t "${dir}"
     mkdir -p "${dir}/plugin/scripts" "${dir}/stub" "${dir}/home"
     cp -p "${REPO}/plugin/scripts/al-bin.sh" "${dir}/plugin/scripts/al-bin.sh"
@@ -531,7 +605,7 @@ STUB
         [ -n "${printed}" ] || fail "plugin manual install ${case_os}: no checksum step printed: ${ERR}"
         expect_in stderr "${extract}" "plugin manual install ${case_os}: extract command"
         case "${printed}" in
-            *" -c ${asset}.sha256 && mkdir -p \"${dir}/data/bin\" && "*"${extract}"*) pass "plugin manual install ${case_os}: check, mkdir and extract are one line joined by &&" ;;
+            *" -c ${asset}.sha256 && mkdir -p '${dir}/data/bin' && "*"${extract}"*) pass "plugin manual install ${case_os}: check, mkdir and extract are one line joined by &&" ;;
             *) fail "plugin manual install ${case_os}: the extract is not on the checksum line: ${printed}" ;;
         esac
         extract_cmd="${extract}"
@@ -549,14 +623,14 @@ STUB
         # Last, because run_printed_checksum calls run_cmd, which overwrites ERR.
         if [ "${extract}" = tar ]; then
             if [ "${sum}" = shasum ]; then
-                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:/usr/bin:/bin" "${dir}/data/bin"
+                run_printed_checksum "plugin manual install ${case_os} with old shasum" "${asset}" "${printed}" "${dir}/old-shasum:$t/sum-tool:/usr/bin:/bin" "${dir}/data/bin"
                 if command -v shasum >/dev/null 2>&1; then
                     run_printed_checksum "plugin manual install ${case_os} with this machine's shasum" "${asset}" "${printed}" "$(dirname "$(command -v shasum)"):/usr/bin:/bin" "${dir}/data/bin"
                 else
                     echo "NOTE: no shasum on PATH, skipped the real shasum run for ${case_os}"
                 fi
             else
-                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "/usr/bin:/bin" "${dir}/data/bin"
+                run_printed_checksum "plugin manual install ${case_os}" "${asset}" "${printed}" "$t/sum-tool:/usr/bin:/bin" "${dir}/data/bin"
             fi
         fi
     done
@@ -570,7 +644,10 @@ STUB
     run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
         bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
     expect_exit 127 "plugin manual install with cygpath: no binaries found"
-    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" "plugin manual install with cygpath: Expand-Archive gets the Windows path"
+    program="$(printed_powershell_program "${dir}/stub")"
+    [ "${program}" = "Expand-Archive -Force al-windows-x86_64.zip 'C:\\fake\\al-bc\\bin'" ] \
+        || fail "plugin manual install with cygpath: PowerShell would get: ${program}"
+    pass "plugin manual install with cygpath: Expand-Archive gets the Windows path"
     rm -f "${dir}/stub/cygpath"
     # A single quote in the Windows path is doubled inside the PowerShell string.
     cat > "${dir}/stub/cygpath" <<'STUB'
@@ -582,16 +659,157 @@ STUB
     run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${dir}/data" \
         bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
     expect_exit 127 "plugin manual install with an apostrophe in the Windows path: no binaries found"
-    expect_in stderr "Expand-Archive -Force al-windows-x86_64.zip 'C:\\Users\\O''Brien\\al-bc\\bin'" "plugin manual install with an apostrophe: PowerShell doubles the quote"
+    program="$(printed_powershell_program "${dir}/stub")"
+    [ "${program}" = "Expand-Archive -Force al-windows-x86_64.zip 'C:\\Users\\O''Brien\\al-bc\\bin'" ] \
+        || fail "plugin manual install with an apostrophe: PowerShell would get: ${program}"
+    pass "plugin manual install with an apostrophe: PowerShell doubles the quote"
     if grep -qF "command not found" <<< "${ERR}"; then
         fail "plugin manual install with an apostrophe: a printed step failed to run: ${ERR}"
     fi
     pass "plugin manual install with an apostrophe: every step prints"
-    rm -f "${dir}/stub/cygpath"
+    rm -f "${dir}/stub/cygpath" "${dir}/stub/powershell"
+
+    # A data folder whose name holds a space, an apostrophe, a dollar sign before a
+    # name and a double quote. The pasted line has to extract into that folder.
+    local odd="${dir}/da ta'\$HOME\"x"
+    # shellcheck disable=SC2016 # $1 belongs to the stub script
+    printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "${dir}/stub/uname"
+    run_cmd env -i HOME="${dir}/home" PATH="${dir}/stub:/usr/bin:/bin" CLAUDE_PLUGIN_DATA="${odd}" \
+        bash "${dir}/plugin/scripts/al-bin.sh" al-explorer
+    expect_exit 127 "plugin manual install into a folder with shell characters: no binaries found"
+    printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
+    [ -n "${printed}" ] || fail "plugin manual install into a folder with shell characters: no checksum step printed: ${ERR}"
+    run_printed_checksum "plugin manual install into a folder with shell characters" al-linux-x86_64.tar.gz "${printed}" "$t/sum-tool:/usr/bin:/bin" "${odd}/bin"
+}
+
+# Runs the extract step of the manual install line in ERR (the part after the last
+# " && ") with a stub powershell in $1, and prints the program PowerShell would get.
+printed_powershell_program() {
+    local stub_dir="$1" printed step
+    printed="$(grep -F "checksums.txt > " <<< "${ERR}" | sed 's/^ *//' || true)"
+    step="${printed##* && }"
+    cat > "${stub_dir}/powershell" <<'STUB'
+#!/bin/sh
+if [ "$#" -ne 3 ] || [ "$1" != -NoProfile ] || [ "$2" != -Command ]; then
+    echo "unexpected arguments: $*" >&2
+    exit 2
+fi
+printf '%s\n' "$3"
+STUB
+    chmod 755 "${stub_dir}/powershell"
+    env -i PATH="${stub_dir}:/usr/bin:/bin" bash -c "${step}"
+}
+
+# Builds al-linux-x86_64.tar.gz and its digest list in $1 from the files in $1/stage.
+pack_archive_fixture() {
+    local dir="$1"
+    make_sum_tool
+    COPYFILE_DISABLE=1 tar -czf "${dir}/al-linux-x86_64.tar.gz" -C "${dir}/stage" .
+    (cd "${dir}/stage" && find . -type f | sed 's|^\./||' | LC_ALL=C sort \
+        | while IFS= read -r file; do "$t/sum-tool/sha256sum" "${file}"; done) \
+        | sed 's|  |  al-linux-x86_64.tar.gz/|' > "${dir}/list"
+}
+
+# A fresh stage with every file a release archive has to hold.
+make_archive_stage() {
+    local dir="$1"
+    assert_in_t "${dir}"
+    rm -rf "${dir}"
+    mkdir -p "${dir}/stage/bridge"
+    printf 'lsp\n' > "${dir}/stage/al-lsp"
+    printf 'explorer\n' > "${dir}/stage/al-explorer"
+    printf 'MIT License\n' > "${dir}/stage/LICENSE"
+    printf 'notices\n' > "${dir}/stage/THIRD-PARTY-NOTICES.txt"
+    printf 'bridge\n' > "${dir}/stage/bridge/AlBridge.dll"
+    printf '{}\n' > "${dir}/stage/bridge/AlBridge.runtimeconfig.json"
+}
+
+test_release_archive() {
+    local check="${REPO}/scripts/check-release-archive.sh" fx="$t/archive" missing
+
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_exit 0 "archive check: a complete archive passes"
+    expect_in stdout "holds 6 files" "archive check: counts the files"
+
+    # The Windows leg writes its list with CRLF line ends.
+    sed 's/$/\r/' "${fx}/list" > "${fx}/list-crlf"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-crlf"
+    expect_exit 0 "archive check: a list with CRLF line ends passes"
+
+    for missing in LICENSE THIRD-PARTY-NOTICES.txt al-explorer bridge/AlBridge.dll; do
+        make_archive_stage "${fx}"
+        rm "${fx}/stage/${missing}"
+        pack_archive_fixture "${fx}"
+        run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+        expect_nonzero "archive check: an archive without ${missing} is refused"
+        expect_in stderr "does not hold ${missing}" "archive check: refusal names ${missing}"
+    done
+
+    # A file the list does not name: the extension would refuse this archive.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    cp -p "${fx}/list" "${fx}/list-before"
+    printf 'added\n' > "${fx}/stage/._al-lsp"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-before"
+    expect_nonzero "archive check: a file the list does not name is refused"
+    expect_in stderr "differ" "archive check: refusal says the two sets differ"
+
+    # A name in the list that the archive does not hold.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    printf '%064d  al-linux-x86_64.tar.gz/bridge/Other.dll\n' 0 >> "${fx}/list"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_nonzero "archive check: a listed file that is not in the archive is refused"
+
+    # A file changed after the list was written.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    cp -p "${fx}/list" "${fx}/list-before"
+    printf 'changed\n' > "${fx}/stage/al-lsp"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-before"
+    expect_nonzero "archive check: a changed file is refused"
+    expect_in stderr "al-lsp in al-linux-x86_64.tar.gz has digest" "archive check: refusal names the changed file"
+
+    # A link in the archive.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    ln -s al-lsp "${fx}/stage/al"
+    COPYFILE_DISABLE=1 tar -czf "${fx}/al-linux-x86_64.tar.gz" -C "${fx}/stage" .
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_nonzero "archive check: an archive with a link is refused"
+    expect_in stderr "holds a link" "archive check: refusal names the link"
+}
+
+# The live contract wrapper counts the rows of the harness summary table, so a
+# run with skipped steps does not read as a pass for them.
+test_live_contract_summary() {
+    local script="${REPO}/scripts/live-bc-contracts.sh" table
+    table="$(printf '%s\n' \
+        "--- step publish ---" \
+        "" \
+        "=== Live BC contract summary ===" \
+        "$(printf '%-20s %-6s %-46s detail' step result 'BC API')" \
+        "$(printf '%-20s %-6s %-46s %s' publish PASS 'POST /dev/apps' 'published')" \
+        "$(printf '%-20s %-6s %-46s %s' 'dap attach' SKIP 'debugger hub, dev/debug breakpoints' 'needs a test run')" \
+        "$(printf '%-20s %-6s %-46s %s' 'live test run' SKIP 'TestRunnerHub (no client)' 'no client')" \
+        "$(printf '%-20s %-6s %-46s %s' 'symbol download' PASS 'GET /dev/packages (server route)' 'ok')" \
+        "test result: ok. 1 passed; 0 failed")"
+    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
+    run_cmd bash -c 'printf "%s\n" "$1" | bash "$2" --summarise-steps' _ "${table}" "${script}"
+    expect_exit 0 "live contract summary: the filter runs without live inputs"
+    expect_in stdout "publish              PASS" "live contract summary: the test output passes through"
+    expect_in stdout "Live BC contract steps: 2 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
+    expect_in stdout "no evidence for them: dap attach, live test run." "live contract summary: names the skipped steps"
 }
 
 main() {
     test_plugin_manual_install
+    test_live_contract_summary
+    test_release_archive
     test_bash32_portability
     test_grammar_ancestry
     test_glibc_floor
