@@ -96,12 +96,27 @@ pub fn head_call_sites(object_node: tree_sitter::Node<'_>, source: &str) -> Vec<
     sites
 }
 
+/// The calls inside `block` and its nested blocks, in source order. An
+/// explicit stack holds the nested blocks: a recursive call per level would
+/// overflow the thread stack on a file with thousands of nested parentheses.
 fn collect_block_calls(block: tree_sitter::Node<'_>, source: &[u8], sites: &mut Vec<CallSite>) {
-    let mut cursor = block.walk();
-    let children: Vec<tree_sitter::Node> = block.children(&mut cursor).collect();
-    for (i, child) in children.iter().enumerate() {
+    fn children_of(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).collect()
+    }
+    let mut stack = vec![(children_of(block), 0usize)];
+    while let Some((children, next)) = stack.last_mut() {
+        let i = *next;
+        let Some(child) = children.get(i).copied() else {
+            stack.pop();
+            continue;
+        };
+        *next += 1;
         match child.kind() {
-            "parenthesized_block" => collect_block_calls(*child, source, sites),
+            "parenthesized_block" => {
+                let nested = children_of(child);
+                stack.push((nested, 0));
+            }
             "identifier" | "quoted_identifier"
                 if children
                     .get(i + 1)

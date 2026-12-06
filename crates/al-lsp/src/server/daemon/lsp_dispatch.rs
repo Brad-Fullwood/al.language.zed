@@ -216,7 +216,10 @@ pub(super) async fn dispatch_rename(
             Ok(None) => Response::null(id),
             Err(
                 error @ (al_analysis::queries::rename::RenameError::Collision { .. }
-                | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }),
+                | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }
+                | al_analysis::queries::rename::RenameError::UnreadableImplementation {
+                    ..
+                }),
             ) => rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
             Err(error) => rpc_error(
                 id,
@@ -360,6 +363,16 @@ pub(super) async fn dispatch_code_actions(
         Err(response) => return response,
     };
     let range = al_analysis::queries::Range { start, end };
+    // The actions carry no document version, so a client would apply them to
+    // whatever text it has. Refuse when the document changed while they were
+    // computed.
+    let version = |workspace: &Workspace| {
+        workspace
+            .documents
+            .get_text_and_version(&uri)
+            .map(|(_, version)| version)
+    };
+    let read_version = version(workspace);
     let before = |a: al_analysis::queries::Position, b: al_analysis::queries::Position| {
         (a.line, a.character) <= (b.line, b.character)
     };
@@ -384,6 +397,13 @@ pub(super) async fn dispatch_code_actions(
         }
     }
     actions.extend(source_actions(workspace, &uri, range));
+    if version(workspace) != read_version {
+        return rpc_error(
+            id,
+            error_codes::CONTENT_MODIFIED,
+            "the document changed while code actions were computed; ask again",
+        );
+    }
     serialized_response(id, &actions, "textDocument/codeAction")
 }
 

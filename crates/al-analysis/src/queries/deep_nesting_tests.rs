@@ -102,13 +102,11 @@ fn run_editor_requests(text: String, tokens: bool) {
 }
 
 #[test]
-#[ignore = "needs the nesting cap in the al-emit symbol extraction"]
 fn a_page_with_ten_thousand_nested_groups_is_served_on_a_small_stack() {
     run_editor_requests(nested_page(LEVELS), false);
 }
 
 #[test]
-#[ignore = "needs the nesting cap in the al-emit symbol extraction"]
 fn a_report_with_ten_thousand_nested_dataitems_is_served_on_a_small_stack() {
     run_editor_requests(nested_report(LEVELS), false);
 }
