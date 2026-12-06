@@ -63,6 +63,15 @@ plausible empty results.
   helper Microsoft's language server uses for its `File` analysis scope. A file outside the project
   folder, such as a rendered symbol file, is compiled alone. A project file over 16 MiB is left out
   of the compilation with a message on stderr, so it gets no diagnostics.
+- **Disk changes:** a request that names a project carries `diskChanged`. When it is false the
+  bridge keeps the `.al` file list of its last listing of the folder, does not check the size and
+  time of files it read from disk before, and does not read `app.json` or list the package cache
+  again. A file that was an open buffer and is closed now is read from disk. The client sets the
+  flag after `note_disk_change`, on the first request of a bridge value (so after each restart),
+  after a request that failed in the runtime, and on every request until `watch_disk_changes` has
+  run. The language server does not call `watch_disk_changes` yet, so its requests still list the
+  folder each time. A request without the field lists the folder as before. The `stats` method returns `projectListings`, the number of folder listings, which the
+  live test `live_bridge_disk` reads.
 - **Project context:** hover and completion forward `al.packageCachePath`, or the discovered project's
   package directory, and the project root. Inside the project they use the same project compilation
   as diagnostics, so they see objects declared in other project files.

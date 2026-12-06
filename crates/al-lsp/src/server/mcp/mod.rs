@@ -1891,8 +1891,112 @@ async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin + Send>(
     guard.flush().await
 }
 
+type IndexBuild = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// The project index of an MCP server, built once, on the first `tools/call`.
+///
+/// `initialize`, `tools/list` and `ping` answer without it, so a client that
+/// starts the server and never calls a tool costs no index. The build runs in
+/// its own task: a cancelled first call does not stop it, and every call that
+/// arrives while it runs waits for the same build.
+pub(crate) struct McpIndex {
+    build: std::sync::Mutex<Option<Box<dyn FnOnce() -> IndexBuild + Send>>>,
+    outcome: std::sync::OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+}
+
+impl McpIndex {
+    pub(crate) fn new(build: impl FnOnce() -> IndexBuild + Send + 'static) -> Self {
+        Self {
+            build: std::sync::Mutex::new(Some(Box::new(build))),
+            outcome: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The index of `project_root`. Without `--project` (`explicit` false), a
+    /// folder with no `app.json` in it or above it indexes nothing, and each
+    /// tool call answers that no AL project was found.
+    fn for_project(workspace: Arc<Workspace>, project_root: PathBuf, explicit: bool) -> Self {
+        Self::new(move || {
+            Box::pin(async move {
+                if !explicit
+                    && !project_root
+                        .ancestors()
+                        .any(|dir| dir.join("app.json").is_file())
+                {
+                    return Err(format!(
+                        "no AL project was found: {} and the folders above it have no app.json. \
+                         Start the server with --project <folder that holds app.json>.",
+                        project_root.display()
+                    ));
+                }
+                super::daemon::initialize_daemon_workspace(&workspace, &project_root)
+                    .await
+                    .map_err(|error| format!("the project could not be indexed: {error}"))?;
+                super::daemon::persist_dependency_source_summaries(&workspace, &project_root);
+                // The dependency source index and call graph, so the first
+                // event or impact question does not pay for them inside its
+                // call: a cold `al_trace_event` measured 599.7 s once and
+                // 12.9 s on the next call. The build is single flight, so a
+                // tool call that needs it joins this one.
+                let warm_workspace = Arc::clone(&workspace);
+                tokio::task::spawn_blocking(move || {
+                    match warm_workspace.get_or_build_call_graph() {
+                        Ok(_) => tracing::info!("mcp: dependency source index and call graph warm"),
+                        Err(error) => {
+                            tracing::warn!(%error, "mcp: background index warm-up failed")
+                        }
+                    }
+                });
+                tracing::info!(project = %project_root.display(), "mcp: project indexed");
+                Ok(())
+            })
+        })
+    }
+
+    /// An index that is already built, for a workspace set up by the caller.
+    #[cfg(test)]
+    pub(crate) fn ready() -> Self {
+        Self::new(|| Box::pin(async { Ok(()) }))
+    }
+
+    /// Start the build if no call has, and wait for its outcome.
+    async fn ensure(&self) -> Result<(), String> {
+        let mut outcome = self
+            .outcome
+            .get_or_init(|| {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                let build = self
+                    .build
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                tokio::spawn(async move {
+                    let result = match build {
+                        Some(build) => build().await,
+                        None => Err("the project index build did not start".to_string()),
+                    };
+                    let _ = sender.send(Some(result));
+                });
+                receiver
+            })
+            .clone();
+        let result = match outcome.wait_for(Option::is_some).await {
+            Ok(result) => result.as_ref().cloned().unwrap_or(Ok(())),
+            Err(_) => Err("the project index build stopped before it finished".to_string()),
+        };
+        result
+    }
+}
+
 /// Run the MCP server on stdio: newline-delimited JSON-RPC 2.0.
-pub async fn run_mcp(project_root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// `explicit` is true when the client named the project with `--project`.
+/// Trust is applied here, before anything reads the project. The index is
+/// built once, on the first tool call (see `McpIndex`).
+pub async fn run_mcp(
+    project_root: PathBuf,
+    explicit: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = Arc::new(Workspace::new());
     let evaluated = al_project::trust::evaluate(&project_root)?;
     *workspace.config.write().await = evaluated.config;
@@ -1906,20 +2010,11 @@ pub async fn run_mcp(project_root: PathBuf) -> Result<(), Box<dyn std::error::Er
     let _ = workspace.notify_sink.set(Arc::new(|msg: &str| {
         tracing::warn!("mcp: {msg}");
     }));
-    super::daemon::initialize_daemon_workspace(&workspace, &project_root).await?;
-    super::daemon::persist_dependency_source_summaries(&workspace, &project_root);
-
-    // Same warm-up as the daemon. An MCP server owns its workspace in process,
-    // so without this the first event or impact question pays the whole
-    // dependency source index and call-graph build inside the tool call: a
-    // cold `al_trace_event` measured 599.7 s once and 12.9 s on the next call.
-    // The build is single-flight, so this and a concurrent first tool call
-    // join the same build rather than running two.
-    let warm_workspace = Arc::clone(&workspace);
-    tokio::task::spawn_blocking(move || match warm_workspace.get_or_build_call_graph() {
-        Ok(_) => tracing::info!("mcp: dependency source index and call graph warm"),
-        Err(error) => tracing::warn!(%error, "mcp: background index warm-up failed"),
-    });
+    let index = Arc::new(McpIndex::for_project(
+        Arc::clone(&workspace),
+        project_root.clone(),
+        explicit,
+    ));
 
     tracing::info!(project = %project_root.display(), tools = tools().len(), "MCP server ready");
 
@@ -1935,9 +2030,24 @@ pub async fn run_mcp(project_root: PathBuf) -> Result<(), Box<dyn std::error::Er
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         call_permits,
+        index,
     )
     .await?;
     Ok(())
+}
+
+/// The `tools/call` answer for a call that cannot run because the project
+/// index is missing.
+fn index_error_result(id: Option<serde_json::Value>, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(serde_json::Value::Null),
+        "result": {
+            "content": [{"type": "text", "text": message}],
+            "structuredContent": {"success": false, "error": message},
+            "isError": true
+        }
+    })
 }
 
 /// Serve newline-delimited JSON-RPC from `reader` and write responses to
@@ -1949,6 +2059,7 @@ async fn serve_mcp<R, W>(
     mut reader: R,
     writer: W,
     call_permits: Arc<tokio::sync::Semaphore>,
+    index: Arc<McpIndex>,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -2028,15 +2139,31 @@ where
             let task_shutdown = Arc::clone(&shutdown);
             let task_stdout = Arc::clone(&stdout);
             let task_permits = Arc::clone(&call_permits);
+            let task_index = Arc::clone(&index);
             let handle = tokio::spawn(async move {
                 // The reader keeps reading while a call waits here, so `ping`
                 // and cancellation are still answered when the limit is hit.
-                let Ok(_permit) = task_permits.acquire_owned().await else {
+                let Ok(permit) = task_permits.acquire_owned().await else {
                     return;
                 };
-                if let Some(response) =
-                    handle_mcp_message(&task_workspace, &task_shutdown, msg).await
-                {
+                // The permit goes with the blocking work this call starts, and
+                // a cancel sets the flag that work reads. A cancelled call
+                // keeps its slot until its blocking work has returned.
+                let permit: Arc<dyn std::any::Any + Send + Sync> = Arc::new(permit);
+                let id = msg.get("id").cloned();
+                let response = crate::server::cancel::cancellable(crate::server::cancel::holding(
+                    permit,
+                    async move {
+                        match task_index.ensure().await {
+                            Ok(()) => {
+                                handle_mcp_message(&task_workspace, &task_shutdown, msg).await
+                            }
+                            Err(message) => Some(index_error_result(id, &message)),
+                        }
+                    },
+                ))
+                .await;
+                if let Some(response) = response {
                     // A cancellation aborts this task. The write runs in its
                     // own task, which the abort does not reach, so a frame is
                     // written whole or not started.

@@ -5,13 +5,26 @@
 //! runs its body through [`cancellable`], and the blocking work it starts
 //! through [`spawn_blocking`] sees a flag that is set when that body is
 //! dropped. The file walks check the flag between files.
+//!
+//! A task can also hand a value to the blocking work it starts, through
+//! [`holding`]. The MCP server holds its call slot that way, so a cancelled
+//! call keeps its slot until its blocking work has returned.
 
+use std::any::Any;
 use std::future::Future;
+use std::sync::Arc;
 
 use al_project::cancel::{CancelFlag, CancelOnDrop};
 
 tokio::task_local! {
     static RUN: CancelFlag;
+    static HELD: Arc<dyn Any + Send + Sync>;
+}
+
+/// Run `work` with `held` kept alive by every closure it starts through
+/// [`spawn_blocking`], until the last of them returns.
+pub(crate) async fn holding<F: Future>(held: Arc<dyn Any + Send + Sync>, work: F) -> F::Output {
+    HELD.scope(held, work).await
 }
 
 /// Run `work` with a cancel flag that is set when this future is dropped.
@@ -27,12 +40,120 @@ pub(crate) fn is_cancelled() -> bool {
 }
 
 /// `tokio::task::spawn_blocking` with the calling task's cancel flag set for
-/// the closure's thread.
+/// the closure's thread, and the value of [`holding`] kept until it returns.
 pub(crate) fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     let flag = RUN.try_with(CancelFlag::clone).unwrap_or_default();
-    tokio::task::spawn_blocking(move || al_project::cancel::run_with(&flag, work))
+    let held = HELD.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(pause) = test_pause::pause_for(held.as_ref()) {
+            pause.wait();
+        }
+        let output = al_project::cancel::run_with(&flag, work);
+        drop(held);
+        output
+    })
+}
+
+/// Lets a test stop the blocking work of the MCP calls that hold a permit of
+/// one semaphore, so it can look at the slots while that work runs.
+#[cfg(test)]
+pub(crate) mod test_pause {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[derive(PartialEq, Eq)]
+    enum Key {
+        /// The semaphore whose permit the work holds.
+        Semaphore(usize),
+        /// The daemon method whose offloaded work it is.
+        Method(&'static str),
+    }
+
+    pub(crate) struct Pause {
+        key: Key,
+        released: Mutex<bool>,
+        wake: Condvar,
+        arrived: AtomicUsize,
+    }
+
+    static PAUSES: Mutex<Vec<Arc<Pause>>> = Mutex::new(Vec::new());
+
+    /// Releases the paused work when dropped.
+    pub(crate) struct PauseGuard(Arc<Pause>);
+
+    impl PauseGuard {
+        /// How many closures have stopped at the pause.
+        pub(crate) fn arrived(&self) -> usize {
+            self.0.arrived.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            PAUSES
+                .lock()
+                .unwrap()
+                .retain(|pause| !Arc::ptr_eq(pause, &self.0));
+            *self.0.released.lock().unwrap() = true;
+            self.0.wake.notify_all();
+        }
+    }
+
+    fn register(key: Key) -> PauseGuard {
+        let pause = Arc::new(Pause {
+            key,
+            released: Mutex::new(false),
+            wake: Condvar::new(),
+            arrived: AtomicUsize::new(0),
+        });
+        PAUSES.lock().unwrap().push(Arc::clone(&pause));
+        PauseGuard(pause)
+    }
+
+    fn find(key: &Key) -> Option<Arc<Pause>> {
+        PAUSES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|pause| pause.key == *key)
+            .cloned()
+    }
+
+    /// Pause the blocking work started under a permit of `semaphore`.
+    pub(crate) fn pause_work_of(semaphore: &Arc<tokio::sync::Semaphore>) -> PauseGuard {
+        register(Key::Semaphore(Arc::as_ptr(semaphore) as usize))
+    }
+
+    /// Pause the offloaded work of the daemon `method`. A test that uses it
+    /// owns that method name: no other test may offload it meanwhile.
+    pub(crate) fn pause_method(method: &'static str) -> PauseGuard {
+        register(Key::Method(method))
+    }
+
+    pub(crate) fn pause_for_method(method: &'static str) -> Option<Arc<Pause>> {
+        find(&Key::Method(method))
+    }
+
+    pub(super) fn pause_for(held: Option<&Arc<dyn Any + Send + Sync>>) -> Option<Arc<Pause>> {
+        let permit =
+            held.and_then(|held| held.downcast_ref::<tokio::sync::OwnedSemaphorePermit>())?;
+        find(&Key::Semaphore(Arc::as_ptr(permit.semaphore()) as usize))
+    }
+
+    impl Pause {
+        pub(crate) fn wait(&self) {
+            self.arrived.fetch_add(1, Ordering::SeqCst);
+            let released = self.released.lock().unwrap();
+            let _ = self
+                .wake
+                .wait_timeout_while(released, Duration::from_secs(60), |released| !*released);
+        }
+    }
 }
 
 #[cfg(test)]

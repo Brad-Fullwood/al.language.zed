@@ -221,6 +221,10 @@ const UNMARKED_REMOVABLE_FILES: [&str; 4] = [
     UNMARKED_SINCE_FILE,
 ];
 
+/// The store directory older builds kept in a data directory. `source_cache`
+/// has the same name in its private `STORE_DIR`.
+const SOURCE_INDEX_DIR: &str = "source-index";
+
 /// Holds the Unix time, in seconds, of the last prune of a data directory.
 const PRUNE_STAMP_FILE: &str = "prune-stamp";
 
@@ -363,24 +367,30 @@ fn prune_project_data_dirs_at(al_lsp_data: &std::path::Path, now: SystemTime) ->
     report
 }
 
-/// The files of an unmarked data directory, when it holds only regular files
-/// named in [`UNMARKED_REMOVABLE_FILES`]. `None` for anything else: another
-/// name, a subdirectory, a link, or an error.
-fn unmarked_removable_files(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+/// The files of an unmarked data directory, and its `source-index` directory
+/// when it has one, provided it holds nothing else. The files must be regular
+/// files named in [`UNMARKED_REMOVABLE_FILES`]. A `source-index` directory left
+/// by older builds is removable too. `None` for anything else: another name,
+/// another subdirectory, a link, or an error.
+fn unmarked_removable_files(dir: &std::path::Path) -> Option<(Vec<PathBuf>, Option<PathBuf>)> {
     let mut files = Vec::new();
+    let mut source_index_dir = None;
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
-        // `DirEntry::file_type` does not follow a link, so a link is not a file.
-        if !entry.file_type().ok()?.is_file() {
-            return None;
-        }
+        // `DirEntry::file_type` does not follow a link, so a link is neither a
+        // file nor a directory here.
+        let file_type = entry.file_type().ok()?;
         let name = entry.file_name();
-        if !UNMARKED_REMOVABLE_FILES.iter().any(|known| name == *known) {
+        if file_type.is_dir() && name == SOURCE_INDEX_DIR {
+            source_index_dir = Some(entry.path());
+        } else if file_type.is_file() && UNMARKED_REMOVABLE_FILES.iter().any(|known| name == *known)
+        {
+            files.push(entry.path());
+        } else {
             return None;
         }
-        files.push(entry.path());
     }
-    Some(files)
+    Some((files, source_index_dir))
 }
 
 /// Apply the unmarked rule to `dir`. True when it was removed.
@@ -389,7 +399,7 @@ fn unmarked_removable_files(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
 /// removes it when the record is more than 30 days old. A record later than
 /// now, as after the clock was set back, keeps the directory.
 fn prune_unmarked(dir: &std::path::Path, now_secs: u64) -> bool {
-    let Some(files) = unmarked_removable_files(dir) else {
+    let Some((files, source_index_dir)) = unmarked_removable_files(dir) else {
         return false;
     };
     let since_path = dir.join(UNMARKED_SINCE_FILE);
@@ -400,11 +410,19 @@ fn prune_unmarked(dir: &std::path::Path, now_secs: u64) -> bool {
     if first > now_secs || now_secs - first <= UNMARKED_RETENTION_SECS {
         return false;
     }
-    // Each file by name and then the empty directory, so nothing outside it is
-    // touched and a file written meanwhile keeps the directory.
+    // Each file by name, then `source-index`, then the directory, so nothing
+    // outside it is touched and a file written meanwhile keeps the directory.
     for file in &files {
         if let Err(error) = std::fs::remove_file(file) {
             tracing::debug!(%error, path = %file.display(), "cannot remove unmarked project data");
+            return false;
+        }
+    }
+    if let Some(index) = &source_index_dir {
+        // `remove_dir_all` does not follow a link inside `index`, and `index`
+        // is a real directory, as checked above.
+        if let Err(error) = std::fs::remove_dir_all(index) {
+            tracing::debug!(%error, path = %index.display(), "cannot remove unmarked project data");
             return false;
         }
     }
@@ -1035,6 +1053,43 @@ mod tests {
         assert_eq!(report.removed, 0);
         assert!(dir.join("test-results.json").exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn an_old_folder_with_a_source_index_is_removed() {
+        let data = TempDir::new().unwrap();
+        let dir = unmarked_dir(data.path(), "0123456789abcdef");
+        let index = dir.join(SOURCE_INDEX_DIR);
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(index.join("entry.json"), "{}").unwrap();
+        let now = SystemTime::now();
+        write_missing_since(&dir.join(UNMARKED_SINCE_FILE), unix_seconds(now - days(31)));
+
+        let report = prune_project_data_dirs_at(data.path(), now);
+
+        assert_eq!(report.removed, 1);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_index_link_keeps_the_folder() {
+        let data = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("entry.json"), "keep").unwrap();
+        let dir = unmarked_dir(data.path(), "0123456789abcdef");
+        std::os::unix::fs::symlink(outside.path(), dir.join(SOURCE_INDEX_DIR)).unwrap();
+        let now = SystemTime::now();
+        write_missing_since(&dir.join(UNMARKED_SINCE_FILE), unix_seconds(now - days(31)));
+
+        let report = prune_project_data_dirs_at(data.path(), now);
+
+        assert_eq!(report.removed, 0);
+        assert!(dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("entry.json")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]

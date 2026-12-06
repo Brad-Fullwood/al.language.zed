@@ -46,12 +46,12 @@ Each feature below names the query module that implements the (transport-agnosti
 | **Rename / prepare rename** | `queries/rename.rs` | Produces a `WorkspaceEdit`. Local variables/parameters are renamed only within their procedure to avoid clobbering same-named identifiers elsewhere. Cross-file symbols rename workspace-wide. Symbols declared in a symbol package (objects, fields and procedures of dependencies) are not renamed, since their declaration is read only. Preserves `"quoted"` identifiers. |
 | **Document symbols** | `queries/symbols.rs` (+ `al-syntax/src/symbols/`) | Hierarchical outline (object → procedures/triggers/events/fields/keys/enum values/controls). |
 | **Workspace symbols** | `queries/search.rs` | Case-insensitive substring search across objects and child members. |
-| **Semantic tokens** | `queries/semantic_tokens.rs` (+ `syntax/tokens.rs`) | Full-document, delta-encoded. `spawn_blocking`. |
+| **Semantic tokens** | `queries/semantic_tokens.rs` (+ `al-syntax/src/tokens.rs`) | Full-document, delta-encoded. `spawn_blocking`. |
 | **Inlay hints** | `queries/inlay_hints.rs` | Parameter-name hints at call sites (default on) and return-type hints on procedures (default off), with type-aware overload resolution. Uses cached doc symbols where available. |
 | **CodeLens** | `queries/code_lens/` | Reference-count lenses on procedures/triggers/events. Profiler lenses (`⏱ Xms · N calls`) when an `.alcpuprofile` is loaded. Test status lenses (NotRun/Running/Pass/Fail/Skip) on `[Test]` procedures, carrying a `TestTarget`. |
 | **Signature help** | `queries/signature.rs` | Parameter list with active-parameter highlight. Overload picked by parameter count, widest as fallback. |
 | **Formatting / range formatting** | `server/formatting.rs` (+ `al-syntax/src/formatting/`) | Takes indentation from the request's `tabSize`/`insertSpaces` and the rest from the `al.formatting.*` settings. Range formatting uses whole-document indent context. `al-explorer format` reads `.alformat.json` through `queries/format.rs` instead. |
-| **Folding** | `queries/folding.rs` (+ `syntax/folding.rs`) | Blocks, procedures, comment runs. |
+| **Folding** | `queries/folding.rs` (+ `al-syntax/src/folding.rs`) | Blocks, procedures, comment runs. |
 | **Diagnostics** | `queries/diagnostics.rs` + `server/diagnostics.rs` | Two-phase (below). |
 
 ### Two-phase diagnostics
@@ -137,7 +137,7 @@ startup and on `al.reindex`, and the other packages load.
 
 ## LSP execute commands
 
-Handled in `server/commands.rs`:
+`execute_command` in `server/lsp/mod.rs` matches the command. The handlers are in `server/commands.rs` and `server/workspace/`:
 
 | Command | Effect |
 | --- | --- |

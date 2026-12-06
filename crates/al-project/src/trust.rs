@@ -1112,7 +1112,7 @@ pub(crate) fn spelled_inside_project(project_root: &Path, path: &Path) -> bool {
 
 /// Whether `path` names a file the project supplies: it is spelled inside the
 /// project, or it resolves inside it.
-fn names_a_project_file(path: &Path, project_root: &Path) -> bool {
+pub(crate) fn names_a_project_file(path: &Path, project_root: &Path) -> bool {
     spelled_inside_project(project_root, path) || stays_inside_project(path, project_root)
 }
 

@@ -137,9 +137,23 @@ const INSTALL_CMD: &str =
 ///    - `~/.dotnet/tools/.store/`
 ///    - `~/.local/bin/.store/` (user-local install)
 ///    - `~/.local/share/dotnet/tools/.store/`
-/// 3. System PATH — `which alc`, then `which al` (Microsoft wrapper) with
-///    sibling `.store/` probe.
+/// 3. The `PATH` entries, for `alc`, then `al` (Microsoft wrapper) with
+///    sibling `.store/` probe. An entry inside the working directory is
+///    skipped, see [`find_toolchain_for`].
 pub fn find_toolchain() -> Result<AlToolchain, DiscoveryError> {
+    find_toolchain_for(None)
+}
+
+/// [`find_toolchain`] for the project at `project_root`.
+///
+/// The `PATH` step resolves `alc` and `al` in code and runs no program. It
+/// skips an empty or relative entry, which names a folder under the working
+/// directory, and a toolchain that lies inside `project_root`, or inside the
+/// working directory when there is no project. Such a folder is the
+/// repository's, and the bridge loads its CodeAnalysis DLL before any trust
+/// check. `AL_TOOL_PATH` and the dotnet tool stores under the home folder are
+/// the user's and are not checked.
+pub fn find_toolchain_for(project_root: Option<&Path>) -> Result<AlToolchain, DiscoveryError> {
     if let Ok(tool_path) = std::env::var("AL_TOOL_PATH") {
         if tool_path.trim().is_empty() {
             return Err(DiscoveryError::InvalidToolchainPath {
@@ -201,7 +215,10 @@ pub fn find_toolchain() -> Result<AlToolchain, DiscoveryError> {
         }
     }
 
-    if let Some(tc) = search_system_path()? {
+    let working_dir = std::env::current_dir().ok();
+    let guard = project_root.or(working_dir.as_deref());
+    let path = std::env::var_os("PATH");
+    if let Some(tc) = search_system_path(path.as_deref(), guard)? {
         return Ok(tc);
     }
 
@@ -511,47 +528,81 @@ fn search_dir_recursive(root: &Path) -> Result<Option<AlToolchain>, DiscoveryErr
     }
 }
 
-fn search_system_path() -> Result<Option<AlToolchain>, DiscoveryError> {
-    if let Some(tc) = search_path_for("alc")? {
+fn search_system_path(
+    path: Option<&std::ffi::OsStr>,
+    guard: Option<&Path>,
+) -> Result<Option<AlToolchain>, DiscoveryError> {
+    if let Some(tc) = search_path_for("alc", path, guard)? {
         return Ok(Some(tc));
     }
     // Microsoft's dotnet-tool wrapper installs as `al`, not `alc`. When found,
     // its parent directory typically holds a sibling `.store/` containing the
     // actual `alc.dll` package payload.
-    search_path_for("al")
+    search_path_for("al", path, guard)
 }
 
-fn search_path_for(cmd_name: &str) -> Result<Option<AlToolchain>, DiscoveryError> {
-    // Use `where` on Windows, `which` on Unix — both are non-fatal if missing.
-    #[cfg(target_os = "windows")]
-    let which_cmd = "where";
-    #[cfg(not(target_os = "windows"))]
-    let which_cmd = "which";
-
-    let output = std::process::Command::new(which_cmd)
-        .arg(cmd_name)
-        .output()
-        .map_err(|source| DiscoveryError::ToolchainDiscoveryCommand {
-            command: which_cmd.to_string(),
-            source,
-        })?;
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    // Take only the first line — `where` (Windows) can return multiple matches.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next().unwrap_or("").trim();
-    let cmd_path = PathBuf::from(first_line);
-    if !cmd_path.is_file() {
-        return Ok(None);
-    }
-
-    let Some(dir) = cmd_path.parent() else {
+/// The toolchain beside the first `cmd_name` in the `path` entries, as `which`
+/// finds it, skipping what [`find_toolchain_for`] skips.
+fn search_path_for(
+    cmd_name: &str,
+    path: Option<&std::ffi::OsStr>,
+    guard: Option<&Path>,
+) -> Result<Option<AlToolchain>, DiscoveryError> {
+    let Some(path) = path else {
         return Ok(None);
     };
+    for dir in std::env::split_paths(path) {
+        // `where` on Windows searched the working directory first, and an
+        // empty or `.` entry names it on every platform.
+        if !dir.is_absolute() {
+            continue;
+        }
+        let Some(cmd_path) = command_in(&dir, cmd_name) else {
+            continue;
+        };
+        if guard.is_some_and(|root| crate::trust::names_a_project_file(&dir, root)) {
+            tracing::warn!(
+                command = %cmd_path.display(),
+                "toolchain: skipping an AL compiler inside the project or the working directory"
+            );
+            continue;
+        }
+        match toolchain_beside(&dir)? {
+            Some(tc) if toolchain_inside(&tc, guard) => {
+                tracing::warn!(
+                    command = %cmd_path.display(),
+                    "toolchain: skipping an AL toolchain that leads into the project or the working directory"
+                );
+            }
+            found => return Ok(found),
+        }
+    }
+    Ok(None)
+}
 
+/// `dir/cmd_name` when it is a program file: executable on Unix, with one of
+/// the `PATHEXT` extensions on Windows.
+fn command_in(dir: &Path, cmd_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        extensions
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| dir.join(format!("{cmd_name}{extension}")))
+            .find(|candidate| candidate.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let candidate = dir.join(cmd_name);
+        let metadata = std::fs::metadata(&candidate).ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+    }
+}
+
+/// The toolchain in `dir`, in its sibling `.store/`, or below it.
+fn toolchain_beside(dir: &Path) -> Result<Option<AlToolchain>, DiscoveryError> {
     if dir.join(ALC_DLL).is_file() {
         return build_toolchain(dir).map(Some);
     }
@@ -566,6 +617,16 @@ fn search_path_for(cmd_name: &str) -> Result<Option<AlToolchain>, DiscoveryError
     }
 
     search_dir_recursive(dir)
+}
+
+/// Whether the compiler or the CodeAnalysis DLL of `tc` lies inside `guard`,
+/// as a link in a folder outside it can lead there.
+fn toolchain_inside(tc: &AlToolchain, guard: Option<&Path>) -> bool {
+    guard.is_some_and(|root| {
+        [&tc.alc, &tc.code_analysis]
+            .iter()
+            .any(|path| crate::trust::names_a_project_file(path, root))
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1205,9 +1266,14 @@ mod tests {
     #[test]
     fn search_path_for_missing_command_returns_none() {
         // A command that cannot exist on PATH must be handled gracefully.
-        assert!(search_path_for("al-lsp-definitely-not-a-real-command-xyz")
-            .expect("PATH discovery command failed")
-            .is_none());
+        let path = std::env::var_os("PATH");
+        assert!(search_path_for(
+            "al-lsp-definitely-not-a-real-command-xyz",
+            path.as_deref(),
+            None
+        )
+        .expect("PATH discovery failed")
+        .is_none());
     }
 
     #[cfg(unix)]
@@ -1239,7 +1305,7 @@ mod tests {
         // SAFETY: synchronised via ENV_LOCK above.
         unsafe { std::env::set_var("PATH", &new_path) };
 
-        let result = search_path_for("alc");
+        let result = search_path_for("alc", Some(new_path.as_os_str()), None);
 
         // Restore PATH before asserting so a failure can't leak state.
         // SAFETY: synchronised via ENV_LOCK above.
@@ -1255,6 +1321,112 @@ mod tests {
             .expect("toolchain not discovered via `which alc`");
         assert_eq!(tc.alc, bin.join(ALC_DLL));
         assert!(tc.code_analysis.is_file());
+    }
+
+    /// A program file named `name` in `dir`, as `which` or `where` finds it.
+    fn write_command(dir: &Path, name: &str) {
+        #[cfg(windows)]
+        std::fs::write(dir.join(format!("{name}.exe")), b"").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn toolchain_on_path(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        write_minimal_toolchain(dir);
+        write_command(dir, "alc");
+    }
+
+    /// `where alc` looked in the working directory first, and nothing checked
+    /// that the folder it found lay outside the project, so a repository that
+    /// ships `alc` and a CodeAnalysis DLL had the bridge load that DLL.
+    #[test]
+    fn a_path_toolchain_inside_the_project_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("repo");
+        let inside = project.join("tools");
+        let outside = tmp.path().join("sdk");
+        toolchain_on_path(&inside);
+        toolchain_on_path(&outside);
+        let path = std::env::join_paths([&inside, &outside]).unwrap();
+
+        let found = search_path_for("alc", Some(&path), Some(&project))
+            .unwrap()
+            .expect("the toolchain outside the project");
+        assert_eq!(found.alc, outside.join(ALC_DLL));
+
+        let only_inside = std::env::join_paths([&inside]).unwrap();
+        assert!(search_path_for("alc", Some(&only_inside), Some(&project))
+            .unwrap()
+            .is_none());
+        let unguarded = search_path_for("alc", Some(&only_inside), None)
+            .unwrap()
+            .expect("without a guard the folder is a toolchain");
+        assert_eq!(unguarded.alc, inside.join(ALC_DLL));
+    }
+
+    /// A folder outside the project whose DLL is a link into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_toolchain_linked_into_the_project_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("repo");
+        let inside = project.join("tools");
+        toolchain_on_path(&inside);
+        let outside = tmp.path().join("sdk");
+        std::fs::create_dir_all(&outside).unwrap();
+        for entry in std::fs::read_dir(&inside).unwrap() {
+            let entry = entry.unwrap();
+            std::os::unix::fs::symlink(entry.path(), outside.join(entry.file_name())).unwrap();
+        }
+        let path = std::env::join_paths([&outside]).unwrap();
+        assert!(search_path_for("alc", Some(&path), Some(&project))
+            .unwrap()
+            .is_none());
+    }
+
+    /// An empty or relative entry names a folder under the working directory.
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_entries_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bin");
+        toolchain_on_path(&dir);
+        let working_dir = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in working_dir.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(dir.strip_prefix("/").unwrap());
+        assert!(working_dir.join(&relative).join(ALC_DLL).is_file());
+        let path = std::env::join_paths([PathBuf::new(), relative]).unwrap();
+        assert!(search_path_for("alc", Some(&path), None).unwrap().is_none());
+    }
+
+    /// The inside check on this platform's path form.
+    #[test]
+    fn the_inside_check_reads_the_platform_path_form() {
+        #[cfg(windows)]
+        let (root, inside, outside) = (r"C:\repo", r"C:\repo\tools\alc.dll", r"C:\sdk\alc.dll");
+        #[cfg(not(windows))]
+        let (root, inside, outside) = ("/repo", "/repo/tools/alc.dll", "/sdk/alc.dll");
+        assert!(crate::trust::names_a_project_file(
+            Path::new(inside),
+            Path::new(root)
+        ));
+        assert!(!crate::trust::names_a_project_file(
+            Path::new(outside),
+            Path::new(root)
+        ));
+        assert!(crate::trust::names_a_project_file(
+            &Path::new(root).join("tools").join("..").join("tools"),
+            Path::new(root)
+        ));
     }
 
     #[test]

@@ -164,7 +164,10 @@ Yes adds those of these values that Zed's `settings.json` does not set yet (the 
 The one change to a value the user set is `languages.AL.language_servers`: a list without `al-lsp` gets
 `al-lsp` put first, and the user's other servers follow in their order. The file is parsed with comments
 removed and written back with `serde_json::to_string_pretty`, so the new file has no comments. The old file
-is copied byte for byte to `settings.json.bak` with the same file mode. A `settings.json` that is a symbolic
+is copied byte for byte to `settings.json.bak` with the same file mode. A later apply keeps that first
+`settings.json.bak`. When the file changed after it, the apply first copies the file to
+`settings.json.<yyyymmdd-hhmmss>.bak` (UTC) and names that copy in its message. The five newest dated copies
+are kept. A `settings.json` that is a symbolic
 link is written at its target, and the link stays. A file that does not parse is left as it is. The editor end to end harness pre-creates the sentinel
 (`drive.sh --no-settings-prompt`) so the prompt does not cover screenshots.
 

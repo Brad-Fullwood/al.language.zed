@@ -590,12 +590,14 @@ async fn run() {
             std::process::exit(1);
         }
     } else if mode(&args) == Mode::Mcp {
-        let project_arg = args
+        let named_project = args
             .iter()
             .position(|a| a == "--project")
             .and_then(|i| args.get(i + 1))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env::current_dir().expect("cannot determine cwd"));
+            .map(PathBuf::from);
+        let explicit = named_project.is_some();
+        let project_arg =
+            named_project.unwrap_or_else(|| env::current_dir().expect("cannot determine cwd"));
         let project_root = match project_arg.canonicalize() {
             Ok(p) => p,
             Err(e) => {
@@ -607,7 +609,7 @@ async fn run() {
                 std::process::exit(1);
             }
         };
-        if let Err(e) = al_lsp::server::mcp::run_mcp(project_root).await {
+        if let Err(e) = al_lsp::server::mcp::run_mcp(project_root, explicit).await {
             tracing::error!(error = %e, "MCP server failed");
             std::process::exit(1);
         }
