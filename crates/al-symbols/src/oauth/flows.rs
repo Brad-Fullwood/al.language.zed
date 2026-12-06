@@ -35,6 +35,10 @@ const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// Largest Entra error body read into memory. A larger body comes back empty.
 const MAX_ENTRA_ERROR_BODY_BYTES: u64 = 64 * 1024;
 
+/// Largest Entra success answer (a token or a device code) read into memory.
+/// A real answer is a few KiB.
+const MAX_ENTRA_SUCCESS_BODY_BYTES: u64 = 1024 * 1024;
+
 /// Clamp a polling interval into `[MIN_POLL_INTERVAL, MAX_POLL_INTERVAL]`.
 /// Applied to every interval the server can influence — the initial `interval`,
 /// `slow_down` bumps, and `Retry-After` — so the worst-case poll cadence is
@@ -421,7 +425,7 @@ pub(super) async fn device_code_flow(
             .await?;
 
         if resp.status().is_success() {
-            return Ok(resp.json().await?);
+            return read_entra_json(resp).await;
         }
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -497,13 +501,28 @@ async fn read_entra_error_body(resp: reqwest::Response) -> String {
     }
 }
 
+/// Reads an Entra success answer through `MAX_ENTRA_SUCCESS_BODY_BYTES` and
+/// decodes it. A larger body is an error and is not read past the cap.
+async fn read_entra_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, OAuthError> {
+    let bytes = al_bc::bc_client::read_body_capped(resp, MAX_ENTRA_SUCCESS_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            OAuthError::Other(format!(
+                "the sign-in answer from Entra ID is larger than {MAX_ENTRA_SUCCESS_BODY_BYTES} bytes or could not be read"
+            ))
+        })?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Parse a token endpoint response: deserialize the body as a `TokenResponse`
 /// on success, otherwise surface the OAuth error from the body.
 pub(super) async fn handle_token_response(
     resp: reqwest::Response,
 ) -> Result<TokenResponse, OAuthError> {
     if resp.status().is_success() {
-        Ok(resp.json().await?)
+        read_entra_json(resp).await
     } else {
         let body = read_entra_error_body(resp).await;
         parse_token_error(&body)
@@ -527,7 +546,7 @@ async fn read_device_code_response(
     resp: reqwest::Response,
 ) -> Result<DeviceCodeResponse, OAuthError> {
     if resp.status().is_success() {
-        return Ok(resp.json().await?);
+        return read_entra_json(resp).await;
     }
     let status = resp.status();
     let body = read_entra_error_body(resp).await;
@@ -551,6 +570,37 @@ async fn read_device_code_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A success answer past the cap is refused without being decoded.
+    #[tokio::test]
+    async fn a_success_answer_past_the_cap_is_refused() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let big = format!(
+            "{{\"access_token\":\"{}\"}}",
+            "a".repeat(MAX_ENTRA_SUCCESS_BODY_BYTES as usize)
+        );
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        let error = handle_token_response(resp).await.unwrap_err();
+        assert!(error.to_string().contains("larger than"), "{error}");
+
+        let small = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"access_token":"t","expires_in":60}"#),
+            )
+            .mount(&small)
+            .await;
+        let resp = reqwest::get(small.uri()).await.unwrap();
+        let token = handle_token_response(resp).await.unwrap();
+        assert_eq!(token.expires_in, 60);
+    }
 
     fn device_code(complete: Option<&str>) -> DeviceCodeResponse {
         DeviceCodeResponse {

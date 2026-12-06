@@ -69,6 +69,40 @@ fn frame_excerpt(part: &str) -> String {
 
 use crate::dap::json_error_position as parse_error_position;
 
+/// The hub callbacks this client knows. A log line names one of these, and
+/// gives only the length of any other target the server sends.
+const KNOWN_TARGETS: [&str; 6] = [
+    "Break",
+    "IsAlive",
+    "HubConnected",
+    "OnAttachedToConnection",
+    "OnDetachedFromConnection",
+    "OnFatalDebuggerException",
+];
+
+/// A server-sent target for a log line.
+fn target_label(target: Option<&str>) -> String {
+    match target {
+        None => "none".to_string(),
+        Some(target) => match KNOWN_TARGETS.iter().find(|known| **known == target) {
+            Some(known) => (*known).to_string(),
+            None => format!("an unknown target of {} bytes", target.len()),
+        },
+    }
+}
+
+/// A server-sent invocation id for a log line. The ids this client sends are
+/// decimal numbers, so one is shown and anything else gives its length.
+fn invocation_label(id: Option<&str>) -> String {
+    match id {
+        None => "none".to_string(),
+        Some(id) if !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) => {
+            id.to_string()
+        }
+        Some(id) => format!("an id of {} bytes", id.len()),
+    }
+}
+
 async fn route_signalr_message(
     msg: SignalRMessage,
     event_tx: &mpsc::Sender<SignalRMessage>,
@@ -79,8 +113,10 @@ async fn route_signalr_message(
         return true;
     }
     debug!(
-        "SignalR recv: type={} target={:?} id={:?}",
-        msg.type_, msg.target, msg.invocation_id
+        "SignalR recv: type={} target={} id={}",
+        msg.type_,
+        target_label(msg.target.as_deref()),
+        invocation_label(msg.invocation_id.as_deref())
     );
 
     if msg.type_ == 1 {
@@ -108,7 +144,7 @@ async fn route_signalr_message(
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(msg)) => {
                 warn!(
-                    invocation_id = ?msg.invocation_id,
+                    invocation_id = %invocation_label(msg.invocation_id.as_deref()),
                     cap = COMPLETION_CHANNEL_CAPACITY,
                     "SignalR completion channel full — dropping a reply nothing is waiting on"
                 );
@@ -594,7 +630,7 @@ impl BcDebugSession {
                     }
                     warn!(
                         expected = %id,
-                        actual = ?msg.invocation_id,
+                        actual = %invocation_label(msg.invocation_id.as_deref()),
                         "ignoring stale SignalR completion"
                     );
                 }
@@ -668,7 +704,10 @@ impl BcDebugSession {
                     error!("Fatal debugger exception: {} bytes", message.len());
                 }
                 _ => {
-                    debug!("Unhandled server callback: {target}");
+                    debug!(
+                        "Unhandled server callback: {}",
+                        target_label(Some(target))
+                    );
                 }
             }
         }
@@ -1263,5 +1302,27 @@ mod frame_excerpt_tests {
         let excerpt = frame_excerpt(part);
         assert!(excerpt.contains("type=1"), "{excerpt}");
         assert!(!excerpt.contains("SECRET"), "{excerpt}");
+    }
+}
+
+#[cfg(test)]
+mod log_label_tests {
+    use super::{invocation_label, target_label};
+
+    /// A log line keeps a known target and an id this client sent, and only
+    /// the length of server text it does not know.
+    #[test]
+    fn unknown_server_text_is_logged_as_its_length() {
+        assert_eq!(target_label(Some("Break")), "Break");
+        assert_eq!(
+            target_label(Some("user\u{1b}[31m")),
+            "an unknown target of 9 bytes"
+        );
+        assert_eq!(invocation_label(Some("42")), "42");
+        assert_eq!(
+            invocation_label(Some("someone@example.com")),
+            "an id of 19 bytes"
+        );
+        assert_eq!(target_label(None), "none");
     }
 }
