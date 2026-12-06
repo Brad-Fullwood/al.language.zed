@@ -1628,7 +1628,7 @@ pub(super) mod tests {
         assert_eq!(single_file_runs(&ws), 2, "the cancelled result was stored");
     }
 
-    /// A4-opus-r3-08: a repeat request for the same file and stamp reads the
+    /// A repeat request for the same file and stamp reads the
     /// stored result.
     #[test]
     fn a_repeat_single_file_request_reads_the_stored_result() {
@@ -1658,7 +1658,7 @@ pub(super) mod tests {
         assert_eq!(single_file_runs(&ws), 2);
     }
 
-    /// A4-opus-r3-02: the package part of the binding pass is built once per
+    /// The package part of the binding pass is built once per
     /// symbol index generation, not on each pass.
     #[test]
     fn the_package_binding_table_is_built_once_per_symbol_generation() {

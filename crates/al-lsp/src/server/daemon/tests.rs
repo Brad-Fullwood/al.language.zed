@@ -2675,7 +2675,7 @@ mod review_a2_dispatch {
             .unwrap_or_default()
     }
 
-    /// A2-codex-11, A2-neon-11 part 1: supplied text for one URI is held by
+    /// Supplied text for one URI is held by
     /// one request at a time, and a request without text never reads it.
     #[test]
     fn supplied_text_is_not_shared_between_requests() {
@@ -2712,7 +2712,7 @@ mod review_a2_dispatch {
         assert!(again.is_some());
     }
 
-    /// A2-neon-19 item 2: the document methods are the list the protocol
+    /// The document methods are the list the protocol
     /// crate shares with the client.
     #[test]
     fn reads_document_matches_the_protocol_list() {
@@ -2726,7 +2726,7 @@ mod review_a2_dispatch {
         }
     }
 
-    /// A2-codex-15, A2-neon-03: the configuration is in place before the new
+    /// The configuration is in place before the new
     /// fingerprint is stored, so a request that sees the new fingerprint runs
     /// with the new configuration.
     #[tokio::test]

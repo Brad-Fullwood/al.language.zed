@@ -621,7 +621,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                 ) {
                     Ok(url) => Some(url),
                     Err(error) => {
-                        // A2-neon-13 item 2: the session is attached in
+                        // The session is attached in
                         // Business Central and has no Drop, so dropping it
                         // here left the debugger attached.
                         if let Err(stop_error) = session.stop().await {
@@ -662,7 +662,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                 }
                 return Response::error(id, error_codes::INVALID_PARAMS, message);
             }
-            // A2-neon-13 item 2: replacing the stored session without a stop
+            // Replacing the stored session without a stop
             // left the old one attached in Business Central.
             if let Some(mut old) = slot.take() {
                 if let Err(stop_error) = old.stop().await {
@@ -2620,7 +2620,7 @@ mod serialization_helper_tests {
 mod review_a2_tests {
     use super::*;
 
-    /// A3-opus-r5-01: the daemon session gets each object's line shift from
+    /// The daemon session gets each object's line shift from
     /// the file index. Codeunit 50100 is the second object of its file.
     #[test]
     fn line_shift_resolver_gives_the_second_object_its_shift() {
@@ -2640,7 +2640,7 @@ mod review_a2_tests {
         assert_eq!(resolve(codeunit, 50999), 0);
     }
 
-    /// A3-opus-r5-07: on a multi thread runtime a short project write is
+    /// On a multi thread runtime a short project write is
     /// waited for without a thread sleep.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn project_root_waits_for_a_short_project_write_on_a_runtime() {
@@ -2661,7 +2661,7 @@ mod review_a2_tests {
         assert!(root.is_some());
     }
 
-    /// A3-opus-r5-03: BC answered StopDebugging with an error, so the session
+    /// BC answered StopDebugging with an error, so the session
     /// stays and a second `debug stop` reaches it.
     #[tokio::test]
     async fn a_refused_stop_keeps_the_session_for_a_retry() {
@@ -2687,7 +2687,7 @@ mod review_a2_tests {
         }
     }
 
-    /// A3-opus-r5-03: with the hub connection closed the session cannot send
+    /// With the hub connection closed the session cannot send
     /// again, so it is removed and the message says why.
     #[tokio::test]
     async fn a_stop_on_a_closed_connection_removes_the_session() {
@@ -3092,7 +3092,7 @@ mod review_a2_tests {
         )));
     }
 
-    /// A2-neon-17 item 3: a request that overlaps a manifest refresh waits
+    /// A request that overlaps a manifest refresh waits
     /// for the project lock instead of reporting no active project.
     #[test]
     fn resolve_debug_config_waits_for_a_short_project_write() {

@@ -1481,7 +1481,7 @@ mod native_session_tests {
         assert_eq!(history[0].location.line, 42);
     }
 
-    /// A3-opus-r5-01: codeunit 50100 is the second object of its file and
+    /// Codeunit 50100 is the second object of its file and
     /// starts 21 lines down, so BC's line 8 is file line 30. A frame of
     /// codeunit 50200, the only object of its file, keeps BC's line.
     #[tokio::test]

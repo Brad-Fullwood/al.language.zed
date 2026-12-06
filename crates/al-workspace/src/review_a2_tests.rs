@@ -22,7 +22,7 @@ fn field_names(workspace: &Workspace) -> Vec<String> {
         .collect()
 }
 
-/// A2-neon-05: editing a table extension refreshes the composed view of its
+/// Editing a table extension refreshes the composed view of its
 /// base table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn editing_an_extension_refreshes_the_composed_base() {

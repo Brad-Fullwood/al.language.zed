@@ -854,7 +854,7 @@ async fn malformed_project_is_returned_as_failed_initialization_state() {
     assert!(server.workspace.project.read().await.is_none());
 }
 
-/// A2-codex-06: one unreadable `.app` is skipped and the rest loads.
+/// One unreadable `.app` is skipped and the rest loads.
 #[tokio::test]
 async fn unreadable_package_is_skipped_and_initialization_succeeds() {
     let root = tempfile::tempdir().expect("temporary workspace");

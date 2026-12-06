@@ -1436,7 +1436,7 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             return;
         }
     };
-    // A2-neon-17 item 2: the scope may have changed while the pass ran.
+    // The scope may have changed while the pass ran.
     if server.workspace.config.read().await.diagnostics_scope
         != al_project::config::DiagnosticsScope::Project
     {

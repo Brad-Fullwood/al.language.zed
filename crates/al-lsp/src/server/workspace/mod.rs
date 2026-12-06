@@ -2090,7 +2090,7 @@ mod tests;
 mod settings_tests {
     use super::*;
 
-    /// A2-neon-14: comments in settings.json survive in a byte exact backup.
+    /// Comments in settings.json survive in a byte exact backup.
     #[test]
     fn settings_with_comments_leave_a_backup() {
         let dir = tempfile::tempdir().unwrap();

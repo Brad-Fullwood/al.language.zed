@@ -1173,7 +1173,7 @@ fn session_id_minus_one_passes_schema_validation() {
     assert!(validate_tool_arguments(tool, &args(-2)).is_err());
 }
 
-/// A2-neon-04: every tool that reaches Business Central takes the tenant
+/// Every tool that reaches Business Central takes the tenant
 /// guard parameters.
 #[test]
 fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
@@ -1212,7 +1212,7 @@ fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
     );
 }
 
-/// A2-neon-16: the structured content of `al_getdiagnostics` and of both
+/// The structured content of `al_getdiagnostics` and of both
 /// `al_build` backends matches the advertised output schema.
 #[test]
 fn structured_content_matches_output_schema() {
@@ -1252,7 +1252,7 @@ fn structured_content_matches_output_schema() {
     }
 }
 
-/// A2-neon-19: `al_symbolsearch` states the limit MCP applies and keeps its
+/// `al_symbolsearch` states the limit MCP applies and keeps its
 /// maximum.
 #[test]
 fn symbol_search_limit_says_default_50_and_keeps_its_maximum() {
@@ -1265,7 +1265,7 @@ fn symbol_search_limit_says_default_50_and_keeps_its_maximum() {
     assert!(!tool.description.contains("default 20"));
 }
 
-/// A2-neon-18: with background analysis off, a diagnostic note for `hover`
+/// With background analysis off, a diagnostic note for `hover`
 /// does not start the semantic bridge.
 #[tokio::test]
 async fn agent_diagnostics_do_not_start_the_bridge_without_background_analysis() {
