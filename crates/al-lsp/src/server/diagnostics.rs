@@ -1702,62 +1702,6 @@ pub fn test_diag_to_lsp(
     })
 }
 
-/// Files the previous [`publish_test_diagnostics`] call published to.
-///
-/// LSP clears diagnostics by publishing an empty list to a URI, so a caller
-/// that only wants to clear has no file list to work from. Remembering the
-/// previous set is what makes "pass an empty slice to clear" actually clear;
-/// without it an empty slice grouped to an empty map and the publish loop
-/// never ran.
-static LAST_TEST_DIAGNOSTIC_FILES: std::sync::Mutex<Vec<Url>> = std::sync::Mutex::new(Vec::new());
-
-/// Publish test-result diagnostics for all affected files.
-///
-/// Groups the flat list by file and calls `publishDiagnostics` once per file.
-/// A file that had diagnostics on the previous call and has none now is
-/// published an empty list, so passing an empty `diagnostics` slice clears
-/// every file the last call touched.
-pub async fn publish_test_diagnostics(
-    client: &tower_lsp::Client,
-    diagnostics: &[al_analysis::queries::test_diagnostics::TestDiagnostic],
-) {
-    use al_analysis::queries::test_diagnostics::group_by_file;
-
-    let grouped = group_by_file(diagnostics.to_vec());
-
-    let mut published: Vec<Url> = Vec::new();
-    for (file, tds) in grouped {
-        let uri = match Url::from_file_path(&file) {
-            Ok(u) => u,
-            Err(_) => {
-                tracing::warn!(file = %file, "publish_test_diagnostics: cannot convert path to URI");
-                continue;
-            }
-        };
-        let lsp_diags: Vec<Diagnostic> = tds.iter().filter_map(test_diag_to_lsp).collect();
-        client
-            .publish_diagnostics(uri.clone(), lsp_diags, None)
-            .await;
-        published.push(uri);
-    }
-
-    let stale: Vec<Url> = match LAST_TEST_DIAGNOSTIC_FILES.lock() {
-        Ok(mut last) => {
-            let stale = last
-                .iter()
-                .filter(|uri| !published.contains(uri))
-                .cloned()
-                .collect();
-            *last = published;
-            stale
-        }
-        Err(_) => Vec::new(),
-    };
-    for uri in stale {
-        client.publish_diagnostics(uri, Vec::new(), None).await;
-    }
-}
-
 pub fn semantic_to_diagnostic(entry: &crate::semantic::DiagnosticEntry) -> Diagnostic {
     let severity = match entry.severity.to_lowercase().as_str() {
         "error" => DiagnosticSeverity::ERROR,

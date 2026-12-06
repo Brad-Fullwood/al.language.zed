@@ -1701,7 +1701,7 @@ pub async fn initialize_core_workspace(
         }
     }
 
-    let has_toolchain = match al_project::toolchain::find_toolchain() {
+    let has_toolchain = match al_project::toolchain::find_toolchain_for(Some(project_root)) {
         Ok(tc) => {
             tracing::info!(version = %tc.version, "workspace: toolchain found");
             *workspace.toolchain.write().await = Some(tc);

@@ -2771,6 +2771,59 @@ mod trust_cache_tests {
         assert_eq!(after.analyzer_searches, before.analyzer_searches + 1);
     }
 
+    /// The trust cache work of one pass, an event for `changed`, and a
+    /// second pass.
+    fn work_around_event(
+        changed: &str,
+    ) -> (
+        crate::server::trust_cache::TrustWork,
+        crate::server::trust_cache::TrustWork,
+    ) {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = project_with_probing_path();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let changed = project.path().join(changed);
+        with_config_home(scratch.path(), || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let service = server_for(project.path()).await;
+                let server = service.inner();
+                server
+                    .workspace_init_state
+                    .send_replace(WorkspaceInitState::Ready);
+                pass(server, project.path()).await.ok();
+                let before = server.trust_cache.work();
+                server
+                    .did_change_watched_files(DidChangeWatchedFilesParams {
+                        changes: vec![FileEvent {
+                            uri: Url::from_file_path(&changed).unwrap(),
+                            typ: FileChangeType::CHANGED,
+                        }],
+                    })
+                    .await;
+                pass(server, project.path()).await.ok();
+                (before, server.trust_cache.work())
+            })
+        })
+    }
+
+    /// An editor save of an ordinary `.al` file keeps the probing stamp and
+    /// the resolved analyzers.
+    #[test]
+    #[serial_test::serial]
+    fn a_saved_al_file_causes_no_new_probe() {
+        let (before, after) = work_around_event("src/Customer.al");
+        assert_eq!(after.probing_walks, before.probing_walks);
+        assert_eq!(after.analyzer_searches, before.analyzer_searches);
+    }
+
+    /// An `.al` file under a probing path is part of the probing stamp.
+    #[test]
+    #[serial_test::serial]
+    fn an_al_file_under_a_probing_path_clears_the_trust_cache() {
+        let (before, after) = work_around_event("probe/Helper.al");
+        assert_eq!(after.probing_walks, before.probing_walks + 1);
+    }
+
     /// Each server keeps the fingerprint its own configuration was gated at.
     #[test]
     #[serial_test::serial]

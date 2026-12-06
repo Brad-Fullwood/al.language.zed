@@ -295,9 +295,9 @@ record went stale it still held the repository's entry, and the search loaded th
 file. The search now refuses it the same way as a file inside the project.
 
 A semantic pass reads the settings files on every pass. It walks the probing paths and runs the
-analyzer search again after 10 s, after a configuration change, and after a watched file event:
-an `.al` file, `app.json`, `.zed/debug.json` or `.vscode/launch.json`. An analyzer DLL or a
-probing folder sends no event. A resolved analyzer is reused only while its file keeps the size
+analyzer search again after 10 s, after a configuration change, and after a watched file event
+for `app.json`, `.zed/debug.json`, `.vscode/launch.json` or an `.al` file under a probing path. A
+save of any other `.al` file keeps the cache. An analyzer DLL or a probing folder sends no event. A resolved analyzer is reused only while its file keeps the size
 and modification time it had when it was resolved, so a replaced file goes through the search and
 its hash check again.
 

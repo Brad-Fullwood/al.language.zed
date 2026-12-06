@@ -69,8 +69,8 @@ plausible empty results.
   again. A file that was an open buffer and is closed now is read from disk. The client sets the
   flag after `note_disk_change`, on the first request of a bridge value (so after each restart),
   after a request that failed in the runtime, and on every request until `watch_disk_changes` has
-  run. The language server does not call `watch_disk_changes` yet, so its requests still list the
-  folder each time. A request without the field lists the folder as before. The `stats` method returns `projectListings`, the number of folder listings, which the
+  run. The language server calls `watch_disk_changes` once the client accepts its file watchers,
+  and `note_disk_change` on each watched file event and each reload of the symbol packages. A request without the field lists the folder as before. The `stats` method returns `projectListings`, the number of folder listings, which the
   live test `live_bridge_disk` reads.
 - **Project context:** hover and completion forward `al.packageCachePath`, or the discovered project's
   package directory, and the project root. Inside the project they use the same project compilation

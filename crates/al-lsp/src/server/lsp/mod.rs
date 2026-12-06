@@ -1078,6 +1078,7 @@ impl AlServer {
     /// project keeps `packages_dir` and `packages` until this runs, and the
     /// build and semantic analysis read them.
     async fn reload_symbol_packages(&self) {
+        al_semantic::bridge::note_disk_change();
         match workspace::refresh_current_symbol_generation(&self.workspace).await {
             Ok((loaded, symbols, failures)) => {
                 tracing::info!(
@@ -1414,8 +1415,11 @@ impl LanguageServer for AlLsp {
                     method: "workspace/didChangeWatchedFiles".to_string(),
                     register_options: serde_json::to_value(options).ok(),
                 };
-                if let Err(error) = client.register_capability(vec![registration]).await {
-                    tracing::warn!(%error, "could not register the file watchers");
+                match client.register_capability(vec![registration]).await {
+                    // From now on a request with no watched event since the
+                    // last one lets the semantic runtime keep its file list.
+                    Ok(()) => al_semantic::bridge::watch_disk_changes(),
+                    Err(error) => tracing::warn!(%error, "could not register the file watchers"),
                 }
             });
         }
@@ -1426,8 +1430,48 @@ impl LanguageServer for AlLsp {
     /// project's `app.json` or debug configuration reads those files into the
     /// loaded project again.
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        // A file under a probing path or an analyzer folder may have changed.
-        self.trust_cache.clear();
+        // The semantic runtime lists the project folder again on its next
+        // request.
+        al_semantic::bridge::note_disk_change();
+        // An editor save of an ordinary `.al` file does not touch the trust
+        // inputs, so it keeps the probing stamp and the resolved analyzers.
+        {
+            // The project, or without one the editor's workspace folder.
+            let project_root = self
+                .workspace
+                .project
+                .read()
+                .await
+                .as_ref()
+                .map(|project| project.root.clone());
+            let root = match project_root {
+                Some(root) => Some(root),
+                None => self
+                    .root_uri
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|uri| uri.to_file_path().ok()),
+            };
+            let probing = self
+                .workspace
+                .config
+                .read()
+                .await
+                .assembly_probing_paths
+                .clone();
+            if params.changes.iter().any(|event| {
+                event.uri.to_file_path().map_or(true, |path| {
+                    crate::server::trust_cache::event_changes_trust(
+                        root.as_deref(),
+                        &probing,
+                        &path,
+                    )
+                })
+            }) {
+                self.trust_cache.clear();
+            }
+        }
         match self.await_ready().await {
             Ok(generation) => drop(generation),
             Err(_) => return,

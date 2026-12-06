@@ -234,6 +234,38 @@ impl TrustCache {
     }
 }
 
+/// Whether a watched file event at `path` can change what the cache holds.
+/// The trust inputs read `app.json` and the debug configuration files. An
+/// `.al` file counts only under a probing path: the configured ones and the
+/// ones the project's settings files add, which the probing stamp walks.
+pub(crate) fn event_changes_trust(
+    project_root: Option<&Path>,
+    configured_probing: &[PathBuf],
+    path: &Path,
+) -> bool {
+    let is_al = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("al"));
+    if !is_al {
+        return true;
+    }
+    let Some(root) = project_root else {
+        return true;
+    };
+    configured_probing
+        .iter()
+        .cloned()
+        .chain(al_project::trust::repository_probing_paths(root))
+        .map(|probing| {
+            if probing.is_absolute() {
+                probing
+            } else {
+                root.join(probing)
+            }
+        })
+        .any(|probing| path.starts_with(probing))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
