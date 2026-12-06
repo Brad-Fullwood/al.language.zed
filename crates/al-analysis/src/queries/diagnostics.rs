@@ -778,7 +778,7 @@ fn cached_pass(
 fn native_transaction_diagnostics(
     workspace: &Workspace,
     config: &AlConfig,
-    project_root: Option<&std::path::Path>,
+    places: &FindingPlaces<'_>,
 ) -> Vec<(std::path::PathBuf, SyntaxDiagnostic)> {
     let mut diagnostics = Vec::new();
     let transaction_rules_enabled = [
@@ -813,7 +813,7 @@ fn native_transaction_diagnostics(
             )) => {}
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     analysis_failed(format!(
                         "Resolved transaction analysis could not be completed: {error}"
                     )),
@@ -843,7 +843,8 @@ pub fn transaction_diagnostics_for_uri(
     }
     // `transaction_lints` keeps its result in `Workspace::cached_project_pass`,
     // so only the conversion to diagnostics runs per request.
-    native_transaction_diagnostics(workspace, config, project_root)
+    let places = FindingPlaces::new(workspace, project_root);
+    native_transaction_diagnostics(workspace, config, &places)
         .into_iter()
         .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
         .collect()
@@ -866,6 +867,7 @@ fn native_workspace_diagnostics_impl(
     }
 
     let mut diagnostics = Vec::new();
+    let places = FindingPlaces::new(workspace, project_root);
     let semantic_findings = super::native_check::native_semantic_checks(workspace, project_root);
     if al_project::cancel::cancelled() {
         return Vec::new();
@@ -874,10 +876,10 @@ fn native_workspace_diagnostics_impl(
         .into_iter()
         .filter(|finding| config.is_lint_rule_enabled(finding.code))
         .map(|finding| {
-            let path = finding.file.as_deref().map_or_else(
-                || diagnostic_anchor_path(workspace, project_root),
-                std::path::PathBuf::from,
-            );
+            let path = finding
+                .file
+                .as_deref()
+                .map_or_else(|| places.anchor(), std::path::PathBuf::from);
             (path, finding)
         })
         .filter(|(path, _)| only.is_none_or(|only| path == only))
@@ -885,7 +887,7 @@ fn native_workspace_diagnostics_impl(
     let entries = indexed_entries(workspace, findings.iter().map(|(path, _)| path));
     let tables = line_tables(&entries);
     for (path, finding) in findings {
-        let location = native_finding_range(workspace, &path, &finding, tables.get(&path));
+        let location = native_finding_range(&places, &path, &finding, tables.get(&path));
         let severity = SyntaxDiagnosticSeverity::from(finding.severity);
         let (range, severity, message) = match location {
             Ok(range) => (range, severity, finding.message),
@@ -914,11 +916,7 @@ fn native_workspace_diagnostics_impl(
     diagnostics.extend(native_binding_diagnostics(workspace, config, only));
 
     if transaction {
-        diagnostics.extend(native_transaction_diagnostics(
-            workspace,
-            config,
-            project_root,
-        ));
+        diagnostics.extend(native_transaction_diagnostics(workspace, config, &places));
     }
 
     if config.is_lint_rule_enabled(super::obsolete_usage::OBSOLETE_USAGE) {
@@ -939,7 +937,7 @@ fn native_workspace_diagnostics_impl(
             }
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     analysis_failed(format!("Obsolete-usage analysis incomplete: {error}")),
                 ));
             }
@@ -1047,7 +1045,7 @@ fn native_workspace_diagnostics_impl(
             }
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     SyntaxDiagnostic {
                         message: format!("Architecture analysis incomplete: {error}"),
                         range: crate::queries::Range::default(),
@@ -1070,6 +1068,46 @@ fn native_workspace_diagnostics_impl(
     diagnostics
 }
 
+/// The places of one pass's findings, each worked out once per pass: the
+/// anchor path of the findings that name no file, and the range of each
+/// configuration file a finding names.
+struct FindingPlaces<'w> {
+    workspace: &'w Workspace,
+    project_root: Option<&'w std::path::Path>,
+    /// The project's `app.json`, or without a project root the first indexed
+    /// file, which needs a walk over the file index.
+    anchor: std::cell::OnceCell<std::path::PathBuf>,
+    /// The first line range of each configuration file, read from disk.
+    configuration: std::cell::RefCell<
+        std::collections::HashMap<std::path::PathBuf, Result<crate::queries::Range, String>>,
+    >,
+}
+
+impl<'w> FindingPlaces<'w> {
+    fn new(workspace: &'w Workspace, project_root: Option<&'w std::path::Path>) -> Self {
+        Self {
+            workspace,
+            project_root,
+            anchor: std::cell::OnceCell::new(),
+            configuration: std::cell::RefCell::default(),
+        }
+    }
+
+    fn anchor(&self) -> std::path::PathBuf {
+        self.anchor
+            .get_or_init(|| diagnostic_anchor_path(self.workspace, self.project_root))
+            .clone()
+    }
+
+    fn configuration_range(&self, path: &std::path::Path) -> Result<crate::queries::Range, String> {
+        self.configuration
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| configuration_range(path))
+            .clone()
+    }
+}
+
 fn diagnostic_anchor_path(
     workspace: &Workspace,
     project_root: Option<&std::path::Path>,
@@ -1077,6 +1115,8 @@ fn diagnostic_anchor_path(
     if let Some(root) = project_root {
         return root.join("app.json");
     }
+    #[cfg(test)]
+    tests::count_anchor_walk();
     workspace
         .file_index
         .files
@@ -1151,11 +1191,12 @@ fn indexed_line<'a>(lines: &al_syntax::SourceLines<'a>, row: usize) -> Option<&'
 /// `lines` is the line table of the file's indexed parse, `None` when the
 /// file is not in the parse cache.
 fn native_finding_range(
-    workspace: &Workspace,
+    places: &FindingPlaces<'_>,
     path: &std::path::Path,
     finding: &super::native_check::NativeFinding,
     lines: Option<&al_syntax::SourceLines<'_>>,
 ) -> Result<crate::queries::Range, String> {
+    let workspace = places.workspace;
     if let Some(lines) = lines {
         let info = workspace
             .file_index
@@ -1182,6 +1223,13 @@ fn native_finding_range(
     {
         return Err("AL source is missing from the coherent parse cache".to_string());
     }
+    places.configuration_range(path)
+}
+
+/// The range of the first line of a configuration file.
+fn configuration_range(path: &std::path::Path) -> Result<crate::queries::Range, String> {
+    #[cfg(test)]
+    tests::count_configuration_read();
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("configuration source cannot be inspected: {error}"))?;
     if !metadata.is_file() {
@@ -2509,6 +2557,62 @@ pub(super) mod tests {
 
     fn line_tables_built() -> usize {
         LINE_TABLES.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        static ANCHOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static CONFIGURATION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Note one walk of the file index for the anchor path on this thread.
+    pub(super) fn count_anchor_walk() {
+        ANCHOR_WALKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Note one read of a configuration file for a finding range on this
+    /// thread.
+    pub(super) fn count_configuration_read() {
+        CONFIGURATION_READS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The anchor path walked every indexed file and a configuration file was
+    /// read from disk once per finding. One pass now does each once.
+    #[test]
+    fn a_pass_walks_for_the_anchor_and_reads_each_configuration_file_once() {
+        let ws = Workspace::new();
+        for i in 0..200 {
+            ws.file_index.add_file(
+                std::path::PathBuf::from(format!("/proj/F{i:03}.al")),
+                format!("codeunit {} F{i:03} {{ }}", 50000 + i),
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app.json");
+        std::fs::write(&app, "{ \"id\": 1 }\n}").unwrap();
+        let places = FindingPlaces::new(&ws, None);
+        let walks = ANCHOR_WALKS.with(std::cell::Cell::get);
+        let reads = CONFIGURATION_READS.with(std::cell::Cell::get);
+        let anchors: Vec<_> = (0..4).map(|_| places.anchor()).collect();
+        let ranges: Vec<_> = (0..4).map(|_| places.configuration_range(&app)).collect();
+        assert_eq!(ANCHOR_WALKS.with(std::cell::Cell::get) - walks, 1);
+        assert_eq!(CONFIGURATION_READS.with(std::cell::Cell::get) - reads, 1);
+        assert!(anchors
+            .iter()
+            .all(|anchor| anchor == std::path::Path::new("/proj/F000.al")));
+        let first_line = crate::queries::Range {
+            start: crate::queries::Position {
+                line: 0,
+                character: 0,
+            },
+            end: crate::queries::Position {
+                line: 0,
+                character: 11,
+            },
+        };
+        assert!(
+            ranges.iter().all(|range| range == &Ok(first_line)),
+            "{ranges:?}"
+        );
     }
 
     thread_local! {
