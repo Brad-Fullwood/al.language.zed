@@ -186,10 +186,13 @@ fn effective_timeout(
 /// Set the request deadline of a command with its own default, such as a
 /// build or a test run. `--timeout-ms` still wins over that default.
 pub fn set_command_timeout(client: &mut DaemonClient, default: std::time::Duration) {
-    client.set_request_timeout(effective_timeout(
-        REQUEST_TIMEOUT_OVERRIDE.get().copied(),
-        default,
-    ));
+    client.set_request_timeout(command_timeout(default));
+}
+
+/// How long the client waits for a command whose default is `default`:
+/// `--timeout-ms` when given, else `default`.
+pub fn command_timeout(default: std::time::Duration) -> std::time::Duration {
+    effective_timeout(REQUEST_TIMEOUT_OVERRIDE.get().copied(), default)
 }
 
 pub fn connect(project_dir: Option<&str>) -> Result<DaemonClient, String> {

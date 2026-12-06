@@ -56,6 +56,29 @@ pub struct NativeDebugSession {
     queued: HashMap<String, QueuedBreakpoints>,
     /// Turns BC's lines in Break locations and stack frames back into file lines.
     line_shift: LineShiftResolver,
+    /// The message of an `OnFatalDebuggerException` callback, cut to
+    /// [`FATAL_MESSAGE_CHARS`] with control characters replaced. Every later
+    /// command returns it as an error.
+    fatal: Option<String>,
+    /// Queued breakpoints BC refused when the session bound, as text for the
+    /// next `state` answer.
+    bind_warnings: Vec<String>,
+}
+
+/// The most characters of a server message kept for the CLI and MCP caller.
+const FATAL_MESSAGE_CHARS: usize = 500;
+
+/// `text` with control characters replaced by spaces, cut to `max` characters.
+fn bounded_text(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect();
+    if text.chars().count() > max {
+        out.push_str("...");
+    }
+    out
 }
 
 /// What `set_breakpoints` was called with while no client session was bound.
@@ -117,6 +140,8 @@ impl NativeDebugSession {
             configure_error: None,
             queued: HashMap::new(),
             line_shift,
+            fatal: None,
+            bind_warnings: Vec::new(),
         })
     }
 
@@ -299,6 +324,14 @@ impl NativeDebugSession {
         let pushed = self.session.try_drain_push_events().await;
         let mut next_seq = self.history.back().map(|h| h.seq + 1).unwrap_or(1);
         for event in pending.into_iter().chain(pushed) {
+            if let crate::dap::bc_debug::BcEvent::FatalError { message } = &event {
+                warn!(
+                    length = message.len(),
+                    "native_debug: Business Central reported a fatal debugger error"
+                );
+                self.fatal = Some(bounded_text(message, FATAL_MESSAGE_CHARS));
+                continue;
+            }
             if let crate::dap::bc_debug::BcEvent::Break {
                 reason,
                 location,
@@ -365,7 +398,11 @@ impl NativeDebugSession {
         // BC binds the session when OnAttachedToConnection arrives. Send
         // configurationDone once after that callback, as Microsoft's adapter
         // does after its `initialized` event. A rejection is final.
-        if !self.configured && self.configure_error.is_none() && self.session.is_attached().await {
+        if !self.configured
+            && self.configure_error.is_none()
+            && self.fatal.is_none()
+            && self.session.is_attached().await
+        {
             for (file, queued) in std::mem::take(&mut self.queued) {
                 let lines: Vec<(u32, Option<&str>)> = queued
                     .lines
@@ -386,6 +423,15 @@ impl NativeDebugSession {
                         info!(file = %info.file, line = info.line, id = info.id, "queued breakpoint armed");
                     } else {
                         warn!(file = %info.file, line = info.line, "queued breakpoint not armed");
+                        self.bind_warnings.push(format!(
+                            "The breakpoint at {}:{} was not armed when the session bound: {}",
+                            info.file,
+                            info.line,
+                            bounded_text(
+                                info.message.as_deref().unwrap_or("no reason given"),
+                                FATAL_MESSAGE_CHARS
+                            )
+                        ));
                     }
                 }
             }
@@ -401,12 +447,23 @@ impl NativeDebugSession {
             }
         }
 
+        if let Some(message) = &self.fatal {
+            return Err(crate::dap::DapError::ServerError(format!(
+                "Business Central reported a fatal debugger error, so the session no longer runs: {message}. Run `debug stop`, then start again"
+            )));
+        }
         if let Some(message) = &self.configure_error {
             return Err(crate::dap::DapError::ConfigurationFailed {
                 message: message.clone(),
             });
         }
         Ok(())
+    }
+
+    /// The queued breakpoints BC refused when the session bound, each
+    /// returned once.
+    pub fn take_bind_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.bind_warnings)
     }
 
     /// Handle BC callbacks that arrived since the last call, which arms the
@@ -419,7 +476,7 @@ impl NativeDebugSession {
         if let Err(error) = self.drain_events().await {
             tracing::debug!(error = %error.log_text(), "debug session bind failed");
         }
-        self.configured || self.configure_error.is_some()
+        self.configured || self.configure_error.is_some() || self.fatal.is_some()
     }
 
     pub async fn state(&mut self) -> Result<DebugState> {
@@ -627,6 +684,8 @@ impl NativeDebugSession {
             configure_error: None,
             queued: HashMap::new(),
             line_shift: Box::new(|_, _| 0),
+            fatal: None,
+            bind_warnings: Vec::new(),
         }
     }
 
@@ -663,6 +722,16 @@ impl NativeDebugSession {
     /// tokio runtime.
     pub fn test_silent_with_config(config: BcDebugConfig) -> Self {
         Self::from_parts(BcDebugSession::test_silent("test-connection"), config)
+    }
+
+    /// Test-only: a session with `config` that is attached, whose hub never
+    /// answers configurationDone and answers every other call. Returns the
+    /// targets the hub received. Needs a tokio runtime.
+    pub fn test_bind_stalled_with_config(
+        config: BcDebugConfig,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (session, targets) = BcDebugSession::test_bind_stalled("test-connection");
+        (Self::from_parts(session, config), targets)
     }
 }
 
@@ -1631,6 +1700,45 @@ mod native_session_tests {
             .filter(|frame| frame["target"] == "DebugAdapterConfigurationDone")
             .count();
         assert_eq!(attempts, 1, "one call, no retry");
+    }
+
+    /// A fatal debugger callback that does not close the hub is returned by
+    /// the next command, bounded and without control characters, and the
+    /// session no longer reports running.
+    #[tokio::test]
+    async fn a_fatal_debugger_error_is_returned_by_the_next_command() {
+        let (mut nds, fake) = session("c1");
+        let long = format!("first\u{1b}[31m line\nsecond {}", "x".repeat(2000));
+        fake.push_callback("OnFatalDebuggerException", json!([long]));
+        fake.reply_ok("GetVariables", json!([]));
+        let error = nds.state().await.expect_err("the fatal error is reported");
+        let text = error.to_string();
+        assert!(text.contains("fatal debugger error"), "{text}");
+        assert!(text.contains("first"), "{text}");
+        assert!(!text.chars().any(|c| c.is_control()), "{text:?}");
+        assert!(text.len() < 1000, "{} characters", text.len());
+        assert!(nds.state().await.is_err(), "it stays reported");
+        assert!(nds.bind_pending().await, "the bind pump stops");
+    }
+
+    /// A queued breakpoint BC refuses at the bind keeps its reason for the
+    /// next `state` answer, once.
+    #[tokio::test]
+    async fn a_queued_breakpoint_refused_at_the_bind_keeps_its_reason() {
+        let (mut nds, fake) = session("c1");
+        nds.set_breakpoints("src/Foo.al", &[(10, None)], 5, 50100, 0)
+            .await
+            .unwrap();
+        fake.reply_err("AddBreakpoint", "no code on line 10");
+        fake.reply_ok("DebugAdapterConfigurationDone", json!(null));
+        fake.reply_ok("GetVariables", json!([]));
+        fake.push_callback("HubConnected", json!(null));
+        nds.state().await.unwrap();
+        let warnings = nds.take_bind_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("src/Foo.al:10"), "{warnings:?}");
+        assert!(warnings[0].contains("no code on line 10"), "{warnings:?}");
+        assert!(nds.take_bind_warnings().is_empty());
     }
 
     #[tokio::test]

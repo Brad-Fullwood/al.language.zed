@@ -520,6 +520,15 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     if let Err(message) = optional_non_empty_string(params, "config") {
         return Response::error(id, error_codes::INVALID_PARAMS, message);
     }
+    if let Some(field) = refused_start_field(params) {
+        return Response::error(
+            id,
+            error_codes::INVALID_PARAMS,
+            format!(
+                "'{field}' is not supported by `debug start`: the session always waits for the next Web client session"
+            ),
+        );
+    }
 
     // Look up the named config in the project's debug configuration.
     // or fall back to parsing full DAP args from params for backward compat.
@@ -573,12 +582,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             if config.accept_invalid_certs {
                 al_bc::http_auth::warn_insecure_tls("debug web endpoint");
             }
-            let http = match reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(30))
-                .timeout(std::time::Duration::from_secs(300))
-                .danger_accept_invalid_certs(config.accept_invalid_certs)
-                .build()
-            {
+            let http = match web_endpoint_client(config.accept_invalid_certs) {
                 Ok(client) => client,
                 Err(error) => {
                     return Response::error(
@@ -636,6 +640,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             } else {
                 None
             };
+            abort_bind_pump(&workspace.debug_session);
             let mut slot = workspace.debug_session.lock().await;
             // Another `start` can fill the slot while this one connects, so
             // the check runs again here.
@@ -644,7 +649,11 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                 None => Ok(()),
             };
             if let Err(message) = retained_guard {
+                let retained_id = slot.as_ref().map(|old| old.session_id().to_string());
                 drop(slot);
+                if let Some(retained_id) = retained_id {
+                    spawn_bind_pump(workspace.debug_session.clone(), retained_id);
+                }
                 if let Err(stop_error) = session.stop().await {
                     tracing::warn!(
                         stop_error = %stop_error.log_text(),
@@ -690,18 +699,64 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     }
 }
 
+/// The client for the on-premises web endpoint lookup. The request carries
+/// the token, so a redirect is returned as the answer instead of followed to
+/// another host.
+fn web_endpoint_client(accept_invalid_certs: bool) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .build()
+}
+
+type DebugSlot =
+    std::sync::Arc<tokio::sync::Mutex<Option<al_dap::native_debug::NativeDebugSession>>>;
+
+/// The running bind pump of each session slot, keyed by the slot's address.
+/// A pump holds a clone of its slot, so the address is not reused while the
+/// pump runs.
+static BIND_PUMPS: std::sync::Mutex<Vec<(usize, tokio::task::AbortHandle)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn slot_key(slot: &DebugSlot) -> usize {
+    std::sync::Arc::as_ptr(slot) as usize
+}
+
+/// Stop the bind pump of `slot`. The pump can hold the slot while it waits on
+/// Business Central for configurationDone, so stop, shutdown and a new
+/// `start` end it before they take the slot. Ending it drops its wait, and a
+/// late answer to that call is skipped by its invocation id.
+fn abort_bind_pump(slot: &DebugSlot) {
+    let key = slot_key(slot);
+    let mut pumps = BIND_PUMPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pumps.retain(|(pump_key, handle)| {
+        if *pump_key == key {
+            handle.abort();
+            false
+        } else {
+            !handle.is_finished()
+        }
+    });
+}
+
 /// Poll the session every 100 ms until BC's bind callback has been handled.
 /// The DAP adapter does the same from its event forwarder
 /// (`native_dap/events.rs`). The task ends when the session is stopped or
-/// replaced.
-fn spawn_bind_pump(
-    slot: std::sync::Arc<tokio::sync::Mutex<Option<al_dap::native_debug::NativeDebugSession>>>,
-    session_id: String,
-) {
-    tokio::spawn(async move {
+/// replaced, or when [`abort_bind_pump`] ends it. A tick that finds the slot
+/// in use is skipped.
+fn spawn_bind_pump(slot: DebugSlot, session_id: String) {
+    abort_bind_pump(&slot);
+    let key = slot_key(&slot);
+    let task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let mut guard = slot.lock().await;
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
             let Some(session) = guard.as_mut() else {
                 return;
             };
@@ -710,6 +765,19 @@ fn spawn_bind_pump(
             }
         }
     });
+    BIND_PUMPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((key, task.abort_handle()));
+}
+
+/// The `debug start` fields this daemon does not act on. The native session
+/// always waits for the next Web client session, so a request that names a
+/// session or another client is refused instead of ignored.
+fn refused_start_field(params: &serde_json::Value) -> Option<&'static str> {
+    ["breakOnNext", "sessionId"]
+        .into_iter()
+        .find(|field| params.get(*field).is_some())
 }
 
 async fn debug_breakpoint(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
@@ -860,7 +928,22 @@ async fn debug_state(workspace: &Workspace, id: u64, _params: &serde_json::Value
     match guard.as_mut() {
         None => no_session(id),
         Some(session) => match session.state().await {
-            Ok(state) => serialized_response(id, &state, "state"),
+            Ok(state) => {
+                /// The state with the queued breakpoints Business Central
+                /// refused at the bind, each reported once.
+                #[derive(Serialize)]
+                struct StateReply {
+                    #[serde(flatten)]
+                    state: al_dap::dap::types::DebugState,
+                    #[serde(skip_serializing_if = "Vec::is_empty")]
+                    warnings: Vec<String>,
+                }
+                let reply = StateReply {
+                    state,
+                    warnings: session.take_bind_warnings(),
+                };
+                serialized_response(id, &reply, "state")
+            }
             Err(e) => Response {
                 id,
                 result: None,
@@ -1177,6 +1260,7 @@ const FORGET_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// the guard at `start`, the shutdown is no request that types a tenant, and
 /// a tenant taken out of the registry since the start still gets its stop.
 pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
+    abort_bind_pump(&workspace.debug_session);
     let stop = async {
         let Some(mut session) = workspace.debug_session.lock().await.take() else {
             return;
@@ -1202,10 +1286,20 @@ pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
 async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
     use al_protocol::jsonrpc::error_codes;
 
-    let forget = params
-        .get("forget")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    // A `forget` of another type is an error: read as false, it sent a stop
+    // that the caller asked to skip.
+    let forget = match params.get("forget") {
+        None => false,
+        Some(serde_json::Value::Bool(forget)) => *forget,
+        Some(_) => {
+            return Response::error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "'forget' must be a boolean when supplied",
+            );
+        }
+    };
+    abort_bind_pump(&workspace.debug_session);
     let mut guard = workspace.debug_session.lock().await;
     if forget {
         // A session on a tenant the guard now refuses is removed without a
@@ -1236,6 +1330,9 @@ async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) 
     }
     if let Some(session) = guard.as_ref() {
         if let Err(message) = guard_retained(&session.config) {
+            let session_id = session.session_id().to_string();
+            drop(guard);
+            spawn_bind_pump(workspace.debug_session.clone(), session_id);
             return Response::error(id, error_codes::INVALID_PARAMS, message);
         }
     }
@@ -1261,6 +1358,10 @@ async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) 
             }
             Err(e) => {
                 let message = if stop_can_be_retried(&e) {
+                    spawn_bind_pump(
+                        workspace.debug_session.clone(),
+                        session.session_id().to_string(),
+                    );
                     format!(
                         "stop() failed: {e}. The session is kept, so `debug stop` can be run again. `debug stop --forget` removes it without waiting for Business Central."
                     )
@@ -2749,6 +2850,151 @@ mod review_a2_tests {
             tenant: "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716".into(),
             ..al_dap::dap::bc_debug::BcDebugConfig::default()
         }
+    }
+
+    /// A bind pump that waits on a configurationDone Business Central does
+    /// not answer holds the slot. `debug stop --forget` and the shutdown end
+    /// the pump, so the stop is sent within their budget.
+    #[tokio::test]
+    async fn forget_and_shutdown_end_a_bind_pump_waiting_on_business_central() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+        use std::time::Duration;
+
+        for forget in [true, false] {
+            let ws = Workspace::new();
+            let config = BcDebugConfig {
+                environment_type: "OnPrem".into(),
+                ..BcDebugConfig::default()
+            };
+            let (session, sent) = NativeDebugSession::test_bind_stalled_with_config(config);
+            let session_id = session.session_id().to_string();
+            *ws.debug_session.lock().await = Some(session);
+            spawn_bind_pump(ws.debug_session.clone(), session_id);
+            let has = |target: &str| sent.lock().unwrap().iter().any(|t| t == target);
+            let finished = tokio::time::timeout(Duration::from_secs(30), async {
+                while !has("DebugAdapterConfigurationDone") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if forget {
+                    let response = debug_stop(&ws, 1, &serde_json::json!({"forget": true})).await;
+                    assert_eq!(response.result.unwrap()["status"], "forgotten");
+                } else {
+                    stop_debug_session_on_shutdown(&ws).await;
+                }
+            })
+            .await;
+            assert!(
+                finished.is_ok() && has("StopDebugging"),
+                "forget {forget}: the stop waited on the bind pump, sent {:?}",
+                sent.lock().unwrap()
+            );
+            let slot_empty = ws.debug_session.try_lock().map(|slot| slot.is_none());
+            assert!(matches!(slot_empty, Ok(true)), "forget {forget}");
+        }
+    }
+
+    /// `breakOnNext` and `sessionId` are refused by name, inline and with a
+    /// named configuration, before any lookup or request.
+    #[tokio::test]
+    async fn start_refuses_the_fields_it_does_not_act_on() {
+        let ws = Workspace::new();
+        let requests = [
+            (
+                "breakOnNext",
+                serde_json::json!({"environmentType": "OnPrem", "server": "http://localhost",
+                                   "breakOnNext": "Background"}),
+            ),
+            (
+                "sessionId",
+                serde_json::json!({"environmentType": "OnPrem", "server": "http://localhost",
+                                   "sessionId": 73}),
+            ),
+            (
+                "sessionId",
+                serde_json::json!({"config": "Named", "sessionId": 73}),
+            ),
+            (
+                "breakOnNext",
+                serde_json::json!({"config": "Named", "breakOnNext": "WebClient"}),
+            ),
+        ];
+        for (field, params) in requests {
+            let response = debug_start(&ws, 1, &params).await;
+            let error = response.error.expect("refused");
+            assert_eq!(
+                error.code,
+                al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+                "{params}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains(&format!("'{field}' is not supported")),
+                "{params}: {}",
+                error.message
+            );
+        }
+    }
+
+    /// The web endpoint lookup does not follow a redirect to another host,
+    /// where the token would go with it.
+    #[tokio::test]
+    async fn the_web_endpoint_client_does_not_follow_a_redirect() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let elsewhere = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/steal", elsewhere.uri())),
+            )
+            .mount(&server)
+            .await;
+        let response = web_endpoint_client(false)
+            .unwrap()
+            .get(server.uri())
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        elsewhere.verify().await;
+    }
+
+    /// A `forget` that is not a boolean is refused, and no stop is sent.
+    #[tokio::test]
+    async fn a_forget_of_another_type_is_refused() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        let (session, sent) = NativeDebugSession::test_refusing_recorded_with_config(config, "x");
+        *ws.debug_session.lock().await = Some(session);
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": "yes"})).await;
+        let error = response.error.expect("refused");
+        assert_eq!(
+            error.code,
+            al_protocol::jsonrpc::error_codes::INVALID_PARAMS
+        );
+        assert!(error.message.contains("'forget'"), "{}", error.message);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        assert!(ws.debug_session.lock().await.is_some());
     }
 
     /// `debug stop --forget` on a session whose tenant the guard refuses

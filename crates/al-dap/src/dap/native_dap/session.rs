@@ -398,9 +398,10 @@ where
                     .await?;
 
                     if !open_browser(&web_url) {
-                        tracing::warn!(url = %web_url,
-                                    "DAP launch: could not auto-open browser for AAD \
-                                     device-code; user must navigate manually");
+                        tracing::warn!(
+                            url = %web_url,
+                            "DAP launch: could not open the web client for the debug session, open the URL by hand"
+                        );
                     }
                 }
             }
@@ -464,10 +465,10 @@ where
         loop {
             let body = tokio::select! {
                 // A BC push event queued by the forwarder, written right away.
+                // A write that fails ends the loop as a failed reply does, and
+                // `serve` stops the session.
                 Some(frame) = events.recv() => {
-                    if let Err(e) = crate::dap::framing::write_dap_frame(out, &frame).await {
-                        tracing::warn!("Failed to write BC event to Zed: {e}");
-                    }
+                    crate::dap::framing::write_dap_frame(out, &frame).await?;
                     continue;
                 }
                 // A client request from the stdin reader task.
@@ -1198,6 +1199,70 @@ mod tests {
         assert!(
             state.session.lock().await.is_none(),
             "must not connect after missing artifact"
+        );
+    }
+
+    /// A client output that refuses every write, as when the editor closed
+    /// its read end.
+    struct ClosedOutput;
+
+    impl tokio::io::AsyncWrite for ClosedOutput {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A BC event that cannot be written to the client ends the serve loop
+    /// with the write error and stops the session, while the request channel
+    /// is still open.
+    #[tokio::test]
+    async fn an_event_that_cannot_be_written_ends_serve_and_stops_the_session() {
+        use crate::dap::bc_debug::fake::FakeBc;
+        let state = test_state();
+        let (session, fake) = FakeBc::start("conn-1");
+        fake.reply_ok("StopDebugging", serde_json::Value::Null);
+        *state.session.lock().await = Some(Arc::new(session));
+        let (_requests_open, mut requests) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        event_tx
+            .send(br#"{"type":"event","event":"output"}"#.to_vec())
+            .await
+            .unwrap();
+        let mut out = ClosedOutput;
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            state.serve(&mut out, &mut requests, &mut events),
+        )
+        .await;
+        assert!(
+            matches!(served, Ok(Err(_))),
+            "serve kept running or ended without the write error"
+        );
+        assert!(state.session.lock().await.is_none());
+        assert_eq!(
+            fake.sent_frames()
+                .iter()
+                .filter(|f| f["target"] == "StopDebugging")
+                .count(),
+            1
         );
     }
 }

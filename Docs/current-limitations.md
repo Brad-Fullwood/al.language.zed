@@ -112,6 +112,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   ends with a count of the steps passed, skipped and failed, and a skipped step
   is no evidence that the step works. A complete caller-supplied project
   contract remains available for app-specific validation.
+- `debug start` from the CLI and the `al_debug` MCP tool runs in launch style and waits for the
+  next Web client session. It has no attach, so a request with `breakOnNext` or `sessionId` is
+  refused. A named launch configuration that holds either field is accepted, and the field is not
+  used.
 - Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
   measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
   107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,
@@ -141,6 +145,17 @@ live in [ROADMAP.md](../ROADMAP.md).
   Undeclared loose files under `res/` are not package resources (`alc` 17 omitted
   the measured `.res` input). Unmeasured resource shapes use
   `pack-native --validate` or official `alc`.
+- Snapshot sessions: commands on one debugging context take turns through a lock
+  file `.<context>.lock` in the session store, which stays after the command.
+  On Windows the output folder of `snapshot finish` is checked and written by
+  path. On Linux and macOS it is opened from the project root without following
+  a link and written relative to that open folder, so a folder renamed or
+  replaced on its path during the finish does not redirect the zip. Windows
+  does not have that protection.
+- `snapshot status` and `snapshot finish --context <id>` for a context the store
+  does not hold use the project's debug configuration and send no affinity
+  cookie. Whether a cloud gateway then routes the request to the server node
+  that holds the session was not tested against Business Central.
 
 ## Translation and generated assets
 

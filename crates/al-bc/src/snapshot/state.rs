@@ -19,6 +19,17 @@ use crate::bc_client::is_guid;
 /// Environment variable that moves the store, for tests and portable setups.
 pub const SESSION_DIR_ENV: &str = "AL_SNAPSHOT_SESSION_DIR";
 
+/// `lastStatus` of a record written before the attach request is sent. The
+/// attach answer replaces it.
+pub const ATTACHING_STATUS: &str = "Attaching";
+
+/// The lock of one context, held while a command reads, merges and saves its
+/// record. Dropping it releases the lock.
+#[derive(Debug)]
+pub struct ContextLock {
+    _file: std::fs::File,
+}
+
 /// One snappoint as it was sent to the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +163,52 @@ impl SessionStore {
             .join(format!("{}.json", context.to_ascii_lowercase())))
     }
 
+    /// Take the lock of `context`, waiting at most `wait` for a holder in
+    /// this or another process to release it. A timeout is an error of kind
+    /// `WouldBlock`.
+    ///
+    /// The lock is `File::try_lock` on `<store dir>/.<context>.lock`, a lock
+    /// of the open file, so two threads of one process exclude each other
+    /// as two processes do. The lock file stays after the release: removing
+    /// it would let a waiter that opened the old file and a new caller hold
+    /// two different locks.
+    pub async fn lock_context(
+        &self,
+        context: &str,
+        wait: std::time::Duration,
+    ) -> std::io::Result<ContextLock> {
+        let path = self.path_for(context)?.with_extension("lock");
+        let path = path.with_file_name(format!(
+            ".{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("lock")
+        ));
+        create_private_dir(&self.dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path)?;
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(ContextLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!("another command holds the lock of context {context}"),
+                    ))
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
     /// Where `finish` keeps a zip it could not save: `<store dir>/<context>.zip`.
     pub fn recovery_path(&self, context: &str) -> std::io::Result<PathBuf> {
         Ok(self.path_for(context)?.with_extension("zip"))
@@ -257,6 +314,91 @@ mod tests {
 
     const CTX_A: &str = "ed75bfc5-a198-4fe6-ad81-54b95d34965a";
     const CTX_B: &str = "00389080-795c-4c2e-9d6e-6f1b0f6a2b11";
+
+    #[tokio::test]
+    async fn a_context_lock_excludes_a_second_holder_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(dir.path().join("sessions"));
+        let wait = std::time::Duration::from_millis(100);
+        let held = store.lock_context(CTX_A, wait).await.unwrap();
+        let error = store.lock_context(CTX_A, wait).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        // Another context is not locked.
+        store.lock_context(CTX_B, wait).await.unwrap();
+        drop(held);
+        store.lock_context(CTX_A, wait).await.unwrap();
+    }
+
+    /// Environment variable that makes `hold_lock_child` hold a lock:
+    /// `<store dir>|<context>|<folder for the signal files>`.
+    const HOLD_LOCK_ENV: &str = "AL_TEST_HOLD_SNAPSHOT_LOCK";
+
+    /// Run by `a_context_lock_excludes_another_process` in a second process.
+    /// Without the variable it does nothing.
+    #[tokio::test]
+    async fn hold_lock_child() {
+        let Ok(spec) = std::env::var(HOLD_LOCK_ENV) else {
+            return;
+        };
+        let parts: Vec<&str> = spec.split('|').collect();
+        let store = SessionStore::at(parts[0]);
+        let signals = Path::new(parts[2]);
+        let _held = store
+            .lock_context(parts[1], std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        std::fs::write(signals.join("held"), b"").unwrap();
+        for _ in 0..1200 {
+            if signals.join("release").exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_context_lock_excludes_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sessions");
+        let signals = dir.path().join("signals");
+        std::fs::create_dir_all(&signals).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot::state::tests::hold_lock_child",
+                "--test-threads=1",
+            ])
+            .env(
+                HOLD_LOCK_ENV,
+                format!("{}|{CTX_A}|{}", store_dir.display(), signals.display()),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..1200 {
+            if signals.join("held").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            signals.join("held").exists(),
+            "the second process took no lock"
+        );
+        let store = SessionStore::at(&store_dir);
+        let error = store
+            .lock_context(CTX_A, std::time::Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        std::fs::write(signals.join("release"), b"").unwrap();
+        assert!(child.wait().unwrap().success());
+        store
+            .lock_context(CTX_A, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+    }
 
     fn record(context: &str, created_at: u64) -> SessionRecord {
         SessionRecord {

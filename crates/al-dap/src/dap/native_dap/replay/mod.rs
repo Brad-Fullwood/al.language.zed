@@ -107,6 +107,9 @@ pub(super) struct ReplaySession {
     next_handle: i64,
     ids: HashMap<LineKey, i64>,
     next_id: i64,
+    /// Per file, the id the client holds for each requested line, so a row
+    /// that a later `setBreakpoints` sends again keeps its id.
+    client_ids: HashMap<String, HashMap<i64, i64>>,
 }
 
 fn text_event(seq: &AtomicU64, text: &str) -> Value {
@@ -136,6 +139,7 @@ impl ReplaySession {
             next_handle: VARIABLE_BASE,
             ids: HashMap::new(),
             next_id: FIRST_BREAKPOINT_ID,
+            client_ids: HashMap::new(),
         };
         let keys: Vec<LineKey> = s.engine.snappoints().to_vec();
         for k in keys {
@@ -252,6 +256,19 @@ impl ReplaySession {
         lines: &[i64],
         resolve: Resolver<'_>,
     ) -> Value {
+        self.set_breakpoints_with_ids(path, lines, resolve, &[])
+    }
+
+    /// [`Self::set_breakpoints`] where row `i` takes the id `given[i]` the
+    /// client already holds. A line the client sent before keeps the id it
+    /// was answered with, and the lines left out are forgotten.
+    fn set_breakpoints_with_ids(
+        &mut self,
+        path: &str,
+        lines: &[i64],
+        resolve: Resolver<'_>,
+        given: &[i64],
+    ) -> Value {
         // Each line is resolved on its own: a file can declare several
         // objects, and each object counts lines in its own unit.
         let targets: Vec<Option<LineKey>> = lines
@@ -259,12 +276,19 @@ impl ReplaySession {
             .map(|l| self.target_of(path, *l, resolve))
             .collect();
         let results = self.engine.set_user_breakpoints(path, &targets);
+        let known = self.client_ids.remove(path).unwrap_or_default();
+        let mut kept = HashMap::new();
         let mut out = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            let (verified, id) = match results.get(i) {
-                Some(r) if r.verified => (true, self.id_of(r.key)),
-                _ => (false, 0),
+            let client_id = given.get(i).or_else(|| known.get(line)).copied();
+            let (verified, id) = match (results.get(i), client_id) {
+                (Some(r), Some(id)) if r.verified => (true, id),
+                (Some(r), None) if r.verified => (true, self.id_of(r.key)),
+                (_, id) => (false, id.unwrap_or(0)),
             };
+            if id != 0 {
+                kept.insert(*line, id);
+            }
             out.push(json!({
                 "id": id,
                 "verified": verified,
@@ -275,6 +299,9 @@ impl ReplaySession {
                 "endColumn": 0,
                 "message": "",
             }));
+        }
+        if !kept.is_empty() {
+            self.client_ids.insert(path.to_string(), kept);
         }
         json!({ "breakpoints": out })
     }
@@ -664,7 +691,10 @@ where
         let archive = {
             let zip = zip.clone();
             tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&zip)?;
+                let bytes = al_bc::regular_file::read_capped(
+                    &zip,
+                    al_bc::bc_client::MAX_BC_BINARY_RESPONSE_BYTES,
+                )?;
                 let archive = SnapshotArchive::from_bytes(&bytes)?;
                 Ok::<_, al_bc::snapshot::archive::ArchiveError>((
                     archive,
@@ -724,21 +754,17 @@ where
             ReplaySession::new(archive, chosen.files, dir).with_line_shifts(chosen.shifts);
         // Breakpoints sent before the launch wait in the shared pending map.
         let pending = std::mem::take(&mut *self.pending_breakpoints.lock().await);
-        let breakpoint_events =
-            queued_breakpoint_events(&mut session, pending, &self.resolve_object, &self.seq);
-        let event = session.snappoints_event(&self.seq);
+        let messages = launch_messages(
+            &mut session,
+            pending,
+            &self.resolve_object,
+            &self.seq,
+            (request_seq, command),
+            &notices,
+        );
         *self.replay.session.lock().await = Some(session);
-        write_dap(
-            out,
-            &make_response(&self.seq, request_seq, command, true, None, None),
-        )
-        .await?;
-        write_dap(out, &event).await?;
-        for breakpoint in &breakpoint_events {
-            write_dap(out, breakpoint).await?;
-        }
-        for text in &notices {
-            write_dap(out, &text_event(&self.seq, text)).await?;
+        for message in &messages {
+            write_dap(out, message).await?;
         }
         // A replay has no hub, so `initialized` follows the launch response.
         self.send_initialized(out).await?;
@@ -746,28 +772,50 @@ where
     }
 }
 
-/// Sets the breakpoints queued before the launch in the replay and returns one
-/// `breakpoint` event per row. Each row keeps the id the queued answer gave
-/// it, as `apply_pending_breakpoints` does for a live session.
-pub(super) fn queued_breakpoint_events(
+/// Sets the breakpoints queued before the launch in the replay and returns
+/// their rows. Each row keeps the id the queued answer gave it, as
+/// `apply_pending_breakpoints` does for a live session, and the session
+/// keeps that id for the row.
+pub(super) fn apply_queued_breakpoints(
+    session: &mut ReplaySession,
+    pending: PendingBreakpoints,
+    resolve: Resolver<'_>,
+) -> Vec<Value> {
+    let mut all_rows = Vec::new();
+    for (path, queued) in pending {
+        let lines: Vec<i64> = queued.iter().map(|(line, _)| *line).collect();
+        let ids: Vec<i64> = queued
+            .ids
+            .iter()
+            .map(|id| i64::try_from(*id).unwrap_or(0))
+            .collect();
+        let body = session.set_breakpoints_with_ids(&path, &lines, resolve, &ids);
+        all_rows.extend(body["breakpoints"].as_array().cloned().unwrap_or_default());
+    }
+    all_rows
+}
+
+/// The messages a replay launch writes, in write order: the launch response,
+/// the snappoints event, one `breakpoint` event per breakpoint queued before
+/// the launch, then the notices. Sequence numbers are taken in that order.
+pub(super) fn launch_messages(
     session: &mut ReplaySession,
     pending: PendingBreakpoints,
     resolve: Resolver<'_>,
     seq: &AtomicU64,
+    (request_seq, command): (i64, &str),
+    notices: &[String],
 ) -> Vec<Value> {
-    let mut events = Vec::new();
-    for (path, queued) in pending {
-        let lines: Vec<i64> = queued.iter().map(|(line, _)| *line).collect();
-        let body = session.set_breakpoints(&path, &lines, resolve);
-        let mut rows = body["breakpoints"].as_array().cloned().unwrap_or_default();
-        queued.keep_client_ids(&mut rows);
-        events.extend(rows.into_iter().map(|row| {
-            make_event(
-                seq,
-                "breakpoint",
-                Some(json!({ "reason": "changed", "breakpoint": row })),
-            )
-        }));
-    }
-    events
+    let rows = apply_queued_breakpoints(session, pending, resolve);
+    let mut messages = vec![make_response(seq, request_seq, command, true, None, None)];
+    messages.push(session.snappoints_event(seq));
+    messages.extend(rows.into_iter().map(|row| {
+        make_event(
+            seq,
+            "breakpoint",
+            Some(json!({ "reason": "changed", "breakpoint": row })),
+        )
+    }));
+    messages.extend(notices.iter().map(|text| text_event(seq, text)));
+    messages
 }

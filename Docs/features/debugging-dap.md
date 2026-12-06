@@ -56,7 +56,7 @@ MCP client ── al_debug ─────► debug_dispatch.rs
 explicit error, because **BC's debug hub has no pause-while-running API**. Requests for
 `setFunctionBreakpoints`, `setVariable`, `completions`, `restart`, and `stepBack` also receive
 command-specific failure responses. They are never silently acknowledged. Events emitted: `initialized`,
-`stopped`, `output`, `al/openUri` (browser launch), `terminated`.
+`stopped`, `output`, `al/openUri` (browser launch), `breakpoint` (reason `changed`), `terminated`.
 
 Advertised capabilities include conditional breakpoints, evaluate-for-hovers, terminate, and delayed
 stack-trace loading (`stackTrace`'s `startFrame`/`levels` are honored: the response pages the real
@@ -229,9 +229,9 @@ one continuous debugging session rather than isolated commands.
 
 | `cmd` | Relevant parameters | Result/effect |
 | --- | --- | --- |
-| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication and attach selectors. |
+| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication. The session waits for the next Web client session, so `breakOnNext` and `sessionId` are refused. |
 | `breakpoint` | `file`, `line`, `condition?`, `objectType?`, `objectId?` | Replace the breakpoints for that file and return BC verification details. Object metadata is normally resolved from the workspace index. |
-| `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. |
+| `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. `warnings` lists, once, each queued breakpoint Business Central did not arm when the session bound, with its reason. After a fatal debugger error from Business Central, this and every other command return that error until `stop`. |
 | `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. `StatementSpan` lines are Business Central's zero-based lines inside the object. `fileLine` is the one-based line in the AL file that `state` shows. |
 | `variables` | `frameId?` | Return parsed locals for a stack frame (frame 0 by default). |
 | `globals` | `frameId?` | Return parsed globals for a stack frame. |

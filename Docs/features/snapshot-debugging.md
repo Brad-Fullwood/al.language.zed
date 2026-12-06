@@ -150,7 +150,7 @@ when the package ships no source) has no real line numbers, so a breakpoint in i
 From the CLI or MCP, give the object form `<type>:<id or name>:<line>[?condition]`, for example
 `page:42:2530` or `page:"Sales Order":2530`, or a file form `<file>:<line>[?condition]`. Types are
 table, report, codeunit, xmlport, page, query, pageextension, tableextension and reportextension.
-Lines are 1-based. A name with a space, a colon, a `/`, a `\`, a `?` or an `.al` ending goes in double quotes, for example `table:"G/L Account":42`, and a quoted name is read as a name whatever it holds. It is looked up in the
+Lines are 1-based. Quote a name with double quotes when it has a space, a colon, a `/`, a `\`, a `?`, a `"` or an `.al` ending. Write each `"` inside the quotes as `""`, for example `table:"G/L Account":42` or `table:"My ""X"" Table":3`. A quoted name is read as a name whatever it holds. It is looked up in the
 workspace and its packages, and a name that matches no object or several objects is refused with the
 ids it found.
 

@@ -651,7 +651,7 @@ fn tools() -> &'static [ToolDef] {
             name: "al_debug",
             method: "debug",
             description: "Control a persistent native Business Central debug session from an AI \
-                          agent. Use cmd=start to attach using a named .zed/debug.json or \
+                          agent. Use cmd=start to start a session that waits for the next Web client session, using a named .zed/debug.json or \
                           .vscode/launch.json configuration; then breakpoint, state, stack, \
                           variables/globals/expand, eval, continue, step, history, and stop. The MCP process keeps the session alive between \
                           calls and routes commands through the same NativeDebugSession used by the \
@@ -717,16 +717,6 @@ fn tools() -> &'static [ToolDef] {
                                 {"type": "string", "enum": ["False", "True", "None", "All", "ExcludeTemporary"]}
                             ],
                             "description": "For start: configure breaking before record writes."
-                        },
-                        "breakOnNext": {
-                            "type": "string",
-                            "enum": ["WebServiceClient", "WebClient", "Background", "ClientService", "Agent"],
-                            "description": "For start: attach to the next matching BC client session type, for example WebClient."
-                        },
-                        "sessionId": {
-                            "type": "integer",
-                            "minimum": -1,
-                            "description": "For start: attach to a specific existing BC session instead of breakOnNext. -1 means no specific session."
                         },
                         "startupObjectType": {
                             "type": "string",
@@ -847,7 +837,7 @@ fn tools() -> &'static [ToolDef] {
                         "snaps": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based. A name with a space, colon, slash, backslash or question mark goes in double quotes, for example `table:\"G/L Account\":42`. In the object form the line is counted in the object's own unit, as `snapshot show` prints it. In the file form it is the file's line."
+                            "description": "For start: snappoints as `<type>:<id or name>:<line>[?condition]` or `<file>:<line>[?condition]`. Lines are 1-based. Quote a name with double quotes when it has a space, colon, slash, backslash, question mark, double quote or an `.al` ending. Write each double quote inside the quotes as `\"\"`, for example `table:\"G/L Account\":42` or `table:\"My \"\"X\"\" Table\":3`. In the object form the line is counted in the object's own unit, as `snapshot show` prints it. In the file form it is the file's line."
                         },
                         "breakOnNext": {
                             "type": "string",

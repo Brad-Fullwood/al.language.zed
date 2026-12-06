@@ -752,26 +752,47 @@ fn object_rows(infos: &[al_source::file_index::CachedObjectInfo]) -> Vec<(usize,
 }
 
 /// Opens the `AL_DAP_CAPTURE` file for appending. The file holds variable
-/// values and server messages, so on Unix it is created 0600, an existing file
-/// is set to 0600, and a link or a file that is not a regular file is refused.
+/// values and server messages, so it is created 0600 on Unix and an existing
+/// file is set to 0600. A link, a named pipe, a Windows reparse point and
+/// anything else that is not a regular file are refused, and the open does
+/// not wait on a named pipe.
 fn open_capture_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        // Without O_NONBLOCK the open of a named pipe waits for a reader.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, so the
+        // attribute check below sees it.
+        options.custom_flags(0x0020_0000);
     }
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    let reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse_point = false;
+    if reparse_point || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the capture file is not a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the capture file is not a regular file",
-            ));
-        }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
@@ -885,6 +906,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// A named pipe with no reader is refused at once instead of blocking
+    /// the adapter.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_as_the_capture_file_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("capture.log");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (done, opened) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(open_capture_log(&path).is_err());
+        });
+        let refused = opened.recv_timeout(std::time::Duration::from_secs(30));
+        if refused.is_err() {
+            // Let the blocked open finish so the test process can end.
+            let _ = std::fs::File::open(&fifo);
+        }
+        assert_eq!(refused, Ok(true), "the open waited on a named pipe");
     }
 
     /// `--dap` set every breakpoint of a file on the file's first object, so
