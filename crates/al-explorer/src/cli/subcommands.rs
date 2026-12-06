@@ -9,7 +9,7 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum TestSnapshotCommands {
-    /// Capture breakpoint-sampled state while a test runs on live BC.
+    /// Not available yet: capture state at breakpoints while a test runs on live BC. Needs the TestRunnerHub client and returns a "not implemented" error.
     Capture {
         /// Test codeunit object ID
         codeunit: i32,
@@ -38,7 +38,7 @@ pub enum TestSnapshotCommands {
         /// Path to the .snap.json file
         path: String,
     },
-    /// Re-run the captured test on live BC and compare sampled state.
+    /// Not available yet: run the captured test again on live BC and compare the state. Needs the TestRunnerHub client and returns a "not implemented" error.
     Replay {
         /// Path to the baseline .snap.json file
         path: String,
