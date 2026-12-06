@@ -175,6 +175,8 @@ jobs:
           cp "$BIN_DIR/al-lsp" "$BIN_DIR/al-explorer" "$STAGE/"
           # The MIT terms ask every copy to carry the license text.
           cp LICENSE "$STAGE/"
+          # The licence texts of the crates linked into the two programs.
+          cp THIRD-PARTY-NOTICES.txt "$STAGE/"
           BRIDGE_SRC="$(find "$BIN_DIR/build" -type d -path '*/out/bridge' | head -n1)"
           if [ -z "$BRIDGE_SRC" ] || [ ! -f "$BRIDGE_SRC/AlBridge.dll" ]; then
             echo "::error::semantic bridge (AlBridge.dll) not found under $BIN_DIR/build — al-lsp would ship without semantic analysis"
@@ -198,6 +200,9 @@ jobs:
               | while IFS= read -r file; do sha256sum "$file"; done ) \
             | sed "s|  |  $OUT.tar.gz/|" > "$OUT.binaries.sha256"
           cat "$OUT.binaries.sha256"
+          # Both programs, the bridge, LICENSE and the notices are in the archive,
+          # and its files are exactly the ones the list names.
+          bash scripts/check-release-archive.sh "$OUT.tar.gz" "$OUT.binaries.sha256"
 
       # Fail when a Linux binary needs a glibc symbol newer than the 2.31 floor.
       - name: Check glibc floor (Linux cross legs)
@@ -223,6 +228,7 @@ jobs:
           Copy-Item "$binDir/al-lsp.exe" $stage
           Copy-Item "$binDir/al-explorer.exe" $stage
           Copy-Item "LICENSE" $stage
+          Copy-Item "THIRD-PARTY-NOTICES.txt" $stage
           $bridgeSrc = Get-ChildItem -Path "$binDir/build" -Recurse -Directory -Filter bridge |
             Where-Object { Test-Path (Join-Path $_.FullName 'AlBridge.dll') } | Select-Object -First 1
           if (-not $bridgeSrc) {
@@ -243,6 +249,11 @@ jobs:
           }
           $lines | Set-Content -Encoding ascii "al-${{ matrix.artifact_name }}.binaries.sha256"
           Get-Content "al-${{ matrix.artifact_name }}.binaries.sha256"
+
+      - name: Check the packaged archive (Windows)
+        if: matrix.windows
+        shell: bash
+        run: bash scripts/check-release-archive.sh "al-${{ matrix.artifact_name }}.zip" "al-${{ matrix.artifact_name }}.binaries.sha256"
 
       - name: Upload binary artifact (Windows)
         if: matrix.windows

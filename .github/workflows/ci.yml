@@ -256,6 +256,20 @@ jobs:
       - name: Check release hygiene invariants
         run: ./scripts/check-release-hygiene.sh
 
+      # The release archives carry THIRD-PARTY-NOTICES.txt. This writes it again
+      # from Cargo.lock and fails when the committed file differs. cargo-about is
+      # the prebuilt binary of its 0.9.3 release, checked against the digest here.
+      - name: Check third party notices
+        run: |
+          version=0.9.3
+          name="cargo-about-${version}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "${RUNNER_TEMP}/${name}.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/${version}/${name}.tar.gz"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  ${RUNNER_TEMP}/${name}.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${name}.tar.gz" -C "${RUNNER_TEMP}"
+          cargo fetch --locked
+          PATH="${RUNNER_TEMP}/${name}:${PATH}" scripts/gen-third-party-notices.sh --check
+
       - name: Release script tests
         run: |
           bash scripts/test-release-scripts.sh

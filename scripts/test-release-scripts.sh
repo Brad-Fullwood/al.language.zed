@@ -136,7 +136,8 @@ make_hygiene_fixture() {
     mkdir -p "${dir}/scripts" "${dir}/examples" "${dir}/crates/al-lsp" "${dir}/crates/al-explorer" "${dir}/plugin/scripts" "${dir}/.github/workflows"
     for f in scripts/check-release-hygiene.sh scripts/require-ci-success.sh Cargo.toml Cargo.lock extension.toml \
         examples/zed-settings.jsonc crates/al-lsp/Cargo.toml crates/al-explorer/Cargo.toml README.md \
-        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml; do
+        plugin/scripts/al-bin.sh plugin/scripts/al-fetch-release.sh LICENSE .github/workflows/release.yml \
+        THIRD-PARTY-NOTICES.txt deny.toml about.toml; do
         cp -p "${REPO}/${f}" "${dir}/${f}"
     done
     git_fx "${dir}" init -q -b main
@@ -181,6 +182,42 @@ test_hygiene_fixtures() {
     run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
     expect_nonzero "hygiene fixture: an archive without LICENSE is refused"
     expect_in stderr "found 1 of 2 copy lines" "hygiene fixture: refusal counts the copy lines"
+
+    # Notices: the file is gone.
+    fx="$t/hyg-notices"
+    make_hygiene_fixture "${fx}"
+    rm "${fx}/THIRD-PARTY-NOTICES.txt"
+    commit_fixture_change "${fx}" "notices removed"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: a missing notices file is refused"
+    expect_in stderr "missing THIRD-PARTY-NOTICES.txt" "hygiene fixture: refusal names the notices file"
+
+    # Notices: the Unix archive no longer gets the file.
+    fx="$t/hyg-notices-stage"
+    make_hygiene_fixture "${fx}"
+    grep -v 'cp THIRD-PARTY-NOTICES.txt' "${REPO}/.github/workflows/release.yml" > "${fx}/.github/workflows/release.yml"
+    commit_fixture_change "${fx}" "Unix archive without notices"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: an archive without the notices file is refused"
+    expect_in stderr "must copy THIRD-PARTY-NOTICES.txt into the Unix and the Windows archive (found 1 of 2 copy lines)" "hygiene fixture: refusal counts the notices copy lines"
+
+    # Notices: cargo-deny allows a licence that cargo-about does not accept.
+    fx="$t/hyg-notices-lists"
+    make_hygiene_fixture "${fx}"
+    grep -v '"Zlib",' "${REPO}/about.toml" > "${fx}/about.toml"
+    commit_fixture_change "${fx}" "about.toml without Zlib"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: differing licence lists are refused"
+    expect_in stderr "accepted list of about.toml differs from the allow list of deny.toml" "hygiene fixture: refusal names the two lists"
+
+    # The archive check is no longer called for the Windows archive.
+    fx="$t/hyg-archive-check"
+    make_hygiene_fixture "${fx}"
+    grep -v 'run: bash scripts/check-release-archive.sh' "${REPO}/.github/workflows/release.yml" > "${fx}/.github/workflows/release.yml"
+    commit_fixture_change "${fx}" "Windows archive not checked"
+    run_cmd bash "${fx}/scripts/check-release-hygiene.sh"
+    expect_nonzero "hygiene fixture: an archive that is not checked before upload is refused"
+    expect_in stderr "found 1 of 2 calls" "hygiene fixture: refusal counts the archive check calls"
 
     # Regeneration modes rewrite the theme file. An uncommitted theme is refused
     # before any check or generator runs, and keeps its bytes.
@@ -663,8 +700,93 @@ STUB
     env -i PATH="${stub_dir}:/usr/bin:/bin" bash -c "${step}"
 }
 
+# Builds al-linux-x86_64.tar.gz and its digest list in $1 from the files in $1/stage.
+pack_archive_fixture() {
+    local dir="$1"
+    make_sum_tool
+    COPYFILE_DISABLE=1 tar -czf "${dir}/al-linux-x86_64.tar.gz" -C "${dir}/stage" .
+    (cd "${dir}/stage" && find . -type f | sed 's|^\./||' | LC_ALL=C sort \
+        | while IFS= read -r file; do "$t/sum-tool/sha256sum" "${file}"; done) \
+        | sed 's|  |  al-linux-x86_64.tar.gz/|' > "${dir}/list"
+}
+
+# A fresh stage with every file a release archive has to hold.
+make_archive_stage() {
+    local dir="$1"
+    assert_in_t "${dir}"
+    rm -rf "${dir}"
+    mkdir -p "${dir}/stage/bridge"
+    printf 'lsp\n' > "${dir}/stage/al-lsp"
+    printf 'explorer\n' > "${dir}/stage/al-explorer"
+    printf 'MIT License\n' > "${dir}/stage/LICENSE"
+    printf 'notices\n' > "${dir}/stage/THIRD-PARTY-NOTICES.txt"
+    printf 'bridge\n' > "${dir}/stage/bridge/AlBridge.dll"
+    printf '{}\n' > "${dir}/stage/bridge/AlBridge.runtimeconfig.json"
+}
+
+test_release_archive() {
+    local check="${REPO}/scripts/check-release-archive.sh" fx="$t/archive" missing
+
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_exit 0 "archive check: a complete archive passes"
+    expect_in stdout "holds 6 files" "archive check: counts the files"
+
+    # The Windows leg writes its list with CRLF line ends.
+    sed 's/$/\r/' "${fx}/list" > "${fx}/list-crlf"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-crlf"
+    expect_exit 0 "archive check: a list with CRLF line ends passes"
+
+    for missing in LICENSE THIRD-PARTY-NOTICES.txt al-explorer bridge/AlBridge.dll; do
+        make_archive_stage "${fx}"
+        rm "${fx}/stage/${missing}"
+        pack_archive_fixture "${fx}"
+        run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+        expect_nonzero "archive check: an archive without ${missing} is refused"
+        expect_in stderr "does not hold ${missing}" "archive check: refusal names ${missing}"
+    done
+
+    # A file the list does not name: the extension would refuse this archive.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    cp -p "${fx}/list" "${fx}/list-before"
+    printf 'added\n' > "${fx}/stage/._al-lsp"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-before"
+    expect_nonzero "archive check: a file the list does not name is refused"
+    expect_in stderr "differ" "archive check: refusal says the two sets differ"
+
+    # A name in the list that the archive does not hold.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    printf '%064d  al-linux-x86_64.tar.gz/bridge/Other.dll\n' 0 >> "${fx}/list"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_nonzero "archive check: a listed file that is not in the archive is refused"
+
+    # A file changed after the list was written.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    cp -p "${fx}/list" "${fx}/list-before"
+    printf 'changed\n' > "${fx}/stage/al-lsp"
+    pack_archive_fixture "${fx}"
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list-before"
+    expect_nonzero "archive check: a changed file is refused"
+    expect_in stderr "al-lsp in al-linux-x86_64.tar.gz has digest" "archive check: refusal names the changed file"
+
+    # A link in the archive.
+    make_archive_stage "${fx}"
+    pack_archive_fixture "${fx}"
+    ln -s al-lsp "${fx}/stage/al"
+    COPYFILE_DISABLE=1 tar -czf "${fx}/al-linux-x86_64.tar.gz" -C "${fx}/stage" .
+    run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
+    expect_nonzero "archive check: an archive with a link is refused"
+    expect_in stderr "holds a link" "archive check: refusal names the link"
+}
+
 main() {
     test_plugin_manual_install
+    test_release_archive
     test_bash32_portability
     test_grammar_ancestry
     test_glibc_floor
