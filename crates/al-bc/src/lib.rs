@@ -17,5 +17,6 @@ pub mod http_auth;
 pub mod launch;
 pub mod output_file;
 pub mod profiling;
+pub mod regular_file;
 pub mod snapshot;
 pub mod tenant_guard;
