@@ -58,6 +58,9 @@ pub enum SourceGraphError {
         object: String,
         member: String,
     },
+    /// The caller cancelled the walk. Nothing it read was kept.
+    #[error("the call graph walk was cancelled")]
+    Cancelled,
 }
 
 fn indexed_object_kind(
@@ -187,6 +190,7 @@ mod edges;
 mod effects;
 mod nodes;
 mod object_symbols;
+mod rows;
 mod sorted_map;
 mod summary;
 #[cfg(test)]
@@ -203,6 +207,7 @@ pub use edges::*;
 pub use effects::*;
 pub use nodes::*;
 use object_symbols::*;
+pub use rows::*;
 pub use sorted_map::SortedMap;
 pub use summary::*;
 pub use var_types::*;

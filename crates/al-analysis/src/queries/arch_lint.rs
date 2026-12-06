@@ -273,53 +273,105 @@ pub(crate) fn arch_lint_in(
     if let Some(error) = facts.error.take() {
         return Err(error.into());
     }
-    let mut violations = Vec::new();
-
-    let builtin = ArchConfig::builtin_rules();
-    for (path, file) in facts
+    let files: Vec<(
+        al_workspace::IndexedFile,
+        std::sync::Arc<super::native_facts::FileFacts>,
+    )> = facts
         .files
         .iter()
-        .filter(|(path, _)| only.is_none_or(|only| *path == only))
-    {
-        let Some(objects) = &file.objects else {
-            continue;
-        };
-        let (text, tree) = (file.text(), file.tree());
-        let file_path = path.to_string_lossy().to_string();
-        let resolver = al_syntax::TypeResolver::new(tree, text);
-        // Per object declaration, not per file: a file may hold several
-        // objects, and reading the kind, name and ID from the first one put
-        // every violation under that object and skipped the rules that only
-        // apply to the later objects' kinds.
-        for object in objects {
-            let node = object.node(tree);
-            let obj_kind_lower = object.info.kind.to_lowercase();
-            // Disabled `#if` branches are blanked so a rule never matches code the build drops.
-            let object_text = al_syntax::lint::text_without_inactive_code(node, text);
-            for (rule, from_builtin) in config
-                .rules
-                .iter()
-                .map(|rule| (rule, false))
-                .chain(builtin.iter().map(|rule| (rule, true)))
-            {
-                apply_rule(
-                    &file_path,
-                    text,
-                    &object_text,
-                    object.first_line(),
-                    node,
-                    &object.info,
-                    &obj_kind_lower,
-                    rule,
-                    from_builtin,
-                    &resolver,
-                    &mut violations,
-                );
-            }
+        .filter(|(path, file)| file.objects.is_some() && only.is_none_or(|only| *path == only))
+        .map(|(path, file)| {
+            (
+                al_workspace::IndexedFile {
+                    path: path.clone(),
+                    entry: std::sync::Arc::clone(file.entry()),
+                    objects: Vec::new(),
+                },
+                std::sync::Arc::clone(file),
+            )
+        })
+        .collect();
+    let (indexed, file_facts): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+    let check = |at: usize| {
+        super::pass_rows::note(workspace, super::pass_rows::Work::Arch, 1);
+        Ok::<_, std::convert::Infallible>(file_violations(
+            &indexed[at].path,
+            &file_facts[at],
+            config,
+        ))
+    };
+    // A file's violations read its text and tree and the declarations read
+    // from them, which the per file key holds, and the rules, which the
+    // inputs key holds.
+    let found = match only {
+        Some(_) => (0..indexed.len())
+            .map(|at| check(at).map(std::sync::Arc::new))
+            .collect(),
+        None => {
+            let mut at = 0;
+            super::pass_rows::per_file(
+                &super::diagnostics::native_pass_cache(workspace).arch,
+                format!("{:?}", config.rules),
+                &indexed,
+                |file| {
+                    while indexed[at].path != file.path {
+                        at += 1;
+                    }
+                    check(at)
+                },
+            )
+        }
+    };
+    let found: Vec<_> = found.unwrap_or_else(|never| match never {});
+    Ok(found.iter().flat_map(|file| file.iter().cloned()).collect())
+}
+
+/// The violations of the objects of the file at `path`, in declaration
+/// order.
+fn file_violations(
+    path: &std::path::Path,
+    file: &super::native_facts::FileFacts,
+    config: &ArchConfig,
+) -> Vec<ArchViolation> {
+    let mut violations = Vec::new();
+    let Some(objects) = &file.objects else {
+        return violations;
+    };
+    let builtin = ArchConfig::builtin_rules();
+    let (text, tree) = (file.text(), file.tree());
+    let file_path = path.to_string_lossy().to_string();
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    // Per object declaration, not per file: a file may hold several
+    // objects, and reading the kind, name and ID from the first one put
+    // every violation under that object and skipped the rules that only
+    // apply to the later objects' kinds.
+    for object in objects {
+        let node = object.node(tree);
+        let obj_kind_lower = object.info.kind.to_lowercase();
+        // Disabled `#if` branches are blanked so a rule never matches code the build drops.
+        let object_text = al_syntax::lint::text_without_inactive_code(node, text);
+        for (rule, from_builtin) in config
+            .rules
+            .iter()
+            .map(|rule| (rule, false))
+            .chain(builtin.iter().map(|rule| (rule, true)))
+        {
+            apply_rule(
+                &file_path,
+                text,
+                &object_text,
+                object.first_line(),
+                node,
+                &object.info,
+                &obj_kind_lower,
+                rule,
+                from_builtin,
+                &resolver,
+                &mut violations,
+            );
         }
     }
-
-    Ok(violations)
+    violations
 }
 
 /// Whether a rule scoped by `rule_pattern` applies to an object of kind

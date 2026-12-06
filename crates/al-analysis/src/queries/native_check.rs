@@ -181,6 +181,11 @@ pub fn native_semantic_checks(
         app_json,
         cop_json,
     );
+    // A cancelled request reads no result, and the stored findings are
+    // computed only from a complete walk.
+    if al_project::cancel::cancelled() {
+        return Vec::new();
+    }
     let findings = super::native_facts::memo(workspace, "native checks", key, store, || {
         let objects: Vec<ObjectRecord> = facts
             .files

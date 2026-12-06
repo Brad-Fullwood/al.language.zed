@@ -26,8 +26,8 @@ pub struct ObsoleteUsageFinding {
     pub message: String,
 }
 
-#[derive(Default, Clone)]
-struct DefinitionSummary {
+#[derive(Default, Clone, PartialEq)]
+pub(crate) struct DefinitionSummary {
     total: usize,
     obsolete: usize,
     reason: Option<String>,
@@ -55,8 +55,7 @@ pub fn obsolete_usages_in(
     let names = super::native_facts::memo(workspace, "obsolete names", key, true, || {
         obsolete_names(workspace, &facts)
     });
-    let (unambiguously_obsolete, partly_obsolete) = (&names.0, &names.1);
-    if partly_obsolete.is_empty() {
+    if names.1.is_empty() {
         return Ok(Vec::new());
     }
     let workspace_methods = super::native_facts::memo(
@@ -67,54 +66,44 @@ pub fn obsolete_usages_in(
         || workspace_methods(&facts),
     );
 
-    let sources = facts
+    let files: Vec<al_workspace::IndexedFile> = facts
         .files
         .iter()
-        .filter(|(path, file)| file.objects.is_some() && only.is_none_or(|only| *path == only));
-    let mut findings = Vec::new();
-    for (path, file) in sources {
-        let (text, tree) = (file.text(), file.tree());
-        let resolver = al_syntax::TypeResolver::new(tree, text);
-        for (name, range) in al_syntax::collect_call_sites(tree, text) {
-            if !partly_obsolete.contains(&name) {
-                continue;
-            }
-            let bound = bound_call(
-                workspace,
-                &workspace_methods,
-                &resolver,
-                tree,
-                text,
-                &range,
-                &name,
-            );
-            let summary = match &bound {
-                Some(Binding::Obsolete(summary)) => summary,
-                Some(Binding::Active) => continue,
-                None => match unambiguously_obsolete.get(&name) {
-                    Some(summary) => summary,
-                    None => continue,
-                },
-            };
-            let mut detail = String::new();
-            if let Some(reason) = summary.reason.as_deref().filter(|value| !value.is_empty()) {
-                // Microsoft's reasons usually end in a full stop already.
-                detail.push_str(&format!(" Reason: {}.", reason.trim_end_matches('.')));
-            }
-            if let Some(tag) = summary.tag.as_deref().filter(|value| !value.is_empty()) {
-                detail.push_str(&format!(" Obsolete tag: {tag}."));
-            }
-            findings.push(ObsoleteUsageFinding {
-                file: path.clone(),
-                range: al_syntax::ts_range_to_syntax(&range, text.as_bytes()).into(),
-                message: format!(
-                    "Call to obsolete procedure `{}`.{}",
-                    &text[range.start_byte..range.end_byte],
-                    detail
-                ),
-            });
-        }
-    }
+        .filter(|(path, file)| file.objects.is_some() && only.is_none_or(|only| *path == only))
+        .map(|(path, file)| al_workspace::IndexedFile {
+            path: path.clone(),
+            entry: std::sync::Arc::clone(file.entry()),
+            objects: Vec::new(),
+        })
+        .collect();
+    let scan = |file: &al_workspace::IndexedFile| {
+        super::pass_rows::note(workspace, super::pass_rows::Work::Obsolete, 1);
+        Ok::<_, std::convert::Infallible>(file_usages(workspace, &names, &workspace_methods, file))
+    };
+    // A file's findings read its text and tree, which the per file key
+    // holds, and the names, the workspace methods and the package entries of
+    // the symbol index, which the inputs key holds. The names and methods
+    // compare by value, so an edit that ends with the declarations it began
+    // with keeps the findings of the other files.
+    let found = match only {
+        Some(_) => files
+            .iter()
+            .map(|file| scan(file).map(std::sync::Arc::new))
+            .collect(),
+        None => super::pass_rows::per_file(
+            &super::diagnostics::native_pass_cache(workspace).obsolete,
+            ObsoleteInputs(
+                super::pass_rows::Equal(std::sync::Arc::clone(&names)),
+                super::pass_rows::Equal(std::sync::Arc::clone(&workspace_methods)),
+                facts.package_generation,
+            ),
+            &files,
+            scan,
+        ),
+    };
+    let found: Vec<_> = found.unwrap_or_else(|never| match never {});
+    let mut findings: Vec<ObsoleteUsageFinding> =
+        found.iter().flat_map(|file| file.iter().cloned()).collect();
     findings.sort_by(|a, b| {
         a.file
             .cmp(&b.file)
@@ -124,13 +113,76 @@ pub fn obsolete_usages_in(
     Ok(findings)
 }
 
+/// What the obsolete call findings of a file read besides the file: the
+/// names, the workspace methods, and the package generation of the symbol
+/// index whose package entries `bound_call` reads.
+#[derive(PartialEq)]
+pub(crate) struct ObsoleteInputs(
+    super::pass_rows::Equal<ObsoleteNames>,
+    super::pass_rows::Equal<WorkspaceMethods>,
+    u64,
+);
+
+/// The calls to obsolete procedures in `file`, in the order they appear.
+fn file_usages(
+    workspace: &Workspace,
+    names: &ObsoleteNames,
+    workspace_methods: &WorkspaceMethods,
+    file: &al_workspace::IndexedFile,
+) -> Vec<ObsoleteUsageFinding> {
+    let (unambiguously_obsolete, partly_obsolete) = (&names.0, &names.1);
+    let (text, tree) = (file.entry.0.as_str(), &file.entry.1);
+    let resolver = al_syntax::TypeResolver::new(tree, text);
+    let mut findings = Vec::new();
+    for (name, range) in al_syntax::collect_call_sites(tree, text) {
+        if !partly_obsolete.contains(&name) {
+            continue;
+        }
+        let bound = bound_call(
+            workspace,
+            workspace_methods,
+            &resolver,
+            tree,
+            text,
+            &range,
+            &name,
+        );
+        let summary = match &bound {
+            Some(Binding::Obsolete(summary)) => summary,
+            Some(Binding::Active) => continue,
+            None => match unambiguously_obsolete.get(&name) {
+                Some(summary) => summary,
+                None => continue,
+            },
+        };
+        let mut detail = String::new();
+        if let Some(reason) = summary.reason.as_deref().filter(|value| !value.is_empty()) {
+            // Microsoft's reasons usually end in a full stop already.
+            detail.push_str(&format!(" Reason: {}.", reason.trim_end_matches('.')));
+        }
+        if let Some(tag) = summary.tag.as_deref().filter(|value| !value.is_empty()) {
+            detail.push_str(&format!(" Obsolete tag: {tag}."));
+        }
+        findings.push(ObsoleteUsageFinding {
+            file: file.path.clone(),
+            range: al_syntax::ts_range_to_syntax(&range, text.as_bytes()).into(),
+            message: format!(
+                "Call to obsolete procedure `{}`.{}",
+                &text[range.start_byte..range.end_byte],
+                detail
+            ),
+        });
+    }
+    findings
+}
+
 /// The names whose every definition is obsolete, with what the definitions
 /// say, and the names with at least one obsolete definition. Definitions come
 /// from every source file, also one with a syntax error, and from the package
 /// entries of the symbol index. Its `workspace` entries are left out: only a
 /// call graph build rewrites them, so after an edit they kept a removed
 /// `[Obsolete]` and the old procedure names.
-type ObsoleteNames = (
+pub(crate) type ObsoleteNames = (
     HashMap<String, DefinitionSummary>,
     std::collections::HashSet<String>,
 );
@@ -226,19 +278,43 @@ enum Binding {
 /// variable of a known package object that has a method of this name.
 /// The methods of each workspace object, by kind and lowercase name, from
 /// the current facts.
-type WorkspaceMethods = HashMap<(al_symbols::ObjectKind, String), Vec<al_symbols::MethodSymbol>>;
+pub(crate) struct WorkspaceMethods {
+    by_object: HashMap<(al_symbols::ObjectKind, String), Vec<al_symbols::MethodSymbol>>,
+    /// The methods JSON of each file that declares methods, in path order,
+    /// to tell two values apart: `MethodSymbol` has no `PartialEq`.
+    files: Vec<(PathBuf, String)>,
+}
+
+impl PartialEq for WorkspaceMethods {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files
+    }
+}
+
+impl WorkspaceMethods {
+    fn get(
+        &self,
+        key: &(al_symbols::ObjectKind, String),
+    ) -> Option<&Vec<al_symbols::MethodSymbol>> {
+        self.by_object.get(key)
+    }
+}
 
 fn workspace_methods(facts: &super::native_facts::Facts) -> WorkspaceMethods {
-    let mut methods = WorkspaceMethods::new();
-    for file in facts.files.values() {
+    let mut by_object: HashMap<_, Vec<al_symbols::MethodSymbol>> = HashMap::new();
+    let mut files = Vec::new();
+    for (path, file) in facts.files.iter() {
+        if !file.object_methods.is_empty() {
+            files.push((path.clone(), file.methods_json().to_string()));
+        }
         for (kind, name, object_methods) in &file.object_methods {
-            methods
+            by_object
                 .entry((*kind, name.clone()))
                 .or_default()
                 .extend(object_methods.iter().cloned());
         }
     }
-    methods
+    WorkspaceMethods { by_object, files }
 }
 
 /// Binds a call on a typed receiver to the overloads of the receiver's

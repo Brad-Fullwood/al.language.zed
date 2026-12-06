@@ -186,14 +186,47 @@ pub fn workspace_syntax_diagnostics_at_root(
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
-    let sources = crate::workspace_sources::coherent_snapshot(workspace)
-        .map_err(super::WorkspaceQueryError::from)?;
-    let mut results: Vec<_> = sources
+    let files = project_snapshot(workspace)?;
+    workspace_syntax_diagnostics_of(workspace, files, config, project_root)
+}
+
+/// The parse entry of every indexed file, in path order, read in one
+/// workspace generation. A caller that holds the generation read guard while
+/// it takes the snapshot can release the guard before
+/// [`workspace_syntax_diagnostics_of`] computes from it.
+pub fn project_snapshot(
+    workspace: &Workspace,
+) -> Result<Vec<al_workspace::IndexedFile>, super::WorkspaceQueryError> {
+    crate::workspace_sources::coherent_entries(workspace).map_err(super::WorkspaceQueryError::from)
+}
+
+/// [`workspace_syntax_diagnostics_at_root`] over the files of a
+/// [`project_snapshot`]. The native rules read the live workspace, so a
+/// result computed while an edit landed mixes two generations: the caller
+/// compares the generation revision before and after and drops it when it
+/// moved.
+pub fn workspace_syntax_diagnostics_of(
+    workspace: &Workspace,
+    files: Vec<al_workspace::IndexedFile>,
+    config: &AlConfig,
+    project_root: Option<&std::path::Path>,
+) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
+    // A file's parse errors and lint findings read its text and tree alone,
+    // which the per file key holds. They are kept with every lint rule on,
+    // and the configuration picks the rules on each read.
+    let cache = native_pass_cache(workspace);
+    // The walk stops between files once the request is cancelled.
+    let found = super::pass_rows::per_file(&cache.syntax, (), &files, |file| {
+        if al_project::cancel::cancelled() {
+            return Err(super::WorkspaceQueryError::Cancelled);
+        }
+        super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, 1);
+        Ok(all_diagnostics_from_tree(&file.entry.1, &file.entry.0))
+    })?;
+    let mut results: Vec<_> = files
         .into_iter()
-        .map(|source| {
-            let diags = collect_diagnostics_from_tree(&source.tree, &source.text, config);
-            (source.path, diags)
-        })
+        .zip(found)
+        .map(|(file, diagnostics)| (file.path, enabled_diagnostics(&diagnostics, config)))
         .collect();
 
     let mut native_by_file: std::collections::HashMap<std::path::PathBuf, Vec<SyntaxDiagnostic>> =
@@ -293,9 +326,26 @@ fn native_binding_diagnostics(
     // against the stored layer.
     let facts = super::native_facts::facts(workspace);
     let packages = package_binding_symbols(workspace);
-    let key = (
-        std::sync::Arc::as_ptr(&packages) as usize,
+    // The tables each file declares, compared by value: an edit that ends
+    // with the tables it began with keeps the layer below and the bound files
+    // above it.
+    let tables = super::pass_rows::Equal(super::native_facts::memo(
+        workspace,
+        "binding table entries",
         facts.tables_version,
+        true,
+        || {
+            facts
+                .files
+                .iter()
+                .filter(|(_, file)| !file.tables.is_empty())
+                .map(|(path, file)| (path.clone(), file.tables_json().to_string()))
+                .collect::<Vec<_>>()
+        },
+    ));
+    let key = (
+        super::pass_rows::Same(std::sync::Arc::clone(&packages)),
+        super::pass_rows::Equal(std::sync::Arc::clone(&tables.0)),
     );
     let symbols = super::native_facts::memo(workspace, "binding tables", key, true, || {
         let mut symbols =
@@ -308,7 +358,7 @@ fn native_binding_diagnostics(
         symbols
     });
     // Every file declares symbols, but only the files asked for are bound.
-    let files: Vec<_> = facts
+    let files: Vec<al_workspace::IndexedFile> = facts
         .files
         .iter()
         .filter(|(path, _)| {
@@ -318,38 +368,80 @@ fn native_binding_diagnostics(
                     .object_infos
                     .contains_key(path.as_path())
         })
-        .map(|(path, file)| (path.clone(), file.text(), file.tree()))
+        .map(|(path, file)| al_workspace::IndexedFile {
+            path: path.clone(),
+            entry: std::sync::Arc::clone(file.entry()),
+            objects: Vec::new(),
+        })
         .collect();
-    let mut out = Vec::new();
-    for (path, source, tree) in &files {
+    let bind = |file: &al_workspace::IndexedFile| {
         if al_project::cancel::cancelled() {
-            return Vec::new();
+            return Err(());
         }
-        for finding in al_emit::binding::bind_tree(&symbols, &path.to_string_lossy(), source, tree)
-        {
-            if !config.is_lint_rule_enabled(finding.code) {
-                continue;
-            }
+        super::pass_rows::note(workspace, super::pass_rows::Work::Bound, 1);
+        Ok(bound_file(&symbols, file))
+    };
+    // A file's findings read its text and tree, which the per file key
+    // holds, and the tables it binds against, built from the package tables
+    // and the workspace tables that the inputs key holds.
+    // They are kept with both rules on, and the configuration picks the
+    // rules on each read.
+    let found = match only {
+        Some(_) => files
+            .iter()
+            .map(|file| bind(file).map(std::sync::Arc::new))
+            .collect(),
+        None => super::pass_rows::per_file(
+            &native_pass_cache(workspace).bound,
+            (
+                super::pass_rows::Same(std::sync::Arc::clone(&packages)),
+                tables,
+            ),
+            &files,
+            bind,
+        ),
+    };
+    let Ok(found) = found else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .zip(found)
+        .flat_map(|(file, findings)| {
+            findings
+                .iter()
+                .filter(|finding| config.is_lint_rule_enabled(&finding.code))
+                .map(|finding| (file.path.clone(), finding.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The binding findings of `file` against `symbols`, every rule on.
+fn bound_file(
+    symbols: &al_emit::binding::BindingSymbols,
+    file: &al_workspace::IndexedFile,
+) -> Vec<SyntaxDiagnostic> {
+    let (source, tree) = (file.entry.0.as_str(), &file.entry.1);
+    al_emit::binding::bind_tree(symbols, &file.path.to_string_lossy(), source, tree)
+        .into_iter()
+        .map(|finding| {
             let position = |line: u32, column: u32| crate::queries::Position {
                 line: line.saturating_sub(1),
                 character: column.saturating_sub(1),
             };
-            out.push((
-                path.clone(),
-                SyntaxDiagnostic {
-                    message: finding.message,
-                    range: crate::queries::Range {
-                        start: position(finding.line, finding.column),
-                        end: position(finding.end_line, finding.end_column),
-                    },
-                    severity: SyntaxDiagnosticSeverity::Error,
-                    code: finding.code.to_string(),
-                    source: "al-native".to_string(),
+            SyntaxDiagnostic {
+                message: finding.message,
+                range: crate::queries::Range {
+                    start: position(finding.line, finding.column),
+                    end: position(finding.end_line, finding.end_column),
                 },
-            ));
-        }
-    }
-    out
+                severity: SyntaxDiagnosticSeverity::Error,
+                code: finding.code.to_string(),
+                source: "al-native".to_string(),
+            }
+        })
+        .collect()
 }
 
 pub fn native_workspace_diagnostics_at_root(
@@ -410,6 +502,13 @@ fn same_text(a: Option<&std::sync::Arc<String>>, b: Option<&std::sync::Arc<Strin
     }
 }
 
+/// What a file's binding findings read besides the file: the tables of the
+/// packages and the tables the workspace files declare.
+type BindingInputs = (
+    super::pass_rows::Same<al_emit::binding::BindingSymbols>,
+    super::pass_rows::Equal<Vec<(std::path::PathBuf, String)>>,
+);
+
 /// Cached pass results for one stamp, stored in
 /// [`Workspace::native_diagnostics_cache`].
 #[derive(Default)]
@@ -433,6 +532,46 @@ pub(super) struct NativePassCache {
     binding_package_builds: std::sync::atomic::AtomicUsize,
     /// The per-file facts of the native rules and their stored results.
     pub(super) facts: super::native_facts::FactsCache,
+    /// The files each part of the project passes read.
+    pub(super) work: super::pass_rows::WorkCounts,
+    /// The parse errors and lint findings of each file, every rule on. See
+    /// [`workspace_syntax_diagnostics_at_root`].
+    pub(super) syntax: std::sync::Mutex<super::pass_rows::PerFile<(), Vec<SyntaxDiagnostic>>>,
+    /// The binding findings of each file, both rules on. See
+    /// `native_binding_diagnostics`.
+    pub(super) bound:
+        std::sync::Mutex<super::pass_rows::PerFile<BindingInputs, Vec<SyntaxDiagnostic>>>,
+    /// The calls to obsolete procedures in each file. See
+    /// `obsolete_usage::obsolete_usages_in`.
+    pub(super) obsolete: std::sync::Mutex<
+        super::pass_rows::PerFile<
+            super::obsolete_usage::ObsoleteInputs,
+            Vec<super::obsolete_usage::ObsoleteUsageFinding>,
+        >,
+    >,
+    /// The architecture violations of each file. See `arch_lint::arch_lint_in`.
+    pub(super) arch:
+        std::sync::Mutex<super::pass_rows::PerFile<String, Vec<super::arch_lint::ArchViolation>>>,
+    /// The declarations of each file the code lens counts read. See
+    /// `code_lens::references::reference_counts_per_file`.
+    pub(super) lens_declarations: std::sync::Mutex<
+        super::pass_rows::PerFile<(), super::code_lens::references::FileDeclarations>,
+    >,
+    /// The call sites of each file the code lens counts read.
+    pub(super) lens_sites: std::sync::Mutex<
+        super::pass_rows::PerFile<
+            super::code_lens::references::SiteInputs,
+            super::code_lens::references::FileSites,
+        >,
+    >,
+    /// The transaction effects of each workspace file. See
+    /// `compute_transaction_lints`.
+    pub(super) effects: std::sync::Mutex<
+        super::pass_rows::PerFile<
+            super::pass_rows::Same<al_insight::graph::InsightGraph>,
+            Vec<super::transaction_lint::ProcedureEffects<'static>>,
+        >,
+    >,
 }
 
 /// Run a workspace-wide pass once per stamp. Publishing diagnostics for N
@@ -639,7 +778,7 @@ fn cached_pass(
 fn native_transaction_diagnostics(
     workspace: &Workspace,
     config: &AlConfig,
-    project_root: Option<&std::path::Path>,
+    places: &FindingPlaces<'_>,
 ) -> Vec<(std::path::PathBuf, SyntaxDiagnostic)> {
     let mut diagnostics = Vec::new();
     let transaction_rules_enabled = [
@@ -668,9 +807,13 @@ fn native_transaction_diagnostics(
                     ));
                 }
             }
+            // A cancelled request reads no result.
+            Err(al_workspace::CallGraphBuildError::SourceGraph(
+                al_insight::calls::SourceGraphError::Cancelled,
+            )) => {}
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     analysis_failed(format!(
                         "Resolved transaction analysis could not be completed: {error}"
                     )),
@@ -700,7 +843,8 @@ pub fn transaction_diagnostics_for_uri(
     }
     // `transaction_lints` keeps its result in `Workspace::cached_project_pass`,
     // so only the conversion to diagnostics runs per request.
-    native_transaction_diagnostics(workspace, config, project_root)
+    let places = FindingPlaces::new(workspace, project_root);
+    native_transaction_diagnostics(workspace, config, &places)
         .into_iter()
         .filter_map(|(finding_path, diagnostic)| (finding_path == path).then_some(diagnostic))
         .collect()
@@ -723,6 +867,7 @@ fn native_workspace_diagnostics_impl(
     }
 
     let mut diagnostics = Vec::new();
+    let places = FindingPlaces::new(workspace, project_root);
     let semantic_findings = super::native_check::native_semantic_checks(workspace, project_root);
     if al_project::cancel::cancelled() {
         return Vec::new();
@@ -731,10 +876,10 @@ fn native_workspace_diagnostics_impl(
         .into_iter()
         .filter(|finding| config.is_lint_rule_enabled(finding.code))
         .map(|finding| {
-            let path = finding.file.as_deref().map_or_else(
-                || diagnostic_anchor_path(workspace, project_root),
-                std::path::PathBuf::from,
-            );
+            let path = finding
+                .file
+                .as_deref()
+                .map_or_else(|| places.anchor(), std::path::PathBuf::from);
             (path, finding)
         })
         .filter(|(path, _)| only.is_none_or(|only| path == only))
@@ -742,7 +887,7 @@ fn native_workspace_diagnostics_impl(
     let entries = indexed_entries(workspace, findings.iter().map(|(path, _)| path));
     let tables = line_tables(&entries);
     for (path, finding) in findings {
-        let location = native_finding_range(workspace, &path, &finding, tables.get(&path));
+        let location = native_finding_range(&places, &path, &finding, tables.get(&path));
         let severity = SyntaxDiagnosticSeverity::from(finding.severity);
         let (range, severity, message) = match location {
             Ok(range) => (range, severity, finding.message),
@@ -771,11 +916,7 @@ fn native_workspace_diagnostics_impl(
     diagnostics.extend(native_binding_diagnostics(workspace, config, only));
 
     if transaction {
-        diagnostics.extend(native_transaction_diagnostics(
-            workspace,
-            config,
-            project_root,
-        ));
+        diagnostics.extend(native_transaction_diagnostics(workspace, config, &places));
     }
 
     if config.is_lint_rule_enabled(super::obsolete_usage::OBSOLETE_USAGE) {
@@ -796,7 +937,7 @@ fn native_workspace_diagnostics_impl(
             }
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     analysis_failed(format!("Obsolete-usage analysis incomplete: {error}")),
                 ));
             }
@@ -904,7 +1045,7 @@ fn native_workspace_diagnostics_impl(
             }
             Err(error) => {
                 diagnostics.push((
-                    diagnostic_anchor_path(workspace, project_root),
+                    places.anchor(),
                     SyntaxDiagnostic {
                         message: format!("Architecture analysis incomplete: {error}"),
                         range: crate::queries::Range::default(),
@@ -927,6 +1068,46 @@ fn native_workspace_diagnostics_impl(
     diagnostics
 }
 
+/// The places of one pass's findings, each worked out once per pass: the
+/// anchor path of the findings that name no file, and the range of each
+/// configuration file a finding names.
+struct FindingPlaces<'w> {
+    workspace: &'w Workspace,
+    project_root: Option<&'w std::path::Path>,
+    /// The project's `app.json`, or without a project root the first indexed
+    /// file, which needs a walk over the file index.
+    anchor: std::cell::OnceCell<std::path::PathBuf>,
+    /// The first line range of each configuration file, read from disk.
+    configuration: std::cell::RefCell<
+        std::collections::HashMap<std::path::PathBuf, Result<crate::queries::Range, String>>,
+    >,
+}
+
+impl<'w> FindingPlaces<'w> {
+    fn new(workspace: &'w Workspace, project_root: Option<&'w std::path::Path>) -> Self {
+        Self {
+            workspace,
+            project_root,
+            anchor: std::cell::OnceCell::new(),
+            configuration: std::cell::RefCell::default(),
+        }
+    }
+
+    fn anchor(&self) -> std::path::PathBuf {
+        self.anchor
+            .get_or_init(|| diagnostic_anchor_path(self.workspace, self.project_root))
+            .clone()
+    }
+
+    fn configuration_range(&self, path: &std::path::Path) -> Result<crate::queries::Range, String> {
+        self.configuration
+            .borrow_mut()
+            .entry(path.to_path_buf())
+            .or_insert_with(|| configuration_range(path))
+            .clone()
+    }
+}
+
 fn diagnostic_anchor_path(
     workspace: &Workspace,
     project_root: Option<&std::path::Path>,
@@ -934,6 +1115,8 @@ fn diagnostic_anchor_path(
     if let Some(root) = project_root {
         return root.join("app.json");
     }
+    #[cfg(test)]
+    tests::count_anchor_walk();
     workspace
         .file_index
         .files
@@ -1008,11 +1191,12 @@ fn indexed_line<'a>(lines: &al_syntax::SourceLines<'a>, row: usize) -> Option<&'
 /// `lines` is the line table of the file's indexed parse, `None` when the
 /// file is not in the parse cache.
 fn native_finding_range(
-    workspace: &Workspace,
+    places: &FindingPlaces<'_>,
     path: &std::path::Path,
     finding: &super::native_check::NativeFinding,
     lines: Option<&al_syntax::SourceLines<'_>>,
 ) -> Result<crate::queries::Range, String> {
+    let workspace = places.workspace;
     if let Some(lines) = lines {
         let info = workspace
             .file_index
@@ -1039,6 +1223,13 @@ fn native_finding_range(
     {
         return Err("AL source is missing from the coherent parse cache".to_string());
     }
+    places.configuration_range(path)
+}
+
+/// The range of the first line of a configuration file.
+fn configuration_range(path: &std::path::Path) -> Result<crate::queries::Range, String> {
+    #[cfg(test)]
+    tests::count_configuration_read();
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("configuration source cannot be inspected: {error}"))?;
     if !metadata.is_file() {
@@ -1101,6 +1292,24 @@ fn collect_diagnostics_from_tree(
     text: &str,
     config: &AlConfig,
 ) -> Vec<SyntaxDiagnostic> {
+    enabled_diagnostics(&all_diagnostics_from_tree(tree, text), config)
+}
+
+/// The findings of `diagnostics` whose rule `config` enables: every parse
+/// error, and the lint findings of the enabled rules, in order.
+fn enabled_diagnostics(
+    diagnostics: &[SyntaxDiagnostic],
+    config: &AlConfig,
+) -> Vec<SyntaxDiagnostic> {
+    diagnostics
+        .iter()
+        .filter(|found| found.source != "al-lint" || config.is_lint_rule_enabled(&found.code))
+        .cloned()
+        .collect()
+}
+
+/// [`collect_diagnostics_from_tree`] with every lint rule enabled.
+fn all_diagnostics_from_tree(tree: &tree_sitter::Tree, text: &str) -> Vec<SyntaxDiagnostic> {
     let mut diags = Vec::new();
 
     let lines = al_syntax::SourceLines::new(text.as_bytes());
@@ -1117,9 +1326,6 @@ fn collect_diagnostics_from_tree(
     }
 
     for lint in al_syntax::lint(tree, text) {
-        if !config.is_lint_rule_enabled(&lint.code) {
-            continue;
-        }
         let severity = match lint.severity {
             al_syntax::LintSeverity::Error => SyntaxDiagnosticSeverity::Error,
             al_syntax::LintSeverity::Warning => SyntaxDiagnosticSeverity::Warning,
@@ -1397,12 +1603,21 @@ pub(super) mod tests {
 
         let flag = al_project::cancel::CancelFlag::default();
         flag.cancel();
+        let before = super::super::pass_rows::pass_work(&ws);
         let cancelled = al_project::cancel::run_with(&flag, || {
             syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None)
         });
         assert!(
             cancelled.iter().all(|d| d.code != "AL-NC001"),
             "the cancelled walk went on: {cancelled:?}"
+        );
+        // No file is read after the cancel: the facts walk stops before its
+        // first file, and the per file rules before theirs.
+        let read = super::super::pass_rows::pass_work(&ws) - before;
+        assert_eq!(
+            read,
+            super::super::pass_rows::PassWork::default(),
+            "files read after the cancel"
         );
 
         let complete = syntax_diagnostics_fast_at_root(&ws, &uris[0], &config, None);
@@ -2342,6 +2557,62 @@ pub(super) mod tests {
 
     fn line_tables_built() -> usize {
         LINE_TABLES.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        static ANCHOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static CONFIGURATION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Note one walk of the file index for the anchor path on this thread.
+    pub(super) fn count_anchor_walk() {
+        ANCHOR_WALKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Note one read of a configuration file for a finding range on this
+    /// thread.
+    pub(super) fn count_configuration_read() {
+        CONFIGURATION_READS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The anchor path walked every indexed file and a configuration file was
+    /// read from disk once per finding. One pass now does each once.
+    #[test]
+    fn a_pass_walks_for_the_anchor_and_reads_each_configuration_file_once() {
+        let ws = Workspace::new();
+        for i in 0..200 {
+            ws.file_index.add_file(
+                std::path::PathBuf::from(format!("/proj/F{i:03}.al")),
+                format!("codeunit {} F{i:03} {{ }}", 50000 + i),
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app.json");
+        std::fs::write(&app, "{ \"id\": 1 }\n}").unwrap();
+        let places = FindingPlaces::new(&ws, None);
+        let walks = ANCHOR_WALKS.with(std::cell::Cell::get);
+        let reads = CONFIGURATION_READS.with(std::cell::Cell::get);
+        let anchors: Vec<_> = (0..4).map(|_| places.anchor()).collect();
+        let ranges: Vec<_> = (0..4).map(|_| places.configuration_range(&app)).collect();
+        assert_eq!(ANCHOR_WALKS.with(std::cell::Cell::get) - walks, 1);
+        assert_eq!(CONFIGURATION_READS.with(std::cell::Cell::get) - reads, 1);
+        assert!(anchors
+            .iter()
+            .all(|anchor| anchor == std::path::Path::new("/proj/F000.al")));
+        let first_line = crate::queries::Range {
+            start: crate::queries::Position {
+                line: 0,
+                character: 0,
+            },
+            end: crate::queries::Position {
+                line: 0,
+                character: 11,
+            },
+        };
+        assert!(
+            ranges.iter().all(|range| range == &Ok(first_line)),
+            "{ranges:?}"
+        );
     }
 
     thread_local! {

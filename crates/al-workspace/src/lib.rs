@@ -6,15 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod call_graph_reuse;
+mod call_rows;
 mod dependency_sources;
 mod doctor;
 mod project_pass_cache;
 mod semantic_lifecycle;
 mod semantic_project;
+mod sent_diagnostics;
 mod source_cache;
 mod test_results;
 mod virtual_documents;
 
+pub use call_rows::IndexedFile;
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };
@@ -24,6 +27,7 @@ pub use semantic_lifecycle::{
     restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
+pub use sent_diagnostics::SentDiagnostics;
 pub use source_cache::{PackageKey, SourceSummaryCache};
 pub use test_results::{
     project_data_dir, prune_project_data_dirs, prune_project_data_dirs_under, PruneReport,
@@ -454,8 +458,10 @@ pub struct Workspace {
     /// Held by every diagnostics publish around its "is the input still
     /// current" check and its send, and by the clear a document close sends.
     /// So a report checked before a close reaches the client before the
-    /// close's clear, without holding edits behind client I/O.
-    pub diagnostic_publication: tokio::sync::Mutex<()>,
+    /// close's clear, without holding edits behind client I/O. It holds what
+    /// the project pass last sent, which a holder that sends anything else
+    /// for a URI forgets.
+    pub diagnostic_publication: tokio::sync::Mutex<SentDiagnostics>,
     /// Monotonic publication revision used by operations that stage work under
     /// a read guard and then upgrade by reacquiring the write lock.
     pub generation_revision: std::sync::atomic::AtomicU64,
@@ -641,7 +647,7 @@ impl Workspace {
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
             generation_lock: tokio::sync::RwLock::new(()),
-            diagnostic_publication: tokio::sync::Mutex::new(()),
+            diagnostic_publication: tokio::sync::Mutex::default(),
             generation_revision: std::sync::atomic::AtomicU64::new(0),
             package_revision: std::sync::atomic::AtomicU64::new(0),
             config: RwLock::new(AlConfig::default()),
@@ -793,6 +799,36 @@ impl Workspace {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.call_graph_reuse.note_unknown_edit();
         self.call_graph_reuse.forget();
+        reset_optional_cache(&self.insight_graph, "insight_graph");
+        reset_optional_cache(&self.insight_graph_revision, "insight_graph_revision");
+        reset_optional_cache(&self.call_graph, "call_graph");
+        reset_optional_cache(&self.call_graph_revision, "call_graph_revision");
+        reset_optional_cache(
+            &self.call_graph_dependency_fingerprint,
+            "call_graph_dependency_fingerprint",
+        );
+    }
+
+    /// [`Self::invalidate_insight_graph`] after an edit of `path` whose parse
+    /// declares other objects or procedures than before. The kept build
+    /// stays, and the next build compares the declarations of `path` with
+    /// it: the edits typed between two pauses often pass through states that
+    /// lose declarations (an open string, `var` typed above a declaration)
+    /// and end with the declarations they started with, and then the build
+    /// reuses the kept one. When they differ, the build is a full one.
+    pub fn invalidate_insight_graph_for_edit(&self, path: &std::path::Path) {
+        // Noted before the revisions move, as in
+        // `invalidate_call_graph_for_edit`.
+        self.call_graph_reuse.note_edit(path);
+        let before = self
+            .insight_invalidation_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // A kept build that was current before this edit stays current: the
+        // edited path is checked against it.
+        self.call_graph_reuse
+            .advance_kept_revision(before, before + 1);
+        self.call_invalidation_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         reset_optional_cache(&self.insight_graph, "insight_graph");
         reset_optional_cache(&self.insight_graph_revision, "insight_graph_revision");
         reset_optional_cache(&self.call_graph, "call_graph");
@@ -1244,10 +1280,9 @@ impl Workspace {
             return Ok(());
         }
         let mut resolve = || {
-            al_insight::calls::resolve_all_workspace_call_edges(
-                &self.file_index,
-                &self.symbols,
-                &insight,
+            let rows = self.workspace_call_rows(&insight)?;
+            al_insight::calls::resolve_all_call_edges_from_rows(
+                rows.iter().flat_map(|file| file.iter()),
                 call_graph,
             )
         };
@@ -1817,7 +1852,10 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     };
 
     if topology_change {
-        workspace.invalidate_insight_graph();
+        match uri.to_file_path() {
+            Ok(path) => workspace.invalidate_insight_graph_for_edit(&path),
+            Err(()) => workspace.invalidate_insight_graph(),
+        }
     } else {
         // An edit that changed no object or procedure: the next call graph
         // build reuses the insight graph and node table of the last full

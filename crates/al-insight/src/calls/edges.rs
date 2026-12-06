@@ -104,7 +104,7 @@ pub(super) fn procedures_by_name<'a>(
 
 /// [`populate_call_edges_in_object`] for declarations already found.
 #[allow(clippy::too_many_arguments)]
-fn populate_call_edges_from_nodes(
+pub(super) fn populate_call_edges_from_nodes(
     proc_nodes: &[tree_sitter::Node<'_>],
     source: &str,
     object_kind: ObjectKind,

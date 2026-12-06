@@ -68,7 +68,38 @@ Each feature below names the query module that implements the (transport-agnosti
 
 With `al.diagnosticsScope: "project"`, a keystroke refreshes only the edited file on the 400 ms
 debounce. The whole-workspace republish runs on a longer (5 s) debounce after a typing burst and on
-every save, so typing no longer costs O(workspace) per pause.
+every save.
+
+### What the project pass reuses
+
+The project pass keeps each rule's result per file and recomputes only the files whose parse
+changed. A file's entry is keyed on the parse the parse cache holds for it (an `Arc`, compared by
+pointer) and on the inputs the rule reads from other files. When those inputs change, every file
+is recomputed once.
+
+| Result | Read from other files | Code |
+| --- | --- | --- |
+| Call rows of the call graph | the insight graph, the symbol index generation | `al-workspace/src/call_rows.rs` |
+| Transaction effects (`AL-NL003/4`) | the insight graph | `queries/transaction_lint.rs` |
+| Parse errors and file lint rules | nothing | `queries/diagnostics.rs` |
+| Table binding findings | package tables, workspace table names | `queries/diagnostics.rs` |
+| Obsolete call findings | obsolete names, workspace methods, package generation | `queries/obsolete_usage.rs` |
+| Architecture violations | the `.alarch.json` rules | `queries/arch_lint.rs` |
+| Code lens declarations and reference sites | package and symbol generations, every file's declarations | `queries/code_lens/references.rs` |
+
+A body edit keeps the insight graph, so the call graph is rebuilt from the stored rows of the other
+files. The pass takes its snapshot under the workspace generation read guard and computes without
+it, so a `didChange` is applied while it runs. A result computed while the workspace moved is
+dropped and the pass runs again. Its third attempt holds the guard. A cancelled pass stops between
+files and stores nothing.
+
+The pass sends `publishDiagnostics` only for a file whose diagnostics or document version changed
+since the last send (`al-workspace/src/sent_diagnostics.rs` keeps one hash per URI), and an empty
+list for a file whose findings went away. Reopening a document and a settings change send every
+file again. Each send takes the publication lock on its own, so a single document publish waits for
+one send and not the whole pass.
+
+Code lens reference counts use the same per file entries and run without the generation read guard.
 
 The server pushes diagnostics (`publishDiagnostics`). It does not advertise pull
 (`textDocument/diagnostic`) or workspace diagnostics, for the reason given in

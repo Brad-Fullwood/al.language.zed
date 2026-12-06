@@ -11,7 +11,7 @@ use super::Range;
 use al_workspace::Workspace;
 
 mod call_site;
-mod references;
+pub(crate) mod references;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -439,7 +439,11 @@ fn reference_counts(
         }
     }
 
-    let counts = Arc::new(references::build_reference_counts(workspace, current_uri)?);
+    let counts = match references::reference_counts_per_file(workspace, current_uri)? {
+        Some(counts) => counts,
+        None => references::build_reference_counts(workspace, current_uri)?,
+    };
+    let counts = Arc::new(counts);
     if let Ok(mut slot) = workspace.code_lens_reference_counts.write() {
         *slot = Some(al_workspace::CodeLensReferenceCounts {
             generation,
