@@ -42,8 +42,11 @@ Each entry point has a `_with_symbols` form that defines preprocessor symbols. T
 (`FileIndex::preprocessor_symbols_for`), so `#if` blocks on those symbols are active.
 Embedded package sources are parsed with the symbols listed in the package's `NavxManifest.xml`.
 
-Errors are collected from both `is_error()` nodes and `is_missing()` nodes (the latter reported as
-`Missing {kind}`), so syntactic diagnostics reflect both garbage and absent-but-required tokens.
+Errors are collected from `is_error()` nodes, `is_missing()` nodes (reported as
+`Missing {kind}`), and grammar recovery nodes (`legacy_local_incomplete_procedure_pair`
+reported as a missing `end` at the successor procedure, and stray top-level recovery tokens
+under `source_file` reported as unexpected top-level text), so syntactic diagnostics reflect
+both garbage and absent-but-required tokens while keeping surrounding symbols navigable.
 
 ### Semantic tokens (`tokens.rs`)
 

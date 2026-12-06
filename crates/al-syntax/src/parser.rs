@@ -161,12 +161,24 @@ impl Default for AlParser {
 fn collect_errors(tree: &Tree, source: &[u8]) -> Vec<SyntaxError> {
     let mut errors = Vec::new();
     let tokens = Tokens::new(tree.root_node());
+    collect_top_level_recovery_errors(tree.root_node(), &mut errors);
     // A cursor walk in pre-order. `walk_tree` hides the tree lifetime from its
     // visitor, which the shared `tokens` needs.
     let mut cursor = tree.walk();
     'walk: loop {
         let node = cursor.node();
-        if node.is_error() || node.is_missing() {
+        if node.kind() == "legacy_local_incomplete_procedure_pair" {
+            let range = node
+                .children(&mut node.walk())
+                .find(|child| child.kind() == "procedure_declaration")
+                .map(|successor| successor.child(0).unwrap_or(successor).range())
+                .unwrap_or_else(|| node.range());
+            errors.push(alc_error(
+                ALC_EXPECTED_TOKEN_CODE,
+                "Syntax error, 'end' expected".to_string(),
+                range,
+            ));
+        } else if node.is_error() || node.is_missing() {
             if let Some(mapped) = alc_errors(node, source, &tokens) {
                 errors.extend(mapped);
             } else {
@@ -191,6 +203,66 @@ fn collect_errors(tree: &Tree, source: &[u8]) -> Vec<SyntaxError> {
         }
     }
     errors
+}
+
+/// Top-level `_atom` recovery children of `source_file` are not `ERROR` nodes
+/// so highlighting stays stable while editing, but anything outside an object,
+/// namespace/using declaration, comment or directive is still a syntax error.
+/// Adjacent stray tokens on the same line merge into one diagnostic range.
+fn collect_top_level_recovery_errors(root: tree_sitter::Node<'_>, errors: &mut Vec<SyntaxError>) {
+    if root.kind() != "source_file" {
+        return;
+    }
+    let mut cursor = root.walk();
+    let mut pending: Option<tree_sitter::Range> = None;
+    for child in root.children(&mut cursor) {
+        let valid_top_level = child.is_extra()
+            || child.is_error()
+            || child.is_missing()
+            || matches!(
+                child.kind(),
+                "namespace_or_using_declaration"
+                    | "object_declaration"
+                    | "directive"
+                    | "comment"
+                    | "doc_comment"
+                    | "inactive_code"
+            );
+        if valid_top_level {
+            if let Some(range) = pending.take() {
+                errors.push(SyntaxError {
+                    message: "Unexpected text at top level".to_string(),
+                    range,
+                    code: None,
+                });
+            }
+            continue;
+        }
+        let range = child.range();
+        if let Some(prev) = &mut pending {
+            if prev.end_point.row == range.start_point.row {
+                prev.end_byte = range.end_byte;
+                prev.end_point = range.end_point;
+                continue;
+            }
+            let finished = *prev;
+            *prev = range;
+            errors.push(SyntaxError {
+                message: "Unexpected text at top level".to_string(),
+                range: finished,
+                code: None,
+            });
+        } else {
+            pending = Some(range);
+        }
+    }
+    if let Some(range) = pending {
+        errors.push(SyntaxError {
+            message: "Unexpected text at top level".to_string(),
+            range,
+            code: None,
+        });
+    }
 }
 
 fn alc_error(code: &'static str, message: String, range: tree_sitter::Range) -> SyntaxError {
@@ -716,5 +788,96 @@ mod tests {
         }
         calls.sort();
         assert_eq!(calls, ["Shown()", "Shown63()"]);
+    }
+
+    #[test]
+    fn legacy_local_incomplete_procedure_pair_reports_missing_end_and_keeps_both_symbols() {
+        let source = r#"codeunit 50100 T
+{
+    local procedure Incomplete()
+    begin
+        A();
+
+    procedure Successor()
+    begin
+        B();
+    end;
+}"#;
+        let result = AlParser::parse_quick(source);
+        assert!(
+            result
+                .tree
+                .root_node()
+                .to_sexp()
+                .contains("legacy_local_incomplete_procedure_pair"),
+            "fixture must exercise the recovery node: {}",
+            result.tree.root_node().to_sexp()
+        );
+        assert!(
+            result.errors.iter().any(|err| {
+                err.code == Some(ALC_EXPECTED_TOKEN_CODE)
+                    && err.message.contains("'end' expected")
+                    && err.range.start_point.row == 6
+            }),
+            "expected missing 'end' error at successor procedure line, got: {:?}",
+            result.errors
+        );
+
+        let symbols = crate::symbols::extract_document_symbols(&result.tree, source);
+        let obj = symbols.first().expect("codeunit symbol");
+        let child_names: Vec<&str> = obj
+            .children
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(child_names, vec!["Incomplete", "Successor"]);
+        let children = obj.children.as_deref().unwrap();
+        assert!(
+            children[0].range.end.line < children[1].range.start.line,
+            "incomplete procedure range must end before successor: {:?} vs {:?}",
+            children[0].range,
+            children[1].range
+        );
+    }
+
+    #[test]
+    fn stray_top_level_tokens_report_error_while_object_stays_navigable() {
+        let source = r#"StrayText
+codeunit 50100 ValidUnit
+{
+    procedure Run()
+    begin
+    end;
+}
+TrailingGarbage 123
+"#;
+        let result = AlParser::parse_quick(source);
+        let top_errors: Vec<_> = result
+            .errors
+            .iter()
+            .filter(|e| e.message == "Unexpected text at top level")
+            .collect();
+        assert_eq!(
+            top_errors.len(),
+            2,
+            "expected one error before and one after the object, got: {:?}",
+            result.errors
+        );
+        assert_eq!(top_errors[0].range.start_point.row, 0);
+        assert_eq!(top_errors[1].range.start_point.row, 7);
+
+        let symbols = crate::symbols::extract_document_symbols(&result.tree, source);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "ValidUnit");
+        let procs: Vec<&str> = symbols[0]
+            .children
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(procs, vec!["Run"]);
     }
 }

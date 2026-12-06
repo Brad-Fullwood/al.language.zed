@@ -96,6 +96,32 @@ fn extract_body_children(body: Node, source: &[u8], symbols: &mut Vec<DocumentSy
                     symbols.push(sym);
                 }
             }
+            "legacy_local_incomplete_procedure_pair" => {
+                // Recovery node folding a local procedure missing `end` and its
+                // complete successor procedure: emit both so outline/navigation
+                // keep the incomplete procedure and its valid successor visible.
+                let mut pair_cursor = child.walk();
+                let mut last_before_successor = None;
+                let mut successor = None;
+                for pair_child in child.children(&mut pair_cursor) {
+                    if pair_child.kind() == "procedure_declaration" {
+                        successor = Some(pair_child);
+                        break;
+                    }
+                    last_before_successor = Some(pair_child);
+                }
+                if let Some(mut incomplete) = extract_procedure_symbol(child, source) {
+                    if let Some(last) = last_before_successor {
+                        incomplete.range.end = ts_range_to_lsp(&last.range(), source).end;
+                    }
+                    symbols.push(incomplete);
+                }
+                if let Some(successor_node) = successor {
+                    if let Some(sym) = extract_procedure_symbol(successor_node, source) {
+                        symbols.push(sym);
+                    }
+                }
+            }
             "trigger_declaration" => {
                 if let Some(sym) = extract_trigger_symbol(child, source) {
                     symbols.push(sym);
