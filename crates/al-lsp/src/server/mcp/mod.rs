@@ -1992,7 +1992,7 @@ impl McpIndex {
 ///
 /// `explicit` is true when the client named the project with `--project`.
 /// Trust is applied here, before anything reads the project. The index is
-/// built on the first tool call (see [`McpIndex`]).
+/// built once, on the first tool call (see `McpIndex`).
 pub async fn run_mcp(
     project_root: PathBuf,
     explicit: bool,
