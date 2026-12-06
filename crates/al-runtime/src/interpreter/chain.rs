@@ -104,7 +104,7 @@ fn eval_prefix(
     match last.kind() {
         // `Colour::Blue` / `Enum::Colour::Blue` at the head of a chain.
         "scope_suffix" => match primary.parent() {
-            Some(postfix) => normal(eval_scope_access(postfix, suffixes, source, ctx)),
+            Some(postfix) => normal(eval_scope_access(postfix, suffixes, source, stack, ctx)),
             None => Err(eval_error("an enum value needs its expression")),
         },
         // `Format(N)` at the head of a chain: a bare call.

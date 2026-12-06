@@ -42,6 +42,7 @@ pub(crate) fn error_info(message: impl Into<String>) -> ErrorInfo {
         message: message.into(),
         error_type: None,
         source: None,
+        code: None,
     }
 }
 
@@ -53,12 +54,22 @@ pub(crate) fn unsupported_info(construct: impl AsRef<str>) -> ErrorInfo {
         message: format!("{}{}", value::UNSUPPORTED_PREFIX, construct.as_ref()),
         error_type: Some(value::ERROR_TYPE_UNSUPPORTED.to_string()),
         source: None,
+        code: None,
     }
 }
 
 /// [`unsupported_info`] wrapped as an `Eval`.
 pub(crate) fn unsupported_error(construct: impl AsRef<str>) -> Eval {
     Eval::Error(unsupported_info(construct))
+}
+
+/// A runtime error whose text and code follow a recorded server result:
+/// `code` is what `GetLastErrorCode` gives on the server.
+pub(crate) fn coded_error(message: impl Into<String>, code: &str) -> Eval {
+    Eval::Error(ErrorInfo {
+        code: Some(code.to_string()),
+        ..error_info(message)
+    })
 }
 
 /// [`error_info`] wrapped as the `Eval` an evaluation step returns.

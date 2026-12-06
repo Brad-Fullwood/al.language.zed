@@ -29,6 +29,7 @@ pub(super) fn builtin_error(args: &[Value]) -> Eval {
         message: formatted,
         error_type: None,
         source: None,
+        code: None,
     })
 }
 

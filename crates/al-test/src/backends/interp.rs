@@ -32,7 +32,7 @@ use al_runtime::interpreter::coverage::{Coverage, DynamicCoverageReport};
 use al_runtime::interpreter::dispatch::{DispatchCtx, DispatchMode, TestHandlers};
 use al_runtime::interpreter::eval_stmt::eval_stmt;
 use al_runtime::interpreter::scope::{CallFrame, Eval, ScopeStack};
-use al_runtime::interpreter::value::ERROR_TYPE_TIMEOUT;
+use al_runtime::interpreter::value::{ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED};
 use al_workspace::Workspace;
 
 /// Interpreter backend: runs test procedures without a live BC server.
@@ -406,6 +406,7 @@ fn run_codeunit_interp(
                     ),
                     error_type: None,
                     source: None,
+                    code: None,
                 }),
                 None,
             ),
@@ -419,6 +420,7 @@ fn run_codeunit_interp(
                     ),
                     error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
                     source: None,
+                    code: None,
                 }),
                 None,
             ),
@@ -442,6 +444,12 @@ fn run_codeunit_interp(
             name: proc_name.clone(),
             status: match &result {
                 Eval::Normal(_) | Eval::Exit(_) => TestStatus::Pass,
+                // The runtime reached a construct with no recorded server
+                // result: the test is not run locally, and its error names
+                // the construct.
+                Eval::Error(e) if e.error_type.as_deref() == Some(ERROR_TYPE_UNSUPPORTED) => {
+                    TestStatus::Skip
+                }
                 // A break/continue that unwound out of the whole test body
                 // escaped all loops, which is a runtime error, so the test fails.
                 Eval::Error(_) | Eval::Break | Eval::Continue => TestStatus::Fail,
@@ -591,6 +599,7 @@ fn run_procedure_interp(
                     message: format!("codeunit '{codeunit_name}' not found in workspace"),
                     error_type: None,
                     source: None,
+                    code: None,
                 }),
                 None,
             );
@@ -604,6 +613,7 @@ fn run_procedure_interp(
                 message: format!("could not parse file for codeunit '{codeunit_name}'"),
                 error_type: None,
                 source: None,
+                code: None,
             }),
             None,
         );
@@ -626,6 +636,7 @@ fn run_procedure_interp(
                     message,
                     error_type: Some("UnsupportedLocalTestHandler".to_string()),
                     source: None,
+                    code: None,
                 }),
                 None,
             );
@@ -689,6 +700,7 @@ fn run_procedure_interp(
                 ),
                 error_type: None,
                 source: None,
+                code: None,
             });
         }
     }
@@ -846,6 +858,7 @@ fn eval_named_procedure(
             message: format!("procedure '{proc_name}' not found in '{codeunit_name}'"),
             error_type: None,
             source: None,
+            code: None,
         });
     };
     let Some(body) = procedure_body(proc_node) else {
@@ -853,6 +866,7 @@ fn eval_named_procedure(
             message: format!("procedure '{proc_name}' in '{codeunit_name}' has no body"),
             error_type: None,
             source: None,
+            code: None,
         });
     };
     let mut frame = CallFrame::new(codeunit_name, proc_name);
@@ -1121,10 +1135,10 @@ mod tests {
         assert!(
             pure_events.iter().any(|event| {
                 matches!(event, TestEvent::CaseResult { result, .. }
-                if result.status == TestStatus::Fail
+                if result.status == TestStatus::Skip
                     && result.error.as_deref().is_some_and(|e| e.contains("pure-logic")))
             }),
-            "pure interpreter must enforce its record boundary: {pure_events:?}"
+            "pure interpreter must report a record operation as not run locally: {pure_events:?}"
         );
     }
 
@@ -2253,5 +2267,64 @@ mod tests {
         assert!(events.iter().any(|event| {
             matches!(event, TestEvent::CaseResult { result, .. } if result.status == TestStatus::Pass)
         }), "Dequeue must write the value back to its var argument: {events:?}");
+    }
+
+    /// A construct with no recorded server result is reported as not run
+    /// locally (skipped, with the reason), not as a failure.
+    #[tokio::test]
+    async fn a_gap_is_reported_as_not_run_locally() {
+        let source = r#"codeunit 50102 "Gap Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure ReadsMaxStrLen()
+    var
+        T: Text;
+        I: Integer;
+    begin
+        I := MaxStrLen(T);
+    end;
+}
+"#;
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/GapTests.al"),
+            source.to_string(),
+        );
+        let session = InterpMode::new(Arc::new(workspace));
+        let tests = vec![TestId {
+            codeunit_id: 50102,
+            codeunit_name: "Gap Tests".to_string(),
+            method_name: Some("ReadsMaxStrLen".to_string()),
+        }];
+        let events = collect_events(&session, tests, RunOptions::default()).await;
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                TestEvent::CaseResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .expect("one result");
+        assert_eq!(result.status, TestStatus::Skip, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Not supported by the local runtime: ")),
+            "{result:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TestEvent::SessionComplete {
+                    passed: 0,
+                    failed: 0,
+                    skipped: 1,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
     }
 }

@@ -168,7 +168,17 @@ pub fn write_junit<W: Write>(results: &[TestCodeunitResult], out: W) -> Result<(
                 }
                 TestStatus::Skip => {
                     writer.write_event(Event::Start(tc))?;
-                    writer.write_event(Event::Empty(BytesStart::new("skipped")))?;
+                    // The reason the test did not run: routed to a server, or
+                    // not run locally.
+                    let mut skipped = BytesStart::new("skipped");
+                    let reason = method.error.as_deref().map(xml10_safe);
+                    if let Some(reason) = &reason {
+                        skipped.push_attribute((
+                            "message",
+                            truncate_utf8(reason, MAX_FAILURE_MSG_BYTES),
+                        ));
+                    }
+                    writer.write_event(Event::Empty(skipped))?;
                     writer.write_event(Event::End(BytesEnd::new("testcase")))?;
                 }
                 TestStatus::Fail => {
@@ -735,5 +745,25 @@ mod tests {
         );
         assert_eq!(count_occurrences(&xml, "<error "), 2);
         assert_eq!(count_occurrences(&xml, "<failure "), 1);
+    }
+
+    /// A skipped test carries its reason, so a test the local runtime did
+    /// not run reads differently from a pass.
+    #[test]
+    fn test_junit_skipped_carries_the_reason() {
+        let cu = TestCodeunitResult::from_methods(
+            "GapTests".to_string(),
+            50102,
+            vec![TestMethodResult {
+                error: Some("Not supported by the local runtime: MaxStrLen".to_string()),
+                ..skip_method("Test_Gap")
+            }],
+        );
+        let xml = run_junit(&[cu]);
+        assert_well_formed_xml(&xml);
+        assert!(
+            xml.contains(r#"<skipped message="Not supported by the local runtime: MaxStrLen"/>"#),
+            "{xml}"
+        );
     }
 }

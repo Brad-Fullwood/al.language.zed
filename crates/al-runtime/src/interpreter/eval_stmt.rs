@@ -712,6 +712,7 @@ fn eval_asserterror(
             message: "asserterror: expected an error to be raised, but none was".to_string(),
             error_type: Some("AssertError".to_string()),
             source: None,
+            code: None,
         }),
     }
 }

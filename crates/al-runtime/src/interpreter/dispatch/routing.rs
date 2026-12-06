@@ -83,6 +83,16 @@ pub(crate) fn dispatch_call_scoped(
     } else {
         args
     };
+    // Format, StrSubstNo, Message, Error and Confirm show the caption of an
+    // Option or enum value.
+    let args = if receiver.is_none() && args.iter().any(|arg| matches!(arg, Value::Option { .. })) {
+        match crate::interpreter::enums::with_captions(procedure, args, ctx) {
+            Ok(args) => args,
+            Err(construct) => return crate::interpreter::unsupported_error(construct),
+        }
+    } else {
+        args
+    };
     if let Some(recv) = receiver {
         if stubs::is_context_member(recv, procedure) {
             return dispatch_stub_with_context(recv, procedure, &args, ctx);
@@ -261,6 +271,27 @@ pub(crate) fn dispatch_call_scoped(
                     )),
                     _ => eval_error("IsNullGuid expects a Guid"),
                 }
+            }
+            "evaluate" if matches!(args.first(), Some(Value::Option { .. })) => {
+                let text = match args.get(1) {
+                    Some(Value::Text(t) | Value::Code(t)) => t.clone(),
+                    _ => return eval_error("Evaluate expects Text as its second argument"),
+                };
+                return match crate::interpreter::enums::evaluate_option(ctx, &args[0], &text) {
+                    Ok(Some(value)) => {
+                        ctx.var_writebacks.clear();
+                        ctx.var_writebacks.push((0, value));
+                        Eval::Normal(Value::Boolean(true))
+                    }
+                    Ok(None) if statement => {
+                        match crate::interpreter::enums::evaluate_option_failure(ctx, &args[0], &text) {
+                            Ok(message) => crate::interpreter::coded_error(message, "InvalidOptionString"),
+                            Err(construct) => crate::interpreter::unsupported_error(construct),
+                        }
+                    }
+                    Ok(None) => Eval::Normal(Value::Boolean(false)),
+                    Err(construct) => crate::interpreter::unsupported_error(construct),
+                };
             }
             "evaluate" => {
                 // A failed Evaluate as a statement is a runtime error in BC;
@@ -672,6 +703,7 @@ mod tests {
             message: "boom".into(),
             error_type: None,
             source: None,
+            code: None,
         });
         assert_eq!(
             ok(dispatch_call(None, "GetLastErrorText", vec![], &mut ctx)),

@@ -447,7 +447,14 @@ pub(super) fn subtype_matches(arg: &Value, type_name: &str) -> bool {
         ) => (declared, type_name.as_str()),
         _ => return true,
     };
-    declared.is_empty() || given.is_empty() || declared.eq_ignore_ascii_case(given)
+    // An Option's type name carries its members, and Option parameters
+    // take any Option, as in AL.
+    let option = crate::interpreter::enums::OPTION_TYPE_PREFIX;
+    declared.is_empty()
+        || given.is_empty()
+        || declared.starts_with(option)
+        || given.starts_with(option)
+        || declared.eq_ignore_ascii_case(given)
 }
 
 /// Coerce an integer value to the width named by `type_name` (`Integer` vs
