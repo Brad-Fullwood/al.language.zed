@@ -123,6 +123,8 @@ pub(crate) fn per_file<K: PartialEq, V, E>(
 #[derive(Default)]
 pub(crate) struct WorkCounts {
     facts: AtomicUsize,
+    lens_declarations: AtomicUsize,
+    lens_sites: AtomicUsize,
     effects: AtomicUsize,
     syntax: AtomicUsize,
     bound: AtomicUsize,
@@ -134,6 +136,8 @@ pub(crate) struct WorkCounts {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Work {
     Facts,
+    LensDeclarations,
+    LensSites,
     Effects,
     Syntax,
     Bound,
@@ -145,6 +149,8 @@ impl WorkCounts {
     fn counter(&self, work: Work) -> &AtomicUsize {
         match work {
             Work::Facts => &self.facts,
+            Work::LensDeclarations => &self.lens_declarations,
+            Work::LensSites => &self.lens_sites,
             Work::Effects => &self.effects,
             Work::Syntax => &self.syntax,
             Work::Bound => &self.bound,
@@ -182,6 +188,10 @@ pub struct PassWork {
     pub obsolete: usize,
     /// Files given to the architecture rules.
     pub arch: usize,
+    /// Files whose declarations the code lens counts read.
+    pub lens_declarations: usize,
+    /// Files whose call sites the code lens counts read.
+    pub lens_sites: usize,
 }
 
 impl std::ops::Sub for PassWork {
@@ -196,6 +206,8 @@ impl std::ops::Sub for PassWork {
             bound: self.bound - before.bound,
             obsolete: self.obsolete - before.obsolete,
             arch: self.arch - before.arch,
+            lens_declarations: self.lens_declarations - before.lens_declarations,
+            lens_sites: self.lens_sites - before.lens_sites,
         }
     }
 }
@@ -214,5 +226,7 @@ pub fn pass_work(workspace: &Workspace) -> PassWork {
         bound: read(Work::Bound),
         obsolete: read(Work::Obsolete),
         arch: read(Work::Arch),
+        lens_declarations: read(Work::LensDeclarations),
+        lens_sites: read(Work::LensSites),
     }
 }

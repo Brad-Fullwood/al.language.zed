@@ -552,6 +552,18 @@ pub(super) struct NativePassCache {
     /// The architecture violations of each file. See `arch_lint::arch_lint_in`.
     pub(super) arch:
         std::sync::Mutex<super::pass_rows::PerFile<String, Vec<super::arch_lint::ArchViolation>>>,
+    /// The declarations of each file the code lens counts read. See
+    /// `code_lens::references::reference_counts_per_file`.
+    pub(super) lens_declarations: std::sync::Mutex<
+        super::pass_rows::PerFile<(), super::code_lens::references::FileDeclarations>,
+    >,
+    /// The call sites of each file the code lens counts read.
+    pub(super) lens_sites: std::sync::Mutex<
+        super::pass_rows::PerFile<
+            super::code_lens::references::SiteInputs,
+            super::code_lens::references::FileSites,
+        >,
+    >,
     /// The transaction effects of each workspace file. See
     /// `compute_transaction_lints`.
     pub(super) effects: std::sync::Mutex<

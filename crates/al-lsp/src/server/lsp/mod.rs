@@ -298,6 +298,10 @@ pub struct AlServer {
     /// start and one before they run.
     #[cfg(test)]
     pub(crate) code_action_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Tests hold the code lens count here: two waits, one when it starts
+    /// and one before it runs.
+    #[cfg(test)]
+    pub(crate) code_lens_hold: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     /// Set the first time we report a persistent semantic-bridge failure
     /// (`Timeout` / `Poisoned`) to the user, so subsequent file opens with
     /// the same broken bridge don't spam `window/showMessage(WARNING)`.
@@ -394,6 +398,8 @@ impl AlServer {
             code_action_cancels: std::sync::Mutex::default(),
             #[cfg(test)]
             code_action_hold: std::sync::Mutex::default(),
+            #[cfg(test)]
+            code_lens_hold: std::sync::Mutex::default(),
             semantic_failure_reported: AtomicBool::new(false),
             definition_link_support: AtomicBool::new(false),
             watched_files_registration: AtomicBool::new(false),
@@ -2633,11 +2639,32 @@ impl LanguageServer for AlLsp {
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
-        let _generation = self.await_ready().await?;
+        // The reference counts read the document store and the file index,
+        // which need no generation guard, and walk the files whose counts
+        // are not kept. Held across that walk, the guard made a `didChange`
+        // wait for it. The walk runs on the blocking pool under the
+        // request's cancel flag, which a cancelled request sets.
+        drop(self.await_ready().await?);
         let uri = &params.text_document.uri;
         let start = std::time::Instant::now();
-        let entries = al_analysis::queries::code_lens::code_lens(&self.workspace, uri)
-            .map_err(internal_error)?;
+        let workspace = Arc::clone(&self.workspace);
+        let task_uri = uri.clone();
+        #[cfg(test)]
+        let hold = self.code_lens_hold.lock().unwrap().clone();
+        let entries = crate::server::cancel::cancellable(async move {
+            crate::server::cancel::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    hold.wait();
+                    hold.wait();
+                }
+                al_analysis::queries::code_lens::code_lens(&workspace, &task_uri)
+            })
+            .await
+        })
+        .await
+        .map_err(|error| internal_error(error.to_string()))?
+        .map_err(internal_error)?;
         let elapsed = start.elapsed();
         let count = entries.len();
         tracing::debug!(uri = %uri, lenses = count, elapsed_us = elapsed.as_micros() as u64, "code_lens");
@@ -2993,6 +3020,8 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
     }
 }
 
+#[cfg(test)]
+mod code_lens_tests;
 #[cfg(test)]
 mod review_a2_tests;
 #[cfg(test)]

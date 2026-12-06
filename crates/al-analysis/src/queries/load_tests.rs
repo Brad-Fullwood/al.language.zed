@@ -49,6 +49,7 @@ fn pause(ws: &Workspace, name: &str) {
         None,
     ));
     drop(workspace_syntax_diagnostics_at_root(ws, &AlConfig::default(), None).unwrap());
+    drop(super::code_lens::code_lens(ws, &uri_of(name)).unwrap());
 }
 
 /// The project pass result of `ws`, one row per file, with each diagnostic
@@ -254,10 +255,33 @@ fn with_file(
 type Results = (
     (Vec<String>, Vec<String>, Vec<String>),
     Vec<(PathBuf, Vec<String>)>,
+    Vec<(String, Vec<String>)>,
 );
 
 fn results(ws: &Workspace) -> Results {
-    (graph_and_findings(ws), project_diagnostics(ws))
+    (graph_and_findings(ws), project_diagnostics(ws), lenses(ws))
+}
+
+/// The code lenses of every open document: each lens's line, column and
+/// title.
+fn lenses(ws: &Workspace) -> Vec<(String, Vec<String>)> {
+    let mut uris = ws.documents.open_uris();
+    uris.sort();
+    uris.into_iter()
+        .map(|uri| {
+            let lenses = super::code_lens::code_lens(ws, &uri)
+                .unwrap()
+                .into_iter()
+                .map(|lens| {
+                    format!(
+                        "{}:{} {}",
+                        lens.range.start.line, lens.range.start.character, lens.title
+                    )
+                })
+                .collect();
+            (uri.to_string(), lenses)
+        })
+        .collect()
 }
 
 fn fresh_results(files: &[(&str, String)]) -> Results {
@@ -584,6 +608,14 @@ fn assert_reads_at_most_two(case: &str, paused: PassWork) {
     assert!(paused.bound <= 2, "{case}: bound files of {paused:?}");
     assert!(paused.obsolete <= 2, "{case}: obsolete scans of {paused:?}");
     assert!(paused.arch <= 2, "{case}: architecture files of {paused:?}");
+    assert!(
+        paused.lens_declarations <= 2,
+        "{case}: code lens declarations of {paused:?}"
+    );
+    assert!(
+        paused.lens_sites <= 2,
+        "{case}: code lens sites of {paused:?}"
+    );
 }
 
 /// A 60 character statement typed into a body, then a pause, reads the

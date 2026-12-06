@@ -3,6 +3,7 @@
 //! names.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use al_workspace::Workspace;
 use url::Url;
@@ -39,6 +40,11 @@ pub(super) fn build_reference_counts(
 
     // Two passes, because a subscriber can precede the event it names.
     for_each_source(workspace, current_uri, |uri, text, tree| {
+        crate::queries::pass_rows::note(
+            workspace,
+            crate::queries::pass_rows::Work::LensDeclarations,
+            1,
+        );
         record_member_bindings(
             workspace,
             uri,
@@ -49,6 +55,7 @@ pub(super) fn build_reference_counts(
         )
     })?;
     for_each_source(workspace, current_uri, |uri, text, tree| {
+        crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
         record_file(
             workspace,
             uri,
@@ -61,6 +68,178 @@ pub(super) fn build_reference_counts(
     })?;
 
     Ok(seen.into_iter().map(|(k, v)| (k, v.len())).collect())
+}
+
+/// The error a cancelled count returns. The request that asked reads nothing.
+pub(super) const CANCELLED: &str = "code lens reference count cancelled";
+
+/// The procedure, trigger and event declarations of one file, as
+/// [`declarations_of`] lists them, and what the call graph build reads from
+/// the file's objects. Equal declarations compare equal while their lines
+/// move.
+#[derive(Debug, Default)]
+pub(crate) struct FileDeclarations {
+    members: Vec<MemberKey>,
+    keys: Vec<BindKey>,
+    signature: Vec<u8>,
+}
+
+impl PartialEq for FileDeclarations {
+    fn eq(&self, other: &Self) -> bool {
+        self.members == other.members && self.signature == other.signature
+    }
+}
+
+/// What a site binds to. A declaration of a workspace file is named by the
+/// file's place in path order and the declaration's place in its
+/// [`FileDeclarations`], which a typed line does not change. A binding
+/// outside the workspace files is kept as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Target {
+    Declared(usize, usize),
+    Other(BindKey),
+}
+
+/// The sites of one file, distinct, as `(target, line, character)`.
+pub(crate) type FileSites = Vec<(Target, u32, u32)>;
+
+/// What every file's sites read besides the file itself: the package and
+/// workspace symbol generations, the workspace paths in order, and the
+/// declarations of each file.
+pub(crate) type SiteInputs = (
+    u64,
+    u64,
+    Vec<std::path::PathBuf>,
+    Vec<Arc<FileDeclarations>>,
+);
+
+/// [`build_reference_counts`] from results kept per file. `None` when the
+/// open document's text is not the indexed one, which the full walk then
+/// counts.
+///
+/// A file's declarations read the file alone, so they are kept per parse.
+/// A file's sites read the file, the declarations of every file and the
+/// packages: they are kept per parse while the [`SiteInputs`] compare equal.
+/// A body edit keeps the declarations of every file equal, so only the
+/// edited file is read again, and the sites of the others name their
+/// targets by place, which the edit does not move.
+pub(super) fn reference_counts_per_file(
+    workspace: &Workspace,
+    current_uri: &Url,
+) -> Result<Option<HashMap<BindKey, usize>>, String> {
+    let files = crate::workspace_sources::coherent_entries(workspace).map_err(|e| e.to_string())?;
+    let current_path = current_uri.to_file_path().ok();
+    let indexed = files
+        .iter()
+        .find(|file| Some(&file.path) == current_path.as_ref());
+    let open = workspace.documents.get_text_and_version(current_uri);
+    if let (Some((text, _)), Some(file)) = (&open, indexed) {
+        if text.as_str() != file.entry.0 {
+            return Ok(None);
+        }
+    } else if open.is_some() {
+        return Ok(None);
+    }
+
+    let cache = crate::queries::diagnostics::native_pass_cache(workspace);
+    let declarations =
+        crate::queries::pass_rows::per_file(&cache.lens_declarations, (), &files, |file| {
+            if al_project::cancel::cancelled() {
+                return Err(CANCELLED.to_string());
+            }
+            crate::queries::pass_rows::note(
+                workspace,
+                crate::queries::pass_rows::Work::LensDeclarations,
+                1,
+            );
+            file_declarations(workspace, file)
+        })?;
+
+    let mut targets: HashMap<BindKey, Target> = HashMap::new();
+    let mut members: HashMap<MemberKey, Target> = HashMap::new();
+    let mut workspace_uris: HashSet<String> = HashSet::new();
+    for (file_at, (file, found)) in files.iter().zip(&declarations).enumerate() {
+        if let Ok(uri) = Url::from_file_path(&file.path) {
+            workspace_uris.insert(uri.to_string());
+        }
+        for (at, (member, key)) in found.members.iter().zip(&found.keys).enumerate() {
+            targets.insert(key.clone(), Target::Declared(file_at, at));
+            members.insert(member.clone(), Target::Declared(file_at, at));
+        }
+    }
+    let inputs: SiteInputs = (
+        workspace.symbols.package_generation(),
+        workspace.symbols.generation(),
+        files.iter().map(|file| file.path.clone()).collect(),
+        declarations.clone(),
+    );
+    let sites = crate::queries::pass_rows::per_file(&cache.lens_sites, inputs, &files, |file| {
+        if al_project::cancel::cancelled() {
+            return Err(CANCELLED.to_string());
+        }
+        crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
+        let uri = Url::from_file_path(&file.path)
+            .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
+        let mut binder = DeclLocCache::new();
+        let mut sites = sites_of(
+            workspace,
+            &uri,
+            &file.entry.0,
+            &file.entry.1,
+            &mut binder,
+            |member| members.get(member).cloned(),
+            // A binding into a workspace file that is not one of its listed
+            // declarations is never a lens's own: it is left out, so no
+            // line it named can move under it.
+            |key| match targets.get(&key) {
+                Some(target) => Some(target.clone()),
+                None if workspace_uris.contains(&key.0) => None,
+                None => Some(Target::Other(key)),
+            },
+        )?;
+        let mut distinct = HashSet::new();
+        sites.retain(|site| distinct.insert(site.clone()));
+        Ok::<FileSites, String>(sites)
+    })?;
+
+    let mut counts: HashMap<BindKey, usize> = HashMap::new();
+    for file_sites in &sites {
+        for (target, _, _) in file_sites.iter() {
+            let key = match target {
+                Target::Declared(file_at, at) => declarations
+                    .get(*file_at)
+                    .and_then(|found| found.keys.get(*at))
+                    .cloned(),
+                Target::Other(key) => Some(key.clone()),
+            };
+            if let Some(key) = key {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+    }
+    Ok(Some(counts))
+}
+
+fn file_declarations(
+    workspace: &Workspace,
+    file: &al_workspace::IndexedFile,
+) -> Result<FileDeclarations, String> {
+    let uri = Url::from_file_path(&file.path)
+        .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
+    let mut binder = DeclLocCache::new();
+    let (members, keys) =
+        declarations_of(workspace, &uri, &file.entry.0, &file.entry.1, &mut binder)?
+            .into_iter()
+            .unzip();
+    let signature =
+        al_insight::calls::collect_workspace_objects_in(&workspace.file_index, &file.path)
+            .map(|objects| al_insight::calls::workspace_objects_fingerprint(&objects))
+            .unwrap_or_default();
+    Ok(FileDeclarations {
+        members,
+        keys,
+        signature,
+    })
 }
 
 /// Visit the open document at `current_uri` (its unsaved text), then every
@@ -104,9 +283,23 @@ fn record_member_bindings(
     binder: &mut DeclLocCache,
     member_bindings: &mut HashMap<MemberKey, BindKey>,
 ) -> Result<(), String> {
+    member_bindings.extend(declarations_of(workspace, file_uri, text, tree, binder)?);
+    Ok(())
+}
+
+/// The procedure, trigger and event declarations of one file inside an
+/// object, in document order: the member each declares and the binding of
+/// its name.
+fn declarations_of(
+    workspace: &Workspace,
+    file_uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    binder: &mut DeclLocCache,
+) -> Result<Vec<(MemberKey, BindKey)>, String> {
     let objects = al_syntax::find_object_declarations(tree, text);
     if objects.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let source = text.as_bytes();
     let mut declarations: Vec<(tree_sitter::Range, String)> = Vec::new();
@@ -123,6 +316,7 @@ fn record_member_bindings(
             }
         }
     });
+    let mut found = Vec::new();
     for (name_range, name) in declarations {
         // Attribute the member to the object whose range contains it: a
         // file declaring a table then its card page has members in both.
@@ -136,16 +330,16 @@ fn record_member_bindings(
         let declaration = binder
             .decl_loc_for_reference(workspace, file_uri, text, tree, &name_range)
             .map_err(|error| error.to_string())?;
-        member_bindings.insert(
+        found.push((
             (
                 object.kind.to_lowercase(),
                 object.name.to_lowercase(),
                 al_syntax::clean_identifier(&name).to_lowercase(),
             ),
             declaration,
-        );
+        ));
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Walk a single file's parse tree once, recording the *name* of every
@@ -174,12 +368,47 @@ fn record_file(
     member_bindings: &HashMap<MemberKey, BindKey>,
     seen: &mut Occurrences,
 ) -> Result<(), String> {
-    let uri_str = &file_uri.to_string();
+    let uri_str = file_uri.to_string();
+    let sites = sites_of(
+        workspace,
+        file_uri,
+        text,
+        tree,
+        binder,
+        |member| member_bindings.get(member).cloned(),
+        Some,
+    )?;
+    for (declaration, line, character) in sites {
+        seen.entry(declaration)
+            .or_default()
+            .insert((uri_str.clone(), line, character));
+    }
+    Ok(())
+}
+
+/// The call sites and `[EventSubscriber]` arguments of one file, each with
+/// what it binds to, as `(target, line, character)`. `member` maps a
+/// subscriber's `(kind, object, event)` and `bind` a call's binding to the
+/// target. Sites they map to `None` are left out.
+fn sites_of<T>(
+    workspace: &Workspace,
+    file_uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    binder: &mut DeclLocCache,
+    member: impl Fn(&MemberKey) -> Option<T>,
+    bind: impl Fn(BindKey) -> Option<T>,
+) -> Result<Vec<(T, u32, u32)>, String> {
     let source_bytes = text.as_bytes();
+    let mut sites = Vec::new();
     let mut call_sites = Vec::new();
     al_syntax::walk_tree(tree.root_node(), &mut |node| {
         if node.kind() == "attribute" {
-            record_event_subscriber_reference(node, uri_str, source_bytes, member_bindings, seen);
+            if let Some((key, line, character)) = event_subscriber_reference(node, source_bytes) {
+                if let Some(target) = member(&key) {
+                    sites.push((target, line, character));
+                }
+            }
             return;
         }
         if matches!(node.kind(), "identifier" | "quoted_identifier")
@@ -189,42 +418,38 @@ fn record_file(
         }
     });
     for ts_range in call_sites {
+        if al_project::cancel::cancelled() {
+            return Err(CANCELLED.to_string());
+        }
         let lsp_range = al_syntax::ts_range_to_syntax(&ts_range, source_bytes);
         let declaration = binder
             .decl_loc_for_reference(workspace, file_uri, text, tree, &ts_range)
             .map_err(|error| error.to_string())?;
-        let key = (
-            uri_str.to_string(),
-            lsp_range.start.line,
-            lsp_range.start.character,
-        );
-        seen.entry(declaration).or_default().insert(key);
+        if let Some(target) = bind(declaration) {
+            sites.push((target, lsp_range.start.line, lsp_range.start.character));
+        }
     }
-    Ok(())
+    Ok(sites)
 }
 
-fn record_event_subscriber_reference(
+/// The `(kind, object, event)` an `[EventSubscriber]` attribute names, and
+/// the range of its event argument.
+fn event_subscriber_reference(
     node: tree_sitter::Node<'_>,
-    uri_str: &str,
     source: &[u8],
-    member_bindings: &HashMap<MemberKey, BindKey>,
-    seen: &mut Occurrences,
-) {
+) -> Option<(MemberKey, u32, u32)> {
     let attr_name = node
         .child_by_field_name("name")
         .or_else(|| node.child(0))
         .and_then(|n| n.utf8_text(source).ok())
         .unwrap_or("");
     if !attr_name.trim().eq_ignore_ascii_case("EventSubscriber") {
-        return;
+        return None;
     }
     let mut cursor = node.walk();
-    let Some(arg_list) = node
+    let arg_list = node
         .children(&mut cursor)
-        .find(|child| child.kind() == "attribute_argument_list")
-    else {
-        return;
-    };
+        .find(|child| child.kind() == "attribute_argument_list")?;
     let mut arg_cursor = arg_list.walk();
     let args: Vec<_> = arg_list
         .children(&mut arg_cursor)
@@ -233,7 +458,7 @@ fn record_event_subscriber_reference(
     let (Some(kind_arg), Some(object_arg), Some(event_arg)) =
         (args.first(), args.get(1), args.get(2))
     else {
-        return;
+        return None;
     };
     let clean = |arg: &tree_sitter::Node<'_>| {
         arg.utf8_text(source)
@@ -243,13 +468,6 @@ fn record_event_subscriber_reference(
             .to_lowercase()
     };
     let member_key = (clean(kind_arg), clean(object_arg), clean(event_arg));
-    let Some(declaration) = member_bindings.get(&member_key) else {
-        return;
-    };
     let range = al_syntax::ts_range_to_syntax(&event_arg.range(), source);
-    seen.entry(declaration.clone()).or_default().insert((
-        uri_str.to_string(),
-        range.start.line,
-        range.start.character,
-    ));
+    Some((member_key, range.start.line, range.start.character))
 }
