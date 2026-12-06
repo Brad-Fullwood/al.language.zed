@@ -77,9 +77,10 @@ fn release_unavailable_message(tag: &str, underlying: &str, windows: bool) -> St
         )
     } else {
         format!(
-            "Either run `make install` in the extension repo, which installs the \
-             matching al-lsp, or use a release tagged {tag} from \
-             https://github.com/{GITHUB_REPO}/releases."
+            "Either run `make install` (or `make install-files` if already built) in the \
+             extension repo, which installs the matching al-lsp into the extension's \
+             work directory (uninstalling the extension in Zed clears it), or use a \
+             release tagged {tag} from https://github.com/{GITHUB_REPO}/releases."
         )
     };
     format!(

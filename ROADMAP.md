@@ -12,6 +12,10 @@ hide implementation or verification work this project can do.
 
 - The generated `tree-sitter-al` grammar is the one parser used by Zed and the
   Rust syntax layer.
+- Future editor enhancement: feed Zed's document outline and conditional
+  highlighting from the server parse (which receives `app.json`
+  `preprocessorSymbols`) so `#if SYMBOL` blocks match between the Wasm editor
+  queries and `al-lsp`.
 - The pinned BCApps/ALAppExtensions corpus contains 46,389 AL files and parses
   at 46,389/46,389. Focused valid and invalid fixtures remain mandatory because
   a corpus parse rate alone cannot prove node-shape correctness.

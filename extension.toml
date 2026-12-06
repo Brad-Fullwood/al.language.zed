@@ -36,4 +36,4 @@ name = "AL Tools"
 #        <(echo "extension"; cd tree-sitter-al && git rev-parse HEAD)
 [grammars.al]
 repository = "https://github.com/Brad-Fullwood/AL-Tree-Sitter"
-rev = "8b072848a72f60b29c453d8322a763e9e34b8614"
+rev = "e5ae28414a95a142c3c2740e4dc76eef3b9eb123"

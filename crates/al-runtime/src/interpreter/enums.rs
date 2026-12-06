@@ -549,14 +549,68 @@ mod tests {
         let value = option("Package Enum", "Second", 1);
         let error = error_of(dispatch_call(None, "Format", vec![value.clone()], &mut ctx));
         assert_eq!(error.error_type.as_deref(), Some(ERROR_TYPE_UNSUPPORTED));
-        // The ordinal needs no declaration.
-        let ordinal = dispatch_call(
+        // Format 1 also renders the caption, so it needs the enum declaration.
+        let error_fmt1 = error_of(dispatch_call(
             None,
             "Format",
-            vec![value, Value::Integer(0), Value::Integer(2)],
+            vec![value.clone(), Value::Integer(0), Value::Integer(1)],
             &mut ctx,
+        ));
+        assert_eq!(
+            error_fmt1.error_type.as_deref(),
+            Some(ERROR_TYPE_UNSUPPORTED)
         );
-        assert_eq!(ok(ordinal), Value::Text("1".into()));
+        // StrSubstNo formats captions too, so a package enum raises the gap.
+        let error_subst = error_of(dispatch_call(
+            None,
+            "StrSubstNo",
+            vec![Value::Text("%1".into()), value.clone()],
+            &mut ctx,
+        ));
+        assert_eq!(
+            error_subst.error_type.as_deref(),
+            Some(ERROR_TYPE_UNSUPPORTED)
+        );
+        // Evaluate needs the enum members/captions, so a package enum reports the gap.
+        let eval_err = evaluate_option(&ctx, &value, "Second")
+            .expect_err("package enum Evaluate must report a gap");
+        assert!(eval_err.contains("Package Enum"), "{eval_err}");
+        let eval_fail_err = evaluate_option_failure(&ctx, &value, "Bogus")
+            .expect_err("package enum Evaluate failure must report a gap");
+        assert!(eval_fail_err.contains("Package Enum"), "{eval_fail_err}");
+        // Static methods that inspect members raise the gap; AsInteger and ordinal formats (2, 9) do not.
+        for method in ["Names", "Ordinals"] {
+            let static_err = error_of(dispatch_enum_static("Package Enum", method, &[], &ctx));
+            assert_eq!(
+                static_err.error_type.as_deref(),
+                Some(ERROR_TYPE_UNSUPPORTED),
+                "{method}"
+            );
+        }
+        let from_int_err = error_of(dispatch_enum_static(
+            "Package Enum",
+            "FromInteger",
+            &[Value::Integer(1)],
+            &ctx,
+        ));
+        assert_eq!(
+            from_int_err.error_type.as_deref(),
+            Some(ERROR_TYPE_UNSUPPORTED)
+        );
+        assert_eq!(
+            ok(dispatch_enum_method(&value, "AsInteger", &[], &ctx)),
+            Value::Integer(1)
+        );
+        // The ordinal needs no declaration.
+        for fmt in [2, 9] {
+            let ordinal = dispatch_call(
+                None,
+                "Format",
+                vec![value.clone(), Value::Integer(0), Value::Integer(fmt)],
+                &mut ctx,
+            );
+            assert_eq!(ok(ordinal), Value::Text("1".into()));
+        }
     }
 
     #[test]

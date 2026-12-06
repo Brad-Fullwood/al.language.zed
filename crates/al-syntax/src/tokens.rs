@@ -459,8 +459,8 @@ fn classify_name_like_node(
                 None
             }
         }
-        // key_declaration covers: table keys, query/report dataitems, query/report columns,
-        // xmlport table elements. Discriminate by the keyword child.
+        // key_declaration covers table keys (`key(...)`); dataitems, columns and
+        // xmlport table elements parse as object_section and are classified there.
         "key_declaration" => classify_key_declaration_name(node, parent, source),
         "enum_value_declaration" => Some(token_types::ENUM_MEMBER),
         // Namespace declarations — distinct custom token from standard NAMESPACE (idx 11).
@@ -1066,9 +1066,6 @@ fn classify_key_declaration_name(node: Node, declaration: Node, source: &[u8]) -
 
     match kw.as_str() {
         "key" => Some(token_types::TABLE_KEY),
-        "dataitem" => Some(data_item_type(node)),
-        "column" => Some(token_types::QUERY_COLUMN),
-        "tableelement" => Some(token_types::XMLPORT_TABLE_ELEMENT),
         _ => None,
     }
 }

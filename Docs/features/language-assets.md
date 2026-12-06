@@ -21,7 +21,7 @@ files, snippets, themes, and JSON schemas for project files.
 | `config.toml` | Zed language registration: name "AL", grammar "al", `.al` suffix, `//` and `/* */` comments, bracket pairs with their autoclose and newline rules, word chars, `al-lsp` server |
 | `highlights.scm` | syntax highlighting: keywords, types (including the element types in `List of [...]`, `Dictionary of [...]` and `array[N] of`), object names, procedure, trigger and event names, calls, variables, labels and parameters (including names that are keywords), properties, attributes, literals, comments, preprocessor directives and inactive code, operators (including a leading sign) and punctuation. The keyword lists and the capture for each token class come from the TextMate grammar in Microsoft's AL extension |
 | `outline.scm` | document outline (objects, procedures/triggers, events, keys, enum values, and the executable scopes nested under a callable: `if`, `case`, `for`, `foreach`, `while`, `repeat` and `with`, each named after its own expression, and `begin`, named by its keyword) |
-| `locals.scm` | scopes (the file, objects, procedures, triggers, events, `begin` blocks, `if`, `case`, loops and `with`), definitions (objects, procedures, triggers, events, variables, labels and parameters, including names that are keywords) and references (identifiers, and a variable named after a keyword where it is a loop variable or a value) |
+| `locals.scm` | scopes (the file, objects, procedures, triggers, events, `begin` blocks, `if`, `case`, loops and `with`), definitions (objects, procedures, triggers, events, variables, labels and parameters, including names that are keywords) and references (identifiers, and a variable named after a keyword where it is a loop variable or a value). Zed does not load this file (Zed's documentation for language extensions does not list `locals.scm`); it is kept because the grammar crate exports it as `LOCALS_QUERY` for other tree-sitter users |
 | `textobjects.scm` | text objects: procedures, triggers and events as functions (the `begin` block as the inside), objects, sections and keys as classes, and comments |
 | `folds.scm` | folding regions (objects, sections, keys, enum values, procedures, triggers, events, `var` sections, blocks, control statements, case branches, argument lists, `#region` blocks). Zed does not load this file (Zed's documentation for language extensions lists the query files it reads, and `folds.scm` is not one of them). Folding in Zed comes from the folding ranges of `al-lsp`, which also fold `#region` blocks. The file is kept because the grammar crate exports the same query as `FOLDS_QUERY` for other tree-sitter users. |
 | `indents.scm` | auto-indentation rules |
@@ -93,9 +93,13 @@ same common patterns plus event/test scaffolds.
 
 Driving the editor assets from generators with a single source of truth (the grammar and BC theme
 data) prevents the classic drift where the highlighter, the outline, and the analyzer disagree.
-Tree-sitter queries give Zed structural awareness (folds, text objects, locals) that a flat TextMate
+Tree-sitter queries give Zed structural awareness (highlights, outline, indents, brackets, text objects, runnables) that a flat TextMate
 grammar cannot, and the generated-file discipline (with `make language` + release-hygiene drift checks)
-keeps Zed's parse view in sync with the native parser.
+keeps Zed's grammar and queries in sync with the native parser. One intentional boundary remains:
+the Wasm grammar that Zed runs has no access to `app.json`'s `preprocessorSymbols`, so Zed's
+query-driven highlighting, outline and indentation follow the grammar's default `#if` branch,
+whereas diagnostics, symbols, folding and navigation from `al-lsp` parse with the owning app's
+`preprocessorSymbols`.
 
 ## How to use
 
