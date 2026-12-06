@@ -214,7 +214,9 @@ The Zed extension resolves `al-lsp` in this order:
    `al-lsp --version` line of the copy, after checking that the copy reports it. The debug build
    is not installed: on a 146 file project its native pass took 11 to 40 s against 1.2 to 2 s,
    so the edited file got no diagnostics until typing stopped, and it used up to 2.8 times the
-   CPU of a release build.
+   CPU of a release build. Uninstalling the extension in Zed clears `extensions/work/al/`
+   (including `dev/al-lsp`), so run `zed: install dev extension` (or **Rebuild** in Zed's
+   Extensions panel) before `make install`, or run `make install-files` afterward if already built.
 2. The GitHub release tagged `v<extension version>`. It is never "latest". Directories of other versions
    are deleted. A missing release or a failed download gives one error naming the version and both
    routes.

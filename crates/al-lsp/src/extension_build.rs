@@ -147,10 +147,11 @@ fn mismatch_message_on(
         )
     } else {
         format!(
-            "{head} Run `make install` in the extension repo to rebuild al-lsp and the \
-             extension from the same commit, then run `zed: install dev extension` \
-             in Zed and choose the clone so Zed loads the rebuilt extension. To use \
-             the release download instead, delete {} and restart the language server.",
+            "{head} Click Rebuild on the AL extension in Zed's Extensions panel (or run \
+             `zed: install dev extension` and choose the clone), then run `make install` \
+             in the extension repo so both come from the same commit (uninstalling the \
+             extension in Zed wipes its work directory, so run `make install` afterward). \
+             To use the release download instead, delete {} and restart the language server.",
             exe.display()
         )
     })
@@ -252,6 +253,10 @@ mod tests {
         assert!(message.contains("0.5.0+git.aaaaaaaaaaaa"), "{message}");
         assert!(message.contains("make install"), "{message}");
         assert!(message.contains("zed: install dev extension"), "{message}");
+        assert!(
+            message.find("zed: install dev extension") < message.find("make install"),
+            "dev extension install must be named before make install: {message}"
+        );
         assert!(!message.contains("PATH"), "{message}");
         assert!(
             message.contains("delete /home/u/.local/bin/al-lsp "),

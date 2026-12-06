@@ -230,7 +230,7 @@ install-status:
 	 elif [ -e "$$link" ]; then echo "dev ext link: $$link is not a link to this clone"; \
 	 else echo "dev ext link: missing"; fi
 	@echo ""
-	@echo "Left to do in Zed: run 'zed: install dev extension' and choose this clone, the first time and after each pull, so Zed loads the extension built from the same commit as al-lsp."
+	@echo "Left to do in Zed: the first time, run 'zed: install dev extension' and choose this clone; after a pull, click 'Rebuild' on the AL extension in Zed's Extensions panel so Zed loads the matching extension without wiping $(ZED_WORK_DIR)/dev. If you uninstall and reinstall the dev extension in Zed, run 'make install-files' afterward."
 
 # ── One-shot dev environment setup ───────────────────────────────
 # Installs prerequisites, then builds and copies everything. Run once
