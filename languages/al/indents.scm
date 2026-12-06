@@ -1,28 +1,28 @@
 ; Indentation rules for AL
 
+; Braced object, section, key, enum value and block bodies.
+(object_body "}"? @end) @indent
+(braced_block "}"? @end) @indent
+
+; Compound and control-flow blocks.
+(begin_end_block (kw_end)? @end) @indent
+(case_statement (kw_end)? @end) @indent
+(case_statement (kw_else) @start (kw_end)? @end) @indent
+(case_branch) @indent
+(repeat_statement (kw_until)? @end) @indent
+
 [
-  (object_declaration)
-  (procedure_declaration)
-  (trigger_declaration)
   (if_statement)
-  (case_statement)
-  (repeat_statement)
   (while_statement)
   (for_statement)
   (foreach_statement)
-  (braced_block)
-  (begin_end_block)
+  (with_statement)
+  (asserterror_statement)
   (var_section)
   (object_var_section)
 ] @indent
 
-[
-  "}"
-  (kw_end)
-  (kw_until)
-] @outdent
-
 ; Only IF takes an outdented ELSE. In a CASE statement the ELSE arm sits at the
-; same level as the case labels, which is what the (case_statement) @indent
-; above already produces.
+; same level as the case labels (one level inside case_statement), and its body
+; indents one further level via the (kw_else) @start rule above.
 (if_statement (kw_else) @outdent)
