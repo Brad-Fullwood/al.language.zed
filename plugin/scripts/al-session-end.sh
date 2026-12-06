@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# SessionEnd hook. In an AL project, stop the al-lsp daemon this session
-# started. Anywhere else, do nothing.
+# SessionEnd hook. In an AL project, stop the project's al-lsp daemon, which
+# another open session on the same project may still be using. Anywhere else,
+# do nothing.
 #
 # The daemon holds the dependency source index, which reaches gigabytes on a
 # project with Base Application, and nothing releases it while the daemon

@@ -165,7 +165,7 @@ pub async fn acquire_token_with_settings(
                     return Ok(tok.access_token.clone());
                 }
                 Err(e) => {
-                    debug!(error = %e, "Refresh failed, doing interactive sign-in");
+                    debug!(error = %e.log_text(), "Refresh failed, doing interactive sign-in");
                     refresh_error = Some(e);
                 }
             }
@@ -185,7 +185,7 @@ pub async fn acquire_token_with_settings(
                 return Ok(tok.access_token.clone());
             }
             Err(e) => {
-                debug!(error = %e, "AL cache refresh token not accepted");
+                debug!(error = %e.log_text(), "AL cache refresh token not accepted");
                 refresh_error.get_or_insert(e);
             }
         }
@@ -240,7 +240,7 @@ pub(super) async fn interactive_sign_in(
     match browser_auth_flow(client, tenant, auth, on_message).await {
         Ok(tok) => return Ok(tok),
         Err(e) => {
-            debug!(error = %e, "Browser auth flow failed, trying device code");
+            debug!(error = %e.log_text(), "Browser auth flow failed, trying device code");
             on_message(&format!(
                 "Browser sign-in failed ({e}), falling back to device code..."
             ));

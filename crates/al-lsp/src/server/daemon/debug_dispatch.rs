@@ -466,7 +466,9 @@ pub(super) async fn acquire_bc_token(
                 &settings,
                 sign_in,
                 |message| {
-                    tracing::info!("Business Central authentication: {message}");
+                    // The text goes to the user. It can hold a sign-in code or
+                    // the Entra error, so the log only records that it was shown.
+                    tracing::info!("Business Central authentication message shown to the user");
                     al_symbols::oauth::announce(message);
                 },
             )
@@ -619,7 +621,10 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                         // Business Central and has no Drop, so dropping it
                         // here left the debugger attached.
                         if let Err(stop_error) = session.stop().await {
-                            tracing::warn!(%stop_error, "debug start: stopping the unused session failed");
+                            tracing::warn!(
+                                stop_error = %stop_error.log_text(),
+                                "debug start: stopping the unused session failed"
+                            );
                         }
                         return Response::error(
                             id,
@@ -641,7 +646,10 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             if let Err(message) = retained_guard {
                 drop(slot);
                 if let Err(stop_error) = session.stop().await {
-                    tracing::warn!(%stop_error, "debug start: stopping the unused session failed");
+                    tracing::warn!(
+                        stop_error = %stop_error.log_text(),
+                        "debug start: stopping the unused session failed"
+                    );
                 }
                 return Response::error(id, error_codes::INVALID_PARAMS, message);
             }
@@ -649,7 +657,10 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             // left the old one attached in Business Central.
             if let Some(mut old) = slot.take() {
                 if let Err(stop_error) = old.stop().await {
-                    tracing::warn!(%stop_error, "debug start: stopping the previous session failed");
+                    tracing::warn!(
+                        stop_error = %stop_error.log_text(),
+                        "debug start: stopping the previous session failed"
+                    );
                 }
             }
             *slot = Some(session);
@@ -1171,7 +1182,10 @@ pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
             return;
         };
         if let Err(error) = session.stop().await {
-            tracing::warn!(%error, "daemon: StopDebugging failed during shutdown");
+            tracing::warn!(
+                error = %error.log_text(),
+                "daemon: StopDebugging failed during shutdown"
+            );
         }
     };
     if tokio::time::timeout(FORGET_STOP_TIMEOUT, stop)
@@ -1203,7 +1217,10 @@ async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) 
                 match tokio::time::timeout(FORGET_STOP_TIMEOUT, session.stop()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        tracing::warn!(%error, "debug stop --forget: StopDebugging failed");
+                        tracing::warn!(
+                            error = %error.log_text(),
+                            "debug stop --forget: StopDebugging failed"
+                        );
                     }
                     Err(_) => tracing::warn!("debug stop --forget: StopDebugging timed out"),
                 }

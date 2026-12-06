@@ -63,20 +63,20 @@ feature pages for implementation details and limitations.
 | Routing transparency (`test-classify`) | ✅ | ❌ |
 | JUnit output / coverage | ✅ (static call-graph plus opt-in dynamic statement/path/MC/DC coverage) | partial (needs BC) |
 | Mutation testing | ✅ interpreter-routed, optionally parallel. Runs the unmutated suite first and refuses (no score, nonzero exit) when a test fails. Skips `Subtype = Test` codeunits unless `--files` names them | ❌ |
-| Test snapshot files | live capture/replay plus BC-free validation and file diff | partial (snapshot debugging) |
-| Base-app/package DB, unsupported record, HTTP/UI/report/platform tests | 🔷 classified `liveBc` and reported as skipped. Running them needs a TestRunnerHub client, not built yet (`testing-01-live-bc-dev-tests-endpoint-invented.md`) | 🔷 live BC |
+| Test snapshot files | BC-free validation and file diff. Live capture and replay are not available yet (they need the TestRunnerHub client) | partial (snapshot debugging) |
+| Base-app/package DB, unsupported record, HTTP/UI/report/platform tests | 🔷 classified `liveBc` and reported as skipped. Running them needs a TestRunnerHub client, not built yet | 🔷 live BC |
 
 ## Debugging
 
 | Capability | This project | Microsoft |
 | --- | --- | --- |
 | Debug adapter | ✅ native Rust DAP (direct SignalR/REST) | 🔷 `EditorServices.Host` |
-| Launch / attach / breakpoints (conditional) / step / stack / scopes / variables / evaluate | ✅ project files only, no dependency source (`dap-30-dependency-source-breakpoints`), evaluate differs (`dap-31-evaluate-array-index-and-large-strings`) | ✅ |
+| Launch / attach / breakpoints (conditional) / step / stack / scopes / variables / evaluate | ✅ project files only, no dependency source, evaluate sends array element access and large strings unchanged | ✅ |
 | Pause-while-running | ❌ (BC limitation) | ❌ (BC limitation) |
 | Profiling | ✅ start/status/stop through the snapshot debugger (sampling gives a `.alcpuprofile`, instrumentation saves the snapshot zip only), analyze | ✅ |
 | Snapshot debugging | ✅ capture in Zed, CLI and MCP, replay in Zed (see [snapshot-debugging](./features/snapshot-debugging.md)). `WebServiceClient` capture failed on the test Sandbox | ✅ |
 | BC runtime execution | 🔷 BC server | 🔷 BC server |
-| Delegate to Microsoft adapter | ⚠️ `al.useOfficialDap` cannot start the AL 18.1 host on Linux without a wrapper (`dap-50-legacy-dap-cannot-start-host-on-linux`) | n/a |
+| Delegate to Microsoft adapter | ⚠️ `al.useOfficialDap` cannot start the AL 18.1 host on Linux without a wrapper | n/a |
 
 ## Surfaces & automation
 
@@ -99,7 +99,7 @@ The project does not replace these. The Microsoft path is one setting away:
 - **Authoritative AL runtime semantics:** the Business Central server executes AL, and publish/runtime is
   the final compatibility validator for emitted `.app`s and for record/DB/HTTP/UI/report tests.
 - **Microsoft's altool LSP:** `al.useOfficialLsp` replaces the al-lsp process with `altool launchlspserver`. It is not the server VS Code runs and it lacks diagnostics, code actions, code lens and inlay hints. See [language-server](./features/language-server.md#microsoft-comparison).
-- **Official debug adapter:** `al.useOfficialDap` uses `EditorServices.Host`. On Linux with the AL 18.1 extension it does not start, see `dap-50-legacy-dap-cannot-start-host-on-linux`.
+- **Official debug adapter:** `al.useOfficialDap` uses `EditorServices.Host`. On Linux with the AL 18.1 extension it does not start without a wrapper script, see [debugging](./features/debugging-dap.md).
 
 ## Summary
 

@@ -67,7 +67,7 @@ restart/restart-frame, and step-back remain explicitly `false`.
 configuration phase, right after `initialized`) are queued per source rather than answered as
 permanently failed: the response reports `verified: false` with a "not started yet" message, and once
 the session starts each queued breakpoint is resolved/added on BC and a `breakpoint` event updates its
-verification (matched by `source.path` + `line`, since no BC id exists until then).
+verification. The queued response gives each breakpoint an id, and the `breakpoint` event sent after the session starts carries the same id.
 
 That capability boundary is based on the installed Microsoft AL 17.0.2273547 EditorServices protocol
 assembly and its live `HubBasedDebuggerService` contract, not on DAP type names alone. Its protocol
@@ -291,7 +291,7 @@ protocol handling to enforce
 can't. AL still *executes* on the BC runtime. The adapter controls and inspects that runtime and does
 not reimplement it.
 
-The service-backed contract is `make live-bc-contracts`. Its step that starts the test needs the TestRunnerHub client that is not built yet (`testing-01-live-bc-dev-tests-endpoint-invented.md`). It drives the real
+The service-backed contract is `make live-bc-contracts`. Its step that starts the test needs the TestRunnerHub client that is not built yet. It drives the real
 DAP framing and BC service through launch compilation, publication, attach,
 breakpoint verification, stack/scopes/locals, evaluation, step, continue, and
 disconnect. The profile requires explicit AAD configuration, test identity,
@@ -330,26 +330,22 @@ environment inputs. Missing external inputs exit as `UNAVAILABLE`, never passed.
 - Breakpoints and source display work only for files in the project folder. A breakpoint in dependency
   code (BaseApp, other apps) is reported `verified:false`, and frames in dependency code have no
   source because the `source` request is not served. The adapter calls `AddBreakpoint` only and never
-  `AddBreakpointByName`. See audit finding `dap-30-dependency-source-breakpoints`.
+  `AddBreakpointByName`.
 - `evaluate` sends the expression to BC unchanged. Microsoft rewrites array element access (`arr[2]`
   becomes `arr."[2]"`) and passes `AllowLargeStrings` for the debug console. Neither is done here, so
-  array element watches and strings over the normal limit may fail. The adapter calls `GetWatchNode` once, and passes the `WatchOption` argument from debugger major version 4. See audit finding
-  `dap-31-evaluate-array-index-and-large-strings`.
+  array element watches and strings over the normal limit may fail. The adapter calls `GetWatchNode` once, and passes the `WatchOption` argument from debugger major version 4.
 - Microsoft launch keys that are not in the native schema are dropped without a warning:
   `forceUpgrade`, `useSystemSessionForDeployment`, `applicationFamily`, `usePublicURLFromServer`,
   `sandboxName`, `disableHttpRequestTimeout`, `vsCodeAuthenticationProvider`. Publish never sends
   `ForceUpgrade` or `UseSystemSession`. `authentication` accepts only `MicrosoftEntraID` and `AAD`.
-  See audit finding `dap-33-launch-fields-silently-ignored`.
 - The `launchBrowser` URL differs from Microsoft's in three details. On-prem URLs lack `tenant=`. An
   object key is always sent, defaulting to Page 22, where Microsoft sends one only when
   `startupObjectId` is set. `applicationFamily` and a non-default `PublishEnvironment` suffix are not
   supported. A launch on the CDX Sandbox (BC 29, 2026-11-27) bound the browser session through this URL,
-  verified a breakpoint and stopped on it. See audit
-  finding `dap-34-browser-url-differs-from-microsoft`.
+  verified a breakpoint and stopped on it.
 - `--dap-legacy` (`al.useOfficialDap`) cannot start the Microsoft host on Linux with the AL 18.1
   extension. The adapter runs a file named `Microsoft.Dynamics.Nav.EditorServices.Host` directly, and
   that extension ships only `Microsoft.Dynamics.Nav.EditorServices.Host.dll` and `.exe` in `bin/`, with
   no `bin/linux/` apphost. Without `AL_EDITOR_SERVICES_PATH` it exits 1 with "EditorServices.Host not
   found". A `.dll` path fails with "Permission denied". It starts only when `AL_EDITOR_SERVICES_PATH`
   points to a wrapper script that runs `dotnet .../Microsoft.Dynamics.Nav.EditorServices.Host.dll "$@"`.
-  See audit finding `dap-50-legacy-dap-cannot-start-host-on-linux`.

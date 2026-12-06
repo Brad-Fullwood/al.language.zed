@@ -294,6 +294,84 @@ else
   fail "foreign alias left untouched" "exit $rc: $out"
 fi
 
+# Names and checksums of everything under the install dir and the work dir.
+snapshot_all() {
+  { find "$install_dir" "$work_dir" -print; find "$install_dir" "$work_dir" -type f -exec cksum {} +; } 2>/dev/null | sort || true
+}
+
+# A `bridge` folder in the bin directory that is not ours stops the install
+# before anything is copied, and its content stays.
+reset_tree
+mkdir -p "$install_dir/bridge/deep"
+printf 'keep me\n' > "$install_dir/bridge/deep/sentinel.txt"
+printf 'old lsp\n' > "$install_dir/al-lsp"
+before=$(snapshot_all)
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+after=$(snapshot_all)
+if [ "$rc" -ne 0 ] && grep -q "is not the bridge folder of an earlier" <<<"$out" \
+  && grep -qF "$install_dir/bridge" <<<"$out" \
+  && [ "$(cat "$install_dir/bridge/deep/sentinel.txt")" = "keep me" ] \
+  && [ -n "$before" ] && [ "$before" = "$after" ] && [ ! -e "$work_dir/dev/al-lsp" ]; then
+  pass "foreign bridge folder in the bin directory, nothing installed"
+else
+  fail "foreign bridge folder in the bin directory, nothing installed" "exit $rc: $out"
+fi
+
+# The same for a `bridge` that is a link: the folder it points at stays.
+reset_tree
+mkdir -p "$install_dir" "$t/elsewhere"
+printf 'keep me\n' > "$t/elsewhere/AlBridge.dll"
+ln -s "$t/elsewhere" "$install_dir/bridge"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && grep -q "is not the bridge folder of an earlier" <<<"$out" \
+  && [ -L "$install_dir/bridge" ] && [ "$(cat "$t/elsewhere/AlBridge.dll")" = "keep me" ] \
+  && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "bridge that is a link, nothing installed"
+else
+  fail "bridge that is a link, nothing installed" "exit $rc: $out"
+fi
+
+# The same for a file named `bridge`, and for a foreign folder in the Zed work dir.
+reset_tree
+mkdir -p "$install_dir"
+printf 'a program\n' > "$install_dir/bridge"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$install_dir/bridge")" = "a program" ] && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "file named bridge, nothing installed"
+else
+  fail "file named bridge, nothing installed" "exit $rc: $out"
+fi
+reset_tree
+mkdir -p "$work_dir/dev/bridge"
+printf 'keep me\n' > "$work_dir/dev/bridge/notes.txt"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "$work_dir/dev/bridge" <<<"$out" \
+  && [ "$(cat "$work_dir/dev/bridge/notes.txt")" = "keep me" ] && [ ! -e "$install_dir/al-lsp" ]; then
+  pass "foreign bridge folder in the work dir, nothing installed"
+else
+  fail "foreign bridge folder in the work dir, nothing installed" "exit $rc: $out"
+fi
+
+# The bridge of an earlier install is replaced as a whole, and an empty
+# `bridge` folder is taken over.
+reset_tree
+mkdir -p "$install_dir/bridge" "$work_dir/dev/bridge"
+printf 'old bridge\n' > "$install_dir/bridge/AlBridge.dll"
+printf 'left over\n' > "$install_dir/bridge/Old.Dependency.dll"
+rc=0
+out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$install_dir/bridge/AlBridge.dll")" = bridge ] \
+  && [ ! -e "$install_dir/bridge/Old.Dependency.dll" ] \
+  && [ "$(cat "$work_dir/dev/bridge/AlBridge.dll")" = bridge ]; then
+  pass "earlier bridge replaced, empty bridge folder taken over"
+else
+  fail "earlier bridge replaced, empty bridge folder taken over" "exit $rc: $out"
+fi
+
 # Our symlink alias becomes a regular copy of al-explorer.
 reset_tree
 mkdir -p "$install_dir"
@@ -333,6 +411,102 @@ if [ "$rc" -eq 0 ] && [ -n "$cargo_last" ] && [ -n "$files_guard" ] \
   pass "make -n install: cargo builds before install-files"
 else
   fail "make -n install: cargo builds before install-files" "exit $rc, last cargo line $cargo_last, install-files guard line $files_guard: $out"
+fi
+
+# Under parallel make the copy waits for the builds. A stub cargo holds the
+# al-lsp build on a FIFO until the wasm build has finished and a watcher has
+# looked for an early copy, then writes a new al-lsp. The installed al-lsp must
+# be that new one. The same case then runs on a copy of the Makefile in which
+# install-files and install-status are plain prerequisites of install, and has
+# to report the early copy there. The serial dry run above passes for both.
+par_dir=$t/par
+par_mutated=$t/par-mutated
+par_bin=$t/par-bin
+mkdir -p "$par_dir/scripts" "$par_mutated/scripts" "$par_bin"
+cp "$repo/Makefile" "$repo/extension.toml" "$par_dir/"
+cp "$repo/extension.toml" "$par_mutated/"
+tab=$'\t'
+sed -e 's/^install: install-build wasm$/install: install-build wasm install-files install-status/' \
+  -e "/^${tab}@\$(MAKE) --no-print-directory install-files\$/d" \
+  -e "/^${tab}@\$(MAKE) --no-print-directory install-status\$/d" \
+  "$repo/Makefile" > "$par_mutated/Makefile"
+stub "$par_dir/scripts/check-zed-wasm-component.sh" 'exit 0'
+stub "$par_mutated/scripts/check-zed-wasm-component.sh" 'exit 0'
+cat > "$par_bin/cargo" <<'STUB'
+#!/bin/sh
+case " $* " in
+  *" -p al-lsp "*)
+    : > "$PAR_MARKS/lsp-started"
+    read -r _ < "$PAR_FIFO"
+    printf '#!/bin/sh\necho "al-lsp 9.9.9 (parallel)"\n' > "$PAR_TARGET/editor/al-lsp.new"
+    chmod 755 "$PAR_TARGET/editor/al-lsp.new"
+    mv -f "$PAR_TARGET/editor/al-lsp.new" "$PAR_TARGET/editor/al-lsp"
+    ;;
+  *" -p al-explorer "*) ;;
+  *" -p zed-al "*) : > "$PAR_MARKS/wasm-done" ;;
+  *) echo "stub cargo: unexpected arguments: $*" >&2; exit 1 ;;
+esac
+STUB
+chmod 755 "$par_bin/cargo"
+
+# $1 = directory with the Makefile to run. Sets par_rc, par_out, par_early and
+# par_version.
+parallel_install_case() {
+  local dir=$1 fifo=$t/par-fifo marks=$t/par-marks watcher i
+  reset_tree
+  rm -rf "$marks" "$fifo"
+  mkdir -p "$marks"
+  mkfifo "$fifo"
+  # Held open for reading and writing, so neither side blocks on the open and
+  # the release line stays in the pipe until the stub reads it.
+  exec 9<>"$fifo"
+  (
+    i=0
+    until [ -e "$marks/lsp-started" ] && [ -e "$marks/wasm-done" ]; do
+      i=$((i + 1))
+      [ "$i" -le 600 ] || break
+      sleep 0.1
+    done
+    i=0
+    while [ "$i" -lt 30 ]; do
+      if [ -e "$install_dir/al-lsp" ] || [ -e "$install_dir/.al-install.tmp" ]; then
+        : > "$marks/early-copy"
+        break
+      fi
+      i=$((i + 1))
+      sleep 0.1
+    done
+    echo go >&9
+  ) &
+  watcher=$!
+  par_rc=0
+  par_out=$(PAR_FIFO="$fifo" PAR_MARKS="$marks" PAR_TARGET="$target_dir" PATH="$par_bin:$PATH" \
+    run_make "$dir" -j4 install 2>&1) || par_rc=$?
+  wait "$watcher" || true
+  exec 9>&-
+  par_early=no
+  [ ! -e "$marks/early-copy" ] || par_early=yes
+  par_version=$("$install_dir/al-lsp" --version 2>/dev/null || true)
+}
+
+parallel_install_case "$par_dir"
+if [ "$par_rc" -eq 0 ] && [ "$par_early" = no ] && [ "$par_version" = "al-lsp 9.9.9 (parallel)" ] \
+  && [ "$(cat "$work_dir/dev/BUILD")" = "al-lsp 9.9.9 (parallel)" ]; then
+  pass "make -j4 install: the copy takes the al-lsp the build has just written"
+else
+  fail "make -j4 install: the copy takes the al-lsp the build has just written" "exit $par_rc, early copy $par_early, installed '$par_version': $par_out"
+fi
+
+if grep -qx 'install: install-build wasm install-files install-status' "$par_mutated/Makefile" \
+  && ! grep -q -- '--no-print-directory install-status' "$par_mutated/Makefile"; then
+  parallel_install_case "$par_mutated"
+  if [ "$par_early" = yes ] && [ "$par_version" != "al-lsp 9.9.9 (parallel)" ]; then
+    pass "make -j4 install: install steps as plain prerequisites are caught copying early"
+  else
+    fail "make -j4 install: install steps as plain prerequisites are caught copying early" "exit $par_rc, early copy $par_early, installed '$par_version': $par_out"
+  fi
+else
+  fail "make -j4 install: mutated Makefile" "the install rule no longer has the form this case rewrites"
 fi
 
 # install-build writes the al-explorer build messages, which install-files reads.

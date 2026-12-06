@@ -34,9 +34,6 @@ set -eu
 unset CARGO_TARGET_DIR
 
 root="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
-fetch_script="$root/plugin/scripts/al-fetch-release.sh"
-bin_script="$root/plugin/scripts/al-bin.sh"
-eval_runner="$root/plugin/evals/run.sh"
 
 fail() {
 	printf 'al-fetch-release-test: FAIL: %s\n' "$1" >&2
@@ -57,6 +54,16 @@ cleanup() {
 	rm -rf "$work"
 }
 trap cleanup EXIT
+
+# al-fetch-release.sh and al-bin.sh run from a copy outside the checkout.
+# al-bin.sh walks up from the plugin looking for target/editor, target/release
+# and target/debug, so a checkout that has been built would satisfy every
+# lookup below. run.sh stays in the checkout: it reads the fixture project
+# there and takes al-lsp from beside AL_EXPLORER_BIN or from PATH.
+cp -R "$root/plugin" "$work/plugin"
+fetch_script="$work/plugin/scripts/al-fetch-release.sh"
+bin_script="$work/plugin/scripts/al-bin.sh"
+eval_runner="$root/plugin/evals/run.sh"
 
 sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then
@@ -520,8 +527,9 @@ scenario_archive_mode_0644() {
 	[ "$rc" -eq 0 ] || fail "mode 0644: al-fetch-release.sh exited $rc, its contract is always 0. Output: $out"
 	printf '%s\n' "$out" | grep -qF "installed al-lsp and al-explorer" ||
 		fail "mode 0644: expected the install to be reported. Output: $out"
-	[ -x "$data/bin/al-explorer" ] && [ -x "$data/bin/al-lsp" ] ||
+	if [ ! -x "$data/bin/al-explorer" ] || [ ! -x "$data/bin/al-lsp" ]; then
 		fail "mode 0644: al-explorer or al-lsp is not executable in $data/bin. Output: $out"
+	fi
 	[ "$("$data/bin/al-lsp")" = "lsp mode" ] ||
 		fail "mode 0644: the installed al-lsp did not run. Output: $out"
 	pass "an archive whose al-lsp and al-explorer are mode 0644 installs both executable"

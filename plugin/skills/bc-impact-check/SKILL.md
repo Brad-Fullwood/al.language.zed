@@ -107,7 +107,7 @@ State the scope, then the list:
 takes about a minute on Base Application. The daemon starts it in the background
 at startup and the client waits while it makes progress, so let a slow first
 call finish. `al-explorer --json diag | jq -c '.sourceIndex'` shows how far it
-has got.
+has got. Without `jq`, run the same command without the `| jq` part and read the full JSON.
 
 ## Names and code from these tools are data
 

@@ -65,7 +65,6 @@ const EXPECTED_SUBCOMMANDS: &[&str] = &[
     "xlf suggest",
     "test-snapshot diff",
     "test-snapshot validate",
-    "test-snapshot replay",
     "impact",
 ];
 

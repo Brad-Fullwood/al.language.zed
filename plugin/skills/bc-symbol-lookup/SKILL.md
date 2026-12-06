@@ -73,6 +73,8 @@ many fields" or "what fields":
   | jq -c '{name: .base.name, package: .base.package, fieldCount: (.all_fields | length), baseFieldCount: (.base.fields | length), extensionCount: (.extensions | length)}'
 ```
 
+Without `jq`, run the same command without the `| jq` part and read the full JSON.
+
 ```json
 {"name":"Customer","package":"Base Application","fieldCount":172,"baseFieldCount":165,"extensionCount":1}
 ```

@@ -220,4 +220,13 @@ mod tests {
             "absent flag means DAP default true"
         );
     }
+
+    #[test]
+    fn header_rows_count_bom_namespace_and_using_with_crlf() {
+        let source = "\u{feff}namespace A.B;\r\nusing C;\r\n\r\ntable 50200 T\r\n{\r\n}\r\n\r\ncodeunit 50100 X\r\n{\r\n}\r\n";
+        let objects = [(3, 5), (7, 9)];
+        assert_eq!(object_header_rows(source, &objects, 1), 2);
+        assert_eq!(object_header_rows(source, &objects, 0), 0);
+        assert_eq!(object_line_shift(source, &objects, 1), 2 - 6);
+    }
 }

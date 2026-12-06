@@ -2,7 +2,7 @@
 
 use tracing::warn;
 
-use crate::dap::bc_debug::{percent_encode_url, BcDebugConfig};
+use crate::dap::bc_debug::BcDebugConfig;
 use crate::dap::{DapError, Result};
 
 /// Build the browser URL that opens the BC debug context for a launch session.
@@ -46,8 +46,9 @@ pub fn build_debug_browser_url_with_affinity(
             })?
             .to_string()
     } else {
-        let tenant = percent_encode_url(&config.tenant);
-        let env = percent_encode_url(config.environment_name.as_deref().unwrap_or("sandbox"));
+        let (tenant, env) = config
+            .cloud_segments()
+            .map_err(DapError::ConnectionFailed)?;
         format!("https://businesscentral.dynamics.com/{tenant}/{env}/")
     };
     let mut url = url::Url::parse(&base).map_err(|error| {
@@ -253,6 +254,20 @@ mod tests {
             !url.contains(":7049"),
             "developer-services port must not leak into Web client URL: {url}"
         );
+    }
+
+    #[test]
+    fn cloud_browser_url_refuses_a_dot_tenant() {
+        let config = BcDebugConfig {
+            environment_type: "Sandbox".to_string(),
+            tenant: "..".to_string(),
+            environment_name: Some("Sbx".to_string()),
+            ..Default::default()
+        };
+        let error = build_debug_browser_url(&config, "abc123", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tenant"), "{error}");
     }
 
     #[test]

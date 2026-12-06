@@ -22,6 +22,13 @@ log() {
 	printf '%s\n' "$*" >&2
 }
 
+# Prints $1 as one shell word in single quotes, for a command the user pastes.
+# Inside single quotes the shell expands nothing, so a dollar sign, a double
+# quote or a space in a path stays as it is. An apostrophe is written as '\''.
+sh_quote() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 usage_error() {
 	log "al-bin.sh: $1"
 	log "usage: al-bin.sh <al-explorer|al-lsp> [args...], or al-bin.sh --resolve"
@@ -147,9 +154,12 @@ if [ -z "$bin_dir" ]; then
 		log "     curl -fLO $release_url/$asset"
 		log "     curl -fLO $release_url/checksums.txt"
 		# Old shasum (Digest::SHA before 6.01) rejects --ignore-missing, so the step
-		# greps out the one asset line and checks only that.
-		log "     grep -F -e \"  $asset\" -e \" *$asset\" checksums.txt | $sum_cmd -c -"
-		log "     mkdir -p \"$data_bin\""
+		# greps out the one asset line and checks only that. The && stops the step
+		# when checksums.txt has no line for the asset, whatever the checksum tool
+		# does with an empty list. The check, the mkdir and the extract are one line
+		# joined by &&: lines pasted as a block run one by one, so an extract on a
+		# line of its own would run after a failed check.
+		check_step="grep -F -e \"  $asset\" -e \" *$asset\" checksums.txt > $asset.sha256 && $sum_cmd -c $asset.sha256"
 		case "$asset" in
 		*.zip)
 			# PowerShell reads an MSYS path such as /c/Users/me as C:\c\Users\me,
@@ -159,12 +169,14 @@ if [ -z "$bin_dir" ]; then
 				win_bin=$(cygpath -w "$data_bin")
 			fi
 			# A single quote in the path would end the PowerShell string early, so double it.
+			# The whole PowerShell program is then one single quoted word for Bash.
 			q="'"
 			win_bin=${win_bin//$q/$q$q}
-			log "     powershell -NoProfile -Command \"Expand-Archive -Force $asset '$win_bin'\""
+			extract_step="powershell -NoProfile -Command $(sh_quote "Expand-Archive -Force $asset '$win_bin'")"
 			;;
-		*) log "     tar -xzf $asset -C \"$data_bin\"" ;;
+		*) extract_step="tar -xzf $asset -C $(sh_quote "$data_bin")" ;;
 		esac
+		log "     $check_step && mkdir -p $(sh_quote "$data_bin") && $extract_step"
 	else
 		log "   No archive is published for this platform ($(uname -s) $(uname -m))."
 	fi
