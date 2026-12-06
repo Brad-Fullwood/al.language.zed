@@ -49,7 +49,8 @@ character in error text and in the names `search`, `object`, `by-id`, `packages`
 mode escapes the same characters as JSON does (`\u001b`).
 
 Human and JSON modes also share exit codes. `0` means the requested check passed, `1` means an
-error or blocking findings, `3` means the tenant guard refused the connection, `4` means
+error or blocking findings, `2` means the command line did not parse (in JSON mode the usage error
+is printed as the `{ "error": "…" }` object on stdout), `3` means the tenant guard refused the connection, `4` means
 `test-run` selected tests and none of them ran (each was skipped or none was found), and `75` is
 `doctor`'s answer while the daemon is still loading the workspace. Complexity hotspots, any
 dead-code finding, SQL anti-patterns,

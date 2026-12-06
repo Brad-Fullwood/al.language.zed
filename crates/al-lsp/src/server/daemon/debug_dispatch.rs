@@ -1286,10 +1286,19 @@ pub(super) async fn stop_debug_session_on_shutdown(workspace: &Workspace) {
 async fn debug_stop(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
     use al_protocol::jsonrpc::error_codes;
 
-    let forget = params
-        .get("forget")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    // A `forget` of another type is an error: read as false, it sent a stop
+    // that the caller asked to skip.
+    let forget = match params.get("forget") {
+        None => false,
+        Some(serde_json::Value::Bool(forget)) => *forget,
+        Some(_) => {
+            return Response::error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "'forget' must be a boolean when supplied",
+            );
+        }
+    };
     abort_bind_pump(&workspace.debug_session);
     let mut guard = workspace.debug_session.lock().await;
     if forget {
@@ -2958,6 +2967,34 @@ mod review_a2_tests {
             .unwrap();
         assert_eq!(response.status(), 302);
         elsewhere.verify().await;
+    }
+
+    /// A `forget` that is not a boolean is refused, and no stop is sent.
+    #[tokio::test]
+    async fn a_forget_of_another_type_is_refused() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        let ws = Workspace::new();
+        let config = BcDebugConfig {
+            environment_type: "OnPrem".into(),
+            ..BcDebugConfig::default()
+        };
+        let (session, sent) = NativeDebugSession::test_refusing_recorded_with_config(config, "x");
+        *ws.debug_session.lock().await = Some(session);
+        let response = debug_stop(&ws, 1, &serde_json::json!({"forget": "yes"})).await;
+        let error = response.error.expect("refused");
+        assert_eq!(
+            error.code,
+            al_protocol::jsonrpc::error_codes::INVALID_PARAMS
+        );
+        assert!(error.message.contains("'forget'"), "{}", error.message);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        assert!(ws.debug_session.lock().await.is_some());
     }
 
     /// `debug stop --forget` on a session whose tenant the guard refuses

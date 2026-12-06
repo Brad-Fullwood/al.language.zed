@@ -172,15 +172,55 @@ pub(crate) fn pad_center(s: String, width: usize) -> String {
 }
 
 pub fn run() -> std::process::ExitCode {
-    use clap::Parser;
+    use clap::Parser as _;
 
     // Default behaviour with no arguments is the TUI. Any subcommand
     // (`al-explorer search ...`, `al-explorer hover ...`) goes to the CLI.
-    if std::env::args().nth(1).is_some() {
-        let cli_args = cli::Cli::parse();
+    if std::env::args_os().nth(1).is_some() {
+        let cli_args = match cli::Cli::try_parse() {
+            Ok(cli_args) => cli_args,
+            Err(error) => return usage_error(error, std::env::args_os()),
+        };
         return cli::run(cli_args);
     }
     tui_exit_code(tui::run_tui())
+}
+
+/// The exit code of a command line that does not parse, the code clap uses.
+const USAGE_EXIT: u8 = 2;
+
+/// Report a command line that does not parse. Help and version text print as
+/// clap prints them. When the line asks for JSON (`--json`, `--compact` or
+/// `--fields`), a usage error prints `{"error": ...}` on stdout, as other
+/// errors do in JSON mode. Both exit with [`USAGE_EXIT`].
+fn usage_error(
+    error: clap::Error,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> std::process::ExitCode {
+    use clap::error::ErrorKind;
+    let printed_by_clap = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if printed_by_clap || !json_requested(args) {
+        error.exit();
+    }
+    let message = error.render().to_string();
+    cli::commands::print_json(&serde_json::json!({ "error": message.trim() }));
+    std::process::ExitCode::from(USAGE_EXIT)
+}
+
+/// Whether a flag that selects JSON output appears before a `--`.
+fn json_requested(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| {
+            let arg = arg.to_string_lossy();
+            matches!(&*arg, "--json" | "--compact" | "--fields") || arg.starts_with("--fields=")
+        })
 }
 
 /// The TUI has left the alternate screen when this runs, so the error is visible on stderr.
