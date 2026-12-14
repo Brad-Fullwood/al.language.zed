@@ -372,7 +372,24 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
         ),
         "al_suggestevent" => object_result_schema(
             serde_json::json!({
-                "integrationPoints": {"type": "array", "items": {"type": "object"}},
+                "integrationPoints": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "event": {"type": "string"},
+                            "object": {"type": "string"},
+                            "objectKind": {
+                                "type": "string",
+                                "description": "AL keyword of the publisher's kind."
+                            },
+                            "eventType": {"type": "string"},
+                            "params": {"type": "array", "items": {"type": "object"}},
+                            "path": {"type": "array", "items": {"type": "object"}},
+                            "example": {"type": "string"},
+                        }
+                    }
+                },
                 "partial": {"type": "boolean"},
                 "depthCut": {
                     "type": "boolean",
@@ -1061,10 +1078,12 @@ fn tools() -> &'static [ToolDef] {
                           given starting point, by tracing the call/event graph. \
                           Args: query (object) with a `source` discriminated by `type`: \
                           {type:'procedure', object, procedure?}, {type:'table', table}, \
-                          or {type:'event', object, event}; optional `filterTable` \
-                          restricts results to events taking that table as a `var` \
-                          parameter, and `filterField` to events whose `var` record \
-                          parameter's table declares a field of that name.",
+                          or {type:'event', object, event}. A table source gives the events \
+                          the table publishes and the events with a `var` record of it. \
+                          Optional, for every source: `filterTable` keeps events with a `var` \
+                          record of that table, `filterField` keeps events with a `var` record \
+                          whose table has that field, and `objectKind` picks the object when \
+                          the name exists in more than one kind.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
@@ -1090,8 +1109,25 @@ fn tools() -> &'static [ToolDef] {
                                     },
                                     "required": ["type"]
                                 },
-                                "filterTable": {"type": "string"},
-                                "filterField": {"type": "string"}
+                                "objectKind": {
+                                    "type": "string",
+                                    "description": "AL object kind of source.object, such as \
+                                        codeunit or page, when the name exists in more than one \
+                                        kind. A table source takes only table."
+                                },
+                                "filterTable": {
+                                    "type": "string",
+                                    "description": "Keep events with a `var` record parameter \
+                                        of this table. The events a table source publishes \
+                                        without such a parameter are left out."
+                                },
+                                "filterField": {
+                                    "type": "string",
+                                    "description": "Keep events with a `var` record parameter \
+                                        whose table, or a tableextension of it, has this field. \
+                                        With filterTable that table must have it, and with a \
+                                        table source alone the source table must."
+                                }
                             },
                             "required": ["source"]
                         }

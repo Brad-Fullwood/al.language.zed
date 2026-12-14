@@ -78,7 +78,7 @@ published input schema, including `minItems`/`maxItems` on array arguments.
 | `al_entrypoints` | `entrypoints` | `scope` (default `workspace`) | List procedures with no incoming calls. |
 | `al_trace_event` | `trace` | `event` (string), `depth` (number, default 10) | Trace publisher→subscriber event propagation. |
 | `al_impact` | `impact` | `symbol` (string, required, e.g. `Customer` or `Sales-Post.PostDocument`), `scope` (default `workspace`) | Answer "who consumes this symbol?" |
-| `al_suggestevent` | `suggestEvent` | `query` (structured source/filter object) | Suggest integration events along an object, table, procedure, or event path. |
+| `al_suggestevent` | `suggestEvent` | `query` (structured source/filter object) | Suggest integration events along an object, table, procedure, or event path. One `var` record parameter must match both `filterTable` and `filterField`. A table source without `filterTable` looks for the field on its own table. `objectKind` in each result names the publisher's kind. |
 | `al_testclassify` | `tests.classify` | | Explain where every test runs and why. |
 | `al_testcoverage` | `tests.coverage` | | Report qualified/transitive static call-graph coverage, including explicit unresolved overload targets. |
 | `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints` (`file`, `line`, optional `condition`), `outputPath`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: capture explicit breakpoint samples while one exact test method runs on live BC. |

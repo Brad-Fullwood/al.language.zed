@@ -689,7 +689,9 @@ fn integration_points_text(points: &[serde_json::Value]) -> String {
         let etype = text_field(ip, "eventType", "?");
         let example = text_field(ip, "example", "");
 
-        let _ = writeln!(out, "{}. {} ({}) — {}", i + 1, evt, etype, obj);
+        let kind = text_field(ip, "objectKind", "object");
+
+        let _ = writeln!(out, "{}. {evt} ({etype}) on {kind} {obj}", i + 1);
 
         if let Some(params) = ip.get("params").and_then(|v| v.as_array()) {
             let param_strs: Vec<String> = params

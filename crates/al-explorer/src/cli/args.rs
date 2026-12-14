@@ -539,10 +539,12 @@ Examples:
         /// Procedure name within the object
         #[arg(long)]
         procedure: Option<String>,
-        /// Table name — find events exposing this table as var
+        /// Table name: the events it publishes and the events with a var record
+        /// of it. With --object, keep only events with a var record of it
         #[arg(long)]
         table: Option<String>,
-        /// Field name filter
+        /// Keep events with a var record whose table has this field. With
+        /// --table, that table must have it
         #[arg(long)]
         field: Option<String>,
         /// Event name to trace downstream (requires --object)
