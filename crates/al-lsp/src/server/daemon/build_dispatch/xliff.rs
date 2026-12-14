@@ -43,6 +43,12 @@ fn read_xlf_capped(path: &std::path::Path) -> Result<String, String> {
             path.display()
         ));
     }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(format!(
+            "{} is UTF-16, and only UTF-8 .xlf files are read",
+            path.display()
+        ));
+    }
     String::from_utf8(bytes).map_err(|e| format!("Cannot read {}: {e}", path.display()))
 }
 
@@ -168,95 +174,6 @@ fn pick_generated_xlf(
     candidates.into_iter().next()
 }
 
-/// Read the `original="…"` attribute of an XLIFF file header.
-///
-/// That attribute names the *app*, not the locale. Deriving it from the
-/// language file's stem rewrote it to e.g. `de-DE` on every refresh.
-fn xliff_original_attribute(content: &str) -> Option<String> {
-    let start = content.find("original=\"")? + "original=\"".len();
-    let rest = &content[start..];
-    let end = rest.find('"')?;
-    let value = xml_unescape(&rest[..end]);
-    (!value.trim().is_empty()).then_some(value)
-}
-
-/// Undo the escaping `generate_xliff` applies to attribute values.
-fn xml_unescape(value: &str) -> String {
-    value
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-/// The app name for the refreshed file: the language file's own `original`
-/// when it has one, else the generated file's, else the generated file's stem
-/// (`MyApp.g.xlf` → `MyApp`).
-fn refreshed_app_name(
-    lang_content: &str,
-    gen_content: &str,
-    generated_path: &std::path::Path,
-) -> String {
-    xliff_original_attribute(lang_content)
-        .or_else(|| xliff_original_attribute(gen_content))
-        .or_else(|| {
-            generated_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| {
-                    name.trim_end_matches(".xlf")
-                        .trim_end_matches(".g")
-                        .to_string()
-                })
-                .filter(|name| !name.is_empty())
-        })
-        .unwrap_or_else(|| "App".to_string())
-}
-
-/// Write `contents` to `path` atomically (temp file in the same directory +
-/// rename), so a crash or full disk cannot destroy a hand-maintained
-/// translation file — the same discipline `native_compile` uses.
-fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let mut temp = tempfile::Builder::new()
-        .prefix(".al-xlf-")
-        .suffix(".tmp")
-        .tempfile_in(directory)?;
-    use std::io::Write;
-    temp.write_all(contents.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-/// The culture a language file translates into. The file's own
-/// `target-language` wins; failing that, the last dotted part of its name,
-/// since AL tooling names them `<App>.<culture>.xlf` (`Bench.fr-FR.xlf`).
-/// Taking the whole stem wrote `target-language="Bench.fr-FR"`, which is no
-/// culture, and Business Central ignored the translation.
-fn xlf_target_language(xlf_path: &std::path::Path, content: &str) -> String {
-    if let Some(declared) = declared_target_language(content) {
-        return declared;
-    }
-    xlf_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.strip_suffix(".xlf"))
-        .filter(|s| !s.is_empty() && !s.ends_with(".g"))
-        .map(|stem| stem.rsplit('.').next().unwrap_or(stem))
-        .unwrap_or("en-US")
-        .to_string()
-}
-
-/// The `target-language` attribute of the first `<file>` element.
-fn declared_target_language(content: &str) -> Option<String> {
-    let file = &content[content.find("<file")?..];
-    let file = &file[..file.find('>')?];
-    let value = file.split_once("target-language=\"")?.1;
-    let value = value.split_once('"')?.0.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
 pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
     workspace: &Workspace,
     id: u64,
@@ -317,6 +234,16 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
             Ok(path) => path,
             Err(rejection) => return rejection.into_response(id),
         };
+    if generated_path == xlf_path {
+        return rpc_error(
+            id,
+            al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+            &format!(
+                "'xlf' must name a language file, and '{}' is the generated file",
+                containment::display_path(&xlf_path)
+            ),
+        );
+    }
 
     let (gen_content, lang_content) = match blocking(|| {
         Ok::<_, String>((
@@ -334,54 +261,42 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         }
     };
 
-    let gen_units_map = match parse_xlf(id, &generated_path, &gen_content) {
-        Ok(units) => units,
-        Err(response) => return *response,
+    use al_analysis::xliff::RefreshError;
+    let refreshed = match al_analysis::xliff::refresh_language_file(
+        &gen_content,
+        &lang_content,
+        &generated_path,
+        &xlf_path,
+    ) {
+        Ok(refreshed) => refreshed,
+        Err(error) => {
+            let (path, rejection) = match &error {
+                RefreshError::Generated(rejection) => (&generated_path, rejection),
+                RefreshError::Language(rejection) => (&xlf_path, rejection),
+            };
+            return rpc_error(
+                id,
+                al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+                &format!(
+                    "Cannot refresh {}, nothing was written: {}: {rejection}",
+                    xlf_path.display(),
+                    path.display()
+                ),
+            );
+        }
     };
-    // `parse_xliff` returns a HashMap, whose iteration order is randomised per
-    // process. Feeding that straight into `refresh_xliff` made every refresh
-    // rewrite the language file in a different unit order — huge spurious VCS
-    // diffs. Sort by trans-unit id so the output is byte-stable.
-    let mut gen_units: Vec<al_analysis::xliff::TranslationUnit> =
-        gen_units_map.into_values().collect();
-    gen_units.sort_by(|left, right| left.id.cmp(&right.id));
-    let lang_units = match parse_xlf(id, &xlf_path, &lang_content) {
-        Ok(units) => units,
-        Err(response) => return *response,
-    };
-
-    let (mut updated_units, mut refresh_result) =
-        al_analysis::xliff::refresh_xliff(&gen_units, &lang_units);
-    // Obsolete units are appended by `refresh_xliff` in HashMap order; keep them
-    // last (they are no longer generated) but order them deterministically too.
-    let obsolete: std::collections::HashSet<&str> =
-        refresh_result.removed.iter().map(String::as_str).collect();
-    updated_units.sort_by(|left, right| {
-        (obsolete.contains(left.id.as_str()), &left.id)
-            .cmp(&(obsolete.contains(right.id.as_str()), &right.id))
-    });
-    refresh_result.removed.sort();
-
-    // The `original` attribute names the app; deriving it from the language
-    // file's stem overwrote it with the locale (`de-DE`) on every refresh.
-    let app_name = refreshed_app_name(&lang_content, &gen_content, &generated_path);
-    // Derive the target language from the language-specific filename
-    // (e.g. `de-DE.xlf` -> `de-DE`). The generated `.g.xlf` is always en-US,
-    // so the language file's target-language must reflect its own locale.
-    let target_lang = xlf_target_language(&xlf_path, &lang_content);
-    let new_xlf =
-        al_analysis::xliff::generate_xliff(&app_name, "en-US", &target_lang, &updated_units);
-    // Atomic replace: the user's hand-maintained translation file must survive a
-    // crash or a full disk mid-write.
-    if let Err(e) = blocking(|| write_atomically(&xlf_path, &new_xlf)) {
-        return rpc_error(
-            id,
-            al_protocol::jsonrpc::error_codes::INTERNAL_ERROR,
-            &format!("Cannot write {}: {e}", xlf_path.display()),
-        );
+    if refreshed.content != lang_content {
+        if let Err(e) = blocking(|| al_analysis::xliff::replace_xlf(&xlf_path, &refreshed.content))
+        {
+            return rpc_error(
+                id,
+                al_protocol::jsonrpc::error_codes::INTERNAL_ERROR,
+                &format!("Cannot write {}: {e}", xlf_path.display()),
+            );
+        }
     }
 
-    serialized_response(id, &refresh_result, "XLIFF refresh result")
+    serialized_response(id, &refreshed.result, "XLIFF refresh result")
 }
 pub(in crate::server::daemon) fn dispatch_xlf_untranslated(
     workspace: &Workspace,
@@ -530,49 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn xlf_target_language_extracts_locale_from_filename() {
-        // A language-specific file carries its locale in the filename; the
-        // refreshed XLIFF's target-language must reflect it, not a hardcode.
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("/p/Translations/de-DE.xlf"), ""),
-            "de-DE"
-        );
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("fr-FR.xlf"), ""),
-            "fr-FR"
-        );
-    }
-
-    /// `<App>.<culture>.xlf` is how AL tooling names language files, and the
-    /// file says its culture itself.
-    #[test]
-    fn xlf_target_language_reads_the_file_then_the_last_name_part() {
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("Bench.fr-FR.xlf"), ""),
-            "fr-FR"
-        );
-        let declared = "<?xml version=\"1.0\"?>\n<xliff>\n  <file datatype=\"xml\" source-language=\"en-US\" target-language=\"da-DK\" original=\"Bench\">";
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("Bench.Danish.xlf"), declared),
-            "da-DK"
-        );
-    }
-
-    #[test]
-    fn xlf_target_language_falls_back_for_generated_or_unusable_names() {
-        // The generated base file (*.g.xlf) and anything we can't parse fall
-        // back to en-US rather than emitting a bogus target-language.
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("MyApp.g.xlf"), ""),
-            "en-US"
-        );
-        assert_eq!(
-            xlf_target_language(std::path::Path::new("notxlf.txt"), ""),
-            "en-US"
-        );
-    }
-
-    #[test]
     fn xlf_untranslated_missing_param_is_invalid_params() {
         let resp = dispatch_xlf_untranslated(&empty_ws(), 1, &serde_json::json!({}));
         assert_eq!(resp.error.expect("err").code, error_codes::INVALID_PARAMS);
@@ -645,46 +517,6 @@ mod tests {
         assert_eq!(fallback.file_name().unwrap(), "Alpha.g.xlf");
     }
 
-    #[test]
-    fn app_name_comes_from_the_original_attribute_not_the_locale() {
-        let lang = xliff_doc("My Test App", "de-DE", &[]);
-        let generated = xliff_doc("My Test App", "en-US", &[]);
-        assert_eq!(
-            refreshed_app_name(&lang, &generated, std::path::Path::new("/p/MyApp.g.xlf")),
-            "My Test App"
-        );
-        // No `original` anywhere: fall back to the generated file's stem, never
-        // the language file's locale.
-        assert_eq!(
-            refreshed_app_name("", "", std::path::Path::new("/p/MyApp.g.xlf")),
-            "MyApp"
-        );
-    }
-
-    #[test]
-    fn original_attribute_is_unescaped() {
-        let doc = xliff_doc("Fabrikam &amp; Co", "de-DE", &[]);
-        assert_eq!(
-            xliff_original_attribute(&doc).as_deref(),
-            Some("Fabrikam & Co")
-        );
-    }
-
-    #[test]
-    fn atomic_write_replaces_without_leaving_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("de-DE.xlf");
-        std::fs::write(&target, "old").unwrap();
-        write_atomically(&target, "new contents").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new contents");
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "atomic write left temp files behind");
-    }
-
     #[tokio::test]
     async fn refresh_output_is_stable_and_preserves_the_app_name() {
         let ws = empty_ws();
@@ -735,7 +567,7 @@ mod tests {
             "refresh output must be deterministic across runs"
         );
 
-        // Units are emitted in id order with obsolete entries last.
+        // Units keep the order of the language file.
         let ids: Vec<&str> = first
             .lines()
             .filter_map(|line| line.trim().strip_prefix("<trans-unit id=\""))
@@ -797,37 +629,113 @@ mod tests {
         assert!(response.error.is_none(), "{:?}", response.error);
         let refreshed = std::fs::read_to_string(&language).unwrap();
         assert!(
-            refreshed.contains(r#"<target state="final" xml:space="preserve">Öffnen</target>"#),
+            refreshed.contains(r#"<target state="final">Öffnen</target>"#),
             "{refreshed}"
         );
     }
 
-    #[tokio::test]
-    async fn refresh_writes_nothing_when_the_language_file_is_malformed() {
+    /// Refresh `language` in a project with `generated`. Returns the response
+    /// and the language file afterwards.
+    async fn refresh_files(
+        generated: &[u8],
+        name: &str,
+        language: &[u8],
+    ) -> (al_protocol::jsonrpc::Response, Vec<u8>) {
         let ws = empty_ws();
         let dir = tempfile::tempdir().unwrap();
         crate::server::daemon::set_test_project_root(&ws, dir.path());
-        let generated = dir.path().join("App.g.xlf");
+        std::fs::write(dir.path().join("App.g.xlf"), generated).unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, language).unwrap();
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let response = dispatch_xlf_refresh(&ws, 1, &params).await;
+        (response, std::fs::read(&path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn refresh_writes_nothing_when_an_input_is_refused() {
+        let good = xliff_doc("App", "de-DE", &[("T1", "Open", Some("Auf"))]);
+        let generated = xliff_doc("App", "en-US", &[("T1", "Open", None)]);
+        let twice = [("T1", "Open", Some("Auf")), ("T1", "Open", None)];
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(good.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (generated, language, file, reason) in [
+            (
+                generated.clone(),
+                xliff_doc("App", "de-DE", &twice).into_bytes(),
+                "de-DE.xlf",
+                "duplicate-unit-id",
+            ),
+            (
+                generated.clone(),
+                b"<unrelated/>".to_vec(),
+                "de-DE.xlf",
+                "not-xliff",
+            ),
+            (
+                generated.clone(),
+                good.replace("</target>", "").into_bytes(),
+                "de-DE.xlf",
+                "malformed-xml",
+            ),
+            (generated, utf16, "de-DE.xlf", "UTF-16"),
+            (
+                "<unrelated/>".to_string(),
+                good.clone().into_bytes(),
+                "App.g.xlf",
+                "not-xliff",
+            ),
+            (
+                xliff_doc("App", "en-US", &[("T1", "Open", None)])
+                    .replace("<source xml:space=\"preserve\">Open</source>", ""),
+                good.into_bytes(),
+                "App.g.xlf",
+                "missing-source",
+            ),
+        ] {
+            let (response, after) =
+                refresh_files(generated.as_bytes(), "de-DE.xlf", &language).await;
+            let error = response.error.expect(reason);
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{error:?}");
+            assert!(error.message.contains(reason), "{error:?}");
+            assert!(error.message.contains(file), "{error:?}");
+            assert_eq!(after, language, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_refuses_the_generated_file_itself() {
+        let ws = empty_ws();
+        let dir = tempfile::tempdir().unwrap();
+        crate::server::daemon::set_test_project_root(&ws, dir.path());
+        let path = dir.path().join("App.g.xlf");
+        std::fs::write(&path, xliff_doc("App", "en-US", &[])).unwrap();
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let error = dispatch_xlf_refresh(&ws, 1, &params).await.error.unwrap();
+        assert!(error.message.contains("is the generated file"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn untranslated_leaves_out_units_the_generated_file_dropped() {
+        let ws = empty_ws();
+        let dir = tempfile::tempdir().unwrap();
+        crate::server::daemon::set_test_project_root(&ws, dir.path());
+        let path = dir.path().join("de-DE.xlf");
+        let units = [("T1", "Open", None), ("T2", "Close", None)];
+        std::fs::write(&path, xliff_doc("App", "de-DE", &units)).unwrap();
         std::fs::write(
-            &generated,
-            xliff_doc("App", "en-US", &[("T1", "Open", None)]),
+            dir.path().join("App.g.xlf"),
+            xliff_doc("App", "en-US", &units[..1]),
         )
         .unwrap();
-        let language = dir.path().join("de-DE.xlf");
-        let broken = r#"<xliff><file><body><trans-unit id="T1"><source>Open</trans-unit>"#;
-        std::fs::write(&language, broken).unwrap();
-
-        let params = serde_json::json!({
-            "xlf": language.to_str().unwrap(),
-            "generated": generated.to_str().unwrap(),
-        });
-        let error = dispatch_xlf_refresh(&ws, 1, &params)
-            .await
-            .error
-            .expect("a malformed file is refused");
-        assert_eq!(error.code, error_codes::INVALID_PARAMS, "{error:?}");
-        assert!(error.message.contains("Cannot parse"), "{error:?}");
-        assert_eq!(std::fs::read_to_string(&language).unwrap(), broken);
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let response = dispatch_xlf_refresh(&ws, 1, &params).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response = dispatch_xlf_untranslated(&ws, 2, &params);
+        let listed = response.result.expect("a result").to_string();
+        assert!(listed.contains("T1") && !listed.contains("T2"), "{listed}");
     }
 
     /// `open` on a FIFO with no writer blocks. The read must refuse the path

@@ -78,6 +78,7 @@ fn test_generate_xliff_roundtrip() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "Table 50100 MyTable - ToolTip 10 Name".to_string(),
@@ -90,6 +91,7 @@ fn test_generate_xliff_roundtrip() {
             note: Some("ToolTip for Name".to_string()),
             developer_note: None,
             object_target: None,
+            removed: false,
         },
     ];
 
@@ -136,6 +138,7 @@ fn test_generate_xliff_roundtrip_escaped_chars() {
             note: Some((*source).to_string()),
             developer_note: None,
             object_target: None,
+            removed: false,
         }];
 
         let xml = generate_xliff("MyApp", "en-US", "de-DE", &units);
@@ -178,6 +181,7 @@ fn test_generate_xliff_roundtrip_quoted_id_attribute() {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }];
 
     let xml = generate_xliff("MyApp", "en-US", "de-DE", &units);
@@ -196,77 +200,6 @@ fn test_generate_xliff_roundtrip_quoted_id_attribute() {
 }
 
 #[test]
-fn test_refresh_xliff_adds_new_removes_old() {
-    let generated = vec![
-        TranslationUnit {
-            id: "T1".to_string(),
-            object_type: "Table".to_string(),
-            object_id: 1,
-            object_name: "T".to_string(),
-            source: "Hello".to_string(),
-            target: None,
-            state: TranslationState::New,
-            note: None,
-            developer_note: None,
-            object_target: None,
-        },
-        TranslationUnit {
-            id: "T2".to_string(),
-            object_type: "Table".to_string(),
-            object_id: 1,
-            object_name: "T".to_string(),
-            source: "World - Updated".to_string(),
-            target: None,
-            state: TranslationState::New,
-            note: None,
-            developer_note: None,
-            object_target: None,
-        },
-    ];
-
-    let mut existing: HashMap<String, TranslationUnit> = HashMap::new();
-    existing.insert(
-        "T2".to_string(),
-        TranslationUnit {
-            id: "T2".to_string(),
-            object_type: "Table".to_string(),
-            object_id: 1,
-            object_name: "T".to_string(),
-            source: "World".to_string(), // old source
-            target: Some("Welt".to_string()),
-            state: TranslationState::Translated,
-            note: None,
-            developer_note: None,
-            object_target: None,
-        },
-    );
-    existing.insert(
-        "T_OLD".to_string(),
-        TranslationUnit {
-            id: "T_OLD".to_string(),
-            object_type: "Table".to_string(),
-            object_id: 1,
-            object_name: "T".to_string(),
-            source: "Obsolete".to_string(),
-            target: Some("Veraltet".to_string()),
-            state: TranslationState::Translated,
-            note: None,
-            developer_note: None,
-            object_target: None,
-        },
-    );
-
-    let (updated, result) = refresh_xliff(&generated, &existing);
-
-    assert!(result.added.contains(&"T1".to_string()));
-    assert!(result.changed.contains(&"T2".to_string()));
-    assert!(result.removed.contains(&"T_OLD".to_string()));
-    let t2 = updated.iter().find(|u| u.id == "T2").unwrap();
-    assert_eq!(t2.target.as_deref(), Some("Welt"));
-    assert_eq!(t2.state, TranslationState::NeedsReviewTranslation);
-}
-
-#[test]
 fn test_find_untranslated() {
     let units = vec![
         TranslationUnit {
@@ -280,6 +213,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "T2".to_string(),
@@ -292,6 +226,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "T3".to_string(),
@@ -304,6 +239,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
     ];
 
@@ -680,6 +616,7 @@ fn make_test_unit(source: &str) -> TranslationUnit {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }
 }
 
@@ -731,6 +668,7 @@ fn translated_unit(source: &str, target: &str) -> TranslationUnit {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }
 }
 
@@ -1257,6 +1195,7 @@ fn untranslated_units_come_back_in_id_order() {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     };
     let units = vec![unit("Table 3 - Property 1"), unit("Table 1 - Property 1")];
     let ids: Vec<&str> = find_untranslated(&units)
@@ -1336,33 +1275,6 @@ fn name_hash_matches_the_emitter_algorithm() {
     assert_ne!(name_hash("Caption"), name_hash("caption"));
 }
 
-#[test]
-fn refresh_appends_obsolete_units_in_a_stable_order() {
-    let generated: Vec<TranslationUnit> = Vec::new();
-    let mut language = HashMap::new();
-    for id in ["Z-unit", "A-unit", "M-unit"] {
-        language.insert(
-            id.to_string(),
-            TranslationUnit {
-                id: id.to_string(),
-                object_type: "Table".to_string(),
-                object_id: 1,
-                object_name: "T".to_string(),
-                source: id.to_string(),
-                target: Some("x".to_string()),
-                state: TranslationState::Translated,
-                note: None,
-                developer_note: None,
-                object_target: None,
-            },
-        );
-    }
-    let (units, result) = refresh_xliff(&generated, &language);
-    let ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
-    assert_eq!(ids, vec!["A-unit", "M-unit", "Z-unit"]);
-    assert_eq!(result.removed, vec!["A-unit", "M-unit", "Z-unit"]);
-}
-
 /// A label's `Comment` is the translator's context; alc writes it as its own
 /// note beside the generator's object path, and the generated file carries
 /// no `<target>`.
@@ -1395,35 +1307,6 @@ fn a_label_comment_becomes_the_developer_note() {
         Some("%1 is the customer name")
     );
     assert_eq!(unit.object_name, "Hello");
-}
-
-/// A language file made before the Developer note existed has no comment;
-/// refreshing kept its notes, so the `Comment` never reached the unit.
-#[test]
-fn refresh_brings_the_developer_comment_into_existing_units() {
-    let unit = |developer_note: Option<&str>, target: Option<&str>, state| TranslationUnit {
-        id: "Codeunit 1 - NamedType GreetingMsg".to_string(),
-        object_type: "Codeunit".to_string(),
-        object_id: 0,
-        object_name: "Hello".to_string(),
-        source: "Hello".to_string(),
-        target: target.map(str::to_string),
-        state,
-        note: Some("Codeunit Hello - NamedType GreetingMsg".to_string()),
-        developer_note: developer_note.map(str::to_string),
-        object_target: None,
-    };
-    let generated = vec![unit(Some("Shown on run"), None, TranslationState::New)];
-    let mut language = HashMap::new();
-    language.insert(
-        generated[0].id.clone(),
-        unit(None, Some("Hallo"), TranslationState::Translated),
-    );
-    let (units, refresh) = refresh_xliff(&generated, &language);
-    assert_eq!(refresh.preserved, 1);
-    assert_eq!(units[0].developer_note.as_deref(), Some("Shown on run"));
-    assert_eq!(units[0].target.as_deref(), Some("Hallo"));
-    assert_eq!(units[0].state, TranslationState::Translated);
 }
 
 #[test]
@@ -1496,29 +1379,6 @@ fn build_xliff_replaces_a_planted_link_instead_of_following_it() {
     assert!(!target.exists(), "the write followed the planted link");
     let written = std::fs::symlink_metadata(&path).unwrap();
     assert!(written.file_type().is_file(), "{path:?} is still a link");
-}
-
-#[test]
-fn refresh_keeps_the_al_object_target_of_the_generated_unit() {
-    let mut generated = make_test_unit("Customer");
-    generated.object_target = Some("Table 1234".to_string());
-    let mut language = generated.clone();
-    language.object_target = None;
-    language.target = Some("Kunde".to_string());
-
-    let (units, _) = refresh_xliff(
-        &[generated],
-        &HashMap::from([(language.id.clone(), language)]),
-    );
-
-    assert_eq!(units[0].object_target.as_deref(), Some("Table 1234"));
-    let xml = generate_xliff("App", "en-US", "de-DE", &units);
-    assert!(xml.contains("al-object-target=\"Table 1234\""));
-    let reread = parse_xliff(&xml).expect("valid xliff");
-    assert_eq!(
-        reread["test-id"].object_target.as_deref(),
-        Some("Table 1234")
-    );
 }
 
 #[test]

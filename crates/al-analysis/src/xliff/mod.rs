@@ -82,6 +82,10 @@ pub struct TranslationUnit {
     /// belongs to. `None` for objects that are not extensions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_target: Option<String>,
+    /// A language file unit that the generated file no longer has. `state`
+    /// stays what the translator set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// Translation state following XLIFF 1.2 conventions.
@@ -92,17 +96,22 @@ pub enum TranslationState {
     Translated,
     /// Source changed — needs review
     NeedsReviewTranslation,
-    /// Source was removed — no longer used
+    /// Signed off. Versions up to 0.5.0 also wrote it on removed units.
     Final,
+    /// Any other state, as written in the file: `needs-review-l10n`,
+    /// `signed-off`, a tool's own `x-` state.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl TranslationState {
-    fn as_xliff_state(&self) -> &'static str {
+    fn as_xliff_state(&self) -> &str {
         match self {
             TranslationState::New => "new",
             TranslationState::Translated => "translated",
             TranslationState::NeedsReviewTranslation => "needs-review-translation",
             TranslationState::Final => "final",
+            TranslationState::Other(state) => state,
         }
     }
 
@@ -111,18 +120,23 @@ impl TranslationState {
             "translated" => TranslationState::Translated,
             "needs-review-translation" => TranslationState::NeedsReviewTranslation,
             "final" => TranslationState::Final,
-            _ => TranslationState::New,
+            "" | "new" => TranslationState::New,
+            other => TranslationState::Other(other.to_string()),
         }
     }
 }
 
+mod document;
 mod extract;
 mod format;
 mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 mod suggest;
 #[cfg(test)]
 mod tests;
 
+pub use document::XliffRejection;
 pub use extract::*;
 pub use format::*;
 pub use refresh::*;
@@ -151,17 +165,35 @@ pub fn build_xliff(
 
     let translations_dir = translations_dir_inside(project_root)?;
     let xlf_path = translations_dir.join(generated_xlf_file_name(&app_name));
-    // A fresh temporary file renamed over the target replaces a symlink
-    // planted at `xlf_path` rather than writing through it. `std::fs::write`
-    // followed the link, dangling or not, to wherever the repository aimed it.
-    let mut temp = tempfile::Builder::new()
-        .prefix(".al-xlf-")
-        .suffix(".tmp")
-        .tempfile_in(&translations_dir)?;
-    std::io::Write::write_all(&mut temp, xlf_content.as_bytes())?;
-    temp.persist(&xlf_path).map_err(|error| error.error)?;
+    replace_xlf(&xlf_path, &xlf_content)?;
 
     Ok(Some((xlf_path, units.len())))
+}
+
+/// Write `contents` to `path` through a temporary file in the same directory,
+/// so a crash or a full disk leaves the old file.
+///
+/// An existing file keeps its permissions. The rename replaces a symlink planted
+/// at `path`, where `std::fs::write` would follow it to wherever the repository
+/// aimed it.
+pub fn replace_xlf(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".al-xlf-").suffix(".tmp");
+    // A temporary file is private to its owner by default. The umask applies to
+    // this mode, as it does to any new file.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut temp = builder.tempfile_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    std::io::Write::write_all(&mut temp, contents.as_bytes())?;
+    if let Some(existing) = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+    {
+        temp.as_file().set_permissions(existing.permissions())?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// `<project_root>/Translations`, created when missing, refused when it

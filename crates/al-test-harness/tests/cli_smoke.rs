@@ -903,6 +903,161 @@ fn sort_members_sorts_what_it_can_and_names_the_rest() {
     assert_eq!(again["changed"], false, "{again}");
 }
 
+/// A disposable project with a generated and a French translation file.
+struct TranslationProject {
+    directory: tempfile::TempDir,
+}
+
+const FRENCH_FILE: &str = "Translations/App.single.xlf";
+const GENERATED_FILE: &str = "Translations/App.g.xlf";
+const GENERATED_HEADER: &str =
+    r#"source-language="en-US" target-language="en-US" original="Hello App""#;
+/// Single quotes, and a culture and name that differ from the file name and
+/// the generated file.
+const FRENCH_HEADER: &str =
+    "source-language='en-US' target-language = 'fr-FR' original='Retain Me'";
+const GENERATED_UNIT: &str =
+    r#"<trans-unit id="T1" translate="yes"><source>Hello %1</source></trans-unit>"#;
+
+fn translation_file(header: &str, units: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n  <file datatype=\"xml\" {header}>\n    <body>\n      <group id=\"body\">{units}</group>\n    </body>\n  </file>\n</xliff>\n"
+    )
+}
+
+impl TranslationProject {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("create translation project");
+        std::fs::copy(
+            test_project_dir().join("app.json"),
+            directory.path().join("app.json"),
+        )
+        .expect("copy app.json");
+        std::fs::create_dir(directory.path().join("Translations")).unwrap();
+        Self { directory }
+    }
+
+    /// Refresh `french` from `generated` and return whether the command
+    /// succeeded, its output and the French file afterwards.
+    fn refresh(&self, generated: &str, french: &str) -> (bool, String, String) {
+        let path = self.directory.path().join(FRENCH_FILE);
+        std::fs::write(self.directory.path().join(GENERATED_FILE), generated).unwrap();
+        std::fs::write(&path, french).unwrap();
+        let output = run_al_in(
+            self.directory.path(),
+            &[
+                "--compact",
+                "xlf",
+                "refresh",
+                FRENCH_FILE,
+                "--generated",
+                GENERATED_FILE,
+            ],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        (output.status.success(), text, after)
+    }
+}
+
+impl Drop for TranslationProject {
+    fn drop(&mut self) {
+        let _ = run_al_in(self.directory.path(), &["daemon-shutdown"]);
+    }
+}
+
+#[test]
+fn xlf_refresh_keeps_what_the_translator_wrote() {
+    let project = TranslationProject::new();
+    let french = translation_file(
+        FRENCH_HEADER,
+        r#"<trans-unit id="T1" approved="yes"><source>Hello %1</source><target state="final">Bonjour <x id="1" equiv-text="%1"/></target><note from="Translator">Keep Bonjour</note></trans-unit>"#,
+    );
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let (success, output, after) = project.refresh(&generated, &french);
+    assert!(success, "{output}");
+    assert!(output.contains(r#""preserved":1"#), "{output}");
+    assert_eq!(after, french);
+}
+
+#[test]
+fn xlf_refresh_refuses_ambiguous_files_and_writes_nothing() {
+    let project = TranslationProject::new();
+    let unit = r#"<trans-unit id="T1"><source>Hello %1</source><target state="translated">Bonjour</target></trans-unit>"#;
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let french = translation_file(FRENCH_HEADER, unit);
+    let unrelated = "<unrelated/>\n".to_string();
+    let without_source = generated.replace("<source>Hello %1</source>", "");
+    let twice = translation_file(FRENCH_HEADER, &unit.repeat(2));
+    let unclosed = french.replace("</target>", "");
+    let results: Vec<_> = [
+        (&generated, &twice, "duplicate-unit-id"),
+        (&generated, &unrelated, "not-xliff"),
+        (&unrelated, &french, "not-xliff"),
+        (&without_source, &french, "missing-source"),
+        (&generated, &unclosed, "malformed-xml"),
+    ]
+    .into_iter()
+    .map(|(generated, french, code)| {
+        let (success, output, after) = project.refresh(generated, french);
+        (
+            code,
+            !success && output.contains(code),
+            &after == french,
+            output,
+        )
+    })
+    .collect();
+    assert!(
+        results
+            .iter()
+            .all(|(_, refused, intact, _)| *refused && *intact),
+        "{results:#?}"
+    );
+
+    let empty = translation_file(FRENCH_HEADER, "");
+    let (success, output, after) = project.refresh(&translation_file(GENERATED_HEADER, ""), &empty);
+    assert!(success, "{output}");
+    assert_eq!(after, empty);
+}
+
+#[test]
+fn xlf_refresh_keeps_the_header_mode_and_state_through_a_removal() {
+    let project = TranslationProject::new();
+    let path = project.directory.path().join(FRENCH_FILE);
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let without = translation_file(GENERATED_HEADER, "");
+    std::fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    for state in ["translated", "needs-review-l10n", "final"] {
+        let french = translation_file(
+            FRENCH_HEADER,
+            &format!(
+                r#"<trans-unit id="T1"><source>Hello %1</source><target state="{state}">Bonjour</target></trans-unit>"#
+            ),
+        );
+        let (success, output, removed) = project.refresh(&without, &french);
+        assert!(success, "{output}");
+        assert_ne!(removed, french, "the removal is marked");
+        let kept = [FRENCH_HEADER.to_string(), format!("state=\"{state}\"")];
+        assert!(kept.iter().all(|text| removed.contains(text)), "{removed}");
+        let (success, output, restored) = project.refresh(&generated, &removed);
+        assert!(success, "{output}");
+        assert_eq!(restored, french);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+    }
+}
+
 fn help_commands() -> BTreeSet<String> {
     let output = Command::new(al_explorer_binary())
         .arg("--help")
