@@ -837,6 +837,72 @@ fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
     assert!(test_run.0, "the test still passes: {}", test_run.1);
 }
 
+/// A project with the symbol `FEATURE`, one file that sorts, one that sorts
+/// only with that symbol and one that cannot be sorted.
+fn unsorted_project() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let manifest = std::fs::read_to_string(test_project_dir().join("app.json")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["preprocessorSymbols"] = serde_json::json!(["FEATURE"]);
+    let write = |name: &str, text: &str| std::fs::write(project.path().join(name), text).unwrap();
+    write("app.json", &manifest.to_string());
+    write("Wrapped.al", UNSORTED_WRAPPED);
+    write("Feature.al", UNSORTED_FEATURE);
+    write("Shared.al", UNSORTED_SHARED);
+    project
+}
+
+const UNSORTED_WRAPPED: &str = "codeunit 50120 Wrapped\n{\n    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n\n    procedure A()\n    begin\n    end;\n}\n";
+const SORTED_WRAPPED: &str = "codeunit 50120 Wrapped\n{\n    procedure A()\n    begin\n    end;\n\n    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n}\n";
+const UNSORTED_FEATURE: &str = "codeunit 50121 Feature\n{\n#if FEATURE\n\n    procedure Z() begin end;\n    procedure A() begin end;\n#endif\n}\n";
+const SORTED_FEATURE: &str = "codeunit 50121 Feature\n{\n#if FEATURE\n\n    procedure A() begin end;\n    procedure Z() begin end;\n#endif\n}\n";
+const UNSORTED_SHARED: &str =
+    "codeunit 50122 Shared\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+const SHARED_REASON: &str = "line 4 holds a member together with other code";
+
+#[test]
+fn sort_members_sorts_what_it_can_and_names_the_rest() {
+    let project = unsorted_project();
+    let read = |name: &str| std::fs::read_to_string(project.path().join(name)).unwrap();
+    let run = |args: &[&str]| run_al_in(project.path(), args);
+    let text = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    let refused = run(&["sort-members", "Shared.al"]);
+    let single = run(&["sort-members", "Wrapped.al"]);
+    let after_single = read("Wrapped.al");
+    std::fs::write(project.path().join("Wrapped.al"), UNSORTED_WRAPPED).unwrap();
+    let dry_run = run(&["--json", "sort-members", "--all", "--dry-run"]);
+    let after_dry_run = read("Wrapped.al");
+    let all = run(&["sort-members", "--all"]);
+    let again = run(&["--json", "sort-members", "--all"]);
+    let _ = run(&["daemon-shutdown"]);
+
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains(SHARED_REASON), "{}", text(&refused));
+    assert!(single.status.success(), "{}", text(&single));
+    assert_eq!(after_single, SORTED_WRAPPED);
+
+    assert_eq!(after_dry_run, UNSORTED_WRAPPED);
+    let dry_run: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(dry_run["modifiedFiles"], 2, "{dry_run}");
+    assert_eq!(dry_run["refusedFiles"], 1, "{dry_run}");
+
+    assert!(!all.status.success(), "a refused file fails the command");
+    assert!(text(&all).contains("Members sorted."), "{}", text(&all));
+    assert!(text(&all).contains(SHARED_REASON), "{}", text(&all));
+    assert_eq!(read("Wrapped.al"), SORTED_WRAPPED);
+    assert_eq!(read("Feature.al"), SORTED_FEATURE);
+    assert_eq!(read("Shared.al"), UNSORTED_SHARED);
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["changed"], false, "{again}");
+}
+
 fn help_commands() -> BTreeSet<String> {
     let output = Command::new(al_explorer_binary())
         .arg("--help")

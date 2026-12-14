@@ -342,6 +342,19 @@ The repository suite clones the repositories configured in
 revisions and the per-repository results. The corpus measures compatibility. It
 does not replace focused valid/invalid fixtures or editor inspection.
 
+The same clones check Sort Members and the formatter:
+
+```bash
+AL_CORPUS_DIR="$PWD/tree-sitter-al/tests/.repos" \
+    cargo test -p al-syntax --test corpus_transforms -- --ignored --nocapture
+```
+
+Every file is sorted, parsed and sorted again, then formatted, parsed and formatted again. The
+test fails on a new syntax error or on a second run that changes the text, and prints the revision
+of the checkout, the path and the first member that differs. `AL_CORPUS_DIR` can also name one
+checkout. `AL_CORPUS_THREADS` sets the thread count (default 4) and `AL_CORPUS_REFUSED=1` lists the
+files that sorting refuses with the reason. 35,855 files take about 11 minutes in a debug build.
+
 ## 7. Release dry-run
 
 `make release-dryrun` is a release-readiness gate. It does not publish, but it rewrites files in the
@@ -353,7 +366,8 @@ lists any change, so commit or revert those paths first. Its numbered output is 
 2. Grammar generator tests: `cargo test --manifest-path generator/Cargo.toml --all-targets`
    in `tree-sitter-al`.
 3. Focused grammar fixtures and the pinned external repository corpus:
-   `tree-sitter-al/tests/run_repo_tests.sh`.
+   `tree-sitter-al/tests/run_repo_tests.sh`, then the sort and format check over the same clones:
+   `cargo test -p al-syntax --test corpus_transforms -- --ignored`.
 4. Grammar package-manifest listing: `cargo package --list` in `tree-sitter-al`.
 5. Binary-download repository-slug consistency: `scripts/check-repo-consistency.sh`
    and `scripts/test-use-api.sh`.

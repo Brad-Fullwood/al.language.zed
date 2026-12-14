@@ -490,6 +490,8 @@ release-dryrun:
 	cd tree-sitter-al && cargo test --manifest-path generator/Cargo.toml --all-targets
 	@echo "--- 3/22 focused grammar fixtures + pinned repository corpus ---"
 	tree-sitter-al/tests/run_repo_tests.sh
+	AL_CORPUS_DIR="$(CURDIR)/tree-sitter-al/tests/.repos" \
+		cargo test -p al-syntax --test corpus_transforms -- --ignored --nocapture
 	@echo "--- 4/22 grammar package manifest ---"
 	cd tree-sitter-al && cargo package --list
 	@echo "--- 5/22 repo-slug consistency ---"

@@ -145,6 +145,7 @@ startup and on `al.reindex`, and the other packages load.
 | `al.downloadSymbolsServer` | Download symbols from the BC server (from `launch.json`) |
 | `al.clearSymbolCache` | Remove the on-disk virtual-file/symbol cache |
 | `al.formatFile` | Format a document and apply the edit |
+| `al.sortMembers` | Sort the members of a document, or show why it cannot be sorted safely |
 | `al.lintFile` | Re-publish diagnostics for a file |
 | `al.getStatus` | Health snapshot JSON (version, bridge presence, toolchain, indexed counts) |
 | `al.reindex` | Re-run workspace init in the background (aborting any in-flight reindex) |

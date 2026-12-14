@@ -260,21 +260,35 @@ fn object_actions(server: &AlServer, uri: &Url, line: u32) -> Vec<CodeActionOrCo
     };
     let mut actions = Vec::new();
 
-    if let Some(sorted) = al_syntax::sort_members(&text).filter(|sorted| *sorted != *text) {
-        let end = position_at_end(&text);
-        let edit = TextEdit {
-            range: Range::new(Position::new(0, 0), end),
-            new_text: sorted,
-        };
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: "AL: Sort Members".to_string(),
+    let sort_action = |edit, command| {
+        CodeActionOrCommand::CodeAction(CodeAction {
+            title: SORT_MEMBERS_TITLE.to_string(),
             kind: Some(CodeActionKind::REFACTOR_REWRITE),
-            edit: Some(versioned_workspace_edit(
+            edit,
+            command,
+            ..Default::default()
+        })
+    };
+    match sort_members_edit(server, uri, &text) {
+        Ok(Some(edit)) => actions.push(sort_action(
+            Some(versioned_workspace_edit(
                 server,
                 vec![(uri.clone(), vec![edit], version)],
             )),
-            ..Default::default()
-        }));
+            None,
+        )),
+        // The editor shows these as diagnostics already.
+        Ok(None) | Err(al_syntax::SortRefusal::SyntaxErrors(_)) => {}
+        // Zed does not show the reason of a disabled action. The command
+        // shows it as a message.
+        Err(_) => actions.push(sort_action(
+            None,
+            Some(Command {
+                title: SORT_MEMBERS_TITLE.to_string(),
+                command: "al.sortMembers".to_string(),
+                arguments: Some(vec![serde_json::json!(uri)]),
+            }),
+        )),
     }
 
     let composed = object.base.as_deref().unwrap_or(&object.name);
@@ -316,6 +330,23 @@ fn object_actions(server: &AlServer, uri: &Url, line: u32) -> Vec<CodeActionOrCo
         }));
     }
     actions
+}
+
+const SORT_MEMBERS_TITLE: &str = "AL: Sort Members";
+
+/// The edit that sorts the members of `text`, the content of `uri`, or `None`
+/// when they are in order.
+pub(super) fn sort_members_edit(
+    server: &AlServer,
+    uri: &Url,
+    text: &str,
+) -> Result<Option<TextEdit>, al_syntax::SortRefusal> {
+    let symbols = server.workspace.documents.preprocessor_symbols(uri);
+    let sorted = al_syntax::sort_members(text, &symbols)?;
+    Ok((sorted != text).then(|| TextEdit {
+        range: Range::new(Position::new(0, 0), position_at_end(text)),
+        new_text: sorted,
+    }))
 }
 
 /// The LSP position just past the last character of `text`.

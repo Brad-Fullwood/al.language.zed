@@ -192,6 +192,66 @@ async fn mcp_al_call_reaches_the_complete_dispatcher() {
     child.start_kill().ok();
 }
 
+#[tokio::test]
+async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    let wrapped = project.path().join("Wrapped.al");
+    let shared = project.path().join("Shared.al");
+    let z = "    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n";
+    let a = "    procedure A()\n    begin\n    end;\n";
+    std::fs::write(&wrapped, format!("codeunit 50120 W\n{{\n{z}\n{a}}}\n")).unwrap();
+    let refused =
+        "codeunit 50122 S\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+    std::fs::write(&shared, refused).unwrap();
+
+    let mut child = Command::new(al_lsp_binary())
+        .arg("mcp")
+        .arg("--project")
+        .arg(project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp`");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+
+    let mut replies = Vec::new();
+    for (id, file) in [(3, &wrapped), (4, &shared)] {
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "al_call",
+                    "arguments": {"method": "sortMembers", "params": {"file": file}}
+                }
+            }),
+        )
+        .await;
+        replies.push(read_until_id(&mut reader, id).await);
+    }
+    child.start_kill().ok();
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    assert_eq!(
+        std::fs::read_to_string(&wrapped).unwrap(),
+        format!("codeunit 50120 W\n{{\n{a}\n{z}}}\n")
+    );
+    let reply = replies[1].to_string();
+    assert!(
+        reply.contains("line 4 holds a member together with other code"),
+        "{reply}"
+    );
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), refused);
+}
+
 /// Prove that an MCP client can drive the stateful debug dispatcher through
 /// the real stdio server. `stop` is deterministic without a live BC instance;
 /// the live operations use this same tool and retained Workspace session.

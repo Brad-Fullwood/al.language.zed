@@ -13,7 +13,9 @@ use crate::server::daemon::{
 use super::file_refresh::{rename_al_file_and_refresh, write_al_file_and_refresh};
 
 /// Sort members (variables, triggers, procedures) in canonical order.
-/// Params: `file` (URI) or `content` (raw text). If `file` specified, writes back.
+/// Params: `file` (URI), `content` (raw text) or `all`. If `file` specified,
+/// writes back. With `all`, a file that cannot be sorted is left as it is and
+/// listed with the reason.
 pub(in crate::server::daemon) fn dispatch_sort_members(
     workspace: &Workspace,
     id: u64,
@@ -76,6 +78,7 @@ pub(in crate::server::daemon) fn dispatch_sort_members(
         let revision = workspace.generation_revision();
         let mut pending = Vec::new();
         let mut results = Vec::with_capacity(files.len());
+        let mut refused = 0usize;
         for path in files {
             let indexed = match workspace.file_index.files.get(&path) {
                 Some(source) => source.clone(),
@@ -117,15 +120,16 @@ pub(in crate::server::daemon) fn dispatch_sort_members(
                     ),
                 );
             }
-            let sorted = match sort_members_strict(
-                workspace,
-                Some(&path),
-                &indexed,
-                &path.display().to_string(),
-            ) {
+            let sorted = match sort_members_for_file(workspace, Some(&path), &indexed) {
                 Ok(sorted) => sorted,
-                Err(message) => {
-                    return rpc_error(id, error_codes::CODE_ANALYSIS_ERROR, &message);
+                Err(refusal) => {
+                    refused += 1;
+                    results.push(serde_json::json!({
+                        "file": path,
+                        "changed": false,
+                        "reason": refusal.to_string(),
+                    }));
+                    continue;
                 }
             };
             let changed = sorted != indexed;
@@ -170,6 +174,7 @@ pub(in crate::server::daemon) fn dispatch_sort_members(
             result: Some(serde_json::json!({
                 "changed": !pending.is_empty(),
                 "modifiedFiles": pending.len(),
+                "refusedFiles": refused,
                 "dryRun": dry_run,
                 "files": results,
             })),
@@ -213,9 +218,15 @@ pub(in crate::server::daemon) fn dispatch_sort_members(
         || "supplied content".to_string(),
         |path| path.display().to_string(),
     );
-    let sorted = match sort_members_strict(workspace, path.as_deref(), &content, &label) {
+    let sorted = match sort_members_for_file(workspace, path.as_deref(), &content) {
         Ok(sorted) => sorted,
-        Err(message) => return rpc_error(id, error_codes::CODE_ANALYSIS_ERROR, &message),
+        Err(refusal) => {
+            return rpc_error(
+                id,
+                error_codes::CODE_ANALYSIS_ERROR,
+                &format!("cannot sort members in {label}: {refusal}"),
+            )
+        }
     };
     let changed = sorted != content;
     if changed && !dry_run {
@@ -244,39 +255,17 @@ pub(in crate::server::daemon) fn dispatch_sort_members(
     }
 }
 
-fn sort_members_strict(
+/// [`al_syntax::sort_members`] with the preprocessor symbols of the app that
+/// owns `file`. Text without a file sorts with none.
+fn sort_members_for_file(
     workspace: &Workspace,
     file: Option<&std::path::Path>,
     source: &str,
-    label: &str,
-) -> Result<String, String> {
-    let parsed = super::super::parse_for_file(workspace, file, source);
-    if parsed.tree.root_node().has_error() {
-        let details = parsed
-            .errors
-            .iter()
-            .take(3)
-            .map(|error| {
-                format!(
-                    "{} at {}:{}",
-                    error.message,
-                    error.range.start_point.row + 1,
-                    error.range.start_point.column + 1
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!(
-            "cannot sort members in {label}: AL syntax errors{}",
-            if details.is_empty() {
-                String::new()
-            } else {
-                format!(": {details}")
-            }
-        ));
-    }
-    al_syntax::sort_members(source)
-        .ok_or_else(|| format!("cannot sort members in {label}: no complete AL object was found"))
+) -> Result<String, al_syntax::SortRefusal> {
+    let symbols = file
+        .map(|file| workspace.file_index.preprocessor_symbols_for(file))
+        .unwrap_or_default();
+    al_syntax::sort_members(source, &symbols)
 }
 
 fn rollback_sorted_files(

@@ -117,7 +117,7 @@ and writes paths only inside the project it has loaded. See
 | `permissions` | `--format al\|xml --name <n> --id <N> --role-id <id>` | Generate permission set |
 | `new <dir>` | `--name --publisher --template <t> --runtime <major.minor>` | New project from a built-in or configured user template. Application minimum derives from runtime |
 | `generate <kind>` | `--id --name --table --page-type --subject` | Generate page/report/test (`test` requires `--subject`). Without `--id` the object takes the first free ID of its kind in the app.json `idRanges`. An `--id` outside them prints a warning |
-| `sort-members [file]` | `--all --dry-run` | Canonical member order |
+| `sort-members [file]` | `--all --dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
 | `organize-files` | `--dry-run` | Rename `.al` files to `<Type><Id>.<Name>.al` |
 | `add-application-area` | `--value <v> --dry-run` | Add `ApplicationArea` workspace-wide |
 | `add-tooltips` | `--from-table <t> --dry-run` | Add tooltips from base-app field data |

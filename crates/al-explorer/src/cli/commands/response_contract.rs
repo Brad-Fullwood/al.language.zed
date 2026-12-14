@@ -282,11 +282,21 @@ pub(super) fn validate(method: &str, params: Option<&Value>, result: &Value) -> 
                 ("hitCount", Kind::Unsigned),
             ],
         ),
-        "sortMembers" => fields(
-            result,
-            "sortMembers",
-            &[("changed", Kind::Boolean), ("dryRun", Kind::Boolean)],
-        ),
+        "sortMembers" => {
+            fields(
+                result,
+                "sortMembers",
+                &[("changed", Kind::Boolean), ("dryRun", Kind::Boolean)],
+            )?;
+            if params.and_then(|params| params.get("all")) != Some(&Value::Bool(true)) {
+                return Ok(());
+            }
+            named_array_objects(
+                result,
+                "files",
+                &[("file", Kind::String), ("changed", Kind::Boolean)],
+            )
+        }
         "organizeFiles" => {
             fields(
                 result,

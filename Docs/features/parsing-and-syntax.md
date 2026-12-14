@@ -116,15 +116,24 @@ document with CRLF line endings keeps them in the edit.
 
 ### Sort (`sort.rs`)
 
-`sort_members` finds each object body with the syntax tree and sorts every object in the file on
-its own. Inside a body it splits members by line and orders them: the preamble first (object
+`sort_members(text, symbols)` sorts every object in the file on its own. The syntax tree gives the
+lines of each member: its attributes, the comments directly above it and the comment that ends its
+last line belong to it, whatever its body contains. The order is the preamble first (object
 properties and sections such as `fields` and `keys`, which alc rejects after a procedure), then
 `var` blocks in source order, then triggers alphabetically, then procedures alphabetically
-(including local/internal/protected). A doc comment or attribute moves with the member below it.
-Headers, braces and text between objects stay as they are. Returns `None` when the text is empty,
-the file has syntax errors or no object, an object has no body, a directive or inactive block sits
-directly between the members of a body, a body's braces share a line with other code or with each
-other, two bodies share a line, or the result is not a pure reordering of the input lines.
+(including local/internal/protected). Headers, braces and text between objects stay as they are,
+and each line keeps its own line ending.
+
+A directive between the members of a body stays on its line. Members are sorted between one
+directive and the next, so a member keeps its side of every `#if`, `#region` and `#pragma`.
+
+The sorted text is returned only after a check. It is parsed with the project's preprocessor
+symbols, and a file with `#if` also with no symbols and with every symbol it names. In each build
+it must have no syntax error and the same members with the same text in the same object, and
+sorting it again must change nothing. Otherwise the result is a `SortRefusal` that says why: a
+syntax error, no object, a member that shares a line with a brace or another member, code that the
+sorter does not recognise, or a member that would change in a named build. The CLI, `--all`, the
+editor action and the daemon (with MCP) all call this one function.
 
 ### Language data (`language_data.rs`)
 

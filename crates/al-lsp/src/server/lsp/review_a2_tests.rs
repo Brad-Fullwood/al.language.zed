@@ -231,6 +231,68 @@ async fn sort_members_edit_carries_the_buffer_version() {
     assert_eq!(edits[0].text_document.version, Some(7));
 }
 
+/// When the members cannot be sorted, the action carries a command that shows
+/// the reason. The project's symbols decide which branch is sorted.
+#[tokio::test]
+async fn sort_members_shows_why_a_file_cannot_be_sorted() {
+    use futures::StreamExt;
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    let server = service.inner();
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let uri = Url::parse("file:///tmp/review_a2_refusal/Sort.al").unwrap();
+    let sort_action = |text: &str| {
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), text.to_string(), 1)
+            .unwrap();
+        crate::server::handlers::handle_code_action(
+            server,
+            &uri,
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            &[],
+            None,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|action| match action {
+            CodeActionOrCommand::CodeAction(action) if action.title == "AL: Sort Members" => {
+                Some(action)
+            }
+            _ => None,
+        })
+    };
+
+    let broken =
+        "codeunit 50100 T\n{\n    procedure Z( begin end;\n    procedure A() begin end;\n}\n";
+    assert!(sort_action(broken).is_none());
+
+    let shared =
+        "codeunit 50100 T\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+    let action = sort_action(shared).expect("the action is offered");
+    assert!(action.edit.is_none());
+    let command = action.command.expect("the action has a command");
+    let (result, message) = tokio::join!(
+        server.execute_command(ExecuteCommandParams {
+            command: command.command,
+            arguments: command.arguments.unwrap_or_default(),
+            work_done_progress_params: Default::default(),
+        }),
+        socket.next(),
+    );
+    result.expect("the command succeeds");
+    let message = message.expect("a message for the client");
+    assert_eq!(message.method(), "window/showMessage");
+    assert!(
+        message.params().expect("params")["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("line 4 holds a member together with other code")),
+        "{message:?}"
+    );
+}
+
 /// `al.enableCodeActions` off removes every action,
 /// including the object actions on a declaration line.
 #[tokio::test]

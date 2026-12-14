@@ -210,6 +210,10 @@ client to apply and writes nothing itself. `text` is refused for a path inside t
 the daemon's own copy is authoritative, and refused outright by any method that rewrites the file it
 names (`format`, `fix`, `sortMembers`): supplied content is analysed, never written back.
 
+`sortMembers` answers an error with the reason when the one file it was given cannot be sorted
+safely. With `all` it sorts the other files, lists each refused file in `files` with
+`"changed": false` and a `reason`, and counts them in `refusedFiles`.
+
 `al-explorer` uses that: on `-32002` from a read-only method it reads the file itself and asks
 again with `text`, so `al-explorer parse ../elsewhere/Foo.al` works while the daemon still opens
 nothing outside the project. Every other command reports the refusal, with a hint to run it from

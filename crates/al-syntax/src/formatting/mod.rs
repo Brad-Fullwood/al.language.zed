@@ -27,8 +27,6 @@ pub use indent::format_al;
 pub use options::{BlankLinesBetweenProcedures, BraceStyle, FormatOptions, KeywordCasing};
 pub use range::{format_range, FormatTextEdit};
 
-pub(crate) use text::strip_comments;
-
 #[cfg(test)]
 mod tests {
     use super::{format_al, BlankLinesBetweenProcedures, BraceStyle, FormatOptions};

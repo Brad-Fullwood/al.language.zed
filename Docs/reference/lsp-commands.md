@@ -52,6 +52,7 @@ receive the `source` actions (*AL: Format File*, *AL: Lint File*).
 | `al.downloadSymbolsNuget` | download symbols (NuGet, explicit) |
 | `al.clearSymbolCache` | clear the on-disk symbol/virtual-file cache |
 | `al.formatFile` | format a document and apply the edit |
+| `al.sortMembers` | sort the members of a document. Argument: the document URI. Shows a warning with the reason when the document cannot be sorted safely |
 | `al.lintFile` | re-publish diagnostics for a file |
 | `al.getStatus` | health snapshot JSON |
 | `al.reindex` | re-run workspace init in background |

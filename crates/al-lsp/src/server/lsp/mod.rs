@@ -91,6 +91,7 @@ pub(crate) const SUPPORTED_COMMANDS: &[&str] = &[
     "al.showSubscribers",
     "al.showEventSource",
     "al.showReport",
+    "al.sortMembers",
 ];
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -2889,6 +2890,10 @@ impl LanguageServer for AlLsp {
             }
             "al.formatFile" => {
                 commands::format_file(self, &params.arguments).await;
+                Ok(None)
+            }
+            "al.sortMembers" => {
+                commands::sort_members(self, &params.arguments).await;
                 Ok(None)
             }
             "al.lintFile" => {

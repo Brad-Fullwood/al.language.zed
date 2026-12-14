@@ -121,7 +121,7 @@ waits while it makes progress, so let a slow first call finish.
 "${CLAUDE_PLUGIN_ROOT}/scripts/al-bin.sh" al-explorer sort-members --all --dry-run
 ```
 
-`sort-members` puts `var`, triggers and procedures in canonical order.
+`sort-members` puts `var`, triggers and procedures in canonical order. It prints `Not sorted: <file>: <reason>` for a file it leaves unsorted and then exits with 1.
 `organize-files --dry-run` renames files to `<Type><Id>.<Name>.al`.
 
 ## Free the daemon when you are done

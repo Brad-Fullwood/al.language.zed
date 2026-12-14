@@ -8,7 +8,7 @@
 
 mod algen;
 
-use al_syntax::sort_members;
+use al_syntax::{sort_members, SortRefusal};
 use proptest::prelude::*;
 
 fn cases() -> u32 {
@@ -25,17 +25,15 @@ fn config() -> ProptestConfig {
     }
 }
 
-/// `sort_members` returns `None` when it declines to touch the file, which is
-/// its fixed point too.
-fn sorted_or_same(text: &str) -> String {
-    sort_members(text).unwrap_or_else(|| text.to_string())
+fn sort(text: &str) -> Result<String, SortRefusal> {
+    sort_members::<&str>(text, &[])
 }
 
 fn assert_idempotent(src: &str) -> Result<(), TestCaseError> {
-    let Some(once) = sort_members(src) else {
+    let Ok(once) = sort(src) else {
         return Ok(());
     };
-    let twice = sorted_or_same(&once);
+    let twice = sort(&once).expect("sorted text must sort again");
     prop_assert_eq!(
         &once,
         &twice,
@@ -48,11 +46,11 @@ fn assert_idempotent(src: &str) -> Result<(), TestCaseError> {
 }
 
 fn assert_pure_reordering(src: &str) -> Result<(), TestCaseError> {
-    let Some(out) = sort_members(src) else {
+    let Ok(out) = sort(src) else {
         return Ok(());
     };
-    let mut before: Vec<&str> = src.lines().collect();
-    let mut after: Vec<&str> = out.lines().collect();
+    let mut before: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut after: Vec<&str> = out.split_inclusive('\n').collect();
     before.sort_unstable();
     after.sort_unstable();
     prop_assert_eq!(

@@ -113,6 +113,9 @@ al-explorer sort-members [file] [--all] [--dry-run]
 al-explorer organize-files [--dry-run]
 ```
 
+`sort-members` leaves a file as it is when the sorted text could differ in more than member order,
+and prints `Not sorted: <file>: <reason>`. `--all` sorts the other files and exits with 1.
+
 Test generation requires `--subject` so each emitted `[Test]` procedure targets a named codeunit method.
 
 MCP reaches the same dispatcher operations through `al_call`: `newProject`, `permissions`,

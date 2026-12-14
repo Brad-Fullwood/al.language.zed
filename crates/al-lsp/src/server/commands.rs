@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tower_lsp::lsp_types::{
     Diagnostic, DiagnosticSeverity, FormattingOptions, Location, MessageType, NumberOrString,
-    Position, Range, Url,
+    Position, Range, TextEdit, Url,
 };
 
 use super::lsp::AlServer;
@@ -78,32 +78,68 @@ pub(super) async fn format_file(server: &AlServer, arguments: &[serde_json::Valu
     ) else {
         return;
     };
-    match server
+    apply_edits(server, uri, edits, version, "Format").await;
+}
+
+/// Send `edits` to the editor. A refusal is shown as `<label> failed: <why>`.
+async fn apply_edits(
+    server: &AlServer,
+    uri: Url,
+    edits: Vec<TextEdit>,
+    version: Option<i32>,
+    label: &str,
+) {
+    let response = server
         .client
         .apply_edit(super::handlers::versioned_workspace_edit(
             server,
             vec![(uri.clone(), edits, version)],
         ))
-        .await
+        .await;
+    let reason = match response {
+        Ok(response) if response.applied => return,
+        Ok(response) => response
+            .failure_reason
+            .unwrap_or_else(|| "edit rejected by editor".to_string()),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%uri, %reason, "{label}: apply_edit failed");
+    server
+        .client
+        .show_message(MessageType::WARNING, format!("{label} failed: {reason}"))
+        .await;
+}
+
+/// `al.sortMembers`: sort the members of an open document, or show why they
+/// cannot be sorted. The code action carries the edit itself when there is
+/// one and this command when there is not.
+pub(super) async fn sort_members(server: &AlServer, arguments: &[serde_json::Value]) {
+    let warn = |reason: String| async move {
+        server
+            .client
+            .show_message(MessageType::WARNING, reason)
+            .await;
+    };
+    let uri = match arguments
+        .first()
+        .cloned()
+        .map(serde_json::from_value::<Url>)
     {
-        Ok(resp) if resp.applied => {}
-        Ok(resp) => {
-            let reason = resp
-                .failure_reason
-                .unwrap_or_else(|| "edit rejected by editor".to_string());
-            tracing::warn!(uri = %uri, reason = %reason, "al.formatFile: apply_edit not applied");
-            server
-                .client
-                .show_message(MessageType::WARNING, format!("Format failed: {reason}"))
-                .await;
+        Some(Ok(uri)) => uri,
+        Some(Err(error)) => {
+            return warn(format!("Sort Members failed: invalid URI: {error}")).await
         }
-        Err(e) => {
-            tracing::warn!(uri = %uri, error = %e, "al.formatFile: apply_edit transport error");
-            server
-                .client
-                .show_message(MessageType::WARNING, format!("Format failed: {e}"))
-                .await;
-        }
+        None => return warn("Sort Members failed: no document URI supplied".to_string()).await,
+    };
+    // Read before the text, see `object_actions`.
+    let version = server.workspace.documents.get_client_version(&uri);
+    let Some(text) = server.workspace.documents.get_text(&uri) else {
+        return warn(format!("Sort Members failed: {uri} is not open")).await;
+    };
+    match super::handlers::sort_members_edit(server, &uri, &text) {
+        Ok(Some(edit)) => apply_edits(server, uri, vec![edit], version, "Sort Members").await,
+        Ok(None) => {}
+        Err(refusal) => warn(format!("AL: members not sorted: {refusal}")).await,
     }
 }
 

@@ -40,7 +40,7 @@ pub use parser::{
     ParseResult, SyntaxError, ALC_EXPECTED_TOKEN_CODE, ALC_MISSING_SEMICOLON_CODE,
     ALC_MISSING_SEMICOLON_MESSAGE,
 };
-pub use sort::sort_members;
+pub use sort::{sort_members, SortRefusal};
 pub use source_lines::{get_source_line, SourceLines};
 pub use symbols::{extract_document_symbols, extract_document_symbols_under};
 pub use tokens::{extract_semantic_tokens, SemanticToken};
