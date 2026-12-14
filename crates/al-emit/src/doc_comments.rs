@@ -688,10 +688,10 @@ pub(crate) fn doc_comments_xml(
         "<?xml version=\"1.0\"?>\n<doc>\n    <application>\n        <id>{}</id>\n        \
          <name>{}</name>\n        <publisher>{}</publisher>\n        <version>{}</version>\n    \
          </application>\n    <members>\n",
-        xml_escape_text(&manifest.id),
-        xml_escape_text(&manifest.name),
-        xml_escape_text(&manifest.publisher),
-        xml_escape_text(&manifest.version),
+        xml_escape_text(&manifest.app.id),
+        xml_escape_text(&manifest.app.name),
+        xml_escape_text(&manifest.app.publisher),
+        xml_escape_text(&manifest.app.version),
     );
     for member in objects.iter().flat_map(|object| &object.doc_members) {
         member.write(&resolver, &mut out);

@@ -220,24 +220,10 @@ fn translations_dir_inside(project_root: &Path) -> std::io::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// The `features` array of app.json. `AppManifest` does not carry it and the
-/// array is optional, so a missing or unreadable file means no features.
+/// The `features` of app.json. A missing or unreadable file means no features.
 fn read_app_features(project_root: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(project_root.join("app.json")) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
-    else {
-        return Vec::new();
-    };
-    json.get("features")
-        .and_then(|features| features.as_array())
-        .map(|features| {
-            features
-                .iter()
-                .filter_map(|feature| feature.as_str().map(str::to_string))
-                .collect()
-        })
+    al_types::app_json::AppJson::load(project_root)
+        .map(|(app, _)| app.features)
         .unwrap_or_default()
 }
 

@@ -48,6 +48,15 @@ impl Project {
         self.write("app.json", app.to_string().as_bytes());
     }
 
+    fn without_fields(&self, fields: &Value) {
+        let mut app: Value =
+            serde_json::from_slice(&std::fs::read(self.path().join("app.json")).unwrap()).unwrap();
+        for field in fields.as_array().into_iter().flatten() {
+            app.as_object_mut().unwrap().remove(field.as_str().unwrap());
+        }
+        self.write("app.json", app.to_string().as_bytes());
+    }
+
     fn verify(&self) -> VerifiedBuild {
         build_verified_app_from_project(self.path(), "18.0.43.1464", "2026-01-01T00:00:00Z")
             .unwrap()
@@ -350,4 +359,94 @@ fn an_app_without_objects_that_need_permissions_has_an_empty_entitlement() {
         .build()
         .text("entitlement/10000000-1111-2222-3333-123456789abc.xml")
         .contains("  <ObjectEntitlements />\n</Entitlement>"));
+}
+
+/// Each case of `manifest_cases.json` changes one thing in a valid manifest.
+/// `emit_differential.rs` in al-test-harness runs the same cases through alc
+/// and compares with the `alc` field.
+#[test]
+fn a_wrong_manifest_field_is_refused_with_its_path() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/manifest_cases.json")).unwrap();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let project = Project::new(case["set"].clone(), &[("src/A.al", OK_CODEUNIT)]);
+        project.without_fields(&case["unset"]);
+        let built = project.verify();
+        let errors: Vec<_> = built
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == al_emit::VerificationSeverity::Error)
+            .collect();
+        let Some(code) = case["code"].as_str() else {
+            if built.app.is_none() || !errors.is_empty() {
+                wrong.push(format!("{}: refused with {errors:?}", case["name"]));
+            }
+            continue;
+        };
+        let named = errors.iter().any(|error| {
+            error.code == code
+                && error.file == "app.json"
+                && error.message.contains(case["path"].as_str().unwrap())
+                && error
+                    .message
+                    .contains(case["expected"].as_str().unwrap_or_default())
+        });
+        if built.app.is_some() || !named {
+            wrong.push(format!("{}: {:?}", case["name"], built.diagnostics));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const OK_CODEUNIT: &str = "codeunit 50100 \"A\"\n{\n}\n";
+
+#[test]
+fn absent_manifest_fields_keep_alcs_defaults() {
+    let project = Project::new(json!({}), &[("src/A.al", OK_CODEUNIT)]);
+    project.without_fields(&json!(["runtime", "target", "idRanges", "dependencies"]));
+    let manifest = project.build().text("NavxManifest.xml");
+    for expected in [
+        r#" Runtime="18.0" Target="Cloud" ShowMyCode="False" />"#,
+        r#"<IdRange MinObjectId="1" MaxObjectId="2147483647" />"#,
+        "<Dependencies />",
+        "<Features />",
+        "<ResourceExposurePolicy />",
+    ] {
+        assert!(manifest.contains(expected), "{expected} in {manifest}");
+    }
+}
+
+#[test]
+fn manifest_values_are_normalized_as_alc_normalizes_them() {
+    let project = Project::new(
+        json!({
+            "id": "{10000000-1111-2222-3333-1234567890AB}",
+            "target": "onprem",
+            "description": 1.5,
+            "brief": true,
+            "resourceExposurePolicy": { "allowDebugging": "TRUE", "allowDownloadingSource": 0 },
+            "internalsVisibleTo": [
+                { "id": "2000000011112222333312345678ABCD", "name": "Friend", "publisher": "P" }
+            ],
+            "idRanges": [{ "from": "50100", "to": 50149.0 }]
+        }),
+        &[("src/A.al", OK_CODEUNIT)],
+    );
+    let manifest = project.build().text("NavxManifest.xml");
+    for expected in [
+        r#"<App Id="10000000-1111-2222-3333-1234567890ab""#,
+        r#" Brief="True" Description="1.5" "#,
+        r#" Target="OnPrem" "#,
+        r#"<ResourceExposurePolicy AllowDebugging="true" AllowDownloadingSource="false" "#,
+        r#"<Module Id="20000000-1111-2222-3333-12345678abcd" Name="Friend" Publisher="P" />"#,
+        r#"<IdRange MinObjectId="50100" MaxObjectId="50149" />"#,
+    ] {
+        assert!(manifest.contains(expected), "{expected} in {manifest}");
+    }
 }

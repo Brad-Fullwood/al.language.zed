@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::symbol_reference::version_key;
 use crate::type_text::{TypeShape, TypeSubject};
 use crate::{binding::SYSTEM_FIELDS, EmitObject, ExternalSymbols, SourceFile, SymbolRefMeta};
+use al_types::app_json::{AppJson, Problem, ProblemKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,190 +88,19 @@ impl VerificationDiagnostic {
     }
 }
 
-pub(crate) fn verify_manifest(app_json: &serde_json::Value) -> Vec<VerificationDiagnostic> {
-    let mut diagnostics = Vec::new();
-    let required = ["id", "name", "publisher", "version"];
-    for field in required {
-        if app_json
-            .get(field)
-            .and_then(|value| value.as_str())
-            .is_none_or(|value| value.trim().is_empty())
-        {
-            diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0101",
-                format!("app.json field `{field}` must be a non-empty string"),
-            ));
-        }
-    }
-
-    if let Some(id) = app_json.get("id").and_then(|value| value.as_str()) {
-        if !is_guid(id) {
-            diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0102",
-                format!("app.json field `id` is not a valid GUID: {id}"),
-            ));
-        }
-    }
-    if let Some(version) = app_json.get("version").and_then(|value| value.as_str()) {
-        if !is_al_version(version) {
-            diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0103",
-                format!("app.json field `version` must contain four numeric components: {version}"),
-            ));
-        }
-    }
-
-    if let Some(runtime) = app_json.get("runtime").and_then(|value| value.as_str()) {
-        if !is_runtime_version(runtime) {
-            diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0103",
-                format!("app.json field `runtime` is not a valid version: {runtime}"),
-            ));
-        }
-    }
-
-    if let Some(ranges) = app_json.get("idRanges") {
-        match ranges.as_array() {
-            Some(ranges) => {
-                for (index, range) in ranges.iter().enumerate() {
-                    let bounds = range.as_object().and_then(|object| {
-                        let from = object.get("from")?.as_i64()?;
-                        let to = object.get("to")?.as_i64()?;
-                        Some((from, to))
-                    });
-                    match bounds {
-                        Some((from, to)) if from > 0 && from <= to && to <= i64::from(i32::MAX) => {}
-                        _ => diagnostics.push(VerificationDiagnostic::error(
-                            "app.json",
-                            "ALN0104",
-                            format!(
-                                "app.json idRanges[{index}] must contain positive integer `from`/`to` values with from <= to"
-                            ),
-                        )),
-                    }
-                }
+/// The problems the manifest reader found, on `app.json`.
+pub(crate) fn manifest_diagnostics(problems: Vec<Problem>) -> Vec<VerificationDiagnostic> {
+    problems
+        .into_iter()
+        .map(|problem| {
+            let mut diagnostic =
+                VerificationDiagnostic::error("app.json", problem.code, problem.message);
+            if problem.kind == ProblemKind::Warning {
+                diagnostic.severity = VerificationSeverity::Warning;
             }
-            None => diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0104",
-                "app.json field `idRanges` must be an array".to_string(),
-            )),
-        }
-    }
-
-    if let Some(dependencies) = app_json.get("dependencies") {
-        match dependencies.as_array() {
-            Some(dependencies) => {
-                let mut ids = HashSet::new();
-                for (index, dependency) in dependencies.iter().enumerate() {
-                    let Some(dependency) = dependency.as_object() else {
-                        diagnostics.push(VerificationDiagnostic::error(
-                            "app.json",
-                            "ALN0105",
-                            format!("app.json dependencies[{index}] must be an object"),
-                        ));
-                        continue;
-                    };
-                    for field in ["id", "name", "publisher", "version"] {
-                        if dependency
-                            .get(field)
-                            .and_then(|value| value.as_str())
-                            .is_none_or(|value| value.trim().is_empty())
-                        {
-                            diagnostics.push(VerificationDiagnostic::error(
-                                "app.json",
-                                "ALN0105",
-                                format!(
-                                    "app.json dependencies[{index}].{field} must be a non-empty string"
-                                ),
-                            ));
-                        }
-                    }
-                    if let Some(id) = dependency.get("id").and_then(|value| value.as_str()) {
-                        if !is_guid(id) {
-                            diagnostics.push(VerificationDiagnostic::error(
-                                "app.json",
-                                "ALN0105",
-                                format!(
-                                    "app.json dependencies[{index}].id is not a valid GUID: {id}"
-                                ),
-                            ));
-                        }
-                        let normalized = id.trim_matches(['{', '}']).to_lowercase();
-                        if !ids.insert(normalized) {
-                            diagnostics.push(VerificationDiagnostic::error(
-                                "app.json",
-                                "ALN0106",
-                                format!("app.json declares dependency id {id} more than once"),
-                            ));
-                        }
-                    }
-                    if let Some(version) =
-                        dependency.get("version").and_then(|value| value.as_str())
-                    {
-                        if !is_al_version(version) {
-                            diagnostics.push(VerificationDiagnostic::error(
-                                "app.json",
-                                "ALN0105",
-                                format!(
-                                    "app.json dependencies[{index}].version must contain four numeric components: {version}"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            None => diagnostics.push(VerificationDiagnostic::error(
-                "app.json",
-                "ALN0105",
-                "app.json field `dependencies` must be an array".to_string(),
-            )),
-        }
-    }
-
-    diagnostics
-}
-
-fn is_guid(value: &str) -> bool {
-    let value = value.trim();
-    let value = match (value.strip_prefix('{'), value.strip_suffix('}')) {
-        (Some(without_open), Some(_)) => &without_open[..without_open.len().saturating_sub(1)],
-        (None, None) => value,
-        _ => return false,
-    };
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
+            diagnostic
         })
-}
-
-fn is_al_version(value: &str) -> bool {
-    let mut components = value.split('.');
-    (0..4).all(|_| {
-        components.next().is_some_and(|component| {
-            !component.is_empty()
-                && component.bytes().all(|byte| byte.is_ascii_digit())
-                && component.parse::<u32>().is_ok()
-        })
-    }) && components.next().is_none()
-}
-
-/// `runtime` names a platform release as two to four numeric parts (`14.0`,
-/// `13.0.1.0`). `is_al_version` requires exactly four, so it does not fit.
-/// Each part must be ASCII digits, because `u32::from_str` also accepts a `+`.
-fn is_runtime_version(value: &str) -> bool {
-    let parts: Vec<&str> = value.split('.').collect();
-    (2..=4).contains(&parts.len())
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|byte| byte.is_ascii_digit())
-                && part.parse::<u32>().is_ok()
-        })
+        .collect()
 }
 
 /// A report layout file that is not in the project, reported on the
@@ -331,13 +161,13 @@ const KEYWORDS_BEFORE_PAREN: &[&str] = &[
 ];
 
 pub(crate) fn verify_project_objects(
-    app_json: &serde_json::Value,
+    app: &AppJson,
     objects: &[EmitObject],
     external: &ExternalSymbols,
 ) -> Vec<VerificationDiagnostic> {
     let mut diagnostics = Vec::new();
-    verify_dependencies(app_json, external, &mut diagnostics);
-    verify_object_identity(app_json, objects, &mut diagnostics);
+    verify_dependencies(app, external, &mut diagnostics);
+    verify_object_identity(app, objects, &mut diagnostics);
     verify_metadata_name_collisions(objects, &mut diagnostics);
     verify_members(objects, &mut diagnostics);
     verify_page_change_contracts(objects, &mut diagnostics);
@@ -1653,23 +1483,18 @@ fn method_signature(method: &al_symbols::model::MethodSymbol) -> String {
 }
 
 fn verify_dependencies(
-    app_json: &serde_json::Value,
+    app: &AppJson,
     external: &ExternalSymbols,
     out: &mut Vec<VerificationDiagnostic>,
 ) {
-    let Some(dependencies) = app_json.get("dependencies").and_then(|v| v.as_array()) else {
-        return;
-    };
-    for dependency in dependencies {
-        let Some(id) = dependency.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let normalized = id.trim_matches(['{', '}']).to_lowercase();
-        let name = dependency
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unnamed dependency");
-        if !external.package_ids.contains(&normalized) {
+    for dependency in &app.dependencies {
+        let al_types::app_json::Dependency {
+            id,
+            name,
+            version: required,
+            ..
+        } = dependency;
+        if !external.package_ids.contains(id) {
             out.push(VerificationDiagnostic::error(
                 "app.json",
                 "ALN1007",
@@ -1680,14 +1505,7 @@ fn verify_dependencies(
         }
         // alc reports a loaded dependency below the required version as AL1022.
         // Both versions must parse, so an unknown version keeps this check silent.
-        let required = dependency
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let loaded = external
-            .package_versions
-            .get(&normalized)
-            .map_or("", String::as_str);
+        let loaded = external.package_versions.get(id).map_or("", String::as_str);
         if let (Some(required_key), Some(loaded_key)) = (version_key(required), version_key(loaded))
         {
             if loaded_key < required_key {
@@ -1703,29 +1521,12 @@ fn verify_dependencies(
     }
 }
 
-fn id_ranges(app_json: &serde_json::Value) -> Vec<(i64, i64)> {
-    app_json
-        .get("idRanges")
-        .and_then(|v| v.as_array())
-        .map(|ranges| {
-            ranges
-                .iter()
-                .filter_map(|range| {
-                    let from = range.get("from")?.as_i64()?;
-                    let to = range.get("to")?.as_i64()?;
-                    Some((from.min(to), from.max(to)))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn verify_object_identity(
-    app_json: &serde_json::Value,
+    app: &AppJson,
     objects: &[EmitObject],
     out: &mut Vec<VerificationDiagnostic>,
 ) {
-    let ranges = id_ranges(app_json);
+    let ranges = &app.id_ranges;
     let mut ids: HashMap<(ObjectKind, i32), Vec<&EmitObject>> = HashMap::new();
     let mut names: HashMap<(ObjectKind, String), Vec<&EmitObject>> = HashMap::new();
     for object in objects {

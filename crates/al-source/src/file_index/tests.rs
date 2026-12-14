@@ -969,6 +969,25 @@ fn two_app_workspace() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (root, app_file, test_file)
 }
 
+/// `app.json` accepts a GUID in three notations, so one app can be named in
+/// two of them.
+#[test]
+fn the_index_reads_one_form_of_an_application_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.json");
+    let manifest = r#"{"id":"{AAAAAAAA-1111-1111-1111-111111111111}",
+        "preprocessorSymbols":["CLEAN"],"features":"wrong",
+        "dependencies":[{"appId":"BBBBBBBB111111111111111111111111"}]}"#;
+    std::fs::write(&path, manifest).unwrap();
+    let identity = AppIdentity::read(&path).unwrap();
+    assert_eq!(identity.id, "aaaaaaaa-1111-1111-1111-111111111111");
+    assert_eq!(
+        identity.dependency_ids,
+        ["bbbbbbbb-1111-1111-1111-111111111111"]
+    );
+    assert_eq!(*identity.preprocessor_symbols, ["CLEAN".to_string()]);
+}
+
 #[test]
 fn same_named_object_in_two_apps_keeps_both_owners() {
     let (_root, app_file, test_file) = two_app_workspace();

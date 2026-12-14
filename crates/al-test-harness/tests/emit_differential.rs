@@ -440,6 +440,46 @@ codeunit 50101 Other
     }
 }
 
+/// The cases al-emit runs without the compiler. alc has to accept each
+/// manifest the native build accepts, and refuse the others with the code in
+/// the `alc` field.
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn alc_refuses_the_manifests_the_native_build_refuses() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../al-emit/tests/fixtures/manifest_cases.json"
+    ))
+    .unwrap();
+    let check = |case: &serde_json::Value| -> Option<String> {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let mut app = small_manifest(case["set"].clone());
+        for field in case["unset"].as_array().into_iter().flatten() {
+            app.as_object_mut().unwrap().remove(field.as_str().unwrap());
+        }
+        let source = "codeunit 50100 \"A\"\n{\n}\n";
+        write_files(&project, &app, &[("src/A.al", source)]);
+        let out = root.path().join("alc.app");
+        let output = run_alc(&project, &out, &project.join(".alpackages"));
+        let agrees = match case["alc"].as_str().unwrap_or("accepts") {
+            "accepts" => out.is_file(),
+            code => !out.is_file() && output.contains(&format!("error {code}:")),
+        };
+        (!agrees).then(|| format!("{}:\n{output}", case["name"]))
+    };
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(cases.len().div_ceil(3))
+            .map(|part| scope.spawn(|| part.iter().filter_map(check).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The project whose package by alc al-emit's own tests compare against.
 fn package_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../al-emit/tests/fixtures/package")

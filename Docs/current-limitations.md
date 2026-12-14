@@ -138,6 +138,9 @@ live in [ROADMAP.md](../ROADMAP.md).
   - A native build writes `Translations/<app>.g.xlf` in the package only. `alc` also writes it to
     the project folder, as `xlf generate` does.
   - Captions of report layouts are left out, as `alc` does.
+  - Three rules of `alc` for `app.json` are not checked: a key written twice (AL0317), a comment
+    (AL1156) and a locale name that does not exist (AL1036). A placeholder that
+    `Directory.App.Props.json` fills in is not replaced.
 - The grammar reads one name per global label declaration. `T1, T2: Label 'text';` compiles with
   `alc` and is a syntax error here.
 - The native verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`,

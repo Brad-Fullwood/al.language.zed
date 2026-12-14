@@ -14,6 +14,7 @@
 //! `nativeCheck` daemon RPC.
 
 use al_syntax::IdentifierText;
+use al_types::app_json::{AppJson, ProblemKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -320,47 +321,25 @@ fn package_targets(workspace: &Workspace) -> HashSet<(String, String)> {
         .collect()
 }
 
-/// Parse the `idRanges` array out of `<root>/app.json`.
+/// The object ID ranges `<root>/app.json` declares, from `idRanges` or the
+/// single `idRange`.
 ///
-/// Missing or malformed manifests return an actionable error. An absent
-/// `idRanges` key is valid and disables only the range rule.
+/// A manifest that can not be read, and a range that is not valid, return an
+/// error that names the field. No declared range is valid and disables only
+/// the range rule.
 pub fn id_ranges_from_app_json(root: &Path) -> Result<Vec<(i64, i64)>, String> {
-    let path = root.join("app.json");
-    let content = std::fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
-    let Some(raw_ranges) = value.get("idRanges") else {
-        return Ok(Vec::new());
-    };
-    let ranges = raw_ranges
-        .as_array()
-        .ok_or_else(|| format!("Invalid {}: idRanges must be an array", path.display()))?;
-    ranges
-        .iter()
-        .enumerate()
-        .map(|(index, range)| {
-            let from = range
-                .get("from")
-                .and_then(|value| value.as_i64())
-                .ok_or_else(|| {
-                    format!(
-                        "Invalid {}: idRanges[{index}].from must be an integer",
-                        path.display()
-                    )
-                })?;
-            let to = range
-                .get("to")
-                .and_then(|value| value.as_i64())
-                .ok_or_else(|| {
-                    format!(
-                        "Invalid {}: idRanges[{index}].to must be an integer",
-                        path.display()
-                    )
-                })?;
-            Ok((from, to))
-        })
-        .collect()
+    let (app, problems) = AppJson::load(root)?;
+    let wrong = problems
+        .into_iter()
+        .find(|problem| problem.kind == ProblemKind::Error && problem.path.starts_with("idRange"));
+    match wrong {
+        Some(problem) => Err(format!(
+            "Invalid {}: {}",
+            root.join("app.json").display(),
+            problem.message
+        )),
+        None => Ok(app.id_ranges),
+    }
 }
 
 /// Mandatory naming-affix rules, as declared in `AppSourceCop.json`.
@@ -1198,6 +1177,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The single `idRange` of older manifests gives ranges too, and a wrong
+    /// field elsewhere in the manifest does not hide them.
+    #[test]
+    fn id_ranges_come_from_either_range_field() {
+        let dir = tempfile::tempdir().unwrap();
+        for manifest in [
+            r#"{"idRange":{"from":50100,"to":50149},"features":"wrong"}"#,
+            r#"{"idRanges":[{"from":"50100","to":50149.0}],"target":[]}"#,
+        ] {
+            std::fs::write(dir.path().join("app.json"), manifest).unwrap();
+            let ranges = id_ranges_from_app_json(dir.path());
+            assert_eq!(ranges, Ok(vec![(50100, 50149)]), "{manifest}");
+        }
+    }
+
     #[test]
     fn malformed_native_configuration_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -1208,7 +1202,8 @@ mod tests {
             r#"{"idRanges":[{"from":50100,"to":"wrong"}]}"#,
         )
         .unwrap();
-        assert!(id_ranges_from_app_json(dir.path()).is_err());
+        let error = id_ranges_from_app_json(dir.path()).unwrap_err();
+        assert!(error.contains("idRanges[0]"), "{error}");
         std::fs::write(
             dir.path().join("AppSourceCop.json"),
             r#"{"mandatoryAffixes":["ABC",42]}"#,

@@ -5,42 +5,11 @@
 //! uses `True`/`False` (PascalCase) while `ResourceExposurePolicy` flags use
 //! `true`/`false` (lowercase).
 
+pub use al_types::app_json::{Dependency, InternalsVisibleTo, ResourceExposurePolicy};
+
+use al_types::app_json::AppJson;
+
 const NAVX_NS: &str = "http://schemas.microsoft.com/navx/2015/manifest";
-
-#[derive(Debug, Clone)]
-pub struct Dependency {
-    pub id: String,
-    pub name: String,
-    pub publisher: String,
-    pub version: String,
-}
-
-/// A module allowed to use this app's internals (`app.json` `internalsVisibleTo`).
-#[derive(Debug, Clone)]
-pub struct InternalsVisibleTo {
-    pub id: String,
-    pub name: String,
-    pub publisher: String,
-}
-
-/// The IP-protection policy recorded in the manifest. Server-enforced — the
-/// source still ships in the `.app`; the server refuses to serve it.
-///
-/// The four flags are the ones `app.json` documents: `allowDebugging`,
-/// `allowDownloadingSource`, `includeSourceInSymbolFile` and
-/// `applyToDevExtension` (devenv-security-settings-and-ip-protection). Each
-/// defaults to `false`. alc 17.0.34.45391 writes all four attributes, in the
-/// order below, whenever `app.json` declares the object at all, and a
-/// self-closing `<ResourceExposurePolicy />` when it does not — which is why
-/// `declared` is tracked separately from the flags.
-#[derive(Debug, Clone, Default)]
-pub struct ResourceExposurePolicy {
-    pub declared: bool,
-    pub allow_debugging: bool,
-    pub allow_downloading_source: bool,
-    pub include_source_in_symbol_file: bool,
-    pub apply_to_dev_extension: bool,
-}
 
 /// App features alc recognises, in the order it writes them: ascending
 /// `CompilerFeatures` enum value, because `CompilerFeaturesExtensions.GetFlags`
@@ -67,176 +36,44 @@ const COMPILER_FEATURES: &[&str] = &[
     "TRANSLATIONSWITHNAMESPACES",    // 0x20000
 ];
 
-/// Inputs for `NavxManifest.xml`, mostly mirroring `app.json`.
+/// Inputs for `NavxManifest.xml`.
 #[derive(Debug, Clone)]
 pub struct AppManifest {
-    pub id: String,
-    pub name: String,
-    pub publisher: String,
-    pub version: String,
-    pub brief: String,
-    pub description: String,
-    /// Optional `<App>` metadata alc always emits (empty when unset in app.json).
-    pub privacy_statement: String,
-    pub eula: String,
-    pub help: String,
-    pub help_base_url: String,
-    pub url: String,
-    pub logo: String,
-    pub platform: String,
-    pub application: String,
-    pub runtime: String,
-    pub target: String,
-    pub show_my_code: bool,
-    pub id_ranges: Vec<(i64, i64)>,
-    pub dependencies: Vec<Dependency>,
-    /// `<InternalsVisibleTo>` entries from `app.json`, in declared order.
-    pub internals_visible_to: Vec<InternalsVisibleTo>,
+    pub app: AppJson,
     /// `<Features>` entries: upper-case names from `COMPILER_FEATURES`, in alc's order.
     pub features: Vec<String>,
-    /// `<PreprocessorSymbols>` entries, in declared order and case.
-    pub preprocessor_symbols: Vec<String>,
-    pub resource_exposure_policy: ResourceExposurePolicy,
-    /// `<Build CompilerVersion="…">` — the producing compiler's version.
+    /// `<Build CompilerVersion="…">`, the producing compiler's version.
     pub compiler_version: String,
-    /// `<Build Timestamp="…">` — ISO-8601 build time (caller-supplied so this
-    /// stays deterministic / testable).
+    /// `<Build Timestamp="…">`, the ISO-8601 build time of the caller, which
+    /// keeps the package bytes reproducible.
     pub build_timestamp: String,
 }
 
 impl AppManifest {
-    /// Build from a parsed `app.json` value, filling alc's defaults for fields
-    /// `app.json` does not carry.
+    /// Build from a parsed `app.json` value. Fields with a wrong value get
+    /// alc's default, so a caller that writes a package looks at the problems
+    /// of [`AppJson::read`] first and uses [`Self::new`].
     pub fn from_app_json(
         app: &serde_json::Value,
         compiler_version: &str,
         build_timestamp: &str,
     ) -> Self {
-        let s = |k: &str| {
-            app.get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let id_ranges = app
-            .get("idRanges")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| {
-                        let from = r.get("from").and_then(|v| v.as_i64())?;
-                        let to = r.get("to").and_then(|v| v.as_i64())?;
-                        Some((from, to))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let dependencies = app
-            .get("dependencies")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|d| Dependency {
-                        id: d
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        name: d
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        publisher: d
-                            .get("publisher")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        version: d
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let internals_visible_to = app
-            .get("internalsVisibleTo")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                let text = |m: &serde_json::Value, k: &str| {
-                    m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
-                };
-                arr.iter()
-                    .map(|m| InternalsVisibleTo {
-                        id: text(m, "id"),
-                        name: text(m, "name"),
-                        publisher: text(m, "publisher"),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let declared_features: Vec<String> = app
-            .get("features")
-            .and_then(|v| v.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|name| name.trim().to_uppercase())
-                    .collect()
-            })
-            .unwrap_or_default();
+        Self::new(AppJson::read(app).0, compiler_version, build_timestamp)
+    }
+
+    pub fn new(app: AppJson, compiler_version: &str, build_timestamp: &str) -> Self {
         let features = COMPILER_FEATURES
             .iter()
-            .filter(|known| declared_features.iter().any(|name| name == **known))
+            .filter(|known| {
+                app.features
+                    .iter()
+                    .any(|name| name.trim().to_uppercase() == **known)
+            })
             .map(|known| known.to_string())
             .collect();
-        let rep = app
-            .get("resourceExposurePolicy")
-            .filter(|value| value.is_object());
-        let rep_bool = |k: &str| {
-            rep.and_then(|r| r.get(k))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        };
         AppManifest {
-            id: s("id"),
-            name: s("name"),
-            publisher: s("publisher"),
-            version: s("version"),
-            brief: s("brief"),
-            description: s("description"),
-            privacy_statement: s("privacyStatement"),
-            eula: s("EULA"),
-            help: s("help"),
-            help_base_url: s("helpBaseUrl"),
-            url: s("url"),
-            logo: s("logo"),
-            platform: s("platform"),
-            application: s("application"),
-            runtime: s("runtime"),
-            target: if app.get("target").and_then(|v| v.as_str()).is_some() {
-                s("target")
-            } else {
-                "Cloud".to_string()
-            },
-            show_my_code: app
-                .get("showMyCode")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            id_ranges,
-            dependencies,
-            internals_visible_to,
+            app,
             features,
-            preprocessor_symbols: al_types::app_json::preprocessor_symbols(app),
-            resource_exposure_policy: ResourceExposurePolicy {
-                declared: rep.is_some(),
-                allow_debugging: rep_bool("allowDebugging"),
-                allow_downloading_source: rep_bool("allowDownloadingSource"),
-                include_source_in_symbol_file: rep_bool("includeSourceInSymbolFile"),
-                apply_to_dev_extension: rep_bool("applyToDevExtension"),
-            },
             compiler_version: compiler_version.to_string(),
             build_timestamp: build_timestamp.to_string(),
         }
@@ -246,6 +83,7 @@ impl AppManifest {
     /// indented with no XML prolog and no trailing newline.
     pub fn to_navx_xml(&self) -> String {
         let e = xml_escape_attr;
+        let app = &self.app;
         let mut x = String::new();
         x.push_str(&format!("<Package xmlns=\"{NAVX_NS}\">\n"));
         // alc OMITS the Platform / Application attributes entirely when they are
@@ -264,42 +102,44 @@ impl AppManifest {
              Version=\"{}\" CompatibilityId=\"0.0.0.0\" PrivacyStatement=\"{}\" EULA=\"{}\" \
              Help=\"{}\" HelpBaseUrl=\"{}\" Url=\"{}\" Logo=\"{}\"{}{} \
              Runtime=\"{}\" Target=\"{}\" ShowMyCode=\"{}\" />\n",
-            e(&self.id),
-            e(&self.name),
-            e(&self.publisher),
-            e(&self.brief),
-            e(&self.description),
-            e(&self.version),
-            e(&self.privacy_statement),
-            e(&self.eula),
-            e(&self.help),
-            e(&self.help_base_url),
-            e(&self.url),
-            e(&self.logo),
-            opt_attr("Platform", &self.platform),
-            opt_attr("Application", &self.application),
-            e(&self.runtime),
-            e(&self.target),
-            if self.show_my_code { "True" } else { "False" },
+            e(&app.id),
+            e(&app.name),
+            e(&app.publisher),
+            e(&app.brief),
+            e(&app.description),
+            e(&app.version),
+            e(&app.privacy_statement),
+            e(&app.eula),
+            e(&app.help),
+            e(&app.help_base_url),
+            e(&app.url),
+            e(&app.logo),
+            opt_attr("Platform", &app.platform),
+            opt_attr("Application", &app.application),
+            e(&app.runtime),
+            app.target.name(),
+            if app.show_my_code { "True" } else { "False" },
         ));
 
-        if self.id_ranges.is_empty() {
-            x.push_str("  <IdRanges />\n");
-        } else {
-            x.push_str("  <IdRanges>\n");
-            for (from, to) in &self.id_ranges {
-                x.push_str(&format!(
-                    "    <IdRange MinObjectId=\"{from}\" MaxObjectId=\"{to}\" />\n"
-                ));
-            }
-            x.push_str("  </IdRanges>\n");
+        // alc writes an app without ranges as the range of every ID.
+        let every_id = [(1, i64::from(i32::MAX))];
+        let id_ranges = match app.id_ranges.as_slice() {
+            [] => &every_id,
+            declared => declared,
+        };
+        x.push_str("  <IdRanges>\n");
+        for (from, to) in id_ranges {
+            x.push_str(&format!(
+                "    <IdRange MinObjectId=\"{from}\" MaxObjectId=\"{to}\" />\n"
+            ));
         }
+        x.push_str("  </IdRanges>\n");
 
-        if self.dependencies.is_empty() {
+        if app.dependencies.is_empty() {
             x.push_str("  <Dependencies />\n");
         } else {
             x.push_str("  <Dependencies>\n");
-            for d in &self.dependencies {
+            for d in &app.dependencies {
                 x.push_str(&format!(
                     "    <Dependency Id=\"{}\" Name=\"{}\" Publisher=\"{}\" MinVersion=\"{}\" CompatibilityId=\"0.0.0.0\" />\n",
                     e(&d.id),
@@ -311,11 +151,11 @@ impl AppManifest {
             x.push_str("  </Dependencies>\n");
         }
 
-        if self.internals_visible_to.is_empty() {
+        if app.internals_visible_to.is_empty() {
             x.push_str("  <InternalsVisibleTo />\n");
         } else {
             x.push_str("  <InternalsVisibleTo>\n");
-            for m in &self.internals_visible_to {
+            for m in &app.internals_visible_to {
                 x.push_str(&format!(
                     "    <Module Id=\"{}\" Name=\"{}\" Publisher=\"{}\" />\n",
                     e(&m.id),
@@ -340,11 +180,11 @@ impl AppManifest {
             "PreprocessorSymbols",
             "PreprocessorSymbol",
             "Name",
-            &self.preprocessor_symbols,
+            &app.preprocessor_symbols,
         );
         x.push_str("  <SuppressWarnings />\n");
 
-        let rep = &self.resource_exposure_policy;
+        let rep = &app.resource_exposure_policy;
         if rep.declared {
             x.push_str(&format!(
                 "  <ResourceExposurePolicy AllowDebugging=\"{}\" AllowDownloadingSource=\"{}\" \
@@ -568,7 +408,7 @@ mod tests {
     #[test]
     fn escapes_special_characters_in_attributes() {
         let mut m = sample();
-        m.publisher = "A & B <Co>".to_string();
+        m.app.publisher = "A & B <Co>".to_string();
         let xml = m.to_navx_xml();
         assert!(xml.contains("Publisher=\"A &amp; B &lt;Co&gt;\""));
         // Still parses.

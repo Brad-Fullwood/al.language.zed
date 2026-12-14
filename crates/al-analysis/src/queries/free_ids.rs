@@ -674,7 +674,7 @@ fn resolve_object<'a>(
     }
 }
 
-/// Read `idRanges` out of `<root>/app.json`.
+/// Read `idRanges`, or the older single `idRange`, out of `<root>/app.json`.
 pub fn id_ranges(root: &Path) -> Result<Vec<IdRange>, FreeIdsError> {
     crate::queries::native_check::id_ranges_from_app_json(root)
         .map(|ranges| {

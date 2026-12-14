@@ -13,11 +13,12 @@ use super::symbol_reference::{
     ExternalSymbols, ObjectRef, SymbolRefMeta,
 };
 use super::verification::{
-    verify_artifact, verify_manifest, verify_project_objects, VerificationDiagnostic,
+    manifest_diagnostics, verify_artifact, verify_project_objects, VerificationDiagnostic,
     VerificationSeverity,
 };
 use al_symbols::model::ObjectKind;
 use al_syntax::AlParser;
+use al_types::app_json::{AppJson, ProblemKind};
 
 /// Parsed dependency symbols keyed by package path, modification time, and size.
 static EXTERNAL_CACHE: std::sync::LazyLock<
@@ -475,40 +476,18 @@ pub fn build_verified_app_from_project_with_packages(
     timings.input_parse_ns = elapsed_ns(input_started);
 
     let verification_started = std::time::Instant::now();
-    let manifest_diagnostics = verify_manifest(&app_json);
+    let (app, problems) = AppJson::read(&app_json);
+    let refused = problems.iter().any(|p| p.kind == ProblemKind::Error);
+    let mut diagnostics = manifest_diagnostics(problems);
     timings.semantic_verification_ns = elapsed_ns(verification_started);
-    if !manifest_diagnostics.is_empty() {
+    if refused {
         timings.total_ns = elapsed_ns(total_started);
         return Ok(VerifiedBuild {
             app: None,
-            diagnostics: manifest_diagnostics,
+            diagnostics,
             timings,
         });
     }
-
-    let optional_string = |k: &str| {
-        app_json
-            .get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let required_string = |k: &str| {
-        app_json
-            .get(k)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                EmitError::Project(format!("app.json field `{k}` must be a non-empty string"))
-            })
-    };
-    // Safe after verify_manifest rejected absent, non-string, and empty fields.
-    let app_id = required_string("id")?;
-    let app_name = required_string("name")?;
-    let publisher = required_string("publisher")?;
-    let version = required_string("version")?;
-    let preprocessor_symbols = al_types::app_json::preprocessor_symbols(&app_json);
 
     // Collect + sort .al files for deterministic ordering. Like `alc`, scan the
     // ENTIRE project root — AL has no fixed source folder, so objects live under
@@ -521,7 +500,6 @@ pub fn build_verified_app_from_project_with_packages(
 
     let mut objects: Vec<EmitObject> = Vec::new();
     let mut sources: Vec<SourceFile> = Vec::new();
-    let mut diagnostics: Vec<VerificationDiagnostic> = Vec::new();
     for f in &files {
         let rel = f
             .strip_prefix(project_dir)
@@ -557,7 +535,7 @@ pub fn build_verified_app_from_project_with_packages(
                 continue;
             }
         };
-        let parsed = AlParser::parse_quick_with_symbols(&content, &preprocessor_symbols);
+        let parsed = AlParser::parse_quick_with_symbols(&content, &app.preprocessor_symbols);
         for error in &parsed.errors {
             let range = al_syntax::ts_range_to_syntax(&error.range, content.as_bytes());
             diagnostics.push(VerificationDiagnostic {
@@ -575,7 +553,7 @@ pub fn build_verified_app_from_project_with_packages(
         for (range, reason) in al_syntax::preprocessor::ambiguous_directives(
             &parsed.tree,
             &content,
-            &preprocessor_symbols,
+            &app.preprocessor_symbols,
         ) {
             diagnostics.push(VerificationDiagnostic {
                 file: rel.clone(),
@@ -604,11 +582,7 @@ pub fn build_verified_app_from_project_with_packages(
     }?;
     timings.dependency_index_ns = elapsed_ns(dependency_started);
     let verification_started = std::time::Instant::now();
-    diagnostics.extend(verify_project_objects(
-        &app_json,
-        &objects,
-        external.as_ref(),
-    ));
+    diagnostics.extend(verify_project_objects(&app, &objects, external.as_ref()));
     super::verification::verify_layout_files(project_dir, &objects, &mut diagnostics);
     timings.semantic_verification_ns = timings
         .semantic_verification_ns
@@ -627,18 +601,18 @@ pub fn build_verified_app_from_project_with_packages(
 
     let emission_started = std::time::Instant::now();
     let meta = SymbolRefMeta {
-        runtime_version: optional_string("runtime"),
-        app_id,
-        name: app_name.clone(),
-        publisher: publisher.clone(),
-        version: version.clone(),
+        runtime_version: app.runtime.clone(),
+        app_id: app.id.clone(),
+        name: app.name.clone(),
+        publisher: app.publisher.clone(),
+        version: app.version.clone(),
     };
-    let manifest = AppManifest::from_app_json(&app_json, compiler_version, build_timestamp);
+    let manifest = AppManifest::new(app, compiler_version, build_timestamp);
     let symbol_reference = build_symbol_reference_with_internals(
         &objects,
         &meta,
         external.as_ref(),
-        &manifest.internals_visible_to,
+        &manifest.app.internals_visible_to,
     );
     let symbol_json = serde_json::to_vec(&symbol_reference)
         .map_err(|e| EmitError::Project(format!("serializing SymbolReference.json: {e}")))?;
@@ -673,7 +647,7 @@ pub fn build_verified_app_from_project_with_packages(
     // where the native emit would otherwise fail with a raw IO error. The
     // archive *contents* already round-trip such names exactly; only the
     // on-disk artifact name needs sanitizing.
-    let file_name = al_types::app_package_filename(&publisher, &app_name, &version);
+    let file_name = al_types::app_package_filename(&meta.publisher, &meta.name, &meta.version);
     timings.total_ns = elapsed_ns(total_started);
     Ok(VerifiedBuild {
         app: Some(BuiltApp { bytes, file_name }),

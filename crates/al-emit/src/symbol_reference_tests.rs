@@ -603,16 +603,16 @@ fn internals_visible_to_matches_alc() {
     let alc: Value = serde_json::from_str(alc_json).unwrap();
     let meta = SymbolRefMeta {
         runtime_version: "16.0".to_string(),
-        app_id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        publisher: manifest.publisher.clone(),
-        version: manifest.version.clone(),
+        app_id: manifest.app.id.clone(),
+        name: manifest.app.name.clone(),
+        publisher: manifest.app.publisher.clone(),
+        version: manifest.app.version.clone(),
     };
     let ours = build_symbol_reference_with_internals(
         &[],
         &meta,
         &ExternalSymbols::default(),
-        &manifest.internals_visible_to,
+        &manifest.app.internals_visible_to,
     );
     assert_eq!(
         ours["InternalsVisibleToModules"],

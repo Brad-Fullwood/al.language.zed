@@ -223,30 +223,16 @@ impl AppIdentity {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Ok(Self::default());
         };
-        let id = value
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_lowercase();
-        let dependency_ids = value
-            .get("dependencies")
-            .and_then(|v| v.as_array())
-            .map(|deps| {
-                deps.iter()
-                    .filter_map(|dep| {
-                        dep.get("id")
-                            .or_else(|| dep.get("appId"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_lowercase)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let preprocessor_symbols = al_types::app_json::preprocessor_symbols(&value).into();
+        let (app, _) = al_types::app_json::AppJson::read(&value);
         Ok(Self {
-            id,
-            dependency_ids,
-            preprocessor_symbols,
+            id: app.id.to_lowercase(),
+            dependency_ids: app
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.id.is_empty())
+                .map(|dependency| dependency.id.to_lowercase())
+                .collect(),
+            preprocessor_symbols: app.preprocessor_symbols.into(),
         })
     }
 }

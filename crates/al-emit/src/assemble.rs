@@ -144,7 +144,7 @@ fn translation_files(
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<(String, Vec<u8>)>, EmitError> {
     let has = |feature: &str| manifest.features.iter().any(|name| name == feature);
-    let generated_name = format!("{}.g.xlf", translation::file_stem(&manifest.name));
+    let generated_name = format!("{}.g.xlf", translation::file_stem(&manifest.app.name));
     let mut files = Vec::new();
     for path in project_translation_files(project_root)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -165,7 +165,7 @@ fn translation_files(
             translation::generated_translation_xlf(
                 objects,
                 external,
-                &manifest.name,
+                &manifest.app.name,
                 has("GENERATELOCKEDTRANSLATIONS"),
             ),
         ));
@@ -743,20 +743,23 @@ fn validate_logo_resource(
     manifest: &AppManifest,
     project_root: Option<&std::path::Path>,
 ) -> Result<Option<String>, EmitError> {
-    if manifest.logo.trim().is_empty() {
+    if manifest.app.logo.trim().is_empty() {
         return Ok(None);
     }
     let root = project_root.ok_or_else(|| {
         EmitError::Project("cannot resolve app.json logo without a project root".to_string())
     })?;
-    let (relative, _) = read_project_resource(root, &manifest.logo, "app.json logo")?;
+    let (relative, _) = read_project_resource(root, &manifest.app.logo, "app.json logo")?;
     // alc 18.1 accepts a logo anywhere in the project and stores it as
     // `logo/<file name>`, so no `res/` folder is required.
     let file_name = std::path::Path::new(&relative)
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| {
-            EmitError::Project(format!("invalid app.json logo path: {:?}", manifest.logo))
+            EmitError::Project(format!(
+                "invalid app.json logo path: {:?}",
+                manifest.app.logo
+            ))
         })?;
     Ok(Some(format!("logo/{file_name}")))
 }
@@ -809,25 +812,25 @@ pub fn assemble_app(
     package_guid: [u8; 16],
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<u8>, EmitError> {
-    let runtime_major = if manifest.runtime.is_empty() {
-        0
-    } else {
-        manifest
-            .runtime
-            .split('.')
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or_else(|| {
-                EmitError::Project(format!("invalid runtime version: {:?}", manifest.runtime))
-            })?
-    };
+    let runtime_major = manifest
+        .app
+        .runtime
+        .split('.')
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| {
+            EmitError::Project(format!(
+                "invalid runtime version: {:?}",
+                manifest.app.runtime
+            ))
+        })?;
 
     // `app.json` names the source file under `res/`, but alc records and
     // packages application logos as `/logo/<file-name>`.
     let logo_file = validate_logo_resource(manifest, project_root)?;
     let mut package_manifest = manifest.clone();
     if let Some(archive_path) = &logo_file {
-        package_manifest.logo = format!("/{archive_path}");
+        package_manifest.app.logo = format!("/{archive_path}");
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(sources.len() + 8);
@@ -847,8 +850,8 @@ pub fn assemble_app(
         crate::doc_comments::doc_comments_xml(manifest, objects, &external.resolver).into_bytes(),
     ));
     entries.push((
-        format!("entitlement/{}.xml", manifest.id),
-        entitlement_xml(&manifest.id, objects),
+        format!("entitlement/{}.xml", manifest.app.id),
+        entitlement_xml(&manifest.app.id, objects),
     ));
     // alc prefixes the symbol JSON files with a UTF-8 BOM.
     entries.push((
@@ -874,7 +877,7 @@ pub fn assemble_app(
     ));
     if let Some(archive_path) = logo_file {
         let root = project_root.expect("validated app.json logo has a project root");
-        let (_, content) = read_project_resource(root, &manifest.logo, "app.json logo")?;
+        let (_, content) = read_project_resource(root, &manifest.app.logo, "app.json logo")?;
         // alc stores the app icon under `logo/<file-name>` rather than under
         // the source `res/` path and records that archive path in MediaIdListing.
         entries.push((encode_entry_path(&archive_path), content));
@@ -885,10 +888,10 @@ pub fn assemble_app(
         external,
         project_root,
     )?);
-    for entry in control_addin_bundle(objects, &manifest.name, project_root)? {
+    for entry in control_addin_bundle(objects, &manifest.app.name, project_root)? {
         entries.push(entry);
     }
-    if let Some(nav) = navigation_xml(objects, &manifest.name, external)? {
+    if let Some(nav) = navigation_xml(objects, &manifest.app.name, external)? {
         entries.push(("navigation.xml".to_string(), nav));
     }
     entries.extend(report_layout_files(objects, project_root)?);
@@ -897,7 +900,7 @@ pub fn assemble_app(
     {
         let file = format!(
             "{}.TextData.{culture}.xliff",
-            translation::file_stem(&manifest.name)
+            translation::file_stem(&manifest.app.name)
         );
         entries.push((format!("TextData/{}", encode_entry_path(&file)), xliff));
     }

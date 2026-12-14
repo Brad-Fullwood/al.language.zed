@@ -89,6 +89,17 @@ output is normalized into structured diagnostics. `toolchain.rs` discovers ALToo
 CodeAnalysis, the analyzer DLLs, and `.NET`, sets `DOTNET_ROLL_FORWARD=Major` so net8.0 tools run on
 newer runtimes, and locates `altool` for `al.useOfficialLsp` (altool `launchlspserver`).
 
+## Manifest reader (`al-types/src/app_json.rs`)
+
+`AppJson::read` reads `app.json` once into typed values and returns the problems it found, each with
+the field path (`dependencies[1].version`) and a code. The workspace index, the native build, the
+native editor check, ID allocation and the translation queries use it, so one field has one meaning
+in all of them. An absent optional field has the default of `alc`, and `false` is a value like any
+other. The build and ID allocation stop on an error. The index and the translation queries keep the
+fields that are right. `crates/al-emit/tests/fixtures/manifest_cases.json` holds one manifest per
+case with the code of `alc` next to the native one, and
+`alc_refuses_the_manifests_the_native_build_refuses` compares the list with the compiler.
+
 ## Native verification gate (`verification.rs`)
 
 The emitter consumes one source snapshot and uses the same parse tree for verification and symbol
@@ -108,7 +119,7 @@ The shipped verifier performs:
 
 | Layer | Checks | Build behaviour |
 | --- | --- | --- |
-| Project input | parseable `app.json`. Non-empty identity fields. Valid app/dependency GUIDs and four-part versions. Valid `idRanges`. Unique dependency IDs. Readable source files. Declared dependency packages present in the exact configured package paths. Object IDs inside `idRanges` | `ALN01xx` and project diagnostics block before emission. |
+| Project input | parseable `app.json`. Non-empty identity fields. Valid app/dependency GUIDs and four-part versions. Valid `idRanges`. Unique dependency IDs. Every present field has the type `alc` reads, and its runtime and target allow it. Readable source files. Declared dependency packages present in the exact configured package paths. Object IDs inside `idRanges` | `ALN01xx` and project diagnostics block before emission. |
 | Syntax | tree-sitter `ERROR` and missing nodes in every `.al` file, including truncated constructs | Three shapes report alc's codes, checked against alc 18.1.43 errorlogs in `crates/al-syntax/tests/fixtures/alc`. A statement without its `;` that is followed by another statement reports `AL0111` "Semicolon expected. Add a semicolon (;) to terminate the statement." on the first token of the next statement (a following `if` included). A missing `)` reports `AL0104` "Syntax error, ')' expected" on the token that stands where it belongs. A missing `end` before the next `procedure` reports `AL0104` "Syntax error, 'end' expected" and "Syntax error, ';' expected", both on that `procedure` keyword. alc stops there, native then adds the errors tree-sitter raises while recovering as `ALN0001` "Syntax error", so a missing `end` gives more diagnostics than alc. Every other syntax error reports `ALN0001` with the parser's message. Both carry file and exact 1-based UTF-16 start/end range and always block. The editor diagnostic uses the same table, so its code is the alc code for the mapped cases and `syntax` otherwise (finding journey-15). A file that is not valid UTF-8 blocks with `ALN0002` on that file rather than failing the build. Every file is parsed with the `preprocessorSymbols` of `app.json`, so objects, diagnostics, translations and the symbol file come from the active branches. Microsoft compares symbol names case-sensitively and the grammar does not, so a condition that names a symbol in another case than `app.json` blocks with `ALN0003` on that directive. |
 | Declarations | duplicate object IDs/names. Duplicate field IDs/names. Duplicate enum ordinals/names. Duplicate procedure signatures/parameter names. Unknown key/field-group fields | `ALN1xxx` diagnostics point at the complete object declaration range and block emission. |
 | Declared bindings and contracts | extension targets, implemented interfaces, declared object subtypes (`Record`, `Page`, `Codeunit`, `Report`, `XmlPort`, `Query`, `Enum`, `Interface`) and `SourceTable` references resolve against project plus dependency symbols. Locally declared interface methods must be implemented | `ALN2xxx` diagnostics block emission. |
@@ -128,6 +139,8 @@ remain `null`. Native diagnostics preserve both endpoints.
 | --- | --- |
 | `ALN0000`–`ALN0003` | Native build infrastructure failure, AL syntax error, a source file that is not valid UTF-8, or a preprocessor directive that names a symbol in another case than its definition. |
 | `ALN0100`–`ALN0106` | Invalid JSON, missing/invalid identity fields, invalid ranges/dependencies, or duplicate dependency IDs. |
+| `ALN0107` | An error for the old targets (`Extension`, `Internal` and the like) on a runtime below 11.0, which the native writer does not support. A warning for a `target` that does not exist, which is built for Cloud, and for a `runtime` later than 18.0. |
+| `AL0124`, `AL0436`, `AL0512`, `AL0666`, `AL0667`, `AL1034` to `AL1152` on `app.json` | A field of `app.json` with the wrong type, a value outside its list, or a field that the runtime or target of the app does not allow. The code and the rule are the ones of `alc`, and the message names the field path. |
 | `ALN1001`–`ALN1003`, `ALN1007`, `ALN1008` | Duplicate object ID or name, an ID outside `idRanges`, a declared dependency with no loaded package, or two objects whose names map to the same package entry name. |
 | `ALN1101`–`ALN1107` | Duplicate fields, enum values, procedures/parameters, or invalid key/field-group field references. |
 | `ALN2001`–`ALN2004` | Unresolved extension target, interface, declared object subtype, or `SourceTable`. |
