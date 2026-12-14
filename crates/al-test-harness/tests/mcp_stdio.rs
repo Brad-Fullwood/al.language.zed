@@ -192,6 +192,58 @@ async fn mcp_al_call_reaches_the_complete_dispatcher() {
     child.start_kill().ok();
 }
 
+/// An agent that spells a selection key wrong got the result of a wider run.
+#[tokio::test]
+async fn mcp_al_call_refuses_an_unread_selection_key_and_a_missing_codeunit() {
+    let mut child = Command::new(al_lsp_binary())
+        .arg("mcp")
+        .arg("--project")
+        .arg(test_project_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp`");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+
+    for (id, method, params, expected) in [
+        (
+            3,
+            "tests.run",
+            json!({"codeunit": 59999, "methodName": "Good"}),
+            "tests.run does not take 'methodName'",
+        ),
+        (
+            4,
+            "tests.run_batch",
+            json!({"codeunitIds": [59999], "methods": ["Good"]}),
+            "tests.run_batch does not take 'methods'",
+        ),
+        (
+            5,
+            "tests.run",
+            json!({"codeunit": 59999, "method": "Good"}),
+            "no codeunit with ID 59999",
+        ),
+    ] {
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "al_call", "arguments": {"method": method, "params": params}}
+            }),
+        )
+        .await;
+        let response = read_until_id(&mut reader, id).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains(expected), "{response}");
+    }
+
+    child.start_kill().ok();
+}
+
 #[tokio::test]
 async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
     let project = tempfile::tempdir().unwrap();

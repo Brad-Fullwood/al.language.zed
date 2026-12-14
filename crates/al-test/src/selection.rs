@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use al_analysis::queries::tests::TestCodeunit;
+use al_analysis::queries::tests::{other_codeunit, OtherCodeunit, TestCodeunit};
 use al_syntax::IdentifierText;
+use al_workspace::Workspace;
 
 use crate::error::TestRunnerError;
 use crate::session::{method_name_matches, TestId};
@@ -24,33 +25,42 @@ pub(crate) fn undeclared_method(method: &str, codeunit: &str) -> String {
     format!("test procedure '{method}' is absent from discovered codeunit '{codeunit}'")
 }
 
+/// A test codeunit that only a symbol package declares.
+#[derive(Debug, Clone)]
+pub struct PackagedTests {
+    pub name: String,
+    pub package: String,
+    /// The test methods the package lists. Empty when it lists none.
+    pub methods: Vec<String>,
+}
+
 /// One codeunit of a run.
 #[derive(Debug, Clone)]
 pub struct SelectedCodeunit {
     pub codeunit_id: i32,
-    /// The declared name, or the name the request gave for a codeunit the
-    /// workspace does not declare.
+    /// The declared name, or the name the request gave for a codeunit whose
+    /// declaration is not known.
     pub codeunit_name: String,
     /// The workspace declaration. `None` when the workspace has no test
     /// codeunit with this ID.
     pub discovered: Option<Arc<TestCodeunit>>,
+    /// The package declaration of a codeunit the workspace does not have.
+    pub packaged: Option<Arc<PackagedTests>>,
     /// The methods to run, each once. A whole codeunit lists its methods in
     /// declaration order, followed by requested names it does not declare.
-    /// `None` is the whole of a codeunit whose methods the workspace does not
-    /// know.
+    /// `None` is the whole of a codeunit whose methods are not known.
     pub methods: Option<Vec<String>>,
 }
 
 impl SelectedCodeunit {
-    /// Whether `method` is missing from a codeunit the workspace declares.
+    /// Whether `method` is missing from a codeunit whose methods are known.
     pub fn lacks_method(&self, method: &str) -> bool {
-        self.discovered.as_ref().is_some_and(|codeunit| {
-            let key = al_name_key(method);
-            !codeunit
-                .tests
-                .iter()
-                .any(|test| al_name_key(&test.name) == key)
-        })
+        declared_methods(self.discovered.as_deref(), self.packaged.as_deref()).is_some_and(
+            |declared| {
+                let key = al_name_key(method);
+                !declared.iter().any(|name| al_name_key(name) == key)
+            },
+        )
     }
 
     /// What a backend runs for this codeunit: one target per method, or one
@@ -76,6 +86,48 @@ pub struct TestSelection {
 }
 
 impl TestSelection {
+    /// [`resolve`](Self::resolve) for a request that can name any codeunit.
+    ///
+    /// A codeunit that test discovery did not return is looked up in the
+    /// workspace and its packages. A test codeunit of a package is selected,
+    /// and an ID that names no codeunit or one without tests is an error.
+    pub fn resolve_in(
+        workspace: &Workspace,
+        requested: &[TestId],
+        discovered: &[Arc<TestCodeunit>],
+        filter: Option<&str>,
+    ) -> Result<Self, TestRunnerError> {
+        let mut known: HashSet<i32> = discovered.iter().map(|codeunit| codeunit.id).collect();
+        let mut packaged = HashMap::new();
+        for target in requested {
+            let id = target.codeunit_id;
+            if !known.insert(id) {
+                continue;
+            }
+            match other_codeunit(workspace, id)? {
+                Some(OtherCodeunit::PackagedTests {
+                    name,
+                    package,
+                    methods,
+                }) => {
+                    packaged.insert(
+                        id,
+                        Arc::new(PackagedTests {
+                            name,
+                            package,
+                            methods,
+                        }),
+                    );
+                }
+                Some(OtherCodeunit::NotTest { name, place }) => {
+                    return Err(TestRunnerError::NotATestCodeunit { id, name, place });
+                }
+                None => return Err(TestRunnerError::CodeunitNotFound(id)),
+            }
+        }
+        Self::select(requested, discovered, &packaged, filter)
+    }
+
     /// Match `requested` with the workspace's test codeunits.
     ///
     /// A target without a method selects every test of its codeunit, whatever
@@ -85,6 +137,15 @@ impl TestSelection {
     pub fn resolve(
         requested: &[TestId],
         discovered: &[Arc<TestCodeunit>],
+        filter: Option<&str>,
+    ) -> Result<Self, TestRunnerError> {
+        Self::select(requested, discovered, &HashMap::new(), filter)
+    }
+
+    fn select(
+        requested: &[TestId],
+        discovered: &[Arc<TestCodeunit>],
+        packaged: &HashMap<i32, Arc<PackagedTests>>,
         filter: Option<&str>,
     ) -> Result<Self, TestRunnerError> {
         let mut by_id: HashMap<i32, &Arc<TestCodeunit>> = HashMap::with_capacity(discovered.len());
@@ -108,7 +169,9 @@ impl TestSelection {
         for codeunit_id in order {
             let targets = &targets[&codeunit_id];
             let codeunit = by_id.get(&codeunit_id).map(|found| Arc::clone(found));
-            let methods = match (selected_methods(codeunit.as_deref(), targets), filter) {
+            let packaged = packaged.get(&codeunit_id).map(Arc::clone);
+            let declared = declared_methods(codeunit.as_deref(), packaged.as_deref());
+            let methods = match (selected_methods(declared.as_deref(), targets), filter) {
                 (Some(methods), Some(pattern)) => {
                     let kept: Vec<String> = methods
                         .into_iter()
@@ -123,11 +186,13 @@ impl TestSelection {
             };
             codeunits.push(SelectedCodeunit {
                 codeunit_id,
-                codeunit_name: codeunit.as_ref().map_or_else(
-                    || targets[0].codeunit_name.clone(),
-                    |codeunit| codeunit.name.clone(),
-                ),
+                codeunit_name: match (&codeunit, &packaged) {
+                    (Some(codeunit), _) => codeunit.name.clone(),
+                    (None, Some(packaged)) => packaged.name.clone(),
+                    (None, None) => targets[0].codeunit_name.clone(),
+                },
                 discovered: codeunit,
+                packaged,
                 methods,
             });
         }
@@ -174,18 +239,29 @@ impl TestSelection {
     }
 }
 
+/// The test methods a codeunit declares, or `None` when they are not known:
+/// it has no declaration here, or its package lists no test method.
+fn declared_methods<'a>(
+    codeunit: Option<&'a TestCodeunit>,
+    packaged: Option<&'a PackagedTests>,
+) -> Option<Vec<&'a str>> {
+    match (codeunit, packaged) {
+        (Some(codeunit), _) => Some(codeunit.tests.iter().map(|t| t.name.as_str()).collect()),
+        (None, Some(packaged)) if !packaged.methods.is_empty() => {
+            Some(packaged.methods.iter().map(String::as_str).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The methods `targets` select from one codeunit, each once and spelled as
-/// declared. `None` is the whole of a codeunit that is not in the workspace.
-fn selected_methods(codeunit: Option<&TestCodeunit>, targets: &[&TestId]) -> Option<Vec<String>> {
-    let declared: Vec<&str> = codeunit
-        .map(|codeunit| codeunit.tests.iter().map(|test| test.name.as_str()))
-        .into_iter()
-        .flatten()
-        .collect();
+/// declared. `None` is the whole of a codeunit whose methods are not known.
+fn selected_methods(declared: Option<&[&str]>, targets: &[&TestId]) -> Option<Vec<String>> {
     let whole = targets.iter().any(|target| target.method_name.is_none());
-    if whole && codeunit.is_none() {
+    if whole && declared.is_none() {
         return None;
     }
+    let declared = declared.unwrap_or_default();
     let spelled: HashMap<String, &str> = declared
         .iter()
         .rev()

@@ -99,6 +99,82 @@ pub fn discover_tests(workspace: &Workspace) -> Result<Vec<TestCodeunit>, TestQu
     Ok(results)
 }
 
+/// A codeunit that [`discover_tests`] does not return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtherCodeunit {
+    /// Declared in the workspace or a package, and not a test codeunit.
+    /// `place` is the workspace file or the package.
+    NotTest { name: String, place: String },
+    /// A test codeunit of a package, which has no source to run locally.
+    PackagedTests {
+        name: String,
+        package: String,
+        /// The `[Test]` procedures the package's symbols list.
+        methods: Vec<String>,
+    },
+}
+
+/// What codeunit `id` is when [`discover_tests`] does not return it. `None`
+/// when neither the workspace nor a loaded package declares it.
+///
+/// A package's symbols carry the `Subtype` property and the `[Test]`
+/// attributes, which BC's compiler writes for every test codeunit. The
+/// workspace wins over a package that has the same ID, because a package can
+/// be an earlier build of the open project.
+pub fn other_codeunit(
+    workspace: &Workspace,
+    id: i32,
+) -> Result<Option<OtherCodeunit>, TestQueryError> {
+    let sources =
+        crate::workspace_sources::snapshot(workspace).map_err(super::WorkspaceQueryError::from)?;
+    for source_file in &sources {
+        for (object, _) in source_file.object_nodes() {
+            if object.normalized_id == id
+                && al_syntax::language_data::is_test_container_kind(&object.info.kind)
+            {
+                return Ok(Some(OtherCodeunit::NotTest {
+                    name: object.info.name.clone(),
+                    place: source_file.path.display().to_string(),
+                }));
+            }
+        }
+    }
+
+    let mut not_test = None;
+    for entry in workspace.symbols.get_by_id(ObjectKind::Codeunit, id) {
+        if al_symbols::source_availability::is_workspace_package(&entry.package) {
+            continue;
+        }
+        let methods: Vec<String> = entry
+            .methods
+            .iter()
+            .filter(|method| {
+                method
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name.eq_ignore_ascii_case("Test"))
+            })
+            .map(|method| method.name.clone())
+            .collect();
+        let test_subtype = entry.properties.iter().any(|property| {
+            property.name.eq_ignore_ascii_case("Subtype")
+                && property.value.eq_ignore_ascii_case("Test")
+        });
+        if test_subtype || !methods.is_empty() {
+            return Ok(Some(OtherCodeunit::PackagedTests {
+                name: entry.name.clone(),
+                package: entry.package.clone(),
+                methods,
+            }));
+        }
+        not_test.get_or_insert_with(|| OtherCodeunit::NotTest {
+            name: entry.name.clone(),
+            place: format!("package '{}'", entry.package),
+        });
+    }
+    Ok(not_test)
+}
+
 /// One discovered test affected by a set of changed files.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

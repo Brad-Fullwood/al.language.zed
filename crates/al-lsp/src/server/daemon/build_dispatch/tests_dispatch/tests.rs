@@ -725,6 +725,43 @@ async fn ws_with_selection_codeunits(tmp: &tempfile::TempDir) -> std::sync::Arc<
     ws
 }
 
+/// A codeunit of a symbol package: one helper procedure and, for a test
+/// codeunit, the test method `Packaged`.
+fn package_codeunit(id: i32, name: &str, test: bool) -> al_symbols::SymbolEntry {
+    use al_symbols::{AttributeSymbol, MethodSymbol, ObjectKind, PropertyValue, SymbolEntry};
+    let method = |name: &str, attributes: &[&str]| MethodSymbol {
+        name: name.to_string(),
+        attributes: attributes
+            .iter()
+            .map(|attribute| AttributeSymbol {
+                name: attribute.to_string(),
+                arguments: Vec::new(),
+            })
+            .collect(),
+        parameters: Vec::new(),
+        return_type: None,
+        is_local: false,
+    };
+    let mut methods = vec![method("Helper", &[])];
+    let mut properties = Vec::new();
+    if test {
+        methods.push(method("Packaged", &["Test"]));
+        properties.push(PropertyValue {
+            name: "Subtype".to_string(),
+            value: "Test".to_string(),
+        });
+    }
+    SymbolEntry {
+        kind: ObjectKind::Codeunit,
+        id,
+        name: name.to_string(),
+        package: "Dep Probe".to_string(),
+        methods,
+        properties,
+        ..Default::default()
+    }
+}
+
 /// `(codeunit name, method, status)` of every reported test, in answer order.
 fn reported_tests(result: &serde_json::Value) -> Vec<(String, String, String)> {
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
@@ -956,6 +993,132 @@ async fn run_batch_fails_an_undeclared_method_beside_the_whole_codeunit() {
         );
         assert_eq!(routed_methods(&result).len(), 3);
     }
+}
+
+/// An ordinary codeunit and an ID nothing declares were both skipped with the
+/// text for a test that needs a live server, so a misspelled ID looked like a
+/// missing Business Central. Neither can run anywhere, and nothing runs.
+#[tokio::test]
+async fn run_batch_refuses_a_codeunit_without_tests_and_an_id_nothing_declares() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    let ordinary = tmp.path().join("Ordinary.Codeunit.al");
+    ws.file_index.add_file(
+        ordinary.clone(),
+        "codeunit 50100 Ordinary { procedure Foo() begin end; }".to_string(),
+    );
+    ws.symbols
+        .add_entries(&[package_codeunit(50301, "Pkg Ordinary", false)]);
+
+    for (id, expected) in [
+        (
+            50100,
+            format!(
+                "codeunit 50100 'Ordinary' is not a test codeunit: it has neither \
+                 'Subtype = Test' nor a [Test] procedure ({})",
+                ordinary.display()
+            ),
+        ),
+        (
+            50301,
+            "codeunit 50301 'Pkg Ordinary' is not a test codeunit: it has neither \
+             'Subtype = Test' nor a [Test] procedure (package 'Dep Probe')"
+                .to_string(),
+        ),
+        (
+            59999,
+            "no codeunit with ID 59999 in the workspace or its loaded symbol packages".to_string(),
+        ),
+    ] {
+        let alone = dispatch_tests_run(&ws, 1, &serde_json::json!({"codeunit": id})).await;
+        let beside_a_test = dispatch_tests_run_batch(
+            &ws,
+            2,
+            &serde_json::json!({"codeunitIds": [50110, id], "junitOut": "junit.xml"}),
+        )
+        .await;
+        for response in [alone, beside_a_test] {
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{id} was accepted"));
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{id}: {error}");
+            assert!(error.message.contains(&expected), "{id}: {error}");
+        }
+    }
+
+    assert!(!tmp.path().join("junit.xml").exists());
+    let history = dispatch_tests_last_results(&ws, 3, &serde_json::json!({})).await;
+    assert_eq!(
+        history.result.expect("history")["results"],
+        serde_json::json!([]),
+        "the valid codeunit of a refused request does not run"
+    );
+}
+
+/// A test that only a package declares may pass on a server, so it stays a
+/// skip. The answer names the package, where a test of the project that needs
+/// a server has only the plain reason.
+#[tokio::test]
+async fn run_batch_names_the_package_of_a_test_it_has_no_source_for() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    ws.symbols
+        .add_entries(&[package_codeunit(50300, "Pkg Tests", true)]);
+
+    let response = dispatch_tests_run_batch(
+        &ws,
+        1,
+        &serde_json::json!({
+            "codeunitIds": [50300, 50112],
+            "methodNames": [null, "NeedsServer"],
+        }),
+    )
+    .await;
+    let result = response.result.expect("a package test is a skip");
+    assert_eq!(
+        reported_tests(&result),
+        [
+            ("Pkg Tests", "Packaged", "skip"),
+            ("Mixed Live Tests", "NeedsServer", "skip"),
+        ]
+        .map(|(codeunit, method, status)| (
+            codeunit.to_string(),
+            method.to_string(),
+            status.to_string()
+        ))
+    );
+    let reason = |suite: usize| {
+        result["summaries"][suite]["methods"][0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let message = al_test::test_runner::LIVE_BC_SKIP_MESSAGE;
+    assert_eq!(
+        reason(0),
+        format!(
+            "{message}. Codeunit 50300 'Pkg Tests' is in package 'Dep Probe', which \
+             has no source to run locally"
+        )
+    );
+    assert_eq!(reason(1), message);
+
+    let response = dispatch_tests_run_batch(
+        &ws,
+        2,
+        &serde_json::json!({"codeunitIds": [50300], "methodNames": ["Helper"]}),
+    )
+    .await;
+    let result = response.result.expect("a missing method is a test failure");
+    assert_eq!(
+        reported_tests(&result),
+        [(
+            "Pkg Tests".to_string(),
+            "Helper".to_string(),
+            "fail".to_string()
+        )],
+        "the package lists its test methods, and this is not one of them"
+    );
 }
 
 #[tokio::test]

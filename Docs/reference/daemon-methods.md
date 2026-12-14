@@ -69,6 +69,18 @@ Tests: `tests.discover`, `tests.run`, `tests.coverage`, `tests.run_batch`, `test
 `tests.last_results`, `tests.affected`, `tests.classify`, `tests.snapshot_validate`,
 `tests.snapshot_capture`, `tests.snapshot_replay`, `tests.snapshot_diff`, `tests.mutate`.
 
+`tests.run` takes `codeunit` (required), `codeunitName`, `method`, `config` and `timeoutMs`.
+`tests.run_batch` takes `codeunitIds` (required), `codeunitNames` and `methodNames` (parallel
+arrays), `filter`, `config`, `parallel`, `timeoutMs`, `junitOut`, `coberturaOut` and `coverage`.
+`tests.run_auto` takes the same options without the three arrays. An ID that no object declares, or
+of a codeunit that is not a test codeunit, returns `INVALID_PARAMS` and nothing runs.
+
+These methods refuse a parameter they do not take with `INVALID_PARAMS`, because without it the
+request would cover more than the caller meant. The table is `CHECKED_PARAMS` in `daemon/mod.rs`:
+the `tests` methods except the snapshot ones, `source`, `format`, `fix`, `fix.applicationArea`,
+`fix.tooltips`, `fix.dataClassification`, `sortMembers` and `organizeFiles`. Other methods ignore a
+parameter they do not know.
+
 ## Insight (`insight_dispatch.rs`)
 
 `trace`, `traceChain`, `entrypoints`, `graphExport`, `insightStats`, `deadCode`, `nativeCheck`,

@@ -1441,6 +1441,96 @@ fn unknown_method(id: u64, method: &str) -> Response {
     )
 }
 
+/// The parameters of each method whose request covers more when a key is left
+/// out: it runs every test, reads every record or rewrites every file. A key
+/// the method does not read is refused there before it starts, because it was
+/// meant to narrow the request. `methodName` in a `tests.run` request ran the
+/// whole codeunit.
+const CHECKED_PARAMS: &[(&str, &[&str])] = &[
+    (
+        "source",
+        &[
+            "name",
+            "kind",
+            "package",
+            "listProcedures",
+            "proc",
+            "procedure",
+            "trigger",
+        ],
+    ),
+    ("format", &["uri", "file", "content", "check"]),
+    ("fix", &["uri", "file", "rule", "dryRun"]),
+    ("fix.applicationArea", &["value", "dryRun"]),
+    ("fix.tooltips", &["fromTable", "dryRun"]),
+    ("fix.dataClassification", &["value", "dryRun"]),
+    ("sortMembers", &["uri", "file", "content", "all", "dryRun"]),
+    ("organizeFiles", &["dryRun"]),
+    ("tests.discover", &[]),
+    ("tests.classify", &[]),
+    ("tests.coverage", &[]),
+    (
+        "tests.run",
+        &["codeunit", "codeunitName", "method", "config", "timeoutMs"],
+    ),
+    (
+        "tests.run_batch",
+        &[
+            "codeunitIds",
+            "codeunitNames",
+            "methodNames",
+            "filter",
+            "config",
+            "parallel",
+            "timeoutMs",
+            "junitOut",
+            "coberturaOut",
+            "coverage",
+        ],
+    ),
+    (
+        "tests.run_auto",
+        &[
+            "filter",
+            "config",
+            "parallel",
+            "timeoutMs",
+            "junitOut",
+            "coberturaOut",
+            "coverage",
+        ],
+    ),
+    ("tests.last_results", &["codeunitId", "methodName"]),
+    ("tests.affected", &["changedFiles"]),
+    ("tests.mutate", &["files", "parallel", "timeoutMs"]),
+];
+
+/// The parameters any request may carry: the list projection, and the tenant
+/// the caller typed for a cloud connection.
+const COMMON_PARAMS: &[&str] = &[
+    "limit",
+    "offset",
+    "fields",
+    "scope",
+    "cliTenant",
+    "cliPurpose",
+];
+
+/// Why `method` refuses `params`, when they hold a key it does not read.
+fn unread_param(method: &str, params: &serde_json::Value) -> Option<String> {
+    let (_, taken) = CHECKED_PARAMS.iter().find(|(name, _)| *name == method)?;
+    let unread = params
+        .as_object()?
+        .keys()
+        .find(|key| !taken.contains(&key.as_str()) && !COMMON_PARAMS.contains(&key.as_str()))?;
+    let takes = if taken.is_empty() {
+        "it takes no parameters of its own".to_string()
+    } else {
+        format!("it takes {}", taken.join(", "))
+    };
+    Some(format!("{method} does not take '{unread}'; {takes}"))
+}
+
 async fn dispatch_method(
     workspace: &std::sync::Arc<Workspace>,
     req: Request,
@@ -1450,6 +1540,9 @@ async fn dispatch_method(
     // connection loop restores the original id on the wire.
     let id = req.dispatch_id();
     let params = req.params.unwrap_or(serde_json::Value::Null);
+    if let Some(message) = unread_param(&req.method, &params) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
     // Every request that reaches this function comes from the CLI or MCP, so a
     // cloud connection it makes needs the tenant the caller typed
     // (`cliTenant`, with `cliPurpose` for a customer tenant) and checks it

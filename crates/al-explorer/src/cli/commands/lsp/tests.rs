@@ -204,8 +204,9 @@ fn test_run_exit_code(result: &serde_json::Value) -> Result<ExitCode, String> {
 }
 
 /// Why no test ran, when the codeunit result `run` has no passed and no
-/// failed test: the error text of the first skipped method, or that no
-/// method matched. `None` when a test ran.
+/// failed test: the error text of the first skipped method, or that the
+/// codeunit has none. A method the codeunit does not declare is a failed test
+/// and does not get here. `None` when a test ran.
 fn no_test_ran_reason(run: &serde_json::Value) -> Option<String> {
     let count = |key: &str| run.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
     if count("passed") + count("failed") > 0 {
@@ -225,7 +226,7 @@ fn no_test_ran_reason(run: &serde_json::Value) -> Option<String> {
                 .unwrap_or("the test was skipped")
                 .to_string()
         });
-    Some(first_skip.unwrap_or_else(|| "no test matched the selection".to_string()))
+    Some(first_skip.unwrap_or_else(|| "the codeunit declares no [Test] procedure".to_string()))
 }
 
 /// The stderr line of a run where no test ran.
@@ -625,7 +626,7 @@ mod exit_status_tests {
         );
         assert_eq!(
             no_test_ran_reason(&result["result"]).as_deref(),
-            Some("no test matched the selection")
+            Some("the codeunit declares no [Test] procedure")
         );
     }
 

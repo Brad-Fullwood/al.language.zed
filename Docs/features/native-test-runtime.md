@@ -264,6 +264,10 @@ access, PureLogic fails with a capability error instead of running it against th
   one of its methods too. Names compare as AL names, without quotes and in any case, and the answer
   uses the declared spelling. A name the codeunit does not declare fails. Codeunits are reported in
   the order the request names them, and each test of a codeunit that needs BC is skipped by name.
+- **Codeunits without a local test:** an ID that no object declares, and a codeunit that is not a
+  test codeunit, are errors, and the valid codeunits of that request do not run either. A test
+  codeunit that only a symbol package declares is skipped with the package named. A test of the
+  project that needs BC keeps the plain skip message.
 - **Entry points:** single-codeunit, batch, automatic/MCP, and TUI runs use the same router.
 - **Backends:** InterpMode executes the test bodies with per-test deadlines (30 s by default) and
   parallel codeunit support. A test body still running 5 s after its deadline fails with a message

@@ -244,12 +244,22 @@ fn test_routing_details(
                         }));
                     }
                 }
-                None if codeunit.discovered.is_some() => reasons.push(note(
-                    "the codeunit declares no test method with this name, so the test fails without running",
-                )),
-                None => reasons.push(note(
-                    "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe",
-                )),
+                None if target
+                    .method_name
+                    .as_deref()
+                    .is_some_and(|method| codeunit.lacks_method(method)) =>
+                {
+                    reasons.push(note(
+                        "the codeunit declares no test method with this name, so the test fails without running",
+                    ))
+                }
+                None => reasons.push(note(&match &codeunit.packaged {
+                    Some(packaged) => format!(
+                        "the test codeunit is in package '{}', which has no source to run locally",
+                        packaged.package
+                    ),
+                    None => "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe".to_string(),
+                })),
             }
             details.push(serde_json::json!({
                 "codeunitId": target.codeunit_id,
@@ -328,17 +338,18 @@ pub(in crate::server::daemon) fn dispatch_tests_coverage(
         ..Default::default()
     }
 }
-/// Execute tests via BC REST API + Return results as diagnostics.
+/// Run one codeunit, or one method of it, and return the results with
+/// diagnostics.
 ///
 /// Params:
 /// - `codeunit` (i64): codeunit ID to run. Required.
 /// - `codeunitName` (str): display name for the result. Defaults to the ID as a string.
 /// - `method` (str, optional): run only this test method.
+/// - `timeoutMs` (u64, optional): the limit of each test, as in `tests.run_batch`.
 ///
-/// The normal router selects a local interpreter tier when possible. Only a
-/// LiveBc decision reads launch config from the project root
-/// (`.vscode/launch.json` or `.zed/debug.json`); the first config is used unless
-/// `config` names one explicitly.
+/// The router selects a local interpreter tier when possible. A test it sends
+/// to live BC is reported as skipped. An ID that names no codeunit, or one
+/// without tests, is an error.
 ///
 /// Response includes:
 /// - `result`: `TestCodeunitResult` JSON
@@ -395,6 +406,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
     });
     if let Some(method) = method {
         batch_params["methodNames"] = serde_json::json!([method]);
+    }
+    if let Some(timeout) = params.get("timeoutMs") {
+        batch_params["timeoutMs"] = timeout.clone();
     }
     if let Some(config_name) = config_name {
         batch_params["config"] = serde_json::Value::String(config_name.to_string());
@@ -681,23 +695,28 @@ pub(crate) async fn dispatch_tests_run_batch(
     };
     // Routing, the backends, the summaries and every report read this one
     // selection, so they agree on which tests the request names.
-    let selection = match TestSelection::resolve(&tests, &discovered, filter.as_deref()) {
-        Ok(selection) => selection,
-        Err(al_test::TestRunnerError::FilterMatchedNothing { pattern, .. }) => {
-            return rpc_error(
-                id,
-                error_codes::INVALID_PARAMS,
-                &format!("test filter '{pattern}' matched no requested test methods"),
-            );
-        }
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("test selection failed: {error}"),
-            );
-        }
-    };
+    let selection =
+        match TestSelection::resolve_in(workspace, &tests, &discovered, filter.as_deref()) {
+            Ok(selection) => selection,
+            Err(al_test::TestRunnerError::FilterMatchedNothing { pattern, .. }) => {
+                return rpc_error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    &format!("test filter '{pattern}' matched no requested test methods"),
+                );
+            }
+            Err(
+                error @ (al_test::TestRunnerError::CodeunitNotFound(_)
+                | al_test::TestRunnerError::NotATestCodeunit { .. }),
+            ) => return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("test selection failed: {error}"),
+                );
+            }
+        };
     let selected_ids = selection
         .codeunits()
         .iter()

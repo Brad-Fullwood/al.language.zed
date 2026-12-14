@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestMethodResult, TestStatus};
-use crate::selection::{undeclared_method, TestSelection};
+use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
 use crate::session::{RunOptions, TestEvent, TestSession};
 use crate::test_runner::LIVE_BC_SKIP_MESSAGE;
 
@@ -31,11 +31,21 @@ async fn send_event(tx: &mpsc::Sender<TestEvent>, event: TestEvent) -> Result<()
     })
 }
 
-fn skipped_result(name: String) -> TestMethodResult {
+/// A test of a package says so, because the reader cannot find it in the
+/// workspace.
+fn skipped_result(name: String, codeunit: &SelectedCodeunit) -> TestMethodResult {
+    let error = match &codeunit.packaged {
+        Some(packaged) => format!(
+            "{LIVE_BC_SKIP_MESSAGE}. Codeunit {} '{}' is in package '{}', which has no source to \
+             run locally",
+            codeunit.codeunit_id, packaged.name, packaged.package
+        ),
+        None => LIVE_BC_SKIP_MESSAGE.to_string(),
+    };
     TestMethodResult {
         name,
         status: TestStatus::Skip,
-        error: Some(LIVE_BC_SKIP_MESSAGE.to_string()),
+        error: Some(error),
         duration_ms: None,
         failure_kind: None,
     }
@@ -51,9 +61,8 @@ impl TestSession for LiveBcMode {
         let (mut total, mut failed, mut skipped) = (0, 0, 0);
         for codeunit in tests.codeunits() {
             let mut results = Vec::new();
-            // The whole of a codeunit that only a package declares has no
-            // method list here (BC would supply it), so it is one entry named
-            // after the codeunit.
+            // The whole of a codeunit whose methods are not known (BC would
+            // supply them) is one entry named after the codeunit.
             for id in codeunit.targets() {
                 let result = match id.method_name.as_deref() {
                     Some(method) if codeunit.lacks_method(method) => TestMethodResult {
@@ -63,7 +72,10 @@ impl TestSession for LiveBcMode {
                         duration_ms: None,
                         failure_kind: None,
                     },
-                    method => skipped_result(method.unwrap_or(&codeunit.codeunit_name).to_string()),
+                    method => skipped_result(
+                        method.unwrap_or(&codeunit.codeunit_name).to_string(),
+                        codeunit,
+                    ),
                 };
                 send_event(&tx, TestEvent::CaseStarted { id: id.clone() }).await?;
                 send_event(

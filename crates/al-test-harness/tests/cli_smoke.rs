@@ -502,14 +502,22 @@ fn a_running_daemon_sees_an_app_json_edit() {
 
 /// A symbol package declaring one table, as a `.app` file holds it.
 fn table_package(app_id: &str, name: &str, table_id: i32, table: &str) -> Vec<u8> {
+    symbol_package(
+        app_id,
+        name,
+        serde_json::json!({
+            "Tables": [{ "Id": table_id, "Name": table, "Fields": [], "Methods": [] }]
+        }),
+    )
+}
+
+/// A symbol package holding `symbols` as its `SymbolReference.json`.
+fn symbol_package(app_id: &str, name: &str, symbols: serde_json::Value) -> Vec<u8> {
     use std::io::Write;
     let manifest = format!(
         r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
     );
-    let symbols = serde_json::json!({
-        "Tables": [{ "Id": table_id, "Name": table, "Fields": [], "Methods": [] }]
-    })
-    .to_string();
+    let symbols = symbols.to_string();
     let mut archive = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
@@ -619,6 +627,91 @@ fn test_run_by_id_alone_resolves_a_sibling_call() {
         output.status.success(),
         "`test-run 50145` failed:\n{combined}"
     );
+}
+
+/// An ordinary codeunit, an ID nothing declares, a test of a package and a
+/// test that needs a server all got the same skip text and exit code 4. The
+/// first two are errors. The other two stay skips, and the package is named.
+#[test]
+fn test_run_tells_apart_the_four_targets_it_cannot_run_locally() {
+    let project = isolated_test_project();
+    for (file, source) in [
+        (
+            "Ordinary.Codeunit.al",
+            "codeunit 50146 Ordinary { procedure Foo() begin end; }",
+        ),
+        (
+            "ServerTest.Codeunit.al",
+            r#"codeunit 50147 "Server Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure NeedsServer()
+    var
+        Client: HttpClient;
+        Response: HttpResponseMessage;
+    begin
+        Client.Get('https://example.invalid', Response);
+    end;
+}
+"#,
+        ),
+    ] {
+        std::fs::write(project.path().join("src").join(file), source).expect("write the fixture");
+    }
+    let packages = project.path().join(".alpackages");
+    std::fs::create_dir_all(&packages).expect("create .alpackages");
+    std::fs::write(
+        packages.join("Tests_Packaged Tests_1.0.0.0.app"),
+        symbol_package(
+            "00000000-0000-0000-0000-0000000001c2",
+            "Packaged Tests",
+            serde_json::json!({
+                "Codeunits": [{
+                    "Id": 50148,
+                    "Name": "Pkg Tests",
+                    "Properties": [{ "Name": "Subtype", "Value": "Test" }],
+                    "Methods": [
+                        { "Name": "Packaged", "Attributes": [{ "Name": "Test", "Arguments": [] }] }
+                    ]
+                }]
+            }),
+        ),
+    )
+    .expect("write the package");
+
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.code(), text)
+    };
+    let mut answers = Vec::new();
+    for id in ["50146", "59999", "50147", "50148"] {
+        answers.push((id, run(&["test-run", id]), run(&["--json", "test-run", id])));
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    let in_package = "Codeunit 50148 'Pkg Tests' is in package 'Packaged Tests'";
+    for (id, text, json) in answers {
+        for (code, output) in [text, json] {
+            let (expected_code, expected_text) = match id {
+                "50146" => (1, "codeunit 50146 'Ordinary' is not a test codeunit"),
+                "59999" => (1, "no codeunit with ID 59999"),
+                "50147" => (4, "TestRunnerHub"),
+                _ => (4, in_package),
+            };
+            assert_eq!(code, Some(expected_code), "{id}: {output}");
+            assert!(output.contains(expected_text), "{id}: {output}");
+            assert_eq!(
+                output.contains("TestRunnerHub"),
+                expected_code == 4,
+                "{id}: {output}"
+            );
+            assert_eq!(output.contains(in_package), id == "50148", "{id}: {output}");
+        }
+    }
 }
 
 /// A project with a local test and a test that routes to live BC, and no

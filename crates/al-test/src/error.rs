@@ -33,4 +33,12 @@ pub enum TestRunnerError {
     TestDiscovery(#[from] al_analysis::queries::tests::TestQueryError),
     #[error("filter '{pattern}' matched none of the {requested} requested test target(s)")]
     FilterMatchedNothing { pattern: String, requested: usize },
+    #[error("no codeunit with ID {0} in the workspace or its loaded symbol packages")]
+    CodeunitNotFound(i32),
+    #[error("codeunit {id} '{name}' is not a test codeunit: it has neither 'Subtype = Test' nor a [Test] procedure ({place})")]
+    NotATestCodeunit {
+        id: i32,
+        name: String,
+        place: String,
+    },
 }
