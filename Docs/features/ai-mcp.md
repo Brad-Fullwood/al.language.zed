@@ -23,8 +23,10 @@ project: until `al-explorer trust` records the project, its privileged settings 
 named in the log and in the `instructions` the agent gets. At startup the server holds only that
 configuration and the tool list. `initialize`, `tools/list` and `ping` answer without reading the
 project's AL files. The first `tools/call` builds the index: the AL files, the symbol packages and
-the toolchain search. Calls that arrive while it runs wait for the same build, and a cancelled
-first call does not stop it. When the build ends, the dependency source index and call graph build
+the toolchain search. Calls that arrive while it runs wait for the same build and share its
+outcome, and a cancelled call does not stop it. A build that fails, for a broken `app.json` or a
+folder over the file limit, is tried again by the next call, so a repair needs no restart. The
+same holds for an `app.json` created after the server started. When the build ends, the dependency source index and call graph build
 in the background. Without `--project`, the server uses its working folder, and when neither that
 folder nor a folder above it holds an `app.json` it indexes nothing: every tool call answers with
 an error that says no AL project was found. It starts no program at startup. The toolchain search reads `AL_TOOL_PATH`, the dotnet

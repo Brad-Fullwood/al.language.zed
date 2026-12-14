@@ -1908,22 +1908,56 @@ async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin + Send>(
 
 type IndexBuild = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
-/// The project index of an MCP server, built once, on the first `tools/call`.
+type IndexOutcome = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// The project index of an MCP server, built on the first `tools/call`.
 ///
 /// `initialize`, `tools/list` and `ping` answer without it, so a client that
 /// starts the server and never calls a tool costs no index. The build runs in
-/// its own task: a cancelled first call does not stop it, and every call that
-/// arrives while it runs waits for the same build.
+/// its own task: a cancelled call does not stop it, and every call that
+/// arrives while it runs waits for the same build and gets its outcome. A
+/// failed build is not kept. The next call starts another, so a repaired
+/// manifest or a source folder back under the file limit is picked up without
+/// a restart.
 pub(crate) struct McpIndex {
-    build: std::sync::Mutex<Option<Box<dyn FnOnce() -> IndexBuild + Send>>>,
-    outcome: std::sync::OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    build: Box<dyn Fn() -> IndexBuild + Send + Sync>,
+    /// Whether a finished build no longer matches the project on disk.
+    outdated: Box<dyn Fn() -> bool + Send + Sync>,
+    state: Arc<std::sync::Mutex<IndexState>>,
+}
+
+enum IndexState {
+    Idle,
+    Building(IndexOutcome),
+    Ready,
+}
+
+/// The end of one build. Dropped without [`Self::end`], as after a panic, it
+/// puts the index back to [`IndexState::Idle`].
+struct BuildEnd(Option<Arc<std::sync::Mutex<IndexState>>>);
+
+impl BuildEnd {
+    fn end(&mut self, ended: IndexState) {
+        if let Some(state) = self.0.take() {
+            *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ended;
+        }
+    }
+}
+
+impl Drop for BuildEnd {
+    fn drop(&mut self) {
+        self.end(IndexState::Idle);
+    }
 }
 
 impl McpIndex {
-    pub(crate) fn new(build: impl FnOnce() -> IndexBuild + Send + 'static) -> Self {
+    pub(crate) fn new(build: impl Fn() -> IndexBuild + Send + Sync + 'static) -> Self {
         Self {
-            build: std::sync::Mutex::new(Some(Box::new(build))),
-            outcome: std::sync::OnceLock::new(),
+            build: Box::new(build),
+            outdated: Box::new(|| false),
+            state: Arc::new(std::sync::Mutex::new(IndexState::Idle)),
         }
     }
 
@@ -1931,22 +1965,39 @@ impl McpIndex {
     /// folder with no `app.json` in it or above it indexes nothing, and each
     /// tool call answers that no AL project was found.
     fn for_project(workspace: Arc<Workspace>, project_root: PathBuf, explicit: bool) -> Self {
-        Self::new(move || {
+        let has_manifest =
+            |root: &std::path::Path| root.ancestors().any(|dir| dir.join("app.json").is_file());
+        // With `--project`, a folder without an app.json is indexed as plain
+        // files. An app.json created later makes it a project.
+        let outdated = {
+            let workspace = Arc::clone(&workspace);
+            let project_root = project_root.clone();
+            move || {
+                workspace
+                    .project
+                    .try_read()
+                    .is_ok_and(|project| project.is_none())
+                    && has_manifest(&project_root)
+            }
+        };
+        let index = Self::new(move || {
+            let workspace = Arc::clone(&workspace);
+            let project_root = project_root.clone();
             Box::pin(async move {
-                if !explicit
-                    && !project_root
-                        .ancestors()
-                        .any(|dir| dir.join("app.json").is_file())
-                {
+                if !explicit && !has_manifest(&project_root) {
                     return Err(format!(
                         "no AL project was found: {} and the folders above it have no app.json. \
                          Start the server with --project <folder that holds app.json>.",
                         project_root.display()
                     ));
                 }
+                // An earlier build that failed can have loaded packages that
+                // are gone since.
+                workspace.symbols.clear_loaded_packages();
                 super::daemon::initialize_daemon_workspace(&workspace, &project_root)
                     .await
                     .map_err(|error| format!("the project could not be indexed: {error}"))?;
+                let _ = workspace.scan_root.set(project_root.clone());
                 super::daemon::persist_dependency_source_summaries(&workspace, &project_root);
                 // The dependency source index and call graph, so the first
                 // event or impact question does not pay for them inside its
@@ -1965,7 +2016,11 @@ impl McpIndex {
                 tracing::info!(project = %project_root.display(), "mcp: project indexed");
                 Ok(())
             })
-        })
+        });
+        Self {
+            outdated: Box::new(outdated),
+            ..index
+        }
     }
 
     /// An index that is already built, for a workspace set up by the caller.
@@ -1974,30 +2029,42 @@ impl McpIndex {
         Self::new(|| Box::pin(async { Ok(()) }))
     }
 
-    /// Start the build if no call has, and wait for its outcome.
+    /// Wait for the index, and start a build when none is running and the last
+    /// one failed or no longer matches the project.
     async fn ensure(&self) -> Result<(), String> {
-        let mut outcome = self
-            .outcome
-            .get_or_init(|| {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                let build = self
-                    .build
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                tokio::spawn(async move {
-                    let result = match build {
-                        Some(build) => build().await,
-                        None => Err("the project index build did not start".to_string()),
-                    };
-                    let _ = sender.send(Some(result));
-                });
-                receiver
-            })
-            .clone();
+        let mut outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*state {
+                IndexState::Ready if !(self.outdated)() => return Ok(()),
+                IndexState::Building(outcome) => outcome.clone(),
+                IndexState::Ready | IndexState::Idle => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    *state = IndexState::Building(receiver.clone());
+                    let build = (self.build)();
+                    let mut end = BuildEnd(Some(Arc::clone(&self.state)));
+                    tokio::spawn(async move {
+                        let result = build.await;
+                        // Before the outcome is sent, so a call made after a
+                        // reported failure starts a new build.
+                        end.end(match result {
+                            Ok(()) => IndexState::Ready,
+                            Err(_) => IndexState::Idle,
+                        });
+                        let _ = sender.send(Some(result));
+                    });
+                    receiver
+                }
+            }
+        };
         let result = match outcome.wait_for(Option::is_some).await {
             Ok(result) => result.as_ref().cloned().unwrap_or(Ok(())),
-            Err(_) => Err("the project index build stopped before it finished".to_string()),
+            Err(_) => Err(
+                "the project index build stopped before it finished, call the tool again"
+                    .to_string(),
+            ),
         };
         result
     }
@@ -2007,7 +2074,7 @@ impl McpIndex {
 ///
 /// `explicit` is true when the client named the project with `--project`.
 /// Trust is applied here, before anything reads the project. The index is
-/// built once, on the first tool call (see `McpIndex`).
+/// built on the first tool call (see `McpIndex`).
 pub async fn run_mcp(
     project_root: PathBuf,
     explicit: bool,

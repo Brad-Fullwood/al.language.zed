@@ -1618,6 +1618,8 @@ fn counted_index(builds: &Arc<std::sync::atomic::AtomicUsize>, release: &Arc<Not
     let builds = Arc::clone(builds);
     let release = Arc::clone(release);
     McpIndex::new(move || {
+        let builds = Arc::clone(&builds);
+        let release = Arc::clone(&release);
         Box::pin(async move {
             builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             release.notified().await;
@@ -1680,6 +1682,162 @@ async fn two_first_calls_build_the_index_once() {
         );
     }
     assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Callers that wait for a build share its failure. The next call starts one
+/// new build, and a success is kept.
+#[tokio::test]
+async fn a_failed_build_is_shared_and_then_tried_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let builds = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let index = Arc::new(McpIndex::new({
+        let (builds, release) = (Arc::clone(&builds), Arc::clone(&release));
+        move || {
+            let run = builds.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                release.acquire().await.unwrap().forget();
+                match run {
+                    0 => Err("broken manifest".to_string()),
+                    1 => panic!("the build task stops"),
+                    _ => Ok(()),
+                }
+            })
+        }
+    }));
+    let call = || {
+        let index = Arc::clone(&index);
+        tokio::spawn(async move { index.ensure().await })
+    };
+    let callers = |count: usize| (0..count).map(|_| call()).collect::<Vec<_>>();
+
+    for (run, expected) in [
+        (1, Some("broken manifest")),
+        (2, Some("stopped before it finished")),
+        (3, None),
+    ] {
+        let waiting = callers(5);
+        // One caller gives up. The build goes on for the others.
+        let cancelled = call();
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        release.add_permits(1);
+        for caller in waiting {
+            let outcome = caller.await.unwrap();
+            match expected {
+                Some(text) => assert!(
+                    outcome.as_ref().is_err_and(|error| error.contains(text)),
+                    "{outcome:?}"
+                ),
+                None => assert_eq!(outcome, Ok(())),
+            }
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), run);
+    }
+    assert_eq!(call().await.unwrap(), Ok(()));
+    assert_eq!(builds.load(Ordering::SeqCst), 3, "a success is kept");
+}
+
+/// Zed starts the server in its working folder, where the project can be
+/// created or repaired later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_created_or_repaired_after_the_first_call_is_indexed() {
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000003","name":"Later",
+        "publisher":"Test","version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#;
+    for explicit in [false, true] {
+        let folder = tempfile::TempDir::new().unwrap();
+        let app_json = folder.path().join("app.json");
+        std::fs::write(folder.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+        let workspace = ws();
+        let index = McpIndex::for_project(
+            Arc::clone(&workspace),
+            folder.path().to_path_buf(),
+            explicit,
+        );
+        // Without `--project` a folder with no manifest is refused. With it,
+        // its files are indexed and there is no project to allocate from.
+        assert_eq!(index.ensure().await.is_ok(), explicit);
+
+        std::fs::write(&app_json, r#"{"name":"#).unwrap();
+        let broken = index.ensure().await.expect_err("a manifest cut short");
+        assert!(broken.contains("could not be indexed"), "{broken}");
+
+        std::fs::write(&app_json, manifest).unwrap();
+        index.ensure().await.expect("the repaired manifest is read");
+        let answer = handle_mcp_message(
+            &workspace,
+            &Notify::new(),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params": {"name": "al_freeids", "arguments": {"kind": "codeunit"}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer["result"]["structuredContent"]["result"]["nextFree"], 50101,
+            "{answer}"
+        );
+    }
+}
+
+/// A project over the file limit answers with the reason, at the first call and
+/// after an index was built, and answers again when the files are back under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_back_under_the_file_limit_is_indexed_without_a_restart() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        folder.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000003","name":"Many",
+            "publisher":"Test","version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+    for file in 1..al_source::file_index::MAX_WORKSPACE_FILES {
+        std::fs::write(folder.path().join(format!("{file}.al")), "").unwrap();
+    }
+    let extra = folder.path().join("Extra.al");
+    std::fs::write(&extra, "codeunit 50101 Extra { }").unwrap();
+
+    let workspace = ws();
+    let index = McpIndex::for_project(Arc::clone(&workspace), folder.path().to_path_buf(), true);
+    let mut pipe = start_server_with(workspace, permits(MAX_MCP_CALLS_IN_FLIGHT), index);
+    handshake(&mut pipe).await;
+    let mut id = 10;
+    for (step, over) in [
+        ("cold", true),
+        ("repaired", false),
+        ("warm", true),
+        ("back", false),
+    ] {
+        if over {
+            std::fs::write(&extra, "codeunit 50101 Extra { }").unwrap();
+        } else {
+            std::fs::remove_file(&extra).unwrap();
+        }
+        id += 1;
+        send(
+            &mut pipe.input,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "al_freeids", "arguments": {"kind": "codeunit"}}
+            }),
+        )
+        .await;
+        let answer = answer_to(&mut pipe.output, id).await;
+        let content = &answer["result"]["structuredContent"];
+        if over {
+            let error = content["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("more than 10000 .al files"),
+                "{step}: {answer}"
+            );
+        } else {
+            assert_eq!(content["result"]["nextFree"], 50101, "{step}: {answer}");
+        }
+    }
+    finish(pipe).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
