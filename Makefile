@@ -440,6 +440,7 @@ microsoft-contracts:
 	fi
 	@$(MAKE) --no-print-directory check-record-methods
 	cargo build -p al-lsp --bin al-lsp --features semantic
+	cargo build -p al-explorer --bin al-explorer
 	cargo test -p al-semantic --features semantic --test live_bridge -- --ignored --nocapture
 	cargo test -p al-semantic --features semantic --test live_bridge_disk -- --ignored --nocapture
 	cargo test -p al-lsp --features semantic --test semantic_restart -- --ignored --nocapture

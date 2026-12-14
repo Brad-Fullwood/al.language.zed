@@ -5,6 +5,10 @@
 //! containing `Microsoft.Dynamics.Nav.CodeAnalysis.dll` and run explicitly
 //! with `--ignored`; missing prerequisites then fail instead of being counted
 //! as a successful skipped test.
+//!
+//! The bridge of a process runs one call at a time, and an interactive call
+//! waits two seconds for its turn. So these tests run one after another, and
+//! none of them waits behind the project analysis of another.
 
 #![cfg(feature = "semantic")]
 
@@ -13,6 +17,7 @@ use std::path::PathBuf;
 use al_semantic::{
     AnalyzeProjectRequest, AnalyzeRequest, OpenDocument, ProjectContext, SemanticBridge,
 };
+use serial_test::serial;
 
 fn code_analysis_dll() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("AL_TOOL_PATH")?);
@@ -21,6 +26,7 @@ fn code_analysis_dll() -> Option<PathBuf> {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires AL_TOOL_PATH and the Microsoft AL toolchain; run with --ignored"]
 async fn live_bridge_satisfies_its_public_contracts() {
     let dll = code_analysis_dll().expect(
@@ -193,6 +199,7 @@ fn errors(diagnostics: &[al_semantic::DiagnosticEntry]) -> Vec<&al_semantic::Dia
 /// `Record Customer` or a table-extension field from a sibling file produced
 /// AL0185/AL0118/AL0791 errors that `alc` does not report.
 #[tokio::test]
+#[serial]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and the Microsoft AL toolchain; run with --ignored"]
 async fn live_bridge_analyzes_a_file_within_its_project() {
     let dll = code_analysis_dll().expect(
@@ -344,6 +351,7 @@ async fn live_bridge_analyzes_a_file_within_its_project() {
 /// The whole-project pass reports each file's findings under that file, the
 /// files nobody opened included, and nothing without a file.
 #[tokio::test]
+#[serial]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and the Microsoft AL toolchain; run with --ignored"]
 async fn live_bridge_analyzes_every_file_of_a_project() {
     let dll = code_analysis_dll().expect(
@@ -407,6 +415,7 @@ async fn live_bridge_analyzes_every_file_of_a_project() {
 /// reports it on app.json itself, so the finding also checks that a finding in
 /// a file the compiler does not parse as AL is kept.
 #[tokio::test]
+#[serial]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and the Microsoft AL toolchain; run with --ignored"]
 async fn live_bridge_analyzers_read_the_app_manifest() {
     let dll = code_analysis_dll().expect(
@@ -459,6 +468,7 @@ async fn live_bridge_analyzers_read_the_app_manifest() {
 /// is offered after `Customer.`. Compiled alone, the file knew neither the
 /// table nor the field.
 #[tokio::test]
+#[serial]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and the Microsoft AL toolchain; run with --ignored"]
 async fn live_bridge_hover_and_completion_see_the_project() {
     let dll = code_analysis_dll().expect(
