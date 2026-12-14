@@ -905,6 +905,20 @@ impl Drop for TranslationProject {
 }
 
 #[test]
+fn xlf_refresh_keeps_what_the_translator_wrote() {
+    let project = TranslationProject::new();
+    let french = translation_file(
+        FRENCH_HEADER,
+        r#"<trans-unit id="T1" approved="yes"><source>Hello %1</source><target state="final">Bonjour <x id="1" equiv-text="%1"/></target><note from="Translator">Keep Bonjour</note></trans-unit>"#,
+    );
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let (success, output, after) = project.refresh(&generated, &french);
+    assert!(success, "{output}");
+    assert!(output.contains(r#""preserved":1"#), "{output}");
+    assert_eq!(after, french);
+}
+
+#[test]
 fn xlf_refresh_refuses_ambiguous_files_and_writes_nothing() {
     let project = TranslationProject::new();
     let unit = r#"<trans-unit id="T1"><source>Hello %1</source><target state="translated">Bonjour</target></trans-unit>"#;
@@ -940,8 +954,9 @@ fn xlf_refresh_refuses_ambiguous_files_and_writes_nothing() {
     );
 
     let empty = translation_file(FRENCH_HEADER, "");
-    let (success, output, _) = project.refresh(&translation_file(GENERATED_HEADER, ""), &empty);
+    let (success, output, after) = project.refresh(&translation_file(GENERATED_HEADER, ""), &empty);
     assert!(success, "{output}");
+    assert_eq!(after, empty);
 }
 
 fn help_commands() -> BTreeSet<String> {

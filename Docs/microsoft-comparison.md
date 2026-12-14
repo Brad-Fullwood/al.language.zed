@@ -88,7 +88,7 @@ feature pages for implementation details and limitations.
 | MCP server | ✅ complete shared dispatcher via `al_call`, plus named aliases | ✅ AL agent tools |
 | Project/object scaffolding | ✅ (+ Copilot and API templates, an `agent` starter without the Agent API) | ✅ (fewer templates) |
 | Permission-set generation | ✅ (AL + XML) | ✅ (`AL: Generate permission set containing current extension objects`, AL and XML) |
-| XLIFF generate/refresh/untranslated/suggest | ✅ `.g.xlf` ids and `al-object-target` match `alc` 18.1 for `TranslationFile` and `GenerateCaptions`. Translation-memory and symbol-name suggestions | partial (3rd-party common) |
+| XLIFF generate/refresh/untranslated/suggest | ✅ `.g.xlf` ids and `al-object-target` match `alc` 18.1 for `TranslationFile` and `GenerateCaptions`. The other translation features are not honoured. Refresh edits the language file in place. Translation-memory and symbol-name suggestions | partial (3rd-party common) |
 
 ## Where Microsoft is still the authority (by design)
 

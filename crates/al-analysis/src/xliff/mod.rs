@@ -116,8 +116,6 @@ impl TranslationState {
     }
 }
 
-// The refresh reads the units and notes from here once it edits in place.
-#[allow(dead_code)]
 mod document;
 mod extract;
 mod format;
