@@ -17,27 +17,46 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The steps that live_bc_contract.rs reports, in any order.
+CONTRACT_STEPS="publish,dap attach,live test run,snapshot debugging,profiling,symbol download"
+
 # Passes the output of the contract test through and adds a count of its
 # summary table: steps passed, skipped and failed, and the skipped steps by
 # name. A skipped step was not run, so "no step failed" is not a pass for it.
 # The table has the step name in columns 1 to 20 and the result in 22 to 27.
+#
+# Fails when the output is not the result of one contract run: no test matched
+# the name, the table is missing, or a step is missing, repeated, unknown or
+# without a result. A failed step fails it too.
 summarise_steps() {
-    awk '
+    awk -v steps="$CONTRACT_STEPS" '
+        function reject(text) { problems = problems "  " text "\n" }
+        BEGIN { wanted = split(steps, order, ","); for (i in order) known[order[i]] = 1 }
         { print }
-        /^=== Live BC contract summary ===$/ { on = 1; next }
+        /^=== Live BC contract summary ===$/ { tables++; on = 1; next }
+        /^running [0-9]+ tests?$/ { ran += $2 }
         on && /^step +result/ { next }
+        # The test harness prints its own result after the table.
+        on && /^(ok$|FAILED$|test |error:|Error:|$)/ { on = 0 }
         on {
             status = substr($0, 22, 6); gsub(/ /, "", status)
             name = substr($0, 1, 20); sub(/ +$/, "", name)
+            if (!(name in known)) { reject("unknown step: " $0); next }
+            if (seen[name]++) { reject("repeated step: " $0); next }
             if (status == "PASS") passed++
             else if (status == "SKIP") { skipped++; names = names (names == "" ? "" : ", ") name }
             else if (status == "FAIL") failed++
-            else on = 0
+            else reject("no result: " $0)
         }
         END {
             printf "\nLive BC contract steps: %d passed, %d skipped, %d failed.\n", passed, skipped, failed
             if (skipped > 0)
                 printf "Skipped steps were not run, so this run is no evidence for them: %s.\n", names
+            if (ran != 1) reject("expected 1 contract test to run, found " ran + 0)
+            if (tables != 1) reject("expected 1 summary table, found " tables + 0)
+            for (i = 1; i <= wanted; i++) if (!seen[order[i]]) reject("missing step: " order[i])
+            if (problems != "") printf "This output is not a complete contract run:\n%s", problems
+            exit (problems != "" || failed > 0)
         }'
 }
 
@@ -45,7 +64,7 @@ summarise_steps() {
 # scripts/test-release-scripts.sh.
 if [[ "${1:-}" == "--summarise-steps" ]]; then
     summarise_steps
-    exit 0
+    exit
 fi
 
 require_non_blank() {
