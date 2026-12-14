@@ -35,11 +35,9 @@ their runtime gates. The current self-contained and Base Application fixtures
 match `alc` byte-for-byte, including trans-unit IDs/order, object targets, notes,
 and metadata. The order alc uses for each XLIFF file is described under **Unit
 order** in `Docs/features/xliff-translation.md`. Report-layout captions are intentionally not extracted because
-current `alc` 17 omits them from XLIFF. Declared app logos and report layouts are
-copied byte-for-byte from validated project-relative paths. Loose files merely
-placed under `res/` are not copied. Current `alc` 17 evidence omitted the measured
-`.res` input as well. Resource shapes outside these measured contracts use the
-explicit Microsoft compatibility profile.
+current `alc` 17 omits them from XLIFF. The logo, the screenshots, the files
+of `resourceFolders` and `publicResourceFolders`, and report layouts are copied byte for byte. A file
+that no field and no object names stays out of the package, as with `alc`.
 
 ## Pipeline (`crates/al-emit/src/`)
 
@@ -49,7 +47,8 @@ explicit Microsoft compatibility profile.
 | Extract objects | `symbol_extract.rs` | Walk tree-sitter trees → objects, fields, keys, methods, properties, enum values, page controls/actions, query elements, report layouts, permissions. |
 | Build symbol ref | `symbol_reference.rs` | Merge project + external symbols. Emit groups in `alc`'s exact order. Generate per-object JSON, method IDs, TypeDefinition shapes. Per-profile symbol references. |
 | Method IDs | `method_id.rs` | Reverse-engineered `alc` method-ID hashing (FNV-1 over UTF-16LE + Microsoft `Hash.Combine`, system-codeunit adjustment). |
-| Manifest | `manifest.rs` | `app.json` → `NavxManifest.xml` (defaults, id ranges, dependencies, resource-exposure policy, `alc`'s casing quirks reproduced). |
+| Manifest | `manifest.rs` | `app.json` → `NavxManifest.xml`: every field `alc` writes, with its order, defaults and casing. |
+| Declared files | `resources.rs` | Find the logo, the screenshots and the files of the resource folders, check them against the rules of `alc`, and write the `resources/` entries with `PackagedResources.json`. |
 | Assemble | `assemble.rs` | Generate OPC parts, implicit entitlements (Table→TableData RIMD + Execute, others→Execute), XLIFF (FNV name-hash trans-unit IDs), then write the package. |
 | Write package | `package.rs` | Build the 40-byte NAVX header (magic, format v2, random GUID, ZIP length) + Deflated ZIP. |
 
@@ -98,7 +97,28 @@ in all of them. An absent optional field has the default of `alc`, and `false` i
 other. The build and ID allocation stop on an error. The index and the translation queries keep the
 fields that are right. `crates/al-emit/tests/fixtures/manifest_cases.json` holds one manifest per
 case with the code of `alc` next to the native one, and
-`alc_refuses_the_manifests_the_native_build_refuses` compares the list with the compiler.
+`alc_and_the_native_build_agree_on_each_manifest` compares the list with the compiler.
+
+## Declared files (`resources.rs`)
+
+The folders of `resourceFolders` come first, then the ones of `publicResourceFolders`, each with its
+files sorted by name. A resource is named after its path below the declared folder. An `.al` file in
+such a folder is a resource and, when it is in the project, also a source file. The limits are the
+ones of `alc` for each folder: 256 files, 16 MB for a file, 128 MB in total, no empty file, no name
+over 250 characters and none of the prohibited file types. The publisher Microsoft has no limit on
+size and count. All problems are reported together with the other diagnostics, before a package is
+written.
+
+The native build refuses more than `alc` in these cases, with `ALN0108`:
+
+- A path outside the project, or a link that leaves the project.
+- A link to a folder inside a resource folder.
+- A folder with a slash at the end. `alc` drops the first letter of every file name.
+- A `#`, `?`, `:` or `\` in a file name. `alc` stops with an exception or cuts the name.
+- Two resources whose names differ only in case. `alc` loses the second file.
+
+`native_resources_and_manifest_fields_match_alc` compares the bytes of every packed file and the
+whole manifest with `alc`.
 
 ## Native verification gate (`verification.rs`)
 
@@ -141,6 +161,9 @@ remain `null`. Native diagnostics preserve both endpoints.
 | `ALN0100`–`ALN0106` | Invalid JSON, missing/invalid identity fields, invalid ranges/dependencies, or duplicate dependency IDs. |
 | `ALN0107` | An error for the old targets (`Extension`, `Internal` and the like) on a runtime below 11.0, which the native writer does not support. A warning for a `target` that does not exist, which is built for Cloud, and for a `runtime` later than 18.0. |
 | `AL0124`, `AL0436`, `AL0512`, `AL0666`, `AL0667`, `AL1034` to `AL1152` on `app.json` | A field of `app.json` with the wrong type, a value outside its list, or a field that the runtime or target of the app does not allow. The code and the rule are the ones of `alc`, and the message names the field path. |
+| `AL0857` to `AL0863`, `AL0866`, `AL1001` on `app.json` | A resource folder that does not exist or breaks a limit of `alc`, or a logo or screenshot that does not exist. |
+| `ALN0108` | A declared file or folder that `alc` packs wrongly or that is outside the project. |
+| `ALN0109` | A warning for a feature in `app.json` that changes the translation files of `alc` and not the native ones. The message names the feature. |
 | `ALN1001`–`ALN1003`, `ALN1007`, `ALN1008` | Duplicate object ID or name, an ID outside `idRanges`, a declared dependency with no loaded package, or two objects whose names map to the same package entry name. |
 | `ALN1101`–`ALN1107` | Duplicate fields, enum values, procedures/parameters, or invalid key/field-group field references. |
 | `ALN2001`–`ALN2004` | Unresolved extension target, interface, declared object subtype, or `SourceTable`. |
@@ -170,7 +193,7 @@ lower, always-on `native-syntax-project-binding` gate.
 | Profile | Default? | Microsoft dependency | Intended use |
 | --- | --- | --- | --- |
 | **Native verified** | Fallback | None | Run the shipped syntax/project/declaration/binding/integrity checks, then emit. |
-| **Native + compatibility** | No | Required for the extra check | `al-explorer pack-native --validate`: run native verification first, then compile the source with `alc`. An `alc` error stops the build. The entry names, manifest and symbol file of the two packages are compared and the differences are named. |
+| **Native + compatibility** | No | Required for the extra check | `al-explorer pack-native --validate`: run native verification first, then compile the source with `alc`. An `alc` error stops the build. The entry names, manifest, symbol file, images, report layouts and resources of the two packages are compared and the differences are named. |
 | **Official build** | Yes, when the toolchain is found | Required | `al.useOfficialCompiler` unset or `true`: `alc` both validates and emits. |
 
 Microsoft compatibility checking does not sit on the default critical path:
@@ -295,7 +318,7 @@ repeated verified builds reproducible without weakening the verification gate.
   for the Microsoft compatibility gate and global `--json` for machine-readable success metadata
   and full diagnostics. Validation failure exits non-zero and writes no `.app`. With `--validate`
   the JSON holds `microsoftSourceCompiled` (`alc` compiled the source without errors) and
-  `microsoftPackageComparison`: `compared` lists the parts (`entries`, `manifest`, `symbols`),
+  `microsoftPackageComparison`: `compared` lists the parts (`entries`, `manifest`, `symbols`, `files`),
   `equal` is the result, and each entry of `differences` has `part`, `path`, `native` and
   `microsoft`. A difference does not change the exit code. The comparison ignores values that change
   with each build: the build time and the compiler version.
@@ -314,7 +337,7 @@ repeated verified builds reproducible without weakening the verification gate.
   diagnostics remain distinguishable.
 - XLIFF trans-unit IDs/order, metadata, and the measured extension-field/control extraction shape
   are locked to the current `alc` oracle. Base-app control/property/page-customization bindings,
-  navigation name defaults/translation keys, and declared app-logo/report-layout resources have
+  navigation name defaults/translation keys, images, resources and report layouts have
   focused differential coverage. `DocComments.xml` is emitted and covered by current fixtures.
 - Compile-capable paths share one `BuildRequest`, compiler-setting conversion,
   cancellation/timeout policy, exact configured dependency package selection,

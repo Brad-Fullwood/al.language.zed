@@ -3,8 +3,11 @@
 //! Combines manifest, symbols, metadata, resources, and source files into a
 //! NAVX package.
 
-use super::manifest::AppManifest;
-use super::package::{encode_entry_path, source_entry_path, write_app_package, EmitError};
+use super::manifest::{xml_escape_attr, AppManifest};
+use super::package::{
+    encode_entry_path, random_guid_braced, source_entry_path, write_app_package, EmitError,
+};
+use super::resources::DeclaredFiles;
 use super::symbol_extract::EmitObject;
 use super::translation::{self, name_hash};
 use al_symbols::model::ObjectKind;
@@ -64,20 +67,38 @@ fn distinct_extensions(entries: &[(String, Vec<u8>)]) -> Vec<String> {
     exts
 }
 
-/// The `MediaIdListing.xml` part (no media). Static, with alc's UTF-8 BOM.
-pub fn media_id_listing_xml(logo_file: Option<&str>) -> Vec<u8> {
-    let logo_file = logo_file.unwrap_or("");
-    let mut out = vec![0xEF, 0xBB, 0xBF];
-    out.extend_from_slice(
-        format!(
-            "<MediaIdListing LogoFileName=\"{}\" LogoId=\"\" \
-             xmlns=\"http://schemas.microsoft.com/navx/2016/mediaidlisting\">\n  \
-             <MediaSetIds />\n</MediaIdListing>",
-            super::manifest::xml_escape_attr(logo_file.rsplit('/').next().unwrap_or_default())
-        )
-        .as_bytes(),
-    );
-    out
+/// The `MediaIdListing.xml` part, with alc's UTF-8 BOM. Like alc, each build
+/// gives the logo, the set of screenshots and each screenshot a new ID.
+fn media_id_listing_xml(
+    logo_file: Option<&str>,
+    screenshots: &[&str],
+) -> Result<Vec<u8>, EmitError> {
+    let new_id = || random_guid_braced().map(|guid| guid.trim_matches(['{', '}']).to_string());
+    let logo_id = match logo_file {
+        Some(_) => new_id()?,
+        None => String::new(),
+    };
+    let mut sets = "  <MediaSetIds />\n".to_string();
+    if !screenshots.is_empty() {
+        sets = format!(
+            "  <MediaSetIds>\n    <MediaSet MediaSetName=\"screenshots\" MediaSetId=\"{}\">\n",
+            new_id()?
+        );
+        for name in screenshots {
+            sets.push_str(&format!(
+                "      <Media MediaFileName=\"{}\" MediaId=\"{}\" />\n",
+                xml_escape_attr(name),
+                new_id()?
+            ));
+        }
+        sets.push_str("    </MediaSet>\n  </MediaSetIds>\n");
+    }
+    Ok(format!(
+        "\u{feff}<MediaIdListing LogoFileName=\"{}\" LogoId=\"{logo_id}\" \
+         xmlns=\"http://schemas.microsoft.com/navx/2016/mediaidlisting\">\n{sets}</MediaIdListing>",
+        xml_escape_attr(logo_file.unwrap_or_default())
+    )
+    .into_bytes())
 }
 
 /// alc's implicit-entitlement rule (`CreateDefaultEntitlements`): per permission
@@ -739,29 +760,28 @@ fn read_project_resource(
     Ok((archive_relative, content))
 }
 
-fn validate_logo_resource(
+/// The files `app.json` declares. A problem with one of them is an error here.
+/// `project.rs` reports all of them as diagnostics before it assembles.
+fn declared_files(
     manifest: &AppManifest,
     project_root: Option<&std::path::Path>,
-) -> Result<Option<String>, EmitError> {
-    if manifest.app.logo.trim().is_empty() {
-        return Ok(None);
+) -> Result<DeclaredFiles, EmitError> {
+    let app = &manifest.app;
+    let declares_files = !app.logo.is_empty()
+        || !app.screenshots.is_empty()
+        || app.resource_folders.is_some()
+        || app.public_resource_folders.is_some();
+    if !declares_files {
+        return Ok(DeclaredFiles::default());
     }
     let root = project_root.ok_or_else(|| {
-        EmitError::Project("cannot resolve app.json logo without a project root".to_string())
+        EmitError::Project("cannot resolve the files of app.json without a project root".into())
     })?;
-    let (relative, _) = read_project_resource(root, &manifest.app.logo, "app.json logo")?;
-    // alc 18.1 accepts a logo anywhere in the project and stores it as
-    // `logo/<file name>`, so no `res/` folder is required.
-    let file_name = std::path::Path::new(&relative)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            EmitError::Project(format!(
-                "invalid app.json logo path: {:?}",
-                manifest.app.logo
-            ))
-        })?;
-    Ok(Some(format!("logo/{file_name}")))
+    let (files, problems) = super::resources::declared_files(app, root);
+    match problems.into_iter().next() {
+        Some(problem) => Err(EmitError::Project(problem.message)),
+        None => Ok(files),
+    }
 }
 
 fn report_layout_files(
@@ -825,13 +845,25 @@ pub fn assemble_app(
             ))
         })?;
 
-    // `app.json` names the source file under `res/`, but alc records and
-    // packages application logos as `/logo/<file-name>`.
-    let logo_file = validate_logo_resource(manifest, project_root)?;
+    // `app.json` names images anywhere in the project. alc records and packs
+    // them by file name, in `logo/` and `media/`.
+    let files = declared_files(manifest, project_root)?;
     let mut package_manifest = manifest.clone();
-    if let Some(archive_path) = &logo_file {
-        package_manifest.app.logo = format!("/{archive_path}");
+    if let Some(logo) = &files.logo {
+        package_manifest.app.logo = format!("/logo/{}", logo.name);
     }
+    package_manifest.app.screenshots = files
+        .screenshots
+        .iter()
+        .map(|file| format!("/media/{}", file.name))
+        .collect();
+    // Of two screenshots with one file name alc packs the first.
+    let mut names = std::collections::HashSet::new();
+    let screenshots: Vec<_> = files
+        .screenshots
+        .iter()
+        .filter(|file| names.insert(file.name.to_lowercase()))
+        .collect();
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(sources.len() + 8);
     entries.push((
@@ -873,14 +905,19 @@ pub fn assemble_app(
     }
     entries.push((
         "MediaIdListing.xml".to_string(),
-        media_id_listing_xml(logo_file.as_deref()),
+        media_id_listing_xml(
+            files.logo.as_ref().map(|logo| logo.name.as_str()),
+            &screenshots
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>(),
+        )?,
     ));
-    if let Some(archive_path) = logo_file {
-        let root = project_root.expect("validated app.json logo has a project root");
-        let (_, content) = read_project_resource(root, &manifest.app.logo, "app.json logo")?;
-        // alc stores the app icon under `logo/<file-name>` rather than under
-        // the source `res/` path and records that archive path in MediaIdListing.
-        entries.push((encode_entry_path(&archive_path), content));
+    if let Some(logo) = &files.logo {
+        entries.push(logo.entry("logo")?);
+    }
+    for screenshot in screenshots {
+        entries.push(screenshot.entry("media")?);
     }
     entries.extend(translation_files(
         manifest,
@@ -903,6 +940,9 @@ pub fn assemble_app(
             translation::file_stem(&manifest.app.name)
         );
         entries.push((format!("TextData/{}", encode_entry_path(&file)), xliff));
+    }
+    if let Some(resources) = &files.resources {
+        entries.extend(super::resources::resource_entries(resources)?);
     }
     let mut seen = std::collections::HashSet::new();
     if let Some((duplicate, _)) = entries.iter().find(|(path, _)| !seen.insert(path)) {

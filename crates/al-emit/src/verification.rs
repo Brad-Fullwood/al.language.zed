@@ -2017,7 +2017,10 @@ pub(crate) fn verify_artifact(
     let actual_sources: HashSet<&str> = contents
         .entries
         .iter()
-        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".al"))
+        // A resource folder can hold AL files too.
+        .filter(|entry| {
+            entry.name.starts_with("src/") && entry.name.to_ascii_lowercase().ends_with(".al")
+        })
         .map(|entry| entry.name.as_str())
         .collect();
     let expected_sources: HashSet<&str> = expected_sources

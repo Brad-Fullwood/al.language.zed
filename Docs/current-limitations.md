@@ -134,7 +134,11 @@ live in [ROADMAP.md](../ROADMAP.md).
   - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.
   - Captions in an unknown `...ML` language code are left out.
   - The features `GenerateCaptions`, `AllTranslationItems`, `LcgTranslationFile` and
-    `TranslationsWithNamespaces` change the translation files of `alc` and not the native ones.
+    `TranslationsWithNamespaces` change the translation files of `alc` and not the native ones. The
+    build names the feature in the warning `ALN0109`.
+  - Some resource folders `alc` accepts are refused with `ALN0108`: a link to a folder, a path that
+    leaves the project, and names `alc` writes wrongly. The list is in
+    `Docs/features/native-app-emitter.md`.
   - A native build writes `Translations/<app>.g.xlf` in the package only. `alc` also writes it to
     the project folder, as `xlf generate` does.
   - Captions of report layouts are left out, as `alc` does.

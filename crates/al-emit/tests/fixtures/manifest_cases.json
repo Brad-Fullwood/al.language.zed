@@ -65,5 +65,18 @@
   {"name": "both Application Insights fields", "set": {"applicationInsightsKey": "20000000-1111-2222-3333-123456789abc", "applicationInsightsConnectionString": "InstrumentationKey=20000000-1111-2222-3333-123456789abc"}, "code": "AL1074", "path": "applicationInsightsKey", "alc": "AL1074"},
   {"name": "both exposure fields", "set": {"showMyCode": true, "resourceExposurePolicy": {}}, "code": "AL1075", "path": "showMyCode", "alc": "AL1075"},
   {"name": "exposure policy on an old runtime", "set": {"runtime": "7.0", "resourceExposurePolicy": {"allowDebugging": true}}, "code": "AL0666", "path": "resourceExposurePolicy", "alc": "AL0666"},
-  {"name": "warning suppression on an old runtime", "set": {"runtime": "5.0", "suppressWarnings": ["AL0432"]}, "code": "AL0666", "path": "suppressWarnings", "alc": "AL0666"}
+  {"name": "warning suppression on an old runtime", "set": {"runtime": "5.0", "suppressWarnings": ["AL0432"]}, "code": "AL0666", "path": "suppressWarnings", "alc": "AL0666"},
+  {"name": "one ID range", "set": {"idRange": {"from": 50100, "to": 50149}}, "unset": ["idRanges"]},
+  {"name": "Application Insights key", "set": {"runtime": "7.0", "applicationInsightsKey": "20000000-1111-2222-3333-123456789abc"}},
+  {"name": "Application Insights connection string", "set": {"applicationInsightsConnectionString": "InstrumentationKey=20000000-1111-2222-3333-123456789abc;IngestionEndpoint=https://example.com/"}},
+  {"name": "help for each language", "set": {"help": "https://example.com/help", "contextSensitiveHelpUrl": "https://example.com/{0}/help/", "supportedLocales": ["en-GB", "da-DK"]}},
+  {"name": "propagated dependencies", "set": {"propagateDependencies": true}},
+  {"name": "source and build", "set": {"source": {"repositoryUrl": "https://example.com/repo", "commit": "abc123"}, "build": {"by": "pipeline", "url": "https://example.com/run/1"}}},
+  {"name": "part of source and build", "set": {"source": {"commit": "abc123"}, "build": {"url": ""}}},
+  {"name": "suppressed warnings", "set": {"suppressWarnings": ["AL0432", "al0432", " AL0433 "]}},
+  {"name": "key vaults", "set": {"keyVaultUrls": ["https://one.vault.azure.net", "https://two.vault.azure.net/"]}},
+  {"name": "alternate IDs", "set": {"target": "OnPrem", "alternateIds": ["20000000-1111-2222-3333-123456789abc", "30000000-1111-2222-3333-123456789ABC"]}},
+  {"name": "characters with a meaning in XML", "set": {"brief": "a \"b\" 'c' <d> & e", "description": "one\ttwo\nthree\r\nfour"}},
+  {"name": "exposure policy before applyToDevExtension", "set": {"runtime": "9.0", "resourceExposurePolicy": {"allowDebugging": true}}},
+  {"name": "whole exposure policy", "set": {"resourceExposurePolicy": {"allowDebugging": true, "allowDownloadingSource": true, "includeSourceInSymbolFile": true, "applyToDevExtension": true}}}
 ]

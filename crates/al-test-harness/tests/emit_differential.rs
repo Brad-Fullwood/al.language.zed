@@ -283,6 +283,17 @@ fn manifest_without_build(xml: &[u8]) -> String {
         .join("\n")
 }
 
+/// The manifest with empty values for the build time and compiler version.
+fn whole_manifest(app: &Path) -> String {
+    let mut xml = String::from_utf8(read_app_entry(app, "NavxManifest.xml")).unwrap();
+    for name in [" Timestamp=\"", " CompilerVersion=\""] {
+        let start = xml.find(name).unwrap() + name.len();
+        let end = start + xml[start..].find('"').unwrap();
+        xml.replace_range(start..end, "");
+    }
+    xml
+}
+
 /// One project compiled by alc and by `pack-native`, each from its own copy,
 /// because alc writes the generated translation file into the project.
 struct BothBuilds {
@@ -440,12 +451,12 @@ codeunit 50101 Other
     }
 }
 
-/// The cases al-emit runs without the compiler. alc has to accept each
-/// manifest the native build accepts, and refuse the others with the code in
-/// the `alc` field.
+/// The cases al-emit runs without the compiler. Both compilers write the same
+/// manifest for a case without a `code`, and alc refuses the others with the
+/// code in the `alc` field.
 #[test]
 #[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
-fn alc_refuses_the_manifests_the_native_build_refuses() {
+fn alc_and_the_native_build_agree_on_each_manifest() {
     let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../al-emit/tests/fixtures/manifest_cases.json"
     ))
@@ -465,7 +476,19 @@ fn alc_refuses_the_manifests_the_native_build_refuses() {
             "accepts" => out.is_file(),
             code => !out.is_file() && output.contains(&format!("error {code}:")),
         };
-        (!agrees).then(|| format!("{}:\n{output}", case["name"]))
+        if !agrees {
+            return Some(format!("{}:\n{output}", case["name"]));
+        }
+        if case["alc"].is_string() || case["code"].is_string() {
+            return None;
+        }
+        let native = root.path().join("native.app");
+        let output = run_native(&project, &native);
+        if !native.is_file() {
+            return Some(format!("{}:\n{output}", case["name"]));
+        }
+        let (expected, written) = (whole_manifest(&out), whole_manifest(&native));
+        (expected != written).then(|| format!("{}:\n{expected}\nnative:\n{written}", case["name"]))
     };
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let workers: Vec<_> = cases
@@ -483,6 +506,11 @@ fn alc_refuses_the_manifests_the_native_build_refuses() {
 /// The project whose package by alc al-emit's own tests compare against.
 fn package_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../al-emit/tests/fixtures/package")
+}
+
+/// The project whose package by alc holds every kind of declared file.
+fn resource_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../al-emit/tests/fixtures/resources")
 }
 
 /// The members of `DocComments.xml`, which alc lists by file in the order it
@@ -529,6 +557,86 @@ fn native_documentation_translations_and_encoding_match_alc() {
         assert_eq!(
             read_app_entry(&stored, entry),
             read_app_entry(&built.alc, entry)
+        );
+    }
+}
+
+/// The project that declares every resource, image and manifest field.
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn native_resources_and_manifest_fields_match_alc() {
+    let fixture = resource_fixture();
+    let built = build_copies(|project| {
+        copy_tree(&fixture.join("project"), project);
+        std::fs::create_dir_all(project.join(".alpackages")).unwrap();
+    });
+    let packed = |app: &Path| -> Vec<(String, Vec<u8>)> {
+        entry_names(app)
+            .into_iter()
+            .filter(|name| {
+                ["logo/", "media/", "resources/"]
+                    .iter()
+                    .any(|folder| name.starts_with(folder))
+            })
+            .map(|name| (name.clone(), read_app_entry(app, &name)))
+            .collect()
+    };
+    let list = |app: &Path| {
+        let mut list = parse_json(&read_app_entry(app, "PackagedResources.json"));
+        let items = list["PackagedResources"].as_array_mut().unwrap();
+        items.sort_by_key(|item| item["Name"].to_string());
+        list
+    };
+    // The stored package is what this compiler writes.
+    for app in [&built.native, &fixture.join("alc.app")] {
+        assert_eq!(entry_names(&built.alc), entry_names(app));
+        assert_eq!(whole_manifest(&built.alc), whole_manifest(app));
+        assert_eq!(BothBuilds::symbols(&built.alc), BothBuilds::symbols(app));
+        assert_eq!(packed(&built.alc), packed(app));
+        assert_eq!(list(&built.alc), list(app));
+    }
+    assert!(packed(&built.alc).len() > 5);
+}
+
+/// The codes the native build gives for resources are the ones of alc.
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn alc_refuses_the_resources_the_native_build_refuses() {
+    let long = format!("a/{}/{}.txt", "d".repeat(125), "f".repeat(121));
+    let many: Vec<String> = (0..257).map(|n| format!("a/{n}.txt")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let folder = serde_json::json!({ "resourceFolders": ["a"] });
+    let cases = [
+        ("AL0863", folder.clone(), vec![]),
+        (
+            "AL0862",
+            serde_json::json!({ "resourceFolders": ["a", "b"] }),
+            vec!["a/x.txt", "b/x.txt"],
+        ),
+        ("AL0859", folder.clone(), vec!["a/LICENSE"]),
+        ("AL0859", folder.clone(), vec!["a/run.JS"]),
+        ("AL0860", folder.clone(), vec![long.as_str()]),
+        ("AL0861", folder, many),
+        (
+            "AL1001",
+            serde_json::json!({ "screenshots": ["a/x.png"] }),
+            vec![],
+        ),
+        ("AL1001", serde_json::json!({ "logo": "a/x.png" }), vec![]),
+    ];
+    for (code, fields, names) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let mut files = vec![("src/A.al", "codeunit 50100 \"A\"\n{\n}\n")];
+        files.extend(names.into_iter().map(|name| (name, "1")));
+        write_files(&project, &small_manifest(fields), &files);
+        let (alc, native) = (root.path().join("alc.app"), root.path().join("native.app"));
+        let output = run_alc(&project, &alc, &project.join(".alpackages"));
+        assert!(!alc.is_file() && output.contains(code), "{code}:\n{output}");
+        let output = run_native(&project, &native);
+        assert!(
+            !native.is_file() && output.contains(code),
+            "{code}:\n{output}"
         );
     }
 }

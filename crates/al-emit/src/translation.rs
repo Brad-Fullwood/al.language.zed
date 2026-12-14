@@ -1036,7 +1036,7 @@ fn xliff_document(original: &str, target_language: &str, units: &[TransUnit]) ->
          xliff-core-1.2-transitional.xsd\">\n  <file datatype=\"xml\" \
          source-language=\"en-US\" target-language=\"{target_language}\" original=\"{}\">\n    \
          <body>\n      <group id=\"body\">\n",
-        attribute(original)
+        xml_escape_attr(original)
     );
     for unit in units {
         xml.push_str(&format!("        <trans-unit id=\"{}\"", unit.id));
@@ -1075,9 +1075,4 @@ fn push_text_element(xml: &mut String, name: &str, value: &str) {
         "          <{name}>{}</{name}>\n",
         xml_escape_text(value)
     ));
-}
-
-/// .NET's `XmlWriter` leaves an apostrophe as it is in a quoted attribute.
-fn attribute(value: &str) -> String {
-    xml_escape_attr(value).replace("&apos;", "'")
 }

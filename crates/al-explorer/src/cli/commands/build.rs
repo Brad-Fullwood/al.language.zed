@@ -385,7 +385,7 @@ type Comparison = Result<Vec<al_symbols::app_compare::PackageDifference>, String
 fn comparison_json(comparison: &Comparison) -> serde_json::Value {
     match comparison {
         Ok(differences) => serde_json::json!({
-            "compared": ["entries", "manifest", "symbols"],
+            "compared": ["entries", "manifest", "symbols", "files"],
             "equal": differences.is_empty(),
             "differences": differences
                 .iter()
@@ -407,7 +407,9 @@ const MAX_PRINTED_DIFFERENCES: usize = 20;
 fn print_comparison(comparison: &Comparison) {
     let differences = match comparison {
         Ok(differences) if differences.is_empty() => {
-            println!("The entry names, manifest and symbol file equal Microsoft's package.");
+            println!(
+                "The entry names, manifest, symbol file and packed files equal Microsoft's package."
+            );
             return;
         }
         Ok(differences) => differences,

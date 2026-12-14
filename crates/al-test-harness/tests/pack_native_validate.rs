@@ -148,7 +148,7 @@ fn validate_reports_the_package_comparison() {
     assert_eq!(
         response["microsoftPackageComparison"],
         serde_json::json!({
-            "compared": ["entries", "manifest", "symbols"],
+            "compared": ["entries", "manifest", "symbols", "files"],
             "equal": true,
             "differences": [],
         })

@@ -65,8 +65,10 @@ pub struct AppJson {
     pub source_commit: String,
     pub build_by: String,
     pub build_url: String,
-    pub resource_folders: Vec<String>,
-    pub public_resource_folders: Vec<String>,
+    /// `None` when absent. alc packs a list of resources, empty or not, as
+    /// soon as `app.json` has one of the two fields.
+    pub resource_folders: Option<Vec<String>>,
+    pub public_resource_folders: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -144,6 +146,15 @@ impl AppJson {
         };
         let app = reader.manifest(root);
         (app, reader.problems)
+    }
+
+    /// Whether the app is compiled for runtime `major.minor` or a later one.
+    pub fn runtime_is_at_least(&self, major: u32, minor: u32) -> bool {
+        let mut parts = self.runtime.split('.').map(str::parse::<u32>);
+        match (parts.next(), parts.next()) {
+            (Some(Ok(own_major)), Some(Ok(own_minor))) => (own_major, own_minor) >= (major, minor),
+            _ => false,
+        }
     }
 
     /// Read `app.json` in `project_root`. `Err` says why no values can be
@@ -464,6 +475,10 @@ impl Reader {
             .collect()
     }
 
+    fn declared_texts(&mut self, object: &Map<String, Value>, name: &str) -> Option<Vec<String>> {
+        object.contains_key(name).then(|| self.texts(object, name))
+    }
+
     /// An optional object field, with its names checked.
     fn object<'a>(
         &mut self,
@@ -506,8 +521,8 @@ impl Reader {
             features: self.features(root),
             preprocessor_symbols: self.texts(root, "preprocessorSymbols"),
             suppress_warnings: self.texts(root, "suppressWarnings"),
-            resource_folders: self.texts(root, "resourceFolders"),
-            public_resource_folders: self.texts(root, "publicResourceFolders"),
+            resource_folders: self.declared_texts(root, "resourceFolders"),
+            public_resource_folders: self.declared_texts(root, "publicResourceFolders"),
             ..AppJson::default()
         };
         self.identity(&mut app);

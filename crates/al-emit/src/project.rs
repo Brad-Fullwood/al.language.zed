@@ -584,6 +584,12 @@ pub fn build_verified_app_from_project_with_packages(
     let verification_started = std::time::Instant::now();
     diagnostics.extend(verify_project_objects(&app, &objects, external.as_ref()));
     super::verification::verify_layout_files(project_dir, &objects, &mut diagnostics);
+    diagnostics.extend(manifest_diagnostics(
+        super::resources::declared_files(&app, project_dir).1,
+    ));
+    diagnostics.extend(manifest_diagnostics(super::manifest::unsupported_features(
+        &app,
+    )));
     timings.semantic_verification_ns = timings
         .semantic_verification_ns
         .saturating_add(elapsed_ns(verification_started));
@@ -608,12 +614,15 @@ pub fn build_verified_app_from_project_with_packages(
         version: app.version.clone(),
     };
     let manifest = AppManifest::new(app, compiler_version, build_timestamp);
-    let symbol_reference = build_symbol_reference_with_internals(
+    let mut symbol_reference = build_symbol_reference_with_internals(
         &objects,
         &meta,
         external.as_ref(),
         &manifest.app.internals_visible_to,
     );
+    if !manifest.app.alternate_ids.is_empty() {
+        symbol_reference["AlternateIds"] = serde_json::json!(manifest.app.alternate_ids);
+    }
     let symbol_json = serde_json::to_vec(&symbol_reference)
         .map_err(|e| EmitError::Project(format!("serializing SymbolReference.json: {e}")))?;
 

@@ -1,4 +1,4 @@
-//! `NavxManifest.xml` generator — derives the package manifest from `app.json`.
+//! `NavxManifest.xml` generator: derives the package manifest from `app.json`.
 //!
 //! Structure + attribute casing match alc 17.x output (verified by inspecting a
 //! compiled `.app`). Note alc's own casing quirk, reproduced here: `ShowMyCode`
@@ -7,7 +7,7 @@
 
 pub use al_types::app_json::{Dependency, InternalsVisibleTo, ResourceExposurePolicy};
 
-use al_types::app_json::AppJson;
+use al_types::app_json::{AppJson, Problem, ProblemKind};
 
 const NAVX_NS: &str = "http://schemas.microsoft.com/navx/2015/manifest";
 
@@ -86,10 +86,8 @@ impl AppManifest {
         let app = &self.app;
         let mut x = String::new();
         x.push_str(&format!("<Package xmlns=\"{NAVX_NS}\">\n"));
-        // alc OMITS the Platform / Application attributes entirely when they are
-        // unset in app.json (unlike Brief/Description/etc., which alc emits as
-        // empty strings). Match that exactly so the manifest is byte-identical to
-        // alc's: emit each attribute only when non-empty.
+        // alc leaves these attributes out when app.json does not set them. It
+        // writes the others, such as Brief, with an empty value.
         let opt_attr = |name: &str, val: &str| {
             if val.is_empty() {
                 String::new()
@@ -100,8 +98,8 @@ impl AppManifest {
         x.push_str(&format!(
             "  <App Id=\"{}\" Name=\"{}\" Publisher=\"{}\" Brief=\"{}\" Description=\"{}\" \
              Version=\"{}\" CompatibilityId=\"0.0.0.0\" PrivacyStatement=\"{}\" EULA=\"{}\" \
-             Help=\"{}\" HelpBaseUrl=\"{}\" Url=\"{}\" Logo=\"{}\"{}{} \
-             Runtime=\"{}\" Target=\"{}\" ShowMyCode=\"{}\" />\n",
+             Help=\"{}\" HelpBaseUrl=\"{}\"{} Url=\"{}\" Logo=\"{}\"{}{}{} \
+             Runtime=\"{}\" Target=\"{}\" ShowMyCode=\"{}\"{}{}{} />\n",
             e(&app.id),
             e(&app.name),
             e(&app.publisher),
@@ -112,13 +110,25 @@ impl AppManifest {
             e(&app.eula),
             e(&app.help),
             e(&app.help_base_url),
+            opt_attr("ContextSensitiveHelpUrl", &app.context_sensitive_help_url),
             e(&app.url),
             e(&app.logo),
             opt_attr("Platform", &app.platform),
             opt_attr("Application", &app.application),
+            opt_attr("Test", &app.test),
             e(&app.runtime),
             app.target.name(),
             if app.show_my_code { "True" } else { "False" },
+            if app.propagate_dependencies {
+                " PropagateDependencies=\"True\""
+            } else {
+                ""
+            },
+            opt_attr("ApplicationInsightsKey", &app.application_insights_key),
+            opt_attr(
+                "ApplicationInsightsConnectionString",
+                &app.application_insights_connection_string
+            ),
         ));
 
         // alc writes an app without ranges as the range of every ID.
@@ -165,7 +175,20 @@ impl AppManifest {
             }
             x.push_str("  </InternalsVisibleTo>\n");
         }
-        x.push_str("  <ScreenShots />\n  <SupportedLocales />\n");
+        named_list(
+            &mut x,
+            "ScreenShots",
+            "ScreenShot",
+            "Path",
+            &app.screenshots,
+        );
+        named_list(
+            &mut x,
+            "SupportedLocales",
+            "SupportedLocale",
+            "Local",
+            &app.supported_locales,
+        );
         if self.features.is_empty() {
             x.push_str("  <Features />\n");
         } else {
@@ -182,32 +205,89 @@ impl AppManifest {
             "Name",
             &app.preprocessor_symbols,
         );
-        x.push_str("  <SuppressWarnings />\n");
+        named_list(
+            &mut x,
+            "SuppressWarnings",
+            "SuppressWarning",
+            "Name",
+            &app.suppress_warnings,
+        );
 
         let rep = &app.resource_exposure_policy;
         if rep.declared {
             x.push_str(&format!(
                 "  <ResourceExposurePolicy AllowDebugging=\"{}\" AllowDownloadingSource=\"{}\" \
-                 IncludeSourceInSymbolFile=\"{}\" ApplyToDevExtension=\"{}\" />\n",
+                 IncludeSourceInSymbolFile=\"{}\"{} />\n",
                 rep.allow_debugging,
                 rep.allow_downloading_source,
                 rep.include_source_in_symbol_file,
-                rep.apply_to_dev_extension,
+                if app.runtime_is_at_least(10, 0) {
+                    format!(" ApplyToDevExtension=\"{}\"", rep.apply_to_dev_extension)
+                } else {
+                    String::new()
+                },
             ));
         } else {
             x.push_str("  <ResourceExposurePolicy />\n");
         }
 
-        x.push_str("  <KeyVaultUrls />\n  <Source />\n");
+        named_list(
+            &mut x,
+            "KeyVaultUrls",
+            "KeyVaultUrl",
+            "Name",
+            &app.key_vault_urls,
+        );
         x.push_str(&format!(
-            "  <Build Timestamp=\"{}\" CompilerVersion=\"{}\" />\n",
+            "  <Source{}{} />\n",
+            opt_attr("RepositoryUrl", &app.source_repository_url),
+            opt_attr("Commit", &app.source_commit),
+        ));
+        x.push_str(&format!(
+            "  <Build{}{} Timestamp=\"{}\" CompilerVersion=\"{}\" />\n",
+            opt_attr("By", &app.build_by),
+            opt_attr("Url", &app.build_url),
             e(&self.build_timestamp),
             e(&self.compiler_version),
         ));
-        x.push_str("  <AlternateIds />\n");
+        named_list(
+            &mut x,
+            "AlternateIds",
+            "AlternateId",
+            "Name",
+            &app.alternate_ids,
+        );
         x.push_str("</Package>");
         x
     }
+}
+
+/// The features of `app` that change alc's translation files and not the ones
+/// this crate writes, each with a warning.
+pub(crate) fn unsupported_features(app: &AppJson) -> Vec<Problem> {
+    let named = |known: &str| {
+        app.features
+            .iter()
+            .find(|name| name.trim().eq_ignore_ascii_case(known))
+    };
+    // These two add entries to the generated translation file.
+    let with_file = match named("TranslationFile") {
+        Some(_) => ["GenerateCaptions", "AllTranslationItems"].as_slice(),
+        None => &[],
+    };
+    ["LcgTranslationFile", "TranslationsWithNamespaces"]
+        .iter()
+        .chain(with_file)
+        .filter_map(|known| named(known))
+        .map(|name| Problem {
+            path: "features".to_string(),
+            kind: ProblemKind::Warning,
+            code: "ALN0109",
+            message: format!(
+                "The native build does not apply the feature '{name}'. The translation files in the package differ from the ones alc writes."
+            ),
+        })
+        .collect()
 }
 
 /// `<list><item attribute="value" /></list>`, or `<list />` when empty, the
@@ -227,6 +307,8 @@ fn named_list(out: &mut String, list: &str, item: &str, attribute: &str, values:
     out.push_str(&format!("  </{list}>\n"));
 }
 
+/// `s` as .NET's `XmlWriter` writes it in a quoted attribute. It leaves an
+/// apostrophe as it is.
 pub(super) fn xml_escape_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -235,7 +317,9 @@ pub(super) fn xml_escape_attr(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
             _ => out.push(c),
         }
     }
@@ -315,6 +399,18 @@ mod tests {
              <Feature>NOPROMOTEDACTIONPROPERTIES</Feature>\n  </Features>\n"
         ));
         assert!(sample().to_navx_xml().contains("  <Features />\n"));
+    }
+
+    /// alc needs the package of the test application for this field, so the
+    /// cases that compare with alc do not have it.
+    #[test]
+    fn the_test_application_follows_the_application() {
+        let mut manifest = sample();
+        manifest.app.application = "14.0.0.0".to_string();
+        manifest.app.test = "14.1.0.0".to_string();
+        assert!(manifest
+            .to_navx_xml()
+            .contains(" Application=\"14.0.0.0\" Test=\"14.1.0.0\" Runtime="));
     }
 
     #[test]

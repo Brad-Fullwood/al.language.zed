@@ -1022,6 +1022,39 @@ fn a_daemon_native_build_follows_an_edit_of_the_preprocessor_symbols() {
     assert_eq!(exported, [["Ordinary"], ["Other"]]);
 }
 
+#[test]
+fn a_daemon_native_build_packs_the_current_resources() {
+    let project = tempfile::tempdir().unwrap();
+    for folder in [".zed", "src", "assets"] {
+        std::fs::create_dir(project.path().join(folder)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(project.path().join(name), text).unwrap();
+    write(".zed/settings.json", r#"{"al.useOfficialCompiler":false}"#);
+    write("src/A.al", "codeunit 50100 A { }\n");
+    write(
+        "app.json",
+        r#"{"id":"10000000-1111-2222-3333-123456789abc","name":"Files","publisher":"Pub","version":"1.0.0.0","runtime":"15.0","idRanges":[{"from":50100,"to":50199}],"resourceFolders":["assets"]}"#,
+    );
+    let mut packed = Vec::new();
+    for text in ["first", "second"] {
+        write("assets/Greeting.txt", text);
+        let output = run_al_in(project.path(), &["compile"]);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let app = std::fs::read(project.path().join("Pub_Files_1.0.0.0.app")).unwrap();
+        // The ZIP archive follows the 40 bytes of the NAVX header.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
+        let mut entry = archive.by_name("resources/Greeting.txt").unwrap();
+        packed.push(std::io::read_to_string(&mut entry).unwrap());
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert_eq!(packed, ["first", "second"]);
+}
+
 /// A project with the symbol `FEATURE`, one file that sorts, one that sorts
 /// only with that symbol and one that cannot be sorted.
 fn unsorted_project() -> tempfile::TempDir {

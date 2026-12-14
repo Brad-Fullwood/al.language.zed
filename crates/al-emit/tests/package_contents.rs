@@ -253,7 +253,20 @@ fn invalid_code_is_reported_only_in_the_active_branch() {
 /// temporary records, profiles, request pages and entry names that need
 /// encoding. `fixtures/package/alc.app` is what alc 18.0.43.1464 writes for it.
 fn fixture() -> (Package, Package) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package");
+    stored_fixture("package")
+}
+
+/// `fixtures/resources/project` declares every field of `app.json` that the
+/// package records as it is, with a logo, screenshots and resource folders.
+fn resource_fixture() -> (Package, Package) {
+    stored_fixture("resources")
+}
+
+/// The native package of a fixture project, and the one alc wrote for it.
+fn stored_fixture(name: &str) -> (Package, Package) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     let built = build_verified_app_from_project(
         &root.join("project"),
         "18.0.43.1464",
@@ -449,4 +462,264 @@ fn manifest_values_are_normalized_as_alc_normalizes_them() {
     ] {
         assert!(manifest.contains(expected), "{expected} in {manifest}");
     }
+}
+
+#[test]
+fn declared_manifest_fields_and_resources_equal_alcs() {
+    let (native, alc) = resource_fixture();
+    let differences = al_symbols::app_compare::compare_apps(&native.0, &alc.0).unwrap();
+    assert!(differences.is_empty(), "{differences:#?}");
+    for entry in [
+        "logo/logo.png",
+        "media/First%20shot.png",
+        "media/second.png",
+        "resources/Greeting.txt",
+        "resources/sub%20folder/D%C3%A5ta%20(1)%2050%25.json",
+        "resources/D%C3%A5ta%20(1)%2050%25.json",
+        "resources/Public.xml",
+    ] {
+        assert_eq!(native.bytes(entry), alc.bytes(entry), "{entry}");
+    }
+    let manifest = |package: &Package| {
+        let text = package.text("NavxManifest.xml");
+        let (before, rest) = text.split_once(" Timestamp=\"").unwrap();
+        let (_, after) = rest.split_once('"').unwrap();
+        format!("{before}{after}")
+    };
+    assert_eq!(manifest(&native), manifest(&alc));
+    let listing = |package: &Package| {
+        // Each build makes up the IDs of its images.
+        let text = package.text("MediaIdListing.xml");
+        let parts = text.split('"').map(|part| match part.len() {
+            36 if part.split('-').count() == 5 => "guid",
+            _ => part,
+        });
+        parts.collect::<Vec<_>>().join("\"")
+    };
+    assert_eq!(listing(&native), listing(&alc));
+    assert_eq!(listing(&native).matches("\"guid\"").count(), 4);
+}
+
+#[test]
+fn the_resource_list_names_every_file_of_the_declared_folders() {
+    let files = [
+        ("src/A.al", OK_CODEUNIT),
+        ("b/z.txt", "z"),
+        ("b/a.txt", "a"),
+    ];
+    let list = |fields: Value| {
+        let project = Project::new(fields, &files);
+        project.write("a/.keep.txt", b"k");
+        std::fs::create_dir(project.path().join("empty")).unwrap();
+        let package = project.build();
+        package
+            .names()
+            .contains(&"PackagedResources.json".to_string())
+            .then(|| package.text("PackagedResources.json"))
+    };
+    assert_eq!(list(json!({})), None);
+    let empty = "{\n  \"PackagedResources\": [],\n  \"ResourceNameToHashLookup\": {}\n}";
+    for folders in [json!([]), json!([""]), json!(["empty"])] {
+        let text = list(json!({ "resourceFolders": folders })).unwrap();
+        assert_eq!(text, empty);
+    }
+    let text = list(json!({
+        "runtime": "18.0", "publicResourceFolders": ["a"], "resourceFolders": ["./b"]
+    }));
+    let listed: Value = serde_json::from_str(&text.unwrap()).unwrap();
+    assert_eq!(
+        listed,
+        json!({
+            "PackagedResources": [
+                { "Name": "a.txt", "ContentHash": null, "IsPublic": false },
+                { "Name": "z.txt", "ContentHash": null, "IsPublic": false },
+                { "Name": ".keep.txt", "ContentHash": null, "IsPublic": true }
+            ],
+            "ResourceNameToHashLookup": { "a.txt": null, "z.txt": null, ".keep.txt": null }
+        })
+    );
+}
+
+#[test]
+fn an_al_file_in_a_resource_folder_is_a_source_and_a_resource() {
+    let project = Project::new(
+        json!({ "resourceFolders": ["assets"] }),
+        &[("assets/A.Codeunit.al", OK_CODEUNIT)],
+    );
+    let names = project.build().names();
+    for name in ["src/assets/A.Codeunit.al", "resources/A.Codeunit.al"] {
+        assert!(names.iter().any(|entry| entry == name), "{name}: {names:?}");
+    }
+}
+
+/// The code alc reports, or `ALN0108` where alc packs something else than the
+/// file or stops with an exception.
+#[test]
+fn a_resource_that_can_not_be_packed_stops_the_build() {
+    let folders = |names: &[&str]| json!({ "resourceFolders": names });
+    let long = format!("a/{}/{}.txt", "d".repeat(125), "f".repeat(121));
+    let cases: Vec<(&str, Value, Vec<&str>, &str)> = vec![
+        ("AL0863", folders(&["nope"]), vec![], "'nope'"),
+        (
+            "AL0863",
+            folders(&["a/x.txt"]),
+            vec!["a/x.txt"],
+            "'a/x.txt'",
+        ),
+        (
+            "AL0862",
+            folders(&["a", "b"]),
+            vec!["a/x.txt", "b/x.txt"],
+            "x.txt",
+        ),
+        ("AL0859", folders(&["a"]), vec!["a/LICENSE"], "/a/LICENSE"),
+        ("AL0859", folders(&["a"]), vec!["a/run.JS"], "/a/run.JS"),
+        ("AL0860", folders(&["a"]), vec![&long], "250"),
+        ("ALN0108", folders(&["a/"]), vec!["a/x.txt"], "a/"),
+        ("ALN0108", folders(&["../a"]), vec![], "../a"),
+        ("ALN0108", folders(&["/usr"]), vec![], "/usr"),
+        ("ALN0108", folders(&["a"]), vec!["a/x#1.txt"], "a/x#1.txt"),
+        (
+            "ALN0108",
+            folders(&["a"]),
+            vec!["a/x.txt", "a/X.txt"],
+            "X.txt",
+        ),
+        (
+            "AL1001",
+            json!({ "screenshots": ["a/x.png"] }),
+            vec![],
+            "'a/x.png'",
+        ),
+        (
+            "AL1001",
+            json!({ "screenshots": ["a"] }),
+            vec!["a/x.png"],
+            "'a'",
+        ),
+        ("AL1001", json!({ "logo": "a/x.png" }), vec![], "'a/x.png'"),
+        ("AL1001", json!({ "logo": " " }), vec![], "' '"),
+        ("ALN0108", json!({ "logo": "../x.png" }), vec![], "../x.png"),
+        (
+            "ALN0108",
+            json!({ "logo": "a/x#.png" }),
+            vec!["a/x#.png"],
+            "a/x#.png",
+        ),
+        (
+            "ALN0108",
+            json!({ "screenshots": ["a/x#.png"] }),
+            vec!["a/x#.png"],
+            "a/x#.png",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (code, fields, files, named) in cases {
+        let project = Project::new(fields.clone(), &[("src/A.al", OK_CODEUNIT)]);
+        for file in files {
+            project.write(file, b"1");
+        }
+        let built = project.verify();
+        let refused = built
+            .diagnostics
+            .iter()
+            .any(|d| d.code == code && d.file == "app.json" && d.message.contains(named));
+        if built.app.is_some() || !refused {
+            wrong.push(format!("{code} {fields}: {:?}", built.diagnostics));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn resource_folders_have_alcs_limits() {
+    const MB: u64 = 1024 * 1024;
+    let check = |publisher: &str, files: &[(String, u64)]| -> Vec<&'static str> {
+        let fields = json!({ "publisher": publisher, "resourceFolders": ["assets"] });
+        let project = Project::new(fields, &[("src/A.al", "not AL")]);
+        std::fs::create_dir(project.path().join("assets")).unwrap();
+        for (name, size) in files {
+            let file = std::fs::File::create(project.path().join("assets").join(name)).unwrap();
+            file.set_len(*size).unwrap();
+        }
+        let mut codes: Vec<_> = project
+            .verify()
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect();
+        // The source does not parse, so that no case writes its files.
+        codes.retain(|code| code.starts_with("AL0"));
+        codes
+    };
+    let numbered = |count: usize, size: u64| -> Vec<(String, u64)> {
+        (0..count).map(|at| (format!("{at}.bin"), size)).collect()
+    };
+    assert_eq!(check("P", &numbered(1, 0)), ["AL0866"]);
+    assert_eq!(check("P", &numbered(1, 16 * MB)), [""; 0]);
+    assert_eq!(check("P", &numbered(1, 16 * MB + 1)), ["AL0857"]);
+    assert_eq!(check("P", &numbered(8, 16 * MB)), [""; 0]);
+    assert_eq!(check("P", &numbered(9, 15 * MB)), ["AL0858"]);
+    assert_eq!(check("P", &numbered(256, 1)), [""; 0]);
+    assert_eq!(check("P", &numbered(257, 1)), ["AL0861"]);
+    assert_eq!(check("microsoft", &numbered(257, 1)), [""; 0]);
+    assert_eq!(check("Microsoft", &numbered(9, 17 * MB)), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_stay_inside_the_project() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("o.txt"), "secret").unwrap();
+    let project = |fields: Value| {
+        let project = Project::new(fields, &[("src/A.al", OK_CODEUNIT), ("b/in.txt", "in")]);
+        std::fs::create_dir(project.path().join("a")).unwrap();
+        project
+    };
+    let refused = |project: &Project| {
+        let built = project.verify();
+        assert!(built.app.is_none());
+        built.diagnostics.iter().any(|d| d.code == "ALN0108")
+    };
+
+    let inside = project(json!({ "resourceFolders": ["a"] }));
+    symlink("../b/in.txt", inside.path().join("a/l.txt")).unwrap();
+    assert_eq!(inside.build().text("resources/l.txt"), "in");
+
+    let file = project(json!({ "resourceFolders": ["a"] }));
+    symlink(outside.path().join("o.txt"), file.path().join("a/l.txt")).unwrap();
+    assert!(refused(&file));
+
+    let cycle = project(json!({ "resourceFolders": ["a"] }));
+    symlink(".", cycle.path().join("a/loop")).unwrap();
+    assert!(refused(&cycle));
+
+    for field in [
+        json!({ "resourceFolders": ["out"] }),
+        json!({ "screenshots": ["out/o.txt"] }),
+        json!({ "logo": "out/o.txt" }),
+    ] {
+        let linked = project(field);
+        symlink(outside.path(), linked.path().join("out")).unwrap();
+        assert!(refused(&linked));
+    }
+}
+
+#[test]
+fn a_feature_the_translation_file_does_not_follow_is_named() {
+    let project = Project::new(
+        json!({ "features": ["TranslationFile", "generatecaptions", "NoImplicitWith"] }),
+        &[("src/A.al", OK_CODEUNIT)],
+    );
+    let built = project.verify();
+    assert!(built.app.is_some());
+    let warnings: Vec<_> = built
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "ALN0109")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].message.contains("'generatecaptions'"));
+    assert_eq!(warnings[0].severity, al_emit::VerificationSeverity::Warning);
 }

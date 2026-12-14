@@ -1,8 +1,9 @@
 //! Differences between two `.app` packages built from one project.
 //!
-//! Compares the entry names, `NavxManifest.xml` and `SymbolReference.json`.
+//! Compares the entry names, `NavxManifest.xml`, `SymbolReference.json` and the
+//! project files packed as they are: images, report layouts and resources.
 //! Values a compiler makes up for each run are left out: the build time and
-//! compiler version, and the order in which source files were found.
+//! compiler version, and the order in which source and resource files were found.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -20,6 +21,7 @@ pub enum PackagePart {
     Entries,
     Manifest,
     Symbols,
+    Files,
 }
 
 /// One value that the two packages do not share. `None` is a value that the
@@ -38,8 +40,11 @@ pub struct PackageDifference {
 /// Manifest attributes that differ between two runs of one compiler.
 const RUN_ATTRIBUTES: [&str; 2] = ["Build/@Timestamp", "Build/@CompilerVersion"];
 
+/// The folders of a package whose entries are files of the project.
+const PROJECT_FILES: [&str; 4] = ["logo/", "media/", "layout/", "resources/"];
+
 /// The differences between the packages, in the order entries, manifest,
-/// symbols. An empty list means that the compared parts are equal.
+/// symbols, files. An empty list means that the compared parts are equal.
 pub fn compare_apps(left: &[u8], right: &[u8]) -> Result<Vec<PackageDifference>, AppReaderError> {
     let mut differences = Vec::new();
     let (names, other_names) = (entry_names(left)?, entry_names(right)?);
@@ -83,7 +88,50 @@ pub fn compare_apps(left: &[u8], right: &[u8]) -> Result<Vec<PackageDifference>,
         Some(&symbols(right)?),
         &mut differences,
     );
+
+    for name in names.intersection(&other_names) {
+        let values = |app| -> Result<Option<String>, AppReaderError> {
+            Ok(if PROJECT_FILES.iter().any(|part| name.starts_with(part)) {
+                Some(content_label(&read_app_entry(app, name)?))
+            } else if name == "PackagedResources.json" {
+                Some(packaged_resources(&read_app_entry(app, name)?)?)
+            } else {
+                None
+            })
+        };
+        push(
+            &mut differences,
+            PackagePart::Files,
+            name,
+            values(left)?,
+            values(right)?,
+        );
+    }
     Ok(differences)
+}
+
+/// Size and hash of a file, short enough to show.
+fn content_label(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let hash: String = sha2::Sha256::digest(bytes)
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{} bytes, SHA-256 {hash}", bytes.len())
+}
+
+/// The listed resources, sorted by name.
+fn packaged_resources(bytes: &[u8]) -> Result<String, AppReaderError> {
+    let list: Value = serde_json::from_slice(bytes)?;
+    let mut items: Vec<String> = list["PackagedResources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect();
+    items.sort();
+    Ok(items.join(", "))
 }
 
 fn push(
@@ -312,6 +360,11 @@ mod tests {
 </Package>"#;
 
     fn app(manifest: &str, symbols: &Value, entries: &[&str]) -> Vec<u8> {
+        let entries: Vec<_> = entries.iter().map(|name| (*name, "")).collect();
+        app_with(manifest, symbols, &entries)
+    }
+
+    fn app_with(manifest: &str, symbols: &Value, entries: &[(&str, &str)]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         let symbols = format!("\u{feff}{symbols}");
@@ -319,7 +372,7 @@ mod tests {
             ("NavxManifest.xml", manifest),
             ("SymbolReference.json", symbols.as_str()),
         ];
-        for (name, text) in fixed.into_iter().chain(entries.iter().map(|e| (*e, ""))) {
+        for (name, text) in fixed.into_iter().chain(entries.iter().copied()) {
             zip.start_file(name, options).unwrap();
             zip.write_all(text.as_bytes()).unwrap();
         }
@@ -363,6 +416,27 @@ mod tests {
             described(&app(MANIFEST, &left, &[]), &app(&later, &right, &[])),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn packed_files_are_compared_by_content() {
+        let list = |names: [&str; 2], public: bool| {
+            let items = names.map(|name| serde_json::json!({ "Name": name, "IsPublic": public }));
+            serde_json::json!({ "PackagedResources": items }).to_string()
+        };
+        let package = |text: &str, list: &str| {
+            let entries = [("resources/a.txt", text), ("PackagedResources.json", list)];
+            app_with(MANIFEST, &Value::Null, &entries)
+        };
+        let first = package("one", &list(["a.txt", "b.txt"], true));
+        let reordered = package("one", &list(["b.txt", "a.txt"], true));
+        assert_eq!(described(&first, &reordered), Vec::<String>::new());
+
+        let changed = described(&first, &package("two!", &list(["a.txt", "b.txt"], false)));
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert!(changed[0].starts_with("Files PackagedResources.json: "));
+        assert!(changed[1].starts_with("Files resources/a.txt: 3 bytes, SHA-256 "));
+        assert!(changed[1].contains(" | 4 bytes, SHA-256 "));
     }
 
     #[test]
