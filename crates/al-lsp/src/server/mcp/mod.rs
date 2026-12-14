@@ -18,12 +18,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use al_protocol::jsonrpc::Request;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::Notify;
 
 use al_workspace::Workspace;
 
 use outcome::{Operation, Outcome};
+use transport::{FrameSender, SessionLimits};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const LEGACY_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -1545,7 +1546,8 @@ async fn agent_diagnostics(
 /// pages with `offset`; the response says `total` and `truncated` either way.
 pub(crate) const MCP_DEFAULT_LIMIT: u64 = 50;
 
-/// Tool calls that run at once. Later calls wait for a permit. The daemon
+/// Tool calls that run at once. Later calls wait for a permit, up to
+/// `SessionLimits::calls`. The daemon
 /// allows the same number per connection (`MAX_IN_FLIGHT_PER_CONNECTION`).
 const MAX_MCP_CALLS_IN_FLIGHT: usize = 8;
 
@@ -1942,18 +1944,48 @@ fn cancellation_key(id: &serde_json::Value) -> String {
     id.to_string()
 }
 
+/// A `tools/call` that runs or waits for a slot.
+struct InFlightCall {
+    task: tokio::task::JoinHandle<()>,
+    request_bytes: usize,
+}
+
+/// Why a call of `request_bytes` is refused, when the calls already admitted
+/// reach a limit of the session.
+fn over_the_limit(
+    in_flight: &HashMap<String, InFlightCall>,
+    request_bytes: usize,
+    limits: &SessionLimits,
+) -> Option<String> {
+    if in_flight.is_empty() {
+        return None;
+    }
+    let held: usize = in_flight.values().map(|call| call.request_bytes).sum();
+    let reached = if in_flight.len() >= limits.calls {
+        format!("{} tool calls", limits.calls)
+    } else if held.saturating_add(request_bytes) > limits.request_bytes {
+        format!("{} bytes of tool calls", limits.request_bytes)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the server is busy and did not run this call: it holds at most {reached} that run or \
+         wait. Send it again after another call has answered."
+    ))
+}
+
 /// Refusal for a `tools/call` whose id matches a call still running. The
 /// running call keeps its handle, so cancelling it still works. Replacing the
 /// handle would drop the old one without aborting it, and both calls would
 /// answer with the same id.
 fn duplicate_call_error(
-    in_flight: &HashMap<String, tokio::task::JoinHandle<()>>,
+    in_flight: &HashMap<String, InFlightCall>,
     key: &str,
     id: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let running = in_flight
         .get(key)
-        .is_some_and(|handle| !handle.is_finished());
+        .is_some_and(|call| !call.task.is_finished());
     running.then(|| {
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -1972,17 +2004,6 @@ fn is_long_running_call(msg: &serde_json::Value) -> bool {
     msg.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && msg.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
         && msg.get("id").is_some()
-}
-
-async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin + Send>(
-    out: &Arc<tokio::sync::Mutex<W>>,
-    frame: &serde_json::Value,
-) -> std::io::Result<()> {
-    // One frame per guard, so concurrent responses never interleave bytes.
-    let mut guard = out.lock().await;
-    guard.write_all(frame.to_string().as_bytes()).await?;
-    guard.write_all(b"\n").await?;
-    guard.flush().await
 }
 
 type IndexBuild = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
@@ -2192,14 +2213,15 @@ pub async fn run_mcp(
         tokio::io::stdout(),
         call_permits,
         index,
+        SessionLimits::default(),
     )
     .await?;
     Ok(())
 }
 
-/// The `tools/call` answer for a call that cannot run because the project
-/// index is missing.
-fn index_error_result(call: &serde_json::Value, message: &str) -> serde_json::Value {
+/// The `tools/call` answer for a call that was not run, because the project
+/// index is missing or too many calls wait.
+fn call_not_run_result(call: &serde_json::Value, message: &str) -> serde_json::Value {
     let tool_name = call
         .pointer("/params/name")
         .and_then(serde_json::Value::as_str)
@@ -2229,25 +2251,103 @@ fn index_error_result(call: &serde_json::Value, message: &str) -> serde_json::Va
 }
 
 /// Serve newline-delimited JSON-RPC from `reader` and write responses to
-/// `writer`. Returns at EOF on `reader`. Calls already spawned are detached,
-/// not awaited.
+/// `writer`.
+///
+/// EOF on `reader` ends the session: calls that run get `limits.grace` to
+/// answer, calls that still wait for a slot do not start, and the result is
+/// `Ok`. A failed write ends it at once with that error, because no later
+/// answer can reach the client.
 async fn serve_mcp<R, W>(
     workspace: Arc<Workspace>,
     shutdown: Arc<Notify>,
-    mut reader: R,
+    reader: R,
     writer: W,
     call_permits: Arc<tokio::sync::Semaphore>,
     index: Arc<McpIndex>,
+    limits: SessionLimits,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // The writer is shared with the concurrently dispatched `tools/call` tasks,
-    // so every frame is written under one lock. MCP frames must not interleave.
-    let stdout = Arc::new(tokio::sync::Mutex::new(writer));
+    let slots = call_permits.available_permits();
+    let mut output = transport::start_writer(writer, &limits, Arc::clone(&call_permits));
+    let mut in_flight = HashMap::new();
+    let mut writer_stopped = false;
+    let ended = tokio::select! {
+        biased;
+        stopped = &mut output.writer => {
+            writer_stopped = true;
+            Err(writer_result(stopped).err().unwrap_or_else(transport::output_closed))
+        }
+        ended = read_requests(
+            workspace,
+            shutdown,
+            reader,
+            (&output.answers, &output.replies),
+            &call_permits,
+            index,
+            &limits,
+            &mut in_flight,
+        ) => ended,
+    };
+
+    // A waiting call stops here. A running one holds its slot already.
+    call_permits.close();
+    let deadline = tokio::time::Instant::now() + limits.grace;
+    for mut call in in_flight.into_values() {
+        if ended.is_err()
+            || tokio::time::timeout_at(deadline, &mut call.task)
+                .await
+                .is_err()
+        {
+            call.task.abort();
+        }
+    }
+    if !writer_stopped {
+        // Without senders the writer ends once the queue is written.
+        drop((output.answers, output.replies));
+        match tokio::time::timeout_at(deadline, output.writer).await {
+            Ok(stopped) => {
+                if let Err(error) = writer_result(stopped) {
+                    tracing::debug!(%error, "mcp: the client left before its last answers");
+                }
+            }
+            Err(_) => tracing::debug!("mcp: the client did not read its last answers"),
+        }
+    }
+    if ended.is_err() {
+        // The caller exits the process on an error. Blocking work that saw its
+        // cancel flag gets the time to return first.
+        while call_permits.available_permits() < slots && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    ended
+}
+
+fn writer_result(
+    stopped: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> std::io::Result<()> {
+    stopped.unwrap_or_else(|error| Err(std::io::Error::other(error)))
+}
+
+/// Read and answer requests until EOF. Tool calls are added to `in_flight`.
+#[allow(clippy::too_many_arguments)]
+async fn read_requests<R>(
+    workspace: Arc<Workspace>,
+    shutdown: Arc<Notify>,
+    mut reader: R,
+    (answers, replies): (&FrameSender, &FrameSender),
+    call_permits: &Arc<tokio::sync::Semaphore>,
+    index: Arc<McpIndex>,
+    limits: &SessionLimits,
+    in_flight: &mut HashMap<String, InFlightCall>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
     let mut lifecycle = McpLifecycle::default();
-    let mut in_flight: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         // Bounded read: an unbounded `read_line` lets one huge client line
         // allocate without limit before it is even parsed. Same 64 MB cap the
@@ -2266,27 +2366,24 @@ where
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "mcp: malformed JSON line");
-                write_mcp_frame(
-                    &stdout,
-                    &serde_json::json!({
-                        "jsonrpc": "2.0", "id": null,
-                        "error": {"code": -32700, "message": format!("Parse error: {e}")}
-                    }),
-                )
-                .await?;
+                let frame = serde_json::json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32700, "message": format!("Parse error: {e}")}
+                });
+                replies.send(&frame, None).await?;
                 continue;
             }
         };
 
-        in_flight.retain(|_, handle| !handle.is_finished());
+        in_flight.retain(|_, call| !call.task.is_finished());
 
         // `notifications/cancelled` aborts the matching in-flight tool call.
         if msg.get("method").and_then(serde_json::Value::as_str) == Some("notifications/cancelled")
         {
             if let Some(request_id) = msg.pointer("/params/requestId") {
                 match in_flight.remove(&cancellation_key(request_id)) {
-                    Some(handle) => {
-                        handle.abort();
+                    Some(call) => {
+                        call.task.abort();
                         tracing::info!(request = %request_id, "mcp: cancelled in-flight tool call");
                     }
                     None => {
@@ -2308,58 +2405,75 @@ where
                 .unwrap_or_else(|| "null".to_string());
             if let Some(frame) = msg
                 .get("id")
-                .and_then(|id| duplicate_call_error(&in_flight, &key, id))
+                .and_then(|id| duplicate_call_error(in_flight, &key, id))
             {
-                write_mcp_frame(&stdout, &frame).await?;
+                replies.send(&frame, None).await?;
                 continue;
             }
+            if let Some(message) = over_the_limit(in_flight, line.len(), limits) {
+                replies
+                    .send(&call_not_run_result(&msg, &message), None)
+                    .await?;
+                continue;
+            }
+            // Taken here when one is free, so a call that arrives just before
+            // EOF is running by then.
+            let slot = match Arc::clone(call_permits).try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(tokio::sync::TryAcquireError::NoPermits) => None,
+                Err(tokio::sync::TryAcquireError::Closed) => return Err(transport::output_closed()),
+            };
             let task_workspace = Arc::clone(&workspace);
             let task_shutdown = Arc::clone(&shutdown);
-            let task_stdout = Arc::clone(&stdout);
-            let task_permits = Arc::clone(&call_permits);
+            let task_answers = answers.clone();
+            let task_permits = Arc::clone(call_permits);
             let task_index = Arc::clone(&index);
-            let handle = tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 // The reader keeps reading while a call waits here, so `ping`
                 // and cancellation are still answered when the limit is hit.
-                let Ok(permit) = task_permits.acquire_owned().await else {
-                    return;
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => match task_permits.acquire_owned().await {
+                        Ok(slot) => slot,
+                        Err(_) => return,
+                    },
                 };
-                // The permit goes with the blocking work this call starts, and
+                // The slot goes with the blocking work this call starts, and
                 // a cancel sets the flag that work reads. A cancelled call
                 // keeps its slot until its blocking work has returned.
-                let permit: Arc<dyn std::any::Any + Send + Sync> = Arc::new(permit);
+                let slot: transport::Slot = Arc::new(slot);
                 let response = crate::server::cancel::cancellable(crate::server::cancel::holding(
-                    permit,
+                    Arc::clone(&slot),
                     async move {
                         match task_index.ensure().await {
                             Ok(()) => {
                                 handle_mcp_message(&task_workspace, &task_shutdown, msg).await
                             }
-                            Err(message) => Some(index_error_result(&msg, &message)),
+                            Err(message) => Some(call_not_run_result(&msg, &message)),
                         }
                     },
                 ))
                 .await;
                 if let Some(response) = response {
-                    // A cancellation aborts this task. The write runs in its
-                    // own task, which the abort does not reach, so a frame is
-                    // written whole or not started.
-                    let writer = tokio::spawn(async move {
-                        if let Err(error) = write_mcp_frame(&task_stdout, &response).await {
-                            tracing::warn!(%error, "mcp: failed to write tools/call response");
-                        }
-                    });
-                    let _ = writer.await;
+                    // It fails only after the writer stopped, which ends the
+                    // session with the error of the write.
+                    let _ = task_answers.send(&response, Some(slot)).await;
                 }
             });
-            in_flight.insert(key, handle);
+            in_flight.insert(
+                key,
+                InFlightCall {
+                    task,
+                    request_bytes: line.len(),
+                },
+            );
             continue;
         }
 
         if let Some(resp) =
             handle_mcp_session_message(&workspace, &shutdown, &mut lifecycle, msg).await
         {
-            write_mcp_frame(&stdout, &resp).await?;
+            replies.send(&resp, None).await?;
         }
     }
 }
@@ -2367,3 +2481,4 @@ where
 mod outcome;
 #[cfg(test)]
 mod tests;
+mod transport;

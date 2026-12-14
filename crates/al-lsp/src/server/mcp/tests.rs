@@ -610,7 +610,7 @@ fn an_index_error_matches_the_output_schema() {
         ),
     ] {
         let call = serde_json::json!({"id": 4, "method": "tools/call", "params": params});
-        let response = index_error_result(&call, "no app.json");
+        let response = call_not_run_result(&call, "no app.json");
         let structured = &response["result"]["structuredContent"];
         validate_schema_value(structured, &output_schema("al_build"), "output").unwrap();
         assert_eq!(response["id"], 4);
@@ -1305,8 +1305,14 @@ fn cancellation_keys_distinguish_string_and_numeric_ids() {
 
 #[tokio::test]
 async fn a_running_call_id_is_refused() {
-    let mut in_flight: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    in_flight.insert("7".to_string(), tokio::spawn(std::future::pending::<()>()));
+    let mut in_flight = HashMap::new();
+    in_flight.insert(
+        "7".to_string(),
+        InFlightCall {
+            task: tokio::spawn(std::future::pending::<()>()),
+            request_bytes: 1,
+        },
+    );
 
     let refusal = duplicate_call_error(&in_flight, "7", &serde_json::json!(7))
         .expect("a second call with a running id must be refused");
@@ -1318,8 +1324,8 @@ async fn a_running_call_id_is_refused() {
     );
     assert!(duplicate_call_error(&in_flight, "8", &serde_json::json!(8)).is_none());
 
-    if let Some(handle) = in_flight.remove("7") {
-        handle.abort();
+    if let Some(call) = in_flight.remove("7") {
+        call.task.abort();
     }
 }
 
@@ -1653,8 +1659,26 @@ fn start_server_with(
     call_permits: Arc<tokio::sync::Semaphore>,
     index: McpIndex,
 ) -> McpPipe {
+    start_limited_server(
+        workspace,
+        call_permits,
+        index,
+        1 << 20,
+        SessionLimits::default(),
+    )
+}
+
+/// `unread` is how many bytes of output the client's pipe takes before the
+/// server's writes wait.
+fn start_limited_server(
+    workspace: Arc<Workspace>,
+    call_permits: Arc<tokio::sync::Semaphore>,
+    index: McpIndex,
+    unread: usize,
+    limits: SessionLimits,
+) -> McpPipe {
     let (input, server_input) = tokio::io::duplex(1 << 20);
-    let (server_output, output) = tokio::io::duplex(1 << 20);
+    let (server_output, output) = tokio::io::duplex(unread);
     let server = tokio::spawn(serve_mcp(
         workspace,
         Arc::new(Notify::new()),
@@ -1662,6 +1686,7 @@ fn start_server_with(
         server_output,
         call_permits,
         Arc::new(index),
+        limits,
     ));
     McpPipe {
         input,
@@ -1874,6 +1899,315 @@ async fn a_call_without_a_permit_does_not_start() {
         frames.iter().all(|frame| frame["id"] != 5),
         "call 5 answered without a permit: {frames:?}"
     );
+}
+
+/// An index that counts the calls that start and answers each with an error.
+/// A failed build is not kept, so every started call asks for one. The build
+/// waits for a permit of `release`.
+fn counting_index(
+    started: &Arc<std::sync::atomic::AtomicUsize>,
+    release: &Arc<tokio::sync::Semaphore>,
+) -> McpIndex {
+    let (started, release) = (Arc::clone(started), Arc::clone(release));
+    McpIndex::new(move || {
+        let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+        Box::pin(async move {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            release.acquire().await.unwrap().forget();
+            Err("no index in this test".to_string())
+        })
+    })
+}
+
+async fn wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reached() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn ended(server: tokio::task::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), server)
+        .await
+        .expect("the server did not end within 30 seconds")
+        .expect("serve task joins")
+}
+
+/// The client closes its reading end and keeps the input open.
+#[tokio::test]
+async fn a_closed_reader_ends_the_server_and_starts_no_waiting_call() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    for id in 2..6 {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    let McpPipe {
+        input,
+        output,
+        server,
+    } = pipe;
+    drop(output);
+    release.add_permits(10);
+
+    let error = ended(server).await.expect_err("the output is closed");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a waiting call started after the write failed"
+    );
+    drop(input);
+}
+
+/// A failed `ping` answer stops the calls that run, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reply_cancels_the_running_calls() {
+    let workspace = ws();
+    let call_permits = permits(1);
+    let pause = crate::server::cancel::test_pause::pause_work_of(&call_permits);
+    let mut pipe = start_server(Arc::clone(&workspace), Arc::clone(&call_permits));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, object_call(2)).await;
+    wait_until("call 2 never ran", || pause.arrived() == 1).await;
+    let McpPipe {
+        mut input,
+        output,
+        server,
+    } = pipe;
+    drop(output);
+    send(&mut input, ping(99)).await;
+    wait_until("the write failure was not signalled", || {
+        call_permits.is_closed()
+    })
+    .await;
+    assert!(
+        !server.is_finished(),
+        "the server left while blocking work still ran"
+    );
+    drop(pause);
+    ended(server).await.expect_err("the output is closed");
+    assert_eq!(call_permits.available_permits(), 1);
+}
+
+/// The client reads nothing for a while. Its unread answers hold their slots,
+/// no further call starts, and a cancel of a waiting call still works.
+#[tokio::test]
+async fn a_slow_reader_holds_the_slots_and_loses_no_answer() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(100));
+    let call_permits = permits(2);
+    let mut pipe = start_limited_server(
+        ws(),
+        Arc::clone(&call_permits),
+        counting_index(&started, &release),
+        64,
+        SessionLimits::default(),
+    );
+    handshake(&mut pipe).await;
+    for id in 2..7 {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    send(&mut pipe.input, cancelled(5)).await;
+    send(&mut pipe.input, ping(99)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The first two calls can share one build.
+    assert!(
+        started.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "a call started while two answers were unread"
+    );
+    assert_eq!(call_permits.available_permits(), 0);
+
+    let mut ids = Vec::new();
+    while ids.len() < 5 {
+        let frame = next_frame(&mut pipe.output).await.expect("an answer");
+        ids.push(frame["id"].as_u64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4, 6, 99]);
+    assert!(finish(pipe).await.is_empty());
+}
+
+/// Call 2 is cancelled while its frame is half written, call 3 while it waits
+/// for room in the queue. The first frame arrives whole, the second never.
+#[tokio::test]
+async fn a_cancel_while_writing_leaves_whole_frames() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let call_permits = permits(2);
+    let mut pipe = start_limited_server(
+        ws(),
+        Arc::clone(&call_permits),
+        counting_index(&started, &release),
+        64,
+        SessionLimits {
+            answer_bytes: 1,
+            ..SessionLimits::default()
+        },
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    release.add_permits(1);
+    // One byte of the answer shows that its write has begun.
+    let first = pipe.output.fill_buf().await.unwrap().to_vec();
+    assert!(!first.is_empty() && !first.contains(&b'\n'));
+    send(&mut pipe.input, cancelled(2)).await;
+
+    send(&mut pipe.input, status_call(3)).await;
+    release.add_permits(1);
+    wait_until("call 3 never ended its work", || {
+        started.load(std::sync::atomic::Ordering::SeqCst) == 2 && release.available_permits() == 0
+    })
+    .await;
+    assert_eq!(call_permits.available_permits(), 0);
+    send(&mut pipe.input, cancelled(3)).await;
+    wait_until("the cancelled call 3 kept its slot", || {
+        call_permits.available_permits() == 1
+    })
+    .await;
+
+    send(&mut pipe.input, ping(99)).await;
+    let frames = [
+        next_frame(&mut pipe.output).await.unwrap(),
+        next_frame(&mut pipe.output).await.unwrap(),
+    ];
+    assert_eq!(frames[0]["id"], 2);
+    assert_eq!(frames[1]["id"], 99);
+    assert!(finish(pipe).await.is_empty());
+}
+
+/// An ID is in use while its call runs or waits, and free once it answered or
+/// was cancelled.
+#[tokio::test]
+async fn an_id_is_refused_while_its_call_waits_and_free_afterwards() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    for id in [2, 3, 3] {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    let refused = next_frame(&mut pipe.output).await.unwrap();
+    assert_eq!(
+        (&refused["id"], &refused["error"]["code"]),
+        (&3.into(), &(-32600).into())
+    );
+
+    send(&mut pipe.input, cancelled(3)).await;
+    send(&mut pipe.input, status_call(3)).await;
+    release.add_permits(10);
+    for id in [2, 3] {
+        let answer = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(answer["id"], id);
+        assert!(answer["result"].is_object(), "{answer}");
+    }
+    send(&mut pipe.input, status_call(2)).await;
+    assert_eq!(next_frame(&mut pipe.output).await.unwrap()["id"], 2);
+    assert!(finish(pipe).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_call_over_the_admission_limits_is_refused_at_once() {
+    let line = status_call(2).to_string().len() + 1;
+    for (limits, expected) in [
+        (
+            SessionLimits {
+                calls: 2,
+                ..SessionLimits::default()
+            },
+            "2 tool calls",
+        ),
+        (
+            SessionLimits {
+                request_bytes: line * 2,
+                ..SessionLimits::default()
+            },
+            "bytes of tool calls",
+        ),
+    ] {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut pipe = start_limited_server(
+            ws(),
+            permits(1),
+            counting_index(&started, &release),
+            1 << 20,
+            limits,
+        );
+        handshake(&mut pipe).await;
+        for id in [2, 3, 4] {
+            send(&mut pipe.input, status_call(id)).await;
+        }
+        let refused = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(refused["id"], 4);
+        assert_eq!(refused["result"]["isError"], true);
+        let content = &refused["result"]["structuredContent"];
+        assert_eq!(content["outcome"], "failed");
+        assert!(
+            content["error"].as_str().unwrap().contains(expected),
+            "{refused}"
+        );
+        // Both admitted calls answer, and the refused one can be sent again.
+        release.add_permits(10);
+        for id in [2, 3] {
+            assert_eq!(next_frame(&mut pipe.output).await.unwrap()["id"], id);
+        }
+        send(&mut pipe.input, status_call(4)).await;
+        let answer = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(answer["id"], 4);
+        assert!(!answer.to_string().contains("busy"), "{answer}");
+        finish(pipe).await;
+    }
+}
+
+/// EOF lets the running call answer and starts no waiting one.
+#[tokio::test]
+async fn a_clean_shutdown_answers_the_running_call() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    send(&mut pipe.input, status_call(3)).await;
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    let McpPipe {
+        input,
+        mut output,
+        server,
+    } = pipe;
+    drop(input);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    release.add_permits(10);
+    let frames = drain(&mut output).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["id"], 2);
+    ended(server).await.expect("EOF is a clean end");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_a_call_that_does_not_end() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_limited_server(
+        ws(),
+        permits(1),
+        counting_index(&started, &release),
+        1 << 20,
+        SessionLimits {
+            grace: std::time::Duration::from_millis(50),
+            ..SessionLimits::default()
+        },
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    assert!(finish(pipe).await.is_empty());
 }
 
 fn tools_list(id: u64) -> serde_json::Value {

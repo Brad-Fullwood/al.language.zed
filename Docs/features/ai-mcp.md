@@ -40,10 +40,11 @@ and let it index the project while Zed still had the project in Restricted Mode.
 
 `tools/call` is dispatched as its own task, so lifecycle traffic, `ping` above all, is still
 answered while a long call (a full `al_build`, a workspace wide `al_runtests`) runs, and a client can
-tell a busy server from a dead one. Responses are written under a single stdout lock and may
-therefore arrive out of request order, which JSON-RPC allows.
-At most 8 `tools/call` requests run at once. Later calls wait for a free slot,
-with no limit on how many wait. `ping` is answered and `notifications/cancelled` is handled while they wait,
+tell a busy server from a dead one. One task writes the responses as whole frames, and they may
+arrive out of request order, which JSON-RPC allows.
+At most 8 `tools/call` requests run at once. Later calls wait for a free slot. The server holds at
+most 256 running and waiting calls, whose request lines add up to at most 64 MB, and answers a call
+over that at once with `isError: true` and a text that says the server is busy. `ping` is answered and `notifications/cancelled` is handled while they wait,
 and a call cancelled while it waits does not start. A `tools/call` that reuses the `id` of a call
 that is still running is refused with error code `-32600`, and the running call goes on and can
 still be cancelled.
@@ -54,8 +55,20 @@ See "Files changed on disk" under [Transport](daemon-protocol.md#transport-al-pr
 cancel flag that the workspace file walks read between files. Work that has no such check finishes
 after the cancel: a query running on a blocking thread, a running `alc` build or a live BC test
 run. A cancelled call keeps its slot until its blocking work has returned, so the limit of 8 counts
-that work too. Nothing is rolled back. Everything other than `tools/call` is handled in order on
-the reader loop.
+that work too. Nothing is rolled back.
+
+A call keeps its slot until its answer is written, so a client that reads slowly starts fewer calls.
+At most 64 MB of tool answers and 8 MB of other replies wait to be written, or one frame larger than
+that. While only tool answers are waiting, `notifications/cancelled` still works, and it also drops a
+call whose answer waits for that room. An answer already queued is sent whole. Once 8 MB of other
+replies are unread the server reads no further input until the client reads.
+
+When the client closes its input, the server starts no waiting call, gives the running ones 2
+seconds to answer and exits with code 0. When a write fails because the client closed the output, the
+server starts no further call, cancels the running ones, waits at most 2 seconds for their blocking
+work and exits with code 1, with the input still open.
+
+Everything other than `tools/call` is handled in order on the reader loop.
 
 Message framing follows the daemon transport: one JSON object per line, with a 64 MB cap enforced
 *while* reading so an oversized client line cannot force an unbounded allocation before parsing.

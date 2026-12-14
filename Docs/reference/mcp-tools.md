@@ -103,7 +103,9 @@ not match `inputSchema`. No tool ran.
 `tools/call` runs concurrently with the reader loop, so `ping` and the other lifecycle methods stay
 responsive during a long call, and `notifications/cancelled` aborts the matching call by
 `requestId`. Work already handed to an external process, such as a build or a live BC test run,
-still finishes. Requests without an `id` are notifications and are not answered. `"id": null` is
+still finishes. The limits on running, waiting and unread calls and what happens when either end
+closes are under
+[Concurrency and cancellation](../features/ai-mcp.md#concurrency-and-cancellation). Requests without an `id` are notifications and are not answered. `"id": null` is
 answered as a request. Input lines are capped at 64 MB during read, and arguments are validated
 against the published `inputSchema`, `minItems` included.
 

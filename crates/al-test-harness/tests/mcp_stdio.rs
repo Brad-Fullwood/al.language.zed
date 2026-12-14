@@ -67,6 +67,39 @@ async fn initialize_session(
     initialized
 }
 
+/// A client that closes the output of the server and keeps its input open gets
+/// no further answer, so the process ends whichever request finds out.
+#[tokio::test]
+async fn mcp_exits_when_the_client_stops_reading() {
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "al_freeids", "arguments": {}}}),
+    ] {
+        let mut child = Command::new(al_lsp_binary())
+            .arg("mcp")
+            .arg("--project")
+            .arg(test_project_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn `al-lsp mcp`");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        initialize_session(&mut stdin, &mut reader).await;
+        drop(reader);
+        send(&mut stdin, request.clone()).await;
+        let status = timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("still running after {request}"))
+            .expect("wait for the server");
+        assert_eq!(status.code(), Some(1), "after {request}");
+        drop(stdin);
+    }
+}
+
 #[tokio::test]
 async fn mcp_initialize_and_list_tools() {
     let mut child = Command::new(al_lsp_binary())
