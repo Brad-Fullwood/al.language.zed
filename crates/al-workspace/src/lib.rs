@@ -48,7 +48,7 @@ use al_insight::index::CallGraph;
 use al_project::config::AlConfig;
 use al_semantic::SemanticCache;
 use al_source::documents::DocumentStore;
-use al_source::file_index::FileIndex;
+use al_source::file_index::{FileIndex, IndexGap};
 
 /// Callback for surfacing bridge/toolchain notifications to the user.
 ///
@@ -451,6 +451,9 @@ pub struct Workspace {
     /// initialize multiple in-process CLR bridge generations.
     semantic_lifecycle_lock: tokio::sync::Mutex<()>,
     pub file_index: Arc<FileIndex>,
+    /// The directory the daemon was started for, which its per-request refresh
+    /// scans when the workspace has no app.json project.
+    pub scan_root: std::sync::OnceLock<PathBuf>,
     /// Serializes publication of a fully staged source/package/project
     /// generation. LSP request handlers hold a read guard while querying; a
     /// reindex holds the write guard only for the final in-memory swap.
@@ -643,6 +646,7 @@ impl Workspace {
             toolchain: RwLock::new(None),
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
+            scan_root: std::sync::OnceLock::new(),
             semantic: RwLock::new(None),
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
@@ -1881,11 +1885,11 @@ fn scan_workspace_files(
 
 /// Log each file a scan set aside. It stays out of the index until a later
 /// scan reads it cleanly.
-fn warn_skipped_files(skipped: &[(PathBuf, String)]) {
-    for (path, reason) in skipped {
+fn warn_skipped_files(skipped: &[IndexGap]) {
+    for gap in skipped {
         tracing::warn!(
-            path = %path.display(),
-            reason = %reason,
+            path = %gap.path.display(),
+            reason = %gap.message,
             "workspace: AL file skipped, not indexed"
         );
     }
@@ -2109,20 +2113,26 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     );
 }
 
+/// What [`FileIndex::read_source`] answered for one file.
+pub type DiskRead =
+    Result<Option<al_source::file_index::SourceText>, al_source::file_index::ScanError>;
+
 /// Apply files the editor reported changed on disk and does not have open:
-/// `Some(text)` re-indexes the file, `None` drops it. Then invalidate what
-/// was derived from them, as [`refresh_workspace_files`] does.
-pub fn apply_disk_changes(
-    workspace: &Workspace,
-    changes: Vec<(std::path::PathBuf, Option<String>)>,
-) {
+/// source re-indexes the file, `None` drops it, and a failed read drops it and
+/// records the file as missing from the index. Then invalidate what was
+/// derived from them, as [`refresh_workspace_files`] does.
+pub fn apply_disk_changes(workspace: &Workspace, changes: Vec<(PathBuf, DiskRead)>) {
     if changes.is_empty() {
         return;
     }
-    for (path, text) in changes {
-        match text {
-            Some(text) => workspace.file_index.add_file(path, text),
-            None => workspace.file_index.remove_file(&path),
+    for (path, read) in changes {
+        match read {
+            Ok(Some(source)) => workspace.file_index.add_source(path, source),
+            Ok(None) => workspace.file_index.remove_file(&path),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "workspace: changed AL file not read");
+                workspace.file_index.record_unread_file(&path, &error);
+            }
         }
     }
     forget_vanished_workspace_objects(workspace);

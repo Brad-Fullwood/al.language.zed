@@ -103,7 +103,8 @@ own.
 
 Named tools publish result-specific output schemas. Successful and failed calls can also include
 structured agent diagnostics with stable codes, reasons, and recovery actions for missing package
-symbols, missing live-BC configuration, a launch configuration that does not parse, unavailable
+symbols, source files missing from the index (`AL_AGENT_SOURCE_INDEX_INCOMPLETE`, repeated in a
+second text block that starts with `Warning:`), missing live-BC configuration, a launch configuration that does not parse, unavailable
 semantic-bridge enrichment, and package
 navigation where the original AL source was not shipped. `al_call` has a generic result schema
 because it forwards every method in the daemon catalog, each with its own result shape.

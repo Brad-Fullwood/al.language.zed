@@ -268,6 +268,77 @@ async fn tools_call_freeids_returns_the_next_free_id_for_a_kind() {
     );
 }
 
+/// A result computed while a source file is missing says so in a diagnostic
+/// and in a second text block. The first block stays the JSON of the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_call_names_the_files_missing_from_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Good.al"), "codeunit 50100 Good { }").unwrap();
+    std::fs::write(dir.path().join("Bad.al"), b"codeunit 50101 Bad { } // \xff").unwrap();
+    let workspace = ws();
+    al_workspace::initialize_core_workspace(&workspace, dir.path())
+        .await
+        .unwrap();
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let workspace = Arc::clone(&workspace);
+        async move {
+            handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }),
+            )
+            .await
+            .expect("response")["result"]
+                .clone()
+        }
+    };
+
+    for (name, arguments) in [
+        ("al_symbolsearch", serde_json::json!({"query": "Good"})),
+        (
+            "al_call",
+            serde_json::json!({"method": "search", "params": {"query": "Good"}}),
+        ),
+    ] {
+        let result = call(name, arguments.clone()).await;
+        let structured = &result["structuredContent"];
+        validate_schema_value(structured, &output_schema(name), "output").unwrap();
+        let diagnostic = &structured["diagnostics"][0];
+        assert_eq!(diagnostic["code"], INCOMPLETE_INDEX_CODE, "{result}");
+        assert!(
+            diagnostic["reason"].as_str().unwrap().contains("Bad.al"),
+            "{result}"
+        );
+        let json = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(json).unwrap(),
+            structured["result"]
+        );
+        let warning = result["content"][1]["text"].as_str().unwrap();
+        assert!(
+            warning.starts_with("Warning: ") && warning.contains("Bad.al"),
+            "{warning}"
+        );
+
+        std::fs::write(dir.path().join("Bad.al"), "codeunit 50101 Bad { }").unwrap();
+        let repaired = call(name, arguments).await;
+        assert_eq!(repaired["content"].as_array().unwrap().len(), 1);
+        assert!(
+            repaired["structuredContent"].get("diagnostics").is_none(),
+            "{repaired}"
+        );
+        std::fs::write(dir.path().join("Bad.al"), b"codeunit 50101 Bad { } // \xff").unwrap();
+    }
+}
+
 /// `structured_content_matches_output_schema` checks hand-written payloads. This
 /// checks what the dispatcher returns for a real call.
 #[tokio::test(flavor = "multi_thread")]

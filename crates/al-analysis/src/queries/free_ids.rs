@@ -27,6 +27,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use al_source::file_index::incomplete_index_warning;
 use al_symbols::ObjectKind;
 use al_workspace::Workspace;
 
@@ -243,6 +244,13 @@ pub enum FreeIdsError {
     UnsupportedObjectKind { object: String, kind: ObjectKind },
     #[error("{0}")]
     Exhausted(String),
+    /// A source file of the project is missing from the index, and it may
+    /// declare any ID. Carries the warning that names the files.
+    #[error(
+        "{0} A missing file may use any ID, so no free ID is given. \
+         Fix or move the named files and ask again"
+    )]
+    IncompleteIndex(String),
 }
 
 /// Which numbering domain the answer is about.
@@ -666,6 +674,9 @@ pub fn free_ids(
 ) -> Result<FreeIdsReport, FreeIdsError> {
     let root = project_root.ok_or(FreeIdsError::NoProject)?;
     let ranges = valid_ranges(&id_ranges(root)?);
+    if let Some(warning) = incomplete_index_warning(&workspace.file_index.gaps()) {
+        return Err(FreeIdsError::IncompleteIndex(warning));
+    }
     let objects = collect_objects(workspace, &ranges);
     allocate(&objects, &ranges, query)
 }
@@ -1533,6 +1544,47 @@ codeunit 50102 "Third Object"
         )
         .unwrap();
         assert_eq!(fields.next_free, Some(3));
+    }
+
+    /// A file the index could not read may hold the ID, the field number or
+    /// the object the caller asks about.
+    #[test]
+    fn no_id_is_named_while_a_source_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+                "version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("One.al"), "table 50100 One { }").unwrap();
+        let bad = dir.path().join("Two.al");
+        std::fs::write(&bad, b"table 50101 Two { } // \xff").unwrap();
+        let workspace = Workspace::new();
+        workspace.file_index.scan(dir.path()).unwrap();
+
+        let member = FreeIdsQuery {
+            object: Some("One".to_string()),
+            count: 1,
+            ..Default::default()
+        };
+        let queries = [
+            query(Some(ObjectKind::Table), 1),
+            member,
+            FreeIdsQuery::default(),
+        ];
+        for query in &queries {
+            let error = free_ids(&workspace, Some(dir.path()), query).expect_err("must refuse");
+            assert!(
+                matches!(&error, FreeIdsError::IncompleteIndex(text) if text.contains("Two.al")),
+                "{query:?}: {error}"
+            );
+        }
+
+        std::fs::write(&bad, "table 50101 Two { }").unwrap();
+        workspace.file_index.scan(dir.path()).unwrap();
+        let report = free_ids(&workspace, Some(dir.path()), &queries[0]).unwrap();
+        assert_eq!(report.next_free, Some(50102));
     }
 
     /// Field numbers and the `extends` target must survive the trip through the

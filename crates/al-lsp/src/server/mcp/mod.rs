@@ -1230,6 +1230,10 @@ fn tools() -> &'static [ToolDef] {
     ]
 }
 
+/// The diagnostic code of a result computed while source files are missing
+/// from the index.
+const INCOMPLETE_INDEX_CODE: &str = "AL_AGENT_SOURCE_INDEX_INCOMPLETE";
+
 fn agent_diagnostic(
     code: &str,
     severity: &str,
@@ -1246,13 +1250,6 @@ fn agent_diagnostic(
     })
 }
 
-/// A daemon error made safe to hand to an MCP client.
-///
-/// Many errors quote a name or path read from the repository, and a client may
-/// show the decoded text on a terminal. Each line goes through
-/// [`al_project::trust::escape_controls`] and the line breaks stay, as in the
-/// `al-explorer` error output. A successful result needs none of this, because
-/// serde writes a control character as `\u001b`.
 /// Why no test ran, when the `tests.run_auto` result has no passed and no
 /// failed test: the error text of the first skipped method, or that no test
 /// was found. `None` when a test ran.
@@ -1285,6 +1282,13 @@ fn no_test_ran_reason(result: &serde_json::Value) -> Option<String> {
     Some(first_skip.unwrap_or_else(|| "no test was found".to_string()))
 }
 
+/// A daemon error made safe to hand to an MCP client.
+///
+/// Many errors quote a name or path read from the repository, and a client may
+/// show the decoded text on a terminal. Each line goes through
+/// [`al_project::trust::escape_controls`] and the line breaks stay, as in the
+/// `al-explorer` error output. A successful result needs none of this, because
+/// serde writes a control character as `\u001b`.
 fn client_error_text(message: &str) -> String {
     message
         .split('\n')
@@ -1650,13 +1654,30 @@ pub(crate) async fn handle_mcp_message(
                 .as_ref()
                 .map(|error| client_error_text(&error.message));
             let error_message = error_text.as_deref();
-            let diagnostics = agent_diagnostics(
+            let warnings: Vec<String> = resp
+                .warnings
+                .iter()
+                .map(|warning| client_error_text(warning))
+                .collect();
+            let mut diagnostics = agent_diagnostics(
                 workspace,
                 daemon_method,
                 resp.result.as_ref(),
                 error_message,
             )
             .await;
+            diagnostics.extend(warnings.iter().map(|warning| {
+                agent_diagnostic(
+                    INCOMPLETE_INDEX_CODE,
+                    "warning",
+                    "Source files of the project are missing from the index, so this result can lack objects, callers and references",
+                    warning,
+                    &[
+                        "Repair the named files, or move files that are not part of the app out of the project folder, then call the tool again. No restart is needed.",
+                        "Read the named files directly before treating this result as complete.",
+                    ],
+                )
+            }));
             let blocked_routing = if tool.name == "al_runtests"
                 && error_message.is_some_and(|message| {
                     message.contains("No launch config found")
@@ -1718,8 +1739,12 @@ pub(crate) async fn handle_mcp_message(
             if let Some(routing) = blocked_routing {
                 structured_content["routing"] = routing;
             }
+            let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+            content.extend(warnings.iter().map(
+                |warning| serde_json::json!({"type": "text", "text": format!("Warning: {warning}")}),
+            ));
             respond(serde_json::json!({
-                "content": [{"type": "text", "text": text}],
+                "content": content,
                 "structuredContent": structured_content,
                 "isError": is_error,
             }))

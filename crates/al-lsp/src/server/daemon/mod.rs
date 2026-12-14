@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use al_protocol::jsonrpc::{error_codes, Request, Response, RpcError};
 use al_protocol::socket_path;
+use al_source::file_index::{incomplete_index_warning, GapReason, IndexGap};
 use al_workspace::Workspace;
 use interprocess::local_socket::{
     tokio::{prelude::*, Stream as LocalSocketStream},
@@ -94,10 +95,6 @@ impl BoundSocket {
 
 #[cfg(unix)]
 static BOUND_SOCKET: std::sync::OnceLock<BoundSocket> = std::sync::OnceLock::new();
-
-/// The directory this daemon was started for, which the per-request refresh
-/// scans when the workspace has no app.json project.
-static SCAN_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Remove this daemon's socket, unless another socket has taken the path
 /// since, in which case the path belongs to that one and stays.
@@ -607,7 +604,7 @@ async fn load_project(workspace: &Arc<Workspace>, project_root: &Path) -> Result
     initialize_daemon_workspace(workspace, project_root)
         .await
         .map_err(|error| error.to_string())?;
-    let _ = SCAN_ROOT.set(project_root.to_path_buf());
+    let _ = workspace.scan_root.set(project_root.to_path_buf());
     persist_dependency_source_summaries(workspace, project_root);
 
     // Warm the dependency AL source index and the graphs built on it now,
@@ -1071,14 +1068,16 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
     // daemon was started for when it has no app.json.
     let project_root = workspace
         .project
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|project| project.root.clone()));
-    let Some(scan_root) = project_root.or_else(|| SCAN_ROOT.get().cloned()) else {
+        .read()
+        .await
+        .as_ref()
+        .map(|project| project.root.clone());
+    let Some(scan_root) = project_root.or_else(|| workspace.scan_root.get().cloned()) else {
         return;
     };
     let _serialized = REFRESH.lock().await;
     let scan_workspace = std::sync::Arc::clone(workspace);
+    let failed_root = scan_root.clone();
     let scanned = tokio::task::spawn_blocking(move || {
         let delta = al_workspace::refresh_workspace_files(&scan_workspace, &scan_root)?;
         sync_disk_documents(&scan_workspace, &delta);
@@ -1096,7 +1095,14 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
         Ok(Err(error)) => {
             tracing::warn!(%error, "daemon: could not refresh workspace files from disk")
         }
-        Err(error) => tracing::warn!(%error, "daemon: workspace refresh worker failed"),
+        Err(error) => {
+            tracing::warn!(%error, "daemon: workspace refresh worker failed");
+            workspace.file_index.record_scan_failure(IndexGap {
+                message: format!("the scan of '{}' stopped: {error}", failed_root.display()),
+                path: failed_root,
+                reason: GapReason::ScanFailed,
+            });
+        }
     }
 }
 
@@ -1125,6 +1131,8 @@ fn sync_disk_documents(workspace: &Workspace, delta: &al_source::file_index::Sca
             .get(path)
             .map(|entry| entry.value().clone())
         else {
+            // The file changed into one the index set aside.
+            workspace.documents.close(&uri);
             continue;
         };
         if let Err(error) = workspace.documents.replace_or_open(uri.clone(), text) {
@@ -1225,13 +1233,98 @@ async fn dispatch_request_inner(
         // named in the log before they do it.
         tracing::info!(%method, "daemon: request may spend a Business Central credential");
     }
-    let response = dispatch_method(workspace, req, shutdown).await;
+    let response = match refuse_utf16_edit(workspace, declared, &params, req.dispatch_id()).await {
+        Some(refusal) => refusal,
+        None => dispatch_method(workspace, req, shutdown).await,
+    };
     let response = path_refusal_advice(declared, response);
     // `scope` first, so a `limit` counts the rows that survive it rather than
     // the rows it was about to drop. Both are applied once, here, for every
     // method that takes them. See `scope` and `projection`.
     let response = scope::apply(workspace, &method, &params, response);
-    projection::apply(&method, &params, response)
+    let response = projection::apply(&method, &params, response);
+    warn_incomplete_index(workspace, &method, response)
+}
+
+/// The methods whose answer does not depend on which source files are
+/// indexed: they read one named file, a package, a server or the disk.
+/// Every other method's answer carries a warning while the index is missing
+/// files of the project.
+pub(crate) const INDEX_INDEPENDENT_METHODS: &[&str] = &[
+    "authenticate",
+    "builtinTypes",
+    "clearCache",
+    "debug",
+    "documentSymbols",
+    "downloadSymbols",
+    "environmentVersion",
+    "errorCodes",
+    "foldingRanges",
+    "format",
+    "handshake",
+    "newProject",
+    "packages",
+    "parse",
+    "ping",
+    "profiling",
+    "rules",
+    "semanticTokens",
+    "setup",
+    "shutdown",
+    "snapshot",
+    "sortMembers",
+    "tests.last_results",
+    "xlf.suggest",
+    "xlf.untranslated",
+];
+
+/// Add the warning that names the files the source index is missing. An
+/// error that already names them is left as it is.
+fn warn_incomplete_index(workspace: &Workspace, method: &str, mut response: Response) -> Response {
+    if workspace.file_index.is_complete() || INDEX_INDEPENDENT_METHODS.contains(&method) {
+        return response;
+    }
+    if let Some(warning) = incomplete_index_warning(&workspace.file_index.gaps()) {
+        let named = response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains(&warning));
+        if !named {
+            response.warnings.push(warning);
+        }
+    }
+    response
+}
+
+/// Refuse a method that edits the file it names, or answers with edits for
+/// it, when the file is UTF-16. The edits are written as UTF-8.
+async fn refuse_utf16_edit(
+    workspace: &Workspace,
+    declared: Option<&Dispatcher>,
+    params: &serde_json::Value,
+    id: u64,
+) -> Option<Response> {
+    let edits = declared.is_some_and(|dispatcher| {
+        dispatcher.path == PathUse::Write || dispatcher.method == "codeActions"
+    });
+    if !edits {
+        return None;
+    }
+    let named = path_from_params(params).ok().flatten()?;
+    let path = match workspace.project.read().await.as_ref() {
+        Some(project) => project.root.join(named),
+        None => named,
+    };
+    let canonical = std::fs::canonicalize(&path).ok();
+    let file = [Some(path), canonical]
+        .into_iter()
+        .flatten()
+        .find(|path| workspace.file_index.is_utf16(path))?;
+    Some(rpc_error(
+        id,
+        error_codes::INVALID_PARAMS,
+        &al_source::file_index::ScanError::Utf16 { path: file }.to_string(),
+    ))
 }
 
 /// Tell a caller whose path was refused what it can do instead, which depends
@@ -2130,7 +2223,7 @@ pub(crate) fn ensure_document(
             "Document URI is not a local file",
         )
     })?;
-    let read_result = blocking(|| al_source::file_index::read_source_file(&path));
+    let read_result = blocking(|| al_source::file_index::read_source(&path));
     let content = read_result
         .map_err(|error| {
             rpc_error(
@@ -2139,7 +2232,8 @@ pub(crate) fn ensure_document(
                 &format!("Failed to load {}: {error}", path.display()),
             )
         })?
-        .ok_or_else(|| file_not_found(id))?;
+        .ok_or_else(|| file_not_found(id))?
+        .text;
     workspace
         .documents
         .open(uri.clone(), content)

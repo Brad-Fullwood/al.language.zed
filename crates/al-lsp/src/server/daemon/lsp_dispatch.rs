@@ -218,6 +218,7 @@ pub(super) async fn dispatch_rename(
                 error @ (al_analysis::queries::rename::RenameError::Collision { .. }
                 | al_analysis::queries::rename::RenameError::ChangedMeaning { .. }
                 | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }
+                | al_analysis::queries::rename::RenameError::Utf16File { .. }
                 | al_analysis::queries::rename::RenameError::UnreadableImplementation {
                     ..
                 }),
