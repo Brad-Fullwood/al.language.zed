@@ -175,4 +175,4 @@ and writes paths only inside the project it has loaded. See
 
 | Command | Subcommands | Purpose |
 | --- | --- | --- |
-| `xlf` | `generate [--project]`, `refresh <lang.xlf> [--generated <g.xlf>]`, `untranslated <lang.xlf>`, `suggest <lang.xlf>` | XLIFF workflows (`refresh` finds the `.g.xlf` when `--generated` is omitted) |
+| `xlf` | `generate [--project]`, `refresh <lang.xlf> [--generated <g.xlf>]`, `untranslated <lang.xlf>`, `suggest <lang.xlf>` | XLIFF workflows (`refresh` finds the `.g.xlf` when `--generated` is omitted and exits with 1 without writing when either file is refused) |

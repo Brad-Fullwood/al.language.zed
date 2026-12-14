@@ -116,13 +116,19 @@ impl TranslationState {
     }
 }
 
+// The refresh reads the units and notes from here once it edits in place.
+#[allow(dead_code)]
+mod document;
 mod extract;
 mod format;
 mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 mod suggest;
 #[cfg(test)]
 mod tests;
 
+pub use document::XliffRejection;
 pub use extract::*;
 pub use format::*;
 pub use refresh::*;

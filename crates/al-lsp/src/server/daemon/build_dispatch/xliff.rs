@@ -43,6 +43,12 @@ fn read_xlf_capped(path: &std::path::Path) -> Result<String, String> {
             path.display()
         ));
     }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(format!(
+            "{} is UTF-16, and only UTF-8 .xlf files are read",
+            path.display()
+        ));
+    }
     String::from_utf8(bytes).map_err(|e| format!("Cannot read {}: {e}", path.display()))
 }
 
@@ -317,6 +323,16 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
             Ok(path) => path,
             Err(rejection) => return rejection.into_response(id),
         };
+    if generated_path == xlf_path {
+        return rpc_error(
+            id,
+            al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+            &format!(
+                "'xlf' must name a language file, and '{}' is the generated file",
+                containment::display_path(&xlf_path)
+            ),
+        );
+    }
 
     let (gen_content, lang_content) = match blocking(|| {
         Ok::<_, String>((
@@ -334,6 +350,22 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         }
     };
 
+    use al_analysis::xliff::RefreshError;
+    if let Err(error) = al_analysis::xliff::check_refresh_inputs(&gen_content, &lang_content) {
+        let (path, rejection) = match &error {
+            RefreshError::Generated(rejection) => (&generated_path, rejection),
+            RefreshError::Language(rejection) => (&xlf_path, rejection),
+        };
+        return rpc_error(
+            id,
+            al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+            &format!(
+                "Cannot refresh {}, nothing was written: {}: {rejection}",
+                xlf_path.display(),
+                path.display()
+            ),
+        );
+    }
     let gen_units_map = match parse_xlf(id, &generated_path, &gen_content) {
         Ok(units) => units,
         Err(response) => return *response,
@@ -802,32 +834,87 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn refresh_writes_nothing_when_the_language_file_is_malformed() {
+    /// Refresh `language` in a project with `generated`. Returns the response
+    /// and the language file afterwards.
+    async fn refresh_files(
+        generated: &[u8],
+        name: &str,
+        language: &[u8],
+    ) -> (al_protocol::jsonrpc::Response, Vec<u8>) {
         let ws = empty_ws();
         let dir = tempfile::tempdir().unwrap();
         crate::server::daemon::set_test_project_root(&ws, dir.path());
-        let generated = dir.path().join("App.g.xlf");
-        std::fs::write(
-            &generated,
-            xliff_doc("App", "en-US", &[("T1", "Open", None)]),
-        )
-        .unwrap();
-        let language = dir.path().join("de-DE.xlf");
-        let broken = r#"<xliff><file><body><trans-unit id="T1"><source>Open</trans-unit>"#;
-        std::fs::write(&language, broken).unwrap();
+        std::fs::write(dir.path().join("App.g.xlf"), generated).unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, language).unwrap();
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let response = dispatch_xlf_refresh(&ws, 1, &params).await;
+        (response, std::fs::read(&path).unwrap())
+    }
 
-        let params = serde_json::json!({
-            "xlf": language.to_str().unwrap(),
-            "generated": generated.to_str().unwrap(),
-        });
-        let error = dispatch_xlf_refresh(&ws, 1, &params)
-            .await
-            .error
-            .expect("a malformed file is refused");
-        assert_eq!(error.code, error_codes::INVALID_PARAMS, "{error:?}");
-        assert!(error.message.contains("Cannot parse"), "{error:?}");
-        assert_eq!(std::fs::read_to_string(&language).unwrap(), broken);
+    #[tokio::test]
+    async fn refresh_writes_nothing_when_an_input_is_refused() {
+        let good = xliff_doc("App", "de-DE", &[("T1", "Open", Some("Auf"))]);
+        let generated = xliff_doc("App", "en-US", &[("T1", "Open", None)]);
+        let twice = [("T1", "Open", Some("Auf")), ("T1", "Open", None)];
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(good.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (generated, language, file, reason) in [
+            (
+                generated.clone(),
+                xliff_doc("App", "de-DE", &twice).into_bytes(),
+                "de-DE.xlf",
+                "duplicate-unit-id",
+            ),
+            (
+                generated.clone(),
+                b"<unrelated/>".to_vec(),
+                "de-DE.xlf",
+                "not-xliff",
+            ),
+            (
+                generated.clone(),
+                good.replace("</target>", "").into_bytes(),
+                "de-DE.xlf",
+                "malformed-xml",
+            ),
+            (generated, utf16, "de-DE.xlf", "UTF-16"),
+            (
+                "<unrelated/>".to_string(),
+                good.clone().into_bytes(),
+                "App.g.xlf",
+                "not-xliff",
+            ),
+            (
+                xliff_doc("App", "en-US", &[("T1", "Open", None)])
+                    .replace("<source xml:space=\"preserve\">Open</source>", ""),
+                good.into_bytes(),
+                "App.g.xlf",
+                "missing-source",
+            ),
+        ] {
+            let (response, after) =
+                refresh_files(generated.as_bytes(), "de-DE.xlf", &language).await;
+            let error = response.error.expect(reason);
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{error:?}");
+            assert!(error.message.contains(reason), "{error:?}");
+            assert!(error.message.contains(file), "{error:?}");
+            assert_eq!(after, language, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_refuses_the_generated_file_itself() {
+        let ws = empty_ws();
+        let dir = tempfile::tempdir().unwrap();
+        crate::server::daemon::set_test_project_root(&ws, dir.path());
+        let path = dir.path().join("App.g.xlf");
+        std::fs::write(&path, xliff_doc("App", "en-US", &[])).unwrap();
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let error = dispatch_xlf_refresh(&ws, 1, &params).await.error.unwrap();
+        assert!(error.message.contains("is the generated file"), "{error:?}");
     }
 
     /// `open` on a FIFO with no writer blocks. The read must refuse the path

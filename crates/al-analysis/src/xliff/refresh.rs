@@ -1,5 +1,6 @@
 //! Bringing a language `.xlf` up to date with the generated `.g.xlf`.
 
+use super::document::XliffRejection;
 use super::*;
 
 /// Result of refreshing a language XLIFF against the generated XLIFF.
@@ -101,4 +102,22 @@ pub fn find_untranslated(units: &[TranslationUnit]) -> Vec<&TranslationUnit> {
         .collect();
     untranslated.sort_by(|a, b| a.id.cmp(&b.id));
     untranslated
+}
+
+/// Why a refresh wrote nothing, and which input has the problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshError {
+    Generated(XliffRejection),
+    Language(XliffRejection),
+}
+
+/// Check that the units of both files can be told apart and compared, before
+/// the refresh replaces the language file.
+pub fn check_refresh_inputs(generated: &str, language: &str) -> Result<(), RefreshError> {
+    let read = |text: &str| {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        super::document::Document::read(text).map(|_| ())
+    };
+    read(generated).map_err(RefreshError::Generated)?;
+    read(language).map_err(RefreshError::Language)
 }

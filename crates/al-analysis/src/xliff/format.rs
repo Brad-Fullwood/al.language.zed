@@ -215,18 +215,8 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                 }
             }
             Event::GeneralRef(reference) => {
-                let resolved = match reference
-                    .resolve_char_ref()
-                    .map_err(|error| fail(&reader, &error))?
-                {
-                    Some(ch) => ch.to_string(),
-                    None => {
-                        let name = reference.decode().map_err(|error| fail(&reader, &error))?;
-                        quick_xml::escape::resolve_predefined_entity(&name)
-                            .ok_or_else(|| fail(&reader, &format!("unknown entity `&{name};`")))?
-                            .to_string()
-                    }
-                };
+                let resolved =
+                    resolve_reference(&reference).map_err(|error| fail(&reader, &error))?;
                 if let Some((_, _, buffer)) = body.as_mut() {
                     buffer.push_str(&resolved);
                 }
@@ -281,6 +271,22 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
         });
     }
     Ok(units)
+}
+
+/// The text of a character reference or of one of XML's five named entities.
+pub(super) fn resolve_reference(
+    reference: &quick_xml::events::BytesRef<'_>,
+) -> Result<String, quick_xml::Error> {
+    if let Some(ch) = reference.resolve_char_ref()? {
+        return Ok(ch.to_string());
+    }
+    let name = reference.decode()?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            quick_xml::escape::EscapeError::UnrecognizedEntity(0..name.len(), name.to_string())
+                .into()
+        })
 }
 
 /// Record a finished unit. A unit without an id or a source is skipped.

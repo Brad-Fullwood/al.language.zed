@@ -94,6 +94,21 @@ existing `.g.xlf`/language files stay compatible.
 
 Defensive bound: `MAX_XLF_FILE_BYTES = 64 MiB`.
 
+## Refreshing a language file
+
+**Refused files.** The command exits with 1, names the file, the unit or line and one of these codes,
+and leaves the language file as it was. Both files are checked first. `untranslated` and `suggest`
+only read, and accept more.
+
+| Code | Reason |
+| --- | --- |
+| `malformed-xml` | Not well-formed XML, an undeclared entity or an undeclared namespace prefix |
+| `unsupported-encoding` | The declaration names an encoding other than UTF-8. A UTF-16 file is refused as well |
+| `not-xliff`, `unsupported-version` | The root is not `<xliff version="1.2">` |
+| `missing-file`, `multiple-files`, `missing-body`, `multiple-bodies` | The file does not have one `<file>` with one `<body>` |
+| `missing-unit-id`, `duplicate-unit-id`, `misplaced-unit` | A unit without an id of its own, or outside the body |
+| `missing-source`, `duplicate-source`, `duplicate-target` | A unit without one source, or with two targets. `<source/>` is an empty source and is accepted |
+
 ## Microsoft comparison
 
 | Aspect | This project | Microsoft AL extension |
@@ -137,6 +152,7 @@ replaces a symbolic link at the generated file's name rather than writing throug
 
 ## Limitations
 
+- `refresh` reads UTF-8 files with one `<file>` element.
 - `suggest` reuses translations already present in the supplied language file and workspace symbol
   names. It does not call a machine-translation service or an external translation-memory database.
 - Suggestions are reported for review. This command does not rewrite the language file.
