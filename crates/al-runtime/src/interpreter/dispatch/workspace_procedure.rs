@@ -11,11 +11,13 @@ use crate::interpreter::value::{
     ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
 };
 use al_syntax::IdentifierText;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use super::frames::{
     bind_local_vars, bind_object_globals, bind_structured_locals, check_param_type,
-    coerce_int_width, collect_params, collect_return, declared_text_length,
-    default_for_declared_type, subtype_matches, ParamDecl, ReturnDecl,
+    coerce_int_width, declared_text_length, default_for_declared_type, subtype_matches, ParamDecl,
+    Signature,
 };
 use super::{DispatchCtx, MAX_RECURSION_DEPTH};
 
@@ -74,13 +76,13 @@ pub(super) fn dispatch_workspace_procedure(
     };
 
     for path in &candidate_paths {
-        let Some((text, tree)) = ctx.source.get_cached_parse(path) else {
+        let Some(parse) = ctx.source.cached_parse_entry(path) else {
             return crate::interpreter::unsupported_error(format!(
                 "object source '{}' with no coherent cached parse",
                 path.display()
             ));
         };
-
+        let (text, tree) = &*parse;
         let source = text.as_bytes();
         // The target object's own declaration: a file may declare several
         // objects, and the procedure, its globals and the object's identity
@@ -98,41 +100,26 @@ pub(super) fn dispatch_workspace_procedure(
                 path.display()
             ));
         };
-        // Walk the tree for every procedure_declaration with the matching
-        // name, so an overload is chosen by its arguments.
-        // Iterative traversal (rule: no recursion).
-        let mut stack_nodes = vec![root];
-        let mut candidates = Vec::new();
-        while let Some(node) = stack_nodes.pop() {
-            if node.kind() == "procedure_declaration" {
-                let named = node
-                    .child_by_field_name("name")
-                    .and_then(|name| name.utf8_text(source).ok())
-                    .is_some_and(|name| name.unquote_identifier().eq_ignore_ascii_case(procedure));
-                if named {
-                    candidates.push(node);
-                }
-                // Don't descend into procedure bodies when just searching by name.
-                continue;
-            }
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                stack_nodes.push(child);
-            }
-        }
+        let object_procedures = procedures_of(&object_name, &parse, root, ctx);
+        let candidates = object_procedures.named(procedure);
         if candidates.is_empty() {
             continue;
         }
-        candidates.sort_by_key(|node| node.start_byte());
-        let proc_node = match choose_overload(&candidates, source, procedure, &args) {
-            Ok(node) => node,
+        let (nodes, signatures): (Vec<_>, Vec<_>) = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let node = candidate.node(root)?;
+                Some((node, candidate.signature(node, source)))
+            })
+            .unzip();
+        let index = match choose_overload(&signatures, procedure, &args) {
+            Ok(index) => index,
             Err(error) => return error,
         };
         let declaration = Declaration {
-            node: proc_node,
+            node: nodes[index],
             name: procedure,
-            params: collect_params(proc_node, source),
-            return_decl: collect_return(proc_node, source),
+            signature: Arc::clone(&signatures[index]),
         };
         let globals = globals_for_call(
             root,
@@ -199,7 +186,106 @@ pub(super) fn dispatch_workspace_procedure(
     ))
 }
 
-/// The declaration among the same-named `candidates`, in source order, that a
+/// The procedures one object declares, by lowercased name, as read from one
+/// parse of its file.
+pub struct ObjectProcedures {
+    parse: Arc<(String, tree_sitter::Tree)>,
+    by_name: HashMap<String, Vec<CachedProcedure>>,
+}
+
+/// One procedure declaration. Its node borrows the tree, so the byte range is
+/// kept and the node is looked up again for each call.
+struct CachedProcedure {
+    range: std::ops::Range<usize>,
+    signature: OnceLock<Arc<Signature>>,
+}
+
+impl CachedProcedure {
+    fn node<'t>(&self, object: tree_sitter::Node<'t>) -> Option<tree_sitter::Node<'t>> {
+        let mut node = object.descendant_for_byte_range(self.range.start, self.range.end)?;
+        while node.kind() != "procedure_declaration" {
+            node = node.parent()?;
+        }
+        Some(node)
+    }
+
+    fn signature(&self, node: tree_sitter::Node<'_>, source: &[u8]) -> Arc<Signature> {
+        let signature = self
+            .signature
+            .get_or_init(|| Arc::new(Signature::of(node, source)));
+        Arc::clone(signature)
+    }
+}
+
+impl ObjectProcedures {
+    fn read(object: tree_sitter::Node<'_>, parse: &Arc<(String, tree_sitter::Tree)>) -> Self {
+        let mut by_name: HashMap<String, Vec<CachedProcedure>> = HashMap::new();
+        for node in procedure_declarations(object) {
+            if let Some(name) = procedure_name(node, parse.0.as_bytes()) {
+                by_name
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(CachedProcedure {
+                        range: node.byte_range(),
+                        signature: OnceLock::new(),
+                    });
+            }
+        }
+        Self {
+            parse: Arc::clone(parse),
+            by_name,
+        }
+    }
+
+    /// The overloads of `procedure`, in source order.
+    fn named(&self, procedure: &str) -> &[CachedProcedure] {
+        self.by_name
+            .get(&procedure.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The procedures of `object`, read again when `parse` is another parse than
+/// the one they were read from.
+fn procedures_of(
+    object_name: &str,
+    parse: &Arc<(String, tree_sitter::Tree)>,
+    object: tree_sitter::Node<'_>,
+    ctx: &mut DispatchCtx,
+) -> Arc<ObjectProcedures> {
+    let key = object_name.to_ascii_lowercase();
+    if let Some(cached) = ctx.object_procedures.get(&key) {
+        if Arc::ptr_eq(&cached.parse, parse) {
+            return Arc::clone(cached);
+        }
+    }
+    let read = Arc::new(ObjectProcedures::read(object, parse));
+    ctx.object_procedures.insert(key, Arc::clone(&read));
+    read
+}
+
+/// Every `procedure_declaration` under `object`, in source order.
+fn procedure_declarations(object: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+    let mut pending = vec![object];
+    let mut found = Vec::new();
+    while let Some(node) = pending.pop() {
+        if node.kind() == "procedure_declaration" {
+            found.push(node);
+            continue;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    found.sort_by_key(|node| node.start_byte());
+    found
+}
+
+fn procedure_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
+    Some(name.unquote_identifier().into_owned())
+}
+
+/// The index among the same-named `candidates`, in source order, that a
 /// call with `args` runs: its parameter count matches, `check_param_type`
 /// accepts every argument, and a `Record`, `Codeunit` or `Enum` parameter
 /// names the argument's table, object or enum. When several do, the one with
@@ -207,18 +293,17 @@ pub(super) fn dispatch_workspace_procedure(
 /// declared, so `Amount(1)` runs `Amount(A: Integer)` over
 /// `Amount(A: Decimal)`. A lone candidate is returned as it is, and
 /// `run_declaration` reports its mismatch.
-pub(super) fn choose_overload<'t>(
-    candidates: &[tree_sitter::Node<'t>],
-    source: &[u8],
+pub(super) fn choose_overload(
+    candidates: &[Arc<Signature>],
     procedure: &str,
     args: &[Value],
-) -> Result<tree_sitter::Node<'t>, Eval> {
-    if let [only] = candidates {
-        return Ok(*only);
+) -> Result<usize, Eval> {
+    if candidates.len() == 1 {
+        return Ok(0);
     }
-    let mut chosen: Option<(usize, tree_sitter::Node<'t>)> = None;
-    for &candidate in candidates {
-        let params = collect_params(candidate, source);
+    let mut chosen: Option<(usize, usize)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let params = &candidate.params;
         let takes = params.len() == args.len()
             && params.iter().zip(args).all(|(param, arg)| {
                 check_param_type(arg, &param.type_name).is_none()
@@ -236,10 +321,10 @@ pub(super) fn choose_overload<'t>(
             })
             .count();
         if chosen.is_none_or(|(best, _)| exact > best) {
-            chosen = Some((exact, candidate));
+            chosen = Some((exact, index));
         }
     }
-    chosen.map(|(_, node)| node).ok_or_else(|| {
+    chosen.map(|(_, index)| index).ok_or_else(|| {
         let types: Vec<&str> = args.iter().map(Value::type_name).collect();
         // The AL compiler refuses a call no overload takes.
         crate::interpreter::unsupported_error(format!(
@@ -253,8 +338,7 @@ pub(super) fn choose_overload<'t>(
 pub(super) struct Declaration<'t> {
     pub(super) node: tree_sitter::Node<'t>,
     pub(super) name: &'t str,
-    pub(super) params: Vec<ParamDecl>,
-    pub(super) return_decl: Option<ReturnDecl>,
+    pub(super) signature: Arc<Signature>,
 }
 
 /// Where a declaration runs: its file, its object, and the frame state the
@@ -335,34 +419,20 @@ pub(crate) fn calls_try_function(
     else {
         return false;
     };
-    let Some((text, tree)) = ctx.source.get_cached_parse(&path) else {
+    let Some(parse) = ctx.source.cached_parse_entry(&path) else {
         return false;
     };
+    let (text, tree) = &*parse;
     let source = text.as_bytes();
     let root = object_declaration_named(tree.root_node(), source, &target_object)
         .unwrap_or_else(|| tree.root_node());
-    let mut nodes = vec![root];
-    let mut found = false;
-    while let Some(node) = nodes.pop() {
-        if node.kind() == "procedure_declaration" {
-            let named = node
-                .child_by_field_name("name")
-                .and_then(|name| name.utf8_text(source).ok())
-                .is_some_and(|name| name.unquote_identifier().eq_ignore_ascii_case(procedure));
-            if named {
-                if !super::events::is_try_function(node, source) {
-                    return false;
-                }
-                found = true;
-            }
-            continue;
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            nodes.push(child);
-        }
-    }
-    found
+    let mut named = procedure_declarations(root)
+        .into_iter()
+        .filter(|node| {
+            procedure_name(*node, source).is_some_and(|name| name.eq_ignore_ascii_case(procedure))
+        })
+        .peekable();
+    named.peek().is_some() && named.all(|node| super::events::is_try_function(node, source))
 }
 
 fn run_declaration_body(
@@ -375,9 +445,12 @@ fn run_declaration_body(
     let Declaration {
         node: proc_node,
         name: procedure,
+        signature,
+    } = declaration;
+    let Signature {
         params,
         return_decl,
-    } = declaration;
+    } = &*signature;
     let DeclarationSite {
         path,
         source,
@@ -464,7 +537,7 @@ fn run_declaration_body(
         .as_ref()
         .and_then(|r| default_for_declared_type(&r.type_name))
         .unwrap_or(Value::Empty);
-    if let Some(r) = &return_decl {
+    if let Some(r) = return_decl {
         if let Some(name) = &r.name {
             frame.bind(name, return_default.clone());
             if let Some(length) = declared_text_length(&r.type_name) {
@@ -515,7 +588,7 @@ fn run_declaration_body(
             source,
             object_name,
             procedure,
-            &params,
+            params,
             stack,
             ctx,
         ) {
@@ -847,7 +920,7 @@ fn object_globals_match(root: tree_sitter::Node<'_>, wanted: impl Fn(&str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use al_types::ProcedureSource;
 
     use crate::interpreter::dispatch::INTERP_STACK_BYTES;
 
@@ -871,6 +944,42 @@ mod tests {
             Value::Integer(5),
             "Helper.Add(2, 3) should return 5"
         );
+    }
+
+    #[test]
+    fn a_called_object_is_read_once_until_its_source_changes() {
+        let ws = workspace_with_helper();
+        let mut ctx = DispatchCtx::new_pure(ws.clone());
+        let add = |ctx: &mut DispatchCtx| {
+            dispatch_call(
+                Some("Helper"),
+                "Add",
+                vec![Value::Integer(2), Value::Integer(3)],
+                ctx,
+            )
+        };
+        assert_eq!(ok(add(&mut ctx)), Value::Integer(5));
+        let first = Arc::clone(&ctx.object_procedures["helper"]);
+        assert_eq!(ok(add(&mut ctx)), Value::Integer(5));
+        assert!(Arc::ptr_eq(&first, &ctx.object_procedures["helper"]));
+
+        // Longer text before the procedure and another parameter type, so both
+        // the place and the signature read earlier are wrong now.
+        let path = ws.find_by_object_name("Helper").expect("indexed");
+        ws.file_index.add_file(
+            path.clone(),
+            "codeunit 50999 Helper\n{\n    procedure Other()\n    begin\n    end;\n\n    \
+             procedure Add(A: Decimal; B: Integer) Result: Integer\n    begin\n        \
+             Result := A * B * 10;\n    end;\n}\n"
+                .to_string(),
+        );
+        assert_eq!(ok(add(&mut ctx)), Value::Integer(60));
+
+        ws.file_index
+            .add_file(path, "codeunit 50999 Helper\n{\n}\n".to_string());
+        assert!(error_of(add(&mut ctx))
+            .message
+            .contains("procedure not found: Helper.Add"));
     }
 
     #[test]

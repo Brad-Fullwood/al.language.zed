@@ -505,7 +505,7 @@ pub(crate) async fn dispatch_tests_run_batch(
     use al_test::backends::interp::InterpMode;
     use al_test::backends::live_bc::LiveBcMode;
     use al_test::router::RoutingDecision;
-    use al_test::session::{RunOptions, TestEvent, TestId, TestSession};
+    use al_test::session::{ActiveUnits, RunOptions, TestEvent, TestId, TestSession};
     use al_test::TestSelection;
     use tokio::sync::mpsc;
 
@@ -647,8 +647,8 @@ pub(crate) async fn dispatch_tests_run_batch(
     let opts = RunOptions {
         timeout_ms,
         parallel,
-        // No RPC parameter yet; the backend default keeps the live-BC fan-out
-        // inside a typical on-prem concurrent-session limit.
+        // No RPC parameter yet, so `parallel` runs the default number of
+        // codeunits at once.
         max_parallel: None,
         // Validate output paths against project_root — a malicious client
         // could otherwise ask the daemon to overwrite arbitrary files
@@ -757,17 +757,19 @@ pub(crate) async fn dispatch_tests_run_batch(
         .partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::InterpRecord);
 
     let (tx, mut rx) = mpsc::channel::<TestEvent>(256);
+    let units = ActiveUnits::new(&opts);
     let mut run_handles = Vec::new();
     // When dynamic coverage is requested, hold a handle to the interp
     // backend (behind Arc — `run` takes &self) so we can read its aggregated
     // DynamicCoverageReport once the run completes.
     let mut interp_modes_for_report: Vec<std::sync::Arc<InterpMode>> = Vec::new();
     if !interp_tests.is_empty() {
-        let mode = std::sync::Arc::new(if opts.coverage {
+        let mode = if opts.coverage {
             InterpMode::with_coverage(std::sync::Arc::clone(workspace))
         } else {
             InterpMode::new(std::sync::Arc::clone(workspace))
-        });
+        };
+        let mode = std::sync::Arc::new(mode.sharing(&units));
         interp_modes_for_report.push(std::sync::Arc::clone(&mode));
         let tx_interp = tx.clone();
         let opts_for_run = opts.clone();
@@ -779,11 +781,12 @@ pub(crate) async fn dispatch_tests_run_batch(
         }));
     }
     if !record_tests.is_empty() {
-        let mode = std::sync::Arc::new(if opts.coverage {
+        let mode = if opts.coverage {
             InterpMode::with_records_and_coverage(std::sync::Arc::clone(workspace))
         } else {
             InterpMode::with_records(std::sync::Arc::clone(workspace))
-        });
+        };
+        let mode = std::sync::Arc::new(mode.sharing(&units));
         interp_modes_for_report.push(std::sync::Arc::clone(&mode));
         let tx_interp = tx.clone();
         let opts_for_run = opts.clone();

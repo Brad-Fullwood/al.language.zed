@@ -920,6 +920,57 @@ async fn run_batch_applies_the_filter_to_a_codeunit_and_a_method_of_it() {
     }
 }
 
+/// Logic tests and record tests run in two sessions. Without `parallel` the
+/// second waits for the first, so the request lasts at least as long as both
+/// tests together.
+#[tokio::test]
+async fn run_batch_without_parallel_runs_logic_and_record_tests_one_after_the_other() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::sync::Arc::new(ws_with_project(&tmp).await);
+    for (file, source) in [
+        (
+            "Entry.Table.al",
+            "table 50140 \"Busy Entry\"\n{\n    fields\n    {\n        field(1; \"No.\"; Integer) { }\n    }\n    keys\n    {\n        key(PK; \"No.\") { }\n    }\n}\n",
+        ),
+        (
+            "Logic.Codeunit.al",
+            "codeunit 50141 \"Busy Logic\"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Logic()\n    var\n        I: Integer;\n    begin\n        while I < 40000 do I += 1;\n    end;\n}\n",
+        ),
+        (
+            "Records.Codeunit.al",
+            "codeunit 50142 \"Busy Records\"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Records()\n    var\n        Entry: Record \"Busy Entry\";\n        I: Integer;\n    begin\n        Entry.Init();\n        while I < 40000 do I += 1;\n    end;\n}\n",
+        ),
+    ] {
+        ws.file_index.add_file(tmp.path().join(file), source.to_string());
+    }
+    let start = std::time::Instant::now();
+    let response =
+        dispatch_tests_run_batch(&ws, 1, &serde_json::json!({"codeunitIds": [50141, 50142]})).await;
+    let elapsed = start.elapsed().as_millis() as u64;
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("{:?}", response.error));
+    assert_eq!(result["totals"]["passed"], 2, "{result}");
+    let decisions: Vec<_> = result["routing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| route["decision"].as_str().unwrap())
+        .collect();
+    assert_eq!(decisions, ["interp", "interpRecord"]);
+    let in_tests: u64 = result["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|summary| summary["methods"][0]["durationMs"].as_u64().unwrap())
+        .sum();
+    assert!(in_tests > 0);
+    assert!(
+        elapsed >= in_tests,
+        "the tests took {in_tests} ms and the request {elapsed} ms"
+    );
+}
+
 /// One live-only method keeps its whole codeunit on live BC. Every method of
 /// it is reported by name, and the other codeunit still runs here.
 #[tokio::test]

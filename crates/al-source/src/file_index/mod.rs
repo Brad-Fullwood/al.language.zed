@@ -1524,6 +1524,12 @@ impl al_types::ProcedureSource for FileIndex {
     fn get_cached_parse(&self, p: &std::path::Path) -> Option<(String, tree_sitter::Tree)> {
         FileIndex::get_cached_parse(self, p)
     }
+    fn cached_parse_entry(
+        &self,
+        p: &std::path::Path,
+    ) -> Option<std::sync::Arc<(String, tree_sitter::Tree)>> {
+        FileIndex::cached_parse_entry(self, p)
+    }
     fn object_name(&self, p: &std::path::Path) -> Option<String> {
         self.object_info.get(p).map(|i| i.name.clone())
     }

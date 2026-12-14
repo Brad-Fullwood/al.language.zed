@@ -221,6 +221,10 @@ pub struct DispatchCtx {
     /// The workspace's event subscribers, indexed on first raise.
     #[doc(hidden)]
     pub event_subscribers: Option<Arc<events::SubscriberIndex>>,
+    /// The procedures of each workspace object called so far, by lowercased
+    /// object name, each with the parse it was read from.
+    #[doc(hidden)]
+    pub object_procedures: HashMap<String, Arc<workspace_procedure::ObjectProcedures>>,
     /// The workspace's table relations, indexed on the first rename.
     #[doc(hidden)]
     pub relations: Option<Arc<crate::interpreter::records::RelationIndex>>,
@@ -285,6 +289,7 @@ impl DispatchCtx {
             random_state: DEFAULT_RANDOM_SEED,
             expr_fragment_cache: HashMap::new(),
             event_subscribers: None,
+            object_procedures: HashMap::new(),
             relations: None,
             json: Default::default(),
             codeunit_instances: HashMap::new(),

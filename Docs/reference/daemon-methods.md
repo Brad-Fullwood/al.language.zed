@@ -72,6 +72,7 @@ Tests: `tests.discover`, `tests.run`, `tests.coverage`, `tests.run_batch`, `test
 `tests.run` takes `codeunit` (required), `codeunitName`, `method`, `config` and `timeoutMs`.
 `tests.run_batch` takes `codeunitIds` (required), `codeunitNames` and `methodNames` (parallel
 arrays), `filter`, `config`, `parallel`, `timeoutMs`, `junitOut`, `coberturaOut` and `coverage`.
+`parallel` runs up to four codeunits at once, and without it they run one after the other.
 `tests.run_auto` takes the same options without the three arrays. An ID that no object declares, or
 of a codeunit that is not a test codeunit, returns `INVALID_PARAMS` and nothing runs.
 

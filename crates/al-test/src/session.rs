@@ -6,9 +6,11 @@
 //! which lets parallel codeunit runs share one event stream cleanly.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestMethodResult};
@@ -34,8 +36,9 @@ pub struct RunOptions {
     /// Per-test timeout in milliseconds. Backends apply a default if `None`.
     pub timeout_ms: Option<u64>,
     pub parallel: bool,
-    /// Ceiling on codeunit runs in flight at once when `parallel` is set.
-    /// `None` uses [`DEFAULT_MAX_PARALLEL`]. One BC codeunit run holds one
+    /// Ceiling on codeunit runs in flight at once when `parallel` is set,
+    /// applied through [`ActiveUnits`]. `None` uses [`DEFAULT_MAX_PARALLEL`].
+    /// A local run keeps one thread busy per codeunit. One BC codeunit run holds one
     /// server session, and an on-prem NST caps concurrent sessions well below
     /// the number of codeunits in a suite, so an uncapped fan-out turns the
     /// surplus into server errors that read as test failures.
@@ -52,6 +55,65 @@ pub struct RunOptions {
     /// the static call-graph path zero-cost.
     #[serde(default)]
     pub coverage: bool,
+}
+
+/// The codeunit runs active at once, with the most seen so far.
+///
+/// One request can run a session for logic tests beside one for record tests.
+/// Both take a clone of one value, so the ceiling holds for the request.
+#[derive(Debug, Clone)]
+pub struct ActiveUnits {
+    permits: Arc<Semaphore>,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl ActiveUnits {
+    /// One codeunit at a time unless `opts.parallel` is set, and then
+    /// `opts.max_parallel` or [`DEFAULT_MAX_PARALLEL`].
+    pub fn new(opts: &RunOptions) -> Self {
+        let limit = if opts.parallel {
+            opts.max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL)
+        } else {
+            1
+        };
+        Self {
+            permits: Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))),
+            active: Arc::default(),
+            peak: Arc::default(),
+        }
+    }
+
+    /// Wait for room for one more codeunit. It counts as active until the
+    /// returned value is dropped.
+    pub(crate) async fn enter(&self) -> Result<ActiveUnit, TestRunnerError> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|error| TestRunnerError::WorkerFailed(error.to_string()))?;
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(active, Ordering::SeqCst);
+        Ok(ActiveUnit {
+            active: Arc::clone(&self.active),
+            _permit: permit,
+        })
+    }
+
+    /// The most codeunits that were active at once.
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct ActiveUnit {
+    active: Arc<AtomicUsize>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveUnit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Match an AL test method name against the CLI/runtime's simple glob.

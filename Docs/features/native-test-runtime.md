@@ -274,6 +274,11 @@ access, PureLogic fails with a capability error instead of running it against th
   saying the runner stopped waiting for it, and the run goes on to the next test. The runner then
   raises the test's cancel flag, so the body stops at its next check. LiveBcMode makes no
   call to BC. It reports each test routed to it as skipped.
+- **Codeunits at once:** a local run executes one codeunit after the other, and `--parallel` runs up to
+  four at once. Logic tests and record tests of one request share that ceiling. The results have the
+  same order and the same coverage either way. Cancelling the MCP call ends the run, also in the
+  middle of a test. A request from the command line runs to its end when the client leaves. A test body
+  that does not stop after its deadline keeps its thread without counting towards the four.
 - **Lifecycle/handlers:** initialize, test, and cleanup share one per-test record context. Cleanup
   always runs. MessageHandler, ConfirmHandler, StrMenuHandler, and HyperlinkHandler execute locally
   (including `var Reply`/`var Choice` write-back), while handlers requiring real page, report,
