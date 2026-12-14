@@ -60,7 +60,14 @@ the method, so it lists the arguments the method accepts. The full semantics are
 A `uri` or `file` outside the loaded project is refused with `-32002`, for MCP as for every other
 caller, and nothing here reads a file on the caller's behalf. A read-only single-file method can
 be given the source as `text` instead, which the caller already has. A method that rewrites the
-file it names takes no `text` at all. See
+file it names takes no `text` at all.
+
+A tool that reads a document needs `file` or `uri`. Its `inputSchema` lists both as optional, because
+some MCP clients refuse a tool whose schema states the choice with `anyOf` or `oneOf` at the top
+level. Its description names the rule, and a call without a locator answers
+`lint needs the document to read: 'file' (a path) or 'uri' (a file URI)`. A blank locator, `text`
+without a locator, and `file` together with `uri` are refused too. `lint` and `metrics` answer for
+the whole project with `all: true`, which needs no locator and does not read one. See
 [paths and the project boundary](./daemon-methods.md#paths-and-the-project-boundary).
 
 ## Protocol surface

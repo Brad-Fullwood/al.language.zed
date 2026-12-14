@@ -1002,6 +1002,178 @@ fn every_document_tool_accepts_the_document_arguments_its_method_takes() {
     }
 }
 
+fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+}
+
+/// The call every document method gets through `al_call`, and the error text it
+/// answers with.
+async fn document_call_error(
+    workspace: &Arc<Workspace>,
+    method: &str,
+    params: serde_json::Value,
+) -> String {
+    let response = handle_mcp_message(
+        workspace,
+        &Notify::new(),
+        tool_call(
+            "al_call",
+            serde_json::json!({"method": method, "params": params}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["result"]["isError"], true, "{method}: {response}");
+    response["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{method}: no error text in {response}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn every_document_method_names_the_locator_a_call_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = ws();
+    install_project(&workspace, dir.path(), None).await;
+    let (open, other) = (dir.path().join("Open.al"), dir.path().join("Other.al"));
+    for path in [&open, &other] {
+        std::fs::write(path, "codeunit 50100 X\n{\n}\n").unwrap();
+    }
+    let open_uri = url::Url::from_file_path(&open).unwrap();
+    workspace
+        .documents
+        .open(open_uri.clone(), "codeunit 50100 X\n{\n}\n".to_string())
+        .unwrap();
+
+    for method in al_protocol::methods::TEXT_CAPABLE_METHODS {
+        let error = document_call_error(&workspace, method, serde_json::json!({})).await;
+        assert!(
+            error.contains(method) && error.contains("'file'") && error.contains("'uri'"),
+            "{method}: {error}"
+        );
+        assert_eq!(
+            error.contains("'all': true"),
+            matches!(*method, "lint" | "metrics"),
+            "{method}: {error}"
+        );
+        for key in ["file", "uri"] {
+            for blank in ["", "  "] {
+                let error =
+                    document_call_error(&workspace, method, serde_json::json!({key: blank})).await;
+                assert!(
+                    error.contains(&format!("'{key}' must not be empty")),
+                    "{method}: {error}"
+                );
+            }
+        }
+        let error = document_call_error(&workspace, method, serde_json::json!({"text": "x"})).await;
+        assert!(
+            error.contains("'text' needs the 'uri' or 'file'"),
+            "{method}: {error}"
+        );
+        // The document is open, which must not let one locator win silently.
+        let error = document_call_error(
+            &workspace,
+            method,
+            serde_json::json!({"uri": open_uri, "file": other}),
+        )
+        .await;
+        assert!(error.contains("mutually exclusive"), "{method}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn the_whole_project_default_of_lint_and_metrics_needs_no_locator() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = ws();
+    install_project(&workspace, dir.path(), None).await;
+    for method in ["lint", "metrics"] {
+        for params in [
+            serde_json::json!({"all": true}),
+            serde_json::json!({"all": true, "file": "Absent.al"}),
+        ] {
+            let response = handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                tool_call(
+                    "al_call",
+                    serde_json::json!({"method": method, "params": params}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{method}: {response}");
+        }
+    }
+}
+
+/// What the generated schema lets through without a locator, the handler
+/// refuses by name, and the listed description says so before the call.
+#[tokio::test]
+async fn every_document_tool_describes_and_reports_a_missing_locator() {
+    let workspace = ws();
+    let listed = handle_mcp_message(
+        &workspace,
+        &Notify::new(),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await
+    .unwrap();
+    let mut checked = 0;
+    for tool in tools()
+        .iter()
+        .filter(|tool| crate::server::daemon::reads_document(tool.method))
+    {
+        checked += 1;
+        let entry = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == tool.name)
+            .unwrap();
+        let description = entry["description"].as_str().unwrap();
+        assert!(
+            description.contains("Needs 'file' or 'uri'"),
+            "{}: {description}",
+            tool.name
+        );
+        // Some clients refuse a tool whose input schema has a combinator at
+        // the top level.
+        for combinator in ["anyOf", "oneOf", "allOf", "not"] {
+            assert!(
+                entry["inputSchema"].get(combinator).is_none(),
+                "{}",
+                tool.name
+            );
+        }
+        for (arguments, expected) in [
+            (serde_json::json!({}), "needs the document"),
+            (serde_json::json!({"file": ""}), "'file' must not be empty"),
+            (serde_json::json!({"uri": " "}), "'uri' must not be empty"),
+            (serde_json::json!({"text": "x"}), "'text' needs"),
+            (
+                serde_json::json!({"file": "/p/X.al", "uri": "file:///p/X.al"}),
+                "mutually exclusive",
+            ),
+        ] {
+            validate_schema_value(&arguments, &entry["inputSchema"], "arguments").unwrap();
+            let response =
+                handle_mcp_message(&workspace, &Notify::new(), tool_call(tool.name, arguments))
+                    .await
+                    .unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            let error = response["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap();
+            assert!(error.contains(expected), "{}: {error}", tool.name);
+        }
+    }
+    assert!(checked > 0, "no named tool reads a document");
+}
+
 #[test]
 fn mcp_reference_lists_exactly_the_named_tool_registry() {
     let registered = tools()

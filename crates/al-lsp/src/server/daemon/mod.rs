@@ -1543,6 +1543,11 @@ async fn dispatch_method(
     // connection loop restores the original id on the wire.
     let id = req.dispatch_id();
     let params = req.params.unwrap_or(serde_json::Value::Null);
+    if reads_document(&req.method) {
+        if let Err(rejection) = require_document_locator(&req.method, &params) {
+            return rejection.into_response(id);
+        }
+    }
     // Every request that reaches this function comes from the CLI or MCP, so a
     // cloud connection it makes needs the tenant the caller typed
     // (`cliTenant`, with `cliPurpose` for a customer tenant) and checks it
@@ -2296,7 +2301,7 @@ fn path_from_params(params: &serde_json::Value) -> Result<Option<PathBuf>, PathR
     let file_value = params.get("file");
     if uri_value.is_some() && file_value.is_some() {
         return Err(PathRejection::invalid(
-            "'uri' and 'file' are mutually exclusive",
+            "'uri' and 'file' are mutually exclusive, name the document with one of them",
         ));
     }
 
@@ -2431,6 +2436,41 @@ pub(crate) fn reads_document(method: &str) -> bool {
     al_protocol::methods::TEXT_CAPABLE_METHODS.contains(&method)
 }
 
+/// Whether `all: true` makes this document method answer for the whole project.
+fn has_whole_project_default(method: &str) -> bool {
+    matches!(method, "lint" | "metrics")
+}
+
+/// Check how a [`reads_document`] request names its document, before its
+/// dispatcher runs.
+///
+/// A dispatcher reads its position or range first and answers from an open
+/// document when `uri` names one, so a missing, blank or second locator would
+/// otherwise be reported as something else or not at all. `all: true` covers
+/// the project, and a locator beside it is not read.
+fn require_document_locator(method: &str, params: &serde_json::Value) -> Result<(), PathRejection> {
+    let whole_project = has_whole_project_default(method);
+    if whole_project && params.get("all").is_some_and(|all| all != false) {
+        return Ok(());
+    }
+    if path_from_params(params)?.is_some() {
+        return Ok(());
+    }
+    if text_from_params(params)?.is_some() {
+        return Err(PathRejection::invalid(TEXT_WITHOUT_LOCATOR));
+    }
+    let all = if whole_project {
+        ". The method answers for the whole project with 'all': true"
+    } else {
+        ""
+    };
+    Err(PathRejection::invalid(format!(
+        "{method} needs the document to read: 'file' (a path) or 'uri' (a file URI){all}"
+    )))
+}
+
+const TEXT_WITHOUT_LOCATOR: &str = "'text' needs the 'uri' or 'file' it stands for";
+
 /// The document a read-only single-file request works on, and the guard that
 /// removes it again when the caller supplied its text.
 ///
@@ -2456,13 +2496,7 @@ pub(crate) fn read_document_from_params<'a>(
     if let Some(text) = supplied {
         let path = path_from_params(params)
             .map_err(|rejection| rejection.into_response(id))?
-            .ok_or_else(|| {
-                rpc_error(
-                    id,
-                    error_codes::INVALID_PARAMS,
-                    "'text' needs the 'uri' or 'file' it stands for",
-                )
-            })?;
+            .ok_or_else(|| rpc_error(id, error_codes::INVALID_PARAMS, TEXT_WITHOUT_LOCATOR))?;
         if let Ok(inside) = containment::resolve_within_project(workspace, &path) {
             return Err(rpc_error(
                 id,
@@ -2523,7 +2557,13 @@ pub(crate) fn read_document_from_params<'a>(
 
     let uri = match file_uri_from_params(workspace, params) {
         Ok(Some(uri)) => uri,
-        Ok(None) => return Err(invalid_params(id)),
+        Ok(None) => {
+            return Err(rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "name the document with 'file' (a path) or 'uri' (a file URI)",
+            ))
+        }
         Err(rejection) => return Err(rejection.into_response(id)),
     };
     ensure_document(workspace, &uri, id)?;

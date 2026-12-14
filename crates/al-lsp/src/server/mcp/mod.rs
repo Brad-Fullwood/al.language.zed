@@ -61,6 +61,17 @@ fn connects_to_bc(method: &str) -> bool {
         || matches!(method, "debug" | "snapshot" | "profiling")
 }
 
+/// A tool's description, with the locator rule its schema cannot state.
+fn tool_description(tool: &ToolDef) -> String {
+    if !super::daemon::reads_document(tool.method) {
+        return tool.description.to_string();
+    }
+    format!(
+        "{} Needs 'file' or 'uri' to name the document, and refuses both together.",
+        tool.description
+    )
+}
+
 /// A tool's declared schema plus the parameters the dispatch boundary adds.
 ///
 /// `projection` and `scope` are applied to every method that lists, so each
@@ -68,6 +79,11 @@ fn connects_to_bc(method: &str) -> bool {
 /// schema forgot them would reject them (`additionalProperties: false`).
 /// Deriving them from the method keeps the advertised schema and the accepted
 /// arguments the same thing.
+///
+/// The schema of a document tool requires neither `file` nor `uri`, because
+/// JSON Schema states "one of these" with a combinator and some MCP clients
+/// refuse a tool whose input schema has one at the top level. The tool's
+/// description ([`tool_description`]) and the daemon's error name them instead.
 fn tool_schema(tool: &ToolDef) -> serde_json::Value {
     let mut schema = (tool.schema)();
     // `al_call` forwards an arbitrary method, so its `params` object carries
@@ -1020,7 +1036,8 @@ fn tools() -> &'static [ToolDef] {
             name: "al_getdiagnostics",
             method: "lint",
             description: "Run diagnostics on an AL file. Args: file (path) or uri, plus \
-                          text for a file outside the project the daemon may not open.",
+                          text for a file outside the project the daemon may not open. For the \
+                          whole project use al_call with method lint and params {\"all\": true}.",
             schema: || obj_schema(serde_json::json!({"file": {"type": "string"}}), &["file"]),
         },
         ToolDef {
@@ -1639,7 +1656,7 @@ pub(crate) async fn handle_mcp_message(
                 .map(|t| {
                     serde_json::json!({
                         "name": t.name,
-                        "description": t.description,
+                        "description": tool_description(t),
                         "inputSchema": tool_schema(t),
                         "outputSchema": output_schema(t.name),
                     })
