@@ -48,6 +48,13 @@ jobs:
           CI_TIMEOUT_SECONDS: "6000"
           CI_POLL_SECONDS: "30"
 
+      # The CI run that the step above accepts can be days old. An advisory
+      # published since then fails here and stops every build below.
+      - name: Check dependency policy
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          ./scripts/check-dependency-policy.sh
+
   build-binaries:
     name: Build ${{ matrix.target }}
     needs: release-preflight

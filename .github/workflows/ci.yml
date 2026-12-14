@@ -190,6 +190,15 @@ jobs:
         with:
           arguments: --workspace
 
+      # The grammar generator has its own Cargo.lock outside the workspace.
+      # scripts/check-dependency-policy.sh runs the same checks for a release.
+      - name: Run cargo-deny for the grammar generator
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: tree-sitter-al/generator/Cargo.toml
+          arguments: --all-features
+          command: check advisories
+
       # A dependency nothing uses still compiles, still reaches cargo-deny,
       # and hides which crate owns a capability: al-lsp carried thirteen
       # after the al-core split moved their code elsewhere.

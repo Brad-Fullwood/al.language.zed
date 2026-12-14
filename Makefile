@@ -409,7 +409,7 @@ shellcheck:
 # `cargo-deny` job in .github/workflows/ci.yml. zed-al is included deliberately.
 deny:
 	@if command -v cargo-deny >/dev/null 2>&1; then \
-		cargo deny --workspace check; \
+		bash scripts/check-dependency-policy.sh; \
 	else \
 		echo "  SKIPPED: cargo-deny is not installed — CI still runs it (see ci.yml). Install it with 'cargo install cargo-deny --locked'."; \
 	fi

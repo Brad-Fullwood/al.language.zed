@@ -785,30 +785,110 @@ test_release_archive() {
 }
 
 # The live contract wrapper counts the rows of the harness summary table, so a
-# run with skipped steps does not read as a pass for them.
+# run with skipped steps does not read as a pass for them. It refuses an output
+# that is not one complete run.
 test_live_contract_summary() {
-    local script="${REPO}/scripts/live-bc-contracts.sh" table
-    table="$(printf '%s\n' \
-        "--- step publish ---" \
-        "" \
-        "=== Live BC contract summary ===" \
-        "$(printf '%-20s %-6s %-46s detail' step result 'BC API')" \
-        "$(printf '%-20s %-6s %-46s %s' publish PASS 'POST /dev/apps' 'published')" \
-        "$(printf '%-20s %-6s %-46s %s' 'dap attach' SKIP 'debugger hub, dev/debug breakpoints' 'needs a test run')" \
-        "$(printf '%-20s %-6s %-46s %s' 'live test run' SKIP 'TestRunnerHub (no client)' 'no client')" \
-        "$(printf '%-20s %-6s %-46s %s' 'symbol download' PASS 'GET /dev/packages (server route)' 'ok')" \
-        "test result: ok. 1 passed; 0 failed")"
-    # shellcheck disable=SC2016 # $1 and $2 belong to the bash -c script
-    run_cmd bash -c 'printf "%s\n" "$1" | bash "$2" --summarise-steps' _ "${table}" "${script}"
-    expect_exit 0 "live contract summary: the filter runs without live inputs"
+    local script="${REPO}/scripts/live-bc-contracts.sh" head publish dap run snapshot profile symbols tail
+
+    head="$(printf '%s\n' "running 1 test" "--- step publish ---" "" "=== Live BC contract summary ===" \
+        "$(printf '%-20s %-6s %-46s detail' step result 'BC API')")"
+    publish="$(contract_row publish PASS 'POST /dev/apps' 'published')"
+    dap="$(contract_row 'dap attach' SKIP 'debugger hub, dev/debug breakpoints' 'needs a test run')"
+    run="$(contract_row 'live test run' SKIP 'TestRunnerHub (no client)' 'no client')"
+    snapshot="$(contract_row 'snapshot debugging' PASS 'v2.0/{env}/snapshotdebugger/attach' 'ok')"
+    profile="$(contract_row profiling PASS 'snapshotdebugger attach' 'ok')"
+    symbols="$(contract_row 'symbol download' PASS 'GET /dev/packages (server route)' 'ok')"
+    tail="$(printf '%s\n' "ok" "" "test result: ok. 1 passed; 0 failed")"
+
+    summarise_contract "${head}" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    expect_exit 0 "live contract summary: a complete run with skips"
     expect_in stdout "publish              PASS" "live contract summary: the test output passes through"
-    expect_in stdout "Live BC contract steps: 2 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
+    expect_in stdout "Live BC contract steps: 4 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
     expect_in stdout "no evidence for them: dap attach, live test run." "live contract summary: names the skipped steps"
+
+    summarise_contract "running 0 tests" "" "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out"
+    expect_exit 1 "live contract summary: no test matched the name"
+    expect_in stdout "expected 1 contract test to run, found 0" "live contract summary: says that no test ran"
+
+    summarise_contract "running 1 test" "ok"
+    expect_exit 1 "live contract summary: the table is missing"
+    expect_in stdout "expected 1 summary table, found 0" "live contract summary: says that the table is missing"
+
+    summarise_contract "${head}" "${publish}" "${dap}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    expect_exit 1 "live contract summary: a step is missing"
+    expect_in stdout "missing step: live test run" "live contract summary: names the missing step"
+
+    summarise_contract "${head}" "${publish}" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    expect_exit 1 "live contract summary: a repeated step"
+    expect_in stdout "repeated step: publish" "live contract summary: shows the repeated row"
+
+    summarise_contract "${head}" "publish PASS" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    expect_exit 1 "live contract summary: a corrupted row"
+    expect_in stdout "unknown step: publish PASS" "live contract summary: shows the corrupted row"
+
+    summarise_contract "${head}" "${publish/PASS/FAIL}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    expect_exit 1 "live contract summary: a failed step"
+    expect_in stdout "3 passed, 2 skipped, 1 failed." "live contract summary: counts the failed step"
+}
+
+# contract_row <step> <result> <api> <detail>
+contract_row() {
+    printf '%-20s %-6s %-46s %s' "$@"
+}
+
+# Runs the summary over its arguments, one line each.
+summarise_contract() {
+    # shellcheck disable=SC2016 # the positional parameters belong to the bash -c script
+    run_cmd bash -c 'script="$1"; shift; printf "%s\n" "$@" | bash "${script}" --summarise-steps' _ "${script}" "$@"
+}
+
+# A commit whose CI run passed can fail the policy later, when an advisory is
+# published. The release workflow runs the policy again in the job that every
+# build waits for.
+test_dependency_policy() {
+    local g="$t/policy" job
+    mkdir -p "${g}/scripts" "${g}/bin"
+    cp "${REPO}/scripts/check-dependency-policy.sh" "${g}/scripts/"
+    # The stub fails the manifest named in DENY_FAILS and logs each call.
+    cat > "${g}/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "${DENY_LOG}"
+[ "$3" != "${DENY_FAILS:-}" ]
+STUB
+    cp "${g}/bin/cargo" "${g}/bin/cargo-deny"
+    chmod +x "${g}/bin/cargo" "${g}/bin/cargo-deny"
+
+    run_cmd env PATH="${g}/bin:${PATH}" DENY_LOG="${g}/log" bash "${g}/scripts/check-dependency-policy.sh"
+    expect_exit 0 "dependency policy: every graph passes"
+    [ "$(wc -l < "${g}/log")" -eq 3 ] || fail "dependency policy: want 3 graphs, got: $(cat "${g}/log")"
+    pass "dependency policy: checks the workspace, the grammar and its generator"
+
+    : > "${g}/log"
+    run_cmd env PATH="${g}/bin:${PATH}" DENY_LOG="${g}/log" DENY_FAILS=Cargo.toml \
+        bash "${g}/scripts/check-dependency-policy.sh"
+    expect_exit 1 "dependency policy: a failing graph blocks"
+    expect_in stderr "the policy fails for Cargo.toml" "dependency policy: names the failing graph"
+    [ "$(wc -l < "${g}/log")" -eq 3 ] || fail "dependency policy: a failure must not hide the other graphs"
+    pass "dependency policy: the other graphs are still checked"
+
+    run_cmd env PATH=/usr/bin:/bin bash "${g}/scripts/check-dependency-policy.sh"
+    if [ ! -x /usr/bin/cargo-deny ] && [ ! -x /bin/cargo-deny ]; then
+        expect_exit 3 "dependency policy: a missing cargo-deny is an error"
+    fi
+
+    job="$(awk '/^  release-preflight:/ { on = 1; next } on && /^  [a-z]/ { exit } on' \
+        "${REPO}/.github/workflows/release.yml")"
+    grep -qF './scripts/check-dependency-policy.sh' <<< "${job}" \
+        || fail "dependency policy: release-preflight does not run it"
+    grep -q 'needs: release-preflight' "${REPO}/.github/workflows/release.yml" \
+        || fail "dependency policy: the builds do not wait for release-preflight"
+    pass "dependency policy: the release builds wait for it"
 }
 
 main() {
     test_plugin_manual_install
     test_live_contract_summary
+    test_dependency_policy
     test_release_archive
     test_bash32_portability
     test_grammar_ancestry
