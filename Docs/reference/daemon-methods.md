@@ -75,6 +75,10 @@ arrays), `filter`, `config`, `parallel`, `timeoutMs`, `junitOut`, `coberturaOut`
 `tests.run_auto` takes the same options without the three arrays. An ID that no object declares, or
 of a codeunit that is not a test codeunit, returns `INVALID_PARAMS` and nothing runs.
 
+`junitOut` and `coberturaOut` are checked together before a test runs. Two names for one file, a path
+below the other path, a folder, a link, a read-only file or a folder that cannot be written returns
+`INVALID_PARAMS`. `outputPath` of `tests.snapshot_capture` gets the same check.
+
 These methods refuse a parameter they do not take with `INVALID_PARAMS`, because without it the
 request would cover more than the caller meant. The table is `CHECKED_PARAMS` in `daemon/mod.rs`:
 the `tests` methods except the snapshot ones, `source`, `format`, `fix`, `fix.applicationArea`,

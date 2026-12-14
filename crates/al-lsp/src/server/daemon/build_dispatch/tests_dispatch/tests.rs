@@ -995,6 +995,84 @@ async fn run_batch_fails_an_undeclared_method_beside_the_whole_codeunit() {
     }
 }
 
+/// Two reports to one file left only the coverage in it, and a folder at the
+/// second path failed the request after the first report was written. The
+/// paths are checked as a set before any test runs.
+#[tokio::test]
+async fn run_batch_refuses_report_paths_that_cannot_all_be_written() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("reports/folder.xml")).unwrap();
+    std::fs::write(root.join("reports/old.xml"), "earlier report").unwrap();
+    std::fs::hard_link(root.join("reports/old.xml"), root.join("reports/twin.xml")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("reports"), root.join("linked")).unwrap();
+
+    let absolute = root.join("reports/old.xml").display().to_string();
+    let same_file = "name the same file";
+    let mut cases = vec![
+        ("reports/new.xml", "reports/new.xml", same_file),
+        ("reports/old.xml", "./reports/../reports/old.xml", same_file),
+        ("reports/old.xml", absolute.as_str(), same_file),
+        ("reports/new", "reports/new/coverage.xml", "is a folder of"),
+        ("reports/new/junit.xml", "reports/new", "is a folder of"),
+        (
+            "reports/old.xml",
+            "reports/folder.xml",
+            "not a regular file",
+        ),
+        (
+            "reports/folder.xml",
+            "reports/new.xml",
+            "not a regular file",
+        ),
+        (
+            "reports/new.xml",
+            "reports/old.xml/deep/c.xml",
+            "not a folder",
+        ),
+    ];
+    if cfg!(unix) {
+        cases.push(("reports/old.xml", "reports/twin.xml", same_file));
+        cases.push(("reports/old.xml", "linked/old.xml", same_file));
+        cases.push(("linked/new.xml", "reports/new.xml", same_file));
+    }
+    for (junit, cobertura, expected) in cases {
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({
+                "codeunitIds": [50110],
+                "junitOut": junit,
+                "coberturaOut": cobertura,
+            }),
+        )
+        .await;
+        let case = format!("{junit} and {cobertura}");
+        let error = response.error.unwrap_or_else(|| panic!("{case}: accepted"));
+        assert_eq!(error.code, error_codes::INVALID_PARAMS, "{case}: {error}");
+        assert!(error.message.contains(expected), "{case}: {error}");
+    }
+
+    let mut left: Vec<_> = std::fs::read_dir(root.join("reports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["folder.xml", "old.xml", "twin.xml"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("reports/old.xml")).unwrap(),
+        "earlier report"
+    );
+    let history = dispatch_tests_last_results(&ws, 2, &serde_json::json!({})).await;
+    assert_eq!(
+        history.result.expect("history")["results"],
+        serde_json::json!([]),
+        "a refused request runs no test"
+    );
+}
+
 /// An ordinary codeunit and an ID nothing declares were both skipped with the
 /// text for a test that needs a live server, so a misspelled ID looked like a
 /// missing Business Central. Neither can run anywhere, and nothing runs.

@@ -1,11 +1,9 @@
-//! Writing a downloaded snapshot or profile into the output directory.
+//! Writing a downloaded snapshot, a profile or a test report into a folder.
 //!
-//! The daemon checks that `outputDir` is inside the project, and the file name
-//! the download adds to it is checked here. A project can ship a symbolic link
-//! at that name, so the write refuses a link at the destination and any other
-//! entry there that is not a regular file. The same approach as
-//! `write_no_follow` in al-lsp's `daemon/containment.rs`, which al-bc cannot
-//! depend on.
+//! The daemon checks that the folder is inside the project, and the file name
+//! is checked here. A project can ship a symbolic link at that name, so the
+//! write refuses a link at the destination and any other entry there that is
+//! not a regular file. [`crate::output_set`] writes several files together.
 
 use std::path::Path;
 
@@ -35,7 +33,7 @@ fn refuse_existing_non_regular(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn symlink_refusal(path: &Path) -> std::io::Error {
+pub(crate) fn symlink_refusal(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         format!(
@@ -45,7 +43,7 @@ fn symlink_refusal(path: &Path) -> std::io::Error {
     )
 }
 
-fn not_regular_refusal(path: &Path) -> std::io::Error {
+pub(crate) fn not_regular_refusal(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         format!(
@@ -97,6 +95,15 @@ pub(crate) fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io:
         })
 }
 
+/// Who may read the folders and files an [`OutputDir`] creates on Unix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    /// The user alone, for captured data.
+    Owner,
+    /// What the umask allows, or what the replaced file had.
+    Umask,
+}
+
 /// An output folder opened once, so that later writes land in that folder
 /// even when a folder on its path is renamed or replaced by a link.
 ///
@@ -110,6 +117,7 @@ pub(crate) fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io:
 #[derive(Debug)]
 pub struct OutputDir {
     path: std::path::PathBuf,
+    access: FileAccess,
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
 }
@@ -145,8 +153,20 @@ fn open_dir_at(
 impl OutputDir {
     /// Open `dir`, which is `root` or a folder below it, creating missing
     /// folders with mode 0700. The second value is true when `dir` itself was
-    /// created. A link or a file on the path below `root` is refused.
+    /// created. A link or a file on the path below `root` is refused. Files
+    /// written here get mode 0600.
     pub fn open(root: &Path, dir: &Path) -> std::io::Result<(Self, bool)> {
+        Self::open_with(root, dir, FileAccess::Owner)
+    }
+
+    /// [`open`](Self::open) for files that others read, such as the test
+    /// reports a build server collects. New folders and files get the mode the
+    /// umask leaves, and a replaced file keeps its mode.
+    pub fn open_shared(root: &Path, dir: &Path) -> std::io::Result<Self> {
+        Self::open_with(root, dir, FileAccess::Umask).map(|(dir, _)| dir)
+    }
+
+    fn open_with(root: &Path, dir: &Path, access: FileAccess) -> std::io::Result<(Self, bool)> {
         let relative = dir.strip_prefix(root).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -156,6 +176,10 @@ impl OutputDir {
         #[cfg(unix)]
         {
             use std::os::fd::AsFd;
+            let folder_mode: libc::mode_t = match access {
+                FileAccess::Owner => 0o700,
+                FileAccess::Umask => 0o777,
+            };
             let mut current: std::os::fd::OwnedFd = std::fs::File::open(root)?.into();
             let mut created = false;
             for component in relative.components() {
@@ -173,8 +197,9 @@ impl OutputDir {
                         use std::os::fd::AsRawFd;
                         // Safety: `current` is an open folder, `name` a NUL
                         // terminated name.
-                        let made =
-                            unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) };
+                        let made = unsafe {
+                            libc::mkdirat(current.as_raw_fd(), name.as_ptr(), folder_mode)
+                        };
                         if made != 0 {
                             let error = std::io::Error::last_os_error();
                             if error.kind() != std::io::ErrorKind::AlreadyExists {
@@ -201,6 +226,7 @@ impl OutputDir {
             Ok((
                 Self {
                     path: dir.to_path_buf(),
+                    access,
                     fd: current,
                 },
                 created,
@@ -218,6 +244,7 @@ impl OutputDir {
             Ok((
                 Self {
                     path: dir.to_path_buf(),
+                    access,
                 },
                 !existed,
             ))
@@ -234,80 +261,161 @@ impl OutputDir {
     /// regular file at `name` is refused. Returns the path of the file as
     /// the folder was opened.
     pub fn write(&self, name: &str, contents: &[u8]) -> std::io::Result<std::path::PathBuf> {
+        let temp = self.write_temp(name, contents)?;
+        self.replace(&temp, name)
+            .inspect_err(|_| self.discard(&temp))?;
+        Ok(self.path.join(name))
+    }
+
+    /// Write `contents` to a temp file beside `name`, to be moved over `name`
+    /// by [`StagedFile::commit`]. The entry at `name` is checked as in
+    /// [`write`](Self::write) and not changed.
+    pub fn stage(self, name: &str, contents: &[u8]) -> std::io::Result<StagedFile> {
+        let temp = self.write_temp(name, contents)?;
+        Ok(StagedFile {
+            dir: self,
+            temp,
+            name: name.to_string(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn write_temp(&self, name: &str, contents: &[u8]) -> std::io::Result<String> {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::PermissionsExt;
         let target = self.path.join(name);
+        let dir = self.fd.as_raw_fd();
+        let target_name = c_name(std::ffi::OsStr::new(name))?;
+        // Safety: an all zero `stat` is a valid value to be filled in.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // Safety: `dir` is open, the name is NUL terminated, `stat` is valid.
+        let found = unsafe {
+            libc::fstatat(
+                dir,
+                target_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found == 0 {
+            match stat.st_mode & libc::S_IFMT {
+                libc::S_IFREG => {}
+                libc::S_IFLNK => return Err(symlink_refusal(&target)),
+                _ => return Err(not_regular_refusal(&target)),
+            }
+        }
+        let temp = temp_name(name);
+        let temp_c = c_name(std::ffi::OsStr::new(&temp))?;
+        let mode: libc::c_uint = match self.access {
+            FileAccess::Owner => 0o600,
+            FileAccess::Umask => 0o666,
+        };
+        // Safety: as above. `O_EXCL` refuses any entry at the temp name.
+        let fd = unsafe {
+            libc::openat(
+                dir,
+                temp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Safety: `openat` returned a new descriptor that nothing else owns.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // `mode_t` is `u32` on Linux and `u16` on macOS.
+        #[allow(clippy::useless_conversion)]
+        let kept_mode = (found == 0 && self.access == FileAccess::Umask)
+            .then(|| std::fs::Permissions::from_mode(u32::from(stat.st_mode & 0o777)));
+        let written = kept_mode
+            .map_or(Ok(()), |mode| file.set_permissions(mode))
+            .and_then(|()| file.write_all(contents))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        written.inspect_err(|_| self.discard(&temp))?;
+        Ok(temp)
+    }
+
+    #[cfg(not(unix))]
+    fn write_temp(&self, name: &str, contents: &[u8]) -> std::io::Result<String> {
+        use std::io::Write;
+        refuse_existing_non_regular(&self.path.join(name))?;
+        let temp = temp_name(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(&temp))?;
+        let written = file.write_all(contents).and_then(|()| file.sync_all());
+        drop(file);
+        written.inspect_err(|_| self.discard(&temp))?;
+        Ok(temp)
+    }
+
+    /// Rename `temp` over `name`, both in this folder.
+    fn replace(&self, temp: &str, name: &str) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::fd::AsRawFd;
             let dir = self.fd.as_raw_fd();
-            let target_name = c_name(std::ffi::OsStr::new(name))?;
-            // Safety: an all zero `stat` is a valid value to be filled in.
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            // Safety: `dir` is open, the name is NUL terminated, `stat` is valid.
-            let found = unsafe {
-                libc::fstatat(
-                    dir,
-                    target_name.as_ptr(),
-                    &mut stat,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if found == 0 {
-                match stat.st_mode & libc::S_IFMT {
-                    libc::S_IFREG => {}
-                    libc::S_IFLNK => return Err(symlink_refusal(&target)),
-                    _ => return Err(not_regular_refusal(&target)),
-                }
+            let temp = c_name(std::ffi::OsStr::new(temp))?;
+            let name = c_name(std::ffi::OsStr::new(name))?;
+            // Safety: both names are NUL terminated and relative to `dir`.
+            if unsafe { libc::renameat(dir, temp.as_ptr(), dir, name.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let temp_text = format!(
-                ".{name}.{}.{}.tmp",
-                std::process::id(),
-                TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            );
-            let temp = c_name(std::ffi::OsStr::new(&temp_text))?;
-            // Safety: as above. `O_EXCL` refuses any entry at the temp name.
-            let fd = unsafe {
-                libc::openat(
-                    dir,
-                    temp.as_ptr(),
-                    libc::O_WRONLY
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
-                )
-            };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Safety: `openat` returned a new descriptor that nothing else owns.
-            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let written = file.write_all(contents).and_then(|()| file.sync_all());
-            drop(file);
-            let renamed = written.and_then(|()| {
-                // Safety: both names are NUL terminated and relative to `dir`.
-                let moved =
-                    unsafe { libc::renameat(dir, temp.as_ptr(), dir, target_name.as_ptr()) };
-                if moved == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-            if let Err(error) = renamed {
-                // Safety: as above.
-                unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) };
-                return Err(error);
-            }
-            Ok(target)
         }
         #[cfg(not(unix))]
+        std::fs::rename(self.path.join(temp), self.path.join(name))
+    }
+
+    /// Remove a temp file. The caller already has the error to report.
+    fn discard(&self, temp: &str) {
+        #[cfg(unix)]
         {
-            refuse_existing_non_regular(&target)?;
-            write_no_follow_blocking(&target, contents)?;
-            Ok(target)
+            use std::os::fd::AsRawFd;
+            if let Ok(temp) = c_name(std::ffi::OsStr::new(temp)) {
+                // Safety: the name is NUL terminated and relative to the folder.
+                unsafe { libc::unlinkat(self.fd.as_raw_fd(), temp.as_ptr(), 0) };
+            }
         }
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(self.path.join(temp));
+    }
+}
+
+fn temp_name(name: &str) -> String {
+    format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// A complete file beside its destination. Dropping it removes the temp file
+/// and leaves the destination as it was.
+#[derive(Debug)]
+pub struct StagedFile {
+    dir: OutputDir,
+    temp: String,
+    name: String,
+}
+
+impl StagedFile {
+    /// Move the file over its destination. The rename replaces a link planted
+    /// there after the staging instead of following it.
+    pub fn commit(self) -> std::io::Result<()> {
+        // The drop that follows finds no temp file after a rename that worked.
+        self.dir.replace(&self.temp, &self.name)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        self.dir.discard(&self.temp);
     }
 }
 

@@ -1,12 +1,14 @@
 //! Test-runner and coverage dispatchers.
 
 use super::super::containment::{
-    resolve_output_param_within_project, resolve_param_within_project,
+    resolve_output_param_within_project, resolve_param_within_project, stage_outputs,
 };
 use super::super::PathRejection;
 use super::super::{optional_bool_param, optional_bounded_usize_param, rpc_error};
 use super::ERR_NO_PROJECT;
+use al_bc::output_set::{check_targets, OutputTarget};
 use al_protocol::jsonrpc::{error_codes, Response};
+use al_test::output::{cobertura, junit};
 use al_workspace::Workspace;
 use std::path::PathBuf;
 
@@ -502,7 +504,6 @@ pub(crate) async fn dispatch_tests_run_batch(
 ) -> Response {
     use al_test::backends::interp::InterpMode;
     use al_test::backends::live_bc::LiveBcMode;
-    use al_test::output::{cobertura, junit};
     use al_test::router::RoutingDecision;
     use al_test::session::{RunOptions, TestEvent, TestId, TestSession};
     use al_test::TestSelection;
@@ -679,6 +680,16 @@ pub(crate) async fn dispatch_tests_run_batch(
         // the RPC result + emit a dynamic-mode Cobertura doc to `coberturaOut`.
         coverage,
     };
+    let outputs: Vec<OutputTarget> = [
+        ("junitOut", &opts.junit_out),
+        ("coberturaOut", &opts.cobertura_out),
+    ]
+    .into_iter()
+    .filter_map(|(param, path)| path.clone().map(|path| OutputTarget { param, path }))
+    .collect();
+    if let Err(message) = check_targets(&outputs) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
 
     let discovered = match al_analysis::queries::tests::discover_tests(workspace) {
         Ok(discovered) => discovered
@@ -970,49 +981,22 @@ pub(crate) async fn dispatch_tests_run_batch(
         }
     }
 
-    if let Some(path) = &opts.junit_out {
-        if let Err(e) = write_junit_to_path(&summaries, path).await {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("failed to write JUnit output '{}': {e}", path.display()),
-            );
-        }
-    }
-    if let Some(path) = &opts.cobertura_out {
-        // Emit dynamic executed-line coverage when requested; otherwise emit
-        // the historical STATIC call-graph report. The two are unambiguously
-        // distinguished in the emitted XML (coverage-mode attribute + comment).
-        if let Some(report) = &dynamic_coverage {
-            if let Err(e) = write_cobertura_dynamic_to_path(report, path).await {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!(
-                        "failed to write dynamic Cobertura output '{}': {e}",
-                        path.display()
-                    ),
-                );
-            }
-        } else {
-            let coverage = match al_analysis::queries::test_coverage::test_coverage(workspace) {
-                Ok(coverage) => coverage,
-                Err(error) => {
-                    return rpc_error(
-                        id,
-                        error_codes::INTERNAL_ERROR,
-                        &format!("static coverage analysis failed: {error}"),
-                    );
-                }
-            };
-            if let Err(e) = write_cobertura_to_path(&coverage, path).await {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!("failed to write Cobertura output '{}': {e}", path.display()),
-                );
-            }
-        }
+    if let Err(error) = write_reports(
+        workspace,
+        &project_root,
+        outputs,
+        &summaries,
+        dynamic_coverage.as_ref(),
+    )
+    .await
+    {
+        return rpc_error(
+            id,
+            error_codes::INTERNAL_ERROR,
+            &format!(
+                "the test results are in the history, but the reports were not all written: {error}"
+            ),
+        );
     }
 
     let total: usize = summaries.iter().map(|s| s.total).sum();
@@ -1029,12 +1013,6 @@ pub(crate) async fn dispatch_tests_run_batch(
             );
         }
     };
-
-    // Suppress unused warning on imports until junit/cobertura helpers below.
-    let _ = (
-        junit::write_junit::<&mut Vec<u8>>,
-        cobertura::write_cobertura::<&mut Vec<u8>>,
-    );
 
     let mut result_obj = serde_json::json!({
         "summaries": summaries_json,
@@ -1192,17 +1170,6 @@ fn dynamic_coverage_to_json(
     })
 }
 
-async fn write_cobertura_dynamic_to_path(
-    report: &al_runtime::interpreter::coverage::DynamicCoverageReport,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut buf = Vec::new();
-    al_test::output::cobertura::write_cobertura_dynamic(report, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
-}
 pub(in crate::server::daemon) async fn dispatch_tests_run_auto(
     workspace: &std::sync::Arc<Workspace>,
     id: u64,
@@ -1374,28 +1341,52 @@ fn unit_test_result_path(project_root: &std::path::Path) -> std::path::PathBuf {
         .join(format!("{:016x}", hasher.finish()))
         .join("test-results.json")
 }
-async fn write_junit_to_path(
+/// Render every report, write them beside their targets and then replace the
+/// targets. A report that cannot be rendered or stored ends this before any
+/// earlier report is replaced.
+async fn write_reports(
+    workspace: &Workspace,
+    project_root: &std::path::Path,
+    outputs: Vec<OutputTarget>,
     summaries: &[al_test::result::TestCodeunitResult],
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    dynamic_coverage: Option<&al_runtime::interpreter::coverage::DynamicCoverageReport>,
+) -> Result<(), String> {
+    if outputs.is_empty() {
+        return Ok(());
     }
-    let mut buf = Vec::new();
-    al_test::output::junit::write_junit(summaries, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
+    let reports = outputs
+        .into_iter()
+        .map(|target| {
+            let report = render_report(workspace, target.param, summaries, dynamic_coverage)?;
+            Ok((target, report))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    stage_outputs(project_root, reports).await?.commit().await
 }
-async fn write_cobertura_to_path(
-    report: &al_analysis::queries::test_coverage::CoverageReport,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+
+/// The bytes of the report `param` asks for. Cobertura holds the executed
+/// lines when the run collected them and the static call graph otherwise, and
+/// the document names which of the two it is.
+fn render_report(
+    workspace: &Workspace,
+    param: &str,
+    summaries: &[al_test::result::TestCodeunitResult],
+    dynamic_coverage: Option<&al_runtime::interpreter::coverage::DynamicCoverageReport>,
+) -> Result<Vec<u8>, String> {
+    let mut report = Vec::new();
+    if param == "junitOut" {
+        junit::write_junit(summaries, &mut report)
+    } else if let Some(coverage) = dynamic_coverage {
+        cobertura::write_cobertura_dynamic(coverage, &mut report)
+    } else {
+        let coverage = al_analysis::queries::test_coverage::test_coverage(workspace)
+            .map_err(|error| format!("static coverage analysis failed: {error}"))?;
+        cobertura::write_cobertura(&coverage, &mut report)
     }
-    let mut buf = Vec::new();
-    al_test::output::cobertura::write_cobertura(report, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
+    .map_err(|error| format!("render the report for '{param}' failed: {error}"))?;
+    Ok(report)
 }
+
 pub(in crate::server::daemon) fn dispatch_tests_affected(
     workspace: &Workspace,
     id: u64,

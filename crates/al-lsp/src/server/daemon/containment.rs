@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use al_bc::output_set::{OutputTarget, StagedSet};
 use al_workspace::Workspace;
 
 use super::PathRejection;
@@ -179,85 +180,32 @@ fn is_unc(path: &Path) -> bool {
     text.replace('\\', "/").starts_with("//")
 }
 
-/// Write `contents` to `path` without following a symlink at `path` itself.
-///
-/// `resolve_path_within_roots` refuses a symlink it can see, but a link planted
-/// between that check and this write would still capture it. On Unix
-/// `O_NOFOLLOW` closes the window in the kernel. Elsewhere the file is written
-/// to a fresh sibling and renamed, which is not atomic against the same race
-/// but never opens an existing link.
-pub(crate) async fn write_no_follow(path: &Path, contents: Vec<u8>) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || write_no_follow_blocking(&path, &contents))
+/// Write `files` beside their targets below `project_root`. The targets change
+/// in [`StagedOutputs::commit`], and dropping the result removes the staged
+/// files.
+pub(crate) async fn stage_outputs(
+    project_root: &Path,
+    files: Vec<(OutputTarget, Vec<u8>)>,
+) -> Result<StagedOutputs, String> {
+    let root = project_root
+        .canonicalize()
+        .map_err(|error| format!("resolve project root failed: {error}"))?;
+    tokio::task::spawn_blocking(move || StagedSet::stage(&root, files))
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(|error| format!("output staging task failed: {error}"))?
+        .map(StagedOutputs)
 }
 
-#[cfg(unix)]
-fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+pub(crate) struct StagedOutputs(StagedSet);
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to write through the symbolic link at '{}'",
-                        path.display()
-                    ),
-                )
-            } else {
-                error
-            }
-        })?;
-    file.write_all(contents)
-}
-
-#[cfg(not(unix))]
-fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to write through the symbolic link at '{}'",
-                    path.display()
-                ),
-            ));
-        }
+impl StagedOutputs {
+    /// Move every file over its target. The moves run in one blocking task, so
+    /// a request that is cancelled meanwhile does not end between two of them.
+    pub(crate) async fn commit(self) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || self.0.commit())
+            .await
+            .map_err(|error| format!("output replacement task failed: {error}"))?
     }
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "output path has no parent directory",
-        )
-    })?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("out"),
-        std::process::id()
-    ));
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(contents)?;
-    }
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
 }
 
 /// Resolve a user-provided output-file path against `project_root` and reject
@@ -531,40 +479,6 @@ mod tests {
             resolve_path_within_roots(Path::new("out/report.xml"), &root, &project(&root))
                 .is_none()
         );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_symlink_planted_after_the_check_does_not_capture_the_write() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let target = root.join("captured");
-        // The check passes on a path that does not exist; the link appears
-        // between the check and the write, which is the race O_NOFOLLOW closes.
-        let resolved =
-            resolve_path_within_roots(Path::new("results.xml"), &root, &project(&root)).unwrap();
-        std::os::unix::fs::symlink(&target, &resolved).unwrap();
-
-        let error = write_no_follow(&resolved, b"<testsuites/>".to_vec())
-            .await
-            .unwrap_err();
-
-        assert!(!target.exists(), "the write followed the planted link");
-        assert!(
-            error.to_string().contains("symbolic link"),
-            "{error}, raw {:?}",
-            error.raw_os_error()
-        );
-    }
-
-    #[tokio::test]
-    async fn writes_a_plain_output_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("results.xml");
-        write_no_follow(&path, b"<testsuites/>".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "<testsuites/>");
     }
 
     /// A UNC path is rejected before any filesystem call, so Windows never

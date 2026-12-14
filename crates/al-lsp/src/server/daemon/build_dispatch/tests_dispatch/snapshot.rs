@@ -253,6 +253,13 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         Ok(path) => path,
         Err(rejection) => return rejection.into_response(id),
     };
+    let target = OutputTarget {
+        param: "outputPath",
+        path: output.clone(),
+    };
+    if let Err(message) = check_targets(std::slice::from_ref(&target)) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
     let mut breakpoint_files = Vec::with_capacity(raw_breakpoints.len());
     for (index, raw) in raw_breakpoints.iter().enumerate() {
         let Some(file) = raw
@@ -551,16 +558,11 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
             );
         }
     };
-    if let Some(parent) = output.parent() {
-        if let Err(error) = tokio::fs::create_dir_all(parent).await {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("create snapshot output directory failed: {error}"),
-            );
-        }
-    }
-    if let Err(error) = crate::server::daemon::containment::write_no_follow(&output, bytes).await {
+    let written = match stage_outputs(&project_root, vec![(target, bytes)]).await {
+        Ok(staged) => staged.commit().await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = written {
         return rpc_error(
             id,
             error_codes::INTERNAL_ERROR,

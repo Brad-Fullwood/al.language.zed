@@ -244,6 +244,83 @@ async fn mcp_al_call_refuses_an_unread_selection_key_and_a_missing_codeunit() {
     child.start_kill().ok();
 }
 
+/// The server runs under a file size limit, which ends a write part way as a
+/// full disk does. The Cobertura report of this project passes the limit and
+/// the JUnit report does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_test_run_keeps_both_reports_when_the_second_does_not_fit_on_the_disk() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    let procedures: String = (0..2000)
+        .map(|index| format!("    procedure ProcedureWithALongEnoughName{index}() begin end;\n"))
+        .collect();
+    std::fs::write(
+        project.path().join("Big.al"),
+        format!("codeunit 50120 Big\n{{\n{procedures}}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("Tests.al"),
+        "codeunit 50121 Tests\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Good()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    let reports = project.path().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    for name in ["junit.xml", "cobertura.xml"] {
+        std::fs::write(reports.join(name), "earlier").unwrap();
+    }
+
+    // The signal of the limit is ignored, so the write returns an error.
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 100; exec \"$0\" mcp --project \"$1\"")
+        .arg(al_lsp_binary())
+        .arg(project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp` with a file size limit");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "al_call", "arguments": {
+                "method": "tests.run_batch",
+                "params": {
+                    "codeunitIds": [50121],
+                    "junitOut": "reports/junit.xml",
+                    "coberturaOut": "reports/cobertura.xml"
+                }
+            }}
+        }),
+    )
+    .await;
+    let response = read_until_id(&mut reader, 2).await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let message = response.to_string();
+    assert!(message.contains("for 'coberturaOut' failed"), "{message}");
+    for name in ["junit.xml", "cobertura.xml"] {
+        assert_eq!(
+            std::fs::read_to_string(reports.join(name)).unwrap(),
+            "earlier",
+            "{name}"
+        );
+    }
+    let files = std::fs::read_dir(&reports).unwrap().count();
+    assert_eq!(files, 2, "a staged report was left behind");
+
+    child.start_kill().ok();
+}
+
 #[tokio::test]
 async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
     let project = tempfile::tempdir().unwrap();

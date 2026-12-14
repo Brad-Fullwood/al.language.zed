@@ -351,6 +351,13 @@ al-explorer test-snapshot replay <snapshot> --bc-version <current-version> [--co
 characters). Whole-codeunit targets are expanded before routing, so summaries and routing metadata
 contain only selected methods and a filter that matches nothing does not contact live BC.
 
+`--junit-out` and `--cobertura-out` are paths inside the project. Both are checked before a test
+runs, and two names for one file are refused. After the run each report is written in full to a
+hidden temp file beside its path, then the files are renamed over the earlier reports. A full disk or
+an ended process during the write leaves the earlier reports as they were. When a rename fails after
+another one worked, the error lists the replaced and the unchanged files. The results are in the
+history (`test-results`) in both cases. A replaced report keeps its permissions.
+
 MCP `al_runtests` maps to `tests.run_auto`: pure logic and supported workspace records run locally.
 The remaining tests are reported as skipped and need no launch configuration, so `test-run-all` runs every local test
 and exits nonzero only when a local test fails. Its result includes a
