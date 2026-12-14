@@ -216,6 +216,7 @@ pub(super) async fn dispatch_rename(
             Ok(None) => Response::null(id),
             Err(
                 error @ (al_analysis::queries::rename::RenameError::Collision { .. }
+                | al_analysis::queries::rename::RenameError::ChangedMeaning { .. }
                 | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }
                 | al_analysis::queries::rename::RenameError::UnreadableImplementation {
                     ..

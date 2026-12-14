@@ -86,6 +86,18 @@ pub enum RenameError {
         what: &'static str,
         scope: String,
     },
+    /// The rename would make a use refer to another declaration.
+    #[error("renaming '{old_name}' to '{new_name}' would change the meaning of '{used}' at {path}:{line}, which would refer to {what}")]
+    ChangedMeaning {
+        old_name: String,
+        new_name: String,
+        /// The name at the use that would change.
+        used: String,
+        what: String,
+        path: String,
+        /// The 1-based line of the use.
+        line: u32,
+    },
     /// The procedure implements a method of an interface from a package,
     /// which the rename cannot change.
     #[error("'{procedure}' implements a method of interface '{interface}' from package '{package}'; renaming it would leave the interface method without an implementation")]
@@ -133,6 +145,10 @@ pub fn rename(
         return Ok(None);
     };
     let clean_name = clean_name.as_str();
+    let names = capture::Names {
+        old: clean_name,
+        new: &new_name.clean,
+    };
 
     let mut changes: Vec<(Url, Vec<TextEdit>)> = Vec::new();
     let source_bytes = text.as_bytes();
@@ -157,6 +173,7 @@ pub fn rename(
                             d.scope,
                             al_syntax::type_resolver::VariableScope::Local
                                 | al_syntax::type_resolver::VariableScope::Parameter
+                                | al_syntax::type_resolver::VariableScope::ReturnValue
                         )
                     })
                     .unwrap_or(false)
@@ -176,6 +193,7 @@ pub fn rename(
                                     decl.scope,
                                     al_syntax::type_resolver::VariableScope::Local
                                         | al_syntax::type_resolver::VariableScope::Parameter
+                                        | al_syntax::type_resolver::VariableScope::ReturnValue
                                 )
                         })
                 {
@@ -184,6 +202,7 @@ pub fn rename(
                         new_name: existing.name,
                         what: match existing.scope {
                             al_syntax::type_resolver::VariableScope::Parameter => "parameter",
+                            al_syntax::type_resolver::VariableScope::ReturnValue => "return value",
                             _ => "local variable",
                         },
                         scope: proc.name.clone(),
@@ -197,6 +216,13 @@ pub fn rename(
             // local must not rewrite it.
             let cursor_decl = node_decl_loc(workspace, uri, node, source_bytes)?;
             let mut binder = binding::DeclLocCache::new();
+            let file = capture::File::new(workspace, uri, &text, &tree);
+            if let Some(scope) = tree
+                .root_node()
+                .descendant_for_byte_range(proc_start, proc_end)
+            {
+                file.check_other_uses(scope, capture::Reach::Local, false, names)?;
+            }
             let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
             let mut edits: Vec<TextEdit> = Vec::new();
             for r in refs
@@ -213,6 +239,7 @@ pub fn rename(
                 {
                     continue;
                 }
+                file.check_edited_use(r, capture::Reach::Local, names)?;
                 let Some(matched_text) = text.get(r.start_byte..r.end_byte) else {
                     continue;
                 };
@@ -253,6 +280,7 @@ pub fn rename(
         clean_name,
         &new_name.clean,
     )?;
+    let declared = capture::check_declarations(workspace, &targets, names)?;
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = binding::DeclLocCache::new();
@@ -265,11 +293,14 @@ pub fn rename(
     let subscriber_target = subscriber_target_at(node, &text, clean_name);
 
     let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
+    let file = capture::File::new(workspace, uri, &text, &tree);
+    declared.check_record_uses(&file, names)?;
     let mut edits = Vec::new();
     for r in &refs {
         if !targets.contains(&binder.decl_loc_for_reference(workspace, uri, &text, &tree, r)?) {
             continue;
         }
+        declared.check_edited_use(&file, r, names)?;
         if let Some(matched_text) = text.get(r.start_byte..r.end_byte) {
             let replacement = new_name.spelled_over(matched_text);
             edits.push(TextEdit {
@@ -308,6 +339,8 @@ pub fn rename(
         let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
         let refs = al_syntax::find_variable_references(file_tree, file_text, clean_name);
         let file_source_bytes = file_text.as_bytes();
+        let file = capture::File::new(workspace, &file_uri, file_text, file_tree);
+        declared.check_record_uses(&file, names)?;
         let mut edits = Vec::new();
         for r in &refs {
             if !targets.contains(
@@ -315,6 +348,7 @@ pub fn rename(
             ) {
                 continue;
             }
+            declared.check_edited_use(&file, r, names)?;
             if let Some(matched_text) = file_text.get(r.start_byte..r.end_byte) {
                 let replacement = new_name.spelled_over(matched_text);
                 edits.push(TextEdit {
@@ -344,6 +378,7 @@ pub fn rename(
 
 use super::binding::{self, decl_loc, BindKey};
 
+mod capture;
 mod interface_family;
 
 fn node_decl_loc(

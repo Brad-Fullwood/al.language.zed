@@ -246,8 +246,15 @@ pub(crate) fn enclosing_declaration_name(
                 // recognized as its own canonical declaration site. Only treat
                 // this as a declaration site when the cursor is on a name;
                 // otherwise it is a body usage.
+                //
+                // A named return value is a variable of its procedure:
+                // `procedure Sum() Total: Decimal`.
                 let mut names = n.walk();
-                for name in n.children_by_field_name("name", &mut names) {
+                let return_value = n.child_by_field_name("return_var");
+                for name in n
+                    .children_by_field_name("name", &mut names)
+                    .chain(return_value)
+                {
                     if node.start_byte() >= name.start_byte()
                         && node.end_byte() <= name.end_byte()
                     {

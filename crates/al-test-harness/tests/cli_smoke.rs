@@ -778,6 +778,65 @@ fn permission_audit_names_the_clauses_it_could_not_read() {
     );
 }
 
+/// The rename used to leave `Z := Z + 2`, which compiles and turns the total
+/// from 42 into 2. `rename_binding.rs` has the language server side.
+#[test]
+fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
+    const PROBE: &str = r#"codeunit 50110 Probe
+{
+    Subtype = Test;
+    var
+        Z: Integer;
+
+    [Test]
+    procedure VerifyTotal()
+    var
+        Counter: Integer;
+    begin
+        Z := 40;
+        Counter := Z + 2;
+        if Counter <> 42 then
+            Error('Expected 42, got %1', Counter);
+    end;
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("Test.al");
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::write(&file, PROBE).unwrap();
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text)
+    };
+
+    let refused = run(&["--compact", "rename", "Test.al", "10", "10", "Z"]);
+    let after_refusal = std::fs::read_to_string(&file).unwrap();
+    let accepted = run(&["--compact", "rename", "Test.al", "10", "10", "Total"]);
+    let test_run = run(&["--compact", "test-run", "50110"]);
+    let _ = run(&["daemon-shutdown"]);
+
+    assert!(!refused.0, "{}", refused.1);
+    assert!(
+        refused
+            .1
+            .contains("would change the meaning of 'Z' at Test.al:12"),
+        "{}",
+        refused.1
+    );
+    assert_eq!(after_refusal, PROBE);
+    assert!(accepted.0, "{}", accepted.1);
+    assert!(test_run.0, "the test still passes: {}", test_run.1);
+}
+
 fn help_commands() -> BTreeSet<String> {
     let output = Command::new(al_explorer_binary())
         .arg("--help")
