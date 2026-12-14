@@ -145,16 +145,19 @@ fn live_reason(
         .map(|reason| reason.message.clone())
 }
 
-fn test_routing_details(
+/// Where each selected codeunit runs. A codeunit runs locally only when every
+/// discovered `[Test]` method of it fits one of the native capability tiers.
+/// Mixed pure and record codeunits use the record-enabled interpreter. Any
+/// `LiveBc` method keeps the whole codeunit on the server, so its lifecycle
+/// and shared state are not split across backends.
+fn codeunit_routes(
     classifications: &[al_test::router::ClassifyResult],
-    requested: &[al_test::session::TestId],
-) -> Vec<serde_json::Value> {
+) -> std::collections::HashMap<i32, al_test::router::RoutingDecision> {
     use al_test::router::RoutingDecision;
-    use std::collections::HashMap;
 
-    let mut codeunit_route: HashMap<i32, RoutingDecision> = HashMap::new();
+    let mut routes = std::collections::HashMap::new();
     for classification in classifications {
-        codeunit_route
+        routes
             .entry(classification.codeunit_id)
             .and_modify(|decision| {
                 *decision = match (*decision, classification.decision) {
@@ -169,84 +172,94 @@ fn test_routing_details(
             })
             .or_insert(classification.decision);
     }
+    routes
+}
 
+/// The route of one selected codeunit. A test codeunit without methods has
+/// nothing that needs a server.
+fn route_of(
+    routes: &std::collections::HashMap<i32, al_test::router::RoutingDecision>,
+    codeunit: &al_test::SelectedCodeunit,
+) -> al_test::router::RoutingDecision {
+    use al_test::router::RoutingDecision;
+
+    routes
+        .get(&codeunit.codeunit_id)
+        .copied()
+        .unwrap_or(match &codeunit.discovered {
+            Some(_) => RoutingDecision::Interp,
+            None => RoutingDecision::LiveBc,
+        })
+}
+
+fn test_routing_details(
+    classifications: &[al_test::router::ClassifyResult],
+    selection: &al_test::TestSelection,
+) -> Vec<serde_json::Value> {
+    use al_test::router::RoutingDecision;
+
+    fn note(message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "message": message,
+            "file": serde_json::Value::Null,
+            "line": serde_json::Value::Null,
+        })
+    }
+
+    let routes = codeunit_routes(classifications);
     let mut details = Vec::new();
-    for test in requested {
-        let matching = classifications.iter().filter(|classification| {
-            classification.codeunit_id == test.codeunit_id
-                && test
-                    .method_name
-                    .as_ref()
-                    .is_none_or(|method| classification.method_name.eq_ignore_ascii_case(method))
-        });
-        let mut matched = false;
-        for classification in matching {
-            matched = true;
-            let actual = codeunit_route
-                .get(&classification.codeunit_id)
-                .copied()
-                .unwrap_or(RoutingDecision::LiveBc);
-            let mut reasons = classification
-                .reasons
-                .iter()
-                .map(|reason| {
-                    serde_json::json!({
-                        "message": reason.message,
-                        "file": reason.file,
-                        "line": reason.line,
-                    })
+    for codeunit in selection.codeunits() {
+        let actual = route_of(&routes, codeunit);
+        for target in codeunit.targets() {
+            let classification = target.method_name.as_deref().and_then(|method| {
+                classifications.iter().find(|classification| {
+                    classification.codeunit_id == target.codeunit_id
+                        && classification.method_name == method
                 })
-                .collect::<Vec<_>>();
-            if reasons.is_empty() {
-                reasons.push(serde_json::json!({
-                    "message": "no unsupported runtime behavior was detected",
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }));
-            }
-            if actual != classification.decision {
-                let message = match actual {
-                    RoutingDecision::InterpRecord => {
-                        "this codeunit also contains a record-backed test, so its shared lifecycle runs on the local record runtime"
+            });
+            let mut reasons = Vec::new();
+            match classification {
+                Some(classification) => {
+                    reasons.extend(classification.reasons.iter().map(|reason| {
+                        serde_json::json!({
+                            "message": reason.message,
+                            "file": reason.file,
+                            "line": reason.line,
+                        })
+                    }));
+                    if reasons.is_empty() {
+                        reasons.push(note("no unsupported runtime behavior was detected"));
                     }
-                    RoutingDecision::LiveBc => {
-                        "this codeunit also contains a test that requires live BC; codeunit lifecycle and shared state keep every method on one backend"
+                    if actual != classification.decision {
+                        reasons.push(note(match actual {
+                            RoutingDecision::InterpRecord => {
+                                "this codeunit also contains a record-backed test, so its shared lifecycle runs on the local record runtime"
+                            }
+                            RoutingDecision::LiveBc => {
+                                "this codeunit also contains a test that requires live BC; codeunit lifecycle and shared state keep every method on one backend"
+                            }
+                            RoutingDecision::Interp => {
+                                "the complete codeunit is supported by the local interpreter"
+                            }
+                        }));
                     }
-                    RoutingDecision::Interp => {
-                        "the complete codeunit is supported by the local interpreter"
-                    }
-                };
-                reasons.push(serde_json::json!({
-                    "message": message,
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }));
+                }
+                None if codeunit.discovered.is_some() => reasons.push(note(
+                    "the codeunit declares no test method with this name, so the test fails without running",
+                )),
+                None => reasons.push(note(
+                    "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe",
+                )),
             }
             details.push(serde_json::json!({
-                "codeunitId": classification.codeunit_id,
-                "codeunitName": classification.codeunit_name,
-                "methodName": classification.method_name,
-                "classifiedDecision": classification.decision.as_str(),
+                "codeunitId": target.codeunit_id,
+                "codeunitName": target.codeunit_name,
+                "methodName": target.method_name,
+                "classifiedDecision": classification.map(|found| found.decision.as_str()),
                 "decision": actual.as_str(),
                 "runsLocally": actual.runs_locally(),
                 "execution": actual.execution_note(),
                 "reasons": reasons,
-            }));
-        }
-        if !matched {
-            details.push(serde_json::json!({
-                "codeunitId": test.codeunit_id,
-                "codeunitName": test.codeunit_name,
-                "methodName": test.method_name,
-                "classifiedDecision": serde_json::Value::Null,
-                "decision": RoutingDecision::LiveBc.as_str(),
-                "runsLocally": false,
-                "execution": RoutingDecision::LiveBc.execution_note(),
-                "reasons": [{
-                    "message": "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe",
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }],
             }));
         }
     }
@@ -478,6 +491,7 @@ pub(crate) async fn dispatch_tests_run_batch(
     use al_test::output::{cobertura, junit};
     use al_test::router::RoutingDecision;
     use al_test::session::{RunOptions, TestEvent, TestId, TestSession};
+    use al_test::TestSelection;
     use tokio::sync::mpsc;
 
     let codeunit_ids = match optional_array(params, "codeunitIds") {
@@ -588,8 +602,8 @@ pub(crate) async fn dispatch_tests_run_batch(
             codeunit_id,
             method_name
                 .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase(),
+                .map(al_test::selection::al_name_key)
+                .unwrap_or_default(),
         );
         if !requested.insert(request_key) {
             return rpc_error(
@@ -646,7 +660,6 @@ pub(crate) async fn dispatch_tests_run_batch(
             },
             None => None,
         },
-        filter,
         // Opt-in dynamic (executed-line) coverage. When set, interp-routed
         // tests run with a collector and we surface the per-file executed lines in
         // the RPC result + emit a dynamic-mode Cobertura doc to `coberturaOut`.
@@ -654,7 +667,10 @@ pub(crate) async fn dispatch_tests_run_batch(
     };
 
     let discovered = match al_analysis::queries::tests::discover_tests(workspace) {
-        Ok(discovered) => discovered,
+        Ok(discovered) => discovered
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect::<Vec<_>>(),
         Err(error) => {
             return rpc_error(
                 id,
@@ -663,97 +679,52 @@ pub(crate) async fn dispatch_tests_run_batch(
             );
         }
     };
-    if let Some(pattern) = opts.filter.as_deref() {
-        let mut filtered = Vec::new();
-        for test in tests {
-            match test.method_name.as_deref() {
-                Some(method) if al_test::session::method_name_matches(method, pattern) => {
-                    filtered.push(test);
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(codeunit) = discovered
-                        .iter()
-                        .find(|codeunit| codeunit.id == test.codeunit_id)
-                    {
-                        filtered.extend(
-                            codeunit
-                                .tests
-                                .iter()
-                                .filter(|method| {
-                                    al_test::session::method_name_matches(&method.name, pattern)
-                                })
-                                .map(|method| al_test::session::TestId {
-                                    codeunit_id: test.codeunit_id,
-                                    codeunit_name: test.codeunit_name.clone(),
-                                    method_name: Some(method.name.clone()),
-                                }),
-                        );
-                    } else {
-                        // Preserve conservative behavior for a caller-supplied
-                        // codeunit absent from workspace discovery; the live
-                        // backend can list and filter its methods.
-                        filtered.push(test);
-                    }
-                }
-            }
-        }
-        tests = filtered;
-        if tests.is_empty() && !codeunit_ids.is_empty() {
+    // Routing, the backends, the summaries and every report read this one
+    // selection, so they agree on which tests the request names.
+    let selection = match TestSelection::resolve(&tests, &discovered, filter.as_deref()) {
+        Ok(selection) => selection,
+        Err(al_test::TestRunnerError::FilterMatchedNothing { pattern, .. }) => {
             return rpc_error(
                 id,
                 error_codes::INVALID_PARAMS,
                 &format!("test filter '{pattern}' matched no requested test methods"),
             );
         }
-    }
-    let expected_summary_ids = tests
-        .iter()
-        .map(|test| test.codeunit_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    let classifications = match al_test::router::classify_codeunits(workspace, &discovered) {
-        Ok(classifications) => classifications,
         Err(error) => {
             return rpc_error(
                 id,
                 error_codes::INTERNAL_ERROR,
-                &format!("test routing analysis failed: {error}"),
+                &format!("test selection failed: {error}"),
             );
         }
     };
-    let routing = test_routing_details(&classifications, &tests);
-    // A codeunit is executed locally only when every discovered [Test] method
-    // fits one of the native capability tiers. Mixed pure/record codeunits use
-    // the record-enabled interpreter; any LiveBc method keeps the
-    // whole codeunit on the authoritative server so codeunit-level lifecycle
-    // and shared state cannot be split across backends.
-    let mut local_capability: std::collections::HashMap<i32, (bool, bool)> =
-        std::collections::HashMap::new();
-    for c in &classifications {
-        let (is_local, needs_records) = match c.decision {
-            RoutingDecision::Interp => (true, false),
-            RoutingDecision::InterpRecord => (true, true),
-            RoutingDecision::LiveBc => (false, false),
+    let selected_ids = selection
+        .codeunits()
+        .iter()
+        .map(|codeunit| codeunit.codeunit_id)
+        .collect::<Vec<_>>();
+    let expected_summary_ids = selected_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let selected_declarations = selection.discovered();
+    let classifications =
+        match al_test::router::classify_codeunits(workspace, &selected_declarations) {
+            Ok(classifications) => classifications,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("test routing analysis failed: {error}"),
+                );
+            }
         };
-        local_capability
-            .entry(c.codeunit_id)
-            .and_modify(|state| {
-                state.0 &= is_local;
-                state.1 |= needs_records;
-            })
-            .or_insert((is_local, needs_records));
-    }
-    let (local_tests, live_tests): (Vec<TestId>, Vec<TestId>) = tests.into_iter().partition(|t| {
-        local_capability
-            .get(&t.codeunit_id)
-            .is_some_and(|(is_local, _)| *is_local)
-    });
-    let (record_tests, interp_tests): (Vec<TestId>, Vec<TestId>) =
-        local_tests.into_iter().partition(|t| {
-            local_capability
-                .get(&t.codeunit_id)
-                .is_some_and(|(_, needs_records)| *needs_records)
-        });
+    let routing = test_routing_details(&classifications, &selection);
+    let routes = codeunit_routes(&classifications);
+    let (live_tests, local_tests) =
+        selection.partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::LiveBc);
+    let (record_tests, interp_tests) = local_tests
+        .partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::InterpRecord);
 
     let (tx, mut rx) = mpsc::channel::<TestEvent>(256);
     let mut run_handles = Vec::new();
@@ -794,6 +765,7 @@ pub(crate) async fn dispatch_tests_run_batch(
         }));
     }
     let live_codeunit_ids = live_tests
+        .codeunits()
         .iter()
         .map(|test| test.codeunit_id)
         .collect::<std::collections::BTreeSet<_>>();
@@ -895,6 +867,9 @@ pub(crate) async fn dispatch_tests_run_batch(
             ),
         );
     }
+
+    // The local and live backends finish in any order.
+    summaries.sort_by_key(|summary| selected_ids.iter().position(|id| *id == summary.id));
 
     // Once every backend has finished, read the interpreter's aggregated
     // dynamic (executed-line) coverage. `None` unless coverage was requested; an

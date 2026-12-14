@@ -258,6 +258,12 @@ access, PureLogic fails with a capability error instead of running it against th
   LiveBc with file/line reasons.
 - **Whole codeunits:** a codeunit runs locally only when every discovered test is local. Mixed
   Interp/InterpRecord codeunits use WithRecords. Any LiveBc method keeps the whole codeunit on BC.
+- **Selection:** a request is matched with the workspace once (`al-test/src/selection.rs`), and
+  routing, both backends, the summaries, history, JUnit, coverage and mutation testing read that
+  match. A codeunit named without a method runs every test it declares, also when the request names
+  one of its methods too. Names compare as AL names, without quotes and in any case, and the answer
+  uses the declared spelling. A name the codeunit does not declare fails. Codeunits are reported in
+  the order the request names them, and each test of a codeunit that needs BC is skipped by name.
 - **Entry points:** single-codeunit, batch, automatic/MCP, and TUI runs use the same router.
 - **Backends:** InterpMode executes the test bodies with per-test deadlines (30 s by default) and
   parallel codeunit support. A test body still running 5 s after its deadline fails with a message

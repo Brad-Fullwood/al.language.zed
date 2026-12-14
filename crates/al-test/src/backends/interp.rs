@@ -1,9 +1,9 @@
 //! Interpreter backend — runs AL test procedures through the pure-Rust
 //! tree-walking interpreter.
 //!
-//! `InterpMode` implements `TestSession`. For each `TestId` it:
-//!  1. Discovers the test procedure in the workspace via
-//!     `queries::tests::discover_tests`.
+//! `InterpMode` implements `TestSession`. For each method of the
+//! [`TestSelection`] it:
+//!  1. Takes the codeunit's declaration from the selection.
 //!  2. Finds the procedure body node in the cached parse tree.
 //!  3. Builds a `CallFrame` and runs `eval_stmt` over the body.
 //!  4. Maps the resulting `Eval` to a `TestMethodResult`.
@@ -13,7 +13,6 @@
 //! per-test timeout, and channel-closed detection.
 
 use al_syntax::IdentifierText;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,8 +25,9 @@ use tree_sitter::Node;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestFailureKind, TestMethodResult, TestStatus};
-use crate::session::{method_name_matches, RunOptions, TestEvent, TestId, TestSession};
-use al_analysis::queries::tests::{discover_tests, TestCodeunit};
+use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
+use crate::session::{RunOptions, TestEvent, TestSession};
+use al_analysis::queries::tests::TestCodeunit;
 use al_runtime::interpreter::coverage::{Coverage, DynamicCoverageReport};
 use al_runtime::interpreter::dispatch::{DispatchCtx, DispatchMode, TestHandlers};
 use al_runtime::interpreter::eval_stmt::eval_stmt;
@@ -137,7 +137,7 @@ impl InterpMode {
 impl TestSession for InterpMode {
     async fn run(
         &self,
-        tests: Vec<TestId>,
+        tests: TestSelection,
         opts: RunOptions,
         tx: mpsc::Sender<TestEvent>,
     ) -> Result<(), TestRunnerError> {
@@ -157,86 +157,21 @@ impl TestSession for InterpMode {
 
         let timeout_dur = Duration::from_millis(opts.timeout_ms.unwrap_or(30_000));
 
-        // Discover all test codeunits once (async workspace reads are not needed —
-        // `discover_tests` is sync and reads from the cached file_index).
-        let ws_for_discover = Arc::clone(&self.workspace);
-        let codeunits = tokio::task::spawn_blocking(move || discover_tests(&ws_for_discover))
-            .await
-            .map_err(worker_join_error)??;
-
-        // Group TestIds by codeunit_id, deduplicating identical
-        // (codeunit_id, method_name) targets. A malformed RPC call can repeat
-        // the same TestId; without this guard the interpreter would run the
-        // procedure once per duplicate and `from_methods` would count each
-        // duplicate, inflating the SuiteComplete/SessionComplete tallies.
-        let mut seen: HashSet<(i32, Option<String>)> = HashSet::new();
-        let mut grouped: HashMap<i32, Vec<Option<String>>> = HashMap::new();
-        for test_id in &tests {
-            let methods = match (&test_id.method_name, opts.filter.as_deref()) {
-                (Some(method), Some(pattern)) if !method_name_matches(method, pattern) => {
-                    Vec::new()
-                }
-                (Some(method), _) => vec![Some(method.clone())],
-                (None, Some(pattern)) => codeunits
-                    .iter()
-                    .find(|codeunit| codeunit.id == test_id.codeunit_id)
-                    .into_iter()
-                    .flat_map(|codeunit| &codeunit.tests)
-                    .filter(|test| method_name_matches(&test.name, pattern))
-                    .map(|test| Some(test.name.clone()))
-                    .collect(),
-                (None, None) => vec![None],
-            };
-            for method in methods {
-                if !seen.insert((test_id.codeunit_id, method.clone())) {
-                    continue;
-                }
-                grouped.entry(test_id.codeunit_id).or_default().push(method);
-            }
-        }
-
-        // A filter that selects nothing is a typo in the pattern far more often
-        // than it is an empty suite, so it must not print a green summary over
-        // zero tests.
-        if let Some(pattern) = opts.filter.as_deref() {
-            if !tests.is_empty() && grouped.is_empty() {
-                return Err(TestRunnerError::FilterMatchedNothing {
-                    pattern: pattern.to_string(),
-                    requested: tests.len(),
-                });
-            }
-        }
-
         let mut all_summaries: Vec<TestCodeunitResult> = Vec::new();
-
-        let work: Vec<(i32, String, Vec<Option<String>>)> = grouped
-            .into_iter()
-            .map(|(codeunit_id, methods)| {
-                let name = tests
-                    .iter()
-                    .find(|t| t.codeunit_id == codeunit_id)
-                    .map(|t| t.codeunit_name.clone())
-                    .unwrap_or_else(|| format!("codeunit_{codeunit_id}"));
-                (codeunit_id, name, methods)
-            })
-            .collect();
 
         if opts.parallel {
             let mut join_set: JoinSet<Result<Vec<TestEvent>, TestRunnerError>> = JoinSet::new();
 
-            for (codeunit_id, codeunit_name, methods) in work {
+            for codeunit in tests.codeunits() {
                 let ws = Arc::clone(&self.workspace);
-                let codeunits_clone = codeunits.clone();
+                let codeunit = codeunit.clone();
                 let collect_coverage = self.collect_coverage;
                 let dispatch_mode = self.dispatch_mode;
                 let coverage = Arc::clone(&self.coverage);
                 join_set.spawn_blocking(move || {
                     run_codeunit_interp(
                         &ws,
-                        &codeunits_clone,
-                        codeunit_id,
-                        &codeunit_name,
-                        &methods,
+                        &codeunit,
                         timeout_dur,
                         dispatch_mode,
                         collect_coverage,
@@ -255,20 +190,16 @@ impl TestSession for InterpMode {
                 }
             }
         } else {
-            for (codeunit_id, codeunit_name, methods) in work {
+            for codeunit in tests.codeunits() {
                 let ws = Arc::clone(&self.workspace);
-                let codeunits_clone = codeunits.clone();
-                let name_clone = codeunit_name.clone();
+                let codeunit = codeunit.clone();
                 let collect_coverage = self.collect_coverage;
                 let dispatch_mode = self.dispatch_mode;
                 let coverage = Arc::clone(&self.coverage);
                 let events = tokio::task::spawn_blocking(move || {
                     run_codeunit_interp(
                         &ws,
-                        &codeunits_clone,
-                        codeunit_id,
-                        &name_clone,
-                        &methods,
+                        &codeunit,
                         timeout_dur,
                         dispatch_mode,
                         collect_coverage,
@@ -316,17 +247,9 @@ fn worker_join_error(error: tokio::task::JoinError) -> TestRunnerError {
     })
 }
 
-// Workspace, codeunit list and codeunit identity come from the caller loop;
-// timeout, dispatch mode, coverage flag and coverage sink are run options the
-// caller already unpacked from RunOptions. Regrouping them here would put the
-// options back together only to take them apart again.
-#[allow(clippy::too_many_arguments)]
 fn run_codeunit_interp(
     workspace: &Arc<Workspace>,
-    codeunits: &[TestCodeunit],
-    codeunit_id: i32,
-    codeunit_name: &str,
-    methods: &[Option<String>],
+    codeunit: &SelectedCodeunit,
     timeout_dur: Duration,
     dispatch_mode: DispatchMode,
     collect_coverage: bool,
@@ -334,41 +257,20 @@ fn run_codeunit_interp(
 ) -> Result<Vec<TestEvent>, TestRunnerError> {
     let mut events = Vec::new();
     let mut method_results: Vec<TestMethodResult> = Vec::new();
+    let codeunit_id = codeunit.codeunit_id;
+    // The interpreter uses this name as the current object of the call frame,
+    // so an unqualified call to a sibling procedure resolves only under the
+    // declared name, which the selection carries.
+    let codeunit_name = codeunit.codeunit_name.as_str();
 
-    let cu = codeunits.iter().find(|c| c.id == codeunit_id);
-
-    // `tests/run` substitutes the ID as a string when the caller named only an
-    // ID, and the interpreter uses this name as the current object of the call
-    // frame, so an unqualified call to a sibling procedure would look up an
-    // object called "50144". The discovered codeunit carries the real name.
-    let codeunit_name = cu.map_or(codeunit_name, |c| c.name.as_str());
-
-    let proc_list: Vec<String> = if methods.iter().any(|m| m.is_some()) {
-        methods.iter().filter_map(|m| m.clone()).collect()
-    } else if let Some(cu) = cu {
-        cu.tests.iter().map(|t| t.name.clone()).collect()
-    } else {
-        vec![]
-    };
-
-    if proc_list.is_empty() {
-        events.push(TestEvent::SuiteComplete {
-            codeunit_id,
-            summary: TestCodeunitResult::from_methods(
-                codeunit_name.to_string(),
-                codeunit_id,
-                vec![],
-            ),
-        });
-        return Ok(events);
-    }
-
-    for proc_name in &proc_list {
-        let id = TestId {
-            codeunit_id,
-            codeunit_name: codeunit_name.to_string(),
-            method_name: Some(proc_name.clone()),
-        };
+    for id in codeunit.targets() {
+        // A codeunit the workspace does not declare has no method list, and
+        // its one failure carries the codeunit's name.
+        let proc_name = id
+            .method_name
+            .as_deref()
+            .unwrap_or(codeunit_name)
+            .to_string();
         events.push(TestEvent::CaseStarted { id: id.clone() });
 
         // Do not leak stateful test-library stubs between test methods.
@@ -377,13 +279,13 @@ fn run_codeunit_interp(
         let start = Instant::now();
         let body = {
             let workspace = Arc::clone(workspace);
-            let cu = cu.cloned();
+            let cu = codeunit.discovered.clone();
             let codeunit_name = codeunit_name.to_string();
             let proc_name = proc_name.clone();
             move |cancel| {
                 run_procedure_interp(
                     &workspace,
-                    cu.as_ref(),
+                    cu.as_deref(),
                     &codeunit_name,
                     &proc_name,
                     Limits {
@@ -758,9 +660,7 @@ fn configured_handlers(
         .iter()
         .find(|test| test.name.eq_ignore_ascii_case(proc_name))
     else {
-        return Err(format!(
-            "test procedure '{proc_name}' is absent from discovered codeunit '{codeunit_name}'"
-        ));
+        return Err(undeclared_method(proc_name, codeunit_name));
     };
     for handler_name in &test.handler_functions {
         let Some(handler) = find_procedure_node(root, source, handler_name) else {
@@ -943,15 +843,34 @@ async fn send_event(tx: &mpsc::Sender<TestEvent>, event: TestEvent) -> Result<()
 mod tests {
     use super::*;
     use crate::session::RunOptions;
+    use crate::session::TestId;
     use tokio::sync::mpsc;
 
     fn make_session() -> InterpMode {
         InterpMode::new(Arc::new(Workspace::new()))
     }
 
+    /// What the dispatcher does with a request: match it with the workspace.
+    fn select(session: &InterpMode, tests: &[TestId], filter: Option<&str>) -> TestSelection {
+        let discovered: Vec<_> = al_analysis::queries::tests::discover_tests(&session.workspace)
+            .expect("discovery")
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        TestSelection::resolve(tests, &discovered, filter).expect("selection")
+    }
+
     async fn collect_events(
         session: &InterpMode,
         tests: Vec<TestId>,
+        opts: RunOptions,
+    ) -> Vec<TestEvent> {
+        collect_selected_events(session, select(session, &tests, None), opts).await
+    }
+
+    async fn collect_selected_events(
+        session: &InterpMode,
+        tests: TestSelection,
         opts: RunOptions,
     ) -> Vec<TestEvent> {
         let (tx, mut rx) = mpsc::channel(256);
@@ -1405,17 +1324,16 @@ mod tests {
             std::path::PathBuf::from("/tmp/FilteredTests.Codeunit.al"),
             source.to_string(),
         );
-        let events = collect_events(
-            &InterpMode::new(Arc::new(workspace)),
-            vec![TestId {
-                codeunit_id: 50111,
-                codeunit_name: "Filtered Tests".to_string(),
-                method_name: None,
-            }],
-            RunOptions {
-                filter: Some("Keep*".to_string()),
-                ..Default::default()
-            },
+        let session = InterpMode::new(Arc::new(workspace));
+        let whole = [TestId {
+            codeunit_id: 50111,
+            codeunit_name: "Filtered Tests".to_string(),
+            method_name: None,
+        }];
+        let events = collect_selected_events(
+            &session,
+            select(&session, &whole, Some("Keep*")),
+            RunOptions::default(),
         )
         .await;
         assert!(events.iter().any(|event| {
@@ -1501,7 +1419,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(256);
         session
-            .run(tests, RunOptions::default(), tx)
+            .run(select(&session, &tests, None), RunOptions::default(), tx)
             .await
             .expect("run must succeed");
 
@@ -1768,7 +1686,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(256);
         session
-            .run(tests, RunOptions::default(), tx)
+            .run(select(&session, &tests, None), RunOptions::default(), tx)
             .await
             .expect("run must succeed");
 

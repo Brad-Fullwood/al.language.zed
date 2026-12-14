@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestMethodResult};
+use crate::selection::TestSelection;
 
 /// Codeunit runs in flight at once when `RunOptions::max_parallel` is unset.
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
@@ -44,7 +45,6 @@ pub struct RunOptions {
     pub junit_out: Option<PathBuf>,
     /// If set, write a Cobertura XML coverage report to this path.
     pub cobertura_out: Option<PathBuf>,
-    pub filter: Option<String>,
     /// Opt-in dynamic coverage. When `true`, interpreter-routed tests
     /// run with a statement/branch collector attached (`InterpMode::with_coverage`)
     /// so the caller can surface *executed-line* coverage — over the daemon RPC
@@ -143,7 +143,7 @@ pub enum TestEvent {
 pub trait TestSession: Send + Sync {
     async fn run(
         &self,
-        tests: Vec<TestId>,
+        tests: TestSelection,
         opts: RunOptions,
         tx: mpsc::Sender<TestEvent>,
     ) -> Result<(), TestRunnerError>;

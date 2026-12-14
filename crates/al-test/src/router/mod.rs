@@ -212,7 +212,7 @@ pub fn classify_all(workspace: &Workspace) -> Result<Vec<ClassifyResult>, Routin
 /// computed `discover_tests` don't pay for it twice).
 pub fn classify_codeunits(
     workspace: &Workspace,
-    codeunits: &[TestCodeunit],
+    codeunits: &[impl std::borrow::Borrow<TestCodeunit>],
 ) -> Result<Vec<ClassifyResult>, RoutingError> {
     let (insight, cached_graph) = workspace.get_or_build_call_graph()?;
     drop(cached_graph);
@@ -226,6 +226,7 @@ pub fn classify_codeunits(
     let catalog = build_procedure_catalog(workspace);
     let mut out = Vec::new();
     for cu in codeunits {
+        let cu: &TestCodeunit = cu.borrow();
         let codeunit_start = out.len();
         // Tests live only in codeunits. The file's first object may be a
         // table the test codeunit follows, which made every test "absent

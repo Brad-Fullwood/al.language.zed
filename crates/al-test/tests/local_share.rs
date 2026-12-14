@@ -15,11 +15,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use al_analysis::queries::tests::discover_tests;
 use al_runtime::interpreter::value::UNSUPPORTED_PREFIX;
 use al_test::backends::interp::InterpMode;
 use al_test::router::{classify_all, RoutingDecision};
 use al_test::session::{RunOptions, TestEvent, TestId, TestSession};
-use al_test::TestStatus;
+use al_test::{TestSelection, TestStatus};
 use al_workspace::Workspace;
 use tokio::sync::mpsc;
 
@@ -93,7 +94,13 @@ async fn measure(folders: &[&str]) -> (Counts, Vec<String>, Vec<String>) {
         timeout_ms: Some(30_000),
         ..RunOptions::default()
     };
-    session.run(local, options, tx).await.expect("run");
+    let discovered: Vec<_> = discover_tests(&workspace)
+        .expect("discover")
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let selection = TestSelection::resolve(&local, &discovered, None).expect("selection");
+    session.run(selection, options, tx).await.expect("run");
     let mut reasons = Vec::new();
     while let Ok(event) = rx.try_recv() {
         if let TestEvent::CaseResult { result, .. } = event {

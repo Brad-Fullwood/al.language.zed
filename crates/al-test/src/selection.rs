@@ -1,0 +1,350 @@
+//! The tests one run covers, normalized once.
+//!
+//! A request can name a codeunit, methods of it, or both, in any order and
+//! spelling. [`TestSelection`] turns it into one entry per codeunit with the
+//! declared method names, and the router's report, the backends, the result
+//! summaries, the history, JUnit, coverage and mutation testing all read that.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use al_analysis::queries::tests::TestCodeunit;
+use al_syntax::IdentifierText;
+
+use crate::error::TestRunnerError;
+use crate::session::{method_name_matches, TestId};
+
+/// The key two spellings of one AL name share: no quotes, case folded.
+pub fn al_name_key(name: &str) -> String {
+    name.unquote_identifier().to_lowercase()
+}
+
+/// What a run reports for a method its codeunit does not declare.
+pub(crate) fn undeclared_method(method: &str, codeunit: &str) -> String {
+    format!("test procedure '{method}' is absent from discovered codeunit '{codeunit}'")
+}
+
+/// One codeunit of a run.
+#[derive(Debug, Clone)]
+pub struct SelectedCodeunit {
+    pub codeunit_id: i32,
+    /// The declared name, or the name the request gave for a codeunit the
+    /// workspace does not declare.
+    pub codeunit_name: String,
+    /// The workspace declaration. `None` when the workspace has no test
+    /// codeunit with this ID.
+    pub discovered: Option<Arc<TestCodeunit>>,
+    /// The methods to run, each once. A whole codeunit lists its methods in
+    /// declaration order, followed by requested names it does not declare.
+    /// `None` is the whole of a codeunit whose methods the workspace does not
+    /// know.
+    pub methods: Option<Vec<String>>,
+}
+
+impl SelectedCodeunit {
+    /// Whether `method` is missing from a codeunit the workspace declares.
+    pub fn lacks_method(&self, method: &str) -> bool {
+        self.discovered.as_ref().is_some_and(|codeunit| {
+            let key = al_name_key(method);
+            !codeunit
+                .tests
+                .iter()
+                .any(|test| al_name_key(&test.name) == key)
+        })
+    }
+
+    /// What a backend runs for this codeunit: one target per method, or one
+    /// for the codeunit itself when its methods are not known.
+    pub fn targets(&self) -> Vec<TestId> {
+        let target = |method_name| TestId {
+            codeunit_id: self.codeunit_id,
+            codeunit_name: self.codeunit_name.clone(),
+            method_name,
+        };
+        match &self.methods {
+            Some(methods) => methods.iter().cloned().map(Some).map(target).collect(),
+            None => vec![target(None)],
+        }
+    }
+}
+
+/// The tests one run covers: each codeunit once, in the order the request
+/// first named it.
+#[derive(Debug, Clone, Default)]
+pub struct TestSelection {
+    codeunits: Vec<SelectedCodeunit>,
+}
+
+impl TestSelection {
+    /// Match `requested` with the workspace's test codeunits.
+    ///
+    /// A target without a method selects every test of its codeunit, whatever
+    /// else the request names there. `filter` then keeps the methods whose name
+    /// it matches. A codeunit whose methods are not known is kept, because
+    /// nothing here can rule it out.
+    pub fn resolve(
+        requested: &[TestId],
+        discovered: &[Arc<TestCodeunit>],
+        filter: Option<&str>,
+    ) -> Result<Self, TestRunnerError> {
+        let mut by_id: HashMap<i32, &Arc<TestCodeunit>> = HashMap::with_capacity(discovered.len());
+        for codeunit in discovered {
+            by_id.entry(codeunit.id).or_insert(codeunit);
+        }
+
+        let mut order: Vec<i32> = Vec::new();
+        let mut targets: HashMap<i32, Vec<&TestId>> = HashMap::new();
+        for target in requested {
+            targets
+                .entry(target.codeunit_id)
+                .or_insert_with(|| {
+                    order.push(target.codeunit_id);
+                    Vec::new()
+                })
+                .push(target);
+        }
+
+        let mut codeunits = Vec::with_capacity(order.len());
+        for codeunit_id in order {
+            let targets = &targets[&codeunit_id];
+            let codeunit = by_id.get(&codeunit_id).map(|found| Arc::clone(found));
+            let methods = match (selected_methods(codeunit.as_deref(), targets), filter) {
+                (Some(methods), Some(pattern)) => {
+                    let kept: Vec<String> = methods
+                        .into_iter()
+                        .filter(|method| method_name_matches(method, pattern))
+                        .collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    Some(kept)
+                }
+                (methods, _) => methods,
+            };
+            codeunits.push(SelectedCodeunit {
+                codeunit_id,
+                codeunit_name: codeunit.as_ref().map_or_else(
+                    || targets[0].codeunit_name.clone(),
+                    |codeunit| codeunit.name.clone(),
+                ),
+                discovered: codeunit,
+                methods,
+            });
+        }
+
+        // A filter that selects nothing is a typo in the pattern far more often
+        // than it is an empty suite, so it must not print a green summary over
+        // zero tests.
+        match filter {
+            Some(pattern) if codeunits.is_empty() && !requested.is_empty() => {
+                Err(TestRunnerError::FilterMatchedNothing {
+                    pattern: pattern.to_string(),
+                    requested: requested.len(),
+                })
+            }
+            _ => Ok(Self { codeunits }),
+        }
+    }
+
+    pub fn codeunits(&self) -> &[SelectedCodeunit] {
+        &self.codeunits
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.codeunits.is_empty()
+    }
+
+    /// The workspace declarations of the selected codeunits, for the router.
+    pub fn discovered(&self) -> Vec<Arc<TestCodeunit>> {
+        self.codeunits
+            .iter()
+            .filter_map(|codeunit| codeunit.discovered.clone())
+            .collect()
+    }
+
+    /// Split off the codeunits `wanted` accepts. Both halves keep their order.
+    pub fn partition(self, wanted: impl FnMut(&SelectedCodeunit) -> bool) -> (Self, Self) {
+        let (accepted, rest) = self.codeunits.into_iter().partition(wanted);
+        (
+            Self {
+                codeunits: accepted,
+            },
+            Self { codeunits: rest },
+        )
+    }
+}
+
+/// The methods `targets` select from one codeunit, each once and spelled as
+/// declared. `None` is the whole of a codeunit that is not in the workspace.
+fn selected_methods(codeunit: Option<&TestCodeunit>, targets: &[&TestId]) -> Option<Vec<String>> {
+    let declared: Vec<&str> = codeunit
+        .map(|codeunit| codeunit.tests.iter().map(|test| test.name.as_str()))
+        .into_iter()
+        .flatten()
+        .collect();
+    let whole = targets.iter().any(|target| target.method_name.is_none());
+    if whole && codeunit.is_none() {
+        return None;
+    }
+    let spelled: HashMap<String, &str> = declared
+        .iter()
+        .rev()
+        .map(|name| (al_name_key(name), *name))
+        .collect();
+    let named = targets
+        .iter()
+        .filter_map(|target| target.method_name.as_deref());
+
+    let mut seen = HashSet::new();
+    let mut methods = Vec::new();
+    for name in declared.iter().copied().filter(|_| whole).chain(named) {
+        let key = al_name_key(name);
+        let name = spelled.get(&key).copied().unwrap_or(name);
+        if seen.insert(key) {
+            methods.push(name.to_string());
+        }
+    }
+    Some(methods)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use al_analysis::queries::tests::TestProcedure;
+
+    fn codeunit(id: i32, name: &str, methods: &[&str]) -> TestCodeunit {
+        TestCodeunit {
+            name: name.to_string(),
+            id,
+            file: format!("{name}.al"),
+            tests: methods
+                .iter()
+                .zip(1..)
+                .map(|(name, line)| TestProcedure {
+                    name: name.to_string(),
+                    line,
+                    handler_functions: Vec::new(),
+                })
+                .collect(),
+            test_initializers: Vec::new(),
+            test_cleanups: Vec::new(),
+        }
+    }
+
+    fn target(codeunit_id: i32, method: Option<&str>) -> TestId {
+        TestId {
+            codeunit_id,
+            codeunit_name: codeunit_id.to_string(),
+            method_name: method.map(str::to_string),
+        }
+    }
+
+    /// A codeunit name and its selected methods.
+    type Selected = (String, Option<Vec<String>>);
+
+    fn resolve(
+        targets: &[(i32, Option<&str>)],
+        filter: Option<&str>,
+    ) -> Result<Vec<Selected>, TestRunnerError> {
+        let targets: Vec<TestId> = targets
+            .iter()
+            .map(|(id, method)| target(*id, *method))
+            .collect();
+        let discovered = [
+            codeunit(50110, "First", &["Good", "Bad", "Über Test"]),
+            codeunit(50111, "Second", &["Other"]),
+            codeunit(50112, "Empty", &[]),
+        ]
+        .map(Arc::new);
+        Ok(TestSelection::resolve(&targets, &discovered, filter)?
+            .codeunits()
+            .iter()
+            .map(|codeunit| (codeunit.codeunit_name.clone(), codeunit.methods.clone()))
+            .collect())
+    }
+
+    fn names(methods: &[&str]) -> Option<Vec<String>> {
+        Some(methods.iter().map(|name| name.to_string()).collect())
+    }
+
+    #[test]
+    fn the_whole_codeunit_wins_over_its_methods_in_either_order() {
+        for targets in [
+            [(50110, None), (50110, Some("Bad"))],
+            [(50110, Some("Bad")), (50110, None)],
+        ] {
+            assert_eq!(
+                resolve(&targets, None).unwrap(),
+                [("First".to_string(), names(&["Good", "Bad", "Über Test"]))]
+            );
+        }
+    }
+
+    #[test]
+    fn names_compare_as_al_names_and_take_the_declared_spelling() {
+        assert_eq!(
+            resolve(
+                &[
+                    (50110, Some("ÜBER TEST")),
+                    (50110, Some("\"good\"")),
+                    (50110, Some("GOOD")),
+                ],
+                None
+            )
+            .unwrap(),
+            [("First".to_string(), names(&["Über Test", "Good"]))]
+        );
+    }
+
+    #[test]
+    fn codeunits_keep_the_order_of_the_request() {
+        let selected = resolve(
+            &[
+                (50111, None),
+                (50110, Some("Good")),
+                (50111, Some("Other")),
+                (59999, None),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            selected,
+            [
+                ("Second".to_string(), names(&["Other"])),
+                ("First".to_string(), names(&["Good"])),
+                ("59999".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_undeclared_method_is_kept_after_the_declared_ones() {
+        assert_eq!(
+            resolve(&[(50111, Some("Nope")), (50111, None)], None).unwrap(),
+            [("Second".to_string(), names(&["Other", "Nope"]))]
+        );
+        assert_eq!(
+            resolve(&[(50112, None)], None).unwrap(),
+            [("Empty".to_string(), names(&[]))]
+        );
+    }
+
+    #[test]
+    fn the_filter_drops_codeunits_it_empties_and_refuses_to_select_nothing() {
+        assert_eq!(
+            resolve(&[(50110, None), (50111, None)], Some("g*")).unwrap(),
+            [("First".to_string(), names(&["Good"]))]
+        );
+        assert_eq!(
+            resolve(&[(50110, None), (59999, None)], Some("zz*")).unwrap(),
+            [("59999".to_string(), None)],
+            "a codeunit with unknown methods cannot be ruled out"
+        );
+        assert!(matches!(
+            resolve(&[(50110, None), (50110, Some("Good"))], Some("zz*")),
+            Err(TestRunnerError::FilterMatchedNothing { requested: 2, .. })
+        ));
+        assert!(resolve(&[], Some("zz*")).unwrap().is_empty());
+    }
+}
