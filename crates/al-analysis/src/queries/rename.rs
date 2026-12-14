@@ -379,7 +379,7 @@ pub fn rename(
 use super::binding::{self, decl_loc, BindKey};
 
 mod capture;
-mod interface_family;
+pub(in crate::queries) mod interface_family;
 
 fn node_decl_loc(
     workspace: &Workspace,

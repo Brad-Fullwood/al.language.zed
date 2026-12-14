@@ -9,13 +9,14 @@
 //! that method: the interface methods (also through `extends`) and the
 //! matching procedure of each workspace object that implements one of them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use url::Url;
 
 use super::{BindKey, RenameError};
+use crate::queries::code_actions::contains_identifier_ignore_ascii_case;
 use crate::queries::{Position, Range};
 use al_workspace::Workspace;
 
@@ -243,6 +244,130 @@ fn package_interface_method(
             interface: entry.name.clone(),
             package: entry.package.clone(),
         })
+}
+
+/// Whether a procedure of `object` with this name and number of parameters can
+/// be a member of an interface the object implements, directly or through
+/// `extends`. `current` is the document that holds `object` and `open` the
+/// other open documents, which are read in place of their saved files.
+///
+/// An interface that is not found or has a syntax error can declare any
+/// member, so the answer is then yes.
+pub(in crate::queries) fn may_implement_interface_method(
+    workspace: &Workspace,
+    current: (&Url, &str, &tree_sitter::Tree),
+    open: &HashMap<PathBuf, Arc<String>>,
+    object: tree_sitter::Node<'_>,
+    name: &str,
+    parameters: usize,
+) -> bool {
+    let (url, text, tree) = current;
+    let mut pending = clause_names(object, text.as_bytes(), &["implements"]);
+    if pending.is_empty() {
+        return false;
+    }
+    let sources = source_interfaces(workspace, url, text, tree, open);
+    let mut seen = HashSet::new();
+    while let Some(interface) = pending.pop() {
+        if !seen.insert(interface.clone()) {
+            continue;
+        }
+        let short = interface.rsplit('.').next().unwrap_or(&interface);
+        let is_it = |candidate: &str| {
+            let candidate = candidate.to_lowercase();
+            candidate == interface || candidate == short
+        };
+        let mut found = false;
+        for declared in sources.iter().filter(|declared| is_it(&declared.name)) {
+            found = true;
+            let required = declared.procedures.iter().any(|procedure| {
+                procedure.name.eq_ignore_ascii_case(name)
+                    && procedure.parameters.len() == parameters
+            });
+            if declared.has_error || required {
+                return true;
+            }
+            pending.extend(declared.implements.iter().cloned());
+        }
+        for declared in workspace
+            .symbols
+            .get_by_kind(al_symbols::ObjectKind::Interface)
+            .iter()
+            .filter(|entry| {
+                !entry.synthetic
+                    && !al_symbols::source_availability::is_workspace_package(&entry.package)
+                    && is_it(&entry.name)
+            })
+        {
+            found = true;
+            if declared.methods.iter().any(|method| {
+                method.name.eq_ignore_ascii_case(name) && method.parameters.len() == parameters
+            }) {
+                return true;
+            }
+            pending.extend(
+                declared
+                    .extends
+                    .iter()
+                    .chain(&declared.implements)
+                    .map(|base| base.to_lowercase()),
+            );
+        }
+        if !found {
+            return true;
+        }
+    }
+    false
+}
+
+/// The interfaces the project's source declares, open documents first. A
+/// cancelled request gets the ones read so far. The caller then finds an
+/// interface missing or answers for a result nobody reads.
+fn source_interfaces(
+    workspace: &Workspace,
+    url: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    open: &HashMap<PathBuf, Arc<String>>,
+) -> Vec<Object> {
+    let mentions_interface =
+        |text: &str| contains_identifier_ignore_ascii_case(text.as_bytes(), b"interface");
+    let mut objects = Vec::new();
+    let current_path = url.to_file_path().unwrap_or_default();
+    objects_of(&current_path, url, text, tree, &mut objects);
+    for (path, _) in open.iter().filter(|(_, text)| mentions_interface(text)) {
+        if al_project::cancel::cancelled() {
+            break;
+        }
+        let Ok(url) = Url::from_file_path(path) else {
+            continue;
+        };
+        if let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, &url) {
+            objects_of(path, &url, &text, &tree, &mut objects);
+        }
+    }
+    let indexed: Vec<PathBuf> = workspace
+        .file_index
+        .files
+        .iter()
+        .filter(|entry| *entry.key() != current_path && !open.contains_key(entry.key()))
+        .filter(|entry| mentions_interface(entry.value()))
+        .map(|entry| entry.key().clone())
+        .collect();
+    for path in indexed {
+        if al_project::cancel::cancelled() {
+            break;
+        }
+        let (Ok(url), Some(entry)) = (
+            Url::from_file_path(&path),
+            workspace.file_index.cached_parse_entry(&path),
+        ) else {
+            continue;
+        };
+        objects_of(&path, &url, &entry.0, &entry.1, &mut objects);
+    }
+    objects.retain(Object::is_interface);
+    objects
 }
 
 /// `names` and every interface of the workspace they extend, in lowercase.

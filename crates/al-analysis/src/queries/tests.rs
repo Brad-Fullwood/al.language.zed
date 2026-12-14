@@ -629,23 +629,7 @@ fn collect_test_procs_iterative(
 }
 
 fn handler_functions(proc_node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
-    let mut attributes = Vec::new();
-    let mut cursor = proc_node.walk();
-    attributes.extend(
-        proc_node
-            .children(&mut cursor)
-            .filter(|node| node.kind() == "attribute"),
-    );
-    let mut sibling = proc_node.prev_sibling();
-    while let Some(node) = sibling {
-        match node.kind() {
-            "attribute" => attributes.push(node),
-            "comment" => {}
-            _ => break,
-        }
-        sibling = node.prev_sibling();
-    }
-    for attribute in attributes {
+    for attribute in procedure_attributes(proc_node) {
         let text = attribute.utf8_text(source).unwrap_or("").trim();
         let Some(open) = text.find('(') else { continue };
         let name = text[..open].trim().trim_start_matches('[').trim();
@@ -672,34 +656,35 @@ fn handler_functions(proc_node: tree_sitter::Node, source: &[u8]) -> Vec<String>
     Vec::new()
 }
 
-fn has_test_attribute(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
-    // In AL tree-sitter grammar, attributes are children of procedure_declaration
+/// The attributes of a procedure: those inside its declaration and those right
+/// before it, with comments between them skipped.
+pub(in crate::queries) fn procedure_attributes(
+    proc_node: tree_sitter::Node<'_>,
+) -> Vec<tree_sitter::Node<'_>> {
+    let mut attributes = Vec::new();
     let mut cursor = proc_node.walk();
-    for child in proc_node.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            if let Ok(text) = child.utf8_text(source) {
-                if is_test_attribute(text) {
-                    return true;
-                }
-            }
-        }
-    }
+    attributes.extend(
+        proc_node
+            .children(&mut cursor)
+            .filter(|node| node.kind() == "attribute"),
+    );
     let mut sibling = proc_node.prev_sibling();
-    while let Some(s) = sibling {
-        match s.kind() {
-            "attribute" => {
-                if let Ok(text) = s.utf8_text(source) {
-                    if is_test_attribute(text) {
-                        return true;
-                    }
-                }
-            }
+    while let Some(node) = sibling {
+        match node.kind() {
+            "attribute" => attributes.push(node),
             "comment" => {}
             _ => break,
         }
-        sibling = s.prev_sibling();
+        sibling = node.prev_sibling();
     }
-    false
+    attributes
+}
+
+fn has_test_attribute(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
+    procedure_attributes(proc_node)
+        .iter()
+        .filter_map(|attribute| attribute.utf8_text(source).ok())
+        .any(is_test_attribute)
 }
 
 /// Return true if the attribute text is `[Test]` (case-insensitive, not TestPermissions etc.).
