@@ -70,6 +70,29 @@ file it names takes no `text` at all. See
 `tools/call` → `{ content, structuredContent, isError }`. `structuredContent` preserves the daemon
 JSON and may add agent diagnostics or blocked-test routing context.
 
+### Outcome of a call
+
+An automation that decides whether to go on reads `structuredContent.outcome`. Every answer of a
+named tool and of `al_call` has it.
+
+| outcome | Meaning | `isError` | `success` |
+|---|---|---|---|
+| succeeded | All of the work was done. A query that found problems, or nothing, has succeeded, and so has a test run where some tests passed and the others were skipped | false | true |
+| partial | Some of the work failed: a download of several packages, a mutation run with unscored mutants, a sort that refused some files | true | true |
+| failed | The build has errors, a test failed, every download failed, or a capture or replay failed | true | true |
+| failed with `error` in place of `result` | The daemon method did not run to its end, for example for a missing parameter | true | false |
+| skipped | Every selected test was skipped | false | false |
+| empty | There was nothing to act on: no test, no dependency, no debug session, no translatable text | false | false for a test run, else true |
+
+`success` is the older field and says that the method answered with a result. Its one other meaning
+is kept for existing clients: it is false when a test run ran no test, with `noTestRan` and
+`noTestRanReason`. `outcomeDetail` has the reason for every outcome other than `succeeded`, such as
+the first compiler error or the first failed test. The first `content` block stays the JSON of the
+result, and the next block reads `Outcome: failed. <detail>`.
+
+A JSON-RPC `error` means that the request itself was wrong: an unknown tool, or arguments that do
+not match `inputSchema`. No tool ran.
+
 `tools/call` runs concurrently with the reader loop, so `ping` and the other lifecycle methods stay
 responsive during a long call, and `notifications/cancelled` aborts the matching call by
 `requestId`. Work already handed to an external process, such as a build or a live BC test run,

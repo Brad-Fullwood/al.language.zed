@@ -515,6 +515,110 @@ end;
         .is_some_and(|reasons| !reasons.is_empty()));
 }
 
+/// A build with errors and a red test run answer with a result, and the call
+/// is marked as an error. The named tool and `al_call` answer alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_operation_is_an_error_for_the_named_tool_and_al_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+        "version":"1.0.0.0","platform":"26.0.0.0","application":"26.0.0.0","runtime":"15.0",
+        "idRanges":[{"from":50100,"to":50199}]}"#;
+    std::fs::write(dir.path().join("app.json"), manifest).unwrap();
+    let tests = dir.path().join("Tests.Codeunit.al");
+    let codeunit = |body: &str| format!("codeunit 50100 Tests {{ {body} }}");
+    let passing = "Subtype = Test; [Test] procedure Good() begin end;";
+    let failing = "[Test] procedure Bad() begin Error('expected one'); end;";
+
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let root = dir.path().to_path_buf();
+        async move {
+            let workspace = ws();
+            al_workspace::initialize_core_workspace(&workspace, &root)
+                .await
+                .unwrap();
+            let result = handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }),
+            )
+            .await
+            .expect("response")["result"]
+                .clone();
+            validate_schema_value(&result["structuredContent"], &output_schema(name), "output")
+                .unwrap_or_else(|error| panic!("{error}: {result}"));
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                result["structuredContent"]["result"],
+                "the first block is the result"
+            );
+            result
+        }
+    };
+    let check = |result: &serde_json::Value, error: bool, success: bool, outcome: &str| {
+        let structured = &result["structuredContent"];
+        assert_eq!(result["isError"], error, "{result}");
+        assert_eq!(structured["success"], success, "{result}");
+        assert_eq!(structured["outcome"], outcome, "{result}");
+        match structured["outcomeDetail"].as_str() {
+            Some(detail) => assert_eq!(
+                result["content"][1]["text"],
+                format!("Outcome: {outcome}. {detail}")
+            ),
+            None => assert_eq!(outcome, "succeeded", "{result}"),
+        }
+    };
+
+    for (name, arguments) in [
+        ("al_runtests", serde_json::json!({})),
+        ("al_call", serde_json::json!({"method": "tests.run_auto"})),
+    ] {
+        for (body, error, success, outcome) in [
+            (format!("{passing} {failing}"), true, true, "failed"),
+            (passing.to_string(), false, true, "succeeded"),
+            (String::new(), false, false, "empty"),
+        ] {
+            std::fs::write(&tests, codeunit(&body)).unwrap();
+            let result = call(name, arguments.clone()).await;
+            check(&result, error, success, outcome);
+            let no_test_ran = &result["structuredContent"]["noTestRan"];
+            assert_eq!(no_test_ran.as_bool(), (!success).then_some(true));
+        }
+    }
+    for (name, arguments) in [
+        ("al_build", serde_json::json!({})),
+        ("al_call", serde_json::json!({"method": "compile"})),
+    ] {
+        let result = call(name, arguments).await;
+        check(&result, true, true, "failed");
+        let detail = result["structuredContent"]["outcomeDetail"].as_str();
+        assert!(detail.unwrap().contains("AL1022"), "{result}");
+    }
+}
+
+/// A call that could not index the project answers in the advertised shape.
+#[test]
+fn an_index_error_matches_the_output_schema() {
+    for (params, method) in [
+        (serde_json::json!({"name": "al_build"}), "compile"),
+        (
+            serde_json::json!({"name": "al_call", "arguments": {"method": "deps"}}),
+            "deps",
+        ),
+    ] {
+        let call = serde_json::json!({"id": 4, "method": "tools/call", "params": params});
+        let response = index_error_result(&call, "no app.json");
+        let structured = &response["result"]["structuredContent"];
+        validate_schema_value(structured, &output_schema("al_build"), "output").unwrap();
+        assert_eq!(response["id"], 4);
+        assert_eq!(structured["method"], method);
+        assert_eq!(structured["outcome"], "failed");
+    }
+}
+
 #[tokio::test]
 async fn tools_call_unknown_tool_is_an_error() {
     let resp = handle_mcp_message(
@@ -1289,6 +1393,7 @@ fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
 fn structured_content_matches_output_schema() {
     let diagnostics = serde_json::json!({
         "success": true,
+        "outcome": "succeeded",
         "tool": "al_getdiagnostics",
         "method": "lint",
         "result": [{"message": "Field has no DataClassification", "line": 3}],
@@ -1306,6 +1411,7 @@ fn structured_content_matches_output_schema() {
     ] {
         let build = serde_json::json!({
             "success": true,
+            "outcome": "succeeded",
             "tool": "al_build",
             "method": "compile",
             "result": {

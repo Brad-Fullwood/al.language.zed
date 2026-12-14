@@ -131,7 +131,7 @@ Current MCP tools:
   the session in launch style and refuses `breakOnNext` and `sessionId`. There is no `attach`
   command. The session supports conditional
   breakpoints, state, stack, locals/globals/expansion, evaluate, step, continue, history and stop).
-- `al_build` - compile the project and return success, diagnostics, and `.app` path.
+- `al_build` - compile the project and return success, diagnostics, and `.app` path. Every tool answer has an `outcome`, and a build with errors or a red test run sets `isError`.
 - `al_downloadsymbols` - download dependency symbol packages into `.alpackages`.
 - `al_symbolsearch` - fuzzy-search symbols across workspace and packages.
 - `al_getdiagnostics` - run diagnostics for an AL file.

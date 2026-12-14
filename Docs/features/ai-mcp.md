@@ -14,7 +14,9 @@ every daemon method is available to MCP. The named tools are shortcuts for commo
 
 Standard MCP handshake: `initialize` (returns capabilities + serverInfo), `ping`, `tools/list`
 (returns each tool's name, description, input schema, and result-specific output schema), and
-`tools/call` (returns `{ content, structuredContent, isError }`). On a tool call, `mcp/mod.rs`
+`tools/call` (returns `{ content, structuredContent, isError }`). `structuredContent.outcome` says
+what the operation achieved, and `isError` is set when it failed in whole or in part, see
+[Outcome of a call](../reference/mcp-tools.md#outcome-of-a-call). On a tool call, `mcp/mod.rs`
 looks up the tool, selects either the alias's mapped method or `al_call`'s requested method, builds
 a daemon `Request`, calls `dispatch_request()`, and serializes the result.
 

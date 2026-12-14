@@ -23,6 +23,8 @@ use tokio::sync::Notify;
 
 use al_workspace::Workspace;
 
+use outcome::{Operation, Outcome};
+
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const LEGACY_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -500,7 +502,19 @@ fn output_schema(tool_name: &str) -> serde_json::Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-            "success": {"type": "boolean"},
+            "success": {
+                "type": "boolean",
+                "description": "Whether the daemon ran the method and answered with a result. It is also false when a test run ran no test. A build with errors answers with a result, so read outcome for what the operation achieved."
+            },
+            "outcome": {
+                "type": "string",
+                "enum": Outcome::ALL.map(Outcome::as_str),
+                "description": "What the operation achieved. succeeded: all of it, and a query that found nothing or found problems has succeeded. partial: some of the work failed. failed: the build, the test run, every download or the call itself failed. skipped: every selected test was skipped. empty: there was nothing to act on. The call sets isError for partial and failed."
+            },
+            "outcomeDetail": {
+                "type": "string",
+                "description": "Why the outcome is partial, failed, skipped or empty. Absent when error is present."
+            },
             "tool": {"type": "string"},
             "method": {"type": "string"},
             "result": result_schema(tool_name),
@@ -520,14 +534,14 @@ fn output_schema(tool_name: &str) -> serde_json::Value {
             },
             "noTestRan": {
                 "type": "boolean",
-                "description": "al_runtests only: true when no test passed or failed, so success is false."
+                "description": "Test runs only: true when no test passed or failed, so success is false."
             },
             "noTestRanReason": {
                 "type": "string",
-                "description": "al_runtests only: the error text of the first skipped test, or that no test was found."
+                "description": "Test runs only: the error text of the first skipped test, or that no test was found."
             },
         },
-        "required": ["success", "tool", "method"],
+        "required": ["success", "outcome", "tool", "method"],
         "additionalProperties": false,
         "oneOf": [
             {"required": ["result"], "not": {"required": ["error"]}},
@@ -1317,38 +1331,6 @@ fn agent_diagnostic(
     })
 }
 
-/// Why no test ran, when the `tests.run_auto` result has no passed and no
-/// failed test: the error text of the first skipped method, or that no test
-/// was found. `None` when a test ran.
-fn no_test_ran_reason(result: &serde_json::Value) -> Option<String> {
-    let totals = result.get("totals")?;
-    let count = |key: &str| {
-        totals
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    if count("passed") + count("failed") > 0 {
-        return None;
-    }
-    let first_skip = result
-        .get("summaries")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|summary| summary.get("methods")?.as_array())
-        .flatten()
-        .find(|method| method.get("status").and_then(serde_json::Value::as_str) == Some("skip"))
-        .map(|method| {
-            method
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("the test was skipped")
-                .to_string()
-        });
-    Some(first_skip.unwrap_or_else(|| "no test was found".to_string()))
-}
-
 /// A daemon error made safe to hand to an MCP client.
 ///
 /// Many errors quote a name or path read from the repository, and a client may
@@ -1595,7 +1577,8 @@ fn apply_agent_defaults(method: &str, mut params: serde_json::Value) -> serde_js
 /// reach the conversation the agent is in.
 fn mcp_instructions(workspace: &Arc<Workspace>) -> String {
     let base = "Use the named tools for validated common operations. Use al_call only for \
-                daemon methods without a named tool.";
+                daemon methods without a named tool. `outcome` in the structured content says what \
+                the operation achieved, and `success` says only that the tool answered.";
     match workspace.trust_advisory.get().and_then(Option::as_ref) {
         Some(advisory) => format!("{base}\n\n{advisory}"),
         None => base.to_string(),
@@ -1763,12 +1746,14 @@ pub(crate) async fn handle_mcp_message(
                 None
             };
 
+            let mut outcome_text = None;
             let (text, is_error, mut structured_content) = match (resp.result, error_text) {
                 (_, Some(message)) => (
                     message.clone(),
                     true,
                     serde_json::json!({
                         "success": false,
+                        "outcome": Outcome::Failed.as_str(),
                         "tool": tool.name,
                         "method": daemon_method,
                         "error": message,
@@ -1776,26 +1761,33 @@ pub(crate) async fn handle_mcp_message(
                 ),
                 (result, None) => {
                     let result = result.unwrap_or(serde_json::Value::Null);
-                    let no_test_ran = if tool.name == "al_runtests" {
-                        no_test_ran_reason(&result)
-                    } else {
-                        None
-                    };
+                    let Operation { outcome, detail } = outcome::of_result(daemon_method, &result);
+                    // The detail can quote a compiler or a server message.
+                    let detail = detail.as_deref().map(client_error_text);
+                    let no_test_ran = matches!(
+                        daemon_method,
+                        "tests.run" | "tests.run_batch" | "tests.run_auto"
+                    ) && matches!(outcome, Outcome::Skipped | Outcome::Empty);
                     let mut structured = serde_json::json!({
-                        "success": no_test_ran.is_none(),
+                        "success": !no_test_ran,
+                        "outcome": outcome.as_str(),
                         "tool": tool.name,
                         "method": daemon_method,
                         "result": result,
                     });
-                    if let Some(reason) = no_test_ran {
-                        structured["noTestRan"] = serde_json::Value::Bool(true);
-                        structured["noTestRanReason"] = serde_json::Value::String(reason);
+                    if let Some(detail) = detail {
+                        if no_test_ran {
+                            structured["noTestRan"] = serde_json::json!(true);
+                            structured["noTestRanReason"] = serde_json::json!(detail);
+                        }
+                        outcome_text = Some(format!("Outcome: {}. {detail}", outcome.as_str()));
+                        structured["outcomeDetail"] = serde_json::json!(detail);
                     }
                     (
                         // Compact: indentation was over 40% of every answer,
                         // and an agent pays for it in tokens.
                         result.to_string(),
-                        false,
+                        outcome.is_error(),
                         structured,
                     )
                 }
@@ -1807,9 +1799,12 @@ pub(crate) async fn handle_mcp_message(
                 structured_content["routing"] = routing;
             }
             let mut content = vec![serde_json::json!({"type": "text", "text": text})];
-            content.extend(warnings.iter().map(
-                |warning| serde_json::json!({"type": "text", "text": format!("Warning: {warning}")}),
-            ));
+            content.extend(
+                outcome_text
+                    .into_iter()
+                    .chain(warnings.iter().map(|warning| format!("Warning: {warning}")))
+                    .map(|text| serde_json::json!({"type": "text", "text": text})),
+            );
             respond(serde_json::json!({
                 "content": content,
                 "structuredContent": structured_content,
@@ -2187,13 +2182,30 @@ pub async fn run_mcp(
 
 /// The `tools/call` answer for a call that cannot run because the project
 /// index is missing.
-fn index_error_result(id: Option<serde_json::Value>, message: &str) -> serde_json::Value {
+fn index_error_result(call: &serde_json::Value, message: &str) -> serde_json::Value {
+    let tool_name = call
+        .pointer("/params/name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let method = match tools().iter().find(|tool| tool.name == tool_name) {
+        Some(tool) if tool.name != "al_call" => tool.method,
+        _ => call
+            .pointer("/params/arguments/method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    };
     serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id.unwrap_or(serde_json::Value::Null),
+        "id": call.get("id").cloned().unwrap_or(serde_json::Value::Null),
         "result": {
             "content": [{"type": "text", "text": message}],
-            "structuredContent": {"success": false, "error": message},
+            "structuredContent": {
+                "success": false,
+                "outcome": Outcome::Failed.as_str(),
+                "tool": tool_name,
+                "method": method,
+                "error": message,
+            },
             "isError": true
         }
     })
@@ -2299,7 +2311,6 @@ where
                 // a cancel sets the flag that work reads. A cancelled call
                 // keeps its slot until its blocking work has returned.
                 let permit: Arc<dyn std::any::Any + Send + Sync> = Arc::new(permit);
-                let id = msg.get("id").cloned();
                 let response = crate::server::cancel::cancellable(crate::server::cancel::holding(
                     permit,
                     async move {
@@ -2307,7 +2318,7 @@ where
                             Ok(()) => {
                                 handle_mcp_message(&task_workspace, &task_shutdown, msg).await
                             }
-                            Err(message) => Some(index_error_result(id, &message)),
+                            Err(message) => Some(index_error_result(&msg, &message)),
                         }
                     },
                 ))
@@ -2336,5 +2347,6 @@ where
     }
 }
 
+mod outcome;
 #[cfg(test)]
 mod tests;
