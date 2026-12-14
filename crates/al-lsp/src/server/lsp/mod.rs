@@ -496,28 +496,10 @@ impl AlServer {
             Err(_) => true,
         };
 
-        // The bridge read guard ends with this match arm, before the warning
-        // below waits on the client: a bridge restart must not queue behind a
-        // user notification.
-        let fetched = match self.get_or_init_bridge().await {
-            Some(guard) => match guard.as_ref() {
-                Some(bridge) => Some(
-                    bridge
-                        .builtin_types()
-                        .await
-                        .map(|types| (types, bridge.version().to_string())),
-                ),
-                None => None,
-            },
-            None => None,
-        };
-        match fetched {
-            Some(Ok((types, version))) => {
-                tracing::info!(count = types.len(), "Loaded built-in types via bridge");
-                crate::semantic::set_builtins(&self.workspace, types, &version);
-                return Ok(());
-            }
-            Some(Err(error)) => {
+        match al_workspace::fetch_builtins(&self.workspace).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
                 tracing::warn!(%error, "Failed to load built-in types via bridge");
                 self.client
                     .show_message(
@@ -526,7 +508,6 @@ impl AlServer {
                     )
                     .await;
             }
-            None => {}
         }
         if poisoned {
             return Err(internal_error(

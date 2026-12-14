@@ -25,8 +25,12 @@ process and communicate via C-ABI function pointers.
 
 ### Hosting & threading (`host.rs`, `bridge.rs`)
 
-`DotNetHost` loads `hostfxr`, initializes the CLR from a runtime config, and obtains delegates for the
-`Bridge.cs` entry points (`Init`, `GetLastError`, `HandleRequest`, `FreeBuffer`). Every request is JSON in both
+The .NET runtime starts once per process, because `hostfxr` refuses a second initialization. `host.rs`
+keeps it in a static with the function loader and does not close it. A `DotNetHost` is one analysis
+state in that runtime: `Init` loads the CodeAnalysis assemblies into an assembly load context of their
+own and returns a handle, `HandleRequest` names the handle, and `Release` forgets the state when the
+value is dropped. So a restart, a second workspace and another toolchain path each get a fresh state
+without a new process. `FreeBuffer` frees a response. Every request is JSON in both
 directions: `{ "method": ..., "params": ... }` → exactly one of `{ "result": ... }` or
 `{ "error": ... }`. Rust validates lengths, UTF-8, JSON, and the response envelope before exposing a
 result. CLR calls run via `tokio::task::spawn_blocking`. A process-wide semaphore and a host mutex
@@ -36,9 +40,8 @@ bridge generation cannot overlap the replacement generation.
 ### The C# side (`Bridge.cs`)
 
 `Bridge.cs` is a thin **reflection** wrapper over `CodeAnalysis` types (SyntaxTree, SourceText,
-Compilation, DiagnosticAnalyzer, NavTypeKind, ErrorCode, NavDiagnosticInfo). `Init` is idempotent for
-one canonical CodeAnalysis path, rejects a second toolchain in the same process, and validates the
-minimum reflection surface before reporting success. `HandleRequest` validates and serializes one
+Compilation, DiagnosticAnalyzer, NavTypeKind, ErrorCode, NavDiagnosticInfo). `Init` makes a
+new state on each call and validates the minimum reflection surface before reporting success. `HandleRequest` validates and serializes one
 request at a time. Handlers parse AL, build a compilation against the selected package cache, obtain
 compiler diagnostics, run requested analyzer DLLs, and walk the semantic model for type and completion
 information. Missing/incompatible APIs and requested analyzers are errors. They are not converted into
@@ -82,7 +85,13 @@ plausible empty results.
 
 - **Workspace lifecycle** (`al-workspace/src/semantic_lifecycle.rs`) performs lazy initialization,
   serializes restart attempts, caps repeated initialization failures, and emits one user
-  notification for persistent failure.
+  notification for persistent failure, and a second one when the third attempt failed and the bridge
+  stays off. `set_toolchain` selects the AL toolchain. When its CodeAnalysis path or version differs,
+  the error codes and built-in types of the old one are dropped, the attempts count from zero, and
+  the next request gets a bridge for the new one.
+- **What a restart cures:** a poisoned host lock or a state that failed to start. When the runtime
+  started but can not load `AlBridge.dll`, or a call does not return, only a new process helps and
+  the message says to restart the language server.
 - **Timeout and cooldown** (`al-semantic/src/bridge.rs`) apply a 30-second call timeout and prevent a
   retry stampede. `analyzeProject` has a 600-second limit instead. Generation checks prevent a late
   failure from tearing down a newer bridge.
@@ -151,7 +160,9 @@ automatically. To control it:
 
 ## Limitations
 
-- No async inside a CLR call (sync mutex). Single CLR per process (no multi-toolchain in one session).
+- No async inside a CLR call (sync mutex).
+  The process has one .NET runtime, which unloads no assemblies, so the memory of a replaced
+  toolchain's assemblies comes back when `al-lsp` ends.
   A timeout prevents *new* calls during cooldown but cannot interrupt an in-flight CLR call.
   A call that times out keeps running in the bridge and no restart is made. Semantic results come
   back when it ends, and `al.getStatus` reports `semanticBridgeBusySecs`. A call that does not

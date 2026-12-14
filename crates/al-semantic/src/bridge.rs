@@ -305,6 +305,11 @@ pub enum SemanticError {
     #[error("Failed to initialize .NET host: {0}")]
     HostInit(String),
 
+    /// The runtime of this process can not serve a bridge any more. It starts
+    /// once per process, so a new bridge value would fail the same way.
+    #[error("{0}. Restart the language server to start the .NET runtime again")]
+    NeedsNewProcess(String),
+
     #[error("Bridge not initialized")]
     NotInitialized,
 
@@ -443,6 +448,8 @@ pub struct SemanticBridge {
     host: Arc<std::sync::Mutex<Box<dyn BridgeHost>>>,
     state: Arc<CallState>,
     version: String,
+    /// The toolchain file the value analyzes with, `None` for a fake host.
+    code_analysis: Option<PathBuf>,
     generation: u64,
     /// Set once a call on this value got an answer from the runtime.
     answered: std::sync::atomic::AtomicBool,
@@ -554,7 +561,7 @@ fn cooldown_gate<T>(
                     "semantic bridge: older generation still in flight — extending cooldown"
                 );
                 CooldownDecision::ShortCircuit(SemanticError::Cooldown(
-                    "hung call from this or an older bridge generation is still in flight",
+                    "a call that passed its limit still runs in the .NET runtime. Restart the language server if it does not end",
                 ))
             }
             Err(tokio::sync::TryAcquireError::Closed) => CooldownDecision::ShortCircuit(
@@ -569,7 +576,7 @@ fn cooldown_gate<T>(
                 "semantic bridge: cooldown elapsed but lock STILL held — extending cooldown"
             );
             CooldownDecision::ShortCircuit(SemanticError::Cooldown(
-                "hung call still holding the lock",
+                "a call that passed its limit still runs in the .NET runtime. Restart the language server if it does not end",
             ))
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -589,15 +596,27 @@ impl SemanticBridge {
     /// - `code_analysis`: path to `Microsoft.Dynamics.Nav.CodeAnalysis.dll`
     /// - `version`: toolchain version string (used for cache keying)
     ///
-    /// This loads the CLR in-process and initializes the bridge DLL.
+    /// The first call loads the CLR in-process. Each call makes a new analysis
+    /// state in it, which ends when the value is dropped.
     pub fn new(code_analysis: &Path, version: &str) -> Result<Self, SemanticError> {
         let (bridge_dll, runtime_config) = super::host::find_bridge_dll()?;
         let host = DotNetHost::new(&bridge_dll, &runtime_config, code_analysis)?;
-        Ok(Self::with_host(
-            Box::new(host),
-            version,
-            CallState::global(),
-        ))
+        Ok(
+            Self::with_host(Box::new(host), version, CallState::global())
+                .with_code_analysis(code_analysis),
+        )
+    }
+
+    /// Records the toolchain file the host analyzes with.
+    pub fn with_code_analysis(mut self, code_analysis: &Path) -> Self {
+        self.code_analysis = Some(code_analysis.to_path_buf());
+        self
+    }
+
+    /// Whether this value analyzes with the toolchain at `code_analysis` in
+    /// `version`.
+    pub fn serves(&self, code_analysis: &Path, version: &str) -> bool {
+        self.version == version && self.code_analysis.as_deref() == Some(code_analysis)
     }
 
     /// A bridge value over `host`, sharing `state` with the other values that
@@ -607,6 +626,7 @@ impl SemanticBridge {
             host: Arc::new(std::sync::Mutex::new(host)),
             state,
             version: version.to_string(),
+            code_analysis: None,
             generation: NEXT_BRIDGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             answered: std::sync::atomic::AtomicBool::new(false),
             confirmed: std::sync::Mutex::default(),
@@ -1550,7 +1570,7 @@ mod tests {
         let decision = cooldown_gate(&stamp, &host, &gate, now, COOLDOWN, "typeAt");
         match decision {
             CooldownDecision::ShortCircuit(SemanticError::Cooldown(msg)) => {
-                assert!(msg.contains("older bridge generation"));
+                assert!(msg.contains("still runs in the .NET runtime"));
             }
             other => panic!("expected cross-generation Cooldown, got {other:?}"),
         }
@@ -1567,7 +1587,7 @@ mod tests {
         let decision = cooldown_gate(&stamp, &host, &gate, now, COOLDOWN, "typeAt");
         match decision {
             CooldownDecision::ShortCircuit(SemanticError::Cooldown(msg)) => {
-                assert_eq!(msg, "hung call still holding the lock");
+                assert!(msg.contains("still runs in the .NET runtime"));
             }
             other => panic!("expected hung-lock Cooldown, got {other:?}"),
         }

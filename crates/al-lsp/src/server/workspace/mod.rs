@@ -155,7 +155,7 @@ pub(crate) async fn initialize_workspace(
     match toolchain_result {
         Ok(tc) => {
             info!(version = %tc.version, "Found AL toolchain");
-            *workspace.toolchain.write().await = Some(tc.clone());
+            al_workspace::set_toolchain(&workspace, tc.clone()).await;
 
             // Load builtins + error codes from disk cache (no bridge needed, <1ms)
             load_caches_from_disk(&workspace, &tc.version).await?;

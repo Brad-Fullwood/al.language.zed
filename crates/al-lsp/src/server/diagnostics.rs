@@ -1216,21 +1216,25 @@ async fn run_semantic_analysis(
             // Cooldown is transient, so the user is not told about it. A
             // timeout leaves the call running in the runtime, which a restart
             // cannot stop. A poisoned host is replaced by a new bridge value.
-            let restarted = al_workspace::restart_can_help(&error);
-            if restarted {
-                if let Err(restart_error) =
-                    al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
-                        .await
+            let restart = if al_workspace::restart_can_help(&error) {
+                match al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
+                    .await
                 {
-                    tracing::warn!(error = %restart_error, "semantic bridge restart failed");
+                    Ok(()) => "The bridge was restarted.".to_string(),
+                    Err(restart_error) => {
+                        tracing::warn!(error = %restart_error, "semantic bridge restart failed");
+                        format!("The bridge could not be restarted: {restart_error}.")
+                    }
                 }
-            }
+            } else {
+                String::new()
+            };
             let message = match &error {
                 crate::semantic::SemanticError::Timeout(_) => Some(format!(
-                    "AL semantic analysis failed: {error}. The bridge is still running that call. Semantic results come back when it ends."
+                    "AL semantic analysis failed: {error}. The bridge is still running that call. Semantic results come back when it ends. Restart the language server if they do not."
                 )),
-                crate::semantic::SemanticError::Poisoned => Some(format!(
-                    "AL semantic analysis failed: {error}. The bridge was restarted."
+                error if al_workspace::restart_can_help(error) => Some(format!(
+                    "AL semantic analysis failed: {error}. {restart}"
                 )),
                 _ => None,
             };
@@ -1423,9 +1427,8 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             progress
                 .end(server, "The AL compiler pass failed. See the log.")
                 .await;
-            // A poisoned bridge is restarted, as the per-file pass does. A
-            // timeout is not: the call keeps running in the runtime.
-            if matches!(&error, crate::semantic::SemanticError::Poisoned) {
+            // Restarted for the same errors as in the per-file pass.
+            if al_workspace::restart_can_help(&error) {
                 if let Err(restart_error) =
                     al_workspace::restart_bridge_if_current(&server.workspace, bridge_generation)
                         .await
