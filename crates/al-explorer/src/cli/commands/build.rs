@@ -570,6 +570,67 @@ fn create_validation_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+/// Names files of the copy `--validate` compiles as files of the project. The
+/// copy is gone when the user reads a diagnostic.
+struct CopiedProject {
+    /// The spellings of the copy's root, the one without links first.
+    roots: Vec<std::path::PathBuf>,
+    project: std::path::PathBuf,
+}
+
+impl CopiedProject {
+    fn new(project: &std::path::Path, copy: &std::path::Path) -> Self {
+        Self {
+            roots: copy
+                .canonicalize()
+                .into_iter()
+                .chain([copy.to_path_buf()])
+                .collect(),
+            project: std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf()),
+        }
+    }
+
+    /// The file of the project for `file`, which alc names by its path in the
+    /// copy or relative to it. A path outside the copy stays as it is.
+    fn file(&self, file: &str) -> String {
+        let path = std::path::Path::new(file);
+        let relative = match path.is_absolute() {
+            true => self
+                .roots
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok()),
+            false => Some(path),
+        };
+        match relative {
+            Some(relative) => self.project.join(relative).display().to_string(),
+            None => file.to_string(),
+        }
+    }
+
+    /// `text` with the root of the copy replaced wherever a path names it.
+    fn text(&self, text: &str) -> String {
+        let project = self.project.display().to_string();
+        let mut text = text.to_string();
+        for root in &self.roots {
+            let root = root.display().to_string();
+            let mut replaced = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(&root) {
+                let (before, after) = (&rest[..at], &rest[at + root.len()..]);
+                replaced.push_str(before);
+                // A longer name that starts with the root is another folder.
+                let is_whole =
+                    !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'));
+                replaced.push_str(if is_whole { &project } else { &root });
+                rest = after;
+            }
+            replaced.push_str(rest);
+            text = replaced;
+        }
+        text
+    }
+}
+
 /// The analyzers `--validate` asks alc to run: the `--analyzers` list when one
 /// was given (empty entries dropped, so an empty value means none), otherwise
 /// the project's `al.codeAnalyzers` as the trust gate left it.
@@ -676,6 +737,7 @@ fn validate_with_alc(
         }
     };
     let tmp_path = tmp.path();
+    let copied = CopiedProject::new(dir, tmp_path);
     // Copy app.json + every source/.alpackages dir alc needs.
     if let Err(e) = (|| -> std::io::Result<()> {
         let mut ancestors = vec![std::fs::canonicalize(dir)?];
@@ -720,15 +782,20 @@ fn validate_with_alc(
     // `tmp` (the `TempDir` guard) is dropped — and the directory removed —
     // when this function returns, on every path below.
 
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => {
             return Err(report_error(
-                &format!("alc validation failed to run: {e}"),
+                &copied.text(&format!("alc validation failed to run: {e}")),
                 json,
             ));
         }
     };
+
+    for diagnostic in &mut result.diagnostics {
+        diagnostic.file = copied.file(&diagnostic.file);
+        diagnostic.message = copied.text(&diagnostic.message);
+    }
 
     let errors = result
         .diagnostics
@@ -739,13 +806,9 @@ fn validate_with_alc(
     if !json {
         for d in &result.diagnostics {
             let sev = format!("{:?}", d.severity).to_lowercase();
-            let file = std::path::Path::new(&d.file)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| d.file.clone());
             eprintln!(
                 "{}",
-                diagnostic_line(&file, d.line, d.column, &sev, &d.code, &d.message)
+                diagnostic_line(&d.file, d.line, d.column, &sev, &d.code, &d.message)
             );
         }
     }
@@ -1005,6 +1068,65 @@ mod tests {
     fn an_empty_value_runs_no_analyzer() {
         assert!(validation_analyzers(Some(""), &project_setting()).is_empty());
         assert!(validation_analyzers(Some(" , "), &project_setting()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod copied_project_tests {
+    use super::CopiedProject;
+    use std::path::Path;
+
+    fn copied() -> (tempfile::TempDir, CopiedProject, String) {
+        let copy = tempfile::tempdir().unwrap();
+        let project = Path::new(std::path::MAIN_SEPARATOR_STR).join("My App");
+        let copied = CopiedProject::new(&project, copy.path());
+        let project = copied.project.display().to_string();
+        (copy, copied, project)
+    }
+
+    #[test]
+    fn only_files_of_the_copy_get_the_path_of_the_project() {
+        let (copy, copied, project) = copied();
+        let file = |path: &Path| copied.file(&path.display().to_string());
+        let real = |name: &str| Path::new(&project).join(name).display().to_string();
+        assert_eq!(
+            file(&copy.path().join("sub folder/A.al")),
+            real("sub folder/A.al")
+        );
+        assert_eq!(file(&copy.path().join("app.json")), real("app.json"));
+        assert_eq!(file(Path::new("src/A.al")), real("src/A.al"));
+        let beside = format!("{}2/A.al", copy.path().display());
+        assert_eq!(copied.file(&beside), beside);
+        let outside = Path::new(&project).with_file_name("packages");
+        assert_eq!(file(&outside), outside.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_below_a_link_is_found_in_both_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("copy")).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copied = CopiedProject::new(Path::new("/app"), &link.join("copy"));
+        for spelling in [real.join("copy/A.al"), link.join("copy/A.al")] {
+            let spelling = spelling.display().to_string();
+            assert_eq!(copied.file(&spelling), "/app/A.al");
+            assert_eq!(copied.text(&format!("in '{spelling}'")), "in '/app/A.al'");
+        }
+    }
+
+    #[test]
+    fn a_message_names_the_project_and_keeps_other_folders() {
+        let (copy, copied, project) = copied();
+        let root = copy.path().display();
+        assert_eq!(
+            copied.text(&format!(
+                "searched {root}, {root}/.alpackages and {root}-2/x."
+            )),
+            format!("searched {project}, {project}/.alpackages and {root}-2/x.")
+        );
     }
 }
 

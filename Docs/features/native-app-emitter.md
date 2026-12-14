@@ -321,7 +321,9 @@ repeated verified builds reproducible without weakening the verification gate.
   `microsoftPackageComparison`: `compared` lists the parts (`entries`, `manifest`, `symbols`, `files`),
   `equal` is the result, and each entry of `differences` has `part`, `path`, `native` and
   `microsoft`. A difference does not change the exit code. The comparison ignores values that change
-  with each build: the build time and the compiler version.
+  with each build: the build time and the compiler version. `alc` compiles a temporary copy of the
+  project. Its diagnostics name the files of the project with their absolute path, in the text and
+  in the JSON. A file outside the copy keeps its path.
 - **LSP:** the `al.compile` execute command.
 - **MCP:** `al_build` is the named compile alias. The other shared build dispatcher methods, including
   `package`, are available through `al_call`.

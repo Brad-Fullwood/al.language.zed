@@ -3,9 +3,8 @@
 //! always-on native syntax/project/binding verifier, and refuses to emit a .app
 //! when either gate reports errors.
 //!
-//! This external-contract suite is ignored by default. Run it explicitly with
-//! `--ignored` and `AL_TOOL_PATH` set; missing prerequisites are then failures,
-//! not passing skips.
+//! The tests that need alc are ignored by default. Run them with `--ignored`
+//! and `AL_TOOL_PATH` set. Missing prerequisites are then failures.
 
 use std::path::Path;
 use std::process::Command;
@@ -50,6 +49,11 @@ fn pack_validate(dir: &Path, out: &Path) -> std::process::Output {
 }
 
 fn pack_validate_command(dir: &Path, out: &Path) -> Command {
+    validate_command(dir, dir, out)
+}
+
+/// The command for the project at `dir`, named on the command line as `named`.
+fn validate_command(dir: &Path, named: &Path, out: &Path) -> Command {
     let config = dir.join("empty-config");
     std::fs::create_dir_all(&config).unwrap();
     let mut command = Command::new(al_explorer_binary());
@@ -57,7 +61,7 @@ fn pack_validate_command(dir: &Path, out: &Path) -> Command {
         .env("XDG_CONFIG_HOME", &config)
         .env("HOME", &config)
         .args(["pack-native", "--analyzers", "", "--project"])
-        .arg(dir)
+        .arg(named)
         .arg("--out")
         .arg(out)
         .arg("--validate");
@@ -97,13 +101,11 @@ fn validate_refuses_parseable_but_invalid_project() {
     );
     let dir = std::env::temp_dir().join(format!("al-b1-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    // Parses fine, but `Missing` is not a procedure anywhere, so alc reports
-    // AL0118. The native binding pass leaves undeclared calls to alc (its
-    // function catalog is incomplete), so this case reaches alc. Bare undeclared
-    // names are refused natively, see tests/pack_native_binding.rs.
+    // The native verifier does not know the types of the operands, so this
+    // case reaches alc.
     make_project(
         &dir,
-        "codeunit 50100 C\n{\n    procedure Bad(): Integer begin exit(Missing(1)); end;\n}",
+        "codeunit 50100 C\n{\n    procedure Bad(): Integer begin exit(Today() * true); end;\n}",
     );
     let out = dir.join("bad.app");
     let res = pack_validate(&dir, &out);
@@ -154,6 +156,138 @@ fn validate_reports_the_package_comparison() {
         })
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A project in a folder with a space, and a nested source file with one. The
+/// native verifier does not know the types of the operands, alc refuses them.
+fn nested_project(root: &Path) -> std::path::PathBuf {
+    let project = root.join("My App");
+    make_project(&project, "codeunit 50100 C\n{\n}");
+    std::fs::create_dir_all(project.join("src/sub folder")).unwrap();
+    std::fs::write(
+        project.join("src/sub folder/Bad.al"),
+        "codeunit 50101 Bad\n{\n    procedure Run2(): Integer begin exit(Today() * true); end;\n}",
+    )
+    .unwrap();
+    project
+}
+
+/// The diagnostics of a `--validate` run that alc refuses.
+fn refused_diagnostics(command: &mut Command) -> Vec<serde_json::Value> {
+    let output = command.arg("--json").output().unwrap();
+    assert!(!output.status.success());
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("{error}: {}", String::from_utf8_lossy(&output.stderr));
+        });
+    assert_eq!(response["microsoftSourceCompiled"], false, "{response:#}");
+    response["diagnostics"].as_array().unwrap().clone()
+}
+
+/// `--validate` compiles a copy of the project that is gone afterwards. A
+/// script in the place of `dotnet` prints what alc prints for the copy.
+#[cfg(unix)]
+#[test]
+fn validation_diagnostics_name_the_files_of_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let project = nested_project(&root);
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    for name in ["alc.dll", "Microsoft.Dynamics.Nav.CodeAnalysis.dll"] {
+        std::fs::write(tools.join(name), "").unwrap();
+    }
+    let dotnet = tools.join("dotnet");
+    std::fs::write(
+        &dotnet,
+        r#"#!/bin/sh
+for argument in "$@"; do
+    case "$argument" in /project:*) copy="${argument#/project:}" ;; esac
+done
+cat <<END
+$copy/src/sub folder/Bad.al(3,46): error AL0118: The name 'Missing' does not exist in the current context.
+$copy/app.json(1,2): warning AL0667: A field is being deprecated.
+src/C.Codeunit.al(1,1): warning AL0432: A relative path.
+$copy-2/Other.al(1,1): warning AL0001: A folder beside the copy.
+/packages/Base.al(1,1): warning AL0002: A file outside the copy.
+error AL1022: A package could not be found in the package cache folders: $copy/.alpackages, /packages
+END
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = root.join("out.app");
+    let command = |named: &Path| {
+        let mut command = validate_command(&project, named, &out);
+        command
+            .current_dir(&root)
+            .env("AL_TOOL_PATH", &tools)
+            .env("AL_DOTNET_PATH", &dotnet);
+        command
+    };
+
+    let bad = project.join("src/sub folder/Bad.al");
+    let manifest = project.join("app.json");
+    let codeunit = project.join("src/C.Codeunit.al");
+    // The folder as an absolute path and relative to the working directory.
+    for named in [project.as_path(), Path::new("My App")] {
+        let diagnostics = refused_diagnostics(&mut command(named));
+        let file = |code: &str| {
+            let found = diagnostics.iter().find(|d| d["code"] == code);
+            found.unwrap_or_else(|| panic!("{code}: {diagnostics:#?}"))["file"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(Path::new(&file("AL0118")), bad);
+        assert_eq!(Path::new(&file("AL0667")), manifest);
+        assert_eq!(Path::new(&file("AL0432")), codeunit);
+        assert_eq!(Path::new(&file("AL1022")), manifest);
+        for path in [bad.as_path(), &manifest, &codeunit] {
+            assert!(path.is_file());
+        }
+        assert!(file("AL0001").ends_with("-2/Other.al"));
+        assert!(!file("AL0001").starts_with(project.to_str().unwrap()));
+        assert_eq!(file("AL0002"), "/packages/Base.al");
+        let message = diagnostics.iter().find(|d| d["code"] == "AL1022").unwrap()["message"]
+            .as_str()
+            .unwrap();
+        assert!(
+            message.ends_with(&format!(
+                "folders: {}, /packages",
+                project.join(".alpackages").display()
+            )),
+            "{message}"
+        );
+    }
+
+    let output = command(&project).output().unwrap();
+    assert!(!output.status.success() && !out.exists());
+    let text = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("{}:3:46: error AL0118: ", bad.display());
+    assert!(text.contains(&expected), "{text}");
+}
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn alc_diagnostics_name_the_files_of_the_project() {
+    assert!(
+        alc_available(),
+        "AL_TOOL_PATH/alc.dll and a working dotnet host are required"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let project = nested_project(root.path());
+    let out = root.path().join("out.app");
+    let diagnostics = refused_diagnostics(&mut pack_validate_command(&project, &out));
+    let error = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["severity"] == "error")
+        .unwrap_or_else(|| panic!("{diagnostics:#?}"));
+    let expected = project.join("src/sub folder/Bad.al");
+    assert_eq!(Path::new(error["file"].as_str().unwrap()), expected);
+    assert!(!out.exists());
 }
 
 /// `al.packageCachePath` names the symbol package folder. The project has no
