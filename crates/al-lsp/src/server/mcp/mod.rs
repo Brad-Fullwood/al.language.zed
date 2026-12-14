@@ -173,6 +173,27 @@ fn tool_schema(tool: &ToolDef) -> serde_json::Value {
     schema
 }
 
+fn id_ranges_schema(description: &str, required: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "description": description,
+        "items": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "integer"},
+                "to": {"type": "integer"},
+                "capacity": {
+                    "type": "integer",
+                    "description": "Numbers the range holds. Every object kind can use each once."
+                },
+                "used": {"type": "integer", "description": "Numbers of the range in use."},
+                "free": {"type": "integer", "description": "Numbers of the range still free."},
+            },
+            "required": required,
+        }
+    })
+}
+
 fn object_result_schema(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -261,36 +282,46 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
                 "kind": {"type": "string"},
                 "object": {"type": "string"},
                 "baseObject": {"type": "string"},
-                "ranges": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "from": {"type": "integer"},
-                            "to": {"type": "integer"},
-                            "used": {"type": "integer"},
-                            "free": {"type": "integer"},
-                        },
-                        "required": ["from", "to", "used", "free"],
-                    }
-                },
+                "ranges": id_ranges_schema(
+                    "The idRanges of app.json. Without used and free in summary mode, where the \
+                     use is per kind.",
+                    &["from", "to", "capacity"],
+                ),
                 "kinds": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string"},
-                            "used": {"type": "integer"},
-                            "free": {"type": "integer"},
+                            "used": {
+                                "type": "integer",
+                                "description": "Numbers this kind uses inside the ranges."
+                            },
+                            "free": {
+                                "type": "integer",
+                                "description": "Numbers inside the ranges this kind can still use."
+                            },
                             "nextFree": {"type": "integer"},
+                            "ranges": id_ranges_schema(
+                                "This kind's use of each range.",
+                                &["from", "to", "capacity", "used", "free"],
+                            ),
                         },
-                        "required": ["kind", "used", "free"],
+                        "required": ["kind", "used", "free", "ranges"],
                     }
                 },
                 "nextFree": {"type": "integer"},
                 "free": {"type": "array", "items": {"type": "integer"}},
-                "usedCount": {"type": "integer"},
-                "freeCount": {"type": "integer"},
+                "usedCount": {
+                    "type": "integer",
+                    "description": "Numbers in use: by the kind inside the ranges, or by the \
+                                    table or enum. In summary mode the used counts of kinds added \
+                                    up, so a number used by a table and by a page counts twice."
+                },
+                "freeCount": {
+                    "type": "integer",
+                    "description": "Numbers inside the ranges that are still free."
+                },
                 "sources": {"type": "array", "items": {"type": "string"}},
                 "used": {"type": "array", "items": {"type": "integer"}},
                 "truncated": {"type": "boolean"},
@@ -1168,7 +1199,7 @@ fn tools() -> &'static [ToolDef] {
                           (including the second and later objects in a multi-object file) and \
                           every dependency package object inside the same range. Args: kind (an \
                           object-kind keyword such as table or tableextension; omit for a \
-                          per-kind summary), object (a table, tableextension, enum or \
+                          summary with the numbers each kind uses in each range), object (a table, tableextension, enum or \
                           enumextension whose next free field number or ordinal is wanted, which \
                           takes precedence over kind), count (1 to 100, default 1) and \
                           includeUsed (default false; the answer carries counts, not the whole \

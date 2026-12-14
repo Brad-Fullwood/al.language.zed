@@ -334,6 +334,10 @@ mod tests {
                 .expect("table row");
             assert_eq!(table["used"].as_i64(), Some(2));
             assert_eq!(table["nextFree"].as_i64(), Some(50101));
+            assert_eq!(table["ranges"][0]["used"].as_i64(), Some(2));
+            assert_eq!(table["ranges"][0]["free"].as_i64(), Some(98));
+            assert_eq!(result["ranges"][0]["capacity"].as_i64(), Some(100));
+            assert!(result["ranges"][0].get("used").is_none(), "{result}");
         }
 
         #[tokio::test(flavor = "multi_thread")]

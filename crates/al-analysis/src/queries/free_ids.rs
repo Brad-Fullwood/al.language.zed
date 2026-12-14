@@ -53,14 +53,20 @@ impl IdRange {
     }
 }
 
-/// Per-range occupancy, the compact form of "what is left".
+/// One declared range. `used` and `free` count the numbers of one object kind,
+/// or of one table or enum. The summary covers several kinds, which may each
+/// use the same number, so its own ranges carry the capacity alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RangeUsage {
     pub from: i64,
     pub to: i64,
-    pub used: i64,
-    pub free: i64,
+    /// Numbers the range holds. Every object kind can use each of them once.
+    pub capacity: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<i64>,
 }
 
 /// The first `count` unused numbers inside `ranges`, in ascending order.
@@ -101,8 +107,9 @@ pub fn range_usage(ranges: &[IdRange], used: &BTreeSet<i64>) -> Vec<RangeUsage> 
             RangeUsage {
                 from: range.from,
                 to: range.to,
-                used: used_here.min(capacity),
-                free: (capacity - used_here).max(0),
+                capacity,
+                used: Some(used_here.min(capacity)),
+                free: Some((capacity - used_here).max(0)),
             }
         })
         .collect()
@@ -267,15 +274,20 @@ pub enum FreeIdsMode {
     Value,
 }
 
-/// Per-kind row of the summary answer.
+/// Per-kind row of the summary answer, with the numbers a query for that kind
+/// gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KindUsage {
     pub kind: String,
+    /// Numbers this kind uses inside the declared ranges, an overlap counted once.
     pub used: i64,
+    /// Numbers inside the declared ranges this kind can still use.
     pub free: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_free: Option<i64>,
+    /// This kind's use of each declared range, in the order `app.json` gives.
+    pub ranges: Vec<RangeUsage>,
 }
 
 /// The answer. Every optional field is omitted when empty, so a typical
@@ -292,7 +304,8 @@ pub struct FreeIdsReport {
     /// Member modes on an extension: the base object whose numbering is shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_object: Option<String>,
-    /// The declared `app.json` ranges with their occupancy. Omitted in the
+    /// The declared `app.json` ranges, with their use in every mode but the
+    /// summary, where it is in `kinds`. Omitted in the
     /// modes that are not constrained by `idRanges` (a base table's own fields,
     /// a base enum's own ordinals).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -304,7 +317,12 @@ pub struct FreeIdsReport {
     pub next_free: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub free: Vec<i64>,
+    /// Object mode: numbers the kind uses inside the ranges. Member modes:
+    /// numbers the table or enum uses. Summary: the `used` counts of `kinds`
+    /// added up, so a number used by a table and by a page counts twice.
     pub used_count: i64,
+    /// Numbers inside the ranges that are still free, in the modes that
+    /// allocate from them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_count: Option<i64>,
     /// Objects whose numbers were counted as used. Names the other extensions
@@ -450,6 +468,7 @@ fn summarize(objects: &[ObjectRecord], ranges: &[IdRange], warnings: Vec<String>
             used: in_range,
             free: (capacity - in_range).max(0),
             next_free: free_in_ranges(ranges, used, 1).first().copied(),
+            ranges: range_usage(ranges, used),
         });
     }
     FreeIdsReport {
@@ -462,8 +481,9 @@ fn summarize(objects: &[ObjectRecord], ranges: &[IdRange], warnings: Vec<String>
             .map(|range| RangeUsage {
                 from: range.from,
                 to: range.to,
-                used: 0,
-                free: range.capacity(),
+                capacity: range.capacity(),
+                used: None,
+                free: None,
             })
             .collect(),
         kinds,
@@ -1020,8 +1040,9 @@ mod tests {
             vec![RangeUsage {
                 from: 50100,
                 to: 50109,
-                used: 0,
-                free: 10
+                capacity: 10,
+                used: Some(0),
+                free: Some(10)
             }]
         );
     }
@@ -1038,14 +1059,16 @@ mod tests {
                 RangeUsage {
                     from: 50000,
                     to: 50009,
-                    used: 2,
-                    free: 8
+                    capacity: 10,
+                    used: Some(2),
+                    free: Some(8)
                 },
                 RangeUsage {
                     from: 60000,
                     to: 60004,
-                    used: 1,
-                    free: 4
+                    capacity: 5,
+                    used: Some(1),
+                    free: Some(4)
                 },
             ]
         );
@@ -1169,6 +1192,57 @@ mod tests {
         assert_eq!(table.used, 2);
         assert_eq!(table.next_free, Some(50002));
         assert_eq!(report.used_count, 3);
+    }
+
+    /// The summary carries per kind what a query for that kind answers, and no
+    /// used count for a range as a whole: table 50000 and page 50000 are two
+    /// objects on one number.
+    #[test]
+    fn the_summary_agrees_with_the_query_for_each_kind() {
+        let mut objects = vec![
+            object(ObjectKind::Table, 50000, "Shared Table"),
+            object(ObjectKind::Page, 50000, "Shared Page"),
+            object(ObjectKind::Page, 50002, "Page After A Hole"),
+            object(ObjectKind::Page, 60001, "Page In The Second Range"),
+            object(ObjectKind::Page, 70000, "Page Outside"),
+        ];
+        for id in (50000..=50003).chain(60000..=60001) {
+            objects.push(object(ObjectKind::Codeunit, id, &format!("C{id}")));
+        }
+        let ranges = ranges(&[(60000, 60001), (50000, 50003)]);
+        let summary = allocate(&objects, &ranges, &query(None, 1)).unwrap();
+
+        let declared: Vec<_> = summary
+            .ranges
+            .iter()
+            .map(|range| (range.from, range.to, range.capacity, range.used, range.free))
+            .collect();
+        assert_eq!(
+            declared,
+            vec![(60000, 60001, 2, None, None), (50000, 50003, 4, None, None)]
+        );
+        assert_eq!(summary.used_count, 1 + 3 + 6);
+
+        for kind in [ObjectKind::Table, ObjectKind::Page] {
+            let row = summary
+                .kinds
+                .iter()
+                .find(|row| row.kind == kind.al_keyword())
+                .unwrap();
+            let own = allocate(&objects, &ranges, &query(Some(kind), 1)).unwrap();
+            assert_eq!(row.ranges, own.ranges, "{kind}");
+            assert_eq!(row.used, own.used_count, "{kind}");
+            assert_eq!(Some(row.free), own.free_count, "{kind}");
+            assert_eq!(row.next_free, own.next_free, "{kind}");
+        }
+        let full = summary
+            .kinds
+            .iter()
+            .find(|row| row.kind == "codeunit")
+            .unwrap();
+        assert_eq!((full.used, full.free, full.next_free), (6, 0, None));
+        assert!(full.ranges.iter().all(|range| range.free == Some(0)));
+        assert!(allocate(&objects, &ranges, &query(Some(ObjectKind::Codeunit), 1)).is_err());
     }
 
     #[test]
