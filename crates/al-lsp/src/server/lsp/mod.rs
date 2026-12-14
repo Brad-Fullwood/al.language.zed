@@ -1475,7 +1475,18 @@ impl LanguageServer for AlLsp {
         }
         match self.await_ready().await {
             Ok(generation) => drop(generation),
-            Err(_) => return,
+            Err(_) => {
+                // The change may be the repair of what the first index build
+                // failed on, such as too many files or a broken app.json.
+                let failed = matches!(
+                    *self.workspace_init_state.borrow(),
+                    WorkspaceInitState::Failed(_)
+                );
+                if failed {
+                    commands::reindex(self).await;
+                }
+                return;
+            }
         }
         // The root the startup scan indexed: the project, or without one the
         // editor's workspace folder.
@@ -1537,17 +1548,13 @@ impl LanguageServer for AlLsp {
         let count = match tokio::task::spawn_blocking(move || {
             let changes = events
                 .into_iter()
-                .filter_map(|(path, deleted)| {
-                    if deleted {
-                        return Some((path, None));
-                    }
-                    match al_source::file_index::read_source_file(&path) {
-                        Ok(text) => Some((path, text)),
-                        Err(error) => {
-                            tracing::warn!(path = %path.display(), %error, "watched file could not be read");
-                            None
-                        }
-                    }
+                .map(|(path, deleted)| {
+                    let read = if deleted {
+                        Ok(None)
+                    } else {
+                        al_source::file_index::read_source(&path)
+                    };
+                    (path, read)
                 })
                 .collect::<Vec<_>>();
             let count = changes.len();
@@ -1568,6 +1575,7 @@ impl LanguageServer for AlLsp {
         tracing::info!(files = count, "files changed on disk");
         let scope = self.workspace.config.read().await.diagnostics_scope;
         drop(generation);
+        workspace::warn_incomplete_index(&self.workspace, &self.client, &self.init_controls).await;
         if scope == al_project::config::DiagnosticsScope::Project {
             self.schedule_workspace_diagnostics().await;
             self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
@@ -1871,10 +1879,9 @@ impl LanguageServer for AlLsp {
             // not freeze didOpen/didChange while restoring the saved source.
             drop(generation);
             let read_path = path.clone();
-            let disk_source = tokio::task::spawn_blocking(move || {
-                al_source::file_index::read_source_file(&read_path)
-            })
-            .await;
+            let disk_source =
+                tokio::task::spawn_blocking(move || al_source::file_index::read_source(&read_path))
+                    .await;
 
             let generation = self.workspace.generation_lock.write().await;
             if self.workspace.documents.contains(&uri) {
@@ -1891,7 +1898,7 @@ impl LanguageServer for AlLsp {
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.
-                    self.workspace.file_index.add_file(path, source);
+                    self.workspace.file_index.add_source(path, source);
                     // Invalidate the restored object's composed generation too;
                     // its identity can differ from the discarded overlay.
                     al_workspace::on_document_close(&self.workspace, &uri);
@@ -1904,6 +1911,7 @@ impl LanguageServer for AlLsp {
                 }
                 Ok(Err(error)) => {
                     self.workspace.file_index.remove_file(&path);
+                    self.workspace.file_index.record_unread_file(&path, &error);
                     al_workspace::on_document_close(&self.workspace, &uri);
                     tracing::error!(%error, "closed AL document could not be restored from disk");
                     Some(format!(

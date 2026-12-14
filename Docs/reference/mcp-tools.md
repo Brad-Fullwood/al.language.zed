@@ -23,13 +23,13 @@ are named aliases for common agent workflows and do not limit what `al_call` can
 | `al_entrypoints` | `entrypoints` | `scope: workspace \| packages \| all = workspace` | procedures with no incoming calls |
 | `al_trace_event` | `trace` | `event: string` (required), `depth: number = 10` (max 50) | event propagation chain |
 | `al_impact` | `impact` | `symbol: string` (required), `scope: workspace \| packages \| all = workspace` | consumers of the symbol. A name that is not loaded is an error naming the closest ones |
-| `al_suggestevent` | `suggestEvent` | `query: object` (required), with `source` chosen by `type`: `{type:'procedure', object, procedure?}`, `{type:'table', table}` or `{type:'event', object, event}`. Optional `objectKind`, `filterTable`, `filterField` | suggested integration events and paths |
+| `al_suggestevent` | `suggestEvent` | `query: object` (required), with `source` chosen by `type`: `{type:'procedure', object, procedure?}`, `{type:'table', table}` or `{type:'event', object, event}`. Optional for every source: `filterTable` keeps events with a `var` record of that table, `filterField` keeps events with a `var` record whose table has that field, and `objectKind` picks `source.object` by kind (a table source takes only `table`) | suggested integration events and paths |
 | `al_testclassify` | `tests.classify` | _(none)_ | per-test execution routing and reasons |
 | `al_testcoverage` | `tests.coverage` | _(none)_ | qualified/transitive static coverage plus explicit unresolved overload targets |
 | `al_testsnapshot` | `tests.snapshot_capture` | `codeunitId`, `codeunitName`, `methodName`, `bcVersion`, `breakpoints`, `outputPath`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: live BC breakpoint-variable capture for one exact test method |
 | `al_testsnapshotreplay` | `tests.snapshot_replay` | `snapshotPath`, `bcVersion`. Optional `config`, `timeoutMs` | Not available yet: needs the TestRunnerHub client, which is not built, and returns a 'not implemented' error. Intended: re-run the recorded method on live BC and return field-level divergences |
 | `al_depgraph` | `deps.graph` | `format: json \| dot = json` | GUID-keyed direct/transitive package graph with missing/version-conflict reporting |
-| `al_freeids` | `freeIds` | `kind: object-kind keyword` (omit for a per-kind summary), `object: string` (table/tableextension/enum/enumextension, wins over `kind`), `count: number = 1` (max 100), `includeUsed: boolean = false` | next free object ID, table field number or enum ordinal inside the `app.json` idRanges, with per-range used/free counts |
+| `al_freeids` | `freeIds` | `kind: object-kind keyword` (omit for a summary with the numbers each kind uses in each range), `object: string` (table/tableextension/enum/enumextension, wins over `kind`), `count: number = 1` (max 100), `includeUsed: boolean = false` | next free object ID, table field number or enum ordinal inside the `app.json` idRanges, with per-range used/free counts |
 
 The complete method names accepted by `al_call`, grouped by capability, are in the
 [daemon method reference](./daemon-methods.md). Its `params` object is passed unchanged to the same
@@ -60,7 +60,14 @@ the method, so it lists the arguments the method accepts. The full semantics are
 A `uri` or `file` outside the loaded project is refused with `-32002`, for MCP as for every other
 caller, and nothing here reads a file on the caller's behalf. A read-only single-file method can
 be given the source as `text` instead, which the caller already has. A method that rewrites the
-file it names takes no `text` at all. See
+file it names takes no `text` at all.
+
+A tool that reads a document needs `file` or `uri`. Its `inputSchema` lists both as optional, because
+some MCP clients refuse a tool whose schema states the choice with `anyOf` or `oneOf` at the top
+level. Its description names the rule, and a call without a locator answers
+`lint needs the document to read: 'file' (a path) or 'uri' (a file URI)`. A blank locator, `text`
+without a locator, and `file` together with `uri` are refused too. `lint` and `metrics` answer for
+the whole project with `all: true`, which needs no locator and does not read one. See
 [paths and the project boundary](./daemon-methods.md#paths-and-the-project-boundary).
 
 ## Protocol surface
@@ -70,10 +77,35 @@ file it names takes no `text` at all. See
 `tools/call` → `{ content, structuredContent, isError }`. `structuredContent` preserves the daemon
 JSON and may add agent diagnostics or blocked-test routing context.
 
+### Outcome of a call
+
+An automation that decides whether to go on reads `structuredContent.outcome`. Every answer of a
+named tool and of `al_call` has it.
+
+| outcome | Meaning | `isError` | `success` |
+|---|---|---|---|
+| succeeded | All of the work was done. A query that found problems, or nothing, has succeeded, and so has a test run where some tests passed and the others were skipped | false | true |
+| partial | Some of the work failed: a download of several packages, a mutation run with unscored mutants, a sort that refused some files | true | true |
+| failed | The build has errors, a test failed, every download failed, or a capture or replay failed | true | true |
+| failed with `error` in place of `result` | The daemon method did not run to its end, for example for a missing parameter | true | false |
+| skipped | Every selected test was skipped | false | false |
+| empty | There was nothing to act on: no test, no dependency, no debug session, no translatable text | false | false for a test run, else true |
+
+`success` is the older field and says that the method answered with a result. Its one other meaning
+is kept for existing clients: it is false when a test run ran no test, with `noTestRan` and
+`noTestRanReason`. `outcomeDetail` has the reason for every outcome other than `succeeded`, such as
+the first compiler error or the first failed test. The first `content` block stays the JSON of the
+result, and the next block reads `Outcome: failed. <detail>`.
+
+A JSON-RPC `error` means that the request itself was wrong: an unknown tool, or arguments that do
+not match `inputSchema`. No tool ran.
+
 `tools/call` runs concurrently with the reader loop, so `ping` and the other lifecycle methods stay
 responsive during a long call, and `notifications/cancelled` aborts the matching call by
 `requestId`. Work already handed to an external process, such as a build or a live BC test run,
-still finishes. Requests without an `id` are notifications and are not answered. `"id": null` is
+still finishes. The limits on running, waiting and unread calls and what happens when either end
+closes are under
+[Concurrency and cancellation](../features/ai-mcp.md#concurrency-and-cancellation). Requests without an `id` are notifications and are not answered. `"id": null` is
 answered as a request. Input lines are capped at 64 MB during read, and arguments are validated
 against the published `inputSchema`, `minItems` included.
 

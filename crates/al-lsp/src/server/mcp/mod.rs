@@ -18,10 +18,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use al_protocol::jsonrpc::Request;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::Notify;
 
 use al_workspace::Workspace;
+
+use outcome::{Operation, Outcome};
+use transport::{FrameSender, SessionLimits};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const LEGACY_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -59,6 +62,17 @@ fn connects_to_bc(method: &str) -> bool {
         || matches!(method, "debug" | "snapshot" | "profiling")
 }
 
+/// A tool's description, with the locator rule its schema cannot state.
+fn tool_description(tool: &ToolDef) -> String {
+    if !super::daemon::reads_document(tool.method) {
+        return tool.description.to_string();
+    }
+    format!(
+        "{} Needs 'file' or 'uri' to name the document, and refuses both together.",
+        tool.description
+    )
+}
+
 /// A tool's declared schema plus the parameters the dispatch boundary adds.
 ///
 /// `projection` and `scope` are applied to every method that lists, so each
@@ -66,6 +80,11 @@ fn connects_to_bc(method: &str) -> bool {
 /// schema forgot them would reject them (`additionalProperties: false`).
 /// Deriving them from the method keeps the advertised schema and the accepted
 /// arguments the same thing.
+///
+/// The schema of a document tool requires neither `file` nor `uri`, because
+/// JSON Schema states "one of these" with a combinator and some MCP clients
+/// refuse a tool whose input schema has one at the top level. The tool's
+/// description ([`tool_description`]) and the daemon's error name them instead.
 fn tool_schema(tool: &ToolDef) -> serde_json::Value {
     let mut schema = (tool.schema)();
     // `al_call` forwards an arbitrary method, so its `params` object carries
@@ -173,6 +192,27 @@ fn tool_schema(tool: &ToolDef) -> serde_json::Value {
     schema
 }
 
+fn id_ranges_schema(description: &str, required: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "description": description,
+        "items": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "integer"},
+                "to": {"type": "integer"},
+                "capacity": {
+                    "type": "integer",
+                    "description": "Numbers the range holds. Every object kind can use each once."
+                },
+                "used": {"type": "integer", "description": "Numbers of the range in use."},
+                "free": {"type": "integer", "description": "Numbers of the range still free."},
+            },
+            "required": required,
+        }
+    })
+}
+
 fn object_result_schema(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -261,36 +301,46 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
                 "kind": {"type": "string"},
                 "object": {"type": "string"},
                 "baseObject": {"type": "string"},
-                "ranges": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "from": {"type": "integer"},
-                            "to": {"type": "integer"},
-                            "used": {"type": "integer"},
-                            "free": {"type": "integer"},
-                        },
-                        "required": ["from", "to", "used", "free"],
-                    }
-                },
+                "ranges": id_ranges_schema(
+                    "The idRanges of app.json. Without used and free in summary mode, where the \
+                     use is per kind.",
+                    &["from", "to", "capacity"],
+                ),
                 "kinds": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string"},
-                            "used": {"type": "integer"},
-                            "free": {"type": "integer"},
+                            "used": {
+                                "type": "integer",
+                                "description": "Numbers this kind uses inside the ranges."
+                            },
+                            "free": {
+                                "type": "integer",
+                                "description": "Numbers inside the ranges this kind can still use."
+                            },
                             "nextFree": {"type": "integer"},
+                            "ranges": id_ranges_schema(
+                                "This kind's use of each range.",
+                                &["from", "to", "capacity", "used", "free"],
+                            ),
                         },
-                        "required": ["kind", "used", "free"],
+                        "required": ["kind", "used", "free", "ranges"],
                     }
                 },
                 "nextFree": {"type": "integer"},
                 "free": {"type": "array", "items": {"type": "integer"}},
-                "usedCount": {"type": "integer"},
-                "freeCount": {"type": "integer"},
+                "usedCount": {
+                    "type": "integer",
+                    "description": "Numbers in use: by the kind inside the ranges, or by the \
+                                    table or enum. In summary mode the used counts of kinds added \
+                                    up, so a number used by a table and by a page counts twice."
+                },
+                "freeCount": {
+                    "type": "integer",
+                    "description": "Numbers inside the ranges that are still free."
+                },
                 "sources": {"type": "array", "items": {"type": "string"}},
                 "used": {"type": "array", "items": {"type": "integer"}},
                 "truncated": {"type": "boolean"},
@@ -341,7 +391,24 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
         ),
         "al_suggestevent" => object_result_schema(
             serde_json::json!({
-                "integrationPoints": {"type": "array", "items": {"type": "object"}},
+                "integrationPoints": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "event": {"type": "string"},
+                            "object": {"type": "string"},
+                            "objectKind": {
+                                "type": "string",
+                                "description": "AL keyword of the publisher's kind."
+                            },
+                            "eventType": {"type": "string"},
+                            "params": {"type": "array", "items": {"type": "object"}},
+                            "path": {"type": "array", "items": {"type": "object"}},
+                            "example": {"type": "string"},
+                        }
+                    }
+                },
                 "partial": {"type": "boolean"},
                 "depthCut": {
                     "type": "boolean",
@@ -452,7 +519,19 @@ fn output_schema(tool_name: &str) -> serde_json::Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-            "success": {"type": "boolean"},
+            "success": {
+                "type": "boolean",
+                "description": "Whether the daemon ran the method and answered with a result. It is also false when a test run ran no test. A build with errors answers with a result, so read outcome for what the operation achieved."
+            },
+            "outcome": {
+                "type": "string",
+                "enum": Outcome::ALL.map(Outcome::as_str),
+                "description": "What the operation achieved. succeeded: all of it, and a query that found nothing or found problems has succeeded. partial: some of the work failed. failed: the build, the test run, every download or the call itself failed. skipped: every selected test was skipped. empty: there was nothing to act on. The call sets isError for partial and failed."
+            },
+            "outcomeDetail": {
+                "type": "string",
+                "description": "Why the outcome is partial, failed, skipped or empty. Absent when error is present."
+            },
             "tool": {"type": "string"},
             "method": {"type": "string"},
             "result": result_schema(tool_name),
@@ -472,14 +551,14 @@ fn output_schema(tool_name: &str) -> serde_json::Value {
             },
             "noTestRan": {
                 "type": "boolean",
-                "description": "al_runtests only: true when no test passed or failed, so success is false."
+                "description": "Test runs only: true when no test passed or failed, so success is false."
             },
             "noTestRanReason": {
                 "type": "string",
-                "description": "al_runtests only: the error text of the first skipped test, or that no test was found."
+                "description": "Test runs only: the error text of the first skipped test, or that no test was found."
             },
         },
-        "required": ["success", "tool", "method"],
+        "required": ["success", "outcome", "tool", "method"],
         "additionalProperties": false,
         "oneOf": [
             {"required": ["result"], "not": {"required": ["error"]}},
@@ -958,7 +1037,8 @@ fn tools() -> &'static [ToolDef] {
             name: "al_getdiagnostics",
             method: "lint",
             description: "Run diagnostics on an AL file. Args: file (path) or uri, plus \
-                          text for a file outside the project the daemon may not open.",
+                          text for a file outside the project the daemon may not open. For the \
+                          whole project use al_call with method lint and params {\"all\": true}.",
             schema: || obj_schema(serde_json::json!({"file": {"type": "string"}}), &["file"]),
         },
         ToolDef {
@@ -1030,10 +1110,12 @@ fn tools() -> &'static [ToolDef] {
                           given starting point, by tracing the call/event graph. \
                           Args: query (object) with a `source` discriminated by `type`: \
                           {type:'procedure', object, procedure?}, {type:'table', table}, \
-                          or {type:'event', object, event}; optional `filterTable` \
-                          restricts results to events taking that table as a `var` \
-                          parameter, and `filterField` to events whose `var` record \
-                          parameter's table declares a field of that name.",
+                          or {type:'event', object, event}. A table source gives the events \
+                          the table publishes and the events with a `var` record of it. \
+                          Optional, for every source: `filterTable` keeps events with a `var` \
+                          record of that table, `filterField` keeps events with a `var` record \
+                          whose table has that field, and `objectKind` picks the object when \
+                          the name exists in more than one kind.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
@@ -1059,8 +1141,25 @@ fn tools() -> &'static [ToolDef] {
                                     },
                                     "required": ["type"]
                                 },
-                                "filterTable": {"type": "string"},
-                                "filterField": {"type": "string"}
+                                "objectKind": {
+                                    "type": "string",
+                                    "description": "AL object kind of source.object, such as \
+                                        codeunit or page, when the name exists in more than one \
+                                        kind. A table source takes only table."
+                                },
+                                "filterTable": {
+                                    "type": "string",
+                                    "description": "Keep events with a `var` record parameter \
+                                        of this table. The events a table source publishes \
+                                        without such a parameter are left out."
+                                },
+                                "filterField": {
+                                    "type": "string",
+                                    "description": "Keep events with a `var` record parameter \
+                                        whose table, or a tableextension of it, has this field. \
+                                        With filterTable that table must have it, and with a \
+                                        table source alone the source table must."
+                                }
                             },
                             "required": ["source"]
                         }
@@ -1168,7 +1267,7 @@ fn tools() -> &'static [ToolDef] {
                           (including the second and later objects in a multi-object file) and \
                           every dependency package object inside the same range. Args: kind (an \
                           object-kind keyword such as table or tableextension; omit for a \
-                          per-kind summary), object (a table, tableextension, enum or \
+                          summary with the numbers each kind uses in each range), object (a table, tableextension, enum or \
                           enumextension whose next free field number or ordinal is wanted, which \
                           takes precedence over kind), count (1 to 100, default 1) and \
                           includeUsed (default false; the answer carries counts, not the whole \
@@ -1230,6 +1329,10 @@ fn tools() -> &'static [ToolDef] {
     ]
 }
 
+/// The diagnostic code of a result computed while source files are missing
+/// from the index.
+const INCOMPLETE_INDEX_CODE: &str = "AL_AGENT_SOURCE_INDEX_INCOMPLETE";
+
 fn agent_diagnostic(
     code: &str,
     severity: &str,
@@ -1253,38 +1356,6 @@ fn agent_diagnostic(
 /// [`al_project::trust::escape_controls`] and the line breaks stay, as in the
 /// `al-explorer` error output. A successful result needs none of this, because
 /// serde writes a control character as `\u001b`.
-/// Why no test ran, when the `tests.run_auto` result has no passed and no
-/// failed test: the error text of the first skipped method, or that no test
-/// was found. `None` when a test ran.
-fn no_test_ran_reason(result: &serde_json::Value) -> Option<String> {
-    let totals = result.get("totals")?;
-    let count = |key: &str| {
-        totals
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    if count("passed") + count("failed") > 0 {
-        return None;
-    }
-    let first_skip = result
-        .get("summaries")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|summary| summary.get("methods")?.as_array())
-        .flatten()
-        .find(|method| method.get("status").and_then(serde_json::Value::as_str) == Some("skip"))
-        .map(|method| {
-            method
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("the test was skipped")
-                .to_string()
-        });
-    Some(first_skip.unwrap_or_else(|| "no test was found".to_string()))
-}
-
 fn client_error_text(message: &str) -> String {
     message
         .split('\n')
@@ -1475,7 +1546,8 @@ async fn agent_diagnostics(
 /// pages with `offset`; the response says `total` and `truncated` either way.
 pub(crate) const MCP_DEFAULT_LIMIT: u64 = 50;
 
-/// Tool calls that run at once. Later calls wait for a permit. The daemon
+/// Tool calls that run at once. Later calls wait for a permit, up to
+/// `SessionLimits::calls`. The daemon
 /// allows the same number per connection (`MAX_IN_FLIGHT_PER_CONNECTION`).
 const MAX_MCP_CALLS_IN_FLIGHT: usize = 8;
 
@@ -1524,7 +1596,8 @@ fn apply_agent_defaults(method: &str, mut params: serde_json::Value) -> serde_js
 /// reach the conversation the agent is in.
 fn mcp_instructions(workspace: &Arc<Workspace>) -> String {
     let base = "Use the named tools for validated common operations. Use al_call only for \
-                daemon methods without a named tool.";
+                daemon methods without a named tool. `outcome` in the structured content says what \
+                the operation achieved, and `success` says only that the tool answered.";
     match workspace.trust_advisory.get().and_then(Option::as_ref) {
         Some(advisory) => format!("{base}\n\n{advisory}"),
         None => base.to_string(),
@@ -1585,7 +1658,7 @@ pub(crate) async fn handle_mcp_message(
                 .map(|t| {
                     serde_json::json!({
                         "name": t.name,
-                        "description": t.description,
+                        "description": tool_description(t),
                         "inputSchema": tool_schema(t),
                         "outputSchema": output_schema(t.name),
                     })
@@ -1650,13 +1723,30 @@ pub(crate) async fn handle_mcp_message(
                 .as_ref()
                 .map(|error| client_error_text(&error.message));
             let error_message = error_text.as_deref();
-            let diagnostics = agent_diagnostics(
+            let warnings: Vec<String> = resp
+                .warnings
+                .iter()
+                .map(|warning| client_error_text(warning))
+                .collect();
+            let mut diagnostics = agent_diagnostics(
                 workspace,
                 daemon_method,
                 resp.result.as_ref(),
                 error_message,
             )
             .await;
+            diagnostics.extend(warnings.iter().map(|warning| {
+                agent_diagnostic(
+                    INCOMPLETE_INDEX_CODE,
+                    "warning",
+                    "Source files of the project are missing from the index, so this result can lack objects, callers and references",
+                    warning,
+                    &[
+                        "Repair the named files, or move files that are not part of the app out of the project folder, then call the tool again. No restart is needed.",
+                        "Read the named files directly before treating this result as complete.",
+                    ],
+                )
+            }));
             let blocked_routing = if tool.name == "al_runtests"
                 && error_message.is_some_and(|message| {
                     message.contains("No launch config found")
@@ -1675,12 +1765,14 @@ pub(crate) async fn handle_mcp_message(
                 None
             };
 
+            let mut outcome_text = None;
             let (text, is_error, mut structured_content) = match (resp.result, error_text) {
                 (_, Some(message)) => (
                     message.clone(),
                     true,
                     serde_json::json!({
                         "success": false,
+                        "outcome": Outcome::Failed.as_str(),
                         "tool": tool.name,
                         "method": daemon_method,
                         "error": message,
@@ -1688,26 +1780,33 @@ pub(crate) async fn handle_mcp_message(
                 ),
                 (result, None) => {
                     let result = result.unwrap_or(serde_json::Value::Null);
-                    let no_test_ran = if tool.name == "al_runtests" {
-                        no_test_ran_reason(&result)
-                    } else {
-                        None
-                    };
+                    let Operation { outcome, detail } = outcome::of_result(daemon_method, &result);
+                    // The detail can quote a compiler or a server message.
+                    let detail = detail.as_deref().map(client_error_text);
+                    let no_test_ran = matches!(
+                        daemon_method,
+                        "tests.run" | "tests.run_batch" | "tests.run_auto"
+                    ) && matches!(outcome, Outcome::Skipped | Outcome::Empty);
                     let mut structured = serde_json::json!({
-                        "success": no_test_ran.is_none(),
+                        "success": !no_test_ran,
+                        "outcome": outcome.as_str(),
                         "tool": tool.name,
                         "method": daemon_method,
                         "result": result,
                     });
-                    if let Some(reason) = no_test_ran {
-                        structured["noTestRan"] = serde_json::Value::Bool(true);
-                        structured["noTestRanReason"] = serde_json::Value::String(reason);
+                    if let Some(detail) = detail {
+                        if no_test_ran {
+                            structured["noTestRan"] = serde_json::json!(true);
+                            structured["noTestRanReason"] = serde_json::json!(detail);
+                        }
+                        outcome_text = Some(format!("Outcome: {}. {detail}", outcome.as_str()));
+                        structured["outcomeDetail"] = serde_json::json!(detail);
                     }
                     (
                         // Compact: indentation was over 40% of every answer,
                         // and an agent pays for it in tokens.
                         result.to_string(),
-                        false,
+                        outcome.is_error(),
                         structured,
                     )
                 }
@@ -1718,8 +1817,15 @@ pub(crate) async fn handle_mcp_message(
             if let Some(routing) = blocked_routing {
                 structured_content["routing"] = routing;
             }
+            let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+            content.extend(
+                outcome_text
+                    .into_iter()
+                    .chain(warnings.iter().map(|warning| format!("Warning: {warning}")))
+                    .map(|text| serde_json::json!({"type": "text", "text": text})),
+            );
             respond(serde_json::json!({
-                "content": [{"type": "text", "text": text}],
+                "content": content,
                 "structuredContent": structured_content,
                 "isError": is_error,
             }))
@@ -1838,18 +1944,48 @@ fn cancellation_key(id: &serde_json::Value) -> String {
     id.to_string()
 }
 
+/// A `tools/call` that runs or waits for a slot.
+struct InFlightCall {
+    task: tokio::task::JoinHandle<()>,
+    request_bytes: usize,
+}
+
+/// Why a call of `request_bytes` is refused, when the calls already admitted
+/// reach a limit of the session.
+fn over_the_limit(
+    in_flight: &HashMap<String, InFlightCall>,
+    request_bytes: usize,
+    limits: &SessionLimits,
+) -> Option<String> {
+    if in_flight.is_empty() {
+        return None;
+    }
+    let held: usize = in_flight.values().map(|call| call.request_bytes).sum();
+    let reached = if in_flight.len() >= limits.calls {
+        format!("{} tool calls", limits.calls)
+    } else if held.saturating_add(request_bytes) > limits.request_bytes {
+        format!("{} bytes of tool calls", limits.request_bytes)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the server is busy and did not run this call: it holds at most {reached} that run or \
+         wait. Send it again after another call has answered."
+    ))
+}
+
 /// Refusal for a `tools/call` whose id matches a call still running. The
 /// running call keeps its handle, so cancelling it still works. Replacing the
 /// handle would drop the old one without aborting it, and both calls would
 /// answer with the same id.
 fn duplicate_call_error(
-    in_flight: &HashMap<String, tokio::task::JoinHandle<()>>,
+    in_flight: &HashMap<String, InFlightCall>,
     key: &str,
     id: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let running = in_flight
         .get(key)
-        .is_some_and(|handle| !handle.is_finished());
+        .is_some_and(|call| !call.task.is_finished());
     running.then(|| {
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -1870,35 +2006,58 @@ fn is_long_running_call(msg: &serde_json::Value) -> bool {
         && msg.get("id").is_some()
 }
 
-async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin + Send>(
-    out: &Arc<tokio::sync::Mutex<W>>,
-    frame: &serde_json::Value,
-) -> std::io::Result<()> {
-    // One frame per guard, so concurrent responses never interleave bytes.
-    let mut guard = out.lock().await;
-    guard.write_all(frame.to_string().as_bytes()).await?;
-    guard.write_all(b"\n").await?;
-    guard.flush().await
-}
-
 type IndexBuild = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
-/// The project index of an MCP server, built once, on the first `tools/call`.
+type IndexOutcome = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// The project index of an MCP server, built on the first `tools/call`.
 ///
 /// `initialize`, `tools/list` and `ping` answer without it, so a client that
 /// starts the server and never calls a tool costs no index. The build runs in
-/// its own task: a cancelled first call does not stop it, and every call that
-/// arrives while it runs waits for the same build.
+/// its own task: a cancelled call does not stop it, and every call that
+/// arrives while it runs waits for the same build and gets its outcome. A
+/// failed build is not kept. The next call starts another, so a repaired
+/// manifest or a source folder back under the file limit is picked up without
+/// a restart.
 pub(crate) struct McpIndex {
-    build: std::sync::Mutex<Option<Box<dyn FnOnce() -> IndexBuild + Send>>>,
-    outcome: std::sync::OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    build: Box<dyn Fn() -> IndexBuild + Send + Sync>,
+    /// Whether a finished build no longer matches the project on disk.
+    outdated: Box<dyn Fn() -> bool + Send + Sync>,
+    state: Arc<std::sync::Mutex<IndexState>>,
+}
+
+enum IndexState {
+    Idle,
+    Building(IndexOutcome),
+    Ready,
+}
+
+/// The end of one build. Dropped without [`Self::end`], as after a panic, it
+/// puts the index back to [`IndexState::Idle`].
+struct BuildEnd(Option<Arc<std::sync::Mutex<IndexState>>>);
+
+impl BuildEnd {
+    fn end(&mut self, ended: IndexState) {
+        if let Some(state) = self.0.take() {
+            *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ended;
+        }
+    }
+}
+
+impl Drop for BuildEnd {
+    fn drop(&mut self) {
+        self.end(IndexState::Idle);
+    }
 }
 
 impl McpIndex {
-    pub(crate) fn new(build: impl FnOnce() -> IndexBuild + Send + 'static) -> Self {
+    pub(crate) fn new(build: impl Fn() -> IndexBuild + Send + Sync + 'static) -> Self {
         Self {
-            build: std::sync::Mutex::new(Some(Box::new(build))),
-            outcome: std::sync::OnceLock::new(),
+            build: Box::new(build),
+            outdated: Box::new(|| false),
+            state: Arc::new(std::sync::Mutex::new(IndexState::Idle)),
         }
     }
 
@@ -1906,22 +2065,39 @@ impl McpIndex {
     /// folder with no `app.json` in it or above it indexes nothing, and each
     /// tool call answers that no AL project was found.
     fn for_project(workspace: Arc<Workspace>, project_root: PathBuf, explicit: bool) -> Self {
-        Self::new(move || {
+        let has_manifest =
+            |root: &std::path::Path| root.ancestors().any(|dir| dir.join("app.json").is_file());
+        // With `--project`, a folder without an app.json is indexed as plain
+        // files. An app.json created later makes it a project.
+        let outdated = {
+            let workspace = Arc::clone(&workspace);
+            let project_root = project_root.clone();
+            move || {
+                workspace
+                    .project
+                    .try_read()
+                    .is_ok_and(|project| project.is_none())
+                    && has_manifest(&project_root)
+            }
+        };
+        let index = Self::new(move || {
+            let workspace = Arc::clone(&workspace);
+            let project_root = project_root.clone();
             Box::pin(async move {
-                if !explicit
-                    && !project_root
-                        .ancestors()
-                        .any(|dir| dir.join("app.json").is_file())
-                {
+                if !explicit && !has_manifest(&project_root) {
                     return Err(format!(
                         "no AL project was found: {} and the folders above it have no app.json. \
                          Start the server with --project <folder that holds app.json>.",
                         project_root.display()
                     ));
                 }
+                // An earlier build that failed can have loaded packages that
+                // are gone since.
+                workspace.symbols.clear_loaded_packages();
                 super::daemon::initialize_daemon_workspace(&workspace, &project_root)
                     .await
                     .map_err(|error| format!("the project could not be indexed: {error}"))?;
+                let _ = workspace.scan_root.set(project_root.clone());
                 super::daemon::persist_dependency_source_summaries(&workspace, &project_root);
                 // The dependency source index and call graph, so the first
                 // event or impact question does not pay for them inside its
@@ -1940,7 +2116,11 @@ impl McpIndex {
                 tracing::info!(project = %project_root.display(), "mcp: project indexed");
                 Ok(())
             })
-        })
+        });
+        Self {
+            outdated: Box::new(outdated),
+            ..index
+        }
     }
 
     /// An index that is already built, for a workspace set up by the caller.
@@ -1949,30 +2129,42 @@ impl McpIndex {
         Self::new(|| Box::pin(async { Ok(()) }))
     }
 
-    /// Start the build if no call has, and wait for its outcome.
+    /// Wait for the index, and start a build when none is running and the last
+    /// one failed or no longer matches the project.
     async fn ensure(&self) -> Result<(), String> {
-        let mut outcome = self
-            .outcome
-            .get_or_init(|| {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                let build = self
-                    .build
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                tokio::spawn(async move {
-                    let result = match build {
-                        Some(build) => build().await,
-                        None => Err("the project index build did not start".to_string()),
-                    };
-                    let _ = sender.send(Some(result));
-                });
-                receiver
-            })
-            .clone();
+        let mut outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*state {
+                IndexState::Ready if !(self.outdated)() => return Ok(()),
+                IndexState::Building(outcome) => outcome.clone(),
+                IndexState::Ready | IndexState::Idle => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    *state = IndexState::Building(receiver.clone());
+                    let build = (self.build)();
+                    let mut end = BuildEnd(Some(Arc::clone(&self.state)));
+                    tokio::spawn(async move {
+                        let result = build.await;
+                        // Before the outcome is sent, so a call made after a
+                        // reported failure starts a new build.
+                        end.end(match result {
+                            Ok(()) => IndexState::Ready,
+                            Err(_) => IndexState::Idle,
+                        });
+                        let _ = sender.send(Some(result));
+                    });
+                    receiver
+                }
+            }
+        };
         let result = match outcome.wait_for(Option::is_some).await {
             Ok(result) => result.as_ref().cloned().unwrap_or(Ok(())),
-            Err(_) => Err("the project index build stopped before it finished".to_string()),
+            Err(_) => Err(
+                "the project index build stopped before it finished, call the tool again"
+                    .to_string(),
+            ),
         };
         result
     }
@@ -1982,7 +2174,7 @@ impl McpIndex {
 ///
 /// `explicit` is true when the client named the project with `--project`.
 /// Trust is applied here, before anything reads the project. The index is
-/// built once, on the first tool call (see `McpIndex`).
+/// built on the first tool call (see `McpIndex`).
 pub async fn run_mcp(
     project_root: PathBuf,
     explicit: bool,
@@ -2021,45 +2213,141 @@ pub async fn run_mcp(
         tokio::io::stdout(),
         call_permits,
         index,
+        SessionLimits::default(),
     )
     .await?;
     Ok(())
 }
 
-/// The `tools/call` answer for a call that cannot run because the project
-/// index is missing.
-fn index_error_result(id: Option<serde_json::Value>, message: &str) -> serde_json::Value {
+/// The `tools/call` answer for a call that was not run, because the project
+/// index is missing or too many calls wait.
+fn call_not_run_result(call: &serde_json::Value, message: &str) -> serde_json::Value {
+    let tool_name = call
+        .pointer("/params/name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let method = match tools().iter().find(|tool| tool.name == tool_name) {
+        Some(tool) if tool.name != "al_call" => tool.method,
+        _ => call
+            .pointer("/params/arguments/method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    };
     serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id.unwrap_or(serde_json::Value::Null),
+        "id": call.get("id").cloned().unwrap_or(serde_json::Value::Null),
         "result": {
             "content": [{"type": "text", "text": message}],
-            "structuredContent": {"success": false, "error": message},
+            "structuredContent": {
+                "success": false,
+                "outcome": Outcome::Failed.as_str(),
+                "tool": tool_name,
+                "method": method,
+                "error": message,
+            },
             "isError": true
         }
     })
 }
 
 /// Serve newline-delimited JSON-RPC from `reader` and write responses to
-/// `writer`. Returns at EOF on `reader`. Calls already spawned are detached,
-/// not awaited.
+/// `writer`.
+///
+/// EOF on `reader` ends the session: calls that run get `limits.grace` to
+/// answer, calls that still wait for a slot do not start, and the result is
+/// `Ok`. A failed write ends it at once with that error, because no later
+/// answer can reach the client.
 async fn serve_mcp<R, W>(
     workspace: Arc<Workspace>,
     shutdown: Arc<Notify>,
-    mut reader: R,
+    reader: R,
     writer: W,
     call_permits: Arc<tokio::sync::Semaphore>,
     index: Arc<McpIndex>,
+    limits: SessionLimits,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // The writer is shared with the concurrently dispatched `tools/call` tasks,
-    // so every frame is written under one lock. MCP frames must not interleave.
-    let stdout = Arc::new(tokio::sync::Mutex::new(writer));
+    let slots = call_permits.available_permits();
+    let mut output = transport::start_writer(writer, &limits, Arc::clone(&call_permits));
+    let mut in_flight = HashMap::new();
+    let mut writer_stopped = false;
+    let ended = tokio::select! {
+        biased;
+        stopped = &mut output.writer => {
+            writer_stopped = true;
+            Err(writer_result(stopped).err().unwrap_or_else(transport::output_closed))
+        }
+        ended = read_requests(
+            workspace,
+            shutdown,
+            reader,
+            (&output.answers, &output.replies),
+            &call_permits,
+            index,
+            &limits,
+            &mut in_flight,
+        ) => ended,
+    };
+
+    // A waiting call stops here. A running one holds its slot already.
+    call_permits.close();
+    let deadline = tokio::time::Instant::now() + limits.grace;
+    for mut call in in_flight.into_values() {
+        if ended.is_err()
+            || tokio::time::timeout_at(deadline, &mut call.task)
+                .await
+                .is_err()
+        {
+            call.task.abort();
+        }
+    }
+    if !writer_stopped {
+        // Without senders the writer ends once the queue is written.
+        drop((output.answers, output.replies));
+        match tokio::time::timeout_at(deadline, output.writer).await {
+            Ok(stopped) => {
+                if let Err(error) = writer_result(stopped) {
+                    tracing::debug!(%error, "mcp: the client left before its last answers");
+                }
+            }
+            Err(_) => tracing::debug!("mcp: the client did not read its last answers"),
+        }
+    }
+    if ended.is_err() {
+        // The caller exits the process on an error. Blocking work that saw its
+        // cancel flag gets the time to return first.
+        while call_permits.available_permits() < slots && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    ended
+}
+
+fn writer_result(
+    stopped: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> std::io::Result<()> {
+    stopped.unwrap_or_else(|error| Err(std::io::Error::other(error)))
+}
+
+/// Read and answer requests until EOF. Tool calls are added to `in_flight`.
+#[allow(clippy::too_many_arguments)]
+async fn read_requests<R>(
+    workspace: Arc<Workspace>,
+    shutdown: Arc<Notify>,
+    mut reader: R,
+    (answers, replies): (&FrameSender, &FrameSender),
+    call_permits: &Arc<tokio::sync::Semaphore>,
+    index: Arc<McpIndex>,
+    limits: &SessionLimits,
+    in_flight: &mut HashMap<String, InFlightCall>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
     let mut lifecycle = McpLifecycle::default();
-    let mut in_flight: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         // Bounded read: an unbounded `read_line` lets one huge client line
         // allocate without limit before it is even parsed. Same 64 MB cap the
@@ -2078,27 +2366,24 @@ where
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "mcp: malformed JSON line");
-                write_mcp_frame(
-                    &stdout,
-                    &serde_json::json!({
-                        "jsonrpc": "2.0", "id": null,
-                        "error": {"code": -32700, "message": format!("Parse error: {e}")}
-                    }),
-                )
-                .await?;
+                let frame = serde_json::json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32700, "message": format!("Parse error: {e}")}
+                });
+                replies.send(&frame, None).await?;
                 continue;
             }
         };
 
-        in_flight.retain(|_, handle| !handle.is_finished());
+        in_flight.retain(|_, call| !call.task.is_finished());
 
         // `notifications/cancelled` aborts the matching in-flight tool call.
         if msg.get("method").and_then(serde_json::Value::as_str) == Some("notifications/cancelled")
         {
             if let Some(request_id) = msg.pointer("/params/requestId") {
                 match in_flight.remove(&cancellation_key(request_id)) {
-                    Some(handle) => {
-                        handle.abort();
+                    Some(call) => {
+                        call.task.abort();
                         tracing::info!(request = %request_id, "mcp: cancelled in-flight tool call");
                     }
                     None => {
@@ -2120,62 +2405,80 @@ where
                 .unwrap_or_else(|| "null".to_string());
             if let Some(frame) = msg
                 .get("id")
-                .and_then(|id| duplicate_call_error(&in_flight, &key, id))
+                .and_then(|id| duplicate_call_error(in_flight, &key, id))
             {
-                write_mcp_frame(&stdout, &frame).await?;
+                replies.send(&frame, None).await?;
                 continue;
             }
+            if let Some(message) = over_the_limit(in_flight, line.len(), limits) {
+                replies
+                    .send(&call_not_run_result(&msg, &message), None)
+                    .await?;
+                continue;
+            }
+            // Taken here when one is free, so a call that arrives just before
+            // EOF is running by then.
+            let slot = match Arc::clone(call_permits).try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(tokio::sync::TryAcquireError::NoPermits) => None,
+                Err(tokio::sync::TryAcquireError::Closed) => return Err(transport::output_closed()),
+            };
             let task_workspace = Arc::clone(&workspace);
             let task_shutdown = Arc::clone(&shutdown);
-            let task_stdout = Arc::clone(&stdout);
-            let task_permits = Arc::clone(&call_permits);
+            let task_answers = answers.clone();
+            let task_permits = Arc::clone(call_permits);
             let task_index = Arc::clone(&index);
-            let handle = tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 // The reader keeps reading while a call waits here, so `ping`
                 // and cancellation are still answered when the limit is hit.
-                let Ok(permit) = task_permits.acquire_owned().await else {
-                    return;
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => match task_permits.acquire_owned().await {
+                        Ok(slot) => slot,
+                        Err(_) => return,
+                    },
                 };
-                // The permit goes with the blocking work this call starts, and
+                // The slot goes with the blocking work this call starts, and
                 // a cancel sets the flag that work reads. A cancelled call
                 // keeps its slot until its blocking work has returned.
-                let permit: Arc<dyn std::any::Any + Send + Sync> = Arc::new(permit);
-                let id = msg.get("id").cloned();
+                let slot: transport::Slot = Arc::new(slot);
                 let response = crate::server::cancel::cancellable(crate::server::cancel::holding(
-                    permit,
+                    Arc::clone(&slot),
                     async move {
                         match task_index.ensure().await {
                             Ok(()) => {
                                 handle_mcp_message(&task_workspace, &task_shutdown, msg).await
                             }
-                            Err(message) => Some(index_error_result(id, &message)),
+                            Err(message) => Some(call_not_run_result(&msg, &message)),
                         }
                     },
                 ))
                 .await;
                 if let Some(response) = response {
-                    // A cancellation aborts this task. The write runs in its
-                    // own task, which the abort does not reach, so a frame is
-                    // written whole or not started.
-                    let writer = tokio::spawn(async move {
-                        if let Err(error) = write_mcp_frame(&task_stdout, &response).await {
-                            tracing::warn!(%error, "mcp: failed to write tools/call response");
-                        }
-                    });
-                    let _ = writer.await;
+                    // It fails only after the writer stopped, which ends the
+                    // session with the error of the write.
+                    let _ = task_answers.send(&response, Some(slot)).await;
                 }
             });
-            in_flight.insert(key, handle);
+            in_flight.insert(
+                key,
+                InFlightCall {
+                    task,
+                    request_bytes: line.len(),
+                },
+            );
             continue;
         }
 
         if let Some(resp) =
             handle_mcp_session_message(&workspace, &shutdown, &mut lifecycle, msg).await
         {
-            write_mcp_frame(&stdout, &resp).await?;
+            replies.send(&resp, None).await?;
         }
     }
 }
 
+mod outcome;
 #[cfg(test)]
 mod tests;
+mod transport;

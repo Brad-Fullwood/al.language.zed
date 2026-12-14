@@ -220,7 +220,10 @@ be an agent and the path may be anything it asks for, so the boundary holds for 
 
 A read-only single-file method (`parse`, `lint`, `metrics`, `hover`, `definition`, `references`,
 `implementations`, `completions`, `signatureHelp`, `rename`, `documentSymbols`, `foldingRanges`,
-`semanticTokens`, `inlayHints`, `codeActions`) also accepts `text` beside the path. The daemon then
+`semanticTokens`, `inlayHints`, `codeActions`) needs `file` or `uri`, and its error names them when
+both are missing. A blank one, and both together, are refused. `lint` and `metrics` take `all: true`
+in their place for the whole project, and then do not read a locator. Each of these methods also
+accepts `text` beside the path. The daemon then
 analyses that text and never opens the path, and the document it holds for the request is dropped
 when the request is answered. `rename` belongs here because it returns a `WorkspaceEdit` for the
 client to apply and writes nothing itself. `text` is refused for a path inside the project, where

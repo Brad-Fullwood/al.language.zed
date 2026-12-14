@@ -207,7 +207,8 @@ impl App {
         match rx.try_recv() {
             Ok(Ok((client, entries))) => {
                 self.init_rx = None;
-                self.init_status = None;
+                self.init_status =
+                    (!client.warnings().is_empty()).then(|| client.warnings().join(" "));
                 self.daemon_client = Some(client);
                 self.symbols.load(entries);
                 self.packages = self.symbols.package_names();

@@ -58,15 +58,16 @@ pub(super) const ERR_NO_PROJECT: &str = "No project loaded";
 
 /// Response for a workspace scan that failed.
 ///
-/// The three limit variants are something the caller can act on by narrowing
-/// the workspace or raising the limit, so they get `INVALID_PARAMS`. The rest
-/// are disk faults the caller cannot do anything about.
+/// The limits and the encoding are something the caller can act on in the
+/// project, so they get `INVALID_PARAMS`. The rest are disk faults.
 pub(crate) fn scan_error_response(id: u64, error: &al_source::file_index::ScanError) -> Response {
     use al_source::file_index::ScanError;
     let code = match error {
         ScanError::FileLimit { .. }
         | ScanError::FileTooLarge { .. }
-        | ScanError::WorkspaceTooLarge { .. } => error_codes::INVALID_PARAMS,
+        | ScanError::WorkspaceTooLarge { .. }
+        | ScanError::NotText { .. }
+        | ScanError::Utf16 { .. } => error_codes::INVALID_PARAMS,
         _ => error_codes::INTERNAL_ERROR,
     };
     rpc_error(id, code, &error.to_string())

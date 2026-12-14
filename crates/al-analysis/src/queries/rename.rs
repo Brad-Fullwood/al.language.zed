@@ -114,9 +114,32 @@ pub enum RenameError {
         object: String,
         path: String,
     },
+    /// The rename has an edit for a UTF-16 file. The edit paths write UTF-8.
+    #[error("the rename would edit '{path}', which is UTF-16; save it as UTF-8 and rename again")]
+    Utf16File { path: String },
 }
 
 pub fn rename(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    new_name: &str,
+) -> Result<Option<WorkspaceEdit>, RenameError> {
+    let edit = rename_edits(workspace, uri, position, new_name)?;
+    let utf16 = edit
+        .iter()
+        .flat_map(|edit| &edit.changes)
+        .filter_map(|(uri, _)| uri.to_file_path().ok())
+        .find(|path| workspace.file_index.is_utf16(path));
+    match utf16 {
+        Some(path) => Err(RenameError::Utf16File {
+            path: path.display().to_string(),
+        }),
+        None => Ok(edit),
+    }
+}
+
+fn rename_edits(
     workspace: &Workspace,
     uri: &Url,
     position: Position,
@@ -946,6 +969,42 @@ mod tests {
             );
         }
         assert!(super::rename(&ws, &uri, at, "NewTier").unwrap().is_some());
+    }
+
+    /// The edits would be written as UTF-8 into a UTF-16 file.
+    #[test]
+    fn rename_refuses_a_change_to_a_utf16_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let declaring = dir.path().join("Target.al");
+        let calling = dir.path().join("Caller.al");
+        let source = "codeunit 50100 Target { procedure Foo() begin end; }";
+        std::fs::write(&declaring, source).unwrap();
+        let caller =
+            "codeunit 50101 Caller { procedure Go() var T: Codeunit Target; begin T.Foo(); end; }";
+        let wide: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(caller.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(&calling, wide).unwrap();
+        let ws = Workspace::new();
+        ws.file_index.scan(dir.path()).unwrap();
+        let uri = Url::from_file_path(&declaring).unwrap();
+        open_doc(&ws, &uri, source);
+        open_doc(&ws, &Url::from_file_path(&calling).unwrap(), caller);
+        let at = Position {
+            line: 0,
+            character: source.find("Foo").unwrap() as u32,
+        };
+
+        let error = super::rename(&ws, &uri, at, "Bar").expect_err("must refuse");
+        assert!(
+            matches!(&error, RenameError::Utf16File { path } if path.ends_with("Caller.al")),
+            "{error}"
+        );
+
+        std::fs::write(&calling, caller).unwrap();
+        ws.file_index.scan(dir.path()).unwrap();
+        assert!(super::rename(&ws, &uri, at, "Bar").unwrap().is_some());
     }
 
     fn test_uri() -> Url {

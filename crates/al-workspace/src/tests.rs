@@ -20,7 +20,7 @@ mod workspace_lifecycle_tests {
             ..Default::default()
         }]);
 
-        apply_disk_changes(&workspace, vec![(path, None)]);
+        apply_disk_changes(&workspace, vec![(path, Ok(None))]);
 
         assert!(workspace.symbols.find_by_name("Probe").is_none());
     }

@@ -54,7 +54,8 @@ impl SymbolIndex {
         self.remove_selected_entries(to_remove);
     }
 
-    pub(super) fn clear_loaded_packages(&self) {
+    /// Remove every package that was loaded from a file.
+    pub fn clear_loaded_packages(&self) {
         let identities: std::collections::HashSet<String> = self
             .app_paths
             .iter()

@@ -1869,6 +1869,169 @@ mod dispatch_tests {
         );
     }
 
+    /// A temporary project with object IDs 50100 to 50199.
+    fn ranged_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+                "version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    }
+
+    /// An answer computed while a source file is missing from the index names
+    /// that file, and no free object ID is given. The repair of the file is
+    /// seen by the next request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_name_the_source_files_missing_from_the_index() {
+        let dir = ranged_project();
+        let file = dir.path().join("Name.al");
+        let source = "codeunit 50100 Ordinary { procedure Foo() begin end; }";
+        std::fs::write(&file, source).unwrap();
+        let warm = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&warm, dir.path())
+            .await
+            .unwrap();
+        let shutdown = Notify::new();
+        let ask = |ws: std::sync::Arc<al_workspace::Workspace>, method: &'static str, params| {
+            let shutdown = &shutdown;
+            async move { dispatch_request(&ws, Request::new(1, method, Some(params)), shutdown).await }
+        };
+        let codeunit = || serde_json::json!({"kind": "codeunit"});
+        let next = |response: &al_protocol::jsonrpc::Response| {
+            response
+                .result
+                .as_ref()
+                .and_then(|r| r["nextFree"].as_i64())
+        };
+
+        for (state, bytes) in [
+            ("not text", [source.as_bytes(), b"\xff"].concat()),
+            (
+                "oversized",
+                [
+                    source.as_bytes(),
+                    &vec![b' '; al_source::file_index::MAX_AL_FILE_BYTES as usize],
+                ]
+                .concat(),
+            ),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let cold = std::sync::Arc::new(al_workspace::Workspace::new());
+            super::initialize_daemon_workspace(&cold, dir.path())
+                .await
+                .unwrap();
+            for (start, ws) in [("warm", &warm), ("cold", &cold)] {
+                let free = ask(ws.clone(), "freeIds", codeunit()).await;
+                let error = free.error.unwrap_or_else(|| panic!("{start} {state}"));
+                assert!(
+                    error.message.contains("Name.al"),
+                    "{start} {state}: {error}"
+                );
+
+                let generated = ask(
+                    ws.clone(),
+                    "generate",
+                    serde_json::json!({"type": "page", "name": "New Page", "table": "Ordinary"}),
+                )
+                .await;
+                let error = generated.error.unwrap_or_else(|| panic!("{start} {state}"));
+                assert!(
+                    error.message.contains("Name.al"),
+                    "{start} {state}: {error}"
+                );
+
+                for (method, params) in [
+                    ("search", serde_json::json!({"query": "Ordinary"})),
+                    ("deps", serde_json::json!({})),
+                    ("status", serde_json::json!({})),
+                ] {
+                    let answer = ask(ws.clone(), method, params).await;
+                    assert!(
+                        answer.warnings.iter().any(|w| w.contains("Name.al")),
+                        "{start} {state} {method}: {:?}",
+                        answer.warnings
+                    );
+                }
+                let pong = ask(ws.clone(), "ping", serde_json::json!({})).await;
+                assert!(pong.warnings.is_empty(), "{:?}", pong.warnings);
+            }
+
+            std::fs::write(&file, source).unwrap();
+            for ws in [&warm, &cold] {
+                let free = ask(ws.clone(), "freeIds", codeunit()).await;
+                assert_eq!(next(&free), Some(50101), "{state} repaired: {free:?}");
+                assert!(free.warnings.is_empty());
+            }
+        }
+
+        // An ordinary save, and a file that is really gone.
+        std::fs::write(&file, source.replace("50100", "50101")).unwrap();
+        let saved = ask(warm.clone(), "freeIds", codeunit()).await;
+        assert_eq!(next(&saved), Some(50100), "{saved:?}");
+        std::fs::remove_file(&file).unwrap();
+        let deleted = ask(warm.clone(), "freeIds", codeunit()).await;
+        assert_eq!(next(&deleted), Some(50100), "{deleted:?}");
+        assert!(deleted.warnings.is_empty());
+    }
+
+    /// A UTF-16 file is read like any other, and nothing is written into it:
+    /// the edits are UTF-8.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_utf16_file_is_read_and_not_edited() {
+        let dir = ranged_project();
+        let file = dir.path().join("Wide.al");
+        let bytes =
+            utf16("codeunit 50100 Wide { procedure B() begin end; procedure A() begin end; }");
+        std::fs::write(&file, &bytes).unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&ws, dir.path())
+            .await
+            .unwrap();
+        let shutdown = Notify::new();
+        let ask = |method: &'static str, params| {
+            let request = Request::new(1, method, Some(params));
+            let (ws, shutdown) = (&ws, &shutdown);
+            async move { dispatch_request(ws, request, shutdown).await }
+        };
+
+        let free = ask("freeIds", serde_json::json!({"kind": "codeunit"})).await;
+        assert_eq!(free.result.unwrap()["nextFree"], 50101);
+        let symbols = ask("documentSymbols", serde_json::json!({"file": "Wide.al"})).await;
+        assert!(symbols.result.unwrap().to_string().contains("Wide"));
+        for method in ["format", "sortMembers", "fix", "codeActions"] {
+            let refused = ask(
+                method,
+                serde_json::json!({"file": "Wide.al", "write": true, "line": 0, "character": 0}),
+            )
+            .await;
+            let error = refused
+                .error
+                .unwrap_or_else(|| panic!("{method} must refuse"));
+            assert!(error.message.contains("UTF-16"), "{method}: {error}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn every_index_independent_method_is_a_daemon_method() {
+        for method in super::INDEX_INDEPENDENT_METHODS {
+            assert!(
+                DISPATCHERS.iter().any(|known| known.method == *method),
+                "{method}"
+            );
+        }
+    }
+
     /// Every request reads `app.json` and the debug configuration files again
     /// when they changed, so `deps` and `status` answer from the files on disk
     /// rather than from what the daemon loaded at startup.

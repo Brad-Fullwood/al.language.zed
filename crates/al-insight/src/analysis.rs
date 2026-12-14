@@ -662,16 +662,19 @@ fn take_table_name(text: &str) -> (Option<&str>, &str) {
     )
 }
 
-/// Returns true if `type_name` is a Record reference to `table_lower`.
+/// Returns true if `type_name` is a Record reference to `table_name`.
+pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
+    record_table(type_name).is_some_and(|name| name.eq_ignore_ascii_case(table_name))
+}
+
+/// The table a Record type names, for the type itself, a temporary record and
+/// an array of records.
 ///
 /// AL type strings from SymbolReference.json look like:
 /// - `Record "Customer"`
 /// - `Record Customer`
 /// - `Record "Sales Header"`
-pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
-    if table_name.is_empty() {
-        return false;
-    }
+pub fn record_table(type_name: &str) -> Option<&str> {
     let mut t = type_name.trim();
     // `array[5] of Record Customer` holds Customer records too.
     if t.len() > 5 && t[..5].eq_ignore_ascii_case("array") {
@@ -692,13 +695,10 @@ pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
     }
     let rest = match t.split_once(|c: char| c.is_whitespace()) {
         Some((prefix, rest)) if prefix.eq_ignore_ascii_case("Record") => rest.trim(),
-        _ => return false,
+        _ => return None,
     };
     let name = rest.trim_matches('"').trim_matches('\'');
-    if name.is_empty() {
-        return false;
-    }
-    name.eq_ignore_ascii_case(table_name)
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]

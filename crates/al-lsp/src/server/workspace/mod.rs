@@ -23,6 +23,8 @@ pub(crate) struct InitControls {
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
     /// Held by each blocking source scan or package load, so at most one runs per server.
     pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+    /// The gaps [`warn_incomplete_index`] last told the user about.
+    shown_gaps: std::sync::Mutex<Vec<al_source::file_index::IndexGap>>,
     /// Tests hold the source scan here: two waits, one when it starts and
     /// one before it scans.
     #[cfg(test)]
@@ -73,6 +75,35 @@ pub(crate) struct WorkspaceInitError(String);
 fn publish_ready(state: &Option<tokio::sync::watch::Sender<WorkspaceInitState>>) {
     if let Some(state) = state {
         state.send_replace(WorkspaceInitState::Ready);
+    }
+}
+
+/// Tell the user which source files the index is missing, once for each change
+/// of that set. The results of references, rename and search have no field
+/// for a warning in the editor protocol.
+pub(crate) async fn warn_incomplete_index(
+    workspace: &Workspace,
+    client: &Client,
+    controls: &InitControls,
+) {
+    let gaps = workspace.file_index.gaps();
+    {
+        let mut shown = controls
+            .shown_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *shown == gaps {
+            return;
+        }
+        shown.clone_from(&gaps);
+    }
+    if let Some(warning) = al_source::file_index::incomplete_index_warning(&gaps) {
+        client
+            .show_message(
+                MessageType::WARNING,
+                format!("{warning} References, rename and search leave these files out."),
+            )
+            .await;
     }
 }
 
@@ -296,6 +327,7 @@ pub(crate) async fn initialize_workspace(
             )
             .await;
             publish_ready(&init_state);
+            warn_incomplete_index(&workspace, &client, controls).await;
 
             let deps = missing_dependencies(&project.all_dependencies(), &loaded_packages);
             if !deps.is_empty() {
@@ -423,6 +455,7 @@ pub(crate) async fn initialize_workspace(
             // Signal readiness even without a project so request handlers
             // don't block forever waiting for initialization.
             publish_ready(&init_state);
+            warn_incomplete_index(&workspace, &client, controls).await;
         }
         Err(error) => {
             tracing::error!(%error, "AL project discovery failed");

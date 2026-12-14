@@ -2,6 +2,7 @@
 
 use super::super::{extract_i32, invalid_params, rpc_error};
 use super::serialized_response;
+use al_analysis::queries::free_ids::{free_ids, FreeIdsError, FreeIdsQuery};
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_workspace::Workspace;
 
@@ -333,23 +334,24 @@ const MICROSOFT_ID_RANGE_END: i32 = 49_999;
 
 /// The ID to generate with when the caller gave none: the first one free in
 /// the project's `idRanges` for this kind. 50100 when the project has no
-/// ranges or the kind has no object ID space, with a warning saying why.
+/// ranges or the kind has no object ID space, with a warning saying why. An
+/// error while the source index is incomplete, as any ID could be in use.
 fn default_object_id(
     workspace: &Workspace,
     project_root: Option<&std::path::Path>,
     kind: Option<al_symbols::ObjectKind>,
     warnings: &mut Vec<String>,
-) -> i32 {
+) -> Result<i32, FreeIdsError> {
     const FALLBACK: i32 = 50100;
     let (Some(root), Some(kind)) = (project_root, kind) else {
-        return FALLBACK;
+        return Ok(FALLBACK);
     };
-    let query = al_analysis::queries::free_ids::FreeIdsQuery {
+    let query = FreeIdsQuery {
         kind: Some(kind),
         count: 1,
         ..Default::default()
     };
-    match al_analysis::queries::free_ids::free_ids(workspace, Some(root), &query) {
+    Ok(match free_ids(workspace, Some(root), &query) {
         Ok(report) => match report.next_free.or_else(|| report.free.first().copied()) {
             Some(free) => i32::try_from(free).unwrap_or(FALLBACK),
             None => {
@@ -357,11 +359,12 @@ fn default_object_id(
                 FALLBACK
             }
         },
+        Err(error @ FreeIdsError::IncompleteIndex(_)) => return Err(error),
         Err(error) => {
             warnings.push(format!("used ID {FALLBACK}: {error}"));
             FALLBACK
         }
-    }
+    })
 }
 
 /// A warning when `object_id` lies outside the `idRanges` app.json declares:
@@ -414,12 +417,21 @@ pub(in crate::server::daemon) fn dispatch_generate(
         .flatten();
     let mut warnings = Vec::new();
     let object_id = match params.get("id") {
-        None => default_object_id(
+        None => match default_object_id(
             workspace,
             project_root.as_deref(),
             target_kind,
             &mut warnings,
-        ),
+        ) {
+            Ok(free) => free,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("{error}, or pass an `id`"),
+                )
+            }
+        },
         Some(_) => match extract_i32(params, "id") {
             Some(n) => n,
             None => return invalid_params(id),

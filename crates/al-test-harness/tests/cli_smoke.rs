@@ -410,6 +410,44 @@ fn a_running_daemon_sees_files_written_after_it_started() {
     );
 }
 
+/// A source file the index cannot read may hold the ID, so `free-ids` refuses
+/// and names it. A search answers with the warning on stderr, so its JSON
+/// stays readable.
+#[test]
+fn commands_name_the_source_files_missing_from_the_index() {
+    let project = isolated_test_project();
+    let path = project.path().join("src").join("Damaged.Codeunit.al");
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let free_ids = ["--json", "free-ids", "--kind", "codeunit"];
+    let complete = run(&free_ids);
+    std::fs::write(&path, b"codeunit 50190 Damaged { } // \xff").expect("write");
+    let refused = run(&free_ids);
+    let search = run(&["--json", "search", "Hello World"]);
+    std::fs::remove_file(&path).expect("delete");
+    let repaired = run(&free_ids);
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    assert!(
+        !refused.0 && format!("{}{}", refused.1, refused.2).contains("Damaged.Codeunit.al"),
+        "{refused:?}"
+    );
+    assert!(search.0, "{search:?}");
+    serde_json::from_str::<serde_json::Value>(&search.1).expect("stdout is JSON");
+    assert!(
+        search.1.contains("Hello World") && search.2.contains("Damaged.Codeunit.al"),
+        "{search:?}"
+    );
+    assert!(complete.0 && complete.2.is_empty(), "{complete:?}");
+    assert_eq!(repaired, complete);
+}
+
 /// The daemon opens every file it scanned at startup as a document, and the
 /// per-file commands read that document. The refresh updated the index only,
 /// so `symbols` on an edited file kept listing the procedures it had when the
