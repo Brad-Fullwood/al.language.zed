@@ -226,8 +226,9 @@ Examples:
         /// Output .app path (default: output/PUBLISHER_NAME_VERSION.app in the project)
         #[arg(short, long)]
         out: Option<String>,
-        /// Add an authoritative Microsoft AL compiler (alc) compatibility check
-        /// before the always-on native verification and emission.
+        /// After the native checks pass, compile the source with the Microsoft
+        /// AL compiler (alc) and name the differences between its package and
+        /// the native one. An alc error stops the build, a difference does not.
         /// Requires a discovered toolchain (AL_TOOL_PATH or an installed ALTool).
         #[arg(long)]
         validate: bool,

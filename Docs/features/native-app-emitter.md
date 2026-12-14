@@ -5,9 +5,8 @@
 `crates/al-bc/src/{launch,bc_client}.rs`. **Status:** shipped, with limits.
 Builds use Microsoft's `alc` when the toolchain is found and fall back to the native emitter when it
 is not. `al.useOfficialCompiler` forces either: `true` is `alc` (an error without a toolchain),
-`false` is native. The native package still drops page extension variables, `ActionChanges`,
-`DocComments.xml` and option members, so on a real customer project it differs from the `alc` package
-(see the coverage boundary below).
+`false` is native. The known differences between the two packages are in
+`Docs/current-limitations.md`.
 Every build result names the backend that ran. When auto mode fell back to native it also says why.
 
 The pure-Rust compiler back end produces a Business Central `.app` directly from source without
@@ -158,7 +157,7 @@ lower, always-on `native-syntax-project-binding` gate.
 | Profile | Default? | Microsoft dependency | Intended use |
 | --- | --- | --- | --- |
 | **Native verified** | Fallback | None | Run the shipped syntax/project/declaration/binding/integrity checks, then emit. |
-| **Native + compatibility** | No | Required for the extra check | `al-explorer pack-native --validate`: run native verification first, then ask `alc` for authoritative compatibility diagnostics before writing the native artifact. |
+| **Native + compatibility** | No | Required for the extra check | `al-explorer pack-native --validate`: run native verification first, then compile the source with `alc`. An `alc` error stops the build. The entry names, manifest and symbol file of the two packages are compared and the differences are named. |
 | **Official build** | Yes, when the toolchain is found | Required | `al.useOfficialCompiler` unset or `true`: `alc` both validates and emits. |
 
 Microsoft compatibility checking does not sit on the default critical path:
@@ -231,15 +230,10 @@ package-semantic-equivalence check.
 > additional Microsoft compatibility gate or `al.useOfficialCompiler: true` when exact `alc`
 > semantics are required.
 >
-> **Real projects differ from `alc`.** Archive, manifest and symbol parity is measured on the fixtures
-> only. On a real customer project (139 objects) the native package differed from the `alc` 18.1
-> package in 107 objects. What the native emitter drops or gets wrong: page extension variables,
-> `ActionChanges`, `DocComments.xml`, option members,
-> `CalcFormula` text (truncated), method parameter `Temporary`, XLIFF units (208 against 347), and
-> entry names for source folders with
-> spaces (`alc` writes `%2520`, native writes a raw space). The `TargetObject` app id of extensions
-> (wrong in 13 cases) and manifest `Features` were fixed after that measurement. Do not give a native package to Business
-> Central. Builds therefore use `alc` by default when it is installed.
+> **Parity with `alc` is measured on fixtures.** Archive, manifest, symbol, documentation and
+> translation parity holds for the fixture projects. The known differences are listed in
+> `Docs/current-limitations.md`. `pack-native --validate` names the differences for a project. Builds
+> use `alc` by default when it is installed.
 >
 > **The verifier warns, it does not prove.** The text checks for local procedure calls, return
 > values, overloads, `Exit`, `Break`, `Continue` and identifiers in field triggers (ALN2201 to
@@ -269,7 +263,7 @@ package-semantic-equivalence check.
 | Comparative performance | Native phase telemetry plus total wall time | Total wall time (no comparable phase telemetry exposed) |
 | Build-time validation | partial: native syntax/project/declaration/declared-binding checks block the build, heuristic body checks only warn | **yes**: authoritative Microsoft semantics |
 | Optional parity | `pack-native --validate` runs native first, then `alc` | reference |
-| Output fidelity | Archive/manifest/symbol parity is measured on the self-contained, dependency, small-through-XL, and focused Base Application fixtures only. Byte-identical XLIFF on translatable fixtures. A real customer project differs from `alc` (see the coverage boundary) | reference |
+| Output fidelity | Archive/manifest/symbol parity is measured on the self-contained, dependency, small-through-XL, and focused Base Application fixtures only. Byte-identical XLIFF on translatable fixtures. Known differences are in `Docs/current-limitations.md` | reference |
 | Availability | fallback when `alc` is absent. Runs anywhere | default when found, or `al.useOfficialCompiler: true` |
 
 ## Why this approach
@@ -286,7 +280,12 @@ repeated verified builds reproducible without weakening the verification gate.
 - **CLI:** `al-explorer compile`, `al-explorer package`, and
   `al-explorer pack-native --project <dir> --out <path>` (verified native build). Add `--validate`
   for the Microsoft compatibility gate and global `--json` for machine-readable success metadata
-  and full diagnostics. Validation failure exits non-zero and writes no `.app`.
+  and full diagnostics. Validation failure exits non-zero and writes no `.app`. With `--validate`
+  the JSON holds `microsoftSourceCompiled` (`alc` compiled the source without errors) and
+  `microsoftPackageComparison`: `compared` lists the parts (`entries`, `manifest`, `symbols`),
+  `equal` is the result, and each entry of `differences` has `part`, `path`, `native` and
+  `microsoft`. A difference does not change the exit code. The comparison ignores values that change
+  with each build: the build time and the compiler version.
 - **LSP:** the `al.compile` execute command.
 - **MCP:** `al_build` is the named compile alias. The other shared build dispatcher methods, including
   `package`, are available through `al_call`.

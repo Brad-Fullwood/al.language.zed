@@ -44,18 +44,24 @@ fn make_project(root: &Path, codeunit: &str) {
 /// `HOME` point at an empty scratch directory and `--analyzers ""` states the
 /// analyzer list outright, so the result depends on the test project only.
 fn pack_validate(dir: &Path, out: &Path) -> std::process::Output {
+    pack_validate_command(dir, out)
+        .output()
+        .expect("run al-explorer pack-native --validate")
+}
+
+fn pack_validate_command(dir: &Path, out: &Path) -> Command {
     let config = dir.join("empty-config");
     std::fs::create_dir_all(&config).unwrap();
-    Command::new(al_explorer_binary())
+    let mut command = Command::new(al_explorer_binary());
+    command
         .env("XDG_CONFIG_HOME", &config)
         .env("HOME", &config)
         .args(["pack-native", "--analyzers", "", "--project"])
         .arg(dir)
         .arg("--out")
         .arg(out)
-        .arg("--validate")
-        .output()
-        .expect("run al-explorer pack-native --validate")
+        .arg("--validate");
+    command
 }
 
 #[test]
@@ -111,6 +117,41 @@ fn validate_refuses_parseable_but_invalid_project() {
         !out.is_file(),
         "no .app must be written when validation fails (got one at {})",
         out.display()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The JSON result says apart from each other that alc compiled the source and
+/// that the two packages were compared.
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn validate_reports_the_package_comparison() {
+    assert!(
+        alc_available(),
+        "AL_TOOL_PATH/alc.dll and a working dotnet host are required"
+    );
+    let dir = std::env::temp_dir().join(format!("al-compare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    make_project(
+        &dir,
+        "codeunit 50100 C\n{\n    /// <summary>Adds.</summary>\n    procedure Add(var temporary: Integer; B: Integer): Integer begin exit(temporary + B); end;\n}",
+    );
+    let out = dir.join("ok.app");
+    let res = pack_validate_command(&dir, &out)
+        .arg("--json")
+        .output()
+        .expect("run al-explorer pack-native --validate --json");
+    let response: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap_or_else(|error| {
+        panic!("{error}: {}", String::from_utf8_lossy(&res.stderr));
+    });
+    assert_eq!(response["microsoftSourceCompiled"], true, "{response:#}");
+    assert_eq!(
+        response["microsoftPackageComparison"],
+        serde_json::json!({
+            "compared": ["entries", "manifest", "symbols"],
+            "equal": true,
+            "differences": [],
+        })
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

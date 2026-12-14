@@ -9,8 +9,8 @@ use super::manifest::AppManifest;
 use super::package::{random_package_guid, EmitError};
 use super::symbol_extract::{extract_objects_from_tree, EmitObject};
 use super::symbol_reference::{
-    build_symbol_reference_with_internals, qualified_key, version_key, ExternalSymbols, ObjectRef,
-    SymbolRefMeta,
+    build_symbol_reference_with_internals, field_type_text, id_key, qualified_key, version_key,
+    ExternalSymbols, ObjectRef, SymbolRefMeta,
 };
 use super::verification::{
     verify_artifact, verify_manifest, verify_project_objects, VerificationDiagnostic,
@@ -250,8 +250,15 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
             if declares_name {
                 let reference = ObjectRef {
                     id: obj.id,
+                    name: obj.name.clone(),
+                    namespace: obj.namespace.clone(),
                     module_id: Some(pkg.app_id.clone()),
                 };
+                if obj.id != 0 {
+                    ext.resolver
+                        .entry((obj.kind, id_key(obj.id)))
+                        .or_insert_with(|| reference.clone());
+                }
                 if let Some(key) = qualified_key(&obj.namespace, &obj.name) {
                     ext.resolver
                         .entry((obj.kind, key))
@@ -268,7 +275,10 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                 for f in &obj.fields {
                     ext.field_types
                         .entry((obj.name.to_lowercase(), f.name.to_lowercase()))
-                        .or_insert_with(|| f.type_name.clone());
+                        .or_insert_with(|| field_type_text(f));
+                    ext.field_ids
+                        .entry((obj.name.to_lowercase(), f.name.to_lowercase()))
+                        .or_insert(f.id);
                 }
                 for m in &obj.methods {
                     ext.table_methods
@@ -282,7 +292,10 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                     for f in &obj.fields {
                         ext.field_types
                             .entry((extended.to_lowercase(), f.name.to_lowercase()))
-                            .or_insert_with(|| f.type_name.clone());
+                            .or_insert_with(|| field_type_text(f));
+                        ext.field_ids
+                            .entry((extended.to_lowercase(), f.name.to_lowercase()))
+                            .or_insert(f.id);
                     }
                     for m in &obj.methods {
                         ext.table_methods
@@ -946,7 +959,7 @@ mod tests {
             &mut media,
         )
         .unwrap();
-        assert!(media.contains("LogoFileName=\"logo/logo.png\""));
+        assert!(media.contains("LogoFileName=\"logo.png\""));
         for (entry, expected) in [
             ("layout/layout/Customer.rdl", b"<Report />".as_slice()),
             ("logo/logo.png", b"PNG".as_slice()),

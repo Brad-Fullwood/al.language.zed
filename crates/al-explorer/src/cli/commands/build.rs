@@ -309,17 +309,23 @@ pub fn cmd_pack_native(
     // Only start Microsoft's heavier compiler after the native gate passes.
     // This keeps syntax/project failures fast and makes `--validate` an
     // explicit compatibility oracle rather than the primary verifier.
-    if validate {
-        if let Some(code) = validate_with_alc(
+    let comparison = if validate {
+        match validate_with_alc(
             &dir,
             &settings,
             analyzers,
             dependency_packages.as_slice(),
             json,
         ) {
-            return code;
+            Ok(microsoft) => Some(microsoft.and_then(|microsoft| {
+                al_symbols::app_compare::compare_apps(&built.bytes, &microsoft)
+                    .map_err(|error| error.to_string())
+            })),
+            Err(code) => return code,
         }
-    }
+    } else {
+        None
+    };
 
     let out_path = match out {
         Some(o) => std::path::PathBuf::from(o),
@@ -354,23 +360,85 @@ pub fn cmd_pack_native(
             "backend": "native",
             "validated": true,
             "verificationLevel": "native-syntax-project-binding",
-            "microsoftCompatibilityValidated": validate,
+            "microsoftSourceCompiled": validate,
+            "microsoftPackageComparison": comparison.as_ref().map(comparison_json),
             "diagnostics": diagnostic_values,
             "timings": timings,
         }));
     } else {
-        let compatibility = if validate {
-            " + Microsoft compatibility check"
-        } else {
-            ""
-        };
         println!(
-            "Verified native package{compatibility} written: {} ({} bytes)",
+            "Verified native package written: {} ({} bytes)",
             terminal_text(&out_path.display().to_string()),
             built.bytes.len()
         );
+        if let Some(comparison) = &comparison {
+            print_comparison(comparison);
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// The differences between the native package (left) and Microsoft's, or why
+/// the packages were not compared.
+type Comparison = Result<Vec<al_symbols::app_compare::PackageDifference>, String>;
+
+fn comparison_json(comparison: &Comparison) -> serde_json::Value {
+    match comparison {
+        Ok(differences) => serde_json::json!({
+            "compared": ["entries", "manifest", "symbols"],
+            "equal": differences.is_empty(),
+            "differences": differences
+                .iter()
+                .map(|difference| serde_json::json!({
+                    "part": difference.part,
+                    "path": difference.path,
+                    "native": difference.left,
+                    "microsoft": difference.right,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Err(reason) => serde_json::json!({ "compared": [], "equal": null, "error": reason }),
+    }
+}
+
+/// The text output lists this many differences. `--json` lists them all.
+const MAX_PRINTED_DIFFERENCES: usize = 20;
+
+fn print_comparison(comparison: &Comparison) {
+    let differences = match comparison {
+        Ok(differences) if differences.is_empty() => {
+            println!("The entry names, manifest and symbol file equal Microsoft's package.");
+            return;
+        }
+        Ok(differences) => differences,
+        Err(reason) => {
+            eprintln!(
+                "The package was not compared with Microsoft's: {}",
+                terminal_text(reason)
+            );
+            return;
+        }
+    };
+    eprintln!(
+        "The package differs from Microsoft's in {} place(s):",
+        differences.len()
+    );
+    for difference in differences.iter().take(MAX_PRINTED_DIFFERENCES) {
+        let side = |value: &Option<String>| match value {
+            Some(value) => terminal_text(value),
+            None => "(none)".to_string(),
+        };
+        eprintln!(
+            "  {} {}: native {}, Microsoft {}",
+            terminal_text(&format!("{:?}", difference.part)),
+            terminal_text(&difference.path),
+            side(&difference.left),
+            side(&difference.right)
+        );
+    }
+    if differences.len() > MAX_PRINTED_DIFFERENCES {
+        eprintln!("  --json lists the other differences.");
+    }
 }
 
 /// The package folder when no `--out` is given: `dir/output`, which must stay
@@ -547,8 +615,8 @@ fn validation_analyzer_entries(
 
 /// Compile `dir` with the Microsoft AL compiler (alc) and, if it reports
 /// errors (or no toolchain is available), return an exit code so the caller
-/// refuses to emit. Returns `None` when validation passes and the native emit
-/// should proceed. Runs in a temp copy of the project so alc's output never
+/// refuses to emit. When validation passes, returns the bytes of the package
+/// alc wrote, or why they could not be read. Runs in a temp copy of the project so alc's output never
 /// pollutes the user's tree.
 ///
 /// alc runs with the project's own analyzers and compilation settings, from
@@ -565,7 +633,7 @@ fn validate_with_alc(
     analyzers: Option<&str>,
     dependency_packages: &[std::path::PathBuf],
     json: bool,
-) -> Option<ExitCode> {
+) -> Result<Result<Vec<u8>, String>, ExitCode> {
     // The copy has its own root, so alc would judge an `AL_DOTNET_PATH` that
     // names a file in `dir` as an ordinary host. Decide it against `dir`, then
     // drop the variable so the copy's build falls back to `dotnet`.
@@ -581,12 +649,12 @@ fn validate_with_alc(
     // path shares. It runs here on the real folder, before the copy.
     let analyzers = match validation_analyzer_entries(dir, analyzers, &settings.config) {
         Ok(analyzers) => analyzers,
-        Err(error) => return Some(report_error(&error, json)),
+        Err(error) => return Err(report_error(&error, json)),
     };
     let toolchain = match al_project::toolchain::find_toolchain() {
         Ok(t) => t,
         Err(e) => {
-            return Some(report_error(
+            return Err(report_error(
                 &format!(
                     "--validate requires the Microsoft AL toolchain (alc), which was not found: {e}. \
                      Set AL_TOOL_PATH to an extension's bin/<platform> dir or install ALTool."
@@ -599,7 +667,7 @@ fn validate_with_alc(
     let tmp = match create_validation_tempdir() {
         Ok(t) => t,
         Err(e) => {
-            return Some(report_error(
+            return Err(report_error(
                 &format!("creating validation temp dir: {e}"),
                 json,
             ));
@@ -623,7 +691,7 @@ fn validate_with_alc(
         }
         Ok(())
     })() {
-        return Some(report_error(
+        return Err(report_error(
             &format!("preparing validation copy: {e}"),
             json,
         ));
@@ -635,7 +703,7 @@ fn validate_with_alc(
     {
         Ok(r) => r,
         Err(e) => {
-            return Some(report_error(&format!("starting async runtime: {e}"), json));
+            return Err(report_error(&format!("starting async runtime: {e}"), json));
         }
     };
     let result = runtime.block_on(al_compile::build(al_compile::BuildRequest {
@@ -653,7 +721,7 @@ fn validate_with_alc(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            return Some(report_error(
+            return Err(report_error(
                 &format!("alc validation failed to run: {e}"),
                 json,
             ));
@@ -687,7 +755,12 @@ fn validate_with_alc(
                 terminal_text(&toolchain.version)
             );
         }
-        None
+        Ok(match &result.app_path {
+            Some(path) => std::fs::read(path).map_err(|error| {
+                format!("reading the package Microsoft's compiler wrote: {error}")
+            }),
+            None => Err("Microsoft's compiler reported no package".to_string()),
+        })
     } else {
         if json {
             let diagnostics: Vec<_> = result
@@ -708,13 +781,14 @@ fn validate_with_alc(
                 "validated": true,
                 "validationBackend": "alc",
                 "success": false,
+                "microsoftSourceCompiled": false,
                 "errorCount": errors,
                 "diagnostics": diagnostics,
             }));
         } else {
             eprintln!("Validation failed: {errors} error(s) — .app not written.");
         }
-        Some(ExitCode::FAILURE)
+        Err(ExitCode::FAILURE)
     }
 }
 

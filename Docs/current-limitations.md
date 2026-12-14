@@ -116,35 +116,33 @@ live in [ROADMAP.md](../ROADMAP.md).
   next Web client session. It has no attach, so a request with `breakOnNext` or `sessionId` is
   refused. A named launch configuration that holds either field is accepted, and the field is not
   used.
-- Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
-  measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
-  107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,
-  `CalcFormula` text, method parameter `Temporary`, XLIFF units and entry names for folders with
-  spaces are dropped or wrong. The `TargetObject` app id of extensions and manifest `Features` were
-  fixed after that measurement.
-  Builds use `alc` by default when the toolchain is found, so this applies to the native fallback and `al.useOfficialCompiler: false`. The native
-  verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`, `Continue`
-  and record fields only warn (ALN2202 to ALN2210).
-- Native `.app` output has current `alc` 17 differential coverage for the small
-  through XL generated Base Application benchmark projects plus an env-gated fixture for
-  base-page modification/customization bindings, a report layout, and an app
-  logo. Projects outside those measured package/version/resource shapes use
-  `pack-native --validate` or the official compiler backend as their
-  compatibility gate.
-- Native XLIFF matches `alc` byte-for-byte on the current self-contained and
-  Base Application fixtures, including object/field captions, named page,
-  request-page, action, and page-extension change/control captions or ToolTips,
-  trans-unit IDs/order, object targets, notes, and metadata (order described
-  under **Unit order** in `Docs/features/xliff-translation.md`).
-- The native `.app` holds the `TextData/<app>.TextData.en-US.xliff` entry but no
-  `Translations/<app>.g.xlf` entry, which alc adds when `TranslationFile` is set.
-  `xlf generate` writes the `.g.xlf` on disk, ordered by id where alc orders by
-  object type and object name. Report-layout
-  captions are intentionally not extracted because current `alc` 17 omits them.
-  Native packages deterministically carry declared app logos and report layouts.
-  Undeclared loose files under `res/` are not package resources (`alc` 17 omitted
-  the measured `.res` input). Unmeasured resource shapes use
-  `pack-native --validate` or official `alc`.
+- Native `.app` output matches `alc` on the measured fixtures: entry names, manifest, symbol file,
+  documentation, translations and resources. `crates/al-emit/tests/fixtures/package` is a project
+  with its `alc` package, and the ignored tests in `emit_differential.rs` build more projects with
+  both. Builds use `alc` by default when the toolchain is found, so the limits below apply to the
+  native fallback and to `al.useOfficialCompiler: false`. `pack-native --validate` compares the
+  native package of a project with the one `alc` writes and names the differences. Known ones:
+  - A base page control that an extension moves (`movefirst`, `moveafter` and the like) has no
+    definition in the change. `alc` copies the moved control from the base page.
+  - An anchor that names a base page area or group is written in the spelling of the source, `alc`
+    writes the spelling of the base object.
+  - An extension of an enum in another app, and a column or data item that a report extension adds
+    to a report in another app, miss values `alc` reads from the base object: the order of the
+    implementations, the type of the column, the owner and depth of the data item.
+  - The control add-in type of another app has no public key token.
+  - The source files are in name order. `alc` writes them in the order the folder returns.
+  - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.
+  - Captions in an unknown `...ML` language code are left out.
+  - The features `GenerateCaptions`, `AllTranslationItems`, `LcgTranslationFile` and
+    `TranslationsWithNamespaces` change the translation files of `alc` and not the native ones.
+  - A native build writes `Translations/<app>.g.xlf` in the package only. `alc` also writes it to
+    the project folder, as `xlf generate` does.
+  - Captions of report layouts are left out, as `alc` does.
+- The grammar reads one name per global label declaration. `T1, T2: Label 'text';` compiles with
+  `alc` and is a syntax error here.
+- The native verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`,
+  `Continue` and record fields only warn (ALN2202 to ALN2210). A clean native build does not prove
+  that `alc` accepts the project.
 - Snapshot sessions: commands on one debugging context take turns through a lock
   file `.<context>.lock` in the session store, which stays after the command.
   On Windows the output folder of `snapshot finish` is checked and written by

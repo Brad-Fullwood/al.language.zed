@@ -69,6 +69,13 @@ impl Package {
         zip::ZipArchive::new(std::io::Cursor::new(&self.0[40..])).unwrap()
     }
 
+    fn names(&self) -> Vec<String> {
+        let mut zip = self.zip();
+        (0..zip.len())
+            .map(|at| zip.by_index(at).unwrap().name().unwrap().into_owned())
+            .collect()
+    }
+
     fn bytes(&self, entry: &str) -> Vec<u8> {
         let mut out = Vec::new();
         self.zip()
@@ -231,4 +238,116 @@ fn invalid_code_is_reported_only_in_the_active_branch() {
         .diagnostics
         .iter()
         .any(|d| d.file == "src/B.al" && d.line == 4));
+}
+
+/// `fixtures/package/project` covers documentation comments, translations,
+/// temporary records, profiles, request pages and entry names that need
+/// encoding. `fixtures/package/alc.app` is what alc 18.0.43.1464 writes for it.
+fn fixture() -> (Package, Package) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package");
+    let built = build_verified_app_from_project(
+        &root.join("project"),
+        "18.0.43.1464",
+        "2026-01-01T00:00:00Z",
+    )
+    .unwrap();
+    let app = built
+        .app
+        .unwrap_or_else(|| panic!("no package: {:?}", built.diagnostics));
+    (
+        Package(app.bytes),
+        Package(std::fs::read(root.join("alc.app")).unwrap()),
+    )
+}
+
+#[test]
+fn the_package_has_the_entries_manifest_and_symbols_of_alcs_package() {
+    let (native, alc) = fixture();
+    let differences = al_symbols::app_compare::compare_apps(&native.0, &alc.0).unwrap();
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+#[test]
+fn a_temporary_parameter_stays_temporary_in_the_symbol_file() {
+    let (native, _) = fixture();
+    let symbols = native.symbols();
+    let codeunit = symbols["Codeunits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|codeunit| codeunit["Name"] == "Probe Mgt.")
+        .unwrap();
+    let parameter = &codeunit["Methods"][0]["Parameters"][0];
+    assert_eq!(parameter["IsVar"], true);
+    assert_eq!(
+        parameter["TypeDefinition"],
+        json!({ "Name": "Record", "Temporary": true, "Subtype": { "Name": "Probe Table", "Id": 50100 } })
+    );
+}
+
+#[test]
+fn entry_names_are_encoded_as_alc_encodes_them() {
+    let (native, _) = fixture();
+    let names = native.names();
+    for name in [
+        "src/src/For%2520Review/Probe%2520%25231%2520(100%2525).Codeunit.al",
+        "src/src/D%C3%B8c/All.al",
+        "Translations/Test%20App.g.xlf",
+        "TextData/Test%20App.TextData.en-US.xliff",
+        "ProfileSymbolReferences/Other_Ext.json",
+    ] {
+        assert!(names.iter().any(|entry| entry == name), "{name}: {names:?}");
+    }
+}
+
+#[test]
+fn translation_files_equal_alcs_byte_for_byte() {
+    let (native, alc) = fixture();
+    for entry in [
+        "Translations/Test%20App.g.xlf",
+        "TextData/Test%20App.TextData.en-US.xliff",
+        "TextData/Test%20App.TextData.fr-FR.xliff",
+    ] {
+        assert_eq!(native.text(entry), alc.text(entry), "{entry}");
+    }
+}
+
+#[test]
+fn the_translation_file_is_packed_only_when_the_app_asks_for_it() {
+    let project = Project::new(json!({}), &[("src/Pick.al", PICK)]);
+    let translation = "Translations/Test%20App.g.xlf".to_string();
+    assert!(!project.build().names().contains(&translation));
+    project.manifest(json!({ "features": ["TranslationFile"] }));
+    assert!(project.build().names().contains(&translation));
+}
+
+#[test]
+fn documentation_comments_equal_alcs() {
+    let (native, alc) = fixture();
+    // alc lists the members by file in the order it found the files.
+    let members = |package: &Package| {
+        let text = package.text("DocComments.xml");
+        let (_, members) = text.split_once("<members>").unwrap();
+        let (members, _) = members.split_once("</members>").unwrap();
+        let mut members: Vec<String> = members
+            .split_inclusive("</member>")
+            .map(|member| member.trim().to_string())
+            .collect();
+        members.sort();
+        members
+    };
+    assert_eq!(members(&native), members(&alc));
+    // alc writes the publisher `Test & Co` without escaping it.
+    assert!(native
+        .text("DocComments.xml")
+        .contains("<publisher>Test &amp; Co</publisher>"));
+}
+
+#[test]
+fn an_app_without_objects_that_need_permissions_has_an_empty_entitlement() {
+    let project = Project::new(json!({}), &[("src/E.al", "enum 50100 E { }")]);
+    assert!(project
+        .build()
+        .text("entitlement/10000000-1111-2222-3333-123456789abc.xml")
+        .contains("  <ObjectEntitlements />\n</Entitlement>"));
 }

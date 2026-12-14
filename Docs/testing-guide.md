@@ -156,7 +156,7 @@ provenance is read from the extension's `package.json` or the tool's `.nuspec`
 respectively.
 
 The profile builds the semantic-feature LSP, runs the live CodeAnalysis and CLI
-catalog contracts, both `pack-native --validate` cases, all native-versus-`alc`
+catalog contracts, the `pack-native --validate` cases, all native-versus-`alc`
 emitter differentials (including the Base Application/resource fixture), and
 receiver-sensitive Zed built-in hover cases. It cannot silently omit the
 package-backed arm.

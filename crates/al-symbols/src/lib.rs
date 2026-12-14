@@ -3,6 +3,7 @@
 //! Parses `.app` packages (NAVX header + ZIP containing SymbolReference.json),
 //! builds a concurrent symbol index, and provides NuGet symbol download.
 
+pub mod app_compare;
 pub mod app_inspect;
 pub mod app_reader;
 pub mod cache;

@@ -61,8 +61,8 @@ existing `.g.xlf`/language files stay compatible.
   - `TextData/<app>.TextData.en-US.xliff`, inside the `.app` only. Units are sorted by id and the file
     holds only table, field, page and control captions, without labels or enum value captions.
 
-  The native `.app` build writes the TextData file in the alc order. It writes no
-  `Translations/<app>.g.xlf` entry (see `Docs/current-limitations.md`).
+  The native `.app` build writes both files in the alc order, the `.g.xlf` when `TranslationFile`
+  is set. `al-emit/tests/package_contents.rs` compares their bytes with an alc package.
 
   **Verified against alc 18.1.** `crates/al-analysis/tests/xliff_alc.rs` compares ids and
   `al-object-target` with the `.g.xlf` alc wrote for a synthetic project, for `TranslationFile` and
@@ -149,7 +149,7 @@ The new file has the permissions of the old one.
 | List untranslated | ✅ | ❌ (3rd-party) |
 | Suggest translations | ✅ translation-memory and symbol-name matching | ❌ |
 | ID compatibility | ✅ same ids and `al-object-target` as `alc` for `TranslationFile` and `GenerateCaptions`. Targets written with a namespace get another id | reference |
-| Other translation features | ❌ `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and `TranslationsWithNamespaces` are not honoured, units are ordered by id, and the native `.app` has no `.g.xlf` entry | ✅ |
+| Other translation features | ❌ `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and `TranslationsWithNamespaces` are not honoured, and `xlf generate` orders units by id | ✅ |
 
 The generated `.g.xlf` and the ID scheme are deliberately Microsoft-compatible, so these workflows
 drop into an existing BC translation pipeline.

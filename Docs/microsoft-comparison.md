@@ -29,7 +29,7 @@ feature pages for implementation details and limitations.
 
 | Capability | This project | Microsoft |
 | --- | --- | --- |
-| Produce `.app` | 🟡 pure-Rust emitter, parity measured on fixtures only. On real projects it drops page extension variables, `ActionChanges`, `DocComments.xml`, option members, `CalcFormula` text and parameter `Temporary`, and encodes folder names with spaces differently. Use `alc` for packages that go to BC | 🔷 `alc` (parse→bind→type-check→emit) |
+| Produce `.app` | 🟡 pure-Rust emitter, parity measured on fixtures. The known differences are in `Docs/current-limitations.md`, and `pack-native --validate` names them for a project | 🔷 `alc` (parse→bind→type-check→emit) |
 | Compile-time validation | 🟡 syntax, project, declaration, declared-binding and integrity checks block the build. Body checks without a binder (ALN2202, ALN2203, ALN2208, ALN2209, ALN2402, ALN2404) only warn. Optional `alc` compatibility gate | 🔷 `alc` (authoritative complete semantics) |
 | `.app` reading / inspection | ✅ native NAVX/ZIP, cached, composed objects | internal |
 | Symbol download | ✅ NuGet or BC server (one per run, chosen with `--source`), concurrent, deduped, no restart. Per-tenant apps need `--source server` | ✅ download-symbols |

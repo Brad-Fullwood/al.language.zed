@@ -105,7 +105,11 @@ fn generate_orders_units_as_the_native_build_does() {
             .clone();
         objects.extend(al_emit::extract_objects(&text, &path.to_string_lossy()));
     }
-    let emitted = al_emit::assemble::xliff_xml(&objects, 15).expect("units");
+    let emitted = al_emit::translation::text_data_xliffs(&objects, &Default::default(), 15)
+        .into_iter()
+        .find(|(culture, _)| *culture == "en-US")
+        .map(|(_, xliff)| xliff)
+        .expect("units");
     let emitted = String::from_utf8(emitted).expect("utf-8");
     let emitted_ids: Vec<String> = emitted
         .split("<trans-unit id=\"")

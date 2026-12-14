@@ -4,14 +4,14 @@
 //! NAVX package.
 
 use super::manifest::AppManifest;
-use super::package::{write_app_package, EmitError};
+use super::package::{encode_entry_path, source_entry_path, write_app_package, EmitError};
 use super::symbol_extract::EmitObject;
+use super::translation::{self, name_hash};
 use al_symbols::model::ObjectKind;
 use al_syntax::IdentifierText;
 
 /// A source file as it is stored in the `.app`. `archive_path` is the
-/// in-archive path; alc stores project sources under a `src/` prefix, so a
-/// project file `src/Hello.al` becomes archive path `src/src/Hello.al`.
+/// in-archive path: project file `src/Hello.al` is entry `src/src/Hello.al`.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     pub archive_path: String,
@@ -19,12 +19,9 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
-    /// Build the archive path for a project-relative source path, matching alc's
-    /// `src/` prefix.
     pub fn from_project_path(project_relative: &str, content: impl Into<String>) -> Self {
-        let rel = project_relative.replace('\\', "/");
         SourceFile {
-            archive_path: format!("src/{}", rel.trim_start_matches('/')),
+            archive_path: source_entry_path(project_relative),
             content: content.into(),
         }
     }
@@ -67,21 +64,6 @@ fn distinct_extensions(entries: &[(String, Vec<u8>)]) -> Vec<String> {
     exts
 }
 
-/// The `DocComments.xml` part (application header + an empty members list when
-/// no doc comments are supplied).
-pub fn doc_comments_xml(id: &str, name: &str, publisher: &str, version: &str) -> String {
-    let e = super::manifest::xml_escape_text;
-    format!(
-        "<?xml version=\"1.0\"?>\n<doc>\n    <application>\n        <id>{}</id>\n        \
-         <name>{}</name>\n        <publisher>{}</publisher>\n        <version>{}</version>\n    \
-         </application>\n    <members>\n    </members>\n</doc>\n",
-        e(id),
-        e(name),
-        e(publisher),
-        e(version),
-    )
-}
-
 /// The `MediaIdListing.xml` part (no media). Static, with alc's UTF-8 BOM.
 pub fn media_id_listing_xml(logo_file: Option<&str>) -> Vec<u8> {
     let logo_file = logo_file.unwrap_or("");
@@ -91,7 +73,7 @@ pub fn media_id_listing_xml(logo_file: Option<&str>) -> Vec<u8> {
             "<MediaIdListing LogoFileName=\"{}\" LogoId=\"\" \
              xmlns=\"http://schemas.microsoft.com/navx/2016/mediaidlisting\">\n  \
              <MediaSetIds />\n</MediaIdListing>",
-            super::manifest::xml_escape_attr(logo_file)
+            super::manifest::xml_escape_attr(logo_file.rsplit('/').next().unwrap_or_default())
         )
         .as_bytes(),
     );
@@ -102,8 +84,8 @@ pub fn media_id_listing_xml(logo_file: Option<&str>) -> Vec<u8> {
 /// object kind in `PermissionObjectType` order, emit a `<Permission>` for each
 /// object of the mapped `ObjectKind`. `TableData` grants RIMD (15); everything
 /// else grants Execute (16). A table object thus yields both a `TableData` and a
-/// `Table` row. Returns `None` when the app has no permission-bearing objects.
-pub fn entitlement_xml(app_id: &str, objects: &[EmitObject]) -> Option<Vec<u8>> {
+/// `Table` row. An app without such objects has an empty list.
+pub fn entitlement_xml(app_id: &str, objects: &[EmitObject]) -> Vec<u8> {
     // (PermissionObjectType code, ObjectKind it lists, Value).
     const RULES: &[(i32, ObjectKind, i32)] = &[
         (0, ObjectKind::Table, 15),
@@ -128,9 +110,10 @@ pub fn entitlement_xml(app_id: &str, objects: &[EmitObject]) -> Option<Vec<u8>> 
             ));
         }
     }
-    if perms.is_empty() {
-        return None;
-    }
+    let perms = match perms.as_str() {
+        "" => "<ObjectEntitlements />".to_string(),
+        perms => format!("<ObjectEntitlements>\n{perms}  </ObjectEntitlements>"),
+    };
     let app_id = super::manifest::xml_escape_text(app_id);
     let mut out = vec![0xEF, 0xBB, 0xBF];
     out.extend_from_slice(
@@ -138,17 +121,11 @@ pub fn entitlement_xml(app_id: &str, objects: &[EmitObject]) -> Option<Vec<u8>> 
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Entitlement MetadataVersion=\"130000\" \
              Name=\"{app_id}\" Type=\"Implicit\" \
              xmlns=\"urn:schemas-microsoft-com:dynamics:NAV:MetaObjects\">\n  \
-             <ObjectEntitlements>\n{perms}  </ObjectEntitlements>\n</Entitlement>"
+             {perms}\n</Entitlement>"
         )
         .as_bytes(),
     );
-    Some(out)
-}
-
-/// The XLIFF trans-unit id segment hash: `(long)FNV(name) + int.MaxValue`
-/// (`LanguageFileUtilities.GetNameHash`).
-fn name_hash(s: &str) -> i64 {
-    super::method_id::fnv1_hash(s) as i64 + 2_147_483_647
+    out
 }
 
 fn caption_value(props: &[al_symbols::model::PropertyValue]) -> Option<&str> {
@@ -158,265 +135,75 @@ fn caption_value(props: &[al_symbols::model::PropertyValue]) -> Option<&str> {
         .map(|p| p.value.as_str())
 }
 
-fn property_value<'a>(
-    props: &'a [al_symbols::model::PropertyValue],
-    name: &str,
-) -> Option<&'a str> {
-    props
-        .iter()
-        .find(|property| property.name.eq_ignore_ascii_case(name))
-        .map(|property| property.value.as_str())
-}
-
-fn trans_unit(id: &str, source: &str, note: &str, object_target: Option<&str>) -> String {
-    let src = super::manifest::xml_escape_text(source);
-    let target_attr = match object_target {
-        Some(t) => format!(
-            " al-object-target=\"{}\"",
-            super::manifest::xml_escape_text(t)
-        ),
-        None => String::new(),
-    };
-    format!(
-        "        <trans-unit id=\"{}\" size-unit=\"char\" translate=\"yes\" xml:space=\"preserve\"{target_attr}>\n          \
-         <source>{src}</source>\n          <target>{src}</target>\n          \
-         <note from=\"Developer\" annotates=\"general\" priority=\"2\"></note>\n          \
-         <note from=\"Xliff Generator\" annotates=\"general\" priority=\"3\">{}</note>\n        \
-         </trans-unit>\n",
-        super::manifest::xml_escape_text(id),
-        super::manifest::xml_escape_text(note),
-    )
-}
-
-/// The base object kind name for an extension/customization object (the object it
-/// folds onto for translation ids), or `None` for a non-extension object. Matches
-/// alc's `IsExtensionOrCustomizationObject` set.
-fn base_object_kind(kind: ObjectKind) -> Option<&'static str> {
-    match kind {
-        ObjectKind::TableExtension => Some("Table"),
-        ObjectKind::PageExtension => Some("Page"),
-        ObjectKind::ReportExtension => Some("Report"),
-        ObjectKind::EnumExtension => Some("Enum"),
-        ObjectKind::PermissionSetExtension => Some("PermissionSet"),
-        ObjectKind::ProfileExtension => Some("Profile"),
-        ObjectKind::PageCustomization => Some("Page"),
-        _ => None,
+/// The translation files a package holds: the generated `.g.xlf` when app.json
+/// has the feature `TranslationFile`, and the project's own files.
+fn translation_files(
+    manifest: &AppManifest,
+    objects: &[EmitObject],
+    external: &super::symbol_reference::ExternalSymbols,
+    project_root: Option<&std::path::Path>,
+) -> Result<Vec<(String, Vec<u8>)>, EmitError> {
+    let has = |feature: &str| manifest.features.iter().any(|name| name == feature);
+    let generated_name = format!("{}.g.xlf", translation::file_stem(&manifest.name));
+    let mut files = Vec::new();
+    for path in project_translation_files(project_root)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // The file an earlier build generated is written from the source again.
+        if name == generated_name {
+            continue;
+        }
+        let bytes = crate::capped_read::read_regular_file_capped(
+            &path,
+            crate::capped_read::MAX_RESOURCE_FILE_BYTES,
+            "translation file",
+        )?;
+        files.push((format!("Translations/{}", encode_entry_path(&name)), bytes));
     }
-}
-
-/// The sort key of a trans-unit id, shared by the `.app` build and
-/// `xlf generate`: the id with ASCII letters upper-cased, for a stable sort
-/// that ignores case. The `TextData` XLIFF in the `.app` follows this order,
-/// as alc's does. alc's `.g.xlf` orders by object type, then object name,
-/// then declaration, which this key does not reproduce for `xlf generate`
-/// (**Unit order** in `Docs/features/xliff-translation.md`).
-pub fn trans_unit_order_key(id: &str) -> String {
-    id.to_ascii_uppercase()
-}
-
-/// One pending xliff item before id-ordering.
-struct XliffItem {
-    id: String,
-    source: String,
-    note: String,
-    object_target: Option<String>,
-}
-
-struct XliffObjectContext<'a> {
-    root_kind: &'a str,
-    root_name: &'a str,
-    declaration_kind: &'a str,
-    declaration_name: &'a str,
-    object_target: &'a Option<String>,
-}
-
-fn push_page_control_xliff_items(
-    items: &mut Vec<XliffItem>,
-    controls: &[super::symbol_extract::PageControl],
-    member_kind: &str,
-    context: &XliffObjectContext<'_>,
-) {
-    for control in controls {
-        // A control name is the stable handle used in SymbolReference and the
-        // translation id. Anonymous grammar-recovery nodes have no compatible
-        // address, so do not manufacture an unstable XLIFF unit for them.
-        if !control.name.is_empty() {
-            let control_hash = name_hash(&control.name);
-            for property in ["Caption", "ToolTip"] {
-                let Some(value) = property_value(&control.properties, property) else {
-                    continue;
-                };
-                items.push(XliffItem {
-                    id: format!(
-                        "{} {} - {member_kind} {control_hash} - Property {}",
-                        context.root_kind,
-                        name_hash(context.root_name),
-                        name_hash(property)
-                    ),
-                    source: value.to_string(),
-                    note: format!(
-                        "{} {} - {member_kind} {} - Property {property}",
-                        context.declaration_kind, context.declaration_name, control.name
-                    ),
-                    object_target: context.object_target.clone(),
-                });
-            }
-        }
-        push_page_control_xliff_items(items, &control.children, member_kind, context);
-    }
-}
-
-fn push_page_change_xliff_items(
-    items: &mut Vec<XliffItem>,
-    changes: &[super::symbol_extract::ControlChange],
-    context: &XliffObjectContext<'_>,
-) {
-    for change in changes {
-        // alc emits a modified control's ToolTip, but not its Caption, into the
-        // extension's translation source.
-        if change.kind.eq_ignore_ascii_case("modify") {
-            if let Some(value) = property_value(&change.properties, "ToolTip") {
-                items.push(XliffItem {
-                    id: format!(
-                        "{} {} - Change {} - Property {}",
-                        context.root_kind,
-                        name_hash(context.root_name),
-                        name_hash(&change.anchor),
-                        name_hash("ToolTip")
-                    ),
-                    source: value.to_string(),
-                    note: format!(
-                        "{} {} - Change {} - Property ToolTip",
-                        context.declaration_kind, context.declaration_name, change.anchor
-                    ),
-                    object_target: context.object_target.clone(),
-                });
-            }
-        }
-        push_page_control_xliff_items(items, &change.controls, "Control", context);
-    }
-}
-
-/// The `TextData/*.xliff` translation source, reproducing alc's `TextDataVisitor`
-/// (runtime Fall2024 / 14.x). Items are emitted for:
-/// - Table/TableExtension object captions and their *field* captions,
-/// - Page/PageExtension object captions, named control/action captions and
-///   tooltips, plus page-extension added-control captions/ToolTips and modified
-///   control ToolTips (runtime ≥ 14.0),
-/// - Report/RequestPage captions and named request-page control captions and
-///   tooltips (runtime ≥ 15.0).
-///
-/// Enum/Query/PermissionSet/Profile/Codeunit/Interface/XmlPort captions are never
-/// emitted. Extension members fold their id-root onto the base object and carry an
-/// `al-object-target`; the developer note keeps the declaring object. Trans-unit
-/// ids use the cracked `GetLanguageSymbolId` path hash (`{Kind} {FNV(name)+i32::MAX}`).
-/// `original` is alc's literal `"TextDataApp"`. Returns `None` when nothing is
-/// translatable. Same-app extension targets fold to the base; cross-app targets
-/// (base not in this project) keep the declaring object as the id-root.
-pub fn xliff_xml(objects: &[EmitObject], runtime_major: u32) -> Option<Vec<u8>> {
-    let cap_hash = name_hash("Caption");
-    let present: std::collections::HashSet<String> = objects
-        .iter()
-        .map(|o| o.entry.name.to_lowercase())
-        .collect();
-    let mut items: Vec<XliffItem> = Vec::new();
-    for o in objects {
-        let kind = o.entry.kind;
-        let decl_kind = kind.to_string();
-        let base_kind = base_object_kind(kind);
-        let base_name = o.entry.extends.clone();
-        let (root_kind, root_name) = match (base_kind, &base_name) {
-            // Fold the id-root onto the base only when it is in this project.
-            (Some(bk), Some(bn)) if present.contains(&bn.to_lowercase()) => (bk, bn.clone()),
-            _ => (decl_kind.as_str(), o.entry.name.clone()),
-        };
-        let object_target = match (base_kind, &base_name) {
-            (Some(bk), Some(bn)) => Some(format!("{bk} {}", name_hash(bn))),
-            _ => None,
-        };
-        let context = XliffObjectContext {
-            root_kind,
-            root_name: &root_name,
-            declaration_kind: &decl_kind,
-            declaration_name: &o.entry.name,
-            object_target: &object_target,
-        };
-
-        let emit_object_caption = matches!(kind, ObjectKind::Table | ObjectKind::TableExtension)
-            || (matches!(kind, ObjectKind::Page | ObjectKind::PageExtension)
-                && runtime_major >= 14)
-            || (matches!(kind, ObjectKind::Report | ObjectKind::ReportExtension)
-                && runtime_major >= 15);
-        if emit_object_caption {
-            if let Some(cap) = caption_value(&o.entry.properties) {
-                items.push(XliffItem {
-                    id: format!(
-                        "{root_kind} {} - Property {cap_hash}",
-                        name_hash(&root_name)
-                    ),
-                    source: cap.to_string(),
-                    note: format!("{decl_kind} {} - Property Caption", o.entry.name),
-                    object_target: object_target.clone(),
-                });
-            }
-        }
-        if matches!(kind, ObjectKind::Table | ObjectKind::TableExtension) {
-            for f in &o.entry.fields {
-                if let Some(cap) = caption_value(&f.properties) {
-                    items.push(XliffItem {
-                        id: format!(
-                            "{root_kind} {} - Field {} - Property {cap_hash}",
-                            name_hash(&root_name),
-                            name_hash(&f.name)
-                        ),
-                        source: cap.to_string(),
-                        note: format!(
-                            "{decl_kind} {} - Field {} - Property Caption",
-                            o.entry.name, f.name
-                        ),
-                        object_target: object_target.clone(),
-                    });
-                }
-            }
-        }
-        if matches!(kind, ObjectKind::Page | ObjectKind::PageExtension) && runtime_major >= 14 {
-            push_page_control_xliff_items(&mut items, &o.page_controls, "Control", &context);
-            push_page_control_xliff_items(&mut items, &o.page_actions, "Action", &context);
-            if kind == ObjectKind::PageExtension {
-                push_page_change_xliff_items(&mut items, &o.control_changes, &context);
-            }
-        }
-        if matches!(kind, ObjectKind::Report | ObjectKind::ReportExtension) && runtime_major >= 15 {
-            push_page_control_xliff_items(&mut items, &o.page_controls, "Control", &context);
-        }
-    }
-    if items.is_empty() {
-        return None;
-    }
-    items.sort_by_key(|it| trans_unit_order_key(&it.id));
-    let mut units = String::new();
-    for it in &items {
-        units.push_str(&trans_unit(
-            &it.id,
-            &it.source,
-            &it.note,
-            it.object_target.as_deref(),
+    if has("TRANSLATIONFILE") && !has("EXCLUDEGENERATEDTRANSLATIONS") {
+        files.push((
+            format!("Translations/{}", encode_entry_path(&generated_name)),
+            translation::generated_translation_xlf(
+                objects,
+                external,
+                &manifest.name,
+                has("GENERATELOCKEDTRANSLATIONS"),
+            ),
         ));
     }
-    let mut out = vec![0xEF, 0xBB, 0xBF];
-    out.extend_from_slice(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<xliff version=\"1.2\" \
-             xmlns=\"urn:oasis:names:tc:xliff:document:1.2\" \
-             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-             xsi:schemaLocation=\"urn:oasis:names:tc:xliff:document:1.2 \
-             xliff-core-1.2-transitional.xsd\">\n  <file datatype=\"xml\" \
-             source-language=\"en-US\" target-language=\"en-US\" original=\"TextDataApp\">\n    \
-             <body>\n      <group id=\"body\">\n"
-            .as_bytes(),
-    );
-    out.extend_from_slice(units.as_bytes());
-    out.extend_from_slice(b"      </group>\n    </body>\n  </file>\n</xliff>");
-    Some(out)
+    Ok(files)
+}
+
+/// The `.lcl`, `.xlf` and `.xliff` files in the project's `Translations`
+/// folder, in that order and by name.
+fn project_translation_files(
+    project_root: Option<&std::path::Path>,
+) -> Result<Vec<std::path::PathBuf>, EmitError> {
+    let Some(folder) = project_root.map(|root| root.join("Translations")) else {
+        return Ok(Vec::new());
+    };
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(EmitError::Project(format!(
+                "reading {}: {error}",
+                folder.display()
+            )))
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let order = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("lcl") => 0,
+            Some("xlf") => 1,
+            Some("xliff") => 2,
+            _ => continue,
+        };
+        files.push((order, path));
+    }
+    files.sort();
+    Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
 /// The `navigation.xml` part. alc's `CanGenerateNavigationMetadata` emits:
@@ -546,7 +333,7 @@ pub fn navigation_xml(
         };
         let mut attrs = format!(" TargetID=\"{tid}\" TargetType=\"Page\"");
         if let Some(cap) = caption_value(&o.entry.properties) {
-            attrs.push_str(&format!(" CaptionML=\"{}\"", e(cap)));
+            attrs.push_str(&format!(" CaptionML=\"ENU={}\"", e(cap)));
         }
         changes.push_str(&format!("    <ActionChange{attrs} />\n"));
     }
@@ -841,7 +628,7 @@ fn control_addin_bundle(
                 Some(root) => read_project_resource(root, rel, ADDIN_RESOURCE_KIND)?.1,
                 None => Vec::new(),
             };
-            inner_entries.push((rel.clone(), content));
+            inner_entries.push((encode_entry_path(rel), content));
         }
         inner_entries.push((
             "manifest.xml".to_string(),
@@ -849,10 +636,6 @@ fn control_addin_bundle(
         ));
         let exts = distinct_extensions(&inner_entries);
         inner_entries.push(("[Content_Types].xml".to_string(), content_types_xml(&exts)));
-        out.push((
-            format!("addin/{meta_name}.zip"),
-            super::package::write_zip(&inner_entries)?,
-        ));
         // alc also places each local add-in asset in the outer package beneath
         // `addin/src/`, in addition to bundling it in the add-in ZIP. The
         // duplicated outer copy is part of the package layout consumers see —
@@ -865,7 +648,7 @@ fn control_addin_bundle(
             .chain(&res.local_stylesheets)
             .chain(&res.images)
         {
-            let archive_path = format!("addin/src/{rel}");
+            let archive_path = format!("addin/src/{}", encode_entry_path(rel));
             if !addin_src_paths_seen.insert(archive_path.clone()) {
                 continue;
             }
@@ -875,6 +658,11 @@ fn control_addin_bundle(
             };
             out.push((archive_path, content));
         }
+
+        out.push((
+            format!("addin/{meta_name}.zip"),
+            super::package::write_zip(&inner_entries)?,
+        ));
 
         let e = super::manifest::xml_escape_attr;
         docket.push_str(&format!(
@@ -998,7 +786,7 @@ fn report_layout_files(
                     ))
                 })?;
                 let (rel, content) = read_project_resource(root, &file.value, "report layout")?;
-                out.push((format!("layout/{rel}"), content));
+                out.push((format!("layout/{}", encode_entry_path(&rel)), content));
             }
         }
     }
@@ -1006,20 +794,6 @@ fn report_layout_files(
     // Two reports can name one layout file. The archive holds it once.
     out.dedup_by(|later, earlier| later.0 == earlier.0);
     Ok(out)
-}
-
-/// Percent-encode a `.app` archive path component the way alc does (spaces →
-/// `%20`), keeping unreserved characters.
-fn encode_path_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Assemble a complete `.app` from its manifest, source files, extracted
@@ -1070,34 +844,29 @@ pub fn assemble_app(
     }
     entries.push((
         "DocComments.xml".to_string(),
-        doc_comments_xml(
-            &manifest.id,
-            &manifest.name,
-            &manifest.publisher,
-            &manifest.version,
-        )
-        .into_bytes(),
+        crate::doc_comments::doc_comments_xml(manifest, objects, &external.resolver).into_bytes(),
     ));
-    if let Some(ent) = entitlement_xml(&manifest.id, objects) {
-        entries.push((format!("entitlement/{}.xml", manifest.id), ent));
-    }
+    entries.push((
+        format!("entitlement/{}.xml", manifest.id),
+        entitlement_xml(&manifest.id, objects),
+    ));
     // alc prefixes the symbol JSON files with a UTF-8 BOM.
     entries.push((
         "SymbolReference.json".to_string(),
         with_bom(symbol_reference_json),
     ));
     // Per-profile symbol reference files follow the main one.
-    let meta = super::symbol_reference::SymbolRefMeta {
-        runtime_version: manifest.runtime.clone(),
-        app_id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        publisher: manifest.publisher.clone(),
-        version: manifest.version.clone(),
-    };
-    for (path, bytes) in
-        super::symbol_reference::build_profile_symbol_references(objects, &meta, external)
-    {
-        entries.push((path, bytes));
+    if objects.iter().any(|object| {
+        matches!(
+            object.entry.kind,
+            ObjectKind::Profile | ObjectKind::ProfileExtension
+        )
+    }) {
+        let symbols = serde_json::from_slice(symbol_reference_json)
+            .map_err(|error| EmitError::Project(format!("reading the symbol file: {error}")))?;
+        entries.extend(super::symbol_reference::build_profile_symbol_references(
+            &symbols,
+        ));
     }
     entries.push((
         "MediaIdListing.xml".to_string(),
@@ -1108,23 +877,29 @@ pub fn assemble_app(
         let (_, content) = read_project_resource(root, &manifest.logo, "app.json logo")?;
         // alc stores the app icon under `logo/<file-name>` rather than under
         // the source `res/` path and records that archive path in MediaIdListing.
-        entries.push((archive_path, content));
+        entries.push((encode_entry_path(&archive_path), content));
     }
+    entries.extend(translation_files(
+        manifest,
+        objects,
+        external,
+        project_root,
+    )?);
     for entry in control_addin_bundle(objects, &manifest.name, project_root)? {
-        entries.push(entry);
-    }
-    for entry in report_layout_files(objects, project_root)? {
         entries.push(entry);
     }
     if let Some(nav) = navigation_xml(objects, &manifest.name, external)? {
         entries.push(("navigation.xml".to_string(), nav));
     }
-    if let Some(xliff) = xliff_xml(objects, runtime_major) {
+    entries.extend(report_layout_files(objects, project_root)?);
+    for (culture, xliff) in
+        translation::text_data_xliffs(objects, &external.resolver, runtime_major)
+    {
         let file = format!(
-            "TextData/{}.TextData.en-US.xliff",
-            encode_path_component(&manifest.name)
+            "{}.TextData.{culture}.xliff",
+            translation::file_stem(&manifest.name)
         );
-        entries.push((file, xliff));
+        entries.push((format!("TextData/{}", encode_entry_path(&file)), xliff));
     }
     let mut seen = std::collections::HashSet::new();
     if let Some((duplicate, _)) = entries.iter().find(|(path, _)| !seen.insert(path)) {
@@ -1155,8 +930,16 @@ fn with_bom(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trans_unit_order_key;
     use al_symbols::app_inspect::list_app_entries;
     use al_symbols::manifest::parse_manifest;
+
+    fn xliff_xml(objects: &[EmitObject], runtime_major: u32) -> Option<Vec<u8>> {
+        translation::text_data_xliffs(objects, &Default::default(), runtime_major)
+            .into_iter()
+            .find(|(culture, _)| *culture == "en-US")
+            .map(|(_, xliff)| xliff)
+    }
 
     fn manifest() -> AppManifest {
         AppManifest::from_app_json(
@@ -1194,8 +977,7 @@ mod tests {
         )
         .unwrap();
 
-        // Reads back through our own unpacker with the expected entries (no
-        // entitlement here — `objects` is empty).
+        // Reads back through our own unpacker with the expected entries.
         let contents = list_app_entries(&app).unwrap();
         let names: Vec<&str> = contents.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
@@ -1204,6 +986,7 @@ mod tests {
                 "NavxManifest.xml",
                 "src/src/Hello.al",
                 "DocComments.xml",
+                "entitlement/aaaaaaaa-1111-2222-3333-444444444444.xml",
                 "SymbolReference.json",
                 "MediaIdListing.xml",
                 "[Content_Types].xml",
@@ -1260,6 +1043,8 @@ mod tests {
             (al_symbols::model::ObjectKind::Table, "customer".to_string()),
             super::super::symbol_reference::ObjectRef {
                 id: 18,
+                name: String::new(),
+                namespace: String::new(),
                 module_id: None,
             },
         );
@@ -1270,6 +1055,8 @@ mod tests {
             ),
             super::super::symbol_reference::ObjectRef {
                 id: 21,
+                name: String::new(),
+                namespace: String::new(),
                 module_id: None,
             },
         );

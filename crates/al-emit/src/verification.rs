@@ -10,6 +10,7 @@ use al_symbols::model::{ObjectKind, SymbolEntry};
 use serde::Serialize;
 
 use crate::symbol_reference::version_key;
+use crate::type_text::{TypeShape, TypeSubject};
 use crate::{binding::SYSTEM_FIELDS, EmitObject, ExternalSymbols, SourceFile, SymbolRefMeta};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -447,8 +448,7 @@ fn verify_provable_body_bindings(
     for object in objects {
         let vars = variable_types(&object.source_text);
         for (name, ty) in &vars {
-            if let Some(table) = record_subtype(ty) {
-                let table = raw_subtype_object_name(table);
+            if let Some(table) = record_table(ty) {
                 if !tables.contains(&table) {
                     let offset = declaration_offset(&object.source_text, name);
                     out.push(VerificationDiagnostic::error_at_source_offset(
@@ -475,8 +475,7 @@ fn verify_provable_body_bindings(
                     vars.get(&left.to_ascii_lowercase()),
                     vars.get(&right.to_ascii_lowercase()),
                 ) {
-                    if left_ty.eq_ignore_ascii_case("Integer") && record_subtype(right_ty).is_some()
-                    {
+                    if left_ty.eq_ignore_ascii_case("Integer") && is_record(right_ty) {
                         out.push(VerificationDiagnostic::error_at_source_offset(
                             object,
                             offset,
@@ -679,8 +678,7 @@ fn verify_local_procedure_semantics(
                     // method; an unknown one is ALN2401's to report.
                     let table = vars
                         .get(&receiver.to_ascii_lowercase())
-                        .and_then(|ty| record_subtype(ty))
-                        .map(raw_subtype_object_name)
+                        .and_then(|ty| record_table(ty))
                         .filter(|table| known_tables.contains(table));
                     let unknown = table.is_some_and(|table| {
                         !known_record_method(&site.name)
@@ -731,8 +729,7 @@ fn verify_local_procedure_semantics(
                     site.arguments.iter().zip(&viable[0].parameters).find(
                         |(argument, parameter)| {
                             vars.get(&argument.to_ascii_lowercase()).is_some_and(|ty| {
-                                record_subtype(ty).is_some()
-                                    && parameter.type_name.eq_ignore_ascii_case("Integer")
+                                is_record(ty) && parameter.type_name.eq_ignore_ascii_case("Integer")
                             })
                         },
                     )
@@ -1320,40 +1317,19 @@ fn variable_types(source: &str) -> HashMap<String, String> {
     vars
 }
 
-fn record_subtype(type_name: &str) -> Option<&str> {
-    let type_name = type_name.trim_start();
-    let subtype = type_name
-        .get(..6)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("record"))
-        .and_then(|_| type_name.get(6..))
-        .filter(|suffix| suffix.starts_with(char::is_whitespace))
-        .map(str::trim)?;
-    // `Record "Loyalty Entry" temporary`: the keyword is not the table's name.
-    Some(
-        subtype
-            .len()
-            .checked_sub(" temporary".len())
-            .filter(|split| subtype.is_char_boundary(*split))
-            .filter(|split| subtype[*split..].eq_ignore_ascii_case(" temporary"))
-            .map_or(subtype, |split| subtype[..split].trim_end()),
-    )
+fn is_record(type_text: &str) -> bool {
+    let shape = TypeShape::parse(type_text);
+    shape.name == "Record" && shape.dimensions.is_empty()
 }
 
-// Reads source text, where `symbol_reference::subtype_object_name` reads extractor output.
-fn raw_subtype_object_name(subtype: &str) -> String {
-    let mut last_start = 0;
-    let mut in_quotes = false;
-    for (index, ch) in subtype.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            '.' if !in_quotes => last_start = index + 1,
-            _ => {}
-        }
+/// The lowercase name of the table a `Record` type names. `None` for a table
+/// named by its id.
+fn record_table(type_text: &str) -> Option<String> {
+    let shape = TypeShape::parse(type_text);
+    if shape.name != "Record" || !shape.dimensions.is_empty() {
+        return None;
     }
-    subtype[last_start..]
-        .trim()
-        .unquote_identifier()
-        .to_ascii_lowercase()
+    Some(shape.subject?.object_name()?.to_ascii_lowercase())
 }
 
 /// Byte offset of the first declaration of `name`: the name as a whole identifier,
@@ -1625,6 +1601,11 @@ fn verify_local_interface_contracts(objects: &[EmitObject], out: &mut Vec<Verifi
         .collect();
 
     for object in objects {
+        // An enum names the codeunits that implement the interface for it. It
+        // declares no methods itself.
+        if object.entry.kind == ObjectKind::Enum {
+            continue;
+        }
         for interface_name in &object.entry.implements {
             let Some(interface) =
                 interfaces.get(&interface_name.unquote_identifier().to_ascii_lowercase())
@@ -1903,14 +1884,14 @@ fn verify_members(objects: &[EmitObject], out: &mut Vec<VerificationDiagnostic>)
                 method
                     .parameters
                     .iter()
-                    .map(|parameter| parameter.type_name.to_lowercase())
+                    .map(|parameter| TypeShape::parse(&parameter.type_name).overload_key())
                     .collect::<Vec<_>>()
                     .join(",")
             );
             signatures
                 .entry(signature)
                 .or_default()
-                .push(method.name.clone());
+                .push(method_signature(method));
 
             let mut parameter_names = HashSet::new();
             for parameter in &method.parameters {
@@ -1926,15 +1907,12 @@ fn verify_members(objects: &[EmitObject], out: &mut Vec<VerificationDiagnostic>)
                 }
             }
         }
-        for (signature, methods) in signatures
-            .into_iter()
-            .filter(|(_, methods)| methods.len() > 1)
-        {
+        for methods in signatures.into_values().filter(|methods| methods.len() > 1) {
             out.push(VerificationDiagnostic::error_for_object(
                 object,
                 "ALN1105",
                 format!(
-                    "{} '{}' declares duplicate procedure signature {signature} ({})",
+                    "{} '{}' declares procedures whose parameter types do not tell them apart: {}",
                     entry.kind,
                     entry.name,
                     methods.join(", ")
@@ -2089,16 +2067,28 @@ fn verify_type(
     available: &HashSet<(ObjectKind, String)>,
     out: &mut Vec<VerificationDiagnostic>,
 ) {
-    let trimmed = type_name.trim();
-    let Some(space) = trimmed.find(char::is_whitespace) else {
+    verify_type_shape(&TypeShape::parse(type_name), object, available, out);
+}
+
+fn verify_type_shape(
+    shape: &TypeShape,
+    object: &EmitObject,
+    available: &HashSet<(ObjectKind, String)>,
+    out: &mut Vec<VerificationDiagnostic>,
+) {
+    for argument in &shape.arguments {
+        verify_type_shape(argument, object, available, out);
+    }
+    // An object named by its id is not in `available`, which holds names.
+    let Some(subtype) = shape
+        .subject
+        .as_ref()
+        .and_then(TypeSubject::object_name)
+        .filter(|name| !name.is_empty())
+    else {
         return;
     };
-    let base = &trimmed[..space];
-    let subtype = trimmed[space..].unquote_identifier();
-    let subtype = crate::symbol_reference::subtype_object_name(&subtype).to_string();
-    if subtype.is_empty() {
-        return;
-    }
+    let base = shape.keyword();
     let kind = match base.to_ascii_lowercase().as_str() {
         "record" => ObjectKind::Table,
         "page" | "testpage" => ObjectKind::Page,
@@ -2113,7 +2103,7 @@ fn verify_type(
     require_object(
         available,
         kind,
-        &subtype,
+        subtype,
         object,
         "ALN2003",
         format!(
@@ -2353,17 +2343,21 @@ mod builtin_call_contract_tests {
 
 #[cfg(test)]
 mod source_name_tests {
-    use super::{declaration_offset, raw_subtype_object_name};
+    use super::{declaration_offset, record_table};
 
     #[test]
-    fn raw_subtype_object_name_keeps_the_last_part_outside_quotes() {
-        assert_eq!(raw_subtype_object_name("Sales.Tools.Widget"), "widget");
-        assert_eq!(
-            raw_subtype_object_name("\"Sales\".\"Tools\".\"Widget\""),
-            "widget"
-        );
-        assert_eq!(raw_subtype_object_name("\"No. Series\""), "no. series");
-        assert_eq!(raw_subtype_object_name("Customer"), "customer");
+    fn record_table_is_the_last_part_of_the_name() {
+        for (type_text, table) in [
+            ("Record Sales.Tools.Widget", Some("widget")),
+            ("Record \"Sales\".\"Tools\".\"Widget\"", Some("widget")),
+            ("Record \"No. Series\" temporary", Some("no. series")),
+            // A return type reads on into the body.
+            ("Record Customer\n    begin\n    end", Some("customer")),
+            ("Record 18", None),
+            ("Integer", None),
+        ] {
+            assert_eq!(record_table(type_text).as_deref(), table, "{type_text}");
+        }
     }
 
     #[test]

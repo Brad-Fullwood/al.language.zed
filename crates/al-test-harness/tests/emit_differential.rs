@@ -210,15 +210,21 @@ fn parse_json(bytes: &[u8]) -> serde_json::Value {
 /// `alc` does not promise a stable file-discovery order for sibling object
 /// files. Object-group member order is not a symbol-reference semantic, while
 /// member/property order inside each object is. Normalize only those top-level
-/// groups before comparing their object payloads.
+/// groups, at the root and in each namespace, before comparing their object
+/// payloads.
 fn normalize_symbol_reference(mut value: serde_json::Value) -> serde_json::Value {
     let Some(root) = value.as_object_mut() else {
         return value;
     };
-    for group in root.values_mut() {
+    for (name, group) in root.iter_mut() {
         let Some(items) = group.as_array_mut() else {
             continue;
         };
+        if name == "Namespaces" {
+            for namespace in items.iter_mut() {
+                *namespace = normalize_symbol_reference(namespace.take());
+            }
+        }
         if !items.iter().all(serde_json::Value::is_object) {
             continue;
         }
@@ -342,11 +348,16 @@ fn run_native(project: &Path, out: &Path) -> String {
 }
 
 fn build_both(fields: serde_json::Value, files: &[(&str, &str)]) -> BothBuilds {
-    let root = tempfile::tempdir().unwrap();
     let app = small_manifest(fields);
+    build_copies(|project| write_files(project, &app, files))
+}
+
+/// Build the project `write` puts into an empty folder, once per compiler.
+fn build_copies(write: impl Fn(&Path)) -> BothBuilds {
+    let root = tempfile::tempdir().unwrap();
     let (alc_project, native_project) = (root.path().join("alc"), root.path().join("native"));
-    write_files(&alc_project, &app, files);
-    write_files(&native_project, &app, files);
+    write(&alc_project);
+    write(&native_project);
     let (alc, native) = (root.path().join("alc.app"), root.path().join("native.app"));
     let output = run_alc(&alc_project, &alc, &alc_project.join(".alpackages"));
     assert!(alc.is_file(), "alc wrote no package:\n{output}");
@@ -427,6 +438,225 @@ codeunit 50101 Other
         )
         .assert_equal(&["TextData/Test%20App.TextData.en-US.xliff"]);
     }
+}
+
+/// The project whose package by alc al-emit's own tests compare against.
+fn package_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../al-emit/tests/fixtures/package")
+}
+
+/// The members of `DocComments.xml`, which alc lists by file in the order it
+/// found the files.
+fn documentation(app: &Path) -> Vec<String> {
+    let text = String::from_utf8(read_app_entry(app, "DocComments.xml")).unwrap();
+    let (_, members) = text.split_once("<members>").unwrap();
+    let mut members: Vec<String> = members
+        .split("</member>")
+        .map(|member| member.trim().to_string())
+        .collect();
+    members.sort();
+    members
+}
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn native_documentation_translations_and_encoding_match_alc() {
+    let built = build_copies(|project| {
+        copy_tree(&package_fixture().join("project"), project);
+        std::fs::create_dir_all(project.join(".alpackages")).unwrap();
+    });
+    let translations = [
+        "Translations/Test%20App.g.xlf",
+        "TextData/Test%20App.TextData.en-US.xliff",
+        "TextData/Test%20App.TextData.fr-FR.xliff",
+    ];
+    built.assert_equal(&translations);
+    assert_eq!(documentation(&built.alc), documentation(&built.native));
+
+    // The stored package is what this compiler writes.
+    let stored = package_fixture().join("alc.app");
+    assert_eq!(entry_names(&stored), entry_names(&built.alc));
+    assert_eq!(
+        BothBuilds::manifest(&stored),
+        BothBuilds::manifest(&built.alc)
+    );
+    assert_eq!(
+        BothBuilds::symbols(&stored),
+        BothBuilds::symbols(&built.alc)
+    );
+    assert_eq!(documentation(&stored), documentation(&built.alc));
+    for entry in translations {
+        assert_eq!(
+            read_app_entry(&stored, entry),
+            read_app_entry(&built.alc, entry)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH, and dotnet; run with --ignored"]
+fn native_extensions_of_base_objects_match_alc() {
+    let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH")
+        .map(PathBuf::from)
+        .expect("AL_PACKAGE_CACHE_PATH is required for the Base Application differential");
+    let app = small_manifest(serde_json::json!({
+        "platform": "28.0.0.0",
+        "application": "28.0.0.0",
+        "features": ["TranslationFile"],
+    }));
+    let built = build_copies(|project| {
+        write_files(
+            project,
+            &app,
+            &[(
+                "src/Extensions.al",
+                r#"namespace Contoso.Extensions;
+
+using Microsoft.Sales.Customer;
+using Microsoft.Sales.Receivables;
+
+/// <summary>Card.</summary>
+pageextension 50100 "Card Ext" extends "Customer Card"
+{
+    layout
+    {
+        addlast(General)
+        {
+            field(Score; Rec.Score) { ApplicationArea = All; Enabled = false; }
+            field(Balance2; Rec."Open Amount") { ApplicationArea = All; Visible = Shown; }
+        }
+        modify(Name) { Visible = false; Caption = 'Name 2'; }
+    }
+    actions
+    {
+        addlast(processing) { action(Rate) { Caption = 'Rate'; ApplicationArea = All; } }
+        modify(NewSalesQuote) { Visible = false; }
+    }
+    var
+        TempCustomer: Record Customer temporary;
+        Shown: Boolean;
+        RateLbl: Label 'Rate %1', Comment = '%1 = number';
+
+    /// <summary>Rates.</summary>
+    procedure RateIt(var Buffer: Record Customer temporary; Mode: Option Fast,"Very Slow")
+    begin
+    end;
+}
+tableextension 50100 "Customer Ext" extends Customer
+{
+    fields
+    {
+        field(50100; Score; Option) { OptionMembers = " ",Low,"Very High"; OptionCaption = ' ,Low,Very high'; }
+        field(50101; "Open Amount"; Decimal)
+        {
+            FieldClass = FlowField;
+            CalcFormula = sum("Cust. Ledger Entry"."Sales (LCY)" where("Customer No." = field("No."), Open = const(true)));
+        }
+    }
+}
+pagecustomization "List Custom" customizes "Customer List"
+{
+    actions { modify(NewSalesQuote) { Visible = false; } }
+}
+"#,
+            )],
+        );
+        assert!(copy_package_cache(&packages, &project.join(".alpackages")) > 0);
+    });
+    built.assert_equal(&[
+        "Translations/Test%20App.g.xlf",
+        "TextData/Test%20App.TextData.en-US.xliff",
+    ]);
+    assert_eq!(documentation(&built.alc), documentation(&built.native));
+}
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn alc_compiles_a_dependent_app_against_the_native_package() {
+    let built = build_copies(|project| {
+        copy_tree(&package_fixture().join("project"), project);
+        std::fs::create_dir_all(project.join(".alpackages")).unwrap();
+    });
+    let app = small_manifest(serde_json::json!({
+        "id": "20000000-1111-2222-3333-123456789abc",
+        "name": "Dependent",
+        "dependencies": [{
+            "id": "10000000-aaaa-2222-3333-123456789abc",
+            "name": "Test App",
+            "publisher": "Test & Co",
+            "version": "1.0.0.0"
+        }],
+        "idRanges": [{ "from": 50150, "to": 50199 }],
+    }));
+    let valid = r#"using Contoso.Documented;
+
+codeunit 50150 Caller implements IDoc
+{
+    procedure Zed()
+    var
+        TempProbe: Record "Probe Table" temporary;
+        Probe: Codeunit "Probe Mgt.";
+        Kind: Enum "Doc Kind";
+        Doc: Interface IDoc;
+    begin
+        TempProbe.Kind := TempProbe.Kind::"Second Two";
+        Message(Probe.GetLabel(TempProbe, 1));
+        Doc := Kind::"One & ""two""";
+        Doc.Zed();
+        Report.Run(Report::"Doc Rp");
+    end;
+
+    procedure Alp(): Integer
+    begin
+    end;
+}
+pageextension 50150 "More Ledgers" extends Ledgers
+{
+    layout { modify(Kind) { Visible = false; } }
+    actions { addafter(Post) { action(Again) { } } }
+}
+"#;
+    let hidden = r#"codeunit 50150 Caller
+{
+    procedure Wrong()
+    var
+        Probe: Codeunit "Probe Mgt.";
+    begin
+        Probe.Mine();
+        Probe.Hidden();
+        Probe.GetLabel('x');
+    end;
+}
+"#;
+    let root = tempfile::tempdir().unwrap();
+    // The diagnostics and the symbol file when `dependency` is the package.
+    let compile = |name: &str, dependency: &Path, source: &str| {
+        let project = root.path().join(name);
+        write_files(&project, &app, &[("src/Caller.al", source)]);
+        std::fs::copy(dependency, project.join(".alpackages/Dependency.app")).unwrap();
+        let out = project.join("out.app");
+        let output = run_alc(&project, &out, &project.join(".alpackages"));
+        let diagnostics: Vec<String> = output
+            .lines()
+            .filter_map(|line| line.split_once("src/Caller.al"))
+            .map(|(_, diagnostic)| diagnostic.to_string())
+            .collect();
+        let symbols = out.is_file().then(|| BothBuilds::symbols(&out));
+        (diagnostics, symbols)
+    };
+    let (diagnostics, symbols) = compile("valid", &built.native, valid);
+    assert!(symbols.is_some(), "{diagnostics:#?}");
+    assert_eq!(
+        (diagnostics, symbols),
+        compile("valid-alc", &built.alc, valid)
+    );
+    let (diagnostics, symbols) = compile("hidden", &built.native, hidden);
+    assert!(symbols.is_none());
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:#?}");
+    assert_eq!(
+        (diagnostics, symbols),
+        compile("hidden-alc", &built.alc, hidden)
+    );
 }
 
 #[test]

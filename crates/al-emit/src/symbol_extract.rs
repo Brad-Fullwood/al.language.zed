@@ -6,15 +6,11 @@ use al_symbols::model::{
     AttributeSymbol, EnumValueSymbol, FieldSymbol, KeySymbol, MethodSymbol, ObjectKind,
     ParameterSymbol, PropertyValue, SymbolEntry, VariableSymbol,
 };
-use al_syntax::language_data::is_type_keyword_node;
-use al_syntax::AlParser;
+use al_syntax::{AlParser, IdentifierText};
 
-/// Whether a tree-sitter node kind denotes an AL type — data-driven via
-/// `language_data` (the generated `token_classification`), plus the
-/// `control_keyword` node that table field declarations use for their type.
-fn is_type_node(kind: &str) -> bool {
-    is_type_keyword_node(kind) || kind == "control_keyword"
-}
+use super::doc_comments::{DocCommentReader, DocMember};
+use super::translation::ObjectTexts;
+use super::type_text::TypeShape;
 
 /// A query `dataitem` (element) and its columns/nested dataitems.
 #[derive(Debug, Clone, Default)]
@@ -22,9 +18,48 @@ pub struct QueryElement {
     pub name: String,
     /// The dataitem's source table (`RelatedTable`).
     pub related_table: Option<String>,
-    /// `(column name, source column expression)`.
-    pub columns: Vec<(String, String)>,
+    pub columns: Vec<QueryColumn>,
+    /// Query filters. A report dataitem has none.
+    pub filters: Vec<QueryColumn>,
+    pub properties: Vec<PropertyValue>,
     pub children: Vec<QueryElement>,
+}
+
+/// A `column(Name; Source)` or `filter(Name; Source)` of a dataitem.
+#[derive(Debug, Clone, Default)]
+pub struct QueryColumn {
+    pub name: String,
+    /// `None` for a column that counts rows (`column(Total) { Method = Count; }`).
+    pub source: Option<String>,
+    pub properties: Vec<PropertyValue>,
+}
+
+/// A page view (`view(Name) { … }`).
+#[derive(Debug, Clone, Default)]
+pub struct PageView {
+    pub name: String,
+    pub properties: Vec<PropertyValue>,
+    /// Changes the view makes to the page's layout.
+    pub control_changes: Vec<ControlChange>,
+}
+
+/// A group of view changes in a page extension (`addfirst { view(…) { … } }`).
+#[derive(Debug, Clone, Default)]
+pub struct ViewChange {
+    pub kind: String,
+    /// The view the change is relative to. Empty for `addfirst` and `addlast`.
+    pub anchor: String,
+    pub views: Vec<PageView>,
+}
+
+/// The parts of a report's `requestpage` next to its controls and actions.
+#[derive(Debug, Clone, Default)]
+pub struct RequestPage {
+    pub properties: Vec<PropertyValue>,
+    pub variables: Vec<VariableSymbol>,
+    pub methods: Vec<MethodSymbol>,
+    /// Whether each of `methods` is `internal`.
+    pub internal_methods: Vec<bool>,
 }
 
 /// One page control or action node (area / group / field / action / …).
@@ -33,10 +68,13 @@ pub struct PageControl {
     /// The AL keyword (`area`, `group`, `field`, `part`, `action`, …).
     pub keyword: String,
     pub name: String,
-    /// For fields: the source expression (e.g. `Rec."No."`).
+    /// What follows the name: a field's source expression (`Rec."No."`), the
+    /// target of an `actionref`, the add-in of a `usercontrol`.
     pub source_expr: Option<String>,
     pub properties: Vec<PropertyValue>,
     pub children: Vec<PageControl>,
+    /// The `actions` of a cue group.
+    pub actions: Vec<PageControl>,
 }
 
 /// A page/report extension change operation (`addlast(Anchor) { … }`).
@@ -62,8 +100,7 @@ pub struct DatasetChange {
     pub kind: String,
     /// The anchor dataitem/column it targets.
     pub anchor: String,
-    /// Added columns as `(name, source field)`.
-    pub columns: Vec<(String, String)>,
+    pub columns: Vec<QueryColumn>,
     /// Added dataitems (recursive).
     pub dataitems: Vec<QueryElement>,
 }
@@ -109,16 +146,34 @@ pub struct EmitObject {
     pub permissions: Vec<PermissionDecl>,
     /// Page layout controls (pages / pageextensions).
     pub page_controls: Vec<PageControl>,
-    /// Page actions (pages / pageextensions).
+    /// Page actions (pages; the request page of a report).
     pub page_actions: Vec<PageControl>,
+    /// Properties and variables of a report's request page.
+    pub request_page: RequestPage,
     /// Layout change operations (pageextensions; reportextension request page).
     pub control_changes: Vec<ControlChange>,
+    /// Action change operations (pageextensions).
+    pub action_changes: Vec<ControlChange>,
+    /// Page views (pages).
+    pub views: Vec<PageView>,
+    /// View changes (pageextensions and pagecustomizations).
+    pub view_changes: Vec<ViewChange>,
     /// Dataset change operations (reportextensions).
     pub dataset_changes: Vec<DatasetChange>,
     /// Rendering layouts (reports / reportextensions).
     pub report_layouts: Vec<ReportLayout>,
+    /// Names of the report labels (`labels { Name = 'text'; }`).
+    pub report_labels: Vec<String>,
     /// Table field groups (`fieldgroups { fieldgroup(...) }`).
     pub field_groups: Vec<KeySymbol>,
+    /// Whether each of `entry.methods` is `internal`.
+    pub internal_methods: Vec<bool>,
+    /// The `event` declarations of a control add-in.
+    pub add_in_events: Vec<MethodSymbol>,
+    /// The texts of the object for the translation files.
+    pub texts: ObjectTexts,
+    /// The declarations with documentation comments.
+    pub doc_members: Vec<DocMember>,
 }
 
 /// `source` with everything outside `range` blanked, newlines kept.
@@ -172,12 +227,14 @@ pub fn extract_objects_from_tree(source: &str, source_file: &str, tree: &Tree) -
             .unwrap_or_default();
         value
     };
+    let doc_comments = DocCommentReader::new(tree, src, namespace);
     let mut out = Vec::new();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         if child.kind() == "object_declaration" {
             if let Some(mut ex) = extract_object(child, src) {
                 ex.entry.namespace = namespace.to_string();
+                let doc_members = doc_comments.members(child, ex.entry.kind, &ex.entry.name);
                 out.push(EmitObject {
                     entry: ex.entry,
                     source_file: source_file.to_string(),
@@ -189,9 +246,18 @@ pub fn extract_objects_from_tree(source: &str, source_file: &str, tree: &Tree) -
                     page_controls: ex.page_controls,
                     page_actions: ex.page_actions,
                     control_changes: ex.control_changes,
+                    action_changes: ex.action_changes,
+                    views: ex.views,
+                    view_changes: ex.view_changes,
+                    request_page: ex.request_page,
                     dataset_changes: ex.dataset_changes,
                     report_layouts: ex.report_layouts,
+                    report_labels: ex.report_labels,
                     field_groups: ex.field_groups,
+                    internal_methods: ex.internal_methods,
+                    add_in_events: ex.add_in_events,
+                    texts: ex.texts,
+                    doc_members,
                 });
             }
         }
@@ -208,9 +274,17 @@ struct ExtractedObject {
     page_controls: Vec<PageControl>,
     page_actions: Vec<PageControl>,
     control_changes: Vec<ControlChange>,
+    action_changes: Vec<ControlChange>,
+    views: Vec<PageView>,
+    view_changes: Vec<ViewChange>,
+    request_page: RequestPage,
     dataset_changes: Vec<DatasetChange>,
     report_layouts: Vec<ReportLayout>,
+    report_labels: Vec<String>,
     field_groups: Vec<KeySymbol>,
+    internal_methods: Vec<bool>,
+    add_in_events: Vec<MethodSymbol>,
+    texts: ObjectTexts,
 }
 
 fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
@@ -250,11 +324,30 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
     let mut dataset_changes: Vec<DatasetChange> = Vec::new();
     let mut report_layouts: Vec<ReportLayout> = Vec::new();
     let mut field_groups: Vec<KeySymbol> = Vec::new();
+    let mut action_changes: Vec<ControlChange> = Vec::new();
+    let mut views: Vec<PageView> = Vec::new();
+    let mut view_changes: Vec<ViewChange> = Vec::new();
+    let mut request_page = RequestPage::default();
+    let mut report_labels: Vec<String> = Vec::new();
+    let mut internal_methods: Vec<bool> = Vec::new();
+    let mut add_in_events: Vec<MethodSymbol> = Vec::new();
+    let mut texts = ObjectTexts::default();
 
     // The grammar uses `implements_clause` for BOTH `extends` (extension target)
     // and `implements` (interfaces); the leading keyword disambiguates.
     let mut c = node.walk();
+    let mut in_interface_list = false;
     for child in node.children(&mut c) {
+        // The clause holds the first interface. The others follow it as plain
+        // names between commas.
+        if in_interface_list
+            && matches!(
+                child.kind(),
+                "name" | "name_or_keyword" | "identifier" | "quoted_identifier"
+            )
+        {
+            entry.implements.push(text(child, src).to_string());
+        }
         if child.kind() != "implements_clause" {
             continue;
         }
@@ -266,6 +359,7 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                 kw.eq_ignore_ascii_case("extends") || kw.eq_ignore_ascii_case("customizes")
             })
             .unwrap_or(false);
+        in_interface_list = !is_extends;
         let mut ic = child.walk();
         for n in child.children(&mut ic) {
             if n.kind() == "name" || n.kind() == "name_or_keyword" {
@@ -315,6 +409,9 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                     .and_then(|s| s.child_by_field_name("body"))
                     .map(|b| extract_page_nodes(b, src, 0))
                     .unwrap_or_default();
+                views = views_body(body, src)
+                    .map(|b| extract_views(b, src))
+                    .unwrap_or_default();
                 entry.methods = extract_methods(body, src);
                 entry.properties = extract_object_properties(body, src);
             }
@@ -323,19 +420,38 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                     .and_then(|s| s.child_by_field_name("body"))
                     .map(|b| extract_control_changes(b, src))
                     .unwrap_or_default();
+                action_changes = section_with_keyword(body, src, "actions")
+                    .and_then(|s| s.child_by_field_name("body"))
+                    .map(|b| extract_control_changes(b, src))
+                    .unwrap_or_default();
+                view_changes = views_body(body, src)
+                    .map(|b| extract_view_changes(b, src))
+                    .unwrap_or_default();
                 entry.methods = extract_methods(body, src);
                 entry.properties = extract_object_properties(body, src);
             }
             ObjectKind::Report => {
                 query_elements = extract_dataitems_in_section(body, src, "dataset");
-                // The request page's layout controls.
-                page_controls = section_with_keyword(body, src, "requestpage")
+                if let Some(page) = section_with_keyword(body, src, "requestpage")
                     .and_then(|s| s.child_by_field_name("body"))
-                    .and_then(|rb| section_with_keyword(rb, src, "layout"))
-                    .and_then(|s| s.child_by_field_name("body"))
-                    .map(|b| extract_page_nodes(b, src, 0))
-                    .unwrap_or_default();
+                {
+                    let nodes = |section| {
+                        section_with_keyword(page, src, section)
+                            .and_then(|s| s.child_by_field_name("body"))
+                            .map(|b| extract_page_nodes(b, src, 0))
+                            .unwrap_or_default()
+                    };
+                    page_controls = nodes("layout");
+                    page_actions = nodes("actions");
+                    request_page = RequestPage {
+                        properties: extract_object_properties(page, src),
+                        variables: extract_global_variables(page, src),
+                        methods: extract_methods(page, src),
+                        internal_methods: internal_procedures(page, src),
+                    };
+                }
                 report_layouts = extract_report_layouts(body, src);
+                report_labels = extract_report_labels(body, src);
                 entry.variables = extract_global_variables(body, src);
                 entry.methods = extract_methods(body, src);
                 entry.properties = extract_object_properties(body, src);
@@ -352,6 +468,7 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
                     .map(|b| extract_control_changes(b, src))
                     .unwrap_or_default();
                 report_layouts = extract_report_layouts(body, src);
+                report_labels = extract_report_labels(body, src);
                 entry.variables = extract_global_variables(body, src);
                 entry.methods = extract_methods(body, src);
                 entry.properties = extract_object_properties(body, src);
@@ -376,6 +493,14 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
         if entry.variables.is_empty() {
             entry.variables = extract_global_variables(body, src);
         }
+        internal_methods = internal_procedures(body, src);
+        let mut cursor = body.walk();
+        add_in_events = body
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "event_declaration")
+            .map(|event| extract_procedure(event, src))
+            .collect();
+        texts = super::translation::extract(body, src, kind, &entry.name);
     }
     Some(ExtractedObject {
         entry,
@@ -385,27 +510,108 @@ fn extract_object(node: Node, src: &[u8]) -> Option<ExtractedObject> {
         page_controls,
         page_actions,
         control_changes,
+        action_changes,
+        views,
+        view_changes,
+        request_page,
         dataset_changes,
         report_layouts,
+        report_labels,
         field_groups,
+        internal_methods,
+        add_in_events,
+        texts,
     })
 }
 
 /// Whether a keyword is a page/report extension change operation.
-fn is_change_keyword(kw: &str) -> bool {
-    matches!(
-        kw,
-        "add"
-            | "addfirst"
-            | "addlast"
-            | "addbefore"
-            | "addafter"
-            | "movefirst"
-            | "movelast"
-            | "movebefore"
-            | "moveafter"
-            | "modify"
-    )
+pub(crate) fn is_change_keyword(kw: &str) -> bool {
+    is_move_keyword(kw)
+        || matches!(
+            kw,
+            "add" | "addfirst" | "addlast" | "addbefore" | "addafter" | "modify"
+        )
+}
+
+pub(crate) fn is_move_keyword(kw: &str) -> bool {
+    matches!(kw, "movefirst" | "movelast" | "movebefore" | "moveafter")
+}
+
+/// The body of a page's `views { … }`.
+fn views_body<'a>(body: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
+    section_with_keyword(body, src, "views").and_then(|s| s.child_by_field_name("body"))
+}
+
+/// The sections directly inside `body`, each with its lower case keyword.
+fn keyword_sections<'a>(body: Node<'a>, src: &[u8]) -> Vec<(String, Node<'a>)> {
+    let mut c = body.walk();
+    body.children(&mut c)
+        .filter(|child| child.kind() == "object_section")
+        .map(|child| {
+            let keyword = child
+                .child_by_field_name("keyword")
+                .map(|k| text(k, src).to_ascii_lowercase())
+                .unwrap_or_default();
+            (keyword, child)
+        })
+        .collect()
+}
+
+/// The first name in a section's parentheses (`view(Name)`).
+fn section_name(section: Node, src: &[u8]) -> String {
+    child_of_kind(section, "parenthesized_block")
+        .map(|p| paren_parts(p, src))
+        .and_then(|p| p.first().map(|s| unquote(s)))
+        .unwrap_or_default()
+}
+
+/// Extract each `view(Name) { … }` directly inside `body`.
+fn extract_views(body: Node, src: &[u8]) -> Vec<PageView> {
+    keyword_sections(body, src)
+        .into_iter()
+        .filter(|(keyword, _)| keyword == "view")
+        .map(|(_, section)| {
+            let inner = section.child_by_field_name("body");
+            PageView {
+                name: section_name(section, src),
+                properties: inner
+                    .map(|b| extract_object_properties(b, src))
+                    .unwrap_or_default(),
+                control_changes: inner
+                    .and_then(|b| section_with_keyword(b, src, "layout"))
+                    .and_then(|s| s.child_by_field_name("body"))
+                    .map(|b| extract_control_changes(b, src))
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Extract `views { addfirst { view(Name) { … } } }` of a page extension.
+fn extract_view_changes(body: Node, src: &[u8]) -> Vec<ViewChange> {
+    keyword_sections(body, src)
+        .into_iter()
+        .filter(|(keyword, _)| is_change_keyword(keyword))
+        .map(|(kind, section)| ViewChange {
+            kind,
+            anchor: section_name(section, src),
+            views: section
+                .child_by_field_name("body")
+                .map(|b| extract_views(b, src))
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The names in a report's `labels { Name = 'text'; }`.
+fn extract_report_labels(body: Node, src: &[u8]) -> Vec<String> {
+    section_with_keyword(body, src, "labels")
+        .and_then(|s| s.child_by_field_name("body"))
+        .map(|b| extract_object_properties(b, src))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|label| unquote(&label.name))
+        .collect()
 }
 
 fn extract_control_changes(layout_body: Node, src: &[u8]) -> Vec<ControlChange> {
@@ -507,17 +713,7 @@ fn extract_dataset_changes(dataset_body: Node, src: &[u8]) -> Vec<DatasetChange>
                     .map(|k| text(k, src).to_ascii_lowercase())
                     .unwrap_or_default();
                 match skw.as_str() {
-                    "column" => {
-                        let p = child_of_kind(sub, "parenthesized_block")
-                            .map(|p| paren_parts(p, src))
-                            .unwrap_or_default();
-                        let cname = p.first().map(|s| unquote(s)).unwrap_or_default();
-                        let source = p
-                            .get(1)
-                            .map(|s| unquote(s))
-                            .unwrap_or_else(|| cname.clone());
-                        columns.push((cname, source));
-                    }
+                    "column" => columns.push(extract_column(sub, src)),
                     "dataitem" => dataitems.push(extract_dataitem(sub, src, 0)),
                     _ => {}
                 }
@@ -545,6 +741,7 @@ fn is_page_node_keyword(kw: &str) -> bool {
             | "grid"
             | "part"
             | "systempart"
+            | "chartpart"
             | "field"
             | "label"
             | "usercontrol"
@@ -552,6 +749,7 @@ fn is_page_node_keyword(kw: &str) -> bool {
             | "separator"
             | "actionref"
             | "systemaction"
+            | "customaction"
             | "fileuploadaction"
     )
 }
@@ -561,7 +759,7 @@ fn is_page_node_keyword(kw: &str) -> bool {
 /// level is a native call, so a file with thousands of nested `group` or
 /// `dataitem` blocks would otherwise overflow the thread stack. AL code
 /// written by hand stays far below it.
-const MAX_NESTING: usize = 64;
+pub(crate) const MAX_NESTING: usize = 64;
 
 fn extract_page_nodes(parent_body: Node, src: &[u8], depth: usize) -> Vec<PageControl> {
     let mut out = Vec::new();
@@ -613,12 +811,18 @@ fn extract_page_node(section: Node, keyword: &str, src: &[u8], depth: usize) -> 
     let children = body
         .map(|b| extract_page_nodes(b, src, depth + 1))
         .unwrap_or_default();
+    let actions = body
+        .and_then(|b| section_with_keyword(b, src, "actions"))
+        .and_then(|s| s.child_by_field_name("body"))
+        .map(|b| extract_page_nodes(b, src, depth + 1))
+        .unwrap_or_default();
     PageControl {
         keyword: keyword.to_string(),
         name,
         source_expr,
         properties,
         children,
+        actions,
     }
 }
 
@@ -629,31 +833,54 @@ fn extract_global_variables(body: Node, src: &[u8]) -> Vec<VariableSymbol> {
         if child.kind() != "object_var_section" {
             continue;
         }
+        let is_protected = has_modifier(child, src, "protected");
         let mut vc = child.walk();
         for v in child.children(&mut vc) {
             if v.kind() != "object_variable_declaration" {
                 continue;
             }
-            let decl = child_of_kind(v, "regular_variable_declaration").unwrap_or(v);
-            let name = decl
-                .child_by_field_name("name")
-                .map(|n| unquote(text(n, src)))
-                .unwrap_or_default();
-            let type_name = decl
-                .child_by_field_name("type")
-                .or_else(|| child_of_kind(decl, "type_reference"))
-                .map(|t| extract_type_reference(t, src))
-                .unwrap_or_default();
-            if !name.is_empty() {
+            let label = child_of_kind(v, "label_declaration");
+            let decl = label
+                .or_else(|| child_of_kind(v, "regular_variable_declaration"))
+                .unwrap_or(v);
+            let type_name = if label.is_some() {
+                "Label".to_string()
+            } else {
+                decl.child_by_field_name("type")
+                    .or_else(|| child_of_kind(decl, "type_reference"))
+                    .map(|t| extract_type_reference(t, src))
+                    .unwrap_or_default()
+            };
+            for name in declared_names(decl, src) {
                 out.push(VariableSymbol {
                     name,
-                    type_name,
-                    is_protected: false,
+                    type_name: type_name.clone(),
+                    is_protected,
                 });
             }
         }
     }
     out
+}
+
+/// Every name of a variable declaration (`First, Second: Integer`).
+pub(crate) fn declared_names(declaration: Node, src: &[u8]) -> Vec<String> {
+    let mut cursor = declaration.walk();
+    declaration
+        .children_by_field_name("name", &mut cursor)
+        .map(|name| unquote(text(name, src)))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether a declaration has the access modifier `modifier`.
+fn has_modifier(declaration: Node, src: &[u8], modifier: &str) -> bool {
+    let mut cursor = declaration.walk();
+    let found = declaration.children(&mut cursor).any(|child| {
+        (child.kind() == "member_modifier" || child.kind().starts_with("kw_"))
+            && text(child, src).trim().eq_ignore_ascii_case(modifier)
+    });
+    found
 }
 
 fn extract_permissions(body: Node, src: &[u8]) -> Vec<PermissionDecl> {
@@ -740,6 +967,7 @@ fn extract_dataitem(section: Node, src: &[u8], depth: usize) -> QueryElement {
     let name = parts.first().map(|s| unquote(s)).unwrap_or_default();
     let related_table = parts.get(1).map(|s| unquote(s));
     let mut columns = Vec::new();
+    let mut filters = Vec::new();
     let mut children = Vec::new();
     if let Some(body) = section.child_by_field_name("body") {
         let mut c = body.walk();
@@ -752,17 +980,8 @@ fn extract_dataitem(section: Node, src: &[u8], depth: usize) -> QueryElement {
                 .map(|k| text(k, src).to_ascii_lowercase())
                 .unwrap_or_default();
             match kw.as_str() {
-                "column" => {
-                    let p = child_of_kind(child, "parenthesized_block")
-                        .map(|p| paren_parts(p, src))
-                        .unwrap_or_default();
-                    let cname = p.first().map(|s| unquote(s)).unwrap_or_default();
-                    let source = p
-                        .get(1)
-                        .map(|s| unquote(s))
-                        .unwrap_or_else(|| cname.clone());
-                    columns.push((cname, source));
-                }
+                "column" => columns.push(extract_column(child, src)),
+                "filter" => filters.push(extract_column(child, src)),
                 "dataitem" if depth + 1 < MAX_NESTING => {
                     children.push(extract_dataitem(child, src, depth + 1))
                 }
@@ -774,7 +993,27 @@ fn extract_dataitem(section: Node, src: &[u8], depth: usize) -> QueryElement {
         name,
         related_table,
         columns,
+        filters,
+        properties: section
+            .child_by_field_name("body")
+            .map(|b| extract_object_properties(b, src))
+            .unwrap_or_default(),
         children,
+    }
+}
+
+/// A `column(...)` or `filter(...)` of a dataitem.
+fn extract_column(section: Node, src: &[u8]) -> QueryColumn {
+    let parts = child_of_kind(section, "parenthesized_block")
+        .map(|p| paren_parts(p, src))
+        .unwrap_or_default();
+    QueryColumn {
+        name: parts.first().map(|s| unquote(s)).unwrap_or_default(),
+        source: parts.get(1).map(|s| unquote(s)),
+        properties: section
+            .child_by_field_name("body")
+            .map(|b| extract_object_properties(b, src))
+            .unwrap_or_default(),
     }
 }
 
@@ -793,19 +1032,34 @@ fn section_with_keyword<'a>(body: Node<'a>, src: &[u8], keyword: &str) -> Option
     None
 }
 
-fn extract_methods(body: Node, src: &[u8]) -> Vec<MethodSymbol> {
-    let mut out = Vec::new();
+/// The procedures and events of an object, in source order.
+pub(crate) fn procedures(body: Node) -> Vec<Node> {
     let mut c = body.walk();
-    for child in body.children(&mut c) {
-        if child.kind() == "procedure_declaration" || child.kind() == "event_procedure_declaration"
-        {
-            out.push(extract_procedure(child, src));
-        }
-    }
-    out
+    body.children(&mut c)
+        .filter(|child| {
+            matches!(
+                child.kind(),
+                "procedure_declaration" | "event_procedure_declaration"
+            )
+        })
+        .collect()
 }
 
-fn extract_procedure(node: Node, src: &[u8]) -> MethodSymbol {
+fn internal_procedures(body: Node, src: &[u8]) -> Vec<bool> {
+    procedures(body)
+        .into_iter()
+        .map(|procedure| has_modifier(procedure, src, "internal"))
+        .collect()
+}
+
+fn extract_methods(body: Node, src: &[u8]) -> Vec<MethodSymbol> {
+    procedures(body)
+        .into_iter()
+        .map(|procedure| extract_procedure(procedure, src))
+        .collect()
+}
+
+pub(crate) fn extract_procedure(node: Node, src: &[u8]) -> MethodSymbol {
     let name = node
         .child_by_field_name("name")
         .map(|n| unquote(text(n, src)))
@@ -818,31 +1072,16 @@ fn extract_procedure(node: Node, src: &[u8]) -> MethodSymbol {
         .child_by_field_name("return_type")
         .map(|t| extract_type_reference(t, src));
     let attributes = extract_attributes(node, src);
-    // `local` is a `member_modifier` before the `procedure` keyword (the keyword
-    // is nested inside that node), so check the modifier text, not just direct
-    // `kw_local` children.
-    let is_local = {
-        let mut local = false;
-        let mut c = node.walk();
-        for n in node.children(&mut c) {
-            let is_kw_local = n.kind() == "kw_local"
-                || (n.kind() == "member_modifier" && text(n, src).eq_ignore_ascii_case("local"));
-            if is_kw_local {
-                local = true;
-            }
-        }
-        local
-    };
     MethodSymbol {
         name,
         parameters,
         return_type,
         attributes,
-        is_local,
+        is_local: has_modifier(node, src, "local"),
     }
 }
 
-fn extract_parameters(param_list: Node, src: &[u8]) -> Vec<ParameterSymbol> {
+pub(crate) fn extract_parameters(param_list: Node, src: &[u8]) -> Vec<ParameterSymbol> {
     let mut out = Vec::new();
     let mut c = param_list.walk();
     for child in param_list.children(&mut c) {
@@ -873,7 +1112,7 @@ fn extract_parameters(param_list: Node, src: &[u8]) -> Vec<ParameterSymbol> {
     out
 }
 
-fn extract_attributes(proc_node: Node, src: &[u8]) -> Vec<AttributeSymbol> {
+pub(crate) fn extract_attributes(proc_node: Node, src: &[u8]) -> Vec<AttributeSymbol> {
     let mut out = Vec::new();
     let mut c = proc_node.walk();
     for child in proc_node.children(&mut c) {
@@ -906,49 +1145,15 @@ fn extract_attributes(proc_node: Node, src: &[u8]) -> Vec<AttributeSymbol> {
     out
 }
 
-/// Build a full type string from a `type_reference` node, e.g. `Integer`,
-/// `Text[100]`, `Enum "Color"`, `Record "Customer"`.
+/// The type a `type_reference` node (or a node that wraps one) spells, in the
+/// canonical text of [`TypeShape`].
 fn extract_type_reference(node: Node, src: &[u8]) -> String {
-    // `type_reference` wraps the actual node; if given the wrapper, descend.
-    let tr = if node.kind() == "type_reference" {
+    let reference = if node.kind() == "type_reference" {
         node
     } else {
         child_of_kind(node, "type_reference").unwrap_or(node)
     };
-    let mut base = String::new();
-    let mut suffix = String::new();
-    let mut subtype = String::new();
-    let mut c = tr.walk();
-    for child in tr.children(&mut c) {
-        let k = child.kind();
-        if k == "bracketed_block" {
-            suffix = text(child, src).to_string(); // "[100]"
-        } else if base.is_empty() && is_type_node(k) {
-            base = text(child, src).to_string();
-        } else if matches!(k, "name_or_keyword" | "name" | "quoted_identifier") {
-            subtype = unquote(text(child, src));
-        } else if k == "qualified_name" {
-            // `Codeunit Sales.Tools.Finder` is kept as `Codeunit "Sales"."Tools"."Finder"`,
-            // because an object name can itself contain a dot (`"No. Series"`).
-            let mut names = child.walk();
-            subtype = child
-                .named_children(&mut names)
-                .map(|name| unquote(text(name, src)))
-                .collect::<Vec<_>>()
-                .join("\".\"");
-        }
-    }
-    compose_type(&base, &suffix, &subtype)
-}
-
-fn compose_type(base: &str, suffix: &str, subtype: &str) -> String {
-    if !subtype.is_empty() {
-        format!("{base} \"{subtype}\"")
-    } else if !suffix.is_empty() {
-        format!("{base}{suffix}")
-    } else {
-        base.to_string()
-    }
+    TypeShape::parse(text(reference, src)).to_text()
 }
 
 fn extract_table_fields(body: Node, src: &[u8]) -> Vec<FieldSymbol> {
@@ -990,36 +1195,22 @@ fn extract_one_field(section: Node, src: &[u8]) -> Option<FieldSymbol> {
     })
 }
 
-/// Field types live inside the `parenthesized_block` as a `control_keyword`
-/// optionally followed by a `bracketed_block` (length) or a subtype name.
-fn field_type_from_block(pblock: Node, src: &[u8]) -> String {
-    let mut base = String::new();
-    let mut suffix = String::new();
-    let mut subtype = String::new();
-    let mut seen_semis = 0;
+/// A field's type is what follows the second `;` of `(id; name; type)`.
+pub(crate) fn field_type_from_block(pblock: Node, src: &[u8]) -> String {
     let mut c = pblock.walk();
-    for child in pblock.children(&mut c) {
-        let k = child.kind();
-        if k == "semicolon" {
-            seen_semis += 1;
-        } else if seen_semis < 2 {
-            // id ; name come before the type.
-        } else if k == "bracketed_block" {
-            suffix = text(child, src).to_string();
-        } else if base.is_empty() && is_type_node(k) {
-            base = text(child, src).to_string();
-        } else if matches!(
-            k,
-            "quoted_identifier" | "name_or_keyword" | "name" | "identifier"
-        ) {
-            if base.is_empty() {
-                base = text(child, src).to_string();
-            } else {
-                subtype = unquote(text(child, src));
-            }
-        }
-    }
-    compose_type(&base, &suffix, &subtype)
+    let Some(separator) = pblock
+        .children(&mut c)
+        .filter(|child| child.kind() == "semicolon")
+        .nth(1)
+    else {
+        return String::new();
+    };
+    let end = pblock
+        .child(pblock.child_count().saturating_sub(1))
+        .filter(|last| last.kind() == ")")
+        .map_or(pblock.end_byte(), |last| last.start_byte());
+    let spelled = std::str::from_utf8(&src[separator.end_byte()..end]).unwrap_or_default();
+    TypeShape::parse(spelled).to_text()
 }
 
 /// Extract `fieldgroups { fieldgroup(Name; f1, f2) }` — same shape as keys.
@@ -1044,7 +1235,10 @@ fn extract_field_groups(body: Node, src: &[u8]) -> Vec<KeySymbol> {
         out.push(KeySymbol {
             name: unquote(name),
             field_names: parts.iter().skip(1).map(|s| unquote(s)).collect(),
-            properties: Vec::new(),
+            properties: child
+                .child_by_field_name("body")
+                .map(|b| extract_object_properties(b, src))
+                .unwrap_or_default(),
         });
     }
     out
@@ -1148,7 +1342,14 @@ fn extract_object_properties(body: Node, src: &[u8]) -> Vec<PropertyValue> {
             (Some(first), Some(last)) => {
                 let raw = std::str::from_utf8(&src[first.start_byte()..last.end_byte()])
                     .unwrap_or_default();
-                unquote_prop_value(raw)
+                if name.to_ascii_uppercase().ends_with("ML") && value_nodes.len() > 1 {
+                    multi_language_value(&value_nodes, src)
+                } else if name.eq_ignore_ascii_case("APIVersion") {
+                    // alc keeps the quotes of this list.
+                    raw.trim().to_string()
+                } else {
+                    unquote_prop_value(raw)
+                }
             }
             _ => String::new(),
         };
@@ -1159,14 +1360,42 @@ fn extract_object_properties(body: Node, src: &[u8]) -> Vec<PropertyValue> {
     out
 }
 
-fn text<'a>(node: Node, src: &'a [u8]) -> &'a str {
+/// `ENU = 'one', FRA = 'un', Locked = true` as alc writes it: `ENU=one;FRA=un`.
+fn multi_language_value(nodes: &[Node], src: &[u8]) -> String {
+    nodes
+        .split(|node| node.kind() == "comma")
+        .filter_map(|entry| match entry {
+            [language, _, value] if value.kind() == "string" => Some((language, value)),
+            _ => None,
+        })
+        .filter(|(language, _)| !is_text_attribute(text(**language, src)))
+        .map(|(language, value)| {
+            format!(
+                "{}={}",
+                text(*language, src),
+                unquote_prop_value(text(*value, src))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The attributes a text property takes after its value.
+fn is_text_attribute(name: &str) -> bool {
+    ["Comment", "Locked", "MaxLength"]
+        .iter()
+        .any(|attribute| name.eq_ignore_ascii_case(attribute))
+}
+
+pub(crate) fn text<'a>(node: Node, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
-fn unquote(s: &str) -> String {
+/// The name an identifier stands for. Text in any other form stays as written.
+pub(crate) fn unquote(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1].to_string()
+        t.unquote_identifier().into_owned()
     } else {
         t.to_string()
     }
@@ -1181,22 +1410,28 @@ fn unquote(s: &str) -> String {
 /// packaged XLIFF.
 ///
 /// A list-valued property (`Scripts = 'a', 'b';`, `Permissions = tabledata X =
-/// RIMD, table X = R;`) looks the same up to the comma. What separates them is
-/// the segment after it: an attribute is `Name =`, and nothing else is.
+/// RIMD, table X = R;`, `DefaultImplementation = IA = A, IB = B;`) looks the same
+/// up to the comma. What separates them is the name after it. A comma inside
+/// parentheses belongs to the value, as in the filter list of a `CalcFormula`.
 fn strip_property_attributes(s: &str) -> &str {
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
     for (index, &byte) in bytes.iter().enumerate() {
         match quote {
             Some(open) if byte == open => quote = None,
             Some(_) => {}
             None if byte == b'\'' || byte == b'"' => quote = Some(byte),
-            None if byte == b',' => {
+            None if byte == b'(' => depth += 1,
+            None if byte == b')' => depth = depth.saturating_sub(1),
+            None if byte == b',' && depth == 0 => {
                 let rest = s[index + 1..].trim_start();
                 let name_len = rest
                     .find(|c: char| !c.is_alphanumeric() && c != '_')
                     .unwrap_or(rest.len());
-                if name_len > 0 && rest[name_len..].trim_start().starts_with('=') {
+                if is_text_attribute(&rest[..name_len])
+                    && rest[name_len..].trim_start().starts_with('=')
+                {
                     return &s[..index];
                 }
             }
@@ -1225,7 +1460,7 @@ fn unquote_prop_value(s: &str) -> String {
     t.to_string()
 }
 
-fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+pub(crate) fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     // Index-based to avoid the cursor-lifetime trap when returning the Node.
     for i in 0..node.child_count() {
         if let Some(n) = node.child(i) {
@@ -1239,7 +1474,7 @@ fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 
 /// The non-punctuation tokens of a `parenthesized_block`, split on `;` and `,`
 /// into a flat list (e.g. `(1; "Entry No."; Integer)` → `["1", "\"Entry No.\"", ...]`).
-fn paren_parts(pblock: Node, src: &[u8]) -> Vec<String> {
+pub(crate) fn paren_parts(pblock: Node, src: &[u8]) -> Vec<String> {
     let mut parts = Vec::new();
     let mut c = pblock.walk();
     for child in pblock.children(&mut c) {
