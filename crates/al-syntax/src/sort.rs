@@ -253,17 +253,8 @@ fn member_name(node: Node, text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The lower-case keyword of a directive line and what follows it.
-fn directive_parts(directive: &str) -> (String, &str) {
-    let rest = directive.trim().trim_start_matches('#').trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    (rest[..end].to_ascii_lowercase(), &rest[end..])
-}
-
 fn directive_word(directive: &str) -> String {
-    directive_parts(directive).0
+    crate::preprocessor::directive_parts(directive).0
 }
 
 /// Whether every block that a directive inside `member` opens also closes
@@ -274,7 +265,7 @@ fn directives_are_balanced(member: Node, text: &str) -> bool {
     let mut balanced = true;
     crate::walk_tree_until(member, &mut |node| {
         if node.kind() == "directive" {
-            let (word, rest) = directive_parts(&text[node.byte_range()]);
+            let (word, rest) = crate::preprocessor::directive_parts(&text[node.byte_range()]);
             match word.as_str() {
                 "if" => ifs += 1,
                 "endif" => ifs -= 1,
@@ -645,7 +636,7 @@ fn condition_symbols<'a>(tree: &Tree, text: &'a str) -> Vec<&'a str> {
         if node.kind() != "directive" {
             return;
         }
-        let (word, condition) = directive_parts(&text[node.byte_range()]);
+        let (word, condition) = crate::preprocessor::directive_parts(&text[node.byte_range()]);
         if matches!(word.as_str(), "if" | "elif") {
             let condition = condition.split("//").next().unwrap_or_default();
             symbols.extend(

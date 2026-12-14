@@ -968,6 +968,60 @@ fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
     assert!(test_run.0, "the test still passes: {}", test_run.1);
 }
 
+/// The daemon builds natively when the official compiler is off. An edit of
+/// `preprocessorSymbols` takes effect on the next build of the same daemon.
+#[test]
+fn a_daemon_native_build_follows_an_edit_of_the_preprocessor_symbols() {
+    let project = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = project.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let manifest = |symbols: &str| {
+        format!(
+            r#"{{"id":"10000000-1111-2222-3333-123456789abc","name":"Symbols","publisher":"Pub","version":"1.0.0.0","runtime":"15.0","idRanges":[{{"from":50100,"to":50199}}],"dependencies":[],"preprocessorSymbols":{symbols}}}"#
+        )
+    };
+    write(".zed/settings.json", r#"{"al.useOfficialCompiler":false}"#);
+    write(
+        "src/Pick.al",
+        "#if PICKONE\ncodeunit 50100 Ordinary { }\n#else\ncodeunit 50101 Other { }\n#endif\n",
+    );
+    let mut exported = Vec::new();
+    for symbols in [r#"["PICKONE"]"#, "[]"] {
+        write("app.json", &manifest(symbols));
+        let output = run_al_in(project.path(), &["compile"]);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let app = std::fs::read(project.path().join("Pub_Symbols_1.0.0.0.app")).unwrap();
+        // The ZIP archive follows the 40 bytes of the NAVX header.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("SymbolReference.json").unwrap(),
+            &mut text,
+        )
+        .unwrap();
+        let symbols: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        exported.push(
+            symbols["Codeunits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|codeunit| codeunit["Name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert_eq!(exported, [["Ordinary"], ["Other"]]);
+}
+
 /// A project with the symbol `FEATURE`, one file that sorts, one that sorts
 /// only with that symbol and one that cannot be sorted.
 fn unsorted_project() -> tempfile::TempDir {

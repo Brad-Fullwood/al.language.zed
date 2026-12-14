@@ -277,6 +277,158 @@ fn manifest_without_build(xml: &[u8]) -> String {
         .join("\n")
 }
 
+/// One project compiled by alc and by `pack-native`, each from its own copy,
+/// because alc writes the generated translation file into the project.
+struct BothBuilds {
+    _root: tempfile::TempDir,
+    alc: PathBuf,
+    native: PathBuf,
+}
+
+/// The minimal manifest with `fields` added or replaced.
+fn small_manifest(fields: serde_json::Value) -> serde_json::Value {
+    let mut app = serde_json::json!({
+        "id": "10000000-1111-2222-3333-123456789abc",
+        "name": "Test App",
+        "publisher": "Test Publisher",
+        "version": "1.0.0.0",
+        "runtime": "15.0",
+        "target": "Cloud",
+        "idRanges": [{ "from": 50100, "to": 50199 }],
+        "dependencies": []
+    });
+    for (key, value) in fields.as_object().unwrap() {
+        app[key] = value.clone();
+    }
+    app
+}
+
+fn write_files(root: &Path, app: &serde_json::Value, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root.join(".alpackages")).unwrap();
+    std::fs::write(root.join("app.json"), app.to_string()).unwrap();
+    for (name, text) in files {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn run_alc(project: &Path, out: &Path, packages: &Path) -> String {
+    let dll = alc_dll().expect("AL_TOOL_PATH/alc.dll and a working dotnet host are required");
+    let output = Command::new("dotnet")
+        .arg(&dll)
+        .arg(format!("/project:{}", project.display()))
+        .arg(format!("/out:{}", out.display()))
+        .arg(format!("/packagecachepath:{}", packages.display()))
+        .output()
+        .expect("run alc");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_native(project: &Path, out: &Path) -> String {
+    let output = Command::new(al_explorer_binary())
+        .arg("pack-native")
+        .arg("--project")
+        .arg(project)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .expect("run al-explorer pack-native");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn build_both(fields: serde_json::Value, files: &[(&str, &str)]) -> BothBuilds {
+    let root = tempfile::tempdir().unwrap();
+    let app = small_manifest(fields);
+    let (alc_project, native_project) = (root.path().join("alc"), root.path().join("native"));
+    write_files(&alc_project, &app, files);
+    write_files(&native_project, &app, files);
+    let (alc, native) = (root.path().join("alc.app"), root.path().join("native.app"));
+    let output = run_alc(&alc_project, &alc, &alc_project.join(".alpackages"));
+    assert!(alc.is_file(), "alc wrote no package:\n{output}");
+    let output = run_native(&native_project, &native);
+    assert!(native.is_file(), "pack-native wrote no package:\n{output}");
+    BothBuilds {
+        _root: root,
+        alc,
+        native,
+    }
+}
+
+impl BothBuilds {
+    fn symbols(app: &Path) -> serde_json::Value {
+        normalize_symbol_reference(parse_json(&read_app_entry(app, "SymbolReference.json")))
+    }
+
+    fn manifest(app: &Path) -> String {
+        manifest_without_build(&read_app_entry(app, "NavxManifest.xml"))
+    }
+
+    /// Entry names, symbol file, manifest and the named entries are equal.
+    fn assert_equal(&self, entries: &[&str]) {
+        assert_eq!(entry_names(&self.alc), entry_names(&self.native));
+        assert_eq!(Self::manifest(&self.alc), Self::manifest(&self.native));
+        assert_eq!(Self::symbols(&self.alc), Self::symbols(&self.native));
+        for entry in entries {
+            assert_eq!(
+                String::from_utf8_lossy(&read_app_entry(&self.alc, entry)),
+                String::from_utf8_lossy(&read_app_entry(&self.native, entry)),
+                "{entry}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
+fn native_emit_follows_the_project_preprocessor_symbols_like_alc() {
+    let pick = r##"#if PICKONE
+codeunit 50100 Ordinary
+{
+    procedure F(x: Integer)
+    var
+        PickedLbl: Label 'Picked';
+    begin
+        Message(PickedLbl);
+    end;
+#if Second and not NOPE
+    procedure G() begin end;
+#endif
+}
+table 50100 "Picked Table" { Caption = 'Picked table'; fields { field(1; No; Code[20]) { Caption = 'Picked no.'; } } }
+#else
+table 50101 "Other Table" { Caption = 'Other table'; fields { field(1; No; Code[20]) { Caption = 'Other no.'; } } }
+codeunit 50101 Other
+{
+    procedure B()
+    var
+        OtherLbl: Label 'Other';
+    begin
+        Message(OtherLbl);
+    end;
+#if PICKONE
+    procedure (( not AL
+#endif
+}
+#endif
+"##;
+    for symbols in [
+        serde_json::json!(["PICKONE", "Second"]),
+        serde_json::json!(["PICKONE"]),
+        serde_json::json!([]),
+    ] {
+        build_both(
+            serde_json::json!({ "preprocessorSymbols": symbols }),
+            &[("src/Pick.Codeunit.al", pick)],
+        )
+        .assert_equal(&["TextData/Test%20App.TextData.en-US.xliff"]);
+    }
+}
+
 #[test]
 #[ignore = "requires AL_TOOL_PATH/alc.dll and dotnet; run with --ignored"]
 fn native_emit_matches_alc() {

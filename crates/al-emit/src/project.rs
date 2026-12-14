@@ -495,6 +495,7 @@ pub fn build_verified_app_from_project_with_packages(
     let app_name = required_string("name")?;
     let publisher = required_string("publisher")?;
     let version = required_string("version")?;
+    let preprocessor_symbols = al_types::app_json::preprocessor_symbols(&app_json);
 
     // Collect + sort .al files for deterministic ordering. Like `alc`, scan the
     // ENTIRE project root — AL has no fixed source folder, so objects live under
@@ -543,7 +544,7 @@ pub fn build_verified_app_from_project_with_packages(
                 continue;
             }
         };
-        let parsed = AlParser::parse_quick(&content);
+        let parsed = AlParser::parse_quick_with_symbols(&content, &preprocessor_symbols);
         for error in &parsed.errors {
             let range = al_syntax::ts_range_to_syntax(&error.range, content.as_bytes());
             diagnostics.push(VerificationDiagnostic {
@@ -556,6 +557,22 @@ pub fn build_verified_app_from_project_with_packages(
                 // alc's code where al_syntax maps the same condition, else the generic native code.
                 code: error.code.unwrap_or("ALN0001"),
                 message: error.message.clone(),
+            });
+        }
+        for (range, reason) in al_syntax::preprocessor::ambiguous_directives(
+            &parsed.tree,
+            &content,
+            &preprocessor_symbols,
+        ) {
+            diagnostics.push(VerificationDiagnostic {
+                file: rel.clone(),
+                line: range.start.line.saturating_add(1),
+                column: range.start.character.saturating_add(1),
+                end_line: range.end.line.saturating_add(1),
+                end_column: range.end.character.saturating_add(1),
+                severity: VerificationSeverity::Error,
+                code: "ALN0003",
+                message: reason,
             });
         }
         // `ReferenceSourceFileName` is the project-relative path; the in-archive

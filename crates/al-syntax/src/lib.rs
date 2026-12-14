@@ -9,6 +9,7 @@ mod lexical;
 pub mod lint;
 pub mod navigation;
 pub mod parser;
+pub mod preprocessor;
 pub mod sort;
 pub mod source_lines;
 pub mod symbols;

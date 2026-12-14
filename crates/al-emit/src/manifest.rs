@@ -94,6 +94,8 @@ pub struct AppManifest {
     pub internals_visible_to: Vec<InternalsVisibleTo>,
     /// `<Features>` entries: upper-case names from `COMPILER_FEATURES`, in alc's order.
     pub features: Vec<String>,
+    /// `<PreprocessorSymbols>` entries, in declared order and case.
+    pub preprocessor_symbols: Vec<String>,
     pub resource_exposure_policy: ResourceExposurePolicy,
     /// `<Build CompilerVersion="…">` — the producing compiler's version.
     pub compiler_version: String,
@@ -227,6 +229,7 @@ impl AppManifest {
             dependencies,
             internals_visible_to,
             features,
+            preprocessor_symbols: al_types::app_json::preprocessor_symbols(app),
             resource_exposure_policy: ResourceExposurePolicy {
                 declared: rep.is_some(),
                 allow_debugging: rep_bool("allowDebugging"),
@@ -332,7 +335,14 @@ impl AppManifest {
             }
             x.push_str("  </Features>\n");
         }
-        x.push_str("  <PreprocessorSymbols />\n  <SuppressWarnings />\n");
+        named_list(
+            &mut x,
+            "PreprocessorSymbols",
+            "PreprocessorSymbol",
+            "Name",
+            &self.preprocessor_symbols,
+        );
+        x.push_str("  <SuppressWarnings />\n");
 
         let rep = &self.resource_exposure_policy;
         if rep.declared {
@@ -358,6 +368,23 @@ impl AppManifest {
         x.push_str("</Package>");
         x
     }
+}
+
+/// `<list><item attribute="value" /></list>`, or `<list />` when empty, the
+/// shape alc writes for its lists of single values.
+fn named_list(out: &mut String, list: &str, item: &str, attribute: &str, values: &[String]) {
+    if values.is_empty() {
+        out.push_str(&format!("  <{list} />\n"));
+        return;
+    }
+    out.push_str(&format!("  <{list}>\n"));
+    for value in values {
+        out.push_str(&format!(
+            "    <{item} {attribute}=\"{}\" />\n",
+            xml_escape_attr(value)
+        ));
+    }
+    out.push_str(&format!("  </{list}>\n"));
 }
 
 pub(super) fn xml_escape_attr(s: &str) -> String {

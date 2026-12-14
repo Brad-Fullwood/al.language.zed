@@ -242,16 +242,7 @@ impl AppIdentity {
                     .collect()
             })
             .unwrap_or_default();
-        let preprocessor_symbols = value
-            .get("preprocessorSymbols")
-            .and_then(|v| v.as_array())
-            .map(|symbols| {
-                symbols
-                    .iter()
-                    .filter_map(|symbol| symbol.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let preprocessor_symbols = al_types::app_json::preprocessor_symbols(&value).into();
         Ok(Self {
             id,
             dependency_ids,
