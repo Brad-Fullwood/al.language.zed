@@ -49,7 +49,7 @@ fn is_property_name(name: &str) -> bool {
 /// True if `trimmed` (an already-trimmed line) opens a property statement —
 /// `Name = value …`. Rejects comments, attributes, sub-block openers (`fields`
 /// + `{`), and executable assignments (`x := …`) via the name/`=` checks.
-fn is_property_opener(trimmed: &str) -> bool {
+pub(super) fn is_property_opener(trimmed: &str) -> bool {
     if trimmed.is_empty()
         || trimmed.starts_with("//")
         || trimmed.starts_with("/*")

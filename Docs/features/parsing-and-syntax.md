@@ -107,6 +107,11 @@ All `FormatOptions` are honored: `tab_size`, `insert_spaces`, `keyword_casing`
 `al.formatting.*` editor settings. Line wrapping intentionally targets supported single-line object
 properties rather than attempting general expression reflow.
 
+The `if` and `else` of a conditional `TableRelation` belong to the property value, so each branch
+line sits at the level of the property, as in Microsoft's formatter. A comment takes its position
+from the next code line, past any directive at column 0. Formatting a formatted file changes
+nothing.
+
 A whole document format applies every option. A range format (`format_range`) formats the whole
 document for context and returns one edit for the selected lines. It applies indentation, keyword
 casing and `blank_lines_between_procedures`, so a gap between two procedures inside the selection

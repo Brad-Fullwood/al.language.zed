@@ -5,8 +5,8 @@
 use super::casing::apply_keyword_casing;
 use super::options::{BlankLinesBetweenProcedures, FormatOptions};
 use super::passes::{
-    apply_brace_style, normalize_blank_lines_between_procedures, sort_object_properties,
-    wrap_long_property_lines,
+    apply_brace_style, is_property_opener, normalize_blank_lines_between_procedures,
+    sort_object_properties, wrap_long_property_lines,
 };
 use super::text::{contains_char_outside_strings, strip_comments};
 
@@ -85,6 +85,12 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
     // lines are indented one level past the opener instead of being
     // collapsed to the property's own level.
     let mut in_property_continuation = false;
+
+    // A property statement whose `;` is on a later line, and whether its last
+    // code line was a bare `else`. The `if` and `else` of a conditional
+    // `TableRelation` are parts of its value, not statements.
+    let mut in_property_value = false;
+    let mut after_property_else = false;
 
     // Open `case` statements, innermost last. A branch's statement can be
     // another `case`, so each one keeps its own branch state.
@@ -179,10 +185,21 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             code
         };
         let code_lower = code.to_lowercase();
-        let starts_else = code_lower == "else" || code_lower.starts_with("else ");
+        // Microsoft's formatter puts each branch of a conditional property
+        // value at the level of the property. Its other lines keep their offset.
+        let property_value = in_property_value && paren_depth == 0 && !in_property_continuation;
+        let property_branch = property_value
+            && (after_property_else || ["if", "else"].contains(&first_word(&code_lower)));
+        let starts_else =
+            !in_property_value && (code_lower == "else" || code_lower.starts_with("else "));
         let continuation = !started_in_block_comment
             && !code.is_empty()
-            && (paren_depth > 0 || code.starts_with('.') || prev_continues || wrapped_opener_open);
+            && !property_branch
+            && (paren_depth > 0
+                || code.starts_with('.')
+                || prev_continues
+                || wrapped_opener_open
+                || property_value);
         // A header's `then`/`do` on a later line closes the wrapped header
         // and acts as the opener of the statement that follows.
         let wrapped_close = continuation
@@ -340,10 +357,7 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         }
 
         // `else` after single-statement if-then: drain remaining single-stmt depth
-        if !is_close
-            && (code_lower == "else" || code_lower.starts_with("else "))
-            && !slots.is_empty()
-        {
+        if !is_close && starts_else && !slots.is_empty() {
             // The `else` pairs with the innermost `if` that has no `else` yet.
             // Slots above it are finished statements. An `if` further out
             // keeps its slot, so a nested `if A then if B then X else Y else Z`
@@ -441,10 +455,23 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         result.push('\n');
 
         if !code.is_empty() {
+            if in_property_value {
+                after_property_else = property_value && code_lower == "else";
+            } else if block_stack.is_empty() && paren_depth == 0 {
+                let statement = code.rsplit('{').next().unwrap_or_default().trim();
+                in_property_value = is_property_opener(statement);
+            }
+            if paren_depth_after(paren_depth, &code) == 0 && (code.ends_with([';', '{', '}'])) {
+                in_property_value = false;
+                after_property_else = false;
+            }
+
             if wrapped_close {
                 wrapped_opener_open = false;
             } else if !continuation
                 && !wrapped_opener_open
+                && !in_property_value
+                && !property_branch
                 && starts_wrapped_opener(&code_lower)
                 && paren_depth_after(paren_depth, &code) == 0
             {
@@ -529,8 +556,7 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             && !is_comment
             && !is_single_stmt_opener
             && !is_case_label
-            && code_lower != "else"
-            && !code_lower.starts_with("else ")
+            && !starts_else
             && !prev_continues
             && !wrapped_opener_open
         {
@@ -621,7 +647,7 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             in_var_section = true;
         } else if code_lower == "repeat" {
             indent_level += 1;
-        } else if code_lower == "else" || code_lower.starts_with("else ") {
+        } else if starts_else {
             // `else` without `begin` on same line — next stmt is single-stmt
             if !code_lower.ends_with(" begin") {
                 indent_level += 1;
@@ -722,11 +748,18 @@ fn is_case_label_code(label_code: &str) -> bool {
         && !label_code.contains(":=")
 }
 
-/// The next line after `index` that is neither blank nor a `//` comment.
+fn first_word(code: &str) -> &str {
+    code.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default()
+}
+
+/// The next line after `index` that is not blank, a `//` comment or a
+/// directive at column 0.
 fn next_code_line<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
     lines[index + 1..].iter().copied().find(|line| {
         let t = line.trim();
-        !t.is_empty() && !t.starts_with("//")
+        !t.is_empty() && !t.starts_with("//") && !is_column_zero_directive(t)
     })
 }
 
@@ -980,6 +1013,76 @@ mod tests {
     #[test]
     fn directives_stay_at_column_zero_except_regions() {
         assert_matches_microsoft(include_str!("testdata/ms_directives.al"), true);
+    }
+
+    #[test]
+    fn a_conditional_table_relation_keeps_the_property_indent() {
+        assert_matches_microsoft(include_str!("testdata/ms_conditional_relations.al"), true);
+        assert_matches_microsoft(include_str!("testdata/ms_relation_filters.al"), false);
+    }
+
+    /// A field with a two line `TableRelation`, then a doc comment above a
+    /// directive block. The second line used to open an `if` header that no
+    /// `then` closed, so the rest of the file moved with that line and the
+    /// comment moved four columns on every run.
+    fn relation_before_directives(relation: &str, directives: &str) -> String {
+        format!(
+            "table 50100 Probe\n{{\n    fields\n    {{\n        field(1; Choice; Boolean) {{ }}\n        \
+             field(2; LinkCode; Code[20])\n        {{\n{relation}        }}\n        \
+             /// <summary>Example\n{directives}        field(3; Tracking; Text[50]) {{ }}\n    }}\n    \
+             keys {{ key(PK; Choice) {{ }} }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_comment_above_a_directive_stays_with_the_field_after_a_table_relation() {
+        const WRAPPED: &str = "            TableRelation = if (Choice = const(true)) Customer\n            else\n            if (Choice = const(false)) Vendor;\n";
+        const ONE_LINE: &str = "            TableRelation = if (Choice = const(true)) Customer else if (Choice = const(false)) Vendor;\n";
+        const UNCONDITIONAL_END: &str = "            TableRelation = if (Choice = const(true)) Customer\n            else\n            Vendor;\n";
+        const DIRECTIVES: &str = "#if not CLEAN27\n#pragma warning disable AS0086\n#endif\n";
+        for (relation, directives) in [
+            (WRAPPED, DIRECTIVES),
+            (WRAPPED, ""),
+            (ONE_LINE, DIRECTIVES),
+            (UNCONDITIONAL_END, DIRECTIVES),
+        ] {
+            let text = relation_before_directives(relation, directives);
+            assert_eq!(fmt(&text), text);
+            let flat: String = text
+                .lines()
+                .map(|line| format!("{}\n", line.trim_start()))
+                .collect();
+            assert_eq!(fmt(&flat), text, "flat input formatted differently");
+        }
+    }
+
+    /// The branch that no build compiles and the text in quotes hold words
+    /// that look like the start of a statement or a property.
+    #[test]
+    fn inactive_text_and_strings_keep_their_content() {
+        let text = "\
+table 50100 Probe
+{
+    fields
+    {
+        field(1; Choice; Boolean) { }
+        field(2; LinkCode; Code[20])
+        {
+            Caption = 'if  (A)   else; {  B =  ';
+#if OLDLAYOUT
+            TableRelation = IF (Choice=CONST(true))   Customer
+            else
+            if (Choice=const(false))   \"My  Vendor;\";
+#endif
+            TableRelation = if (Choice = const(true)) \"Cust;  {A =\"
+            else
+            if (Choice = const(false)) Vendor;
+            Description = 'x';
+        }
+    }
+}
+";
+        assert_eq!(fmt(text), text);
     }
 
     #[test]
