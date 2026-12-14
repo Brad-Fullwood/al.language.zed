@@ -1084,6 +1084,7 @@ pub(super) fn make_translation_unit(
         note,
         developer_note: None,
         object_target: None,
+        removed: false,
     }
 }
 

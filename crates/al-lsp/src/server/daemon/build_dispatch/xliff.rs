@@ -174,22 +174,6 @@ fn pick_generated_xlf(
     candidates.into_iter().next()
 }
 
-/// Write `contents` to `path` atomically (temp file in the same directory +
-/// rename), so a crash or full disk cannot destroy a hand-maintained
-/// translation file — the same discipline `native_compile` uses.
-fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let mut temp = tempfile::Builder::new()
-        .prefix(".al-xlf-")
-        .suffix(".tmp")
-        .tempfile_in(directory)?;
-    use std::io::Write;
-    temp.write_all(contents.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
 pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
     workspace: &Workspace,
     id: u64,
@@ -302,7 +286,8 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         }
     };
     if refreshed.content != lang_content {
-        if let Err(e) = blocking(|| write_atomically(&xlf_path, &refreshed.content)) {
+        if let Err(e) = blocking(|| al_analysis::xliff::replace_xlf(&xlf_path, &refreshed.content))
+        {
             return rpc_error(
                 id,
                 al_protocol::jsonrpc::error_codes::INTERNAL_ERROR,
@@ -532,21 +517,6 @@ mod tests {
         assert_eq!(fallback.file_name().unwrap(), "Alpha.g.xlf");
     }
 
-    #[test]
-    fn atomic_write_replaces_without_leaving_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("de-DE.xlf");
-        std::fs::write(&target, "old").unwrap();
-        write_atomically(&target, "new contents").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new contents");
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "atomic write left temp files behind");
-    }
-
     #[tokio::test]
     async fn refresh_output_is_stable_and_preserves_the_app_name() {
         let ws = empty_ws();
@@ -745,6 +715,27 @@ mod tests {
         let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
         let error = dispatch_xlf_refresh(&ws, 1, &params).await.error.unwrap();
         assert!(error.message.contains("is the generated file"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn untranslated_leaves_out_units_the_generated_file_dropped() {
+        let ws = empty_ws();
+        let dir = tempfile::tempdir().unwrap();
+        crate::server::daemon::set_test_project_root(&ws, dir.path());
+        let path = dir.path().join("de-DE.xlf");
+        let units = [("T1", "Open", None), ("T2", "Close", None)];
+        std::fs::write(&path, xliff_doc("App", "de-DE", &units)).unwrap();
+        std::fs::write(
+            dir.path().join("App.g.xlf"),
+            xliff_doc("App", "en-US", &units[..1]),
+        )
+        .unwrap();
+        let params = serde_json::json!({ "xlf": path.to_str().unwrap() });
+        let response = dispatch_xlf_refresh(&ws, 1, &params).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response = dispatch_xlf_untranslated(&ws, 2, &params);
+        let listed = response.result.expect("a result").to_string();
+        assert!(listed.contains("T1") && !listed.contains("T2"), "{listed}");
     }
 
     /// `open` on a FIFO with no writer blocks. The read must refuse the path

@@ -5,8 +5,8 @@
 //! elements, unit attributes, notes, namespace declarations, unit order, line
 //! endings and the byte order mark. The refresh writes the source text, the
 //! Developer and Xliff Generator notes and a few attributes from the generated
-//! file, the review state of a unit whose source changed or that was removed,
-//! and new units.
+//! file, the review state of a unit whose source changed, the note that marks
+//! a removed unit, and new units.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -20,6 +20,14 @@ const GENERATED_NOTES: [&str; 2] = ["Developer", "Xliff Generator"];
 /// Unit attributes taken from the generated file when it has them. Every other
 /// attribute of an existing unit belongs to the translator.
 const GENERATED_ATTRIBUTES: [&str; 3] = ["al-object-target", "maxwidth", "size-unit"];
+
+/// The `from` value of the note that marks a unit the generated file no longer
+/// has. A note is core XLIFF 1.2, so other tools show it and keep it, and the
+/// unit's `state`, `state-qualifier` and `approved` stay as they were.
+/// `translate="no"` would also say it, but a translator can set that too, and a
+/// returning unit could not tell the two apart.
+pub(super) const REMOVED_NOTE: &str = "al-explorer xlf refresh";
+const REMOVED_TEXT: &str = "This text is no longer in the generated translation file.";
 
 /// Result of refreshing a language XLIFF against the generated XLIFF.
 #[derive(Debug, Default, Serialize)]
@@ -56,7 +64,8 @@ pub enum RefreshError {
 ///   state `needs-review-translation` and an `approved="yes"` becomes `no`.
 /// - A unit only in `generated` is added after the unit it follows there, with
 ///   an empty target in state `new`.
-/// - A unit only in `language` stays and its target gets the state `final`.
+/// - A unit only in `language` stays and gets the `REMOVED_NOTE` note, which is
+///   deleted when the unit is generated again.
 ///
 /// The paths are read for their names only, to fill in a `target-language` or
 /// `original` the file header does not have. An input whose units cannot be
@@ -479,6 +488,9 @@ impl<'a> Plan<'a> {
             self.result.changed.push(language.id.clone());
         }
 
+        for note in language.notes(REMOVED_NOTE) {
+            self.edits.remove(text, note);
+        }
         self.notes(generated, language)
     }
 
@@ -526,10 +538,18 @@ impl<'a> Plan<'a> {
     }
 
     fn mark_removed(&mut self, unit: &Unit) {
-        if let Some(target) = unit.target() {
-            self.edits
-                .set_attribute(self.language.text, target, "state", "final");
+        if !unit.notes(REMOVED_NOTE).is_empty() {
+            return;
         }
+        let (_, child_lead) = self.layout(unit);
+        let last = unit.children.last().expect("a read unit has a source");
+        self.edits.insert(
+            last.span().end,
+            format!(
+                "{child_lead}<{0}note from=\"{REMOVED_NOTE}\" annotates=\"general\" priority=\"3\">{REMOVED_TEXT}</{0}note>",
+                unit.element.prefix
+            ),
+        );
     }
 
     /// Write line breaks as the language file does.
@@ -704,7 +724,7 @@ pub(super) fn verify(
             .filter(|child| !child.is("source") && !child.is("target"))
             .filter(|child| {
                 let from = child.attribute("from").unwrap_or_default();
-                !(child.is("note") && GENERATED_NOTES.contains(&from))
+                !(child.is("note") && (GENERATED_NOTES.contains(&from) || from == REMOVED_NOTE))
             })
             .map(|child| raw(document, child))
             .collect()
@@ -755,9 +775,6 @@ pub(super) fn verify(
         let mut target_attributes = Vec::new();
         if !unchanged {
             unit_attributes.push("approved");
-            target_attributes.push("state");
-        }
-        if new.is_none() {
             target_attributes.push("state");
         }
         if attributes(&before.element, &unit_attributes)
@@ -823,7 +840,7 @@ pub fn find_untranslated(units: &[TranslationUnit]) -> Vec<&TranslationUnit> {
                 .map(|t| t.trim().is_empty())
                 .unwrap_or(true)
         })
-        .filter(|u| u.state != TranslationState::Final)
+        .filter(|u| u.state != TranslationState::Final && !u.removed)
         .collect();
     untranslated.sort_by(|a, b| a.id.cmp(&b.id));
     untranslated

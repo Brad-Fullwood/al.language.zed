@@ -533,3 +533,136 @@ fn line_endings_byte_order_mark_and_declaration_are_kept() {
     assert_eq!(refreshed.content, windows(&[current, added].concat()));
     assert_eq!(refreshed.result.preserved, 1);
 }
+
+#[test]
+fn a_returning_unit_is_what_it_was_before_it_was_removed() {
+    for target in [
+        "<target state=\"translated\">Bonjour <x id=\"1\"/></target>",
+        "<target state=\"needs-review-l10n\" state-qualifier=\"leveraged-mt\">Bonjour</target>",
+        "<target state=\"final\">Bonjour</target>",
+        "<target>Bonjour</target>",
+        "<target/>",
+        "",
+    ] {
+        for approved in ["", " approved=\"yes\"", " approved=\"no\" translate=\"no\""] {
+            let gone = unit("T1", "Hello", target, "          <note>Mine</note>\n")
+                .replace(" translate=\"yes\"", approved);
+            let kept = unit("T2", "Two", "<target>Deux</target>", "");
+            let before = language(&[gone, kept].concat());
+            let both =
+                generated(&[unit("T1", "Hello", "", ""), unit("T2", "Two", "", "")].concat());
+            let without = generated(&unit("T2", "Two", "", ""));
+
+            let removed = refresh(&without, &before);
+            assert_eq!(removed.result.removed, ["T1"]);
+            assert_eq!(removed.result.preserved, 1);
+            let units = parse_xliff(&removed.content).expect("valid xliff");
+            assert!(units["T1"].removed && !units["T2"].removed);
+            let listed: Vec<TranslationUnit> = units.into_values().collect();
+            assert!(find_untranslated(&listed).is_empty());
+
+            let restored = refresh(&both, &removed.content);
+            assert_eq!(restored.content, before);
+        }
+    }
+}
+
+#[test]
+fn a_unit_that_returns_with_another_source_needs_review() {
+    let before = language(&unit(
+        "T1",
+        "Hello",
+        "<target state=\"translated\">Bonjour</target>",
+        "",
+    ));
+    let removed = refresh(&generated(""), &before);
+    let returned = refresh(&generated(&unit("T1", "Goodbye", "", "")), &removed.content);
+    assert_eq!(returned.result.changed, ["T1"]);
+    assert_eq!(
+        returned.content,
+        language(&unit(
+            "T1",
+            "Goodbye",
+            "<target state=\"needs-review-translation\">Bonjour</target>",
+            ""
+        ))
+    );
+}
+
+#[test]
+fn a_unit_of_a_compact_file_is_marked_and_restored() {
+    let compact = language("").replace('\n', "").replace(
+        "<group id=\"body\">",
+        "<group id=\"body\"><trans-unit id=\"T1\"><source>a</source><target>b</target></trans-unit>",
+    );
+    let removed = refresh(&generated(""), &compact);
+    assert!(!removed.content.contains('\n'));
+    assert!(removed
+        .content
+        .contains("</target><note from=\"al-explorer xlf refresh\""));
+    let restored = refresh(&generated(&unit("T1", "a", "", "")), &removed.content);
+    assert_eq!(restored.content, compact);
+}
+
+#[test]
+fn alternative_translations_stay_and_are_not_read_as_the_target() {
+    let alternative = "          <alt-trans match-quality=\"80\"><source>Hi</source><target state=\"final\">Salut</target></alt-trans>\n";
+    let language = language(&unit(
+        "T1",
+        "Hello",
+        "<target>Bonjour</target>",
+        alternative,
+    ));
+    let refreshed = refresh(&generated(&unit("T1", "Hello", "", "")), &language);
+    assert_eq!(refreshed.content, language);
+    let units = parse_xliff(&language).expect("valid xliff");
+    assert_eq!(units["T1"].source, "Hello");
+    assert_eq!(units["T1"].target.as_deref(), Some("Bonjour"));
+}
+
+#[test]
+fn review_states_are_read_and_written_as_they_are() {
+    for state in ["needs-review-l10n", "signed-off", "x-agency-hold"] {
+        let file = language(&unit(
+            "T1",
+            "Hello",
+            &format!("<target state=\"{state}\">Bonjour</target>"),
+            "",
+        ));
+        let units = parse_xliff(&file).expect("valid xliff");
+        assert_eq!(
+            units["T1"].state,
+            TranslationState::Other(state.to_string())
+        );
+        assert_eq!(
+            serde_json::to_value(&units["T1"].state).unwrap(),
+            serde_json::json!(state)
+        );
+        let units: Vec<TranslationUnit> = units.into_values().collect();
+        let written = generate_xliff("App", "en-US", "fr-FR", &units);
+        assert!(written.contains(&format!("state=\"{state}\"")), "{written}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let path = dir.path().join("fr-FR.xlf");
+    for wanted in [0o664, 0o644, 0o600] {
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(wanted)).unwrap();
+        replace_xlf(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(mode(&path), wanted);
+    }
+    // A new file gets what any other new file gets.
+    let (plain, new) = (dir.path().join("plain"), dir.path().join("new.xlf"));
+    std::fs::write(&plain, "").unwrap();
+    replace_xlf(&new, "new").unwrap();
+    assert_eq!(mode(&new), mode(&plain));
+    let names = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(names, 3, "a temporary file is left over");
+}

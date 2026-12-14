@@ -78,6 +78,7 @@ fn test_generate_xliff_roundtrip() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "Table 50100 MyTable - ToolTip 10 Name".to_string(),
@@ -90,6 +91,7 @@ fn test_generate_xliff_roundtrip() {
             note: Some("ToolTip for Name".to_string()),
             developer_note: None,
             object_target: None,
+            removed: false,
         },
     ];
 
@@ -136,6 +138,7 @@ fn test_generate_xliff_roundtrip_escaped_chars() {
             note: Some((*source).to_string()),
             developer_note: None,
             object_target: None,
+            removed: false,
         }];
 
         let xml = generate_xliff("MyApp", "en-US", "de-DE", &units);
@@ -178,6 +181,7 @@ fn test_generate_xliff_roundtrip_quoted_id_attribute() {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }];
 
     let xml = generate_xliff("MyApp", "en-US", "de-DE", &units);
@@ -209,6 +213,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "T2".to_string(),
@@ -221,6 +226,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
         TranslationUnit {
             id: "T3".to_string(),
@@ -233,6 +239,7 @@ fn test_find_untranslated() {
             note: None,
             developer_note: None,
             object_target: None,
+            removed: false,
         },
     ];
 
@@ -609,6 +616,7 @@ fn make_test_unit(source: &str) -> TranslationUnit {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }
 }
 
@@ -660,6 +668,7 @@ fn translated_unit(source: &str, target: &str) -> TranslationUnit {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     }
 }
 
@@ -1186,6 +1195,7 @@ fn untranslated_units_come_back_in_id_order() {
         note: None,
         developer_note: None,
         object_target: None,
+        removed: false,
     };
     let units = vec![unit("Table 3 - Property 1"), unit("Table 1 - Property 1")];
     let ids: Vec<&str> = find_untranslated(&units)

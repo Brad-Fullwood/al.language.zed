@@ -959,6 +959,39 @@ fn xlf_refresh_refuses_ambiguous_files_and_writes_nothing() {
     assert_eq!(after, empty);
 }
 
+#[test]
+fn xlf_refresh_keeps_the_header_mode_and_state_through_a_removal() {
+    let project = TranslationProject::new();
+    let path = project.directory.path().join(FRENCH_FILE);
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let without = translation_file(GENERATED_HEADER, "");
+    std::fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    for state in ["translated", "needs-review-l10n", "final"] {
+        let french = translation_file(
+            FRENCH_HEADER,
+            &format!(
+                r#"<trans-unit id="T1"><source>Hello %1</source><target state="{state}">Bonjour</target></trans-unit>"#
+            ),
+        );
+        let (success, output, removed) = project.refresh(&without, &french);
+        assert!(success, "{output}");
+        assert_ne!(removed, french, "the removal is marked");
+        let kept = [FRENCH_HEADER.to_string(), format!("state=\"{state}\"")];
+        assert!(kept.iter().all(|text| removed.contains(text)), "{removed}");
+        let (success, output, restored) = project.refresh(&generated, &removed);
+        assert!(success, "{output}");
+        assert_eq!(restored, french);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+    }
+}
+
 fn help_commands() -> BTreeSet<String> {
     let output = Command::new(al_explorer_binary())
         .arg("--help")

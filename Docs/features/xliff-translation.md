@@ -82,13 +82,15 @@ existing `.g.xlf`/language files stay compatible.
   is opened.
 - **Refresh** (`refresh_language_file`): brings a language file up to date with the generated file by
   editing its text in place. See **Refreshing a language file** below.
-- **Untranslated:** lists units with no target. Units in state `final` are left out.
+- **Untranslated:** lists units with no target. Units marked as removed and units in state `final` are
+  left out.
 - **Suggest** (`suggest_translations`): indexes translated/final units already present in
   the language file, then tries an exact normalized-source match, a fuzzy token-overlap match, and
   finally workspace object/table-field names. Results include an origin (`tm-exact`, `tm-fuzzy`, or
   `name`) and confidence score. This is deterministic translation-memory reuse, not machine
   translation.
-- **State model:** `new` / `translated` / `needs-review-translation` / `final`.
+- **State model:** `new`, `translated`, `needs-review-translation` and `final` have a meaning here. Any
+  other state, such as `needs-review-l10n` or `signed-off`, is read and written as it is.
 
 Defensive bound: `MAX_XLF_FILE_BYTES = 64 MiB`.
 
@@ -104,8 +106,14 @@ endings, a byte order mark and the XML declaration. A file that needs no change 
 | `al-object-target`, and `maxwidth` with its `size-unit` | Written when the generated unit has them |
 | Unit with a changed source | The new source is written, the target is kept with state `needs-review-translation`, and `approved="yes"` becomes `no`. An empty target keeps its state |
 | New unit | Added after the unit it follows in the generated file, with an empty target in state `new` |
-| Unit the generated file no longer has | Kept, with state `final` |
+| Unit the generated file no longer has | Kept, and marked with `<note from="al-explorer xlf refresh">` |
 | Missing `source-language`, `target-language` or `original` | Filled in from the generated file, and the culture from a name such as `App.fr-FR.xlf`. A value the file has is kept, also when the file name says something else |
+
+**Removed units.** The note marks the removal, and `state`, `state-qualifier` and `approved` stay as
+the translator left them. When the unit is generated again the refresh deletes the note, so a unit
+that was `translated` is `translated` again and the file has its old bytes. A note is part of core
+XLIFF 1.2, so other tools show it and keep it. Versions up to 0.5.0 wrote state `final` on removed
+units. The earlier state is not in such a file, so a unit marked that way stays `final`.
 
 **Counts.** The result is read back before it is written. A unit counts as `preserved` when its source
 is unchanged and its target, attributes and notes are equal in the new text. A refresh that would
@@ -129,6 +137,8 @@ only read, and accept more.
 | `segmented-source` | The source changed and the unit has a `<seg-source>` made from the old one |
 | `unsupported-content` | The generated text has an element or attribute from another namespace |
 | `not-preserved` | The check of the new text found a difference |
+
+The new file has the permissions of the old one.
 
 ## Microsoft comparison
 
