@@ -34,7 +34,6 @@ const LIMITED_OBJECTS: &[&str] = &[
     "pageextension",
     "reportextension",
     "permissionset",
-    "permissionsetextension",
     "profile",
     "profileextension",
     "pagecustomization",
