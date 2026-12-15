@@ -640,13 +640,15 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
         .into());
     }
 
-    // The API page has SourceTable Customer, which needs the base app symbols
-    // that the live run downloads first. This offline build checks the rest.
+    // The API pages have SourceTable Customer and Integer, which need the
+    // symbols that the live run downloads first. This offline build checks the
+    // rest.
     let api_page = temp.path().join(SNAPPOINT_FILE);
     if !std::fs::read_to_string(&api_page)?.contains("LIVE_BC_SNAPPOINT") {
         return Err(failure("repository live fixture API page has no snappoint marker").into());
     }
     std::fs::remove_file(&api_page)?;
+    std::fs::remove_file(temp.path().join("src/LiveWorkApi.Page.al"))?;
     let build = al_compile::native_compile(temp.path());
     if !build.success {
         return Err(failure(format!(
@@ -816,12 +818,6 @@ fn api_base(contract: &LiveContract) -> AnyResult<String> {
     ))
 }
 
-struct Activity {
-    requests: u32,
-    failures: u32,
-    last_status: u16,
-}
-
 /// GETs on the Sandbox's API in one company.
 #[derive(Clone)]
 struct ApiClient {
@@ -883,37 +879,15 @@ impl ApiClient {
             self.base, self.company
         )
     }
-}
 
-/// Repeat the GETs for `duration`. Each one is a WebServiceClient session on
-/// the server, which is what the snapshot and profiling steps arm for.
-async fn generate_activity(
-    api: &ApiClient,
-    urls: &[String],
-    duration: Duration,
-) -> AnyResult<Activity> {
-    let mut activity = Activity {
-        requests: 0,
-        failures: 0,
-        last_status: 0,
-    };
-    let deadline = std::time::Instant::now() + duration;
-    loop {
-        for url in urls {
-            let response = api.get(url).send().await?;
-            activity.requests += 1;
-            activity.last_status = response.status().as_u16();
-            if !response.status().is_success() {
-                activity.failures += 1;
-            }
-            // Read the body so the server finishes the request.
-            let _ = response.bytes().await?;
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
+    /// `rows` rows of the fixture's work page. Each row runs a loop of about
+    /// 2 ms, so this sets how long one request takes.
+    fn work_url(&self, rows: u32) -> String {
+        format!(
+            "{}/alzed/contract/v1.0/companies({})/liveWork?$top={rows}",
+            self.base, self.company
+        )
     }
-    Ok(activity)
 }
 
 /// Run an `al-explorer` command that waits for the session, and repeat the GET
@@ -1117,11 +1091,11 @@ fn a_failed_profile_check_keeps_the_capture_outside_the_project() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// The trigger of the fixture's API page that runs a loop for every row.
+/// The trigger of the fixture's work page that runs a loop for every row.
 const SAMPLED_METHOD: &str = "OnAfterGetRecord";
 /// The id of that page. A hotspot names its object by a URL such as
 /// `al-preview://allang/Codeunit/7774/Codeunit_7774.dal`.
-const SAMPLED_OBJECT: &str = "98101";
+const SAMPLED_OBJECT: &str = "98102";
 
 /// Proof that the capture measured the fixture's loop: measured times, the
 /// trigger among the hotspots with time of its own, and totals that fit in the
@@ -1192,7 +1166,7 @@ fn profile_evidence_needs_measured_time_in_the_sampled_method() {
         json!({"procedure": procedure, "object": object, "selfTimeMs": own,
             "totalTimeMs": total, "hitCount": 1})
     };
-    let page = "al-preview://allang/Page/98101/Page_98101.dal";
+    let page = "al-preview://allang/Page/98102/Page_98102.dal";
     let ours = |own, total| spot(SAMPLED_METHOD, page, own, total);
     let analysis = |state: &str, hotspots: Vec<Value>| json!({"state": state, "message": "m", "durationMs": 1000.0, "hotspots": hotspots});
     profile_evidence(&analysis("measured", vec![ours(400.0, 400.0)])).unwrap();
@@ -1218,6 +1192,13 @@ fn profile_evidence_needs_measured_time_in_the_sampled_method() {
     }
 }
 
+/// The rows of the profiled request. They take several seconds. A profile
+/// covers one request, and one shorter than a few sampling intervals of 50 ms
+/// comes back empty.
+const PROFILED_ROWS: u32 = 4000;
+/// The most requests sent until one binds the profile.
+const PROFILE_REQUESTS: u32 = 5;
+
 /// profiling (snapshotdebugger attach with ExecutionContext Profiling, sampling)
 async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
@@ -1241,28 +1222,24 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
             ))
         })?
         .to_string();
-    let seconds = std::env::var("AL_LIVE_BC_PROFILE_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(60);
-    let activity =
-        generate_activity(&api, &[api.fixture_url()], Duration::from_secs(seconds)).await;
-    let status = cli_json(contract, &["profile", "status", "--context", &context]);
-    let stopped = cli_json(contract, &["profile", "stop", "--context", &context]);
-    let activity = activity?;
-    if activity.failures > 0 {
-        return Err(failure(format!(
-            "API activity had {} failed requests, last status {}",
-            activity.failures, activity.last_status
-        ))
-        .into());
+    // The profile covers the request that binds, so a request is repeated only
+    // while the status says that none has.
+    let mut requests = 0;
+    loop {
+        let response = api.get(&api.work_url(PROFILED_ROWS)).send().await?;
+        let status = response.status();
+        response.bytes().await?;
+        requests += 1;
+        if !status.is_success() {
+            return Err(failure(format!("the profiled request answered {status}")).into());
+        }
+        let now = cli_json(contract, &["profile", "status", "--context", &context])?;
+        if now["status"] != "Initialized" || requests == PROFILE_REQUESTS {
+            break;
+        }
     }
-    status?;
-    let stopped = stopped?;
-    let load = format!(
-        "{} API requests over {seconds} s, {} failed",
-        activity.requests, activity.failures
-    );
+    let stopped = cli_json(contract, &["profile", "stop", "--context", &context])?;
+    let load = format!("{requests} request(s) for {PROFILED_ROWS} rows each");
     match stopped["profilePath"].as_str() {
         Some(path) if Path::new(path).is_file() => {
             let evidence = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])

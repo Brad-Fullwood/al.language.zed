@@ -68,7 +68,7 @@ impl ProfileReading {
     pub fn message(&self) -> &'static str {
         match self.timing {
             None => {
-                "The profile is empty: the capture recorded no call nodes, no samples or no time."
+                "The profile is empty: the capture recorded no call nodes, no samples or no time. A request shorter than a few sampling intervals leaves an empty profile."
             }
             Some(TimingSource::TimeDeltas) => {
                 "Times are measured, from the profile's sample time deltas."
