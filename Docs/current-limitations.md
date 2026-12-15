@@ -177,7 +177,8 @@ live in [ROADMAP.md](../ROADMAP.md).
 - `publish` refuses a package the native emitter would build unless the caller passes
   `--allow-unverified-native` (daemon parameter `allowUnverifiedNative`). The first publish step
   names the compiler and the native verification level, and the result carries `compiler` and
-  `verificationLevel`.
+  `verificationLevel`. A debug launch has the same rule with the configuration field
+  `allowUnverifiedNative`, so a launch without the AL toolchain stops until the field is true.
 - Snapshot sessions: commands on one debugging context take turns through a lock
   file `.<context>.lock` in the session store, which stays after the command.
   On Windows the output folder of `snapshot finish` is checked and written by

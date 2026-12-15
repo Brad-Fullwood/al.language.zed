@@ -423,7 +423,12 @@ impl Drop for AdapterProcess {
 
 impl AdapterProcess {
     pub fn spawn(al_lsp: &Path, project: &Path, budget: Duration) -> AnyResult<Self> {
-        let mut child = Command::new(al_lsp)
+        Self::start(Command::new(al_lsp), project, budget)
+    }
+
+    /// Start the adapter from `command`, which names al-lsp and its environment.
+    pub fn start(mut command: Command, project: &Path, budget: Duration) -> AnyResult<Self> {
+        let mut child = command
             .arg("--dap")
             .current_dir(project)
             .stdin(Stdio::piped())

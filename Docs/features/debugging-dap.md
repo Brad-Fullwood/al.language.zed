@@ -82,7 +82,9 @@ either feature until it can provide the full behavior itself.
 
 **Launch** (`native_dap/`):
 1. **Compile** through the shared build service: `alc` when the toolchain is found, else verified native.
-   `al.useOfficialCompiler` in persisted project settings forces either.
+   `al.useOfficialCompiler` in persisted project settings forces either. A native build needs
+   `allowUnverifiedNative: true` in the launch configuration. Without it the launch stops before the
+   compile and names the missing toolchain and the field, as `publish` does.
 2. **Authenticate** (OAuth callback / env token).
 3. **Publish** the `.app` to BC (`POST …/dev/apps`). A missing `.app` fails the launch with a clear
    error rather than silently debugging a stale build.
@@ -218,7 +220,7 @@ proxy via `al.useOfficialDap`. Debug configs are authored with the bundled snipp
 against `debug_adapter_schemas/al.json`, which exposes the native adapter's consumed launch fields
 (authentication, breakOnError/Next/RecordWrite, environmentType/Name, tenant,
 server/serverInstance/port, launchBrowser, startupObjectType/Id, schemaUpdateMode,
-dependencyPublishingOption, and validateServerCertificate) and the snapshot fields (`snapshot`,
+dependencyPublishingOption, allowUnverifiedNative, and validateServerCertificate) and the snapshot fields (`snapshot`,
 `userId`, `snapshotVerbosity`, `snapshotOutputPath`, `snapshotFileName`, `snapshotPort`,
 `allowProduction`, see [snapshot-debugging](./snapshot-debugging.md)). Zed consumes the schema's optional
 `build` field when a user explicitly supplies one. Generated launch scenarios leave it empty:
@@ -279,7 +281,7 @@ runtime must be available and authenticated. Connection details can come from `.
 | Aspect | This project | Microsoft AL debugger |
 | --- | --- | --- |
 | Transport | native Rust DAP over stdio | external C# `EditorServices.Host` |
-| Compile for launch | `alc` when the toolchain is found, else the native compiler | `alc` + C# bridge |
+| Compile for launch | `alc` when the toolchain is found, else the native compiler with `allowUnverifiedNative` | `alc` + C# bridge |
 | BC connection | direct SignalR + REST | EditorServices proxy |
 | Conditional breakpoints | ✅ | ✅ |
 | Pause-while-running | ❌ (BC limitation) | ❌ (BC limitation) |

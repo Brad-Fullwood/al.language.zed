@@ -120,6 +120,53 @@ async fn a_failed_launch_reports_the_adapters_reason() -> AnyResult<()> {
     session.disconnect().await
 }
 
+#[tokio::test]
+async fn a_launch_does_not_publish_a_native_package_by_default() -> AnyResult<()> {
+    let project = tempfile::tempdir()?;
+    std::fs::write(
+        project.path().join("app.json"),
+        json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "Launch",
+            "publisher": "Test",
+            "version": "1.0.0.0",
+            "idRanges": [{ "from": 50100, "to": 50149 }],
+        })
+        .to_string(),
+    )?;
+    let tenant = "11111111-1111-1111-1111-111111111111";
+    let registry = project.path().join("tenants.json");
+    std::fs::write(
+        &registry,
+        json!({ "tenants": { tenant: { "name": "Test", "kind": "demo" } } }).to_string(),
+    )?;
+    let mut command = tokio::process::Command::new(al_lsp_binary());
+    command.env("BC_TENANTS_FILE", &registry);
+    command.env(
+        "AL_DAP_SETTINGS_JSON",
+        json!({ "useOfficialCompiler": false }).to_string(),
+    );
+    let mut session = AdapterProcess::start(command, project.path(), BUDGET)?;
+    let dap = &mut session.client;
+    dap.initialize("dap-sequencing").await?;
+    let error = dap
+        .start(
+            "launch",
+            json!({
+                "request": "launch",
+                "environmentType": "Sandbox",
+                "environmentName": "Dev",
+                "tenant": tenant,
+            }),
+        )
+        .await
+        .expect_err("only the native emitter would check the package")
+        .to_string();
+    assert!(error.contains("allowUnverifiedNative"), "{error}");
+    assert!(!error.contains("Authentication"), "{error}");
+    session.disconnect().await
+}
+
 type Scripted = DapClient<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
 async fn write_frame(stream: &mut DuplexStream, frame: &Value) -> std::io::Result<()> {

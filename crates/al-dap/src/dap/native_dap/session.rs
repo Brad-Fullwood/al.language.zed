@@ -25,7 +25,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> std::result::Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
@@ -153,7 +153,11 @@ where
             // found, else the native emitter, which needs neither `alc` nor a
             // Microsoft toolchain), so launch must never skip compilation merely
             // because those optional components are absent.
-            let compile_outcome = (self.compile)(PathBuf::from(&self.project_root)).await;
+            let compile_outcome = (self.compile)(
+                PathBuf::from(&self.project_root),
+                config.allow_unverified_native,
+            )
+            .await;
             match compile_outcome {
                 Ok(output) => {
                     if !output.is_empty() {
@@ -1054,7 +1058,7 @@ mod tests {
                 None
             },
             package_source: std::sync::Arc::new(|_, _| None),
-            compile: move |_: PathBuf| {
+            compile: move |_: PathBuf, _: bool| {
                 compiled_by_hook.store(true, Ordering::SeqCst);
                 std::future::ready(Ok(String::new()))
             },
@@ -1148,7 +1152,7 @@ mod tests {
                 None
             },
             package_source: std::sync::Arc::new(|_, _| None),
-            compile: move |_: PathBuf| {
+            compile: move |_: PathBuf, _: bool| {
                 compiled_by_hook.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::ready(Ok("shared build completed".to_string()))
             },

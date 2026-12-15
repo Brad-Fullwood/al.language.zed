@@ -24,7 +24,7 @@ pub(super) type TestState = NativeDapState<
     fn(String) -> TokenFut,
     fn(&str, i64) -> Option<ResolvedObject>,
     fn(i32, i32) -> Option<super::ResolvedSource>,
-    fn(PathBuf) -> CompileFut,
+    fn(PathBuf, bool) -> CompileFut,
     fn(&Path) -> std::result::Result<Option<PathBuf>, String>,
 >;
 
@@ -32,7 +32,7 @@ pub(super) fn no_token(_tenant: String) -> TokenFut {
     std::future::ready(Err("no auth in tests".to_string()))
 }
 
-pub(super) fn no_compile(_project_root: PathBuf) -> CompileFut {
+pub(super) fn no_compile(_project_root: PathBuf, _allow_unverified_native: bool) -> CompileFut {
     std::future::ready(Err("no compile in handler tests".to_string()))
 }
 

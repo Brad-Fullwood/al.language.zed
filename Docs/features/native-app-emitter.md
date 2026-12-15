@@ -190,7 +190,8 @@ warnings are returned with the successful result. The daemon reports
 `verificationLevel: native-syntax-project-binding-symbol-graph`. Direct `pack-native` reports the
 lower, always-on `native-syntax-project-binding` gate. Both run the same body checks. `publish`
 refuses a package the native emitter would build unless `--allow-unverified-native` is passed, and
-its first step names the compiler and this level.
+its first step names the compiler and this level. A debug launch needs `allowUnverifiedNative: true`
+in its configuration.
 
 ### Build profiles
 

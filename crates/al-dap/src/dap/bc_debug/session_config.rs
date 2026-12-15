@@ -181,6 +181,9 @@ pub struct BcDebugConfig {
     pub launch_browser: bool,
     pub schema_update_mode: String,
     pub dependency_publishing_option: String,
+    /// `allowUnverifiedNative`: a launch may upload a package that only the
+    /// native emitter has checked.
+    pub allow_unverified_native: bool,
     pub enable_sql_information_debugger: bool,
     pub enable_long_running_sql_statements: bool,
     pub long_running_sql_statements_threshold: u64,
@@ -213,6 +216,7 @@ impl Default for BcDebugConfig {
             launch_browser: true,
             schema_update_mode: "Synchronize".to_string(),
             dependency_publishing_option: "Default".to_string(),
+            allow_unverified_native: false,
             enable_sql_information_debugger: true,
             enable_long_running_sql_statements: true,
             long_running_sql_statements_threshold: 500,
@@ -336,6 +340,11 @@ impl BcDebugConfig {
             &mut cfg.validation_errors,
         ) {
             cfg.dependency_publishing_option = value;
+        }
+        if let Some(value) =
+            optional_bool(args, "allowUnverifiedNative", &mut cfg.validation_errors)
+        {
+            cfg.allow_unverified_native = value;
         }
         if let Some(value) = optional_bool(
             args,
@@ -1156,6 +1165,7 @@ mod tests {
         let native_owned = [
             "acceptInvalidCerts",
             "allowProduction",
+            "allowUnverifiedNative",
             "authentication",
             "breakOnError",
             "breakOnNext",

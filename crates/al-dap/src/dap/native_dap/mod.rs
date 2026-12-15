@@ -296,6 +296,8 @@ pub(crate) struct NativeDapState<F, R, P, C, A> {
 /// `resolve_path` is the reverse: given a BC (ObjectType, ObjectNumber) returns the source file.
 /// `package_source` gives a replay frame the virtual source file of a dependency package object.
 /// Both are provided by the caller (al-lsp binary) since they depend on `crate::symbols`.
+/// `compile` builds the package a launch uploads. Its second argument is the launch field
+/// `allowUnverifiedNative`.
 /// `snapshot_sources_dir` is the cache folder the sources of replayed snapshots are written to.
 /// `snappoint_resolver` turns a `setBreakpoints` line into a snappoint for a snapshot capture.
 #[allow(clippy::too_many_arguments)] // one injected callback or path per host service
@@ -316,7 +318,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> std::result::Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
@@ -707,7 +709,7 @@ mod tests {
             AUTHORIZATIONS.set(AUTHORIZATIONS.get() + 1);
             Ok(())
         });
-        state.compile = |_| {
+        state.compile = |_, _| {
             COMPILES.set(COMPILES.get() + 1);
             std::future::ready(Ok(String::new()))
         };
@@ -717,6 +719,27 @@ mod tests {
         });
         let (_, frames) = run_request_on(&state, command, arguments).await;
         (frames, (AUTHORIZATIONS.get(), COMPILES.get(), TOKENS.get()))
+    }
+
+    #[tokio::test]
+    async fn a_launch_passes_the_native_package_choice_to_the_compiler() {
+        use super::test_support::{run_request_on, test_state};
+        use serde_json::json;
+        let mut state = test_state();
+        state.compile = |_, allow| std::future::ready(Err(format!("allow={allow}")));
+        for (extra, expected) in [
+            (json!({}), "allow=false"),
+            (json!({ "allowUnverifiedNative": false }), "allow=false"),
+            (json!({ "allowUnverifiedNative": true }), "allow=true"),
+            (
+                json!({ "allowUnverifiedNative": "yes" }),
+                "allowUnverifiedNative must be",
+            ),
+        ] {
+            let (_, frames) = run_request_on(&state, "launch", valid_target(extra)).await;
+            let message = frames.last().unwrap()["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     /// The target is valid, so each malformed field below would otherwise reach

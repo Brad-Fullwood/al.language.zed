@@ -64,7 +64,7 @@ fn build_state(
         impl Fn(String) -> TokenFut + Send + Sync + 'static,
         impl Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
         impl Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-        impl Fn(PathBuf) -> super::test_support::CompileFut + Send + Sync + 'static,
+        impl Fn(PathBuf, bool) -> super::test_support::CompileFut + Send + Sync + 'static,
         impl Fn(&Path) -> Result<Option<PathBuf>, String> + Send + Sync + 'static,
     >,
     tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -159,7 +159,7 @@ where
     Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
