@@ -7,6 +7,7 @@ pub mod browser;
 pub mod cache_root;
 pub mod filename;
 pub mod jsonc;
+pub mod log_path;
 #[cfg(unix)]
 pub mod private_dir;
 pub mod procedure;

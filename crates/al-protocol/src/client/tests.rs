@@ -172,18 +172,16 @@ mod cross_platform_tests {
 
     #[test]
     fn timeout_message_names_a_control_that_exists() {
-        use super::is_timeout_message;
-        // The literal in `read_one_response`, checked directly: building a
-        // real stall here would add seconds to the suite for one string.
-        let rendered = format!(
-            "Daemon did not respond within {}s — the operation may still be \
-             running. Raise AL_REQUEST_TIMEOUT_MS or pass --timeout-ms, or \
-             check the daemon log at ~/.local/share/al-lsp/logs/al-lsp.log",
-            30
-        );
+        use super::{is_timeout_message, no_response_message};
+        let rendered = no_response_message(std::time::Duration::from_secs(30));
         assert!(is_timeout_message(&rendered));
         assert!(rendered.contains("AL_REQUEST_TIMEOUT_MS"));
         assert!(!rendered.contains("Retry with a longer timeout"));
+        let log = al_types::log_path::log_path();
+        assert!(
+            rendered.ends_with(log.to_string_lossy().as_ref()),
+            "{rendered}"
+        );
     }
 
     #[test]

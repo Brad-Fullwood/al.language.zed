@@ -211,7 +211,11 @@ fn print_warning_once(warning: &str) {
 
 pub fn connect(project_dir: Option<&str>) -> Result<DaemonClient, String> {
     let root = project_root(project_dir)?;
-    DaemonClient::connect(&root)
+    let connected = match REQUEST_TIMEOUT_OVERRIDE.get() {
+        Some(limit) => DaemonClient::connect_within(&root, Some(*limit)),
+        None => DaemonClient::connect(&root),
+    };
+    connected
         .map(|mut client| {
             client.set_warning_handler(print_warning_once);
             if let Some(timeout) = REQUEST_TIMEOUT_OVERRIDE.get() {

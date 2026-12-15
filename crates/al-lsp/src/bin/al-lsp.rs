@@ -67,10 +67,7 @@ impl tracing_subscriber::fmt::time::FormatTime for TimeAndPid {
 }
 
 fn log_dir() -> PathBuf {
-    let dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("al-lsp")
-        .join("logs");
+    let dir = al_types::log_path::log_dir();
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!(
             "al-lsp: failed to create log directory {}: {e}",
@@ -264,7 +261,7 @@ async fn run() {
 
     let log_dir = log_dir();
 
-    let log_path = log_dir.join("al-lsp.log");
+    let log_path = al_types::log_path::log_path();
 
     // Bounded growth: al-lsp is a long-lived daemon, so an unrotated log would
     // grow without limit. The writer checks the size when the file opens and
