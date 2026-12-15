@@ -193,10 +193,15 @@ shapes with a warning. Not yet checked against a live service.
   snapshots. A sampling profile (`--kind sampling`, the default, interval 50, 100 or 150 ms) needs
   snapshot API version 3.0 and `stop` saves `<context>.alcpuprofile` from the zip. An instrumentation
   profile (`--kind instrumentation`) returns a snapshot zip that is saved but not converted to an
-  `.alcpuprofile`. `analyze` reads the file (Chrome DevTools format) as the AL extension does. A Sampling
+  `.alcpuprofile`, because the conversion needs the AL compilation. `snapshot show <zip>` reads it.
+  `stop` reports a `state` for what was captured (`measured`, `estimated`, `empty`, `invalid` or
+  `notConverted`) and keeps every file it received. `analyze` gives the same `state`, a `timingSource`
+  (`timeDeltas`, `sampleExecutionTimes` or `hitCount`) and a `message`, and exits with code 1 for
+  `empty` and `invalid`. The server's answer when no session ran, `{"kind":1}`, is `empty`. JSON that
+  is no CPU profile is `invalid`. `analyze` reads the file (Chrome DevTools format) as the AL extension does. A Sampling
   profile (`kind` 1) gives node `samples[t]` the self time `timeDeltas[t]`, and a total of self plus its
   children. Other profiles take the time of a node from `sampleExecutionTimes` (inclusive, self is
-  inclusive minus children), with hit counts as a fallback when timing data is absent. Times are
+  inclusive minus children), with 1 ms per hit as a fallback when timing data is absent, which gives the state `estimated`. Times are
   microseconds, confirmed by a Sampling capture on the CDX Sandbox (9010 bytes, 17 nodes, 4 samples).
   See also
   [analysis-and-insight](./analysis-and-insight.md) for mapping hotspots to source.

@@ -109,6 +109,10 @@ pub(super) fn of_result(method: &str, result: &Value) -> Operation {
             Outcome::Failed,
             "The server reports that the capture failed",
         ),
+        "profiling" if text(result, "state") == Some("invalid") => Operation::new(
+            Outcome::Failed,
+            text(result, "message").unwrap_or("The profile cannot be read"),
+        ),
         "snapshot" | "profiling" if result["empty"] == true => Operation::new(
             Outcome::Empty,
             text(result, "message").unwrap_or("The server returned nothing"),
@@ -472,6 +476,16 @@ mod tests {
                 "profiling",
                 json!({"cmd": "stop", "empty": false}),
                 "succeeded",
+            ),
+            (
+                "profiling",
+                json!({"cmd": "analyze", "state": "invalid", "empty": false}),
+                "failed",
+            ),
+            (
+                "profiling",
+                json!({"cmd": "analyze", "state": "empty", "empty": true}),
+                "empty",
             ),
             ("xlf.generate", json!({"path": null, "units": 0}), "empty"),
             ("rename", Value::Null, "empty"),

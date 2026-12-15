@@ -1004,12 +1004,30 @@ pub(in crate::server::daemon) async fn profile_status(
     }))
 }
 
+/// The state of a saved `.alcpuprofile`, with a sentence for the user.
+async fn saved_profile_state(path: &Path) -> (Value, String) {
+    match al_bc::profiling::analyze_profile_file(path, 0).await {
+        Ok(result) => (
+            json!(result.reading.state),
+            result.reading.message().to_string(),
+        ),
+        Err(error) => (
+            json!("invalid"),
+            format!("The saved profile cannot be read: {error}"),
+        ),
+    }
+}
+
 /// Profiling stop: the snapshot finish call. A sampling profile comes back as
 /// a zip holding `<debuggingcontext>.alcpuprofile`, which is saved beside the
 /// zip and returned as `profilePath` for `analyze`. An instrumentation profile
 /// is a snapshot zip. Microsoft's host turns it into a `.alcpuprofile` with
 /// `al/generatecpuprofile` (CpuProfileGenerator.cs), which needs the AL
-/// compilation and is not implemented here, so `profilePath` is null for it.
+/// compilation and is not implemented here, so `profilePath` is null for it and
+/// the message names `snapshot show`, which reads the zip.
+///
+/// `state` says what was captured: `measured`, `estimated`, `empty`, `invalid`
+/// or `notConverted` (instrumentation). Every file received is kept.
 pub(in crate::server::daemon) async fn profile_stop(
     workspace: &Workspace,
     params: &Value,
@@ -1026,6 +1044,7 @@ pub(in crate::server::daemon) async fn profile_stop(
             "zipPath": null,
             "bytes": 0,
             "profilePath": null,
+            "state": "empty",
             "empty": true,
             "message": "The server returned no profile: no matching session ran while the profile was attached.",
             "warnings": warnings,
@@ -1035,12 +1054,19 @@ pub(in crate::server::daemon) async fn profile_stop(
             bytes,
             cpu_profile,
         } => {
-            let message = match (&cpu_profile, instrumentation) {
-                (Some(_), _) => None,
-                (None, true) => Some(
-                    "An instrumentation profile is a snapshot zip. Converting it to a .alcpuprofile is not implemented, use --kind sampling for a file `profile analyze` reads.",
+            let (state, message) = match (&cpu_profile, instrumentation) {
+                (Some(path), _) => saved_profile_state(path).await,
+                (None, true) => (
+                    json!("notConverted"),
+                    format!(
+                        "An instrumentation profile is a snapshot zip, so there is no CPU profile: converting it to a .alcpuprofile needs the AL compilation and is not implemented. Read the calls with `al-explorer snapshot show {}`, or use --kind sampling for a file `profile analyze` reads.",
+                        zip.display()
+                    ),
                 ),
-                (None, false) => Some("The zip holds no .alcpuprofile."),
+                (None, false) => (
+                    json!("invalid"),
+                    "The zip holds no .alcpuprofile.".to_string(),
+                ),
             };
             json!({
                 "cmd": "stop",
@@ -1049,7 +1075,8 @@ pub(in crate::server::daemon) async fn profile_stop(
                 "zipPath": zip.display().to_string(),
                 "bytes": bytes,
                 "profilePath": cpu_profile.map(|p| p.display().to_string()),
-                "empty": false,
+                "empty": state == "empty",
+                "state": state,
                 "message": message,
                 "warnings": warnings,
             })

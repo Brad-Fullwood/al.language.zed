@@ -1032,6 +1032,148 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
     }
 }
 
+/// Copy the zip and profile of a failed check out of the project, which the
+/// script deletes when it ends, and say where they are.
+fn keep_capture(stopped: &Value) -> String {
+    let files: Vec<&Path> = ["zipPath", "profilePath"]
+        .iter()
+        .filter_map(|field| stopped[field].as_str().map(Path::new))
+        .collect();
+    if files.is_empty() {
+        return "The server sent no file".to_string();
+    }
+    let copied = tempfile::Builder::new()
+        .prefix("al-live-bc-profile-")
+        .tempdir()
+        .map(|directory| directory.keep())
+        .and_then(|directory| {
+            for file in files {
+                std::fs::copy(file, directory.join(file.file_name().unwrap_or_default()))?;
+            }
+            Ok(directory)
+        });
+    match copied {
+        Ok(directory) => format!("The capture is kept in {}", directory.display()),
+        Err(error) => format!("The capture could not be copied: {error}"),
+    }
+}
+
+#[test]
+fn a_failed_profile_check_keeps_the_capture_outside_the_project() {
+    let project = tempfile::tempdir().unwrap();
+    let profile = project.path().join("c.alcpuprofile");
+    std::fs::write(&profile, "{}").unwrap();
+    let said = keep_capture(&json!({"zipPath": null, "profilePath": profile}));
+    drop(project);
+    let directory = PathBuf::from(said.strip_prefix("The capture is kept in ").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(directory.join("c.alcpuprofile")).unwrap(),
+        "{}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The trigger of the fixture's API page that runs a loop for every row.
+const SAMPLED_METHOD: &str = "OnAfterGetRecord";
+/// The id of that page. A hotspot names its object by a URL such as
+/// `al-preview://allang/Codeunit/7774/Codeunit_7774.dal`.
+const SAMPLED_OBJECT: &str = "98101";
+
+/// Proof that the capture measured the fixture's loop: measured times, the
+/// trigger among the hotspots with time of its own, and totals that fit in the
+/// recording.
+fn profile_evidence(analysis: &Value) -> Result<String, String> {
+    if analysis["state"] != "measured" {
+        return Err(format!(
+            "the profile is {}, not measured: {}",
+            analysis["state"], analysis["message"]
+        ));
+    }
+    let duration = analysis["durationMs"].as_f64().unwrap_or(0.0);
+    if duration <= 0.0 {
+        return Err(format!("the profile lasts {duration} ms"));
+    }
+    // The sample intervals add up to the recording only approximately.
+    let limit = duration * 1.05;
+    let spots = analysis["hotspots"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let time = |spot: &Value, field: &str| spot[field].as_f64().unwrap_or(f64::NAN);
+    for spot in spots {
+        let (own, total) = (time(spot, "selfTimeMs"), time(spot, "totalTimeMs"));
+        // The last term covers rounding in the sums.
+        if !(own >= 0.0 && total <= limit && own <= total + 0.001) {
+            return Err(format!(
+                "{spot} does not fit in a recording of {duration} ms"
+            ));
+        }
+    }
+    let self_sum: f64 = spots.iter().map(|spot| time(spot, "selfTimeMs")).sum();
+    if self_sum > limit {
+        return Err(format!(
+            "the self times add up to {self_sum} ms in a recording of {duration} ms"
+        ));
+    }
+    let method = spots
+        .iter()
+        .filter(|spot| {
+            spot["procedure"]
+                .as_str()
+                .is_some_and(|name| name.contains(SAMPLED_METHOD))
+                && spot["object"]
+                    .as_str()
+                    .is_some_and(|object| object.contains(SAMPLED_OBJECT))
+        })
+        .map(|spot| time(spot, "selfTimeMs"))
+        .sum::<f64>();
+    if method <= 0.0 {
+        let names: Vec<String> = spots
+            .iter()
+            .take(10)
+            .map(|spot| format!("{} in {}", spot["procedure"], spot["object"]))
+            .collect();
+        return Err(format!(
+            "no time was measured in {SAMPLED_METHOD} of object {SAMPLED_OBJECT}. Hotspots: {}",
+            names.join(", ")
+        ));
+    }
+    Ok(format!(
+        "{SAMPLED_METHOD} of object {SAMPLED_OBJECT} took {method:.1} ms of a {duration:.1} ms recording"
+    ))
+}
+
+#[test]
+fn profile_evidence_needs_measured_time_in_the_sampled_method() {
+    let spot = |procedure: &str, object: &str, own: f64, total: f64| {
+        json!({"procedure": procedure, "object": object, "selfTimeMs": own,
+            "totalTimeMs": total, "hitCount": 1})
+    };
+    let page = "al-preview://allang/Page/98101/Page_98101.dal";
+    let ours = |own, total| spot(SAMPLED_METHOD, page, own, total);
+    let analysis = |state: &str, hotspots: Vec<Value>| json!({"state": state, "message": "m", "durationMs": 1000.0, "hotspots": hotspots});
+    profile_evidence(&analysis("measured", vec![ours(400.0, 400.0)])).unwrap();
+    for (rejected, reason) in [
+        (analysis("estimated", vec![ours(400.0, 400.0)]), "estimated"),
+        (analysis("empty", vec![]), "empty"),
+        (
+            analysis("measured", vec![spot("IdleTime", "", 900.0, 900.0)]),
+            "no time was measured",
+        ),
+        (
+            analysis("measured", vec![ours(0.0, 10.0)]),
+            "no time was measured",
+        ),
+        (analysis("measured", vec![ours(2000.0, 2000.0)]), "fit"),
+        (
+            analysis("measured", vec![ours(600.0, 600.0), ours(600.0, 600.0)]),
+            "add up",
+        ),
+    ] {
+        let error = profile_evidence(&rejected).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 /// profiling (snapshotdebugger attach with ExecutionContext Profiling, sampling)
 async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
@@ -1079,29 +1221,18 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
     );
     match stopped["profilePath"].as_str() {
         Some(path) if Path::new(path).is_file() => {
-            let analysis = cli_json(contract, &["profile", "analyze", path])?;
-            let nodes = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .map_or(0, |profile| {
-                    profile["nodes"].as_array().map_or(0, Vec::len)
-                        + profile["samples"].as_array().map_or(0, Vec::len)
-                });
-            if nodes == 0 {
-                let head = std::fs::read_to_string(path).unwrap_or_default();
-                return Err(failure(format!(
-                    "profile file holds no nodes or samples after {load}. File: {}. Analyze: {analysis}",
-                    first_line(&head.chars().take(300).collect::<String>())
-                ))
-                .into());
-            }
-            pass(format!(
-                "profile with {nodes} nodes and samples after {load}"
-            ))
+            let evidence = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])
+                .map_err(|error| error.to_string())
+                .and_then(|analysis| profile_evidence(&analysis))
+                .map_err(|reason| {
+                    failure(format!("{reason} after {load}. {}", keep_capture(&stopped)))
+                })?;
+            pass(format!("{evidence}, after {load}"))
         }
         _ => Err(failure(format!(
-            "no profile came back after {load}: {}",
-            first_line(&stopped.to_string())
+            "no profile came back after {load}: {}. {}",
+            first_line(&stopped.to_string()),
+            keep_capture(&stopped)
         ))
         .into()),
     }

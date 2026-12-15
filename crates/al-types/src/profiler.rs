@@ -27,6 +27,8 @@ pub struct ProfilerHint {
     /// hit count and a procedure called a million times that never lands on a
     /// sample has none.
     pub hit_count: u64,
+    /// The times are 1 ms per hit, because the profile holds no measured time.
+    pub estimated: bool,
     /// Source file path, if mapped. May be workspace-relative or absolute.
     pub file: Option<String>,
     /// 1-based line number of the procedure declaration.

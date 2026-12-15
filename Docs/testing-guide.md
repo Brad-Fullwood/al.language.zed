@@ -274,8 +274,11 @@ to stop in, capture and sample.
    read the API to trigger it, finish, and run `snapshot show` on the zip.
 5. **profiling** (`snapshotdebugger/attach`, execution context Profiling):
    `profile start`, read the API for `AL_LIVE_BC_PROFILE_SECONDS` seconds
-   (default 60), `profile stop`, `profile analyze`. The profile must hold nodes
-   or samples.
+   (default 60), `profile stop`, `profile analyze`. The profile must hold
+   measured time for `OnAfterGetRecord` of the fixture page 98101, and its
+   totals must fit in the recording. When the check fails, the zip
+   and the profile are copied to a directory under the system temporary
+   directory, which the failure names.
 6. **symbol download** (`GET dev/packages`): `download-symbols --source server`
    downloads packages and leaves `.app` files in `.alpackages`.
 

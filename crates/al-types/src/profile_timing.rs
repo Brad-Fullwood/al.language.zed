@@ -24,7 +24,133 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Where the times of a profile come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimingSource {
+    /// `timeDeltas` of a Sampling profile.
+    TimeDeltas,
+    /// `sampleExecutionTimes` of any other profile.
+    SampleExecutionTimes,
+    /// 1 ms per hit, because the profile holds no times.
+    HitCount,
+}
+
+/// What a readable profile holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProfileState {
+    Measured,
+    Estimated,
+    /// A capture with no nodes, no samples or no time.
+    Empty,
+}
+
+/// The state of a readable profile and the source of its times, `None` for an
+/// empty one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileReading {
+    pub state: ProfileState,
+    #[serde(rename = "timingSource")]
+    pub timing: Option<TimingSource>,
+}
+
+impl ProfileReading {
+    const EMPTY: Self = Self {
+        state: ProfileState::Empty,
+        timing: None,
+    };
+
+    /// One sentence for the user.
+    pub fn message(&self) -> &'static str {
+        match self.timing {
+            None => {
+                "The profile is empty: the capture recorded no call nodes, no samples or no time."
+            }
+            Some(TimingSource::TimeDeltas) => {
+                "Times are measured, from the profile's sample time deltas."
+            }
+            Some(TimingSource::SampleExecutionTimes) => {
+                "Times are measured, from the profile's sample execution times."
+            }
+            Some(TimingSource::HitCount) => {
+                "Times are estimates, 1 ms per hit: the profile holds hit counts and no measured time."
+            }
+        }
+    }
+}
+
+const ARRAY_FIELDS: [&str; 4] = ["nodes", "samples", "timeDeltas", "sampleExecutionTimes"];
+const NUMBER_FIELDS: [&str; 3] = ["kind", "startTime", "endTime"];
+
+/// Tell a profile from other JSON and say what its times rest on. The error is
+/// the reason `profile` is not a CPU profile.
+///
+/// A field that is absent or null counts as missing, not as wrong: the server
+/// answers `{"kind":1}` when no session ran during a Sampling capture.
+pub fn read_profile(profile: &Value) -> Result<ProfileReading, String> {
+    let object = profile
+        .as_object()
+        .ok_or("the profile is not a JSON object")?;
+    let field = |name: &str| object.get(name).filter(|value| !value.is_null());
+    if ARRAY_FIELDS
+        .iter()
+        .chain(&NUMBER_FIELDS)
+        .all(|name| field(name).is_none())
+    {
+        return Err("it has none of the fields of a CPU profile".into());
+    }
+    for name in ARRAY_FIELDS {
+        if field(name).is_some_and(|value| !value.is_array()) {
+            return Err(format!("'{name}' is not an array"));
+        }
+    }
+    for name in NUMBER_FIELDS {
+        if field(name).is_some_and(|value| !value.is_number()) {
+            return Err(format!("'{name}' is not a number"));
+        }
+    }
+
+    let array = |name: &str| field(name).and_then(Value::as_array);
+    let nodes = array("nodes").map_or(&[][..], Vec::as_slice);
+    if nodes.is_empty() {
+        return Ok(ProfileReading::EMPTY);
+    }
+    if !nodes.iter().any(|node| {
+        node.get("id").is_some_and(Value::is_u64)
+            && node.get("callFrame").is_some_and(Value::is_object)
+    }) {
+        return Err("no entry of 'nodes' has an 'id' and a 'callFrame'".into());
+    }
+    if array("samples").is_some_and(Vec::is_empty) {
+        return Ok(ProfileReading::EMPTY);
+    }
+
+    let (timing, by_node) = if let Some(times) = sampled_self_by_node(profile, nodes) {
+        (TimingSource::TimeDeltas, times)
+    } else if let Some(times) = inclusive_by_node(profile) {
+        (TimingSource::SampleExecutionTimes, times)
+    } else {
+        (TimingSource::HitCount, hits_by_node(nodes))
+    };
+    if !nodes
+        .iter()
+        .filter_map(|node| node.get("id").and_then(Value::as_u64))
+        .any(|id| by_node.get(&id).is_some_and(|time| *time > 0.0))
+    {
+        return Ok(ProfileReading::EMPTY);
+    }
+    Ok(ProfileReading {
+        state: match timing {
+            TimingSource::HitCount => ProfileState::Estimated,
+            _ => ProfileState::Measured,
+        },
+        timing: Some(timing),
+    })
+}
 
 /// Times of one profile node in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,14 +203,7 @@ pub fn node_times(profile: &Value, nodes: &[Value]) -> HashMap<u64, NodeTime> {
             })
             .collect(),
         None => {
-            let self_ms: HashMap<u64, f64> = nodes
-                .iter()
-                .filter_map(|node| {
-                    let id = node.get("id").and_then(Value::as_u64)?;
-                    let hits = node.get("hitCount").and_then(Value::as_u64).unwrap_or(0);
-                    Some((id, hits as f64))
-                })
-                .collect();
+            let self_ms = hits_by_node(nodes);
             let totals = roll_up_totals(&children, nodes, &self_ms);
             self_ms
                 .iter()
@@ -101,6 +220,18 @@ pub fn node_times(profile: &Value, nodes: &[Value]) -> HashMap<u64, NodeTime> {
                 .collect()
         }
     }
+}
+
+/// Hit count per node id, read as 1 ms per hit.
+fn hits_by_node(nodes: &[Value]) -> HashMap<u64, f64> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let id = node.get("id").and_then(Value::as_u64)?;
+            let hits = node.get("hitCount").and_then(Value::as_u64).unwrap_or(0);
+            Some((id, hits as f64))
+        })
+        .collect()
 }
 
 /// Self time per node id in ms for a Sampling profile: `timeDeltas[t]` is
@@ -248,6 +379,61 @@ mod tests {
         assert!(close(times[&2].total_ms, 5.362));
         let sum: f64 = times.values().map(|t| t.self_ms).sum();
         assert!(close(sum, 91_761.087), "{sum}");
+    }
+
+    #[test]
+    fn a_reading_names_the_source_of_the_times() {
+        let cdx = include_str!("testdata/cdx-sampling.alcpuprofile");
+        let execution_times = r#"{"nodes":[{"id":1,"callFrame":{"functionName":"A"}}],
+            "samples":[1],"sampleExecutionTimes":[4000]}"#;
+        let hits = r#"{"nodes":[{"id":1,"callFrame":{"functionName":"A"},"hitCount":5}]}"#;
+        for (text, state, timing) in [
+            (cdx, ProfileState::Measured, TimingSource::TimeDeltas),
+            (
+                execution_times,
+                ProfileState::Measured,
+                TimingSource::SampleExecutionTimes,
+            ),
+            (hits, ProfileState::Estimated, TimingSource::HitCount),
+        ] {
+            let reading = read_profile(&serde_json::from_str(text).unwrap()).unwrap();
+            assert_eq!((reading.state, reading.timing), (state, Some(timing)));
+        }
+    }
+
+    #[test]
+    fn a_capture_without_nodes_samples_or_time_is_empty() {
+        let frame = r#"{"id":1,"callFrame":{"functionName":"A"},"hitCount":0}"#;
+        for text in [
+            r#"{"kind":1}"#.to_string(),
+            r#"{"kind":1,"nodes":null,"samples":null}"#.to_string(),
+            r#"{"nodes":[],"samples":[1],"timeDeltas":[5]}"#.to_string(),
+            format!(r#"{{"kind":1,"nodes":[{frame}],"samples":[],"timeDeltas":[]}}"#),
+            format!(r#"{{"kind":1,"nodes":[{frame}],"samples":[1],"timeDeltas":[0]}}"#),
+            format!(r#"{{"kind":1,"nodes":[{frame}],"samples":[9],"timeDeltas":[5]}}"#),
+            format!(r#"{{"nodes":[{frame}]}}"#),
+        ] {
+            let reading = read_profile(&serde_json::from_str(&text).unwrap());
+            assert_eq!(reading, Ok(ProfileReading::EMPTY), "{text}");
+        }
+    }
+
+    #[test]
+    fn other_json_is_not_a_profile() {
+        for text in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"any":"value"}"#,
+            r#"{"nodes":42}"#,
+            r#"{"kind":"Sampling"}"#,
+            r#"{"nodes":[1,2]}"#,
+            r#"{"nodes":[{"id":1}]}"#,
+            r#"{"nodes":[],"samples":{}}"#,
+        ] {
+            let reading = read_profile(&serde_json::from_str(text).unwrap());
+            assert!(reading.is_err(), "{text}: {reading:?}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 
+use al_types::profile_timing::{ProfileReading, ProfileState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,6 +32,9 @@ pub struct Hotspot {
 #[serde(rename_all = "camelCase")]
 pub struct ProfilingResult {
     pub session_id: Option<String>,
+    /// Whether the times are measured, estimated or absent, and their source.
+    #[serde(flatten)]
+    pub reading: ProfileReading,
     /// Total recording duration in milliseconds.
     pub duration_ms: f64,
     /// Top hotspots, sorted by self_time_ms descending.
@@ -57,12 +61,17 @@ pub enum ProfilingError {
 /// Times come from `sampleExecutionTimes` (inclusive per node), with self time
 /// as inclusive minus children. See `al_types::profile_timing`. Profiles without
 /// those arrays fall back to 1 ms per hit. `hit_count` is always retained.
+/// `reading` says which of these applies. An empty capture gives no hotspots,
+/// and JSON that is no CPU profile is a `ParseError`.
 pub fn analyze_profile(
     profile_data: &[u8],
     top_n: usize,
 ) -> Result<ProfilingResult, ProfilingError> {
     let json: serde_json::Value = serde_json::from_slice(profile_data)
         .map_err(|e| ProfilingError::ParseError(format!("JSON parse error: {e}")))?;
+
+    let reading =
+        al_types::profile_timing::read_profile(&json).map_err(ProfilingError::ParseError)?;
 
     let start_time = json
         .get("startTime")
@@ -77,15 +86,14 @@ pub fn analyze_profile(
         0.0
     };
 
-    let nodes = json
-        .get("nodes")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let nodes = match json.get("nodes").and_then(|v| v.as_array()) {
+        Some(nodes) if reading.state != ProfileState::Empty => nodes.as_slice(),
+        _ => &[],
+    };
 
     // Inclusive time per node from sampleExecutionTimes, self = inclusive minus
     // children (see al_types::profile_timing).
-    let times = al_types::profile_timing::node_times(&json, &nodes);
+    let times = al_types::profile_timing::node_times(&json, nodes);
 
     let mut hotspots: Vec<Hotspot> = nodes
         .iter()
@@ -139,6 +147,7 @@ pub fn analyze_profile(
 
     Ok(ProfilingResult {
         session_id: None,
+        reading,
         duration_ms,
         hotspots,
         profile_path: None,
@@ -167,6 +176,7 @@ pub async fn analyze_profile_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use al_types::profile_timing::TimingSource;
 
     #[test]
     fn analyze_minimal_profile() {
@@ -305,13 +315,19 @@ mod tests {
         let result = analyze_profile(&bytes, 10).unwrap();
 
         assert_eq!(result.hotspots.len(), 0);
+        assert_eq!(result.reading.state, ProfileState::Empty);
         assert_eq!(result.duration_ms, 0.0);
     }
 
     #[test]
     fn analyze_profile_invalid_json() {
-        let result = analyze_profile(b"not json", 10);
-        assert!(matches!(result, Err(ProfilingError::ParseError(_))));
+        for text in ["not json", "null", r#"{"any":"value"}"#, r#"{"nodes":42}"#] {
+            let result = analyze_profile(text.as_bytes(), 10);
+            assert!(
+                matches!(result, Err(ProfilingError::ParseError(_))),
+                "{text}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -424,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn analyze_profile_missing_nodes_key_yields_no_hotspots() {
+    fn analyze_profile_missing_nodes_key_is_empty() {
         let profile = serde_json::json!({
             "startTime": 1000,
             "endTime": 3000,
@@ -432,6 +448,7 @@ mod tests {
         let bytes = serde_json::to_vec(&profile).unwrap();
         let result = analyze_profile(&bytes, 10).unwrap();
         assert_eq!(result.hotspots.len(), 0);
+        assert_eq!(result.reading.state, ProfileState::Empty);
         // (3000 - 1000) / 1000 == 2.0 ms
         assert!((result.duration_ms - 2.0).abs() < 1e-9);
     }
@@ -479,6 +496,7 @@ mod tests {
         std::fs::write(&path, br#"{"kind":1}"#).unwrap();
         let result = analyze_profile_file(&path, 10).await.unwrap();
         assert!(result.hotspots.is_empty());
+        assert_eq!(result.reading.state, ProfileState::Empty);
         assert_eq!(result.duration_ms, 0.0);
         let _ = std::fs::remove_file(&path);
     }
@@ -557,6 +575,10 @@ mod tests {
     fn profiling_result_roundtrip() {
         let result = ProfilingResult {
             session_id: Some("session-1".to_string()),
+            reading: ProfileReading {
+                state: ProfileState::Measured,
+                timing: Some(TimingSource::TimeDeltas),
+            },
             duration_ms: 1234.5,
             hotspots: vec![Hotspot {
                 procedure: "Test.Proc".to_string(),
@@ -569,7 +591,9 @@ mod tests {
         };
 
         let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains(r#""state":"measured","timingSource":"timeDeltas""#));
         let parsed: ProfilingResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.reading, result.reading);
         assert_eq!(parsed.session_id.as_deref(), Some("session-1"));
         assert_eq!(parsed.hotspots.len(), 1);
         assert_eq!(parsed.hotspots[0].procedure, "Test.Proc");

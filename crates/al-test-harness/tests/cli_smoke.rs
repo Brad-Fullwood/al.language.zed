@@ -1055,6 +1055,65 @@ fn a_daemon_native_build_packs_the_current_resources() {
     assert_eq!(packed, ["first", "second"]);
 }
 
+/// `profile analyze` tells an unreadable file, a capture with nothing in it,
+/// hit counts and measured time apart, in the exit code and in the JSON.
+#[test]
+fn profile_analyze_reports_what_the_profile_holds() {
+    let project = isolated_test_project();
+    let measured = include_str!("../../al-types/src/testdata/cdx-sampling.alcpuprofile");
+    let hits_only = r#"{"nodes":[{"id":1,"callFrame":{"functionName":"Probe"},"hitCount":500}]}"#;
+    // Name, content, exit code, state, timing source, number of hotspots.
+    let cases = [
+        ("broken", "{", 1, "invalid", None, 0),
+        ("null", "null", 1, "invalid", None, 0),
+        ("other", r#"{"any":"value"}"#, 1, "invalid", None, 0),
+        ("nodes", r#"{"nodes":42}"#, 1, "invalid", None, 0),
+        ("no-session", r#"{"kind":1}"#, 1, "empty", None, 0),
+        ("hits", hits_only, 0, "estimated", Some("hitCount"), 1),
+        ("cdx", measured, 0, "measured", Some("timeDeltas"), 17),
+    ];
+    let runs: Vec<_> = cases
+        .iter()
+        .map(|(name, content, ..)| {
+            let file = format!("{name}.alcpuprofile");
+            let path = project.path().join(&file);
+            std::fs::write(&path, content).unwrap();
+            let json = run_al_in(project.path(), &["--json", "profile", "analyze", &file]);
+            let text = run_al_in(project.path(), &["profile", "analyze", &file]);
+            (json, text, std::fs::read_to_string(&path).unwrap())
+        })
+        .collect();
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    for ((name, content, code, state, source, hotspots), (json, text, kept)) in
+        cases.into_iter().zip(runs)
+    {
+        let stdout = String::from_utf8_lossy(&json.stdout);
+        assert_eq!(json.status.code(), Some(code), "{name}: {stdout}");
+        let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(result["state"], state, "{name}: {result}");
+        assert_eq!(result["timingSource"].as_str(), source, "{name}: {result}");
+        assert_eq!(
+            result["hotspots"].as_array().unwrap().len(),
+            hotspots,
+            "{name}: {result}"
+        );
+        assert_eq!(kept, content, "{name} is kept as it was");
+
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&text.stdout),
+            String::from_utf8_lossy(&text.stderr)
+        );
+        assert_eq!(text.status.code(), Some(code), "{name}: {shown}");
+        let message = result["message"].as_str().unwrap();
+        assert!(
+            !message.is_empty() && shown.contains(message),
+            "{name}: {shown}"
+        );
+    }
+}
+
 /// A project with the symbol `FEATURE`, one file that sorts, one that sorts
 /// only with that symbol and one that cannot be sorted.
 fn unsorted_project() -> tempfile::TempDir {

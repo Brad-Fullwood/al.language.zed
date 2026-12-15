@@ -738,15 +738,20 @@ async fn a_default_snapshots_dir_that_links_out_of_the_project_is_refused() {
 
 use crate::server::daemon::build_dispatch::dispatch_profiling;
 
+const MEASURED_PROFILE: &[u8] =
+    include_bytes!("../../../../al-types/src/testdata/cdx-sampling.alcpuprofile");
+
 fn profile_zip(ctx: &str, entry: Option<&str>) -> Vec<u8> {
+    profile_zip_with(ctx, entry, MEASURED_PROFILE)
+}
+
+fn profile_zip_with(ctx: &str, entry: Option<&str>, body: &[u8]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let name = entry.map_or_else(|| "other.txt".to_string(), |e| format!("{ctx}{e}"));
     writer
         .start_file(name, zip::write::SimpleFileOptions::default())
         .unwrap();
-    writer
-        .write_all(br#"{"nodes":[],"samples":[],"timeDeltas":[],"sampleExecutionTimes":[]}"#)
-        .unwrap();
+    writer.write_all(body).unwrap();
     writer.finish().unwrap().into_inner()
 }
 
@@ -894,6 +899,7 @@ async fn profile_status_and_stop_extract_the_alcpuprofile_from_the_zip() {
     .await;
     let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
     assert_eq!(stop["empty"], false);
+    assert_eq!(stop["state"], "measured");
     let profile = PathBuf::from(stop["profilePath"].as_str().unwrap());
     assert_eq!(
         profile,
@@ -979,10 +985,51 @@ async fn profile_stop_for_instrumentation_says_conversion_is_not_implemented() {
     .await;
     let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
     assert!(stop["profilePath"].is_null());
-    assert!(stop["message"]
-        .as_str()
-        .unwrap()
-        .contains("not implemented"));
+    assert_eq!(stop["state"], "notConverted");
+    let message = stop["message"].as_str().unwrap();
+    assert!(message.contains("not implemented"), "{message}");
+    // The reader the message names opens the zip.
+    let zip = stop["zipPath"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("snapshot show {zip}")),
+        "{message}"
+    );
+    let shown = ok(&env, json!({ "cmd": "show", "path": zip })).await;
+    assert!(!shown["text"].as_str().unwrap().is_empty(), "{shown}");
+}
+
+/// The files stay on disk, so an empty or broken capture can be looked at.
+#[tokio::test]
+async fn profile_stop_says_when_the_saved_profile_holds_nothing_usable() {
+    for (body, state) in [
+        (&br#"{"kind":1}"#[..], "empty"),
+        (&br#"{"nodes":42}"#[..], "invalid"),
+        (&br#"{"nodes":["#[..], "invalid"),
+    ] {
+        let env = env().await;
+        mock_metadata(&env, "3.0").await;
+        mock_attach(&env, "UserSession").await;
+        let started = profiling_ok(&env, profile_start_params(json!({}))).await;
+        let context = started["debuggingContext"].as_str().unwrap();
+        mock_op(
+            &env,
+            "finish",
+            ResponseTemplate::new(200).set_body_bytes(profile_zip_with(
+                context,
+                Some(".alcpuprofile"),
+                body,
+            )),
+        )
+        .await;
+        let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
+        assert_eq!(stop["state"], state, "{stop}");
+        assert_eq!(stop["empty"], state == "empty", "{stop}");
+        assert_eq!(
+            std::fs::read(stop["profilePath"].as_str().unwrap()).unwrap(),
+            body
+        );
+        assert!(PathBuf::from(stop["zipPath"].as_str().unwrap()).exists());
+    }
 }
 
 #[tokio::test]

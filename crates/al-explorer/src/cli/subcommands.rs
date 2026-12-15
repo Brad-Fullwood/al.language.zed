@@ -196,7 +196,7 @@ pub enum ProfileCommands {
             value_parser = ["WebClient", "WebServiceClient", "Background", "ClientService"])]
         break_on_next: String,
         /// Profile kind. Sampling needs snapshot API 3.0 and gives a .alcpuprofile.
-        /// Instrumentation gives a snapshot zip that `analyze` cannot read.
+        /// Instrumentation gives a snapshot zip that `snapshot show` reads and `analyze` does not.
         #[arg(long, default_value = "sampling", value_parser = ["sampling", "instrumentation"])]
         kind: String,
         /// Sampling interval in milliseconds: 50, 100 or 150 (the daemon rejects other values)
@@ -233,7 +233,7 @@ pub enum ProfileCommands {
         #[arg(long = "allow-production")]
         allow_production: bool,
     },
-    /// Parse a .alcpuprofile file and show hotspots
+    /// Parse a .alcpuprofile file and show hotspots. Exits with code 1 when the profile is empty or not readable.
     Analyze {
         /// Path to the .alcpuprofile file
         path: String,

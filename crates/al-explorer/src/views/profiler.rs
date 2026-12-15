@@ -92,6 +92,14 @@ impl ProfilerView {
             }
         };
 
+        let reading = match al_types::profile_timing::read_profile(&json) {
+            Ok(reading) => reading,
+            Err(reason) => {
+                self.status = format!("This is not a readable CPU profile: {reason}");
+                return;
+            }
+        };
+
         let start = json
             .get("startTime")
             .and_then(|v| v.as_f64())
@@ -101,9 +109,9 @@ impl ProfilerView {
         self.duration_ms = (end - start) / 1000.0;
 
         let nodes = match json.get("nodes").and_then(|v| v.as_array()) {
-            Some(n) => n,
-            None => {
-                self.status = "No 'nodes' array found in profile".to_string();
+            Some(nodes) if reading.timing.is_some() => nodes,
+            _ => {
+                self.status = reading.message().to_string();
                 return;
             }
         };
@@ -182,6 +190,7 @@ impl ProfilerView {
                 self.duration_ms
             )
         };
+        self.status = format!("{}. {}", self.status, reading.message());
         if !self.hotspots.is_empty() {
             self.list_state.select(Some(0));
             self.input_focused = false;
@@ -353,6 +362,7 @@ mod tests {
         // One real hotspot followed by many empty nodes; exercises the bounded
         // iteration path introduced by the node-count cap.
         let mut nodes = vec![serde_json::json!({
+            "id": 1,
             "hitCount": 5u64,
             "callFrame": { "functionName": "DoWork", "url": "Cod50000.al" }
         })];
@@ -471,6 +481,17 @@ mod tests {
         assert_eq!(view.hotspots[0].procedure, "Maybe");
         assert!((view.hotspots[0].self_time_ms - 6.0).abs() < 1e-9);
         assert_eq!(view.hotspots[0].hit_count, 4);
+    }
+
+    #[test]
+    fn the_status_says_what_the_profile_holds() {
+        let status = |profile| load_view(&profile).status;
+        assert!(status(serde_json::json!({ "kind": 1 })).contains("empty"));
+        assert!(status(serde_json::json!({ "any": "value" })).contains("not a readable"));
+        let hits = serde_json::json!({
+            "nodes": [{ "id": 1, "hitCount": 2, "callFrame": { "functionName": "A" } }],
+        });
+        assert!(status(hits).contains("estimates"));
     }
 
     #[test]

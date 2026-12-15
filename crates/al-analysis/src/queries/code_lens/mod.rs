@@ -915,6 +915,7 @@ codeunit 50101 "Second CU"
             self_time_ms: 42.0,
             total_time_ms: 42.0,
             hit_count: 3,
+            estimated: false,
             file: None,
             line: None,
         };
@@ -942,6 +943,7 @@ codeunit 50101 "Second CU"
             self_time_ms: 7.0,
             total_time_ms: 7.0,
             hit_count: 1,
+            estimated: false,
             file: None,
             line: None,
         };
@@ -976,6 +978,7 @@ codeunit 50101 "Second CU"
             self_time_ms: 5.0,
             total_time_ms: 5.0,
             hit_count: 2,
+            estimated: false,
             file: Some(file_path.clone()),
             line: None,
         };

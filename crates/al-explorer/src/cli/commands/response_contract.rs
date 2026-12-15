@@ -849,6 +849,7 @@ fn validate_snapshot(params: Option<&Value>, result: &Value) -> Result<(), Strin
                     ("empty", Kind::Boolean),
                 ],
             )?;
+            optional_kind(result, "state", Kind::String, false)?;
             optional_kind(result, "zipPath", Kind::String, true)?;
             optional_kind(result, "cpuProfilePath", Kind::String, true)?;
             optional_kind(result, "message", Kind::String, false)?;
@@ -915,8 +916,14 @@ fn validate_profiling(params: Option<&Value>, result: &Value) -> Result<(), Stri
             fields(
                 result,
                 "profiling.analyze",
-                &[("durationMs", Kind::Number), ("hotspots", Kind::Array)],
+                &[
+                    ("state", Kind::String),
+                    ("message", Kind::String),
+                    ("durationMs", Kind::Number),
+                    ("hotspots", Kind::Array),
+                ],
             )?;
+            optional_kind(result, "timingSource", Kind::String, true)?;
             named_array_objects(
                 result,
                 "hotspots",
