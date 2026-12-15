@@ -57,6 +57,12 @@ outside those ranges prints a warning.
 - `generate_report`: a report with a dataset dataitem + columns from a table's fields.
 - `generate_test`: a test codeunit with `[Test]` stubs for each public method of a subject symbol.
 
+Each control and column is named after its field. The names of the fields, of the `Group` repeater or
+`General` group, and of the report data item share one list that ignores letter case, so a name that is
+taken gets a number (`Group2`). A name that AL reserves is in quotes (`field("begin"; Rec."Begin")`). The
+field reference keeps the name in the table. A page for a table with a field named `Rec` does not compile
+in a project without the `NoImplicitWith` feature, because `Rec` then means the field.
+
 All generated identifiers are escaped via `permissions::al_escape_name()` (`"` → `""`), shared with
 scaffolding and permission generation for consistency.
 

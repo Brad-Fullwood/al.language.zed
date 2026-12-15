@@ -420,6 +420,7 @@ mod new_name;
 #[cfg(test)]
 mod test_support;
 pub(crate) use handler_list::handler_list_uses;
+pub(crate) use new_name::needs_quoting;
 use new_name::RenameName;
 
 pub(in crate::queries) mod interface_family;

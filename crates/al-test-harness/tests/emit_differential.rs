@@ -1016,6 +1016,147 @@ fn native_emit_resolves_declared_alc_dependency_like_alc() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Field names that are keywords, names of the layout around the field, names
+/// that become identical as a control name, and types a page can refuse.
+const HOSTILE_SOURCES: &str = r#"table 50100 Thing
+{
+    fields
+    {
+        field(1; ID; Integer) { }
+        field(2; "Begin"; Integer) { }
+        field(3; "End"; Integer) { }
+        field(4; "Key"; Integer) { }
+        field(5; "True"; Boolean) { }
+        field(6; "Group"; Code[20]) { }
+        field(7; "General"; Code[20]) { }
+        field(8; "Group2"; Code[20]) { }
+        field(9; "Options"; Integer) { }
+        field(10; "Content"; Integer) { }
+        field(11; "Thing"; Integer) { }
+        field(12; "Amount (LCY)"; Decimal) { }
+        field(13; "Amount LCY"; Decimal) { }
+        field(14; "2nd Reminder"; Boolean) { }
+        field(15; "A ""B"" %"; Integer) { }
+        field(16; "%"; Integer) { }
+        field(17; "Größe"; Integer) { }
+        field(18; Notes; Blob) { }
+        field(19; Picture; Media) { }
+        field(20; Pictures; MediaSet) { }
+        field(21; "Record"; RecordId) { }
+        field(22; "Table"; Guid) { }
+        field(23; "Report"; DateFormula) { }
+        field(24; "Processing"; Duration) { }
+    }
+    keys { key(PK; ID) { Clustered = true; } }
+}
+table 50101 "Begin"
+{
+    fields { field(1; "Begin"; Integer) { } }
+    keys { key(PK; "Begin") { Clustered = true; } }
+}
+table 50102 "%"
+{
+    fields { field(1; "Data"; Integer) { } }
+    keys { key(PK; "Data") { Clustered = true; } }
+}
+codeunit 50100 "Begin"
+{
+    procedure "Begin"() begin end;
+    procedure "Post It"() begin end;
+    procedure PostIt() begin end;
+    procedure "Größe"() begin end;
+    procedure "%"() begin end;
+    procedure "It's"() begin end;
+}
+"#;
+
+#[test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH, and dotnet; run with --ignored"]
+fn alc_compiles_every_generated_object() {
+    let tables = [
+        "Thing",
+        "Begin",
+        "%",
+        "Customer",
+        "Item",
+        "Sales Header",
+        "Company Information",
+        "Incoming Document Attachment",
+    ];
+    assert_generated_objects_compile(serde_json::json!([]), HOSTILE_SOURCES, &tables);
+
+    // Without the feature, `Rec` on a page of this table is the field.
+    let source = r#"table 50103 "Rec"
+{
+    fields { field(1; "Rec"; Integer) { } field(2; "Begin"; Integer) { } }
+    keys { key(PK; "Rec") { Clustered = true; } }
+}
+"#;
+    assert_generated_objects_compile(
+        serde_json::json!(["NoImplicitWith"]),
+        &format!("{HOSTILE_SOURCES}{source}"),
+        &["Thing", "Rec"],
+    );
+}
+
+/// Generates a page of each type and a report for every table, and two test
+/// codeunits, and compiles them in one project with `alc`.
+fn assert_generated_objects_compile(features: serde_json::Value, sources: &str, tables: &[&str]) {
+    let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH")
+        .map(PathBuf::from)
+        .expect("AL_PACKAGE_CACHE_PATH is required for the Base Application tables");
+    let project = tempfile::tempdir().unwrap();
+    let app = small_manifest(serde_json::json!({
+        "platform": "28.0.0.0",
+        "application": "28.0.0.0",
+        "features": features,
+    }));
+    write_files(project.path(), &app, &[("src/Things.al", sources)]);
+    let cache = project.path().join(".alpackages");
+    assert!(copy_package_cache(&packages, &cache) > 0);
+
+    let mut requests = Vec::new();
+    for table in tables {
+        for page_type in ["List", "Card", "Document"] {
+            requests.push(vec!["page", "--table", table, "--page-type", page_type]);
+        }
+        requests.push(vec!["report", "--table", table]);
+    }
+    requests.push(vec!["test", "--subject", "Begin"]);
+    requests.push(vec!["test", "--subject", "Sales-Post"]);
+
+    // Saved after the last request, so a generated object is not an input.
+    let mut generated = Vec::new();
+    for (id, request) in (50110..).zip(&requests) {
+        let output = Command::new(al_explorer_binary())
+            .current_dir(project.path())
+            .args(["--json", "generate"])
+            .args(request)
+            .args(["--id", &id.to_string(), "--name", &format!("A \"B\" {id}")])
+            .output()
+            .expect("run al-explorer generate");
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{request:?}: {error}: {output:?}"));
+        let code = reply["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{request:?}: {reply}"));
+        generated.push((format!("src/Generated{id}.al"), code.to_string()));
+    }
+    al_test_harness::stop_project_daemon(project.path());
+    for (name, code) in &generated {
+        std::fs::write(project.path().join(name), code).unwrap();
+    }
+
+    let out = project.path().join("generated.app");
+    let log = run_alc(project.path(), &out, &cache);
+    let errors: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains(": error "))
+        .collect();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert!(out.is_file(), "{log}");
+}
+
 #[test]
 #[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH, and dotnet; run with --ignored"]
 fn native_emit_matches_alc_for_base_app_bindings_and_resources() {
