@@ -870,6 +870,16 @@ async fn al_snapshot_routes_to_the_daemon_method() {
     let text = status["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("snapshot start"), "{text}");
 
+    // The daemon checks the two wait parameters, so its answer shows that
+    // they arrive.
+    let alone = call(serde_json::json!({"action": "finish", "finishAfterSeconds": 5})).await;
+    let text = alone["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("waitStartedSeconds"), "{text}");
+    let waiting =
+        serde_json::json!({"action": "finish", "waitStartedSeconds": 60, "finishAfterSeconds": 5});
+    let text = call(waiting).await["result"]["content"][0]["text"].to_string();
+    assert!(text.contains("no remembered snapshot session"), "{text}");
+
     let bad = call(serde_json::json!({"action": "download"})).await;
     assert_eq!(bad["error"]["code"], -32602, "resp: {bad}");
 }

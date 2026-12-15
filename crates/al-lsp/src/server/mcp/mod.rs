@@ -953,6 +953,18 @@ fn tools() -> &'static [ToolDef] {
                             "type": "string",
                             "description": "For finish: folder for the zip, inside the project. Default: .snapshots."
                         },
+                        "waitStartedSeconds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1800,
+                            "description": "For finish: wait up to this long for a session to start, then finish while it runs. Use it for breakOnNext WebServiceClient, whose capture the server drops when the request ends: call finish with it first, then send the request."
+                        },
+                        "finishAfterSeconds": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 540,
+                            "description": "For finish with waitStartedSeconds: seconds to record after the session started. Each stop takes the server about 2 s. Default 5."
+                        },
                         "path": {
                             "type": "string",
                             "description": "For show: path to a snapshot zip inside the project."

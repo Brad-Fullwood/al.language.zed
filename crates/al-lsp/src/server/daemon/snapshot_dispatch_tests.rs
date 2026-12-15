@@ -1204,6 +1204,143 @@ async fn default_record_is_from_this_project_and_unfinished() {
     assert_eq!(status["debuggingContext"], first.as_str());
 }
 
+/// Start a capture and date it `age` seconds back. Returns its context.
+async fn started_context(env: &Env, age: u64) -> String {
+    let context = ok(env, start_params()).await["debuggingContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let store = SessionStore::at(&env.store);
+    let mut record = store.load(&context).unwrap().unwrap();
+    record.created_at = now_secs() - age;
+    store.save(&record).unwrap();
+    context
+}
+
+#[tokio::test]
+async fn a_finish_on_a_gone_context_gives_way_to_the_older_session() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    let older = started_context(&env, 50).await;
+    let newer = started_context(&env, 5).await;
+    let finish = json!({ "cmd": "finish", "accessToken": TOKEN });
+
+    // A server error does not retire the session, so a retry selects it again.
+    Mock::given(path("/BC/snapshotdebugger/finish"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(&env, "finish", ResponseTemplate::new(404)).await;
+    let (_, message) = err(&env, finish.clone()).await;
+    assert!(message.contains("503"), "{message}");
+    let (_, message) = err(&env, finish.clone()).await;
+    assert!(message.contains("retired"), "{message}");
+    let finished = |context: &str| {
+        let store = SessionStore::at(&env.store);
+        store.load(context).unwrap().unwrap().finished_at.is_some()
+    };
+    assert!(finished(&newer));
+    assert!(!finished(&older));
+
+    err(&env, finish.clone()).await;
+    assert!(finished(&older));
+    let (code, message) = err(&env, finish).await;
+    assert_eq!(code, error_codes::INVALID_PARAMS);
+    assert!(
+        message.contains("no remembered snapshot session"),
+        "{message}"
+    );
+
+    // The retired session stays in the list, and its context still works.
+    let list = ok(&env, json!({ "cmd": "list" })).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(list["sessions"][0]["lastStatus"], "Gone");
+    let (_, message) = err(
+        &env,
+        json!({ "cmd": "status", "context": newer, "accessToken": TOKEN }),
+    )
+    .await;
+    assert!(!message.contains("no remembered"), "{message}");
+}
+
+#[tokio::test]
+async fn a_status_on_a_gone_context_retires_it() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    let context = started_context(&env, 5).await;
+    Mock::given(path("/BC/snapshotdebugger/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Started"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(&env, "status", ResponseTemplate::new(404)).await;
+    let status = json!({ "cmd": "status", "accessToken": TOKEN });
+    assert_eq!(ok(&env, status.clone()).await["status"], "Started");
+    let (_, message) = err(&env, status.clone()).await;
+    assert!(message.contains("request ended first"), "{message}");
+    let record = SessionStore::at(&env.store).load(&context).unwrap();
+    assert!(record.unwrap().finished_at.is_some());
+    let (_, message) = err(&env, status).await;
+    assert!(message.contains("no remembered"), "{message}");
+}
+
+#[tokio::test]
+async fn a_gone_context_without_a_record_gets_none() {
+    let env = env().await;
+    mock_op(&env, "finish", ResponseTemplate::new(404)).await;
+    let (_, message) = err(
+        &env,
+        json!({ "cmd": "finish", "context": SECOND_CONTEXT, "accessToken": TOKEN }),
+    )
+    .await;
+    assert!(message.contains("no session for the context"), "{message}");
+    let list = ok(&env, json!({ "cmd": "list" })).await;
+    assert_eq!(list["sessions"], json!([]));
+}
+
+#[tokio::test]
+async fn finish_waits_for_the_session_to_start() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    ok(&env, start_params()).await;
+    Mock::given(path("/BC/snapshotdebugger/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Initialized"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(
+        &env,
+        "status",
+        ResponseTemplate::new(200).set_body_string("Started"),
+    )
+    .await;
+    mock_op(&env, "finish", ResponseTemplate::new(200)).await;
+    let params = |wait: Value, after: Value| json!({ "cmd": "finish", "waitStartedSeconds": wait, "finishAfterSeconds": after, "accessToken": TOKEN });
+    for (wait, after) in [
+        (json!(0), json!(null)),
+        (json!(1801), json!(null)),
+        (json!("60"), json!(null)),
+        (json!(60), json!(541)),
+        (json!(null), json!(1)),
+    ] {
+        let (code, _) = err(&env, params(wait, after)).await;
+        assert_eq!(code, error_codes::INVALID_PARAMS);
+    }
+    let finished = ok(&env, params(json!(60), json!(0))).await;
+    assert_eq!(finished["empty"], true);
+    assert_eq!(finished["statusBeforeFinish"], "Started");
+    let sent = requests(&env).await;
+    let operations: Vec<&str> = sent
+        .iter()
+        .filter_map(|request| request.url.path().rsplit('/').next())
+        .collect();
+    assert_eq!(operations, ["attach", "status", "status", "finish"]);
+}
+
 #[tokio::test]
 async fn changed_snapshot_port_is_refused() {
     let env = env().await;

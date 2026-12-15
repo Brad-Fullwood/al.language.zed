@@ -40,7 +40,8 @@ pub const START_TIMEOUT_SECS: u64 = 600;
 pub const START_WARN_SECS: u64 = 480;
 
 /// Why a capture step failed. `Invalid` is something the caller asked for,
-/// `Internal` is a failure on this machine, `Snapshot` is the REST layer.
+/// `Internal` is a failure on this machine, `Snapshot` is the REST layer and
+/// `Gone` is a context the server has dropped, whose record is retired.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
     #[error("{0}")]
@@ -49,6 +50,8 @@ pub enum CaptureError {
     Internal(String),
     #[error(transparent)]
     Snapshot(#[from] SnapshotDebuggerError),
+    #[error("{0}")]
+    Gone(String),
 }
 
 pub type Result<T> = std::result::Result<T, CaptureError>;
@@ -574,11 +577,141 @@ pub struct StatusOutcome {
     pub save_error: Option<String>,
 }
 
+/// The last status of a record whose context the server no longer knows.
+pub const GONE_STATUS: &str = "Gone";
+
+/// Mark `record` as one the server has dropped, so a command without a context
+/// does not select it. A record that is already finished keeps its result, and
+/// a context the store does not hold gets no record. The caller holds the
+/// context's lock.
+fn retire(store: &SessionStore, record: &mut SessionRecord) -> Option<String> {
+    let now = now_secs();
+    match store.load(&record.debugging_context) {
+        Ok(Some(stored)) if stored.finished_at.is_some() => {
+            *record = stored;
+            return None;
+        }
+        Ok(Some(stored)) => record.started_at = record.started_at.or(stored.started_at),
+        Ok(None) => {
+            record.note_status(GONE_STATUS, now);
+            return None;
+        }
+        Err(_) => {}
+    }
+    record.finished_at = Some(now);
+    record.note_status(GONE_STATUS, now);
+    store
+        .save(record)
+        .err()
+        .map(|error| format!("The session could not be updated: {error}"))
+}
+
+/// What a 404 on a remembered context means for the user. `save_error` says
+/// why the record could not be retired.
+fn gone_error(
+    record: &SessionRecord,
+    error: &SnapshotDebuggerError,
+    save_error: Option<String>,
+) -> CaptureError {
+    if record.last_status.as_deref() != Some(GONE_STATUS) && record.finished_at.is_some() {
+        let zip = record.zip_path.as_ref().map_or_else(
+            || "with no snapshot".to_string(),
+            |zip| format!("and its zip is {}", zip.display()),
+        );
+        return CaptureError::Gone(format!("{error}. The session was finished earlier, {zip}."));
+    }
+    let reason = if record.started_at.is_some() {
+        "The session was seen as Started, so the captured request ended first and its capture is lost"
+    } else {
+        "The session was not seen as Started. Either nothing attached in time, or a request attached and ended between two status calls"
+    };
+    let state = save_error.unwrap_or_else(|| {
+        if record.finished_at.is_some() {
+            "The local session is retired, so it is not selected when no context is given"
+        } else {
+            "This machine has no session for the context"
+        }
+        .to_string()
+    });
+    let advice = if record.profile.is_some() {
+        "Start a new profile"
+    } else {
+        "Start a new capture. A web service capture must be finished while its request runs: run `snapshot finish --wait-started <seconds>` before sending the request"
+    };
+    CaptureError::Gone(format!("{error}. {reason}. {state}. {advice}."))
+}
+
+/// How a finish waits for the session to bind.
+#[derive(Debug, Clone, Copy)]
+pub struct StartWait {
+    /// The longest wait for the status `Started`.
+    pub limit: std::time::Duration,
+    /// The time between seeing `Started` and the finish request.
+    pub after: std::time::Duration,
+    /// The time between two status calls.
+    pub poll: std::time::Duration,
+}
+
+impl StartWait {
+    /// A request can be over in seconds, so the status is read twice a second.
+    pub const POLL: std::time::Duration = std::time::Duration::from_millis(500);
+}
+
+/// Whether a later status call can succeed where this one failed.
+fn is_transient(error: &CaptureError) -> bool {
+    match error {
+        CaptureError::Snapshot(SnapshotDebuggerError::Request { .. }) => true,
+        CaptureError::Snapshot(SnapshotDebuggerError::Http { status, .. }) => {
+            *status >= 500 || matches!(status, 408 | 429)
+        }
+        _ => false,
+    }
+}
+
+/// Poll the status until the session has started, then wait `wait.after`.
+/// Returns the status that ended the wait.
+///
+/// Business Central drops the context of a web service capture when the
+/// captured request ends, so the finish has to be sent while it runs. A
+/// transient error is retried until the limit.
+pub async fn wait_until_started(
+    http: &reqwest::Client,
+    token: &str,
+    store: &SessionStore,
+    config: &BcDebugConfig,
+    allow_production: bool,
+    record: &mut SessionRecord,
+    wait: StartWait,
+) -> Result<String> {
+    let end = std::time::Instant::now() + wait.limit;
+    loop {
+        let answer = status(http, token, store, config, allow_production, record).await;
+        let out_of_time = std::time::Instant::now() >= end;
+        match answer {
+            Ok(outcome) if outcome.status == "Started" => {
+                tokio::time::sleep(wait.after).await;
+                return Ok(outcome.status);
+            }
+            // The session is over and the server still holds the result.
+            Ok(outcome) if outcome.status != "Initialized" => return Ok(outcome.status),
+            Ok(_) if out_of_time => {
+                return Err(invalid(format!(
+                    "no session started within {} s. No finish request was sent, so the capture ({}) is still waiting for a session",
+                    wait.limit.as_secs(),
+                    record.debugging_context
+                )))
+            }
+            Err(error) if out_of_time || !is_transient(&error) => return Err(error),
+            _ => tokio::time::sleep(wait.poll).await,
+        }
+    }
+}
+
 /// Poll the server, note the answer in `record` and save it. The reload,
 /// merge and save run under the context's lock, so a finish that another
 /// command saved is kept. While another command holds the lock past
 /// [`STATUS_LOCK_WAIT`], the answer is returned and the record is not
-/// written.
+/// written. A context the server no longer knows is retired in the store.
 pub async fn status(
     http: &reqwest::Client,
     token: &str,
@@ -608,7 +741,7 @@ async fn status_with(
     record: &mut SessionRecord,
     lock_wait: std::time::Duration,
 ) -> Result<StatusOutcome> {
-    let result = snapshot_status(
+    let result = match snapshot_status(
         http,
         config,
         token,
@@ -616,7 +749,21 @@ async fn status_with(
         &record.debugging_context,
         record.affinity_cookie.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(result) => result,
+        Err(error @ SnapshotDebuggerError::NotFound { .. }) => {
+            let save_error = match store
+                .lock_context(&record.debugging_context, lock_wait)
+                .await
+            {
+                Ok(_lock) => retire(store, record),
+                Err(error) => Some(format!("The session could not be updated: {error}")),
+            };
+            return Err(gone_error(record, &error, save_error));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let now = now_secs();
     let status = result.status.to_string();
     record.note_status(&status, now);
@@ -1071,6 +1218,10 @@ where
         Err(error) => {
             drop(staging_file);
             let _ = remove_staging(&staging);
+            if let SnapshotDebuggerError::NotFound { .. } = error {
+                let save_error = retire(store, record);
+                return Err(gone_error(record, &error, save_error));
+            }
             return Err(error.into());
         }
     };
@@ -1807,6 +1958,147 @@ mod tests {
     /// A finish holds the context (its lock) while a status answers. The
     /// status returns its answer with a warning and does not write the
     /// record, which the finish is about to save.
+    /// A web service capture as recorded from BC 29.1: the status stays
+    /// `Initialized` until a request binds, and every call answers 404 once
+    /// that request has ended. `statuses` answers the status calls in order,
+    /// its last entry repeats. The request ends `lasts` after the first
+    /// `Started` answer.
+    struct WebServiceCapture {
+        statuses: Vec<(u16, &'static str)>,
+        lasts: std::time::Duration,
+        seen: std::sync::Mutex<(usize, Option<std::time::Instant>)>,
+    }
+
+    impl wiremock::Respond for WebServiceCapture {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.1.is_some_and(|start| start.elapsed() >= self.lasts) {
+                return ResponseTemplate::new(404);
+            }
+            if request.url.path().ends_with("finish") {
+                return ResponseTemplate::new(200).set_body_bytes(EMPTY_ZIP.to_vec());
+            }
+            let (code, text) = self.statuses[seen.0.min(self.statuses.len() - 1)];
+            seen.0 += 1;
+            if text == "Started" {
+                seen.1.get_or_insert_with(std::time::Instant::now);
+            }
+            ResponseTemplate::new(code).set_body_string(text)
+        }
+    }
+
+    /// Wait for the session on that server and finish, as the daemon does.
+    /// Returns the outcome, the stored record and the operations sent.
+    async fn capture_web_service(
+        statuses: Vec<(u16, &'static str)>,
+        lasts_ms: u64,
+        limit_ms: u64,
+        after_ms: u64,
+    ) -> (Result<FinishOutcome>, SessionRecord, Vec<String>) {
+        let ms = std::time::Duration::from_millis;
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(WebServiceCapture {
+                statuses,
+                lasts: ms(lasts_ms),
+                seen: Default::default(),
+            })
+            .mount(&server)
+            .await;
+        let project = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::at(store_dir.path());
+        let mut record = record_in(&project.path().canonicalize().unwrap());
+        store.save(&record).unwrap();
+        let waited = wait_until_started(
+            &reqwest::Client::new(),
+            "token",
+            &store,
+            &config_for(&server),
+            false,
+            &mut record,
+            StartWait {
+                limit: ms(limit_ms),
+                after: ms(after_ms),
+                poll: ms(5),
+            },
+        )
+        .await;
+        let outcome = match waited {
+            Ok(_) => run_finish(&server, &store, &mut record, None).await,
+            Err(error) => Err(error),
+        };
+        let sent = server.received_requests().await.unwrap();
+        let sent = sent
+            .iter()
+            .filter_map(|request| request.url.path_segments()?.next_back())
+            .map(str::to_string)
+            .collect();
+        (outcome, store.load(CTX).unwrap().unwrap(), sent)
+    }
+
+    #[tokio::test]
+    async fn a_web_service_capture_is_finished_while_its_request_runs() {
+        let statuses = vec![
+            (200, "Initialized"),
+            (503, ""),
+            (200, "Initialized"),
+            (200, "Started"),
+        ];
+        let (outcome, record, sent) = capture_web_service(statuses, 60_000, 60_000, 20).await;
+        assert!(matches!(
+            outcome.unwrap().result,
+            FinishResult::Saved { .. }
+        ));
+        assert_eq!(sent, ["status", "status", "status", "status", "finish"]);
+        assert!(record.zip_path.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_finish_after_the_request_ended_says_so_and_retires_the_record() {
+        let (outcome, record, sent) =
+            capture_web_service(vec![(200, "Started")], 0, 60_000, 0).await;
+        let error = outcome.err().unwrap().to_string();
+        assert!(error.contains("no longer knows"), "{error}");
+        assert!(error.contains("request ended first"), "{error}");
+        assert_eq!(sent, ["status", "finish"]);
+        assert!(record.finished_at.is_some());
+        assert!(record.started_at.is_some());
+        assert_eq!(record.last_status.as_deref(), Some(GONE_STATUS));
+    }
+
+    #[tokio::test]
+    async fn a_context_gone_before_started_was_seen_is_retired_without_that_claim() {
+        let statuses = vec![(200, "Initialized"), (404, "")];
+        let (outcome, record, sent) = capture_web_service(statuses, 60_000, 60_000, 0).await;
+        let error = outcome.err().unwrap().to_string();
+        assert!(error.contains("not seen as Started"), "{error}");
+        assert_eq!(sent, ["status", "status"]);
+        assert!(record.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_runs_out_leaves_the_capture_armed() {
+        for (statuses, reason) in [
+            (vec![(200, "Initialized")], "no session started"),
+            (vec![(503, "")], "503"),
+        ] {
+            let (outcome, record, sent) = capture_web_service(statuses, 60_000, 30, 0).await;
+            let error = outcome.err().unwrap().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!sent.contains(&"finish".to_string()), "{sent:?}");
+            assert!(record.finished_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_status_call_ends_the_wait_at_once() {
+        let (outcome, record, sent) = capture_web_service(vec![(401, "")], 60_000, 60_000, 0).await;
+        assert!(outcome.is_err());
+        assert_eq!(sent, ["status"]);
+        assert!(record.finished_at.is_none());
+    }
+
     #[tokio::test]
     async fn status_while_a_finish_holds_the_context_leaves_the_record() {
         let server = serve(b"Started".to_vec()).await;

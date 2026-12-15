@@ -537,6 +537,8 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
         SnapshotCommands::Finish {
             context,
             out,
+            wait_started,
+            after,
             allow_production,
         } => {
             let out_dir = match out {
@@ -548,6 +550,14 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
                 vec![
                     ("context", context.as_ref().map(|c| serde_json::json!(c))),
                     ("outputDir", out_dir),
+                    (
+                        "waitStartedSeconds",
+                        wait_started.map(|seconds| serde_json::json!(seconds)),
+                    ),
+                    (
+                        "finishAfterSeconds",
+                        after.map(|seconds| serde_json::json!(seconds)),
+                    ),
                     (
                         "allowProduction",
                         allow_production.then(|| serde_json::json!(true)),
@@ -583,9 +593,18 @@ const BC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6
 /// default. `--timeout-ms` still overrides it.
 fn snapshot_timeout(subcmd: &SnapshotCommands) -> Option<std::time::Duration> {
     match subcmd {
-        SnapshotCommands::Start { .. }
-        | SnapshotCommands::Status { .. }
-        | SnapshotCommands::Finish { .. } => Some(BC_REQUEST_TIMEOUT),
+        SnapshotCommands::Start { .. } | SnapshotCommands::Status { .. } => {
+            Some(BC_REQUEST_TIMEOUT)
+        }
+        // The wait for the session comes on top of the calls to the server.
+        SnapshotCommands::Finish {
+            wait_started,
+            after,
+            ..
+        } => Some(
+            BC_REQUEST_TIMEOUT
+                + std::time::Duration::from_secs(wait_started.unwrap_or(0) + after.unwrap_or(0)),
+        ),
         _ => None,
     }
 }

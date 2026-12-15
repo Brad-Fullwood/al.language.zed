@@ -104,6 +104,11 @@ either feature until it can provide the full behavior itself.
    `configurationDone`. BC answers `AddBreakpoint` with null before that point.
    `breakOnError` and `breakOnRecordWrite` travel in `DebugAdapterConfigurationDone`, not in an attach.
 
+**A web service attach after a publish:** call the app's API once before attaching. On BC 29.1 the first
+request to the API after a publish binds the debugger and detaches it about 20 ms later, without a
+stop, and still answers 200 (3 of 3 attempts). After one earlier call the attach stopped at the
+breakpoint (2 of 2).
+
 **Attach** skips compile/publish and connects to an existing session. It calls the hub's `Attach` with
 `breakOnNextClient`, `sessionId` and `userId`, then sends `breakOnError`/`breakOnRecordWrite` in
 `ConfigurationDone` like launch.
@@ -208,6 +213,8 @@ shapes with a warning. Not yet checked against a live service.
 - **Snapshots (`snapshot/`):** the snapshot debugger zip reader, the session store that remembers a
   started session between commands, and `save_finished_snapshot`. The REST calls (attach, status,
   finish) are in `al-dap` (`bc_debug/snapshot_debugger.rs`).
+  A `WebServiceClient` profile covers one request, and `profile stop` works after it has ended. On BC
+  29.1 a request of 0.2 s gave an empty profile at the 50 ms interval, one of 2 s gave 25 samples.
 - **Snapshot capture and replay:** an `attach` with `"snapshot": "capture"` records a snapshot
   instead of debugging, and a `launch` with `snapshotFileName` replays a zip. The CLI is
   `al-explorer snapshot start|status|finish|list|show` and the MCP tool is `al_snapshot`. See

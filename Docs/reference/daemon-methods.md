@@ -247,7 +247,8 @@ Required parameters that the error names only after the call: `tests.affected` n
 `tests.snapshot_diff` accepts `pathA` and `pathB`. `snapshot` takes `cmd` `start`, `status`, `finish`,
 `list` or `show`. `start` requires `breakOnNext` and accepts `config` (a launch configuration name, the first one when omitted), `snaps` (optional: SnapPoint also records an
 exception), `userId`, `sessionId`, `verbosity` (`snappoint` by default, or `full`), `allowProduction` and `accessToken`. `status` and `finish` accept `context` (default: the
-latest session), `finish` also `outputDir` (a path inside the project, relative paths start at the project root, default `.snapshots`). `show` requires
+latest session), `finish` also `outputDir` (a path inside the project, relative paths start at the project root, default `.snapshots`), `waitStartedSeconds` (1 to 1800: wait for the
+status `Started` first) and `finishAfterSeconds` (0 to 540, default 5, needs `waitStartedSeconds`). A finish that waited returns `statusBeforeFinish`. `show` requires
 `path` and accepts `vars`, `fields`, `stop` and `json`. A Production environment is refused without
 `allowProduction`. `source` requires `name` and accepts the
 disambiguators `kind`, `package`, `proc`, or `trigger` (`proc` and `trigger` are mutually

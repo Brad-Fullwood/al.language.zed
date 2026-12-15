@@ -74,7 +74,7 @@ feature pages for implementation details and limitations.
 | Launch / attach / breakpoints (conditional) / step / stack / scopes / variables / evaluate | ✅ project files only, no dependency source, evaluate sends array element access and large strings unchanged | ✅ |
 | Pause-while-running | ❌ (BC limitation) | ❌ (BC limitation) |
 | Profiling | ✅ start/status/stop through the snapshot debugger (sampling gives a `.alcpuprofile`, instrumentation saves the snapshot zip only), analyze | ✅ |
-| Snapshot debugging | ✅ capture in Zed, CLI and MCP, replay in Zed (see [snapshot-debugging](./features/snapshot-debugging.md)). `WebServiceClient` capture failed on the test Sandbox | ✅ |
+| Snapshot debugging | ✅ capture in Zed, CLI and MCP, replay in Zed (see [snapshot-debugging](./features/snapshot-debugging.md)). A `WebServiceClient` capture is finished from the CLI or MCP while its request runs | ✅ |
 | BC runtime execution | 🔷 BC server | 🔷 BC server |
 | Delegate to Microsoft adapter | ⚠️ `al.useOfficialDap` cannot start the AL 18.1 host on Linux without a wrapper | n/a |
 

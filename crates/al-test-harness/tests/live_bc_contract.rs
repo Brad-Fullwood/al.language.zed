@@ -10,6 +10,8 @@ mod dap_client;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use al_bc::launch::{find_launch_config, AuthMethod, BcServerConfig};
@@ -638,13 +640,15 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
         .into());
     }
 
-    // The API page has SourceTable Customer, which needs the base app symbols
-    // that the live run downloads first. This offline build checks the rest.
+    // The API pages have SourceTable Customer and Integer, which need the
+    // symbols that the live run downloads first. This offline build checks the
+    // rest.
     let api_page = temp.path().join(SNAPPOINT_FILE);
     if !std::fs::read_to_string(&api_page)?.contains("LIVE_BC_SNAPPOINT") {
         return Err(failure("repository live fixture API page has no snappoint marker").into());
     }
     std::fs::remove_file(&api_page)?;
+    std::fs::remove_file(temp.path().join("src/LiveWorkApi.Page.al"))?;
     let build = al_compile::native_compile(temp.path());
     if !build.success {
         return Err(failure(format!(
@@ -814,12 +818,6 @@ fn api_base(contract: &LiveContract) -> AnyResult<String> {
     ))
 }
 
-struct Activity {
-    requests: u32,
-    failures: u32,
-    last_status: u16,
-}
-
 /// GETs on the Sandbox's API in one company.
 #[derive(Clone)]
 struct ApiClient {
@@ -830,9 +828,9 @@ struct ApiClient {
 }
 
 impl ApiClient {
-    /// Resolve the company. The lookup is itself a web service session, so
-    /// call this before arming a debugger, snapshot or profile for the next
-    /// one.
+    /// Resolve the company and warm up the fixture's pages. These requests are
+    /// web service sessions themselves, so call this before arming a debugger,
+    /// snapshot or profile for the next one.
     async fn connect(contract: &LiveContract) -> AnyResult<Self> {
         let mut client = Self {
             http: reqwest::Client::new(),
@@ -863,6 +861,7 @@ impl ApiClient {
             .and_then(|row| row["id"].as_str())
             .ok_or_else(|| failure("the Sandbox lists no company"))?
             .to_string();
+        client.warm_up().await?;
         Ok(client)
     }
 
@@ -882,41 +881,103 @@ impl ApiClient {
         )
     }
 
-    fn standard_url(&self, resource: &str) -> String {
-        format!("{}/v2.0/companies({})/{resource}", self.base, self.company)
+    /// `rows` rows of the fixture's work page. Each row runs a loop of about
+    /// 2 ms, so this sets how long one request takes.
+    fn work_url(&self, rows: u32) -> String {
+        format!(
+            "{}/alzed/contract/v1.0/companies({})/liveWork?$top={rows}",
+            self.base, self.company
+        )
+    }
+
+    /// GET each fixture page until it answers. After a publish, the API can
+    /// answer 404 for a while, and the first request to it binds the debugger
+    /// and detaches it again without running the page under it (both seen on
+    /// BC 29.1). So this is done before arming.
+    async fn warm_up(&self) -> AnyResult<()> {
+        let start = Instant::now();
+        for url in [self.fixture_url(), self.work_url(1)] {
+            loop {
+                let response = self.get(&url).send().await?;
+                let status = response.status();
+                let body = response.text().await?;
+                if status.is_success() {
+                    break;
+                }
+                let waited = start.elapsed();
+                if status != reqwest::StatusCode::NOT_FOUND || waited > API_READY {
+                    return Err(failure(format!(
+                        "GET {url} answered {status} {} s after the step began: {}",
+                        waited.as_secs(),
+                        first_line(&body)
+                    ))
+                    .into());
+                }
+                println!(
+                    "the fixture API answered 404 after {} s: {}",
+                    waited.as_secs(),
+                    first_line(&body)
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Repeat the GETs for `duration`. Each one is a WebServiceClient session on
-/// the server, which is what the snapshot and profiling steps arm for.
-async fn generate_activity(
+/// The longest wait for a published API page to answer.
+const API_READY: Duration = Duration::from_secs(120);
+
+/// Run an `al-explorer` command that waits for the session, and repeat the GET
+/// from `REQUEST_DELAY` after it starts until it ends. Returns the command's
+/// result and how long each request took. One request binds. The others show
+/// in the report when Business Central did not bind the first one.
+async fn cli_during_gets(
+    contract: &LiveContract,
+    args: &[&str],
     api: &ApiClient,
-    urls: &[String],
-    duration: Duration,
-) -> AnyResult<Activity> {
-    let mut activity = Activity {
-        requests: 0,
-        failures: 0,
-        last_status: 0,
-    };
-    let deadline = std::time::Instant::now() + duration;
-    loop {
-        for url in urls {
-            let response = api.get(url).send().await?;
-            activity.requests += 1;
-            activity.last_status = response.status().as_u16();
-            if !response.status().is_success() {
-                activity.failures += 1;
+    url: &str,
+) -> AnyResult<(Value, String)> {
+    let done = Arc::new(AtomicBool::new(false));
+    let request = api.get(url);
+    let requests = tokio::spawn({
+        let done = done.clone();
+        async move {
+            let mut seen: Vec<(reqwest::StatusCode, f64)> = Vec::new();
+            tokio::time::sleep(REQUEST_DELAY).await;
+            while !done.load(Ordering::SeqCst) {
+                let start = Instant::now();
+                let copy = request.try_clone().expect("a GET without a body");
+                let response = copy.send().await?;
+                let status = response.status();
+                // Read the body so the server finishes the request.
+                response.bytes().await?;
+                seen.push((status, start.elapsed().as_secs_f64()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            // Read the body so the server finishes the request.
-            let _ = response.bytes().await?;
+            reqwest::Result::Ok(seen)
         }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
+    });
+    let result = tokio::task::block_in_place(|| cli_json(contract, args));
+    done.store(true, Ordering::SeqCst);
+    let seen = requests.await??;
+    let text = seen
+        .iter()
+        .map(|(status, seconds)| format!("{} in {seconds:.1} s", status.as_u16()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = result.map_err(|error| failure(format!("{error}. Requests: {text}")))?;
+    if seen.is_empty() || seen.iter().any(|(status, _)| !status.is_success()) {
+        return Err(failure(format!(
+            "a request failed. Requests: {text}. Result: {result}"
+        ))
+        .into());
     }
-    Ok(activity)
+    Ok((result, text))
 }
+
+/// Long enough for the command to read the status before the request binds.
+const REQUEST_DELAY: Duration = Duration::from_secs(2);
 
 /// publish (POST dev/apps)
 async fn step_publish(contract: &LiveContract) -> AnyResult<Outcome> {
@@ -954,7 +1015,9 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
         .ok_or_else(|| failure(format!("{file} has no {marker} marker")).into())
 }
 
-/// snapshot debugging (snapshotdebugger attach, status, finish, then show)
+/// snapshot debugging (snapshotdebugger attach, status, finish, then show).
+/// The server drops the context when the captured request ends, so the finish
+/// is sent while it runs.
 async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
@@ -981,40 +1044,28 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
             ))
         })?
         .to_string();
-    let before = cli_json(contract, &["snapshot", "status", "--context", &context]);
-    let activity = generate_activity(
-        &api,
-        &[
-            api.fixture_url(),
-            api.standard_url("customers"),
-            api.standard_url("salesInvoices"),
-        ],
-        Duration::from_secs(5),
-    )
-    .await;
-    // The server forgets a session that has run, so a status after the
-    // activity may answer 404. It is reported, not required.
-    let after = cli_json(contract, &["snapshot", "status", "--context", &context]);
-    let finished = cli_json(contract, &["snapshot", "finish", "--context", &context]);
-    let before = before?;
-    let activity = activity?;
-    if activity.failures > 0 {
-        return Err(failure(format!(
-            "API activity had {} failed requests, last status {}",
-            activity.failures, activity.last_status
-        ))
-        .into());
+    let before = cli_json(contract, &["snapshot", "status", "--context", &context])?;
+    if before["status"] != "Initialized" {
+        return Err(failure(format!("the armed capture has the status {before}")).into());
     }
-    let after_text = match &after {
-        Ok(status) => first_line(status["status"].as_str().unwrap_or("no status")),
-        Err(error) => first_line(&error.to_string()),
-    };
-    let finished = finished.map_err(|error| {
-        failure(format!(
-            "finish failed. Status before activity {}, after activity {after_text}. {error}",
-            before["status"]
-        ))
-    })?;
+    // A row of the page is one stop of about two seconds, so five seconds
+    // record some of them and leave the request running.
+    let (finished, requests) = cli_during_gets(
+        contract,
+        &[
+            "snapshot",
+            "finish",
+            "--context",
+            &context,
+            "--wait-started",
+            "60",
+            "--after",
+            "5",
+        ],
+        &api,
+        &api.fixture_url(),
+    )
+    .await?;
     match finished["zipPath"].as_str() {
         Some(zip) if Path::new(zip).is_file() => {
             let shown = cli_json(contract, &["snapshot", "show", zip])?;
@@ -1022,10 +1073,15 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
             if stops == 0 {
                 return Err(failure(format!("snapshot zip has no stops: {shown}")).into());
             }
-            pass(format!("snapshot zip saved, show lists {stops} stops"))
+            pass(format!(
+                "WebServiceClient, context {}: {} when armed, {} before the finish, {stops} stops. Requests: {requests}",
+                context.get(..8).unwrap_or_default(),
+                before["status"].as_str().unwrap_or("?"),
+                finished["statusBeforeFinish"].as_str().unwrap_or("?")
+            ))
         }
         _ => Err(failure(format!(
-            "finish returned no snapshot for a snappoint at {snap}: {}. Status after activity: {after_text}",
+            "finish returned no snapshot for a snappoint at {snap}: {}",
             first_line(finished["message"].as_str().unwrap_or("no message"))
         ))
         .into()),
@@ -1073,11 +1129,11 @@ fn a_failed_profile_check_keeps_the_capture_outside_the_project() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// The trigger of the fixture's API page that runs a loop for every row.
+/// The trigger of the fixture's work page that runs a loop for every row.
 const SAMPLED_METHOD: &str = "OnAfterGetRecord";
 /// The id of that page. A hotspot names its object by a URL such as
 /// `al-preview://allang/Codeunit/7774/Codeunit_7774.dal`.
-const SAMPLED_OBJECT: &str = "98101";
+const SAMPLED_OBJECT: &str = "98102";
 
 /// Proof that the capture measured the fixture's loop: measured times, the
 /// trigger among the hotspots with time of its own, and totals that fit in the
@@ -1148,7 +1204,7 @@ fn profile_evidence_needs_measured_time_in_the_sampled_method() {
         json!({"procedure": procedure, "object": object, "selfTimeMs": own,
             "totalTimeMs": total, "hitCount": 1})
     };
-    let page = "al-preview://allang/Page/98101/Page_98101.dal";
+    let page = "al-preview://allang/Page/98102/Page_98102.dal";
     let ours = |own, total| spot(SAMPLED_METHOD, page, own, total);
     let analysis = |state: &str, hotspots: Vec<Value>| json!({"state": state, "message": "m", "durationMs": 1000.0, "hotspots": hotspots});
     profile_evidence(&analysis("measured", vec![ours(400.0, 400.0)])).unwrap();
@@ -1174,6 +1230,13 @@ fn profile_evidence_needs_measured_time_in_the_sampled_method() {
     }
 }
 
+/// The rows of the profiled request. They take several seconds. A profile
+/// covers one request, and one shorter than a few sampling intervals of 50 ms
+/// comes back empty.
+const PROFILED_ROWS: u32 = 4000;
+/// The most requests sent until one binds the profile.
+const PROFILE_REQUESTS: u32 = 5;
+
 /// profiling (snapshotdebugger attach with ExecutionContext Profiling, sampling)
 async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
@@ -1197,28 +1260,24 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
             ))
         })?
         .to_string();
-    let seconds = std::env::var("AL_LIVE_BC_PROFILE_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(60);
-    let activity =
-        generate_activity(&api, &[api.fixture_url()], Duration::from_secs(seconds)).await;
-    let status = cli_json(contract, &["profile", "status", "--context", &context]);
-    let stopped = cli_json(contract, &["profile", "stop", "--context", &context]);
-    let activity = activity?;
-    if activity.failures > 0 {
-        return Err(failure(format!(
-            "API activity had {} failed requests, last status {}",
-            activity.failures, activity.last_status
-        ))
-        .into());
+    // The profile covers the request that binds, so a request is repeated only
+    // while the status says that none has.
+    let mut requests = 0;
+    loop {
+        let response = api.get(&api.work_url(PROFILED_ROWS)).send().await?;
+        let status = response.status();
+        response.bytes().await?;
+        requests += 1;
+        if !status.is_success() {
+            return Err(failure(format!("the profiled request answered {status}")).into());
+        }
+        let now = cli_json(contract, &["profile", "status", "--context", &context])?;
+        if now["status"] != "Initialized" || requests == PROFILE_REQUESTS {
+            break;
+        }
     }
-    status?;
-    let stopped = stopped?;
-    let load = format!(
-        "{} API requests over {seconds} s, {} failed",
-        activity.requests, activity.failures
-    );
+    let stopped = cli_json(contract, &["profile", "stop", "--context", &context])?;
+    let load = format!("{requests} request(s) for {PROFILED_ROWS} rows each");
     match stopped["profilePath"].as_str() {
         Some(path) if Path::new(path).is_file() => {
             let evidence = cli_json(contract, &["profile", "analyze", path, "--top", "1000"])
