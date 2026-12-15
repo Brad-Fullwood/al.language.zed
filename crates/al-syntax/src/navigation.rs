@@ -426,6 +426,73 @@ fn subscriber_name_token(argument: Node<'_>) -> Node<'_> {
     scope_member(argument).unwrap_or(argument)
 }
 
+/// One procedure name in a `[HandlerFunctions('A,B')]` list.
+#[derive(Debug, Clone)]
+pub struct HandlerListEntry {
+    /// The name, with `''` read as `'`.
+    pub name: String,
+    /// The name inside the string literal, without the quotes of the literal,
+    /// the commas and the spaces around the name.
+    pub range: tree_sitter::Range,
+}
+
+/// The entries of `attribute` when it is a `[HandlerFunctions(...)]`
+/// attribute, otherwise an empty list.
+///
+/// Microsoft's compiler splits the string at each comma and compares each part
+/// with the procedure names of the same codeunit. It refuses a space around a
+/// part (AL0499, AL0500), which this function leaves out of the entry.
+pub fn handler_list_entries(attribute: Node<'_>, source: &[u8]) -> Vec<HandlerListEntry> {
+    let is_handler_list = attribute.kind() == "attribute"
+        && attribute
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(source).ok())
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("HandlerFunctions"));
+    let mut entries = Vec::new();
+    if !is_handler_list {
+        return entries;
+    }
+    walk_tree(attribute, &mut |node| {
+        if node.kind() != "string" {
+            return;
+        }
+        let Some(list) = node
+            .utf8_text(source)
+            .ok()
+            .and_then(|text| text.strip_prefix('\'')?.strip_suffix('\''))
+        else {
+            return;
+        };
+        let mut offset = 1;
+        for part in list.split(',') {
+            let name = part.trim();
+            let before = offset + part.len() - part.trim_start().len();
+            offset += part.len() + 1;
+            if name.is_empty() {
+                continue;
+            }
+            // A string literal is on one line.
+            let start = node.start_position();
+            entries.push(HandlerListEntry {
+                name: name.replace("''", "'"),
+                range: tree_sitter::Range {
+                    start_byte: node.start_byte() + before,
+                    end_byte: node.start_byte() + before + name.len(),
+                    start_point: tree_sitter::Point {
+                        row: start.row,
+                        column: start.column + before,
+                    },
+                    end_point: tree_sitter::Point {
+                        row: start.row,
+                        column: start.column + before + name.len(),
+                    },
+                },
+            });
+        }
+    });
+    entries
+}
+
 fn find_refs_iterative(
     root: Node,
     source: &[u8],

@@ -968,6 +968,68 @@ fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
     assert!(test_run.0, "the test still passes: {}", test_run.1);
 }
 
+/// Writes `source` as the only file of a project, runs each command there and
+/// returns whether it succeeded with its output, and the text of the file at
+/// the end.
+fn run_on_one_file(source: &str, commands: &[&[&str]]) -> (Vec<(bool, String)>, String) {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("Test.al");
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::write(&file, source).unwrap();
+    let results = commands
+        .iter()
+        .map(|args| {
+            let output = run_al_in(project.path(), args);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status.success(), text)
+        })
+        .collect();
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    (results, std::fs::read_to_string(&file).unwrap())
+}
+
+/// The rename used to leave the old name in the `[HandlerFunctions]` string,
+/// and the test was then skipped.
+#[test]
+fn a_renamed_handler_still_serves_its_test() {
+    const SOURCE: &str = r#"codeunit 50104 HandlerDemo
+{
+    Subtype = Test;
+
+    [Test]
+    [HandlerFunctions('MyMessage')]
+    procedure TriggerDemo()
+    begin
+        Message('Test');
+    end;
+
+    [MessageHandler]
+    procedure MyMessage(Msg: Text[1024])
+    begin
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "rename", "Test.al", "13", "17", "HandleTest"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].0, "{}", results[0].1);
+    assert_eq!(text, SOURCE.replace("MyMessage", "HandleTest"));
+    assert!(results[1].0, "{}", results[1].1);
+    assert!(results[1].1.contains("\"passed\":1"), "{}", results[1].1);
+}
+
 /// The daemon builds natively when the official compiler is off. An edit of
 /// `preprocessorSymbols` takes effect on the next build of the same daemon.
 #[test]

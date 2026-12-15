@@ -214,20 +214,12 @@ pub(super) async fn dispatch_rename(
         match result {
             Ok(Some(we)) => serialized_response(id, &we, "textDocument/rename"),
             Ok(None) => Response::null(id),
-            Err(
-                error @ (al_analysis::queries::rename::RenameError::Collision { .. }
-                | al_analysis::queries::rename::RenameError::ChangedMeaning { .. }
-                | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }
-                | al_analysis::queries::rename::RenameError::Utf16File { .. }
-                | al_analysis::queries::rename::RenameError::UnreadableImplementation {
-                    ..
-                }),
-            ) => rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
-            Err(error) => rpc_error(
+            Err(error @ al_analysis::queries::rename::RenameError::State(_)) => rpc_error(
                 id,
                 error_codes::INTERNAL_ERROR,
                 &format!("rename query failed: {error}"),
             ),
+            Err(refusal) => rpc_error(id, error_codes::INVALID_PARAMS, &refusal.to_string()),
         }
     })
     .await

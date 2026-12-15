@@ -54,6 +54,18 @@ pub fn references(
                 });
             }
         }
+        for r in super::rename::handler_list_uses(
+            file_uri,
+            ftext,
+            ftree,
+            std::slice::from_ref(&cursor_decl),
+            clean_name,
+        ) {
+            locations.push(Location {
+                uri: file_uri.clone(),
+                range: al_syntax::ts_range_to_syntax(&r, bytes).into(),
+            });
+        }
         // Event subscribers name the event via a string literal inside
         // `[EventSubscriber(...)]`, which the identifier walk cannot see (audit
         // 2026-06-20); surface them so `references` on an event lists its

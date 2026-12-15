@@ -705,31 +705,11 @@ fn collect_test_procs_iterative(
 }
 
 fn handler_functions(proc_node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
-    for attribute in procedure_attributes(proc_node) {
-        let text = attribute.utf8_text(source).unwrap_or("").trim();
-        let Some(open) = text.find('(') else { continue };
-        let name = text[..open].trim().trim_start_matches('[').trim();
-        if !name.eq_ignore_ascii_case("HandlerFunctions") {
-            continue;
-        }
-        let inner = text[open + 1..]
-            .trim_end_matches(']')
-            .trim_end_matches(')')
-            .trim()
-            .trim_matches('\'');
-        return inner
-            .split(',')
-            .map(|handler| {
-                handler
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string()
-            })
-            .filter(|handler| !handler.is_empty())
-            .collect();
-    }
-    Vec::new()
+    procedure_attributes(proc_node)
+        .into_iter()
+        .flat_map(|attribute| al_syntax::handler_list_entries(attribute, source))
+        .map(|entry| entry.name)
+        .collect()
 }
 
 /// The attributes of a procedure: those inside its declaration and those right

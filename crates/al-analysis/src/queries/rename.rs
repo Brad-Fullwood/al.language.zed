@@ -114,6 +114,10 @@ pub enum RenameError {
         object: String,
         path: String,
     },
+    /// A `[HandlerFunctions]` list names the procedure, and a comma in the new
+    /// name would split it into two entries.
+    #[error("'{old_name}' is in a [HandlerFunctions] list, which separates names with commas, so it cannot be renamed to '{new_name}'")]
+    HandlerListComma { old_name: String, new_name: String },
     /// The rename has an edit for a UTF-16 file. The edit paths write UTF-8.
     #[error("the rename would edit '{path}', which is UTF-16; save it as UTF-8 and rename again")]
     Utf16File { path: String },
@@ -335,6 +339,9 @@ fn rename_edits(
     if let Some(target) = &subscriber_target {
         merge_subscriber_edits(&mut edits, subscriber_edits(target, &tree, &text, new_name));
     }
+    edits.extend(handler_list_edits(
+        uri, &text, &tree, &targets, clean_name, new_name,
+    )?);
     if !edits.is_empty() {
         edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
         changes.push((uri.clone(), edits));
@@ -386,6 +393,9 @@ fn rename_edits(
                 subscriber_edits(target, file_tree, file_text, new_name),
             );
         }
+        edits.extend(handler_list_edits(
+            &file_uri, file_text, file_tree, &targets, clean_name, new_name,
+        )?);
         if !edits.is_empty() {
             edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
             changes.push((file_uri, edits));
@@ -402,6 +412,11 @@ fn rename_edits(
 use super::binding::{self, decl_loc, BindKey};
 
 mod capture;
+mod handler_list;
+#[cfg(test)]
+mod test_support;
+pub(crate) use handler_list::handler_list_uses;
+
 pub(in crate::queries) mod interface_family;
 
 fn node_decl_loc(
@@ -760,6 +775,32 @@ fn resolve_publisher_object(
         entry.name.clone(),
         (entry.id > 0).then_some(i64::from(entry.id)),
     ))
+}
+
+/// The edits that rewrite the procedures at `targets` in the handler lists of
+/// one file. A list spells a name without double quotes.
+fn handler_list_edits(
+    uri: &Url,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    targets: &[BindKey],
+    old_name: &str,
+    new_name: &RenameName,
+) -> Result<Vec<TextEdit>, RenameError> {
+    let uses = handler_list_uses(uri, text, tree, targets, old_name);
+    if !uses.is_empty() && new_name.clean.contains(',') {
+        return Err(RenameError::HandlerListComma {
+            old_name: old_name.to_string(),
+            new_name: new_name.clean.clone(),
+        });
+    }
+    Ok(uses
+        .iter()
+        .map(|range| TextEdit {
+            range: al_syntax::ts_range_to_syntax(range, text.as_bytes()).into(),
+            new_text: new_name.clean.replace('\'', "''"),
+        })
+        .collect())
 }
 
 /// The edits that rewrite `target` in every `[EventSubscriber]` of one file.
