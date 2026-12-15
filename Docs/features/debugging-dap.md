@@ -291,11 +291,17 @@ protocol handling to enforce
 can't. AL still *executes* on the BC runtime. The adapter controls and inspects that runtime and does
 not reimplement it.
 
-The service-backed contract is `make live-bc-contracts`. Its step that starts the test needs the TestRunnerHub client that is not built yet. It drives the real
-DAP framing and BC service through launch compilation, publication, attach,
-breakpoint verification, stack/scopes/locals, evaluation, step, continue, and
-disconnect. The profile requires explicit AAD configuration, test identity,
-breakpoint, evaluation expression, BC version, and bearer token. The default
+The adapter sends `initialized` after `launch` or `attach`, not after `initialize`: a live session
+sends it when Business Central reports the debugger attached, a snapshot replay sends it after the
+launch response. A client sends `launch` or `attach` right after the `initialize` response.
+`crates/al-test-harness/tests/dap_sequencing.rs` checks that order against a replay and against
+scripted adapters, without Business Central.
+
+The service-backed contract is `make live-bc-contracts`. It publishes the fixture, then drives the real
+DAP framing and BC service through attach with `breakOnNext` set to `WebServiceClient`, breakpoint
+verification, stack/scopes/locals, evaluation, step, continue, and disconnect. The request that
+binds and stops is a GET on the fixture's API page. The profile requires explicit AAD
+configuration, test identity, BC version, and bearer token. The default
 repository fixture supplies the test/breakpoint details from tenant and
 environment inputs. Missing external inputs exit as `UNAVAILABLE`, never passed.
 

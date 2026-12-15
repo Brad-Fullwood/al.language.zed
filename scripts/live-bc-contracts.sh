@@ -142,8 +142,6 @@ prepare_repository_fixture() {
     export AL_LIVE_BC_TEST_METHOD="PublishDebugAndSnapshot"
     export AL_LIVE_BC_BREAKPOINT_FILE="$breakpoint_file"
     export AL_LIVE_BC_BREAKPOINT_LINE="$breakpoint_line"
-    export AL_LIVE_BC_EVAL="ObservedValue"
-    export AL_LIVE_BC_EXPECT_EVAL="42"
 }
 
 if [[ -z "${AL_LIVE_BC_PROJECT:-}" ]]; then
@@ -158,7 +156,6 @@ required=(
     AL_LIVE_BC_TEST_METHOD
     AL_LIVE_BC_BREAKPOINT_FILE
     AL_LIVE_BC_BREAKPOINT_LINE
-    AL_LIVE_BC_EVAL
     AL_LIVE_BC_VERSION
 )
 for name in "${required[@]}"; do

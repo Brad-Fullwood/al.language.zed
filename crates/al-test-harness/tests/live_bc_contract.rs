@@ -4,22 +4,21 @@
 //! `make live-bc-contracts`. Missing inputs are not a pass: the Make target
 //! exits 2 before Cargo starts, and a direct ignored run reports UNAVAILABLE.
 
-use std::collections::VecDeque;
-use std::error::Error;
+#[path = "support/dap_client.rs"]
+mod dap_client;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use al_bc::launch::{find_launch_config, AuthMethod, BcServerConfig};
-use al_test::test_runner::TestRunnerClient;
 use al_test_harness::{al_explorer_binary, al_lsp_binary};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
-use tokio::time::timeout;
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::time::{timeout_at, Instant};
 
-type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+use dap_client::{AdapterProcess, AnyResult, DapClient, Stop};
 
 fn failure(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -61,7 +60,7 @@ fn selected_server_config(project: &Path, name: &str) -> AnyResult<BcServerConfi
         })
 }
 
-fn breakpoint_path(project: &Path, configured: &str) -> AnyResult<PathBuf> {
+fn check_breakpoint_file(project: &Path, configured: &str) -> AnyResult<()> {
     let path = Path::new(configured);
     let path = if path.is_absolute() {
         path.to_path_buf()
@@ -81,7 +80,7 @@ fn breakpoint_path(project: &Path, configured: &str) -> AnyResult<PathBuf> {
         ))
         .into());
     }
-    Ok(canonical)
+    Ok(())
 }
 
 /// Run `al-explorer --json <args> --tenant <tenant>` in the project. Every call
@@ -160,10 +159,7 @@ struct LiveContract {
     codeunit_name: String,
     method: String,
     breakpoint_file: String,
-    breakpoint: PathBuf,
     breakpoint_line: u32,
-    expression: String,
-    expected_expression: Option<String>,
     bc_version: String,
     operation_timeout: Duration,
     timeout_ms: u64,
@@ -198,13 +194,11 @@ impl LiveContract {
         if breakpoint_line == 0 {
             return Err(failure("AL_LIVE_BC_BREAKPOINT_LINE must be 1-based").into());
         }
-        let expression = required_env("AL_LIVE_BC_EVAL")?;
-        let expected_expression = std::env::var("AL_LIVE_BC_EXPECT_EVAL").ok();
         let bc_version = required_env("AL_LIVE_BC_VERSION")?;
         let operation_timeout = timeout_duration()?;
         let timeout_ms = u64::try_from(operation_timeout.as_millis())
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
-        let breakpoint = breakpoint_path(&project, &breakpoint_file)?;
+        check_breakpoint_file(&project, &breakpoint_file)?;
         let server = selected_server_config(&project, &config_name)?;
         if server.authentication != AuthMethod::AAD {
             return Err(failure(format!(
@@ -223,10 +217,7 @@ impl LiveContract {
             codeunit_name,
             method,
             breakpoint_file,
-            breakpoint,
             breakpoint_line,
-            expression,
-            expected_expression,
             bc_version,
             operation_timeout,
             timeout_ms,
@@ -264,175 +255,6 @@ impl Drop for DaemonGuard {
     }
 }
 
-struct DapClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-    stderr_task: tokio::task::JoinHandle<Vec<u8>>,
-    pending: VecDeque<Value>,
-    next_seq: i64,
-    operation_timeout: Duration,
-}
-
-impl Drop for DapClient {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        self.stderr_task.abort();
-    }
-}
-
-impl DapClient {
-    async fn spawn(project: &Path, operation_timeout: Duration) -> AnyResult<Self> {
-        let mut child = TokioCommand::new(al_lsp_binary())
-            .arg("--dap")
-            .current_dir(project)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| failure("DAP child has no stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| failure("DAP child has no stdout"))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| failure("DAP child has no stderr"))?;
-        let stderr_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes).await;
-            bytes
-        });
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            stderr_task,
-            pending: VecDeque::new(),
-            next_seq: 1,
-            operation_timeout,
-        })
-    }
-
-    async fn send_request(&mut self, command: &str, arguments: Value) -> AnyResult<i64> {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let message = json!({
-            "seq": seq,
-            "type": "request",
-            "command": command,
-            "arguments": arguments,
-        });
-        let body = serde_json::to_vec(&message)?;
-        self.stdin
-            .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-            .await?;
-        self.stdin.write_all(&body).await?;
-        self.stdin.flush().await?;
-        Ok(seq)
-    }
-
-    async fn read_message(&mut self) -> AnyResult<Value> {
-        const MAX_HEADER_BYTES: usize = 16 * 1024;
-        const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
-        let read = async {
-            let mut header = Vec::new();
-            loop {
-                let mut byte = [0u8; 1];
-                self.stdout.read_exact(&mut byte).await?;
-                header.push(byte[0]);
-                if header.len() > MAX_HEADER_BYTES {
-                    return Err(failure("DAP response header exceeded 16 KiB").into());
-                }
-                if header.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let header = std::str::from_utf8(&header)?;
-            let length = header
-                .lines()
-                .find_map(|line| line.strip_prefix("Content-Length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .ok_or_else(|| failure("DAP response omitted Content-Length"))?;
-            if length > MAX_BODY_BYTES {
-                return Err(failure("DAP response body exceeded 20 MiB").into());
-            }
-            let mut body = vec![0u8; length];
-            self.stdout.read_exact(&mut body).await?;
-            Ok(serde_json::from_slice(&body)?)
-        };
-        timeout(self.operation_timeout, read)
-            .await
-            .map_err(|_| failure("timed out waiting for DAP message"))?
-    }
-
-    async fn response(&mut self, request_seq: i64) -> AnyResult<Value> {
-        if let Some(index) = self.pending.iter().position(|message| {
-            message["type"] == "response" && message["request_seq"] == request_seq
-        }) {
-            return Ok(self.pending.remove(index).expect("pending response"));
-        }
-        loop {
-            let message = self.read_message().await?;
-            if message["type"] == "response" && message["request_seq"] == request_seq {
-                return Ok(message);
-            }
-            self.pending.push_back(message);
-        }
-    }
-
-    async fn event(&mut self, name: &str) -> AnyResult<Value> {
-        if let Some(index) = self
-            .pending
-            .iter()
-            .position(|message| message["type"] == "event" && message["event"] == name)
-        {
-            return Ok(self.pending.remove(index).expect("pending event"));
-        }
-        loop {
-            let message = self.read_message().await?;
-            if message["type"] == "event" && message["event"] == name {
-                return Ok(message);
-            }
-            self.pending.push_back(message);
-        }
-    }
-
-    async fn successful_request(&mut self, command: &str, arguments: Value) -> AnyResult<Value> {
-        let seq = self.send_request(command, arguments).await?;
-        let response = self.response(seq).await?;
-        if response["success"] != true {
-            return Err(failure(format!(
-                "DAP {command} failed: {}",
-                response["message"].as_str().unwrap_or("<no message>")
-            ))
-            .into());
-        }
-        Ok(response)
-    }
-
-    fn output_text(&self) -> String {
-        self.pending
-            .iter()
-            .filter(|message| message["type"] == "event" && message["event"] == "output")
-            .filter_map(|message| message["body"]["output"].as_str())
-            .collect::<String>()
-    }
-
-    async fn disconnect_and_wait(&mut self) -> AnyResult<()> {
-        self.successful_request("disconnect", json!({"terminateDebuggee": false}))
-            .await?;
-        timeout(Duration::from_secs(30), self.child.wait())
-            .await
-            .map_err(|_| failure("DAP process did not exit after disconnect"))??;
-        Ok(())
-    }
-}
-
 async fn publish_succeeds_on_http_status(project: &Path, config_name: &str) -> AnyResult<()> {
     let workspace = al_workspace::Workspace::new();
     *workspace.config.write().await = al_project::config::AlConfig::load_effective(project)?;
@@ -457,167 +279,173 @@ async fn publish_succeeds_on_http_status(project: &Path, config_name: &str) -> A
     Ok(())
 }
 
+/// What the trigger of the fixture's API page holds on the snappoint line: the
+/// sum of `Counter mod 7` for 1 to 200000.
+const TOTAL_AT_BREAKPOINT: i64 = 599_997;
+
+/// Time kept from the DAP budget to disconnect after a failure.
+const DAP_CLEANUP: Duration = Duration::from_secs(30);
+
+/// Attach to the next web service session, stop in the fixture's API page,
+/// read its variables, step and let the request finish. The whole exchange
+/// and its cleanup share `operation_timeout`.
+///
+/// Attach is the request that binds to another client's session. Launch binds
+/// to the browser session whose URL it opens.
 async fn exercise_native_dap(contract: &LiveContract) -> AnyResult<()> {
-    let mut dap = DapClient::spawn(&contract.project, contract.operation_timeout).await?;
-    let initialize = dap
-        .successful_request(
-            "initialize",
-            json!({
-                "adapterID": "al",
-                "clientID": "live-bc-contract",
-                "linesStartAt1": true,
-                "columnsStartAt1": true,
-                "pathFormat": "path",
-            }),
-        )
-        .await?;
-    if initialize["body"]["supportsConfigurationDoneRequest"] != true
-        || initialize["body"]["supportsConditionalBreakpoints"] != true
+    let end = Instant::now() + contract.operation_timeout;
+    // The company lookup is a web service request too, so it is done before
+    // the debugger waits for the next one.
+    let api = ApiClient::connect(contract).await?;
+    let page = api.fixture_url();
+
+    let mut session = AdapterProcess::spawn(
+        &al_lsp_binary(),
+        &contract.project,
+        contract.operation_timeout,
+    )?;
+    session
+        .client
+        .set_deadline(end - DAP_CLEANUP.min(contract.operation_timeout / 2));
+    let outcome = debug_one_request(contract, &mut session.client, api, page).await;
+    session.client.set_deadline(end);
+    let cleanup = session.disconnect().await;
+    outcome?;
+    cleanup
+}
+
+async fn debug_one_request(
+    contract: &LiveContract,
+    dap: &mut DapClient<ChildStdout, ChildStdin>,
+    api: ApiClient,
+    page: String,
+) -> AnyResult<()> {
+    // Adapter sequencing: attach right after the initialize response.
+    dap.initialize("live-bc-contract").await?;
+    let mut arguments = contract.server.debug_args.clone();
+    let fields = arguments
+        .as_object_mut()
+        .ok_or_else(|| failure("selected launch configuration is not a JSON object"))?;
+    fields.insert("request".to_string(), json!("attach"));
+    fields.insert("breakOnNext".to_string(), json!("WebServiceClient"));
+    dap.request("attach", arguments).await?;
+
+    // Client attachment. Business Central reports the attachment when a
+    // session binds. When it has not done so on its own, the request below is
+    // the session that binds.
+    let mut request = None;
+    if !dap
+        .event_within("initialized", Duration::from_secs(5))
+        .await?
     {
-        return Err(failure(format!(
-            "DAP initialize capabilities are incomplete: {initialize}"
-        ))
-        .into());
+        request = Some(spawn_get(&api, &page));
     }
     dap.event("initialized").await?;
 
-    let mut launch_args = contract.server.debug_args.clone();
-    let launch = launch_args
-        .as_object_mut()
-        .ok_or_else(|| failure("selected launch configuration is not a JSON object"))?;
-    launch.insert("request".to_string(), json!("launch"));
-    launch.insert("launchBrowser".to_string(), json!(false));
-    launch.insert("breakOnNext".to_string(), json!("WebServiceClient"));
-    dap.successful_request("launch", launch_args).await?;
-    let launch_output = dap.output_text();
-    for expected in [
-        "Compilation succeeded.",
-        "Package published successfully.",
-        "Debug session started.",
-    ] {
-        if !launch_output.contains(expected) {
-            return Err(failure(format!(
-                "DAP launch output omitted {expected:?}:\n{launch_output}"
-            ))
-            .into());
+    let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
+    let source = contract.project.join(SNAPPOINT_FILE);
+    let source = source
+        .to_str()
+        .ok_or_else(|| failure("the project path is not UTF-8"))?;
+    let breakpoints = dap.set_breakpoints(source, &[u32::try_from(line)?]).await?;
+    dap.request("configurationDone", json!({})).await?;
+    dap.wait_until_verified(&breakpoints).await?;
+
+    // Trigger the code under test.
+    let request = request.unwrap_or_else(|| spawn_get(&api, &page));
+
+    let stop = dap.stopped().await?;
+    expect_stop(&stop, line)?;
+    let locals = dap.scope(stop.frame, "Locals").await?;
+    for name in ["Counter", "Total"] {
+        if !locals
+            .iter()
+            .any(|(local, _)| local.eq_ignore_ascii_case(name))
+        {
+            return Err(failure(format!("the locals omit {name}: {locals:?}")).into());
         }
     }
+    expect_total(
+        &dap.evaluate(stop.frame, "Total").await?,
+        TOTAL_AT_BREAKPOINT,
+    )?;
 
-    let breakpoints = dap
-        .successful_request(
-            "setBreakpoints",
-            json!({
-                "source": {"path": contract.breakpoint},
-                "breakpoints": [{"line": contract.breakpoint_line}],
-                "sourceModified": false,
-            }),
-        )
+    dap.request("next", json!({"threadId": stop.thread}))
         .await?;
-    if breakpoints["body"]["breakpoints"][0]["verified"] != true {
-        return Err(failure(format!(
-            "Business Central did not verify the requested breakpoint: {breakpoints}"
-        ))
-        .into());
-    }
-    dap.successful_request("configurationDone", json!({}))
-        .await?;
+    let stop = dap.stopped().await?;
+    expect_stop(&stop, line + 1)?;
+    expect_total(
+        &dap.evaluate(stop.frame, "Total").await?,
+        TOTAL_AT_BREAKPOINT + 1,
+    )?;
 
-    let runner = TestRunnerClient;
-    let codeunit_name_owned = contract.codeunit_name.clone();
-    let method_owned = contract.method.clone();
-    let codeunit_id = contract.codeunit_id;
-    let run = tokio::spawn(async move {
-        runner
-            .run_codeunit(codeunit_id, &codeunit_name_owned, Some(&method_owned))
-            .await
-    });
-
-    let stopped = dap.event("stopped").await?;
-    if stopped["body"]["threadId"] != 1 {
-        return Err(failure(format!("DAP stopped event omitted thread 1: {stopped}")).into());
-    }
-    let threads = dap.successful_request("threads", json!({})).await?;
-    if threads["body"]["threads"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-    {
-        return Err(failure(format!("DAP threads response is empty: {threads}")).into());
-    }
-    let stack = dap
-        .successful_request("stackTrace", json!({"threadId": 1}))
+    // The trigger runs once per record, so clear the breakpoint first.
+    dap.set_breakpoints(source, &[]).await?;
+    dap.request("continue", json!({"threadId": stop.thread}))
         .await?;
-    let frames = stack["body"]["stackFrames"]
-        .as_array()
-        .ok_or_else(|| failure(format!("DAP stackFrames is not an array: {stack}")))?;
-    let frame_id = frames
-        .first()
-        .and_then(|frame| frame["id"].as_i64())
-        .ok_or_else(|| failure(format!("DAP stack trace has no frame ID: {stack}")))?;
-    let scopes = dap
-        .successful_request("scopes", json!({"frameId": frame_id}))
-        .await?;
-    let locals_reference = scopes["body"]["scopes"]
-        .as_array()
-        .and_then(|scopes| {
-            scopes.iter().find(|scope| {
-                scope["name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("locals"))
-            })
-        })
-        .and_then(|scope| scope["variablesReference"].as_i64())
-        .ok_or_else(|| failure(format!("DAP locals scope is missing: {scopes}")))?;
-    let variables = dap
-        .successful_request("variables", json!({"variablesReference": locals_reference}))
-        .await?;
-    if variables["body"]["variables"]
-        .as_array()
-        .is_none_or(Vec::is_empty)
-    {
-        return Err(failure(format!(
-            "DAP locals are empty at the configured breakpoint: {variables}"
-        ))
-        .into());
-    }
-    let evaluated = dap
-        .successful_request(
-            "evaluate",
-            json!({
-                "expression": contract.expression,
-                "frameId": frame_id,
-                "context": "watch",
-            }),
-        )
-        .await?;
-    let evaluated_value = evaluated["body"]["result"]
-        .as_str()
-        .ok_or_else(|| failure(format!("DAP evaluate returned no result: {evaluated}")))?;
-    if let Some(expected) = contract.expected_expression.as_deref() {
-        if evaluated_value != expected {
-            return Err(failure(format!(
-                "DAP evaluate mismatch: expected {expected:?}, got {evaluated_value:?}"
-            ))
-            .into());
-        }
-    }
-
-    dap.successful_request("next", json!({"threadId": 1}))
-        .await?;
-    dap.event("stopped").await?;
-    dap.successful_request("continue", json!({"threadId": 1}))
-        .await?;
-
-    let test_result = timeout(contract.operation_timeout, run)
+    let status = timeout_at(dap.deadline(), request)
         .await
-        .map_err(|_| failure("live BC test did not complete after continue"))???;
-    if test_result.failed != 0 || test_result.passed == 0 {
+        .map_err(|_| failure("the API request did not finish after continue"))???;
+    if !status.is_success() {
+        return Err(failure(format!("the debugged API request answered {status}")).into());
+    }
+    Ok(())
+}
+
+fn expect_stop(stop: &Stop, line: usize) -> AnyResult<()> {
+    let file = Path::new(&stop.source)
+        .file_name()
+        .and_then(|name| name.to_str());
+    if usize::try_from(stop.line).ok() != Some(line) || file != SNAPPOINT_FILE.rsplit('/').next() {
         return Err(failure(format!(
-            "live BC test failed after DAP stepping: {test_result:?}"
+            "expected a stop at {SNAPPOINT_FILE}:{line}, got {stop:?}"
         ))
         .into());
     }
-    dap.disconnect_and_wait().await?;
     Ok(())
+}
+
+/// Compare an integer the server formatted, which may group the digits.
+fn expect_total(shown: &str, expected: i64) -> AnyResult<()> {
+    let digits: String = shown
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.parse() != Ok(expected) {
+        return Err(failure(format!("expected Total = {expected}, got {shown:?}")).into());
+    }
+    Ok(())
+}
+
+/// A GET in the background, aborted when the handle is dropped.
+fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop {
+    let request = api.get(url);
+    AbortOnDrop(tokio::spawn(async move {
+        let response = request.send().await?;
+        let status = response.status();
+        // Read the body so the server finishes the request.
+        response.bytes().await?;
+        Ok(status)
+    }))
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<reqwest::Result<reqwest::StatusCode>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl std::future::Future for AbortOnDrop {
+    type Output = Result<reqwest::Result<reqwest::StatusCode>, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(context)
+    }
 }
 
 fn exercise_cli_live_test_and_snapshots(contract: &LiveContract) -> AnyResult<()> {
@@ -763,8 +591,6 @@ fn generated_fixture_preflight_with_bash_env(
         "AL_LIVE_BC_TEST_METHOD",
         "AL_LIVE_BC_BREAKPOINT_FILE",
         "AL_LIVE_BC_BREAKPOINT_LINE",
-        "AL_LIVE_BC_EVAL",
-        "AL_LIVE_BC_EXPECT_EVAL",
         "AL_LIVE_BC_TENANT",
         "AL_LIVE_BC_ENVIRONMENT",
         "AL_LIVE_BC_VERSION",
@@ -994,72 +820,89 @@ struct Activity {
     last_status: u16,
 }
 
-/// Standard API GETs on the Sandbox. Each one is a WebServiceClient session
-/// on the server, which is what the snapshot and profiling steps arm for.
-/// `heavy` adds the large reads (general ledger entries, items) that give a
-/// sampling profile something to sample.
-async fn generate_activity(
-    contract: &LiveContract,
-    duration: Duration,
-    heavy: bool,
-) -> AnyResult<Activity> {
-    let token = al_bc::http_auth::access_token_from_env()?
-        .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?;
-    let base = api_base(contract)?;
-    let client = reqwest::Client::new();
-    let get = |url: String| {
-        let client = client.clone();
-        let token = token.clone();
-        async move {
-            client
-                .get(url)
-                .bearer_auth(token)
-                .header("Accept", "application/json")
-                .send()
-                .await
+/// GETs on the Sandbox's API in one company.
+#[derive(Clone)]
+struct ApiClient {
+    http: reqwest::Client,
+    token: String,
+    base: String,
+    company: String,
+}
+
+impl ApiClient {
+    /// Resolve the company. The lookup is itself a web service session, so
+    /// call this before arming a debugger, snapshot or profile for the next
+    /// one.
+    async fn connect(contract: &LiveContract) -> AnyResult<Self> {
+        let mut client = Self {
+            http: reqwest::Client::new(),
+            token: al_bc::http_auth::access_token_from_env()?
+                .ok_or_else(|| failure("UNAVAILABLE: BC_ACCESS_TOKEN or BC_TOKEN is required"))?,
+            base: api_base(contract)?,
+            company: String::new(),
+        };
+        let companies = client
+            .get(&format!("{}/v2.0/companies", client.base))
+            .send()
+            .await?;
+        if !companies.status().is_success() {
+            return Err(failure(format!(
+                "GET /api/v2.0/companies answered {}",
+                companies.status()
+            ))
+            .into());
         }
-    };
-    let companies = get(format!("{base}/v2.0/companies")).await?;
-    if !companies.status().is_success() {
-        return Err(failure(format!(
-            "GET /api/v2.0/companies answered {}",
-            companies.status()
-        ))
-        .into());
+        let body: Value = companies.json().await?;
+        client.company = body["value"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["name"] == "CRONUS UK Ltd.")
+                    .or_else(|| rows.first())
+            })
+            .and_then(|row| row["id"].as_str())
+            .ok_or_else(|| failure("the Sandbox lists no company"))?
+            .to_string();
+        Ok(client)
     }
-    let body: Value = companies.json().await?;
-    let company = body["value"]
-        .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| row["name"] == "CRONUS UK Ltd.")
-                .or_else(|| rows.first())
-        })
-        .and_then(|row| row["id"].as_str())
-        .ok_or_else(|| failure("the Sandbox lists no company"))?
-        .to_string();
-    let mut urls = vec![
-        // The fixture's API page runs AL code that a snappoint and a sampling
-        // profile can see.
-        format!("{base}/alzed/contract/v1.0/companies({company})/liveCustomers"),
-        format!("{base}/v2.0/companies({company})/customers"),
-        format!("{base}/v2.0/companies({company})/salesInvoices"),
-    ];
-    if heavy {
-        urls.push(format!(
-            "{base}/v2.0/companies({company})/generalLedgerEntries?$top=5000"
-        ));
-        urls.push(format!("{base}/v2.0/companies({company})/items?$top=2000"));
+
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(url)
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
     }
+
+    /// The fixture's API page, whose AL code a debugger, a snappoint and a
+    /// sampling profile can see.
+    fn fixture_url(&self) -> String {
+        format!(
+            "{}/alzed/contract/v1.0/companies({})/liveCustomers",
+            self.base, self.company
+        )
+    }
+
+    fn standard_url(&self, resource: &str) -> String {
+        format!("{}/v2.0/companies({})/{resource}", self.base, self.company)
+    }
+}
+
+/// Repeat the GETs for `duration`. Each one is a WebServiceClient session on
+/// the server, which is what the snapshot and profiling steps arm for.
+async fn generate_activity(
+    api: &ApiClient,
+    urls: &[String],
+    duration: Duration,
+) -> AnyResult<Activity> {
     let mut activity = Activity {
-        requests: 1,
+        requests: 0,
         failures: 0,
-        last_status: 200,
+        last_status: 0,
     };
     let deadline = std::time::Instant::now() + duration;
     loop {
-        for url in &urls {
-            let response = get(url.clone()).await?;
+        for url in urls {
+            let response = api.get(url).send().await?;
             activity.requests += 1;
             activity.last_status = response.status().as_u16();
             if !response.status().is_success() {
@@ -1082,20 +925,10 @@ async fn step_publish(contract: &LiveContract) -> AnyResult<Outcome> {
 }
 
 /// DAP attach, breakpoint, stepping and evaluate (Debugger hub, dev/debug).
-/// The breakpoint is hit by running the test codeunit through
-/// `TestRunnerClient::run_codeunit`, which returns `LiveBcNotImplemented`
-/// until the TestRunnerHub client exists. The step cannot pass,
-/// so it is reported SKIP. `AL_LIVE_BC_TRY_DAP=1` runs it.
+/// A GET on the fixture's API page is the session that binds and stops.
 async fn step_dap(contract: &LiveContract) -> AnyResult<Outcome> {
-    if std::env::var("AL_LIVE_BC_TRY_DAP").as_deref() != Ok("1") {
-        return Ok(Outcome::Skip(
-            "the breakpoint needs a live test run, and TestRunnerClient::run_codeunit \
-             returns LiveBcNotImplemented"
-                .to_string(),
-        ));
-    }
     exercise_native_dap(contract).await?;
-    pass("breakpoint verified, hit, locals and evaluate answered")
+    pass("breakpoint verified and hit, locals, evaluate, step and disconnect answered")
 }
 
 /// live test run (TestRunnerHub). The client does not exist
@@ -1124,6 +957,7 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
 /// snapshot debugging (snapshotdebugger attach, status, finish, then show)
 async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
+    let api = ApiClient::connect(contract).await?;
     let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
     let snap = format!("{SNAPPOINT_FILE}:{line}");
     let started = cli_json(
@@ -1148,7 +982,16 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
         })?
         .to_string();
     let before = cli_json(contract, &["snapshot", "status", "--context", &context]);
-    let activity = generate_activity(contract, Duration::from_secs(5), false).await;
+    let activity = generate_activity(
+        &api,
+        &[
+            api.fixture_url(),
+            api.standard_url("customers"),
+            api.standard_url("salesInvoices"),
+        ],
+        Duration::from_secs(5),
+    )
+    .await;
     // The server forgets a session that has run, so a status after the
     // activity may answer 404. It is reported, not required.
     let after = cli_json(contract, &["snapshot", "status", "--context", &context]);
@@ -1192,6 +1035,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
 /// profiling (snapshotdebugger attach with ExecutionContext Profiling, sampling)
 async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
+    let api = ApiClient::connect(contract).await?;
     let started = cli_json(
         contract,
         &[
@@ -1215,7 +1059,8 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(60);
-    let activity = generate_activity(contract, Duration::from_secs(seconds), true).await;
+    let activity =
+        generate_activity(&api, &[api.fixture_url()], Duration::from_secs(seconds)).await;
     let status = cli_json(contract, &["profile", "status", "--context", &context]);
     let stopped = cli_json(contract, &["profile", "stop", "--context", &context]);
     let activity = activity?;

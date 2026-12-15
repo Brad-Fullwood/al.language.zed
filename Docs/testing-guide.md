@@ -13,7 +13,7 @@ real output (or inspect the screenshot), not just an exit code.
 | tree-sitter grammar or generator | Grammar crate/generator tests, fixture build, and `tree-sitter-al/tests/run_repo_tests.sh` |
 | `languages/al/*.scm`, `extension.toml`, language-server wiring, in-editor behavior | GUI e2e: `crates/al-test-harness/editor-e2e/drive.sh`, then **open the screenshot** |
 | Native `.app` emit / `alc` / live semantic bridge | env-gated harness tests with `AL_TOOL_PATH=…` (see below) |
-| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The DAP attach and live test run steps are reported as SKIP until the TestRunnerHub client exists |
+| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The live test run step is reported as SKIP until the TestRunnerHub client exists. The order of a debug session without a tenant: `cargo test -p al-test-harness --test dap_sequencing` |
 | Generated artifacts (`languages/al`, grammar, themes) | `make repro-artifacts` (and `scripts/check-release-hygiene.sh`) |
 | Anything you intend to release | `make release-dryrun` |
 
@@ -244,8 +244,6 @@ AL_LIVE_BC_TEST_CODEUNIT_NAME='Live Contract Tests' \
 AL_LIVE_BC_TEST_METHOD='PublishDebugAndSnapshot' \
 AL_LIVE_BC_BREAKPOINT_FILE='src/LiveContractTests.Codeunit.al' \
 AL_LIVE_BC_BREAKPOINT_LINE=13 \
-AL_LIVE_BC_EVAL='ObservedValue' \
-AL_LIVE_BC_EXPECT_EVAL='42' \
 AL_LIVE_BC_VERSION='26.5.0.0' \
 BC_ACCESS_TOKEN='<headless AAD bearer token>' \
   make live-bc-contracts
@@ -256,19 +254,19 @@ SKIP(reason) with the BC API it hits, and the test fails if any step FAILs. A
 summary table is printed at the end. Every `al-explorer` call the test makes
 carries `--tenant`. A custom project needs the same pieces as the fixture: a
 test codeunit with the supplied breakpoint, and an API page
-(`src/LiveContractApi.Page.al`, with a `LIVE_BC_SNAPPOINT` marker line inside
-code that runs on every read) so snapshot debugging and profiling have AL code
-to capture and sample.
+(`src/LiveContractApi.Page.al`, with the loop and the `LIVE_BC_SNAPPOINT` marker
+line of the fixture) so debugging, snapshot debugging and profiling have AL code
+to stop in, capture and sample.
 
 1. **publish** (`POST dev/apps`): the shared publish pipeline, which must report
    a completed upload/install step. The symbol download runs first so the
    compile finds the base app.
 2. **DAP attach**: native DAP over its real `Content-Length` transport through
-   initialize, launch compile/publish/attach, verified breakpoint, threads,
-   stack, scopes, locals, evaluate, step, continue, and disconnect. The
-   breakpoint is hit by running the test codeunit, which needs the same
-   TestRunnerHub client as step 3, so the step reports SKIP and names that
-   reason. `AL_LIVE_BC_TRY_DAP=1` runs it.
+   initialize, attach to the next web service session, verified breakpoint,
+   threads, stack, scopes, locals, evaluate, step, continue, and disconnect.
+   A GET on the fixture's API page is the session that binds. The step checks
+   the line it stops on and the value of `Total` before and after a step. The
+   whole exchange has one deadline, `AL_LIVE_BC_TIMEOUT_SECS` (default 300).
 3. **live test run**: SKIP, because running the
    test needs a client for BC's SignalR TestRunnerHub, which is not built yet.
 4. **snapshot debugging** (`snapshotdebugger/attach|status|finish`): start with

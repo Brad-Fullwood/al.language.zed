@@ -24,7 +24,7 @@ libc = { workspace = true }
 [dev-dependencies]
 reqwest = { workspace = true }
 al-analysis = { path = "../al-analysis", version = "0.1.0" }
-al-bc = { path = "../al-bc", version = "0.1.0" }
+al-bc = { path = "../al-bc", version = "0.1.0", features = ["test-support"] }
 al-compile = { path = "../al-compile", version = "0.1.0" }
 al-emit = { path = "../al-emit", version = "0.1.0" }
 al-project = { path = "../al-project", version = "0.1.0" }

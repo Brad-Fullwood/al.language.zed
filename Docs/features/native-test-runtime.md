@@ -406,8 +406,6 @@ starts `Not supported by the local runtime:` and names the construct. `asserterr
 that error, so a test that expects an error does not pass on a gap. The differences from BC that
 remain in local runs are listed in [current limitations](../current-limitations.md#native-test-runtime).
 
-`make live-bc-contracts` checks publish, snapshot debugging, profiling and the symbol download against a tenant
-and environment you supply. Its DAP control loop and its live test run are reported SKIP until the TestRunnerHub
-client exists, because both start a test through the client that is not built (`AL_LIVE_BC_TRY_DAP=1` runs the DAP
-step). The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
+`make live-bc-contracts` checks publish, the DAP control loop, snapshot debugging, profiling and the symbol download
+against a tenant and environment you supply. Its live test run is reported SKIP until the TestRunnerHub client exists. The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
 so a plain `cargo test` run does not count it as a pass.
