@@ -14,6 +14,8 @@ Other global flags, which work on every subcommand:
 | `--fields a,b,c` | Keep only these fields on each row |
 | `--scope workspace\|packages\|all` | Which code `impact` (and `impact --table`), `entrypoints`, `intercept` and `graph` report on. The result reports `outOfScopeCount` |
 | `--timeout-ms N` | Per-request deadline, overriding `AL_REQUEST_TIMEOUT_MS`. It also bounds the connect before the request, a daemon start included. A request that reaches it while the dependency source index is making progress or the call graph is building keeps waiting, up to 600 s from when it was sent |
+| `--tenant GUID`, `--purpose TEXT` | The cloud tenant a command may connect to, and the customer issue for a customer tenant. See [project trust](../features/project-trust.md#tenant-registry-and---tenant) |
+| `--ask-tenant` | Ask for both on the terminal when they are not on the command line. The editor tasks use it. Without a terminal the command refuses with exit code 3 |
 
 The projection flags are the daemon's `limit`, `offset`, `fields` and `scope` parameters, described
 in the [daemon method reference](./daemon-methods.md). A command that sets one of them itself keeps
@@ -106,7 +108,7 @@ and writes paths only inside the project it has loaded. See
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
 | `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
-| `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, exit code 3 on refusal) |
+| `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, or `--ask-tenant` to type both, exit code 3 on refusal) |
 
 ## Format, refactor, codegen
 

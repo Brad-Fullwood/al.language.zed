@@ -175,11 +175,7 @@ fn project_root(workspace: &Workspace) -> Result<PathBuf, Failure> {
 fn launch_file(root: &Path) -> Result<al_bc::launch::DebugConfigFile, Failure> {
     al_bc::launch::find_launch_config(root)
         .map_err(|error| invalid(error.to_string()))?
-        .ok_or_else(|| {
-            invalid(
-                "No debug configuration found in project (.zed/debug.json or .vscode/launch.json)",
-            )
-        })
+        .ok_or_else(|| invalid(al_bc::launch::NO_LAUNCH_CONFIGURATION))
 }
 
 /// The debug configuration `name` (the first one when absent) of the project,

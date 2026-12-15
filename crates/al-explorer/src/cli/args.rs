@@ -89,6 +89,12 @@ pub struct Cli {
     /// registry is refused without it. A demo tenant needs none.
     #[arg(long, global = true, value_name = "TEXT")]
     pub purpose: Option<String>,
+
+    /// Ask on the terminal for the tenant GUID, and for a customer tenant the
+    /// purpose, when they are not on the command line. The editor tasks use it.
+    /// Without a terminal the command refuses as it does without this flag.
+    #[arg(long, global = true)]
+    pub ask_tenant: bool,
 }
 
 #[derive(Subcommand)]

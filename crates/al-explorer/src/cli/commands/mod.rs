@@ -3,6 +3,8 @@ pub mod debug;
 pub mod insight;
 pub mod lsp;
 mod response_contract;
+pub mod tenant_prompt;
+mod terminal;
 pub mod trust;
 
 use std::path::PathBuf;

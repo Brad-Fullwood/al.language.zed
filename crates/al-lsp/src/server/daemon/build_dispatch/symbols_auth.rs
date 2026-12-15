@@ -208,24 +208,25 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                     result: None,
                     error: Some(RpcError {
                         code: error_codes::INVALID_PARAMS,
-                        message: al_bc::tenant_guard::missing_tenant_message("authenticate login"),
+                        message: al_bc::tenant_guard::no_typed_tenant().0,
                     }),
                     ..Default::default()
                 };
             };
 
-            let Some((tenant, purpose)) = launch_tenant_for(workspace, requested).await else {
-                return Response {
-                    id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: error_codes::INVALID_PARAMS,
-                        message: format!(
-                            "no launch configuration in this project names tenant {requested}"
-                        ),
-                    }),
-                    ..Default::default()
-                };
+            let (tenant, purpose) = match launch_tenant_for(workspace, requested).await {
+                Ok(found) => found,
+                Err(message) => {
+                    return Response {
+                        id,
+                        result: None,
+                        error: Some(RpcError {
+                            code: error_codes::INVALID_PARAMS,
+                            message,
+                        }),
+                        ..Default::default()
+                    };
+                }
             };
             if let Err(refusal) = al_bc::tenant_guard::guard_cloud_connection(
                 Some(tenant.as_str()),
@@ -362,20 +363,35 @@ fn server_failure(message: impl Into<String>) -> serde_json::Value {
 }
 
 /// The configured tenant that `requested` names, ignoring case, with its
-/// purpose. None when no launch configuration names it.
+/// purpose. The error says whether the project has no launch configuration,
+/// none with a tenant, or only ones for another tenant.
 async fn launch_tenant_for(
     workspace: &Workspace,
     requested: &str,
-) -> Option<(String, Option<String>)> {
+) -> Result<(String, Option<String>), String> {
     let guard = workspace.project.read().await;
-    let project = guard.as_ref()?;
-    project.server_configs.iter().find_map(|cfg| {
-        let tenant = cfg.tenant.as_deref()?;
-        tenant.eq_ignore_ascii_case(requested).then(|| {
+    let configs = guard
+        .as_ref()
+        .map(|project| project.server_configs.as_slice())
+        .unwrap_or_default();
+    if configs.is_empty() {
+        return Err(al_bc::launch::NO_LAUNCH_CONFIGURATION.to_string());
+    }
+    let named: Vec<(&str, &al_bc::launch::BcServerConfig)> = configs
+        .iter()
+        .filter_map(|cfg| Some((cfg.tenant.as_deref()?, cfg)))
+        .collect();
+    if named.is_empty() {
+        return Err(al_bc::tenant_guard::no_configured_tenant().0);
+    }
+    named
+        .into_iter()
+        .find(|(tenant, _)| tenant.eq_ignore_ascii_case(requested))
+        .map(|(tenant, cfg)| {
             let purpose = al_project::trust::BcTarget::from_launch(cfg).tenant_purpose;
             (tenant.to_string(), purpose)
         })
-    })
+        .ok_or_else(|| format!("no launch configuration in this project names tenant {requested}"))
 }
 
 /// The insecure-TLS flag a download may use. The launch file's flag counts only
@@ -403,7 +419,7 @@ async fn download_dependency_wave(
 ) -> Vec<serde_json::Value> {
     if source == "server" {
         if project_configs.is_empty() {
-            return vec![server_failure("No BC server config found")];
+            return vec![server_failure(al_bc::launch::NO_LAUNCH_CONFIGURATION)];
         }
         // `requested_config` names one of the project's launch configurations.
         // With no name the first entry is used, and the caller reports which
@@ -1420,9 +1436,21 @@ mod tests {
         let error = resp.error.expect("login with no tenant must be refused");
         assert_eq!(error.code, error_codes::INVALID_PARAMS);
         assert!(
-            error.message.contains("has no `tenant`"),
+            error.message.contains("pass --tenant <GUID>"),
             "{}",
             error.message
         );
+    }
+
+    #[tokio::test]
+    async fn login_without_a_launch_configuration_says_so() {
+        let ws = empty_ws();
+        let params = serde_json::json!({
+            "cmd": "login",
+            "tenant": "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d"
+        });
+        let resp = dispatch_authenticate(&ws, 5, &params).await;
+        let error = resp.error.expect("login with no configuration is refused");
+        assert_eq!(error.message, al_bc::launch::NO_LAUNCH_CONFIGURATION);
     }
 }
