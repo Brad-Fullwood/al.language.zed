@@ -38,7 +38,7 @@ BINARY_CHECKSUMS_ASSET="binary-checksums.txt"
 # version this plugin ships with. scripts/check-release-hygiene.sh ties
 # AL_RELEASE_TAG to extension.toml. Set AL_PIN_RELEASE_TAG together with
 # AL_PIN_CHECKSUMS_SHA256 below to trust another release.
-AL_RELEASE_TAG="v0.5.0"
+AL_RELEASE_TAG="v0.5.1"
 AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 
 # The SHA-256 of the binary-checksums.txt that AL_PIN_RELEASE_TAG published.
@@ -50,7 +50,7 @@ AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 #
 # v0.4.0 already publishes binary-checksums.txt with bridge entries (its
 # .github/workflows/release.yml has the "Collect per-binary checksums" step).
-# The pin stays "unset" by choice until a commit after the v0.5.0 tag, so every
+# The pin stays "unset" by choice until a commit after the v0.5.1 tag, so every
 # download refuses until then. When bumping the tag, fill the pin from the new
 # release:
 #

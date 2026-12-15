@@ -187,7 +187,7 @@ runs `al-bin.sh --resolve`, which checks the same places as above, with
 `~/.claude/plugins/data/al-bc/bin` when `CLAUDE_PLUGIN_DATA` is unset. When it
 finds both binaries, the script stops and downloads nothing. Otherwise it needs a SHA-256 digest of the release's
 `binary-checksums.txt` in `AL_PIN_CHECKSUMS_SHA256`. That default is `unset`, so
-automatic download is off for v0.5.0 and the script reports that nothing was
+automatic download is off for v0.5.1 and the script reports that nothing was
 downloaded. Once a digest is pinned, the script downloads the release's
 `binary-checksums.txt` and checks it against the pin, downloads the release
 archive for the current platform, checks every file in it against that listing,
@@ -227,7 +227,7 @@ zero on a named set of files.
 Two hooks. `SessionStart` emits a short routing note when the working
 directory holds an AL `app.json`, and nothing anywhere else. In that
 directory it also prints how to install `al-lsp` and `al-explorer` when neither
-is available, because automatic download is off for v0.5.0 (see above). `SessionEnd` runs `al-explorer daemon-shutdown` in
+is available, because automatic download is off for v0.5.1 (see above). `SessionEnd` runs `al-explorer daemon-shutdown` in
 the same kind of directory, so the daemon and its dependency source index do
 not outlive the session.
 
@@ -511,7 +511,7 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    in `~/.local/bin`. When a task would not find it, the server says so once, with the install step
    for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
 
-`make install` supports Linux and macOS. On Windows, clone a published release in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed` and skip step 3. `zed: install dev extension` on that clone downloads `al-lsp` from the same release. If the [releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list v0.5.0 yet, use the newest tag it lists. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download, so on Linux and macOS that clone needs `make install`.
+`make install` supports Linux and macOS. On Windows, clone a published release in step 1 with `git clone --recurse-submodules --branch v0.5.1 https://github.com/Brad-Fullwood/al.language.zed` and skip step 3. `zed: install dev extension` on that clone downloads `al-lsp` from the same release. If the [releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list v0.5.1 yet, use the newest tag it lists. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download, so on Linux and macOS that clone needs `make install`.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 
@@ -582,7 +582,7 @@ description, and [examples/zed-settings.jsonc](examples/zed-settings.jsonc) is a
 architecture rules (`AL-NL*`/`AL-NC*`) and the name and member binding errors `AL0118` and `AL0132`, which need no .NET bridge. Type checking and undeclared procedure calls still need `alc` or the bridge. For example, set `"AL-NL005": false` to disable the
 SetLoadFields rule. Microsoft's CodeAnalysis bridge is optional and adds to the native diagnostics.
 
-In v0.5.0 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
+In v0.5.1 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
 
 ### Settings that need project trust
 

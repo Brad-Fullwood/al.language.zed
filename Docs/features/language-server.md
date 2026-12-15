@@ -267,5 +267,5 @@ From MCP, `al_call` exposes the daemon equivalents (`hover`, `definition`, `refe
   instead of issuing one serialized CLR compilation for every unopened file.
 - References and subscribers inside `.app` dependencies come from the AL source a package embeds.
   A package without embedded source carries public API metadata and no call-site bodies.
-- No settings-schema autocomplete in v0.5.0: the extension builds against Zed extension API 0.7 (see
+- No settings-schema autocomplete in v0.5.1: the extension builds against Zed extension API 0.7 (see
   the [settings reference](../reference/settings.md)).
