@@ -1050,7 +1050,8 @@ fn tools() -> &'static [ToolDef] {
             method: "lint",
             description: "Run diagnostics on an AL file. Args: file (path) or uri, plus \
                           text for a file outside the project the daemon may not open. For the \
-                          whole project use al_call with method lint and params {\"all\": true}.",
+                          whole project use al_call with method lint and params {\"all\": true}, \
+                          or {\"directory\": \"src\"} for the files below one directory.",
             schema: || obj_schema(serde_json::json!({"file": {"type": "string"}}), &["file"]),
         },
         ToolDef {

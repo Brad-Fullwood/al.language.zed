@@ -6,22 +6,36 @@ use std::process::ExitCode;
 use super::workspace_edit::apply_rename;
 use crate::cli::commands::*;
 
-pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
+/// What one `lint` invocation covers.
+#[derive(Clone, Copy)]
+pub enum LintTarget<'a> {
+    /// One file, or every `.al` file below one directory.
+    Path(&'a str),
+    Project,
+}
+
+pub fn cmd_lint(target: LintTarget<'_>, json: bool) -> ExitCode {
+    // `many` is the response with one row per file, where a single file answers
+    // with its diagnostics alone.
+    let (params, file, many) = match target {
+        LintTarget::Project => (serde_json::json!({ "all": true }), None, true),
+        LintTarget::Path(path) => {
+            let uri = match file_to_uri(path) {
+                Ok(uri) => uri,
+                Err(error) => return report_error(&error, json),
+            };
+            let directory = std::path::Path::new(path).is_dir();
+            let key = if directory { "directory" } else { "uri" };
+            (serde_json::json!({ key: uri }), Some(path), directory)
+        }
+    };
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
-    let mut params = serde_json::json!({ "all": all });
-    if let Some(f) = file {
-        let uri = match file_to_uri(f) {
-            Ok(uri) => uri,
-            Err(error) => return report_error(&error, json),
-        };
-        params["uri"] = serde_json::json!(uri);
-    }
     match request_checked(&mut client, "lint", Some(params)) {
         Ok(result) => {
-            let diagnostic_count: usize = match lint_diagnostic_count(&result, all) {
+            let diagnostic_count: usize = match lint_diagnostic_count(&result, many) {
                 Ok(count) => count,
                 Err(error) => return report_error(&error, json),
             };
@@ -33,7 +47,7 @@ pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
                     ExitCode::SUCCESS
                 };
             }
-            if all {
+            if many {
                 if let Some(files) = list_rows(&result).as_array() {
                     for file_result in files {
                         let fname = file_result
@@ -75,11 +89,11 @@ pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
     }
 }
 
-fn lint_diagnostic_count(result: &serde_json::Value, all: bool) -> Result<usize, String> {
+fn lint_diagnostic_count(result: &serde_json::Value, many: bool) -> Result<usize, String> {
     let files_or_diagnostics = result
         .as_array()
         .ok_or_else(|| "validated lint response was not an array".to_string())?;
-    if !all {
+    if !many {
         return Ok(files_or_diagnostics.len());
     }
     files_or_diagnostics
@@ -96,6 +110,17 @@ fn lint_diagnostic_count(result: &serde_json::Value, all: bool) -> Result<usize,
         })
 }
 
+/// A command that rewrites one file names its project-wide form when it gets a
+/// directory.
+pub(super) fn refuse_directory(command: &str, path: &str) -> Result<(), String> {
+    if std::path::Path::new(path).is_dir() {
+        return Err(format!(
+            "'{path}' is a directory. `{command}` takes one file, or --all for the whole project"
+        ));
+    }
+    Ok(())
+}
+
 pub fn cmd_format(file: Option<&str>, check: bool, stdin: bool, all: bool, json: bool) -> ExitCode {
     if stdin {
         return cmd_format_stdin(check, json);
@@ -107,6 +132,9 @@ pub fn cmd_format(file: Option<&str>, check: bool, stdin: bool, all: bool, json:
     let Some(file) = file else {
         return report_error("No file specified. Use --stdin or --all.", json);
     };
+    if let Err(error) = refuse_directory("format", file) {
+        return report_error(&error, json);
+    }
 
     let mut client = match connect(None) {
         Ok(c) => c,

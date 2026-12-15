@@ -313,7 +313,12 @@ fn inlay_hints_text(hints: &[serde_json::Value]) -> String {
     out
 }
 
+/// Without `file` the fix covers the project. The argument parser asks for
+/// `--all` or `--dry-run` there.
 pub fn cmd_fix(file: Option<&str>, dry_run: bool, rule: Option<&str>, json: bool) -> ExitCode {
+    if let Some(Err(error)) = file.map(|file| super::language::refuse_directory("fix", file)) {
+        return report_error(&error, json);
+    }
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
