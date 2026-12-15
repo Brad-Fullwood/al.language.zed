@@ -198,10 +198,10 @@ fn tui_quits_at_once_while_a_lookup_waits_for_the_daemon() {
     let pid = i32::try_from(status["pid"].as_i64().expect("pid")).expect("pid");
     let signal = |signal| {
         // SAFETY: `kill` takes two integers and touches nothing this process owns.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        unsafe { libc::kill(pid, signal) }
     };
 
-    signal(libc::SIGSTOP);
+    assert_eq!(signal(libc::SIGSTOP), 0);
     let sent = Instant::now();
     tui.send(b"FooFooFooFooFooF\x03");
     let deadline = sent + Duration::from_secs(5);
@@ -212,6 +212,7 @@ fn tui_quits_at_once_while_a_lookup_waits_for_the_daemon() {
         }
         thread::sleep(Duration::from_millis(2));
     }
+    // The daemon may be gone: closing the terminal hangs up a stopped process.
     signal(libc::SIGCONT);
     tui.finish();
     let exited = exited.expect("the TUI waited for the stopped daemon");

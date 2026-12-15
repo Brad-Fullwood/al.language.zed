@@ -588,6 +588,12 @@ async fn a_failed_operation_is_an_error_for_the_named_tool_and_al_call() {
             assert_eq!(no_test_ran.as_bool(), (!success).then_some(true));
         }
     }
+    // Neither `alc` nor the native compiler builds an undeclared name.
+    std::fs::write(
+        &tests,
+        codeunit("procedure Broken() begin Undeclared := 1; end;"),
+    )
+    .unwrap();
     for (name, arguments) in [
         ("al_build", serde_json::json!({})),
         ("al_call", serde_json::json!({"method": "compile"})),
@@ -595,7 +601,12 @@ async fn a_failed_operation_is_an_error_for_the_named_tool_and_al_call() {
         let result = call(name, arguments).await;
         check(&result, true, true, "failed");
         let detail = result["structuredContent"]["outcomeDetail"].as_str();
-        assert!(detail.unwrap().contains("AL1022"), "{result}");
+        assert!(
+            ["AL0118", "AL1022"]
+                .iter()
+                .any(|code| detail.unwrap().contains(code)),
+            "{result}"
+        );
     }
 }
 
