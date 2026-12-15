@@ -96,6 +96,12 @@ ends with a step whose `edge_type` is `truncated`.
   *object* is gone (`publisherRemoved`) and, for codeunit publishers, whose events are all declared
   in source, when the named *event* is gone (`eventRemoved`). Platform events on tables/pages are
   never flagged, since they are declared nowhere.
+  Both are reported only when the project and every dependency in `app.json`, direct or through another
+  package, is loaded at the version asked for. While one is absent, older than asked for, being indexed
+  or unreadable, the subscriber of a publisher that is not found is `publisherUnknown` with low
+  confidence, and the note names the dependency and its state, such as
+  `Base Application 29.0.0.0 (absent)`. Keep the subscriber and load the package: the next call in the
+  same session reads it. `[InternalEvent]` publishers count like integration and business events.
 - **SQL scan** is a quote-aware text state machine tracking loop nesting via a block stack, so a
   loop's `end;` pops the loop and a single-statement loop body (`for … do stmt;`) is popped after
   its one statement. Both the parenthesised (`Item.FindFirst()`) and bare (`Item.FindFirst;`) call

@@ -324,6 +324,7 @@ pub(crate) async fn initialize_workspace(
                 &staged_symbols,
                 Some(project.clone()),
                 &loaded_packages,
+                failures,
             )
             .await;
             publish_ready(&init_state);
@@ -450,7 +451,15 @@ pub(crate) async fn initialize_workspace(
 
             let staged_symbols = al_symbols::SymbolIndex::new();
             staged_symbols.load_runtime_enums();
-            publish_complete_generation(&workspace, staged_files, &staged_symbols, None, &[]).await;
+            publish_complete_generation(
+                &workspace,
+                staged_files,
+                &staged_symbols,
+                None,
+                &[],
+                Vec::new(),
+            )
+            .await;
 
             // Signal readiness even without a project so request handlers
             // don't block forever waiting for initialization.
@@ -624,6 +633,7 @@ async fn publish_complete_generation(
     staged_symbols: &al_symbols::SymbolIndex,
     project: Option<al_project::project::AlProject>,
     packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
 ) {
     // didOpen/didChange take a generation read guard. Once this write guard is
     // acquired, the document store and its corresponding file-index overlays
@@ -648,7 +658,7 @@ async fn publish_complete_generation(
     workspace.file_index.replace_with(staged_files);
     workspace.symbols.replace_with(staged_symbols);
     *published_project = project;
-    set_package_info(workspace, packages);
+    set_package_info(workspace, packages, failures);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace
@@ -732,7 +742,7 @@ pub(crate) async fn refresh_current_symbol_generation(
         keep_published_project_files(&mut project, published_project.as_ref());
         workspace.symbols.replace_with(&symbols);
         *published_project = Some(project);
-        set_package_info(workspace, &loaded);
+        set_package_info(workspace, &loaded, failures.clone());
         workspace.invalidate_insight_graph();
         workspace.mark_package_generation_changed();
         workspace
@@ -940,12 +950,16 @@ fn missing_dependencies(
         .collect()
 }
 
-fn set_package_info(workspace: &Workspace, packages: &[al_symbols::model::SymbolPackage]) {
+fn set_package_info(
+    workspace: &Workspace,
+    packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
+) {
     let info = packages
         .iter()
         .map(al_workspace::PackageInfo::from)
         .collect();
-    workspace.replace_package_info(info);
+    workspace.replace_package_info(info, failures);
 }
 
 fn missing_dependencies_in_paths(

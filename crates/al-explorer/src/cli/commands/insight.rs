@@ -248,13 +248,18 @@ pub fn cmd_dead_code(json: bool) -> ExitCode {
                         unused.iter().partition(|item| level(item) == "high");
                     let (low, medium): (Vec<_>, Vec<_>) =
                         rest.into_iter().partition(|item| level(item) == "low");
-                    print!("{}", dead_code_text(&high, &medium, &low));
+                    let (unknown, low): (Vec<_>, Vec<_>) = low
+                        .into_iter()
+                        .partition(|item| text_field(item, "reason", "") == "publisherUnknown");
+                    print!("{}", dead_code_text(&high, &medium, &low, &unknown));
                     eprintln!(
-                        "\n{} findings ({} high, {} possibly-unused, {} reflective access)",
+                        "\n{} findings ({} high, {} possibly-unused, {} reflective access, \
+                         {} publisher unknown)",
                         unused.len(),
                         high.len(),
                         medium.len(),
-                        low.len()
+                        low.len(),
+                        unknown.len()
                     );
                 }
             }
@@ -269,6 +274,7 @@ fn dead_code_text(
     high: &[&serde_json::Value],
     medium: &[&serde_json::Value],
     low: &[&serde_json::Value],
+    unknown: &[&serde_json::Value],
 ) -> String {
     let mut out = String::new();
     if !high.is_empty() {
@@ -311,6 +317,31 @@ fn dead_code_text(
              RecordRef/FieldRef in the workspace, which reaches fields by number.\n"
         );
         dead_code_table(&mut out, low);
+    }
+    if !unknown.is_empty() {
+        if !out.is_empty() {
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(
+            out,
+            "PUBLISHER UNKNOWN: low confidence ({} findings):",
+            unknown.len()
+        );
+        let _ = writeln!(
+            out,
+            "The publisher of these subscribers is not in the loaded symbols. Load the\n\
+             dependencies named below and run the command again. Keep the subscribers.\n"
+        );
+        dead_code_table(&mut out, unknown);
+        // One dependency is named in the note of every subscriber it affects.
+        let notes: std::collections::BTreeSet<_> = unknown
+            .iter()
+            .filter_map(|item| item["note"].as_str())
+            .collect();
+        let _ = writeln!(out);
+        for note in notes {
+            let _ = writeln!(out, "{}", terminal_text(note));
+        }
     }
     out
 }
@@ -831,8 +862,17 @@ mod terminal_text_tests {
         let finding = |name: &str, obj: &str| serde_json::json!({"k": "procedure", "n": name, "obj": obj, "f": "src/A.al", "l": 3});
         let high = finding("CallIt", TITLE);
         let medium = finding(COLOURED, CLEAR);
-        let text = dead_code_text(&[&high], &[&medium], &[]);
+        let mut unknown = finding("Handle", CLEAR);
+        unknown["note"] = serde_json::json!(TITLE);
+        let text = dead_code_text(&[&high], &[&medium], &[], &[&unknown]);
         assert_escaped(&text);
+        let (_, section) = text
+            .split_once("PUBLISHER UNKNOWN: low confidence (1 findings):")
+            .unwrap_or_else(|| panic!("got: {text}"));
+        assert!(
+            section.contains(r"Sec7 Caller\u{1b}]0;pwned"),
+            "got: {text}"
+        );
         assert!(text.contains("src/A.al:3"), "got: {text}");
 
         let chain = serde_json::json!({

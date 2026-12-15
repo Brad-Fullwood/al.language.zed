@@ -12,6 +12,8 @@ use serde::Serialize;
 
 use al_workspace::Workspace;
 
+use super::deps::{dependency_states, DependencyState, DependencyStatus};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UnusedKind {
@@ -25,8 +27,13 @@ pub enum UnusedKind {
 pub enum UnusedReason {
     /// No references found across any workspace files.
     ZeroReferences,
-    /// Event subscriber targets a publisher that no longer exists.
+    /// Event subscriber targets a publisher that no longer exists. Reported
+    /// only when every dependency of the project is loaded.
     PublisherRemoved,
+    /// Event subscriber targets a publisher that is not in the loaded symbols
+    /// while a dependency that can declare it is absent, being indexed or
+    /// unreadable. The note names those dependencies.
+    PublisherUnknown,
     /// The publisher object still exists but no longer declares the event the
     /// subscriber names (removed or renamed).
     EventRemoved,
@@ -53,7 +60,8 @@ pub enum Confidence {
     /// number, report layouts, the platform).
     Medium,
     /// The symbol's container is reached through reflection (`RecordRef`,
-    /// `FieldRef`), so a missing name reference says little about use.
+    /// `FieldRef`), so a missing name reference says little about use, or the
+    /// publisher of a subscriber is unknown. No reason to delete the symbol.
     Low,
 }
 
@@ -123,6 +131,7 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
     }
 
     let reflective_tables = reflective_table_names(&parsed_files);
+    let index = PublisherIndex::new(workspace);
 
     // Keep the query on the daemon dispatch thread. Rayon worker startup made
     // this small, latency-sensitive request hang indefinitely on Windows even
@@ -176,7 +185,7 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                     file_text,
                     node,
                     &obj_info.name,
-                    workspace,
+                    &index,
                     &mut local,
                 );
             }
@@ -740,6 +749,7 @@ fn is_framework_invoked_procedure(node: tree_sitter::Node, source: &[u8]) -> boo
                 name.as_str(),
                 "integrationevent"
                     | "businessevent"
+                    | "internalevent"
                     | "eventsubscriber"
                     | "test"
                     | "testpermissions"
@@ -1027,14 +1037,71 @@ fn collect_table_fields(object: tree_sitter::Node<'_>, text: &str) -> Vec<(Strin
     fields
 }
 
+/// Where the publishers of the subscribers are looked up, and what can be
+/// missing there.
+struct PublisherIndex<'a> {
+    workspace: &'a Workspace,
+    /// Read once, when a publisher is not found.
+    dependencies: std::cell::OnceCell<Option<Vec<DependencyStatus>>>,
+}
+
+impl<'a> PublisherIndex<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        Self {
+            workspace,
+            dependencies: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn dependencies(&self) -> Option<&[DependencyStatus]> {
+        self.dependencies
+            .get_or_init(|| dependency_states(self.workspace))
+            .as_deref()
+    }
+
+    /// Why an object that is not found can still exist. `None` when the index
+    /// holds the source of the project and all its dependencies.
+    fn missing_object_reason(&self) -> Option<String> {
+        let Some(dependencies) = self.dependencies() else {
+            return Some("the dependencies in app.json are not loaded".to_string());
+        };
+        let open: Vec<String> = dependencies
+            .iter()
+            .filter(|dependency| dependency.state != DependencyState::Complete)
+            .map(ToString::to_string)
+            .collect();
+        if !open.is_empty() {
+            return Some(format!(
+                "not all dependencies are loaded: {}",
+                open.join(", ")
+            ));
+        }
+        (!self.workspace.file_index.is_complete())
+            .then(|| "source files of the project are missing from the index".to_string())
+    }
+
+    /// Why an event that `package` does not declare can still exist: an older
+    /// version is loaded than the project asks for.
+    fn missing_event_reason(&self, package: &str) -> Option<String> {
+        self.dependencies()?
+            .iter()
+            .find(|dependency| {
+                dependency.name.eq_ignore_ascii_case(package)
+                    && dependency.state != DependencyState::Complete
+            })
+            .map(|dependency| format!("the publisher's package is not loaded: {dependency}"))
+    }
+}
+
 fn find_orphaned_subscribers(
     file_path: &str,
     file_text: &str,
     object: tree_sitter::Node<'_>,
     object_name: &str,
-    workspace: &Workspace,
+    index: &PublisherIndex<'_>,
     results: &mut Vec<UnusedSymbol>,
 ) {
+    let workspace = index.workspace;
     let source = file_text.as_bytes();
     let mut subscribers = Vec::new();
 
@@ -1072,17 +1139,32 @@ fn find_orphaned_subscribers(
         let exists_in_symbols = symbol.is_some();
         let exists_in_workspace = workspace_object.is_some();
 
-        if !exists_in_symbols && !exists_in_workspace {
+        let mut report = |reason, confidence, note| {
             results.push(UnusedSymbol {
                 kind: UnusedKind::Subscriber,
                 name: proc_name.clone(),
                 object: object_name.to_string(),
                 file: Some(file_path.to_string()),
                 line: Some(*line),
-                reason: UnusedReason::PublisherRemoved,
-                confidence: Confidence::High,
-                note: None,
+                reason,
+                confidence,
+                note,
             });
+        };
+        let unknown = |why: String| {
+            (
+                UnusedReason::PublisherUnknown,
+                Confidence::Low,
+                Some(format!("'{target_object}': {why}")),
+            )
+        };
+
+        if !exists_in_symbols && !exists_in_workspace {
+            let (reason, confidence, note) = match index.missing_object_reason() {
+                Some(why) => unknown(why),
+                None => (UnusedReason::PublisherRemoved, Confidence::High, None),
+            };
+            report(reason, confidence, note);
             continue;
         }
 
@@ -1093,6 +1175,7 @@ fn find_orphaned_subscribers(
         if target_event.is_empty() {
             continue;
         }
+        let package = symbol.as_ref().map(|entry| entry.package.clone());
         let Some(published) = publisher_event_names(workspace, symbol, workspace_object) else {
             // Cannot enumerate the publisher's events with confidence (e.g. a
             // table/page whose platform events are not declared in source):
@@ -1100,21 +1183,30 @@ fn find_orphaned_subscribers(
             continue;
         };
         if !published.contains(&target_event.identifier_key()) {
-            results.push(UnusedSymbol {
-                kind: UnusedKind::Subscriber,
-                name: proc_name.clone(),
-                object: object_name.to_string(),
-                file: Some(file_path.to_string()),
-                line: Some(*line),
-                reason: UnusedReason::EventRemoved,
-                confidence: Confidence::High,
-                note: Some(format!(
-                    "'{target_object}' no longer publishes '{target_event}'"
-                )),
-            });
+            let why = package.and_then(|package| index.missing_event_reason(&package));
+            let (reason, confidence, note) = why.map_or_else(
+                || {
+                    (
+                        UnusedReason::EventRemoved,
+                        Confidence::High,
+                        Some(format!(
+                            "'{target_object}' no longer publishes '{target_event}'"
+                        )),
+                    )
+                },
+                unknown,
+            );
+            report(reason, confidence, note);
         }
     }
 }
+
+/// The attributes that make a procedure an event.
+const EVENT_ATTRIBUTES: [&str; 3] = [
+    al_insight::attr_names::INTEGRATION_EVENT,
+    al_insight::attr_names::BUSINESS_EVENT,
+    al_insight::attr_names::INTERNAL_EVENT,
+];
 
 /// Event names published by `object_lower`, or `None` when they cannot be
 /// enumerated reliably.
@@ -1138,11 +1230,9 @@ fn publisher_event_names(
                 .iter()
                 .filter(|method| {
                     method.attributes.iter().any(|attr| {
-                        attr.name
-                            .eq_ignore_ascii_case(al_insight::attr_names::INTEGRATION_EVENT)
-                            || attr
-                                .name
-                                .eq_ignore_ascii_case(al_insight::attr_names::BUSINESS_EVENT)
+                        EVENT_ATTRIBUTES
+                            .iter()
+                            .any(|event| attr.name.eq_ignore_ascii_case(event))
                     })
                 })
                 .map(|method| method.name.identifier_key())
@@ -1208,7 +1298,10 @@ fn collect_declared_event_names(
         ) {
             let attributes = get_preceding_attribute(node, source).unwrap_or_default();
             let lower = attributes.to_lowercase();
-            if lower.contains("integrationevent") || lower.contains("businessevent") {
+            if EVENT_ATTRIBUTES
+                .iter()
+                .any(|event| lower.contains(&event.to_lowercase()))
+            {
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
@@ -1337,21 +1430,13 @@ fn parse_subscriber_args(attr_text: &str) -> (String, String) {
     // arg[1] is the target object (e.g., Codeunit::"Sales-Post" or "Sales-Post")
     let target_object = args
         .get(1)
-        .map(|s| {
-            let s = s.trim();
-            let s = if let Some(pos) = s.find("::") {
-                &s[pos + 2..]
-            } else {
-                s
-            };
-            s.trim_matches('"').trim_matches('\'').to_string()
-        })
+        .map(|s| al_syntax::clean_attr_arg(s))
         .unwrap_or_default();
 
     // arg[2] is the target event
     let target_event = args
         .get(2)
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+        .map(|s| al_syntax::clean_attr_arg(s))
         .unwrap_or_default();
 
     (target_object, target_event)
@@ -1401,6 +1486,233 @@ mod tests {
                 .add_file(PathBuf::from(name), content.to_string());
         }
         ws
+    }
+
+    /// A project without dependencies, so a publisher that is not found in the
+    /// files does not exist.
+    fn project_with_files(files: Vec<(&str, &str)>) -> Workspace {
+        let ws = workspace_with_files(files);
+        let app_json = serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "Project",
+            "publisher": "Test",
+            "version": "1.0.0.0"
+        }))
+        .unwrap();
+        *ws.project.try_write().unwrap() = Some(al_project::project::AlProject {
+            root: PathBuf::from("/src"),
+            app_json,
+            packages_dir: PathBuf::from("/src/.alpackages"),
+            packages: Vec::new(),
+            server_configs: Vec::new(),
+            launch_config_error: None,
+        });
+        ws
+    }
+
+    const PUBLISHER_APP: &str = "22222222-2222-2222-2222-222222222222";
+    const PUBLISHER_FILE: &str = "Test_Publisher App_2.0.0.0.app";
+
+    /// A package that holds public symbols and no source: codeunit 50200
+    /// `Vendor Post` with the event `OnAfterPost`.
+    fn publisher_package(version: &str) -> Vec<u8> {
+        use std::io::Write;
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Package><App Id="{PUBLISHER_APP}" Name="Publisher App" Publisher="Test" Version="{version}" /></Package>"#
+        );
+        let symbols = r#"{"Codeunits":[{"Id":50200,"Name":"Vendor Post","Methods":[
+            {"Name":"OnAfterPost","Attributes":[{"Name":"IntegrationEvent","Arguments":[]}]}]}]}"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in [
+            ("NavxManifest.xml", manifest.as_str()),
+            ("SymbolReference.json", symbols),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let mut data = Vec::from(&b"NAVX"[..]);
+        data.resize(40, 0);
+        data.extend(zip.finish().unwrap().into_inner());
+        data
+    }
+
+    /// An extension of `Publisher App` 2.0 with three subscribers: to its
+    /// event, to an event it does not have and to a codeunit it does not have.
+    async fn extension_project(
+        package: Option<&[u8]>,
+    ) -> (tempfile::TempDir, std::sync::Arc<Workspace>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            format!(
+                r#"{{"id":"11111111-1111-1111-1111-111111111111","name":"Extension","publisher":"Test",
+                "version":"1.0.0.0","dependencies":[{{"id":"{PUBLISHER_APP}","name":"Publisher App",
+                "publisher":"Test","version":"2.0.0.0"}}]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Subscriber.al"),
+            r#"codeunit 50101 "Vendor Subscriber"
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Post", 'OnAfterPost', '', false, false)]
+    local procedure Live()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Post", 'OnBeforePost', '', false, false)]
+    local procedure NoEvent()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Release", 'OnAfterRelease', '', false, false)]
+    local procedure NoObject()
+    begin
+    end;
+}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join(".alpackages")).unwrap();
+        if let Some(bytes) = package {
+            copy_package(dir.path(), bytes);
+        }
+        let ws = std::sync::Arc::new(Workspace::new());
+        al_workspace::initialize_core_workspace(&ws, dir.path())
+            .await
+            .unwrap();
+        (dir, ws)
+    }
+
+    fn copy_package(root: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(root.join(".alpackages").join(PUBLISHER_FILE), bytes).unwrap();
+    }
+
+    /// Name, reason, confidence and note of every subscriber finding.
+    fn subscribers(ws: &Workspace) -> Vec<(String, UnusedReason, Confidence, Option<String>)> {
+        let mut rows: Vec<_> = dead_code(ws)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == UnusedKind::Subscriber)
+            .map(|row| (row.name, row.reason, row.confidence, row.note))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    fn unknown(name: &str, state: &str) -> (String, UnusedReason, Confidence, Option<String>) {
+        let object = if name == "NoObject" {
+            "Vendor Release"
+        } else {
+            "Vendor Post"
+        };
+        (
+            name.to_string(),
+            UnusedReason::PublisherUnknown,
+            Confidence::Low,
+            Some(format!(
+                "'{object}': not all dependencies are loaded: Publisher App 2.0.0.0 ({state})"
+            )),
+        )
+    }
+
+    fn removed() -> Vec<(String, UnusedReason, Confidence, Option<String>)> {
+        vec![
+            (
+                "NoEvent".to_string(),
+                UnusedReason::EventRemoved,
+                Confidence::High,
+                Some("'Vendor Post' no longer publishes 'OnBeforePost'".to_string()),
+            ),
+            (
+                "NoObject".to_string(),
+                UnusedReason::PublisherRemoved,
+                Confidence::High,
+                None,
+            ),
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_is_unknown_until_its_package_is_loaded() {
+        let (dir, ws) = extension_project(None).await;
+        let all = |state| ["Live", "NoEvent", "NoObject"].map(|name| unknown(name, state));
+        assert_eq!(subscribers(&ws), all("absent"));
+
+        // The package is on disk and the index does not hold it yet.
+        copy_package(dir.path(), &publisher_package("2.0.0.0"));
+        assert_eq!(subscribers(&ws), all("being indexed"));
+
+        // The same session loads it. It holds symbols only, no source.
+        al_workspace::refresh_project_files(&ws).await;
+        assert_eq!(subscribers(&ws), removed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_in_an_unreadable_package_is_unknown() {
+        let (_dir, ws) = extension_project(Some(b"not a package")).await;
+        assert_eq!(
+            subscribers(&ws),
+            ["Live", "NoEvent", "NoObject"].map(|name| unknown(name, "unreadable"))
+        );
+    }
+
+    /// The project asks for version 2, which can have the event and the
+    /// codeunit that version 1 lacks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_in_an_older_package_is_unknown() {
+        let (_dir, ws) = extension_project(Some(&publisher_package("1.0.0.0"))).await;
+        let mut event = unknown("NoEvent", "absent, 1.0.0.0 is loaded");
+        event.3 = Some(
+            "'Vendor Post': the publisher's package is not loaded: \
+             Publisher App 2.0.0.0 (absent, 1.0.0.0 is loaded)"
+                .to_string(),
+        );
+        assert_eq!(
+            subscribers(&ws),
+            [event, unknown("NoObject", "absent, 1.0.0.0 is loaded")]
+        );
+    }
+
+    #[test]
+    fn a_publisher_without_a_loaded_project_is_unknown() {
+        let ws = workspace_with_files(vec![(
+            "/src/S.al",
+            "codeunit 50101 S\n{\n    [EventSubscriber(ObjectType::Table, Database::Customer, 'OnBeforeInsertEvent', '', false, false)]\n    local procedure Handle(var Rec: Record Customer; RunTrigger: Boolean)\n    begin\n    end;\n}\n",
+        )]);
+        assert_eq!(
+            subscribers(&ws),
+            [(
+                "Handle".to_string(),
+                UnusedReason::PublisherUnknown,
+                Confidence::Low,
+                Some("'Customer': the dependencies in app.json are not loaded".to_string())
+            )]
+        );
+    }
+
+    /// `[InternalEvent]` declares an event that the same app subscribes to.
+    #[test]
+    fn an_internal_event_is_a_publisher() {
+        let ws = project_with_files(vec![(
+            "/src/P.al",
+            r#"codeunit 50100 "Internal Publisher"
+{
+    [InternalEvent(false)]
+    local procedure OnInternalPost()
+    begin
+    end;
+}
+
+codeunit 50101 "Internal Subscriber"
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Internal Publisher", 'OnInternalPost', '', false, false)]
+    local procedure Handle()
+    begin
+    end;
+}"#,
+        )]);
+        assert!(dead_code(&ws).unwrap().is_empty());
     }
 
     /// A file may declare several objects. An unused member belongs to the
@@ -1645,7 +1957,7 @@ codeunit 50101 "Ship Helper"
     /// names `ObjectType::Codeunit`, so its publisher does not exist.
     #[test]
     fn subscriber_target_kind_is_checked() {
-        let ws = workspace_with_files(vec![
+        let ws = project_with_files(vec![
             (
                 "/src/P.al",
                 "page 50100 \"Sales-Post\"\n{\n    [IntegrationEvent(false, false)]\n    procedure OnAfterPost()\n    begin\n    end;\n}\n",
@@ -1662,6 +1974,27 @@ codeunit 50101 "Ship Helper"
                 && u.reason == UnusedReason::PublisherRemoved),
             "{unused:?}"
         );
+    }
+
+    #[test]
+    fn a_publisher_named_with_its_namespace_is_found() {
+        let publisher = "namespace My.Posting;\ncodeunit 50100 \"Doc. Post\"\n{\n    [IntegrationEvent(false, false)]\n    procedure OnAfterPost()\n    begin\n    end;\n}\n";
+        let subscriber = |object: &str| {
+            format!("namespace My.Reading;\ncodeunit 50101 S\n{{\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::{object}, 'OnAfterPost', '', false, false)]\n    local procedure Handle()\n    begin\n    end;\n}}\n")
+        };
+        for (object, reported) in [
+            (r#"My.Posting."Doc. Post""#, false),
+            (r#"My.Posting."Doc. Gone""#, true),
+        ] {
+            let text = subscriber(object);
+            let ws =
+                project_with_files(vec![("/src/P.al", publisher), ("/src/S.al", text.as_str())]);
+            let unused = dead_code(&ws).unwrap();
+            let removed = unused
+                .iter()
+                .any(|u| u.name == "Handle" && u.reason == UnusedReason::PublisherRemoved);
+            assert_eq!(removed, reported, "{object}: {unused:?}");
+        }
     }
 
     #[test]
@@ -2046,7 +2379,7 @@ codeunit 50101 "Ship Helper"
 
     #[test]
     fn orphaned_subscriber_detected() {
-        let ws = workspace_with_files(vec![(
+        let ws = project_with_files(vec![(
             "/src/MySub.al",
             r#"codeunit 50102 "My Subscriber"
 {
