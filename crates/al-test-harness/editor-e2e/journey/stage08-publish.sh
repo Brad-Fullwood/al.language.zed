@@ -10,7 +10,7 @@ stage_08() {
   for f in .vscode/launch.json .zed/debug.json; do
     if out=$(check_cdx_launch "$PROJ/$f"); then record "$s" "cdx.$f" PASS "tenant is CDX"; else record "$s" "cdx.$f" FAIL "$out"; return 0; fi
   done
-  if cdx_token; then record "$s" token PASS "BC_ACCESS_TOKEN obtained (not logged)"; else record "$s" token FAIL "no CDX token"; return 0; fi
+  if cdx_token; then record "$s" token PASS "BC_ACCESS_TOKEN obtained (not logged)"; else record "$s" token ABSENT "no CDX token: set BC_ACCESS_TOKEN or JOURNEY_TOKEN_COMMAND"; return 0; fi
   type journey_write_sources > /dev/null 2>&1 && journey_write_sources
   local appid; appid=$(jq -r .id "$PROJ/app.json")
   local bcapi="$HERE/journey/bcapi.py"

@@ -2,8 +2,8 @@
 # method once, as the docs write it, and records whether it does what the doc says.
 # Sourced by journey.sh after lib.sh. Needs ROOT OUT PROJ TARGET_DIR ALX ALLSP.
 #
-# Rows come from checklist-runs.tsv (built by gen-checklist-runs.py from the audit
-# CHECKLIST.md). Columns: id kind name doc_refs invocation expect connects.
+# Rows come from checklist-runs.tsv (built by gen-checklist-runs.py from a list of the
+# documented commands). Columns: id kind name doc_refs invocation expect connects.
 # Placeholders in an invocation are the shell variables listed in S10_VARS, which
 # s10_discover fills from the project the earlier stages built.
 #
@@ -15,7 +15,10 @@
 #   file=PATH  PATH (relative to the project) exists      last      run after all other rows
 #   strict     rpc rows: an INVALID_PARAMS answer is a FAIL (the doc names the params)
 #   loose      rpc rows: an INVALID_PARAMS answer is a NIGGLE (the doc names no params)
+#   semantic   the catalogue comes from Microsoft's compiler: ABSENT without alc and the bridge
 #   covered by stage N / skip=REASON: not run, recorded as SKIP.
+# A row whose has, hasre, jq or file token held is PASS. A row with only the other tokens is
+# ANSWERED, or REFUSED when the command said no and the row allows it.
 # Only the CDX tenant is used. Rows with connects=y check the launch.json and take the
 # token from the environment (BC_ACCESS_TOKEN), never from a command line.
 
@@ -96,8 +99,8 @@ s10_check() {
   tail -n +2 "$log" > "$body" 2>/dev/null
   local first=""
   first=$( { grep -vE '^(INFO|DEBUG|WARN|TRACE) ' "$err" 2>/dev/null; jq -r '.error.message? // .error? // .result.content[0].text? // empty' "$body" 2>/dev/null; cat "$body"; } | grep -v '^\s*[{}\[\]]\s*$' | grep -m1 . | cut -c1-170)
-  S10_STATUS=PASS; S10_NOTE=""
-  local tok val want_rc="0" fail="" nz=0
+  S10_STATUS=ANSWERED; S10_NOTE=""
+  local tok val want_rc="0" fail="" nz=0 checked=0
   IFS=';' read -ra toks <<< "$expect"
   for tok in "${toks[@]}"; do
     case "$tok" in
@@ -106,7 +109,7 @@ s10_check() {
     esac
   done
   if [[ "$expect" == *nosession* ]] && grep -qF 'No active debug session' "$body" "$err" "$OUT/10/$id.json" 2>/dev/null; then
-    S10_STATUS=PASS; S10_NOTE="answered 'No active debug session' (no session open)"; return
+    S10_STATUS=REFUSED; S10_NOTE="answered 'No active debug session' (no session open)"; return
   fi
   if [[ "$rc" == 124 ]]; then S10_STATUS=FAIL; S10_NOTE="timed out after 60s"; return; fi
   if [[ "$nz" == 0 && ",$want_rc," != *",$rc,"* ]]; then
@@ -117,6 +120,7 @@ s10_check() {
   fi
   for tok in "${toks[@]}"; do
     val="${tok#*=}"
+    case "$tok" in hasre=.) ;; has=* | hasre=* | jq=* | file=*) checked=1 ;; esac
     case "$tok" in
       rcnz) [[ "$rc" != 0 ]] || fail="exit 0, doc says the call is refused" ;;
       out) [[ -s "$body" || -s "$err" ]] || fail="no output" ;;
@@ -128,7 +132,13 @@ s10_check() {
       file=*) [[ -e "$PROJ/$val" ]] || fail="file $val not created" ;;
     esac
   done
-  if [[ -n "$fail" ]]; then S10_STATUS=FAIL; S10_NOTE="$fail"; fi
+  if [[ -n "$fail" ]]; then
+    S10_STATUS=FAIL; S10_NOTE="$fail"
+  elif [[ "$nz" == 1 ]] || { [[ "$rc" != 0 ]] && grep -qiE '^error|"error"' "$body" "$err" 2>/dev/null; }; then
+    S10_STATUS=REFUSED; S10_NOTE="exit $rc: $first"
+  elif [[ "$checked" == 1 ]]; then
+    S10_STATUS=PASS
+  fi
 }
 
 s10_run_row() {
@@ -147,6 +157,9 @@ s10_run_row() {
   if [[ "$inv$expect" == *Journey10Renamed* && ! -f "$PROJ/src/JourneyFailingTests.Codeunit.al" ]]; then
     record 10 "$item" SKIP "needs the stage 6 test codeunit (run stage 6 first) ($first_ref)"; return
   fi
+  if [[ ";$expect;" == *";semantic;"* && ( -z "${ALC_DLL:-}" || "${HAVE_BRIDGE:-0}" != 1 ) ]]; then
+    record 10 "$item" ABSENT "needs Microsoft's compiler and the semantic bridge, see the 00 rows ($first_ref)"; return
+  fi
   local miss
   if miss=$(s10_missing "$inv$expect"); then
     record 10 "$item" SKIP "precondition: \$$miss is empty, the earlier stages did not leave it ($first_ref)"; return
@@ -155,7 +168,7 @@ s10_run_row() {
     if [[ "${OFFLINE:-0}" == 1 ]]; then record 10 "$item" SKIP "offline run ($first_ref)"; return; fi
     local why
     if ! why=$(check_cdx_launch "$PROJ/.vscode/launch.json"); then record 10 "$item" SKIP "launch.json guard: $why"; return; fi
-    if ! cdx_token; then record 10 "$item" SKIP "no CDX token"; return; fi
+    if ! cdx_token; then record 10 "$item" ABSENT "no CDX token"; return; fi
   fi
   local xinv xexp
   xinv=$(s10_expand "$inv"); xexp=$(s10_expand "$expect")
@@ -223,7 +236,7 @@ s10_pass() {
     if [[ "$which" == first && "$expect" == *last* ]]; then continue; fi
     if [[ "$which" == last && "$expect" != *last* ]]; then continue; fi
     if [[ "$kind" != cli && "$rpc_ok" == 0 ]]; then
-      record 10 "$kind.$name" SKIP "journey-rpc is not built at $S10_RPC"; continue
+      record 10 "$kind.$name" ABSENT "journey-rpc is not built at $S10_RPC"; continue
     fi
     if [[ "$kind" != cli ]]; then s10_rpc_vars "$kind" "$inv"; fi
     s10_run_row "$id" "$kind" "$name" "$refs" "$inv" "$expect" "$connects"

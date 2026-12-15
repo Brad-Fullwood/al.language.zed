@@ -61,12 +61,63 @@ runs reuse it.
 - VS Code mode → fails unless VS Code rendered with the AL extension present.
 - compare mode → fails unless the stitched image was produced.
 
+## Developer journey
+
+`journey.sh` replays a project from scaffold to publish with the built `al-explorer` and `al-lsp`:
+scaffold, symbols, Zed, builds compared with Microsoft's compiler, tests, translations, publish, debug
+and every documented command. Stages 2, 8 and 9 connect to the demo tenant.
+
+```bash
+crates/al-test-harness/editor-e2e/journey.sh                        # all stages
+crates/al-test-harness/editor-e2e/journey.sh --offline --stages 1,5,6,7,10
+JOURNEY_SYMBOLS=~/symbols crates/al-test-harness/editor-e2e/journey.sh --offline  # packages from a folder
+```
+
+It finds the compiler the way `al-explorer` does and writes into folders it made:
+
+| Variable | Default | Use |
+|---|---|---|
+| `JOURNEY_ALC` | the `alc` of `al-explorer doctor` (`AL_TOOL_PATH`, then the dotnet tool) | Microsoft compiler to compare with |
+| `JOURNEY_SYMBOLS` | none | Folder of symbol packages for stage 2 with `--offline` |
+| `BC_ACCESS_TOKEN` | none | Token for the demo tenant |
+| `JOURNEY_TOKEN_COMMAND` | none | Shell command that prints that token for `$JOURNEY_TENANT` |
+| `JOURNEY_DATA_HOME` | `$XDG_CACHE_HOME/al-journey` or `~/.cache/al-journey` | Parent of the source index cache for stages 3 and 4 |
+| `JOURNEY_LOG` | `journey.log` in the output folder | Progress log |
+| `JOURNEY_TARGET_DIR` | `CARGO_TARGET_DIR`, then `target/` | Cargo output folder, as `--target-dir` |
+
+The run clears its output folder (`--out`) and one folder under `JOURNEY_DATA_HOME`, named after the user
+and the checkout. Both hold a file `.al-journey` that says who made them. A folder without that file, with
+another user's or checkout's, or behind a link is refused and left as it is. An empty `--out` folder is
+accepted.
+
+`SUMMARY.md` counts each result:
+
+| Status | Meaning |
+|---|---|
+| `PASS` | The output or the file was checked and holds what it must |
+| `ANSWERED` | The command ended as documented, nothing checked what it printed |
+| `REFUSED` | The command said no, as documented |
+| `FAIL` | Anything else |
+| `NIGGLE` | It worked and something is worth a look, such as a slow step |
+| `SKIP` | Not run on purpose: offline, or an earlier stage did not run |
+| `ABSENT` | Not run, this machine lacks a prerequisite. The `00.prereq` rows name it |
+| `SHOT` | A screenshot to judge by eye |
+
+Exit code 1 means a `FAIL` row, 3 means no failure and at least one `ABSENT` row. The type and error
+catalogue rows need the semantic bridge (the default build has it) and the compiler, and check known
+content: the methods of `RecordRefClass` and the text of `AL0132`.
+
+`journey/checklist-runs.tsv` is generated: `journey/gen-checklist-runs.py CHECKLIST.md`.
+
+`tests/editor_e2e_scripts.rs` runs these scripts with stub programs and an empty home folder.
+
 ## Files
 
 | File | Runs | Purpose |
 |---|---|---|
 | `drive.sh` | host | Entry point. Builds prerequisites, runs the container, collects + asserts. `--compare` stitches Zed vs VS Code. |
 | `gallery.sh` | host | Loops `drive.sh --compare` over one file per AL object kind → `target/al-comparison/REPORT.md` + per-kind PNGs. |
+| `journey.sh`, `journey/` | host | Developer journey, see above. |
 | `differentiators.sh` | host | Captures Zed-only `al-explorer` capabilities (analysis/insight/metrics) → `target/al-comparison/ZED-DIFFERENTIATORS.md`. |
 | `container/Containerfile` | build | Ubuntu + cage + Mesa + Zed + VS Code + `ms-dynamics-smb.al`. |
 | `container/run-zed.sh` | in-container | Installs the prebuilt extension, launches Zed, trusts the project (so the LSP activates), screenshots. |

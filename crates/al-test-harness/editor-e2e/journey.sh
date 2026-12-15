@@ -4,7 +4,8 @@
 #
 #   journey.sh [--out DIR] [--target-dir DIR] [--stages 1,2,5] [--offline] [--no-build]
 #
-# Only the CDX demo tenant is ever contacted. Exit 1 when any row is FAIL.
+# Only the CDX demo tenant is ever contacted. Exit 1 when any row is FAIL, 3 when no row is FAIL and
+# a prerequisite was missing (an ABSENT row). README.md lists the variables and the prerequisites.
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +15,6 @@ OUT=""
 STAGES="1,2,3,4,5,6,7,8,9,10"
 OFFLINE=0
 NO_BUILD=0
-LOGFILE=/home/bradf/.cache/al-zed-fix/journey-log.md
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,19 +23,24 @@ while [[ $# -gt 0 ]]; do
     --stages) STAGES="$2"; shift 2 ;;
     --offline) OFFLINE=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
-    -h|--help) sed -n 2,8p "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n 2,9p "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown flag $1" >&2; exit 2 ;;
   esac
 done
 
 [[ -n "$OUT" ]] || OUT="$ROOT/target/journey-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$OUT" || exit 2
+# shellcheck source=journey/lib.sh disable=SC1091 # CI runs shellcheck without -x
+source "$HERE/journey/lib.sh"
+# The run deletes the project and the stage folders in $OUT, so $OUT has to be a folder it made.
+journey_claim_dir "$OUT" output || exit 2
 OUT="$(cd "$OUT" && pwd)"
+LOGFILE="${JOURNEY_LOG:-$OUT/journey.log}"
 PROJ="$OUT/proj"
 ALX="$TARGET_DIR/debug/al-explorer"
 ALLSP="$TARGET_DIR/debug/al-lsp"
-ALC_DLL=/home/bradf/.cursor/extensions/ms-dynamics-smb.al-18.1.2842859/bin/alc.dll
-export ROOT OUT PROJ TARGET_DIR ALX ALLSP ALC_DLL OFFLINE
+ALC_DLL=""
+HAVE_BRIDGE=0
+export ROOT OUT PROJ TARGET_DIR ALX ALLSP ALC_DLL HAVE_BRIDGE OFFLINE
 
 # drive.sh looks for $ROOT/target/debug/al-lsp
 if [[ ! -e "$ROOT/target" ]]; then ln -s "$TARGET_DIR" "$ROOT/target"; fi
@@ -76,6 +81,7 @@ done
 BRIDGE_SRC=$(ls -dt "$TARGET_DIR"/debug/build/al-semantic-*/out/bridge "$TARGET_DIR"/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1 || true)
 if [[ -n "$BRIDGE_SRC" && -f "$BRIDGE_SRC/AlBridge.dll" ]]; then
   rm -rf "$(dirname "$ALLSP")/bridge" && cp -rp "$BRIDGE_SRC" "$(dirname "$ALLSP")/bridge"
+  HAVE_BRIDGE=1
   BUILD_TAG="$BUILD_TAG bridge=found"
   jlog "bridge: copied $BRIDGE_SRC beside $ALLSP"
 else
@@ -95,8 +101,6 @@ rm -rf "$PROJ" "$OUT/results.tsv" "$OUT/SUMMARY.md"
 : > "$OUT/results.tsv"
 for d in "$OUT"/[0-9][0-9]; do [[ -d "$d" ]] && rm -rf "$d"; done
 
-# shellcheck source=journey/lib.sh disable=SC1091 # CI runs shellcheck without -x
-source "$HERE/journey/lib.sh"
 for f in "$HERE"/journey/stage*.sh; do
   # shellcheck disable=SC1090
   [[ -f "$f" ]] && source "$f"
@@ -107,6 +111,8 @@ online_stage() { case "$1" in 2|8|9) return 0 ;; *) return 1 ;; esac; }
 
 want() { [[ ",$STAGES," == *",$1,"* ]]; }
 
+journey_prerequisites
+
 jlog "journey start out=$OUT stages=$STAGES offline=$OFFLINE build: $BUILD_TAG"
 for n in 1 2 3 4 5 6 7 8 9 10; do
   want "$n" || continue
@@ -114,6 +120,10 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
   [[ "$n" -ge 10 ]] && declare -F journey_cleanup > /dev/null && journey_cleanup
   nn=$(printf '%02d' "$n")
   mkdir -p "$OUT/$nn"
+  if [[ "$OFFLINE" == 1 && "$n" == 2 && -n "${JOURNEY_SYMBOLS:-}" ]]; then
+    journey_copy_symbols
+    continue
+  fi
   if [[ "$OFFLINE" == 1 ]] && online_stage "$n"; then
     record "$nn" stage SKIP "offline: stage connects to Business Central"
     continue
@@ -124,7 +134,7 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
   fi
   jlog "stage $nn start"
   "stage_$nn"
-  jlog "stage $nn end: $(awk -F'\t' -v s="$nn" '$1==s{c[$3]++} END{printf "PASS=%d FAIL=%d NIGGLE=%d SKIP=%d", c["PASS"],c["FAIL"],c["NIGGLE"],c["SKIP"]}' "$OUT/results.tsv")"
+  jlog "stage $nn end: $(awk -F'\t' -v s="$nn" '$1==s{c[$3]++} END{printf "PASS=%d FAIL=%d ANSWERED=%d REFUSED=%d NIGGLE=%d SKIP=%d ABSENT=%d", c["PASS"],c["FAIL"],c["ANSWERED"],c["REFUSED"],c["NIGGLE"],c["SKIP"],c["ABSENT"]}' "$OUT/results.tsv")"
 done
 
 declare -F journey_cleanup > /dev/null && journey_cleanup
@@ -134,10 +144,14 @@ declare -F journey_cleanup > /dev/null && journey_cleanup
   echo
   echo "Out: $OUT"
   echo
-  echo "| Stage | PASS | FAIL | NIGGLE | SKIP |"
-  echo "| --- | --- | --- | --- | --- |"
-  awk -F'\t' '{c[$1,$3]++; s[$1]=1} END{for (k in s) printf "%s\t%d\t%d\t%d\t%d\n", k, c[k,"PASS"], c[k,"FAIL"], c[k,"NIGGLE"], c[k,"SKIP"]}' "$OUT/results.tsv" \
-    | sort | awk -F'\t' '{printf "| %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5}'
+  echo "PASS: the output holds what the row asks for. ANSWERED: the command ended as documented and nothing"
+  echo "checked what it printed. REFUSED: the command said no, as documented. NIGGLE: worth a look."
+  echo "SKIP: not run. ABSENT: not run, a prerequisite is missing on this machine."
+  echo
+  echo "| Stage | PASS | ANSWERED | REFUSED | FAIL | NIGGLE | SKIP | ABSENT |"
+  echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  awk -F'\t' '{c[$1,$3]++; s[$1]=1} END{for (k in s) printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", k, c[k,"PASS"], c[k,"ANSWERED"], c[k,"REFUSED"], c[k,"FAIL"], c[k,"NIGGLE"], c[k,"SKIP"], c[k,"ABSENT"]}' "$OUT/results.tsv" \
+    | sort | awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8}'
   echo
   echo "## Non-PASS rows"
   echo
@@ -147,7 +161,12 @@ declare -F journey_cleanup > /dev/null && journey_cleanup
 } > "$OUT/SUMMARY.md"
 
 fails=$(awk -F'\t' '$3=="FAIL"' "$OUT/results.tsv" | wc -l)
-jlog "journey end fails=$fails summary=$OUT/SUMMARY.md"
+absent=$(awk -F'\t' '$3=="ABSENT"' "$OUT/results.tsv" | wc -l)
+jlog "journey end fails=$fails absent=$absent summary=$OUT/SUMMARY.md"
 sync
 echo "summary: $OUT/SUMMARY.md"
-[[ "$fails" -eq 0 ]]
+[[ "$fails" -eq 0 ]] || exit 1
+if [[ "$absent" -gt 0 ]]; then
+  echo "incomplete: $absent row(s) were not run because a prerequisite is missing, see the ABSENT rows" >&2
+  exit 3
+fi
