@@ -154,6 +154,10 @@ pub enum SnapshotCommands {
         allow_production: bool,
     },
     /// Finish a snapshot session and save the snapshot zip
+    ///
+    /// Business Central drops a web service capture when the captured request
+    /// ends. For one, run `finish --wait-started <SECONDS>` first and send the
+    /// request while it waits.
     Finish {
         /// Debugging context (GUID). Default: the newest unfinished snapshot session of this project.
         #[arg(long)]
@@ -161,6 +165,12 @@ pub enum SnapshotCommands {
         /// Folder for the zip, inside the project. Default: `.snapshots`.
         #[arg(long)]
         out: Option<String>,
+        /// Wait up to this many seconds for a session to start, then finish while it runs
+        #[arg(long = "wait-started", value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=1800))]
+        wait_started: Option<u64>,
+        /// Seconds to record after the session started (default 5). Each stop takes the server about 2 s.
+        #[arg(long, value_name = "SECONDS", requires = "wait_started", value_parser = clap::value_parser!(u64).range(0..=540))]
+        after: Option<u64>,
 
         /// Allow a Production environment
         #[arg(long = "allow-production")]

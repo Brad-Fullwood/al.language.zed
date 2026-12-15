@@ -21,7 +21,7 @@ use al_bc::snapshot::archive::{render_stops, RenderOptions, SnapshotArchive};
 use al_bc::snapshot::state::{SessionRecord, SessionStore, SnappointRecord};
 use al_dap::dap::bc_debug::snapshot_capture::{
     self, environment_version_warnings, not_armed_error, parse_client_type, parse_verbosity,
-    CaptureError, Deadline, FinishResult, Reserved, StartRequest, VersionInfo,
+    CaptureError, Deadline, FinishResult, Reserved, StartRequest, StartWait, VersionInfo,
 };
 use al_dap::dap::bc_debug::snapshot_debugger::{
     guard_production, SnapshotDebuggerError, SnapshotProfile, SnapshotProfileKind,
@@ -65,7 +65,7 @@ fn snapshot_failure(error: SnapshotDebuggerError) -> Failure {
 fn capture_failure(error: CaptureError) -> Failure {
     match error {
         CaptureError::Invalid(message) => invalid(message),
-        CaptureError::Internal(message) => internal(message),
+        CaptureError::Internal(message) | CaptureError::Gone(message) => internal(message),
         CaptureError::Snapshot(error) => snapshot_failure(error),
     }
 }
@@ -750,11 +750,67 @@ fn output_dir(workspace: &Workspace, params: &Value) -> Result<Option<PathBuf>, 
     }
 }
 
+/// The longest `waitStartedSeconds`: the server drops a capture that no
+/// session joined after 30 minutes.
+const MAX_WAIT_STARTED: u64 = 1800;
+/// The longest `finishAfterSeconds`, under the 10 minutes a started session
+/// is kept.
+const MAX_FINISH_AFTER: u64 = 540;
+/// `finishAfterSeconds` when it is not given. A stop takes the server about
+/// two seconds, so this records about two.
+const DEFAULT_FINISH_AFTER: u64 = 5;
+
+fn opt_seconds(
+    params: &Value,
+    key: &str,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Option<u64>, Failure> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| range.contains(seconds))
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "'{key}' must be a whole number of seconds from {} to {}",
+                    range.start(),
+                    range.end()
+                ))
+            }),
+    }
+}
+
+/// The wait of a `finish` that has `waitStartedSeconds`.
+fn start_wait(params: &Value) -> Result<Option<StartWait>, Failure> {
+    let limit = opt_seconds(params, "waitStartedSeconds", 1..=MAX_WAIT_STARTED)?;
+    let after = opt_seconds(params, "finishAfterSeconds", 0..=MAX_FINISH_AFTER)?;
+    match (limit, after) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(invalid(
+            "'finishAfterSeconds' needs 'waitStartedSeconds', which says how long to wait for the session",
+        )),
+        (Some(limit), after) => Ok(Some(StartWait {
+            limit: Duration::from_secs(limit),
+            after: Duration::from_secs(after.unwrap_or(DEFAULT_FINISH_AFTER)),
+            poll: StartWait::POLL,
+        })),
+    }
+}
+
 async fn finish_session(
     workspace: &Workspace,
     params: &Value,
     kind: SessionKind,
-) -> Result<(SessionRecord, snapshot_capture::FinishOutcome), Failure> {
+    wait: Option<StartWait>,
+) -> Result<
+    (
+        SessionRecord,
+        snapshot_capture::FinishOutcome,
+        Option<String>,
+    ),
+    Failure,
+> {
     let allow_production = opt_bool(params, "allowProduction")?;
     let dir = output_dir(workspace, params)?;
     let root = project_root(workspace).ok();
@@ -762,8 +818,25 @@ async fn finish_session(
     let (_, config) = config_for_record(workspace, &record)?;
     guard_production(&config, allow_production).map_err(snapshot_failure)?;
     let store = session_store()?;
-    let token = token_for(workspace, &config, params).await?;
+    let mut token = token_for(workspace, &config, params).await?;
     let http = http_client(&config)?;
+    let mut waited = None;
+    if let Some(wait) = wait {
+        let status = snapshot_capture::wait_until_started(
+            &http,
+            &token,
+            &store,
+            &config,
+            allow_production,
+            &mut record,
+            wait,
+        )
+        .await
+        .map_err(capture_failure)?;
+        waited = Some(status);
+        // The wait can outlast the token.
+        token = token_for(workspace, &config, params).await?;
+    }
     let outcome = snapshot_capture::finish(
         &http,
         &token,
@@ -775,14 +848,16 @@ async fn finish_session(
     )
     .await
     .map_err(capture_failure)?;
-    Ok((record, outcome))
+    Ok((record, outcome, waited))
 }
 
 async fn finish(workspace: &Workspace, params: &Value) -> Result<Value, Failure> {
-    let (record, outcome) = finish_session(workspace, params, SessionKind::Snapshot).await?;
+    let wait = start_wait(params)?;
+    let (record, outcome, waited) =
+        finish_session(workspace, params, SessionKind::Snapshot, wait).await?;
     let mut warnings = Vec::new();
     warnings.extend(outcome.save_error);
-    Ok(match outcome.result {
+    let mut value = match outcome.result {
         FinishResult::Empty => json!({
             "cmd": "finish",
             "debuggingContext": record.debugging_context,
@@ -806,7 +881,12 @@ async fn finish(workspace: &Workspace, params: &Value) -> Result<Value, Failure>
             "empty": false,
             "warnings": warnings,
         }),
-    })
+    };
+    // Only a finish that waited has read the status.
+    if let Some(status) = waited {
+        value["statusBeforeFinish"] = json!(status);
+    }
+    Ok(value)
 }
 
 fn list() -> Result<Value, Failure> {
@@ -1032,7 +1112,8 @@ pub(in crate::server::daemon) async fn profile_stop(
     workspace: &Workspace,
     params: &Value,
 ) -> Result<Value, Failure> {
-    let (record, outcome) = finish_session(workspace, params, SessionKind::Profile).await?;
+    let (record, outcome, _) =
+        finish_session(workspace, params, SessionKind::Profile, None).await?;
     let mut warnings = Vec::new();
     warnings.extend(outcome.save_error);
     let instrumentation = record.profile.as_deref() == Some("Instrumentation");
@@ -1046,7 +1127,7 @@ pub(in crate::server::daemon) async fn profile_stop(
             "profilePath": null,
             "state": "empty",
             "empty": true,
-            "message": "The server returned no profile: no matching session ran while the profile was attached.",
+            "message": "The server returned no profile: no matching session ran while the profile was attached, or its request was too short to sample.",
             "warnings": warnings,
         }),
         FinishResult::Saved {

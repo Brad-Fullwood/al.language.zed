@@ -853,6 +853,7 @@ fn validate_snapshot(params: Option<&Value>, result: &Value) -> Result<(), Strin
             optional_kind(result, "zipPath", Kind::String, true)?;
             optional_kind(result, "cpuProfilePath", Kind::String, true)?;
             optional_kind(result, "message", Kind::String, false)?;
+            optional_kind(result, "statusBeforeFinish", Kind::String, false)?;
             if result.get("empty").and_then(Value::as_bool) == Some(false)
                 && !result.get("zipPath").is_some_and(Value::is_string)
             {

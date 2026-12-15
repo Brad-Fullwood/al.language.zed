@@ -1018,9 +1018,29 @@ mod clap_wiring_tests {
         ));
         let cli = parse(&["snapshot", "finish", "--out", "caps"]).unwrap();
         assert!(
-            matches!(cli.command, Commands::Snapshot { subcmd: S::Finish { context, out, allow_production } }
+            matches!(cli.command, Commands::Snapshot { subcmd: S::Finish { context, out, wait_started: None, after: None, allow_production } }
             if context.is_none() && out.as_deref() == Some("caps") && !allow_production)
         );
+        let wait = |args: &[&str]| parse(&[&["snapshot", "finish"], args].concat());
+        let cli = wait(&["--wait-started", "60", "--after", "8"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Snapshot {
+                subcmd: S::Finish {
+                    wait_started: Some(60),
+                    after: Some(8),
+                    ..
+                }
+            }
+        ));
+        for refused in [
+            &["--after", "8"][..],
+            &["--wait-started", "0"],
+            &["--wait-started", "1801"],
+            &["--wait-started", "60", "--after", "541"],
+        ] {
+            assert!(wait(refused).is_err(), "{refused:?}");
+        }
         let cli = parse(&["snapshot", "finish", "--allow-production"]).unwrap();
         assert!(matches!(
             cli.command,

@@ -10,6 +10,8 @@ mod dap_client;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use al_bc::launch::{find_launch_config, AuthMethod, BcServerConfig};
@@ -881,10 +883,6 @@ impl ApiClient {
             self.base, self.company
         )
     }
-
-    fn standard_url(&self, resource: &str) -> String {
-        format!("{}/v2.0/companies({})/{resource}", self.base, self.company)
-    }
 }
 
 /// Repeat the GETs for `duration`. Each one is a WebServiceClient session on
@@ -917,6 +915,57 @@ async fn generate_activity(
     }
     Ok(activity)
 }
+
+/// Run an `al-explorer` command that waits for the session, and repeat the GET
+/// from `REQUEST_DELAY` after it starts until it ends. Returns the command's
+/// result and how long each request took. One request binds. The others show
+/// in the report when Business Central did not bind the first one.
+async fn cli_during_gets(
+    contract: &LiveContract,
+    args: &[&str],
+    api: &ApiClient,
+    url: &str,
+) -> AnyResult<(Value, String)> {
+    let done = Arc::new(AtomicBool::new(false));
+    let request = api.get(url);
+    let requests = tokio::spawn({
+        let done = done.clone();
+        async move {
+            let mut seen: Vec<(reqwest::StatusCode, f64)> = Vec::new();
+            tokio::time::sleep(REQUEST_DELAY).await;
+            while !done.load(Ordering::SeqCst) {
+                let start = Instant::now();
+                let copy = request.try_clone().expect("a GET without a body");
+                let response = copy.send().await?;
+                let status = response.status();
+                // Read the body so the server finishes the request.
+                response.bytes().await?;
+                seen.push((status, start.elapsed().as_secs_f64()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            reqwest::Result::Ok(seen)
+        }
+    });
+    let result = tokio::task::block_in_place(|| cli_json(contract, args));
+    done.store(true, Ordering::SeqCst);
+    let seen = requests.await??;
+    let text = seen
+        .iter()
+        .map(|(status, seconds)| format!("{} in {seconds:.1} s", status.as_u16()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = result.map_err(|error| failure(format!("{error}. Requests: {text}")))?;
+    if seen.is_empty() || seen.iter().any(|(status, _)| !status.is_success()) {
+        return Err(failure(format!(
+            "a request failed. Requests: {text}. Result: {result}"
+        ))
+        .into());
+    }
+    Ok((result, text))
+}
+
+/// Long enough for the command to read the status before the request binds.
+const REQUEST_DELAY: Duration = Duration::from_secs(2);
 
 /// publish (POST dev/apps)
 async fn step_publish(contract: &LiveContract) -> AnyResult<Outcome> {
@@ -954,7 +1003,9 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
         .ok_or_else(|| failure(format!("{file} has no {marker} marker")).into())
 }
 
-/// snapshot debugging (snapshotdebugger attach, status, finish, then show)
+/// snapshot debugging (snapshotdebugger attach, status, finish, then show).
+/// The server drops the context when the captured request ends, so the finish
+/// is sent while it runs.
 async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
@@ -981,40 +1032,28 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
             ))
         })?
         .to_string();
-    let before = cli_json(contract, &["snapshot", "status", "--context", &context]);
-    let activity = generate_activity(
-        &api,
-        &[
-            api.fixture_url(),
-            api.standard_url("customers"),
-            api.standard_url("salesInvoices"),
-        ],
-        Duration::from_secs(5),
-    )
-    .await;
-    // The server forgets a session that has run, so a status after the
-    // activity may answer 404. It is reported, not required.
-    let after = cli_json(contract, &["snapshot", "status", "--context", &context]);
-    let finished = cli_json(contract, &["snapshot", "finish", "--context", &context]);
-    let before = before?;
-    let activity = activity?;
-    if activity.failures > 0 {
-        return Err(failure(format!(
-            "API activity had {} failed requests, last status {}",
-            activity.failures, activity.last_status
-        ))
-        .into());
+    let before = cli_json(contract, &["snapshot", "status", "--context", &context])?;
+    if before["status"] != "Initialized" {
+        return Err(failure(format!("the armed capture has the status {before}")).into());
     }
-    let after_text = match &after {
-        Ok(status) => first_line(status["status"].as_str().unwrap_or("no status")),
-        Err(error) => first_line(&error.to_string()),
-    };
-    let finished = finished.map_err(|error| {
-        failure(format!(
-            "finish failed. Status before activity {}, after activity {after_text}. {error}",
-            before["status"]
-        ))
-    })?;
+    // A row of the page is one stop of about two seconds, so five seconds
+    // record some of them and leave the request running.
+    let (finished, requests) = cli_during_gets(
+        contract,
+        &[
+            "snapshot",
+            "finish",
+            "--context",
+            &context,
+            "--wait-started",
+            "60",
+            "--after",
+            "5",
+        ],
+        &api,
+        &api.fixture_url(),
+    )
+    .await?;
     match finished["zipPath"].as_str() {
         Some(zip) if Path::new(zip).is_file() => {
             let shown = cli_json(contract, &["snapshot", "show", zip])?;
@@ -1022,10 +1061,15 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
             if stops == 0 {
                 return Err(failure(format!("snapshot zip has no stops: {shown}")).into());
             }
-            pass(format!("snapshot zip saved, show lists {stops} stops"))
+            pass(format!(
+                "WebServiceClient, context {}: {} when armed, {} before the finish, {stops} stops. Requests: {requests}",
+                context.get(..8).unwrap_or_default(),
+                before["status"].as_str().unwrap_or("?"),
+                finished["statusBeforeFinish"].as_str().unwrap_or("?")
+            ))
         }
         _ => Err(failure(format!(
-            "finish returned no snapshot for a snappoint at {snap}: {}. Status after activity: {after_text}",
+            "finish returned no snapshot for a snappoint at {snap}: {}",
             first_line(finished["message"].as_str().unwrap_or("no message"))
         ))
         .into()),
