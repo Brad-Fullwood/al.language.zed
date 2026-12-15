@@ -104,6 +104,11 @@ either feature until it can provide the full behavior itself.
    `configurationDone`. BC answers `AddBreakpoint` with null before that point.
    `breakOnError` and `breakOnRecordWrite` travel in `DebugAdapterConfigurationDone`, not in an attach.
 
+**A web service attach after a publish:** call the app's API once before attaching. On BC 29.1 the first
+request to the API after a publish binds the debugger and detaches it about 20 ms later, without a
+stop, and still answers 200 (3 of 3 attempts). After one earlier call the attach stopped at the
+breakpoint (2 of 2).
+
 **Attach** skips compile/publish and connects to an existing session. It calls the hub's `Attach` with
 `breakOnNextClient`, `sessionId` and `userId`, then sends `breakOnError`/`breakOnRecordWrite` in
 `ConfigurationDone` like launch.

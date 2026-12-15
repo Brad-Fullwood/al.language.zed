@@ -828,9 +828,9 @@ struct ApiClient {
 }
 
 impl ApiClient {
-    /// Resolve the company. The lookup is itself a web service session, so
-    /// call this before arming a debugger, snapshot or profile for the next
-    /// one.
+    /// Resolve the company and warm up the fixture's pages. These requests are
+    /// web service sessions themselves, so call this before arming a debugger,
+    /// snapshot or profile for the next one.
     async fn connect(contract: &LiveContract) -> AnyResult<Self> {
         let mut client = Self {
             http: reqwest::Client::new(),
@@ -861,6 +861,7 @@ impl ApiClient {
             .and_then(|row| row["id"].as_str())
             .ok_or_else(|| failure("the Sandbox lists no company"))?
             .to_string();
+        client.warm_up().await?;
         Ok(client)
     }
 
@@ -888,7 +889,44 @@ impl ApiClient {
             self.base, self.company
         )
     }
+
+    /// GET each fixture page until it answers. After a publish, the API can
+    /// answer 404 for a while, and the first request to it binds the debugger
+    /// and detaches it again without running the page under it (both seen on
+    /// BC 29.1). So this is done before arming.
+    async fn warm_up(&self) -> AnyResult<()> {
+        let start = Instant::now();
+        for url in [self.fixture_url(), self.work_url(1)] {
+            loop {
+                let response = self.get(&url).send().await?;
+                let status = response.status();
+                let body = response.text().await?;
+                if status.is_success() {
+                    break;
+                }
+                let waited = start.elapsed();
+                if status != reqwest::StatusCode::NOT_FOUND || waited > API_READY {
+                    return Err(failure(format!(
+                        "GET {url} answered {status} {} s after the step began: {}",
+                        waited.as_secs(),
+                        first_line(&body)
+                    ))
+                    .into());
+                }
+                println!(
+                    "the fixture API answered 404 after {} s: {}",
+                    waited.as_secs(),
+                    first_line(&body)
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        Ok(())
+    }
 }
+
+/// The longest wait for a published API page to answer.
+const API_READY: Duration = Duration::from_secs(120);
 
 /// Run an `al-explorer` command that waits for the session, and repeat the GET
 /// from `REQUEST_DELAY` after it starts until it ends. Returns the command's
