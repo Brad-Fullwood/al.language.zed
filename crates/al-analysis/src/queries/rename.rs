@@ -1,6 +1,9 @@
 //! Rename symbol query.
 
-use al_syntax::IdentifierText;
+use al_syntax::{
+    binding::{is_member_access, Reach},
+    IdentifierText,
+};
 use url::Url;
 
 use super::{Position, Range, TextEdit, WorkspaceEdit};
@@ -245,7 +248,7 @@ fn rename_edits(
                 .root_node()
                 .descendant_for_byte_range(proc_start, proc_end)
             {
-                file.check_other_uses(scope, capture::Reach::Local, false, names)?;
+                file.check_other_uses(scope, Reach::Local, false, names)?;
             }
             let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
             let mut edits: Vec<TextEdit> = Vec::new();
@@ -263,7 +266,7 @@ fn rename_edits(
                 {
                     continue;
                 }
-                file.check_edited_use(r, capture::Reach::Local, names)?;
+                file.check_edited_use(r, Reach::Local, names)?;
                 let Some(matched_text) = text.get(r.start_byte..r.end_byte) else {
                     continue;
                 };
@@ -417,6 +420,7 @@ mod new_name;
 #[cfg(test)]
 mod test_support;
 pub(crate) use handler_list::handler_list_uses;
+pub(crate) use new_name::needs_quoting;
 use new_name::RenameName;
 
 pub(in crate::queries) mod interface_family;
@@ -429,22 +433,6 @@ fn node_decl_loc(
 ) -> Result<BindKey, WorkspaceStateError> {
     let range: Range = al_syntax::ts_range_to_syntax(&node.range(), source).into();
     decl_loc(workspace, uri, range.start)
-}
-
-/// True when `node` is the member name after `.` or `::`, as in `Customer.Name`.
-/// `count_call_references` in al-syntax navigation.rs matches the same node
-/// kinds. An identifier can sit inside a `name` node, so check that parent too.
-fn is_member_access(node: tree_sitter::Node) -> bool {
-    let name = match node.parent() {
-        Some(parent) if parent.kind() == "name" => parent,
-        _ => node,
-    };
-    name.parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "member_suffix" | "member_call_suffix" | "scope_suffix" | "scope_call_suffix"
-        ) && parent.child_by_field_name("member") == Some(name)
-    })
 }
 
 /// Which `[EventSubscriber]` argument a rename has to rewrite, and the

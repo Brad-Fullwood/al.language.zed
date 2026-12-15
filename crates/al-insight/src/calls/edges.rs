@@ -1,6 +1,7 @@
 //! Resolving call sites to call-graph edges.
 
 use super::*;
+use al_syntax::binding::{CallTarget, ImplicitCall, ObjectNames, RecordScope};
 use al_syntax::IdentifierText;
 
 /// Populate call graph edges for a single procedure.
@@ -56,20 +57,22 @@ pub fn populate_call_edges_in_object(
     insight: &InsightGraph,
     call_graph: &mut CallGraph,
 ) {
-    populate_call_edges_from_nodes(
-        &find_procedures_in_node(
-            object_node,
-            source.as_bytes(),
-            &procedure_name.identifier_key(),
-        ),
-        source,
-        object_kind,
-        object_name,
-        procedure_name,
-        symbols,
-        insight,
-        call_graph,
-    );
+    let key = procedure_name.identifier_key();
+    for node in find_procedures_in_node(object_node, source.as_bytes(), &key) {
+        let Some(object) = enclosing_object(node) else {
+            continue;
+        };
+        populate_call_edges_from_nodes(
+            &[node],
+            &ObjectScope::new(object, source),
+            object_kind,
+            object_name,
+            procedure_name,
+            symbols,
+            insight,
+            call_graph,
+        );
+    }
 }
 
 /// Every procedure and trigger declared under `object_node`, keyed by
@@ -103,11 +106,12 @@ pub(super) fn procedures_by_name<'a>(
     found
 }
 
-/// [`populate_call_edges_in_object`] for declarations already found.
+/// [`populate_call_edges_in_object`] for declarations already found in the
+/// object of `scope`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn populate_call_edges_from_nodes(
-    proc_nodes: &[tree_sitter::Node<'_>],
-    source: &str,
+pub(super) fn populate_call_edges_from_nodes<'a>(
+    proc_nodes: &[tree_sitter::Node<'a>],
+    scope: &ObjectScope<'a>,
     object_kind: ObjectKind,
     object_name: &str,
     procedure_name: &str,
@@ -118,7 +122,7 @@ pub(super) fn populate_call_edges_from_nodes(
     // Every declaration of the name adds its edges to the one node: each
     // field's `OnValidate`, each overload.
     for proc_node in proc_nodes {
-        let calls = ProcedureCalls::from_node(*proc_node, source);
+        let calls = ProcedureCalls::from_node(*proc_node, scope);
         resolve_procedure_calls(
             &calls,
             object_kind,
@@ -147,45 +151,130 @@ pub struct ProcedureCalls {
     /// `Sales` calls the codeunit `Sales`, not a page of the same name.
     #[serde(default)]
     pub object_var_kinds: SortedMap<CompactString, ObjectKind>,
+    /// Receiver to the members that the body uses without an argument list,
+    /// as `Total` in `Entry.Total`. One that is a procedure is a call.
+    #[serde(default)]
+    pub member_uses: MemberUses,
+    /// The bare names that can be calls without an argument list.
+    #[serde(default)]
+    pub bare_uses: Box<[BareUses]>,
 }
 
-impl ProcedureCalls {
-    /// The calls in the section heads of one object, which no procedure holds.
-    pub fn from_object_heads(object_node: tree_sitter::Node<'_>, source: &str) -> Self {
-        let (record_vars, object_vars) = object_global_var_types(object_node, source);
+/// Bare names without an argument list that share the records which come
+/// before the object. See [`al_syntax::binding`] for the order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BareUses {
+    pub records: Box<[RecordScope]>,
+    /// Each name, and whether the object declares a procedure it can call.
+    pub names: Box<[(CompactString, bool)]>,
+}
+
+/// Receiver to the members used without an argument list.
+type MemberUses = SortedMap<CompactString, Box<[CompactString]>>;
+
+/// [`BareUses`] while its names are collected.
+type BareGroup = (Vec<RecordScope>, Vec<(CompactString, bool)>);
+
+/// Groups `calls` by receiver and by records. A name that a body uses many
+/// times is kept once.
+fn implicit_uses(calls: Vec<ImplicitCall<'_>>, source: &str) -> (MemberUses, Box<[BareUses]>) {
+    let mut members: std::collections::BTreeMap<CompactString, Vec<CompactString>> =
+        std::collections::BTreeMap::new();
+    let mut bare: Vec<BareGroup> = Vec::new();
+    for call in calls {
+        let name = CompactString::from(call.name.identifier_key());
+        match call.target {
+            CallTarget::Member(None) => {}
+            CallTarget::Member(Some(receiver)) => {
+                let Some(receiver) = al_syntax::node_text_clean(receiver, source.as_bytes()) else {
+                    continue;
+                };
+                let names = members.entry(receiver.identifier_key().into()).or_default();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            CallTarget::Bare { records, own } => {
+                let group = match bare.iter().position(|(group, _)| *group == records) {
+                    Some(group) => group,
+                    None => {
+                        bare.push((records, Vec::new()));
+                        bare.len() - 1
+                    }
+                };
+                let names = &mut bare[group].1;
+                if !names.contains(&(name.clone(), own)) {
+                    names.push((name, own));
+                }
+            }
+        }
+    }
+    (
+        members
+            .into_iter()
+            .map(|(receiver, names)| (receiver, names.into_boxed_slice()))
+            .collect(),
+        bare.into_iter()
+            .map(|(records, names)| BareUses {
+                records: records.into_boxed_slice(),
+                names: names.into_boxed_slice(),
+            })
+            .collect(),
+    )
+}
+
+/// What every procedure of one object reads from the object. Read it once for
+/// the object: it visits all the declarations of the object.
+pub struct ObjectScope<'a> {
+    object: tree_sitter::Node<'a>,
+    source: &'a str,
+    names: ObjectNames<'a>,
+    record_vars: HashMap<String, String>,
+    object_vars: HashMap<String, String>,
+    object_var_kinds: std::collections::BTreeMap<String, ObjectKind>,
+}
+
+impl<'a> ObjectScope<'a> {
+    pub fn new(object: tree_sitter::Node<'a>, source: &'a str) -> Self {
+        let (record_vars, object_vars) = object_global_var_types(object, source);
         let mut object_var_kinds = std::collections::BTreeMap::new();
-        if let Some(body) = object_node.child_by_field_name("body") {
+        if let Some(body) = object.child_by_field_name("body") {
             declared_object_kinds(body, source.as_bytes(), &mut object_var_kinds);
         }
         Self {
-            call_sites: head_call_sites(object_node, source).into_boxed_slice(),
-            record_vars: record_vars
-                .into_iter()
-                .map(|(name, ty)| (name.into(), ty.into()))
-                .collect(),
-            object_vars: object_vars
-                .into_iter()
-                .map(|(name, ty)| (name.into(), ty.into()))
-                .collect(),
-            object_var_kinds: object_var_kinds
-                .into_iter()
-                .map(|(name, kind)| (name.into(), kind))
-                .collect(),
+            object,
+            source,
+            names: ObjectNames::new(object, source),
+            record_vars,
+            object_vars,
+            object_var_kinds,
         }
     }
+}
 
-    /// Read the calls and variable types of one declaration node.
-    pub fn from_node(proc_node: tree_sitter::Node<'_>, source: &str) -> Self {
+impl ProcedureCalls {
+    /// The calls outside the procedures of one object: in its section heads
+    /// and in properties that take an expression, such as `CaptionClass`.
+    pub fn from_object_heads(scope: &ObjectScope<'_>) -> Self {
+        Self::new(
+            head_call_sites(scope.object, scope.source),
+            scope.names.in_heads(),
+            scope.record_vars.clone(),
+            scope.object_vars.clone(),
+            scope.object_var_kinds.clone(),
+            scope.source,
+        )
+    }
+
+    /// Read the calls and variable types of one declaration node in the
+    /// object of `scope`.
+    pub fn from_node<'a>(proc_node: tree_sitter::Node<'a>, scope: &ObjectScope<'a>) -> Self {
+        let source = scope.source;
         // Variables of the object are visible in every procedure. The
         // procedure's own variables and parameters win on a clash.
-        let object = enclosing_object(proc_node);
-        let (mut record_vars, mut object_vars) = object
-            .map(|object| object_global_var_types(object, source))
-            .unwrap_or_default();
-        let mut object_var_kinds = std::collections::BTreeMap::new();
-        if let Some(body) = object.and_then(|object| object.child_by_field_name("body")) {
-            declared_object_kinds(body, source.as_bytes(), &mut object_var_kinds);
-        }
+        let mut record_vars = scope.record_vars.clone();
+        let mut object_vars = scope.object_vars.clone();
+        let mut object_var_kinds = scope.object_var_kinds.clone();
         declared_object_kinds(proc_node, source.as_bytes(), &mut object_var_kinds);
         record_vars.extend(procedure_var_types_in_node(proc_node, source));
         // Object-typed variables (codeunit / page / report / xmlport /
@@ -194,8 +283,27 @@ impl ProcedureCalls {
         // looking up `MyVar` itself in the symbol index matched only when
         // the variable name happened to equal a real object name.
         object_vars.extend(procedure_object_var_types_in_node(proc_node, source));
+        Self::new(
+            call_sites_in_node(proc_node, source),
+            scope.names.in_declaration(proc_node),
+            record_vars,
+            object_vars,
+            object_var_kinds,
+            source,
+        )
+    }
+
+    fn new(
+        call_sites: Vec<CallSite>,
+        implicit: Vec<ImplicitCall<'_>>,
+        record_vars: HashMap<String, String>,
+        object_vars: HashMap<String, String>,
+        object_var_kinds: std::collections::BTreeMap<String, ObjectKind>,
+        source: &str,
+    ) -> Self {
+        let (member_uses, bare_uses) = implicit_uses(implicit, source);
         Self {
-            call_sites: call_sites_in_node(proc_node, source).into_boxed_slice(),
+            call_sites: call_sites.into_boxed_slice(),
             record_vars: record_vars
                 .into_iter()
                 .map(|(name, ty)| (name.into(), ty.into()))
@@ -208,6 +316,8 @@ impl ProcedureCalls {
                 .into_iter()
                 .map(|(name, kind)| (name.into(), kind))
                 .collect(),
+            member_uses,
+            bare_uses,
         }
     }
 }
@@ -302,7 +412,7 @@ pub fn resolve_object_head_calls(
     insight: &InsightGraph,
     call_graph: &mut CallGraph,
 ) {
-    if calls.call_sites.is_empty() {
+    if calls.call_sites.is_empty() && calls.member_uses.is_empty() && calls.bare_uses.is_empty() {
         return;
     }
     let key = NodeKey::Object(object_kind, object_name.identifier_key());
@@ -330,13 +440,19 @@ fn resolve_calls_from(
     call_graph: &mut CallGraph,
 ) {
     let var_types = &calls.record_vars;
-    let object_var_types = &calls.object_vars;
     // Table and table extension code runs on a record of the table, page
     // and page extension code on a record of the source table.
     let own_table = self_targets("Rec", object_kind, object_name, symbols)
         .and_then(|targets| targets.into_iter().next())
         .map(|(_, table)| table);
     let own_table = own_table.as_deref();
+    let mut receivers = Receivers {
+        calls,
+        object_kind,
+        object_name,
+        symbols,
+        found: HashMap::new(),
+    };
 
     for site in &calls.call_sites {
         match site {
@@ -363,99 +479,8 @@ fn resolve_calls_from(
                 }
             }
             CallSite::MemberCall { object, method } => {
-                // `this.Method()` and `Rec.Method()` name no variable: they
-                // call a member of this object, or of the record the page or
-                // table extension works on, and of that table's extensions.
-                // `Cust.MyProc()` on `Cust: Record Customer` calls a member
-                // of the table or of one of its extensions.
-                let targets =
-                    self_targets(object, object_kind, object_name, symbols).or_else(|| {
-                        var_types
-                            .get(&object.as_str().identifier_key())
-                            .map(|table| record_targets(table, symbols))
-                    });
-                if let Some(targets) = targets {
-                    let method_lower = method.as_str().identifier_key();
-                    for (kind, name) in targets {
-                        let callee = NodeKey::Procedure(
-                            kind,
-                            name.as_str().identifier_key(),
-                            method_lower.clone(),
-                        );
-                        if let Some(callee_id) = CallGraph::node_id_for(insight, &callee) {
-                            call_graph.add_direct_call(caller_id, callee_id);
-                        }
-                        let event = NodeKey::Event(
-                            kind,
-                            name.as_str().identifier_key(),
-                            method_lower.clone(),
-                        );
-                        if let Some(event_id) = CallGraph::node_id_for(insight, &event) {
-                            call_graph.add_direct_call(caller_id, event_id);
-                            link_event_subscribers(caller_id, event_id, call_graph);
-                        }
-                    }
-                    continue;
-                }
-                // prefer the variable's declared type when known.
-                // `MyVar.Method()` where `MyVar: Codeunit "Sales-Post"` should
-                // resolve against "Sales-Post" methods, not against a hypothetical
-                // object literally named "MyVar". Fall back to the bare name
-                // for the (common) case where the call's left side is itself
-                // an object reference like `Customer.Get()`.
-                let resolved_object = object_var_types
-                    .get(&object.as_str().identifier_key())
-                    .map(CompactString::as_str)
-                    .unwrap_or(object.as_str());
-                let declared_kind = calls
-                    .object_var_kinds
-                    .get(&object.as_str().identifier_key());
-                let method_lower = method.as_str().identifier_key();
-                let entries = symbols.get_by_name(resolved_object);
-                let mut saw_interface = false;
-                for entry in entries
-                    .iter()
-                    .filter(|entry| declared_kind.is_none_or(|kind| entry.kind == *kind))
-                {
-                    if entry.kind == ObjectKind::Interface {
-                        saw_interface = true;
-                    }
-                    let callee_key = NodeKey::Procedure(
-                        entry.kind,
-                        entry.name.as_str().identifier_key(),
-                        method_lower.clone(),
-                    );
-                    if let Some(callee_id) = CallGraph::node_id_for(insight, &callee_key) {
-                        call_graph.add_direct_call(caller_id, callee_id);
-                    }
-                    // A member call may target an event publisher on
-                    // another object (e.g. `PublisherVar.OnSomeEvent()`).
-                    // Firing it reaches the event node and every subscriber.
-                    let event_key = NodeKey::Event(
-                        entry.kind,
-                        entry.name.as_str().identifier_key(),
-                        method_lower.clone(),
-                    );
-                    if let Some(event_id) = CallGraph::node_id_for(insight, &event_key) {
-                        call_graph.add_direct_call(caller_id, event_id);
-                        link_event_subscribers(caller_id, event_id, call_graph);
-                    }
-                }
-                // Interface dispatch: when the receiver is `Interface "IFoo"`,
-                // the concrete callee is unknown statically, so over-approximate
-                // to `<method>` in every codeunit that `implements IFoo`.
-                if saw_interface {
-                    for impl_entry in find_interface_implementors(symbols, resolved_object) {
-                        let impl_key = NodeKey::Procedure(
-                            impl_entry.kind,
-                            impl_entry.name.as_str().identifier_key(),
-                            method_lower.clone(),
-                        );
-                        if let Some(impl_id) = CallGraph::node_id_for(insight, &impl_key) {
-                            call_graph.add_indirect_call(caller_id, impl_id);
-                        }
-                    }
-                }
+                let targets = receivers.targets(object);
+                link_member(caller_id, &targets, method, symbols, insight, call_graph);
             }
             // The table's OnBefore/OnAfter{Op}Event are raised whatever
             // `RunTrigger` is: it decides only whether the table's own
@@ -497,6 +522,209 @@ fn resolve_calls_from(
             }
         }
     }
+
+    for (receiver, members) in calls.member_uses.iter() {
+        let table = || {
+            var_types
+                .get(receiver)
+                .map(CompactString::as_str)
+                .or(own_table.filter(|_| matches!(receiver.as_str(), "rec" | "xrec")))
+        };
+        for member in members {
+            if insight.has_member_named(member) {
+                let targets = receivers.targets(receiver);
+                if link_member(caller_id, &targets, member, symbols, insight, call_graph) {
+                    continue;
+                }
+            }
+            // `Entry.Modify;` raises the table events, and does not run the
+            // trigger of the table.
+            if let Some((op, table)) = RecordOp::from_method_name(member).zip(table()) {
+                link_record_op_events(caller_id, table, op, insight, call_graph);
+            }
+        }
+    }
+    for uses in &calls.bare_uses {
+        let mut names = uses
+            .names
+            .iter()
+            .filter(|(name, _)| {
+                insight.has_member_named(name) || RecordOp::from_method_name(name).is_some()
+            })
+            .peekable();
+        if names.peek().is_none() {
+            continue;
+        }
+        let own = [(object_kind, object_name.to_string())];
+        let records: Vec<_> = uses
+            .records
+            .iter()
+            .map(|record| (record, receivers.record(record)))
+            .collect();
+        for (name, is_own) in names {
+            let mut link = |targets: &[(ObjectKind, String)]| {
+                link_member(caller_id, targets, name, symbols, insight, call_graph)
+            };
+            // A `with` record that has the name decides the meaning. The
+            // `NoImplicitWith` feature of the app turns the implicit record
+            // off, so the object is linked as well as that record.
+            let hidden = records.iter().any(|(record, targets)| match record {
+                RecordScope::With(_) => link(targets) || has_field(targets, name, symbols),
+                RecordScope::Table(_) | RecordScope::SourceTableOf(_) => {
+                    link(targets);
+                    false
+                }
+                RecordScope::Base(_) => false,
+            });
+            if hidden || (*is_own && link(&own)) {
+                continue;
+            }
+            for (record, targets) in &records {
+                if matches!(record, RecordScope::Base(_)) {
+                    link(targets);
+                }
+            }
+            // `Modify;` works on the nearest record.
+            let Some(op) = RecordOp::from_method_name(name) else {
+                continue;
+            };
+            let nearest = match records.first() {
+                Some((_, targets)) => targets.clone(),
+                None => receivers.targets("Rec"),
+            };
+            if let Some((ObjectKind::Table, table)) = nearest.first() {
+                if !has_field(&nearest, name, symbols) {
+                    link_record_op_events(caller_id, table, op, insight, call_graph);
+                }
+            }
+        }
+    }
+}
+
+type Targets = std::rc::Rc<[(ObjectKind, String)]>;
+
+/// The objects whose procedures a receiver reaches, looked up once for each
+/// receiver of a body.
+struct Receivers<'a> {
+    calls: &'a ProcedureCalls,
+    object_kind: ObjectKind,
+    object_name: &'a str,
+    symbols: &'a SymbolIndex,
+    found: HashMap<String, Targets>,
+}
+
+impl Receivers<'_> {
+    /// `this` and `Rec` name no variable: they are this object, or the record
+    /// the page or table extension works on and that table's extensions. A
+    /// record variable is its table or one of the extensions of it. Another
+    /// variable is the object of its declared type and kind. A name without a
+    /// declaration is an object itself, as in `Customer.Get()`.
+    fn targets(&mut self, receiver: &str) -> Targets {
+        let key = receiver.identifier_key();
+        if let Some(targets) = self.found.get(&key) {
+            return targets.clone();
+        }
+        let targets: Targets =
+            self_targets(receiver, self.object_kind, self.object_name, self.symbols)
+                .or_else(|| {
+                    let table = self.calls.record_vars.get(&key)?;
+                    Some(record_targets(table, self.symbols))
+                })
+                .unwrap_or_else(|| {
+                    let object = self.calls.object_vars.get(&key);
+                    let object = object.map_or(receiver, CompactString::as_str);
+                    let declared_kind = self.calls.object_var_kinds.get(&key);
+                    self.symbols
+                        .get_by_name(object)
+                        .into_iter()
+                        .filter(|entry| declared_kind.is_none_or(|kind| entry.kind == *kind))
+                        .map(|entry| (entry.kind, entry.name.clone()))
+                        .collect()
+                })
+                .into();
+        self.found.insert(key, targets.clone());
+        targets
+    }
+
+    fn record(&mut self, record: &RecordScope) -> Targets {
+        match record {
+            RecordScope::With(value) => {
+                let value = value.unquote_identifier();
+                self.targets(&value)
+            }
+            RecordScope::Table(table) => record_targets(table, self.symbols).into(),
+            RecordScope::SourceTableOf(page) => self
+                .symbols
+                .get_by_name(page)
+                .into_iter()
+                .filter(|entry| entry.kind == ObjectKind::Page)
+                .find_map(|entry| source_table_of_page(&entry, self.symbols))
+                .map(|table| record_targets(&table, self.symbols))
+                .unwrap_or_default()
+                .into(),
+            RecordScope::Base(base) if self.object_kind == ObjectKind::PageExtension => {
+                std::rc::Rc::new([(ObjectKind::Page, base.clone())])
+            }
+            RecordScope::Base(base) => record_targets(base, self.symbols).into(),
+        }
+    }
+}
+
+/// Whether one of the tables `targets` has a field `name`.
+fn has_field(targets: &[(ObjectKind, String)], name: &str, symbols: &SymbolIndex) -> bool {
+    targets.iter().any(|(kind, object)| {
+        symbols
+            .get_by_name(object)
+            .iter()
+            .filter(|entry| entry.kind == *kind)
+            .any(|entry| entry.fields.iter().any(|f| f.name.is_identifier(name)))
+    })
+}
+
+/// Adds the edges for a call of `method` on one of `targets`, and returns
+/// whether one of them declares it.
+fn link_member(
+    caller_id: NodeId,
+    targets: &[(ObjectKind, String)],
+    method: &str,
+    symbols: &SymbolIndex,
+    insight: &InsightGraph,
+    call_graph: &mut CallGraph,
+) -> bool {
+    let method = method.identifier_key();
+    let mut linked = false;
+    for (kind, name) in targets {
+        let object = name.identifier_key();
+        let callee = NodeKey::Procedure(*kind, object.clone(), method.clone());
+        if let Some(callee_id) = CallGraph::node_id_for(insight, &callee) {
+            call_graph.add_direct_call(caller_id, callee_id);
+            linked = true;
+        }
+        // The member can be an event publisher. Firing it reaches the event
+        // node and every subscriber.
+        let event = NodeKey::Event(*kind, object, method.clone());
+        if let Some(event_id) = CallGraph::node_id_for(insight, &event) {
+            call_graph.add_direct_call(caller_id, event_id);
+            link_event_subscribers(caller_id, event_id, call_graph);
+            linked = true;
+        }
+        // The codeunit behind an interface is not known from the source, so
+        // the method of each codeunit that implements it can run.
+        if *kind == ObjectKind::Interface {
+            for implementer in find_interface_implementors(symbols, name) {
+                let key = NodeKey::Procedure(
+                    implementer.kind,
+                    implementer.name.identifier_key(),
+                    method.clone(),
+                );
+                if let Some(id) = CallGraph::node_id_for(insight, &key) {
+                    call_graph.add_indirect_call(caller_id, id);
+                    linked = true;
+                }
+            }
+        }
+    }
+    linked
 }
 
 /// The objects `this.X()` or `Rec.X()` can mean inside `object_name`, or
@@ -842,6 +1070,7 @@ pub fn populate_workspace_call_edges(
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
+        let scope = ObjectScope::new(node, source);
         for proc_name in procedures {
             let proc_id =
                 callable_node_id(insight, ok, &info.name, &proc_name).ok_or_else(|| {
@@ -859,7 +1088,7 @@ pub fn populate_workspace_call_edges(
                     declarations
                         .get(&proc_name.identifier_key())
                         .map_or(&[], Vec::as_slice),
-                    source,
+                    &scope,
                     ok,
                     &info.name,
                     &proc_name,
@@ -873,7 +1102,7 @@ pub fn populate_workspace_call_edges(
             }
         }
         resolve_object_head_calls(
-            &ProcedureCalls::from_object_heads(node, source),
+            &ProcedureCalls::from_object_heads(&scope),
             ok,
             &info.name,
             symbols,
@@ -916,6 +1145,7 @@ pub fn resolve_all_workspace_call_edges(
 
         let procedures = collect_procedure_names_from_tree(node, source.as_bytes());
         let declarations = procedures_by_name(node, source.as_bytes());
+        let scope = ObjectScope::new(node, source);
         for proc_name in procedures {
             let proc_id =
                 callable_node_id(insight, ok, &info.name, &proc_name).ok_or_else(|| {
@@ -931,7 +1161,7 @@ pub fn resolve_all_workspace_call_edges(
                     declarations
                         .get(&proc_name.identifier_key())
                         .map_or(&[], Vec::as_slice),
-                    source,
+                    &scope,
                     ok,
                     &info.name,
                     &proc_name,
@@ -944,7 +1174,7 @@ pub fn resolve_all_workspace_call_edges(
             }
         }
         resolve_object_head_calls(
-            &ProcedureCalls::from_object_heads(node, source),
+            &ProcedureCalls::from_object_heads(&scope),
             ok,
             &info.name,
             symbols,

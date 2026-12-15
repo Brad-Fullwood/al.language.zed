@@ -1,5 +1,6 @@
 //! AL syntax layer — tree-sitter parsing, AST navigation, formatting, lint.
 
+pub mod binding;
 pub mod complexity;
 pub mod context;
 pub mod folding;
@@ -35,9 +36,9 @@ pub use navigation::{
     collect_primary_expression_names_under, count_call_references, count_identifier_occurrences,
     find_event_subscriber_attributes, find_event_subscriber_references, find_node_at_position,
     find_object_declaration, find_object_declarations, find_procedure_at, find_variable_references,
-    find_variable_references_under, handler_list_entries, procedure_info, procedure_keyword_row,
-    EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo, ProcedureInfo,
-    SubscriberArgument,
+    find_variable_references_under, handler_list_entries, is_call_reference, procedure_info,
+    procedure_keyword_row, EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo,
+    ProcedureInfo, SubscriberArgument,
 };
 pub use parser::{
     grammar_fingerprint, missing_semicolon_insert_byte, missing_semicolon_insert_byte_at, AlParser,
@@ -55,15 +56,18 @@ pub use types::{
     SyntaxSymbolKind,
 };
 
-/// Clean an attribute argument: trim, strip a leading `Type::` prefix, and strip
-/// one surrounding `"`/`'` pair, unescaping the doubled quote inside it. A pure string helper shared by the navigation,
+/// Clean an attribute argument: trim, strip a leading `Type::` prefix with the
+/// namespace after it (`Codeunit::System.IO."Config. Management"`), and strip one
+/// surrounding `"`/`'` pair, unescaping the doubled quote inside it. A pure string helper shared by the navigation,
 /// insight and query layers.
 pub fn clean_attr_arg(s: &str) -> String {
     let s = s.trim();
     // `Codeunit::"Sales-Post"` names the object after the scope operator. A
     // quoted argument is a name in its own right, `::` inside it included.
     let s = match s.find("::") {
-        Some(pos) if !s.starts_with('"') && !s.starts_with('\'') => s[pos + 2..].trim(),
+        Some(pos) if !s.starts_with('"') && !s.starts_with('\'') => {
+            without_namespace(s[pos + 2..].trim())
+        }
         _ => s,
     };
     // One quote pair, with the doubled quote unescaped, so `"My ""Big"" Unit"`
@@ -79,6 +83,21 @@ pub fn clean_attr_arg(s: &str) -> String {
         }
     }
     s.trim_matches('"').trim_matches('\'').trim().to_string()
+}
+
+/// The object name of `System.IO."Config. Management"`, with its quotes. A dot
+/// between quotes belongs to the name.
+fn without_namespace(name: &str) -> &str {
+    let mut quoted = false;
+    let mut start = 0;
+    for (index, character) in name.char_indices() {
+        match character {
+            '"' => quoted = !quoted,
+            '.' if !quoted => start = index + 1,
+            _ => {}
+        }
+    }
+    name[start..].trim()
 }
 
 /// Convert a byte-offset column (as produced by tree-sitter) within a UTF-8 line to a
@@ -562,6 +581,18 @@ mod clean_attr_arg_tests {
     #[test]
     fn strips_the_scope_prefix() {
         assert_eq!(clean_attr_arg("ObjectType::Codeunit"), "Codeunit");
+        for (argument, name) in [
+            ("Codeunit::System.Globalization.Language", "Language"),
+            (
+                r#"Codeunit::System.IO."Config. Management""#,
+                "Config. Management",
+            ),
+            (r#"Codeunit::"Config. Management""#, "Config. Management"),
+            (r#"Database::A."B ""C.D"" E""#, r#"B "C.D" E"#),
+            ("'A.B'", "A.B"),
+        ] {
+            assert_eq!(clean_attr_arg(argument), name, "{argument}");
+        }
         assert_eq!(clean_attr_arg(" Codeunit::\"Sales-Post\" "), "Sales-Post");
     }
 

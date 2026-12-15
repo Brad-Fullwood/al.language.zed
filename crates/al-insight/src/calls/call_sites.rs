@@ -62,6 +62,12 @@ pub(super) fn collect_call_sites_from_block(
                     sites.push(site);
                 }
             }
+            // An index and the list after `in` are flat tokens, like a
+            // section head.
+            if child.kind() == "bracketed_block" {
+                collect_block_calls(child, source, sites);
+                continue;
+            }
             // Keep walking into a call: its arguments hold calls too, as in
             // `Error(ParseErrorMsg(Response))`.
             stack.push(child);
@@ -113,11 +119,13 @@ fn collect_block_calls(block: tree_sitter::Node<'_>, source: &[u8], sites: &mut 
         };
         *next += 1;
         match child.kind() {
-            "parenthesized_block" => {
+            "parenthesized_block" | "bracketed_block" => {
                 let nested = children_of(child);
                 stack.push((nested, 0));
             }
-            "identifier" | "quoted_identifier"
+            // `Code` and `Index` are keywords and can name a procedure.
+            "identifier" | "quoted_identifier" | "type_keyword" | "object_keyword"
+            | "control_keyword"
                 if children
                     .get(i + 1)
                     .is_some_and(|next| next.kind() == "parenthesized_block") =>

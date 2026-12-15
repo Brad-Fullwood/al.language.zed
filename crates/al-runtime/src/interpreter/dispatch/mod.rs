@@ -39,7 +39,7 @@ pub use frames::{bind_object_globals, bind_procedure_locals};
 pub use routing::{dispatch_call, supports_global_builtin, GLOBAL_BUILTINS};
 pub use workspace_procedure::object_declaration_named;
 
-pub(crate) use datetime::{clock_current_datetime, clock_time, clock_today};
+pub(crate) use datetime::clock_time;
 pub(crate) use frames::declared_text_length;
 pub(crate) use render::{render_value, render_value_xml, substitute_placeholders_with};
 pub(crate) use routing::dispatch_call_scoped;

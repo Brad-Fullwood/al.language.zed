@@ -36,9 +36,10 @@ pub(crate) fn declares(ctx: &DispatchCtx, table_name: &str, code: TableCode<'_>)
     let Some(path) = ctx.source.find_object_of_kind(table_name, &["table"]) else {
         return false;
     };
-    let Some((text, tree)) = ctx.source.get_cached_parse(&path) else {
+    let Some(parse) = ctx.source.cached_parse_entry(&path) else {
         return false;
     };
+    let (text, tree) = &*parse;
     let source = text.as_bytes();
     find_table_object(tree.root_node(), source, table_name)
         .and_then(|object| find_code(object, source, code))

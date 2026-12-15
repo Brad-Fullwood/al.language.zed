@@ -2140,8 +2140,11 @@ impl LanguageServer for AlLsp {
             *published_project = Some(project);
             gate.record(&self.trust_cache);
             *published_config = staged_config.clone();
-            self.workspace
-                .replace_package_info(loaded.iter().map(al_workspace::PackageInfo::from).collect());
+            // This load is all or nothing, so no package failed.
+            self.workspace.replace_package_info(
+                loaded.iter().map(al_workspace::PackageInfo::from).collect(),
+                Vec::new(),
+            );
             self.workspace.invalidate_insight_graph();
             self.workspace.mark_package_generation_changed();
             self.workspace.mark_generation_changed();

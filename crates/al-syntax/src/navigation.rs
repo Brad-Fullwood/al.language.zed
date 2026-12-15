@@ -558,9 +558,9 @@ pub fn collect_call_site_names_in(
     let source = text.as_bytes();
     let mut names = std::collections::HashSet::new();
     walk_tree(root, &mut |node| {
-        if matches!(node.kind(), "identifier" | "quoted_identifier") {
+        if is_callee_name(node) {
             if let Ok(t) = node.utf8_text(source) {
-                if is_call_reference(node, source) {
+                if is_call_reference(node) {
                     names.insert(crate::clean_identifier(t).identifier_key());
                 }
             }
@@ -579,9 +579,7 @@ pub fn collect_call_sites(tree: &Tree, text: &str) -> Vec<(String, tree_sitter::
     let source = text.as_bytes();
     let mut calls = Vec::new();
     walk_tree(root, &mut |node| {
-        if matches!(node.kind(), "identifier" | "quoted_identifier")
-            && is_call_reference(node, source)
-        {
+        if is_call_reference(node) {
             if let Ok(name) = node.utf8_text(source) {
                 calls.push((crate::clean_identifier(name).identifier_key(), node.range()));
             }
@@ -593,10 +591,10 @@ pub fn collect_call_sites(tree: &Tree, text: &str) -> Vec<(String, tree_sitter::
 /// Count call-site references to `target_name` in the AST rooted at `root`.
 fn count_call_refs_iterative(root: Node, source: &[u8], target_name: &str, count: &mut usize) {
     walk_tree(root, &mut |node| {
-        if matches!(node.kind(), "identifier" | "quoted_identifier") {
+        if is_callee_name(node) {
             if let Ok(text) = node.utf8_text(source) {
                 let text_clean = crate::clean_identifier(text);
-                if text_clean.is_identifier(target_name) && is_call_reference(node, source) {
+                if text_clean.is_identifier(target_name) && is_call_reference(node) {
                     *count += 1;
                 }
             }
@@ -604,104 +602,66 @@ fn count_call_refs_iterative(root: Node, source: &[u8], target_name: &str, count
     });
 }
 
-/// Determine whether an identifier node is a call-site reference.
-///
-/// Walks the ancestor chain to classify the context.
-fn is_call_reference(node: Node, _source: &[u8]) -> bool {
-    // node: identifier (or quoted_identifier)
-    // parent chain: identifier -> name -> ...
-    //
-    // Case 1: bare call DoSomething()
-    //   identifier -> name -> primary_expression -> postfix_expression (has call_suffix sibling)
-    //
-    // Case 2: member call cu.DoSomething()
-    //   identifier -> name -> member_call_suffix (field="member")
-    //
-    // Case 3: scope call Codeunit::DoSomething()
-    //   identifier -> name -> scope_call_suffix (field="member")
-    //
-    // NOT a call: field access Rec.Name
-    //   identifier -> name -> member_suffix (field="member")
-    //
-    // NOT a call: procedure declaration
-    //   identifier -> name -> procedure_declaration (field="name")
+/// Whether `node` can be the name of a call: an identifier, or a keyword
+/// such as `Code` or `Index` that is also the name of a procedure.
+fn is_callee_name(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "identifier" | "quoted_identifier" | "type_keyword" | "object_keyword" | "control_keyword"
+    )
+}
 
-    let Some(name_node) = node.parent() else {
+/// Whether `node` is the name of a call with an argument list: `Foo()`,
+/// `Recv.Foo()` or `T::Foo()`. A field access such as `Rec.Name` and the
+/// name in a declaration are not calls.
+pub fn is_call_reference(node: Node) -> bool {
+    if !is_callee_name(node) {
+        return false;
+    }
+    let callee = match node.parent() {
+        Some(parent) if parent.kind() == "name" => parent,
+        _ => node,
+    };
+    let Some(parent) = callee.parent() else {
         return false;
     };
-    // The immediate parent should be a `name` node (or could be directly in member_call_suffix)
-    let parent = if name_node.kind() == "name" {
-        let Some(p) = name_node.parent() else {
-            return false;
-        };
-        p
-    } else {
-        name_node
-    };
-
     match parent.kind() {
-        "primary_expression" => {
-            // The primary_expression must be a child of postfix_expression,
-            // and that postfix_expression must also have a call_suffix child.
-            let Some(postfix) = parent.parent() else {
-                return false;
-            };
-            if postfix.kind() != "postfix_expression" {
-                return false;
-            }
+        "primary_expression" => parent.parent().is_some_and(|postfix| {
             let mut cursor = postfix.walk();
-            let has_call_suffix = postfix
+            let called = postfix
                 .children(&mut cursor)
                 .any(|c| c.kind() == "call_suffix");
-            has_call_suffix
+            postfix.kind() == "postfix_expression" && called
+        }),
+        "member_call_suffix" | "scope_call_suffix" => {
+            parent.child_by_field_name("member") == Some(callee)
         }
-        "member_call_suffix" => {
-            // Verify this name is the "member" field (not some other child)
-            let field = get_field_name_of_child(parent, name_node);
-            field.as_deref() == Some("member")
-        }
-        "scope_call_suffix" => {
-            let field = get_field_name_of_child(parent, name_node);
-            field.as_deref() == Some("member")
-        }
-        // The grammar keeps the head of a section such as `field(Name; Expr)`
-        // or `column(Name; Expr)` as a flat run of tokens in nested
-        // `parenthesized_block` nodes, with no expression nodes. A call there
-        // is an identifier directly followed by a `parenthesized_block`.
-        "parenthesized_block" => {
+        // A section head such as `field(Name; Expr)`, an index and the list
+        // after `in` are flat runs of tokens without expression nodes. A call
+        // there is a name directly followed by a `parenthesized_block`.
+        "parenthesized_block" | "bracketed_block" => {
             node.next_sibling()
                 .is_some_and(|next| next.kind() == "parenthesized_block")
-                && in_section_head(parent)
+                && holds_expressions(parent)
         }
-        "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => false,
         _ => false,
     }
 }
 
 /// True when `block` is the head of an `object_section` such as a page
-/// `field(...)` or a report `column(...)`, possibly through nested blocks.
-fn in_section_head(block: Node) -> bool {
+/// `field(...)` or a report `column(...)`, an index or a list in code,
+/// possibly through nested blocks.
+fn holds_expressions(block: Node) -> bool {
     let mut current = block;
     while let Some(parent) = current.parent() {
         match parent.kind() {
-            "parenthesized_block" => current = parent,
-            "object_section" => return true,
+            "parenthesized_block" | "bracketed_block" => current = parent,
+            "object_section" => return current.kind() == "parenthesized_block",
+            "index_suffix" | "primary_expression" => return true,
             _ => return false,
         }
     }
     false
-}
-
-fn get_field_name_of_child(parent: Node, child: Node) -> Option<String> {
-    let child_id = child.id();
-    for i in 0..parent.child_count() {
-        if let Some(c) = parent.child(i) {
-            if c.id() == child_id {
-                return parent.field_name_for_child(i as u32).map(|s| s.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn extract_parameters(node: Node, source: &[u8]) -> Vec<ParameterInfo> {

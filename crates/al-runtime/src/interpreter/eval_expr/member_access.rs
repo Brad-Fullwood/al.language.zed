@@ -55,10 +55,12 @@ pub(super) fn eval_postfix(
                 if let Some((table, handle)) = records::record_binding(&recv, stack, ctx) {
                     // A record method or table procedure may drop its
                     // parentheses too (`R.Insert;`, `if R.FindFirst then`).
-                    // A field of the same name wins.
-                    let method = records::supports_record_method(&field)
-                        || table_code::declares(ctx, &table.name, TableCode::Procedure(&field));
-                    if method && !records::declares_field(&table, &field, ctx) {
+                    // A procedure comes before a field of the same name, and
+                    // the field before a record method.
+                    if table_code::declares(ctx, &table.name, TableCode::Procedure(&field))
+                        || (records::supports_record_method(&field)
+                            && !records::declares_field(&table, &field, ctx))
+                    {
                         return crate::interpreter::eval_stmt::eval_call_parts(
                             Some(&recv),
                             &field,
@@ -81,6 +83,14 @@ pub(super) fn eval_postfix(
                     source,
                     stack,
                     ctx,
+                );
+            }
+            None if crate::interpreter::eval_stmt::names_own_procedure(
+                &recv, &field, stack, ctx,
+            ) =>
+            {
+                return crate::interpreter::eval_stmt::eval_call_parts(
+                    None, &field, None, source, stack, ctx,
                 );
             }
             _ => {}

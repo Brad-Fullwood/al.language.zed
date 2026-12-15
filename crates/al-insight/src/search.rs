@@ -573,7 +573,8 @@ fn recurse_subscriber(
 /// Incoming `Contains` edges (an object owning its procedure) are structural,
 /// not invocations, so they are ignored. When `call_graph` is supplied — which
 /// is where direct/indirect/trigger call edges actually live — a procedure with
-/// any incoming call edge is excluded. Without it the result degenerates to
+/// an incoming call edge from another node is excluded. A procedure that only
+/// calls itself is an entry point. Without it the result degenerates to
 /// "every procedure", which is why the daemon passes its call graph.
 ///
 /// Rows are sorted by object kind, object name and procedure name. Node
@@ -600,7 +601,10 @@ pub fn find_entry_points<'g>(
                 return false;
             }
             match call_graph {
-                Some(call_graph) => call_graph.callers_of(NodeId::from(idx)).is_empty(),
+                Some(call_graph) => {
+                    let id = NodeId::from(idx);
+                    call_graph.callers_of(id).iter().all(|edge| edge.from == id)
+                }
                 None => true,
             }
         })

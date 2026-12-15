@@ -1,5 +1,5 @@
 {
-  "schema_version": 8,
+  "schema_version": 9,
   "summary": {
     "files": [
       {
@@ -24,7 +24,9 @@
                   "call_sites": [],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ]
             },
@@ -32,7 +34,9 @@
               "call_sites": [],
               "record_vars": {},
               "object_vars": {},
-              "object_var_kinds": {}
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
             },
             "effects": [
               {
@@ -78,7 +82,9 @@
                   "call_sites": [],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "ship": [
@@ -101,7 +107,9 @@
                     "entry": "Fixture Entry"
                   },
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ]
             },
@@ -109,7 +117,9 @@
               "call_sites": [],
               "record_vars": {},
               "object_vars": {},
-              "object_var_kinds": {}
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
             },
             "effects": [
               {
@@ -257,7 +267,9 @@
                   "object_var_kinds": {
                     "shipper": "Interface",
                     "truck": "Codeunit"
-                  }
+                  },
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "handleentryinsert": [
@@ -273,7 +285,9 @@
                     "rec": "Fixture Entry"
                   },
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "handleship": [
@@ -287,7 +301,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "helper": [
@@ -301,7 +317,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 },
                 {
                   "call_sites": [
@@ -317,7 +335,9 @@
                     "entry": "Fixture Entry"
                   },
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "onrun": [
@@ -331,7 +351,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "tidy": [
@@ -387,7 +409,9 @@
                   },
                   "object_var_kinds": {
                     "card": "Page"
-                  }
+                  },
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "trypost": [
@@ -413,7 +437,9 @@
                     "entry": "Fixture Entry"
                   },
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ]
             },
@@ -421,7 +447,9 @@
               "call_sites": [],
               "record_vars": {},
               "object_vars": {},
-              "object_var_kinds": {}
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
             },
             "effects": [
               {
@@ -640,7 +668,9 @@
                   "call_sites": [],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ],
               "onvalidate": [
@@ -656,7 +686,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 },
                 {
                   "call_sites": [
@@ -668,7 +700,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ]
             },
@@ -676,7 +710,9 @@
               "call_sites": [],
               "record_vars": {},
               "object_vars": {},
-              "object_var_kinds": {}
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
             },
             "effects": [
               {
@@ -727,6 +763,173 @@
                 "commits": []
               }
             ]
+          },
+          {
+            "kind": "page",
+            "id": 50303,
+            "name": "Fixture Entries",
+            "start_byte": 2360,
+            "call_suffixes": 0,
+            "procedures": [
+              {
+                "name": "OnOpenPage",
+                "attributes": [],
+                "is_local": false
+              },
+              {
+                "name": "ShownName",
+                "attributes": [],
+                "is_local": true
+              },
+              {
+                "name": "Title",
+                "attributes": [],
+                "is_local": true
+              }
+            ],
+            "calls": {
+              "onopenpage": [
+                {
+                  "call_sites": [],
+                  "record_vars": {
+                    "entry": "Fixture Entry"
+                  },
+                  "object_vars": {
+                    "truck": "Fixture Truck"
+                  },
+                  "object_var_kinds": {
+                    "truck": "Codeunit"
+                  },
+                  "member_uses": {
+                    "entry": [
+                      "insert"
+                    ],
+                    "truck": [
+                      "onaftership"
+                    ]
+                  },
+                  "bare_uses": [
+                    {
+                      "records": [
+                        {
+                          "With": "Entry"
+                        },
+                        {
+                          "Table": "Fixture Entry"
+                        }
+                      ],
+                      "names": [
+                        [
+                          "city",
+                          false
+                        ]
+                      ]
+                    },
+                    {
+                      "records": [
+                        {
+                          "Table": "Fixture Entry"
+                        }
+                      ],
+                      "names": [
+                        [
+                          "shownname",
+                          true
+                        ],
+                        [
+                          "reset",
+                          false
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "shownname": [
+                {
+                  "call_sites": [],
+                  "record_vars": {},
+                  "object_vars": {},
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
+                }
+              ],
+              "title": [
+                {
+                  "call_sites": [],
+                  "record_vars": {},
+                  "object_vars": {},
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
+                }
+              ]
+            },
+            "head_calls": {
+              "call_sites": [],
+              "record_vars": {},
+              "object_vars": {},
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": [
+                {
+                  "records": [
+                    {
+                      "Table": "Fixture Entry"
+                    }
+                  ],
+                  "names": [
+                    [
+                      "shownname",
+                      true
+                    ],
+                    [
+                      "title",
+                      true
+                    ]
+                  ]
+                }
+              ]
+            },
+            "effects": [
+              {
+                "name": "Title",
+                "attributes": [],
+                "declaration_range": {
+                  "start_line": 142,
+                  "start_character": 20,
+                  "end_line": 142,
+                  "end_character": 25
+                },
+                "writes": [],
+                "commits": []
+              },
+              {
+                "name": "ShownName",
+                "attributes": [],
+                "declaration_range": {
+                  "start_line": 138,
+                  "start_character": 20,
+                  "end_line": 138,
+                  "end_character": 29
+                },
+                "writes": [],
+                "commits": []
+              },
+              {
+                "name": "OnOpenPage",
+                "attributes": [],
+                "declaration_range": {
+                  "start_line": 125,
+                  "start_character": 12,
+                  "end_line": 125,
+                  "end_character": 22
+                },
+                "writes": [],
+                "commits": []
+              }
+            ]
           }
         ]
       },
@@ -758,7 +961,9 @@
                   ],
                   "record_vars": {},
                   "object_vars": {},
-                  "object_var_kinds": {}
+                  "object_var_kinds": {},
+                  "member_uses": {},
+                  "bare_uses": []
                 }
               ]
             },
@@ -766,7 +971,9 @@
               "call_sites": [],
               "record_vars": {},
               "object_vars": {},
-              "object_var_kinds": {}
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
             },
             "effects": [
               {

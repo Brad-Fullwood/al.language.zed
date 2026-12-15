@@ -435,6 +435,37 @@ pub(crate) fn calls_try_function(
     named.peek().is_some() && named.all(|node| super::events::is_try_function(node, source))
 }
 
+/// Whether the object whose code runs declares a procedure `name`. Such a
+/// procedure comes before a builtin or record method of that name, whatever
+/// its parameters are.
+pub(crate) fn declares_procedure(name: &str, stack: &ScopeStack, ctx: &mut DispatchCtx) -> bool {
+    let Some(frame) = stack.top() else {
+        return false;
+    };
+    if frame.implicit_record {
+        return super::table_code::declares(
+            ctx,
+            &frame.object,
+            super::table_code::TableCode::Procedure(name),
+        );
+    }
+    let object = frame.object.clone();
+    let Some(parse) = ctx
+        .source
+        .find_object_of_kind(&object, &["codeunit"])
+        .or_else(|| ctx.source.find_by_object_name(&object))
+        .and_then(|path| ctx.source.cached_parse_entry(&path))
+    else {
+        return false;
+    };
+    let (text, tree) = &*parse;
+    let root = object_declaration_named(tree.root_node(), text.as_bytes(), &object)
+        .unwrap_or_else(|| tree.root_node());
+    !procedures_of(&object, &parse, root, ctx)
+        .named(name)
+        .is_empty()
+}
+
 fn run_declaration_body(
     declaration: Declaration<'_>,
     site: DeclarationSite<'_>,

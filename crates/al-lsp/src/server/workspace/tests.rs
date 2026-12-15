@@ -1519,6 +1519,7 @@ async fn an_aborted_publication_never_leaves_a_half_swapped_generation() {
                 &staged_symbols,
                 Some(project),
                 &[],
+                Vec::new(),
             )
             .await;
         }

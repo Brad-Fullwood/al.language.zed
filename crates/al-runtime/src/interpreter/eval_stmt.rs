@@ -34,6 +34,7 @@ use tree_sitter::Node;
 
 use super::{error_info, eval_error};
 use crate::interpreter::chain;
+use crate::interpreter::dispatch::workspace_procedure::declares_procedure;
 use crate::interpreter::dispatch::{dispatch_call_scoped, DispatchCtx, MAX_AST_DEPTH};
 use crate::interpreter::eval_expr::eval_expr;
 use crate::interpreter::indexing;
@@ -813,6 +814,18 @@ pub(crate) fn eval_call(
 
 /// Run `receiver.proc_name(args)` (or the bare `proc_name(args)`), routing a
 /// method call by the receiver variable's value kind.
+/// Whether `receiver.name` is `this.Helper`, a procedure of the running object.
+pub(crate) fn names_own_procedure(
+    receiver: &str,
+    name: &str,
+    stack: &ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> bool {
+    receiver.eq_ignore_ascii_case("this")
+        && stack.lookup(receiver).is_none()
+        && declares_procedure(name, stack, ctx)
+}
+
 pub(crate) fn eval_call_parts(
     receiver: Option<&str>,
     proc_name: &str,
@@ -821,11 +834,15 @@ pub(crate) fn eval_call_parts(
     stack: &mut ScopeStack,
     ctx: &mut DispatchCtx,
 ) -> Eval {
+    // `this.Helper()` calls a procedure of the object itself.
+    let receiver =
+        receiver.filter(|receiver| !names_own_procedure(receiver, proc_name, stack, ctx));
     // In table code a bare record method (`Modify()`, `TestField(Name)`)
     // acts on the implicit record.
     let receiver = receiver.map(str::to_string).or_else(|| {
         (stack.top().is_some_and(|frame| frame.implicit_record)
-            && records::supports_record_method(proc_name))
+            && records::supports_record_method(proc_name)
+            && !declares_procedure(proc_name, stack, ctx))
         .then(|| records::IMPLICIT_RECORD.to_string())
     });
     let proc_name = proc_name.to_string();
@@ -836,7 +853,10 @@ pub(crate) fn eval_call_parts(
     // MaxStrLen is defined by the argument's declared Text[N]/Code[N] type,
     // not its current contents. Preserve that lvalue metadata before normal
     // argument evaluation erases the distinction.
-    if receiver.is_none() && proc_name.eq_ignore_ascii_case("MaxStrLen") {
+    if receiver.is_none()
+        && proc_name.eq_ignore_ascii_case("MaxStrLen")
+        && !declares_procedure(&proc_name, stack, ctx)
+    {
         if let Some(arguments) = args_node {
             let argument_nodes = arg_expr_nodes(arguments);
             if argument_nodes.len() == 1 {
