@@ -375,6 +375,11 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
                         "passed": {"type": "integer"},
                         "failed": {"type": "integer"},
                         "skipped": {"type": "integer"},
+                        "failureKinds": {
+                            "type": "object",
+                            "description": "Failed tests without a verdict from an assertion, counted by failureKind: timeout, disconnected, infrastructure (no transport or no session) and notReported.",
+                            "additionalProperties": {"type": "integer"},
+                        },
                     },
                     "required": ["total", "passed", "failed", "skipped"],
                 },
@@ -1058,9 +1063,45 @@ fn tools() -> &'static [ToolDef] {
             method: "tests.run_auto",
             description: "Discover and run the project's AL tests. Pure-logic tests and \
                           supported workspace-record tests run on the built-in interpreter \
-                          (no BC server needed); platform-dependent tests need a launch \
-                          config + live BC.",
-            schema: || obj_schema(serde_json::json!({}), &[]),
+                          (no BC server needed). Tests that need Business Central are \
+                          skipped unless live is true. live executes the tests on the server \
+                          of the project's launch configuration, so set it only when the \
+                          user asked for a live run.",
+            schema: || {
+                obj_schema(
+                    serde_json::json!({
+                        "filter": {
+                            "type": "string",
+                            "description": "Method names to run, case-insensitive, * is a wildcard."
+                        },
+                        "timeoutMs": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Limit of each test. Default 30000, live tests 120000."
+                        },
+                        "live": {
+                            "type": "boolean",
+                            "description": "Run the tests that need Business Central on its server."
+                        },
+                        "config": {
+                            "type": "string",
+                            "description": "Launch configuration of a live run. Default: the first."
+                        },
+                        "company": {
+                            "type": "string",
+                            "description": "Company of a live run. Default: startupCompany of the launch configuration."
+                        },
+                        "allowProduction": {
+                            "type": "boolean",
+                            "description": "Allow a live run on a Production environment."
+                        },
+                        "liveTimeoutMs": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Limit of all live tests together. Default 1800000."
+                        },
+                    }),
+                    &[],
+                )
+            },
         },
         ToolDef {
             name: "al_deadcode",

@@ -315,11 +315,15 @@ pub fn run(cli: Cli) -> ExitCode {
             name,
             method,
             config,
+            live,
+            debug_context,
         } => lsp::cmd_test_run(
             codeunit,
             name.as_deref(),
             method.as_deref(),
             config.as_deref(),
+            &live,
+            debug_context.as_deref(),
             cli.json,
         ),
         Commands::TestCoverage => lsp::cmd_tests_coverage(cli.json),
@@ -341,6 +345,8 @@ pub fn run(cli: Cli) -> ExitCode {
             cobertura_out,
             filter,
             coverage,
+            config,
+            live,
         } => lsp::cmd_test_run_all(
             parallel,
             timeout_ms,
@@ -348,6 +354,8 @@ pub fn run(cli: Cli) -> ExitCode {
             cobertura_out.as_deref(),
             filter.as_deref(),
             coverage,
+            config.as_deref(),
+            &live,
             cli.json,
         ),
         Commands::Generate {

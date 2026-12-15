@@ -893,10 +893,10 @@ pub(super) fn show_profiler(
 ///
 /// The run goes through the daemon's `tests.run_batch` path, the one
 /// `tests.run_auto` uses: a test the router classifies as local runs in the
-/// interpreter, and a test that needs live Business Central is reported as
-/// skipped with [`al_test::test_runner::LIVE_BC_SKIP_MESSAGE`]. That path
-/// stores the results, so the lens shows the outcome on its next refresh. No
-/// launch configuration is read, because no test runs against a server yet.
+/// interpreter. A test that needs live Business Central runs on the server of
+/// the first launch configuration when `al.runLiveTests` is on, Production
+/// excluded, and is otherwise reported as skipped. That path stores the
+/// results, so the lens shows the outcome on its next refresh.
 ///
 /// Returns `{ "status": "completed" | "failed" | "invalidArgs", "target"?, "totals"? }`.
 pub(super) async fn run_test(
@@ -916,9 +916,11 @@ pub(super) async fn run_test(
         return serde_json::json!({ "status": "invalidArgs" });
     };
 
+    let live = server.workspace.config.read().await.run_live_tests;
     let params = serde_json::json!({
         "codeunitIds": [target.codeunit_id],
         "methodNames": [target.method_name],
+        "live": live,
     });
     let response =
         crate::server::daemon::dispatch_tests_run_batch(&server.workspace, 0, &params).await;
@@ -941,34 +943,36 @@ pub(super) async fn run_test(
     }
     let result = response.result.unwrap_or_default();
     let totals = result.get("totals").cloned().unwrap_or_default();
-    let (level, message) = run_test_message(&target.method_name, &totals);
+    let (level, message) = run_test_message(&target.method_name, &result);
     if !server.session.is_cancelled() {
         server.client.show_message(level, message).await;
     }
     serde_json::json!({ "status": "completed", "target": target, "totals": totals })
 }
 
-/// The message for one lens run, from the `totals` of `tests.run_batch`.
-fn run_test_message(method: &str, totals: &serde_json::Value) -> (MessageType, String) {
-    let count = |key: &str| {
-        totals
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
+/// The message for one lens run, from the result of `tests.run_batch`.
+fn run_test_message(method: &str, result: &serde_json::Value) -> (MessageType, String) {
+    let count = |key: &str| result["totals"][key].as_u64().unwrap_or(0);
+    let first = &result["summaries"][0]["methods"][0];
+    let error = first["error"].as_str().unwrap_or_default();
     let (passed, failed, skipped) = (count("passed"), count("failed"), count("skipped"));
     if failed > 0 {
-        (MessageType::ERROR, format!("Test '{method}' failed"))
+        let outcome = match first["failureKind"].as_str() {
+            None => return (MessageType::ERROR, format!("Test '{method}' failed")),
+            Some("timeout") => "timed out",
+            Some("disconnected") => "lost its connection to Business Central",
+            Some("infrastructure") => "did not reach Business Central",
+            Some(_) => "has no result",
+        };
+        (
+            MessageType::ERROR,
+            format!("Test '{method}' {outcome}: {error}"),
+        )
     } else if passed > 0 {
         (MessageType::INFO, format!("Test '{method}' passed"))
     } else if skipped > 0 {
-        (
-            MessageType::WARNING,
-            format!(
-                "Test '{method}': {}",
-                al_test::test_runner::LIVE_BC_SKIP_MESSAGE
-            ),
-        )
+        let reason = if error.is_empty() { "skipped" } else { error };
+        (MessageType::WARNING, format!("Test '{method}': {reason}"))
     } else {
         (
             MessageType::WARNING,
