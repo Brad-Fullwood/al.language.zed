@@ -1,6 +1,7 @@
 //! Tests for the replay: the engine on synthetic contexts, the DAP session on
 //! a synthetic archive, and parity with Microsoft's adapter on real
-//! snapshots (ignored, they need `AL_SNAPSHOT_FIXTURE_DIR`).
+//! snapshots (ignored, it needs `AL_SNAPSHOT_PARITY_ZIP` and
+//! `AL_SNAPSHOT_PARITY_ORACLE_DIR`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -703,6 +704,64 @@ fn diff_tree(path: &str, ours: &[Value], golden: &[Value], depth: usize, out: &m
     }
 }
 
+/// The file the adapter wrote for the object that `file_name` (`Page%42.al`)
+/// names. The launch reply's snappoints event gives its path. An object
+/// without a snappoint is looked up in the folder of one that has.
+fn adapter_source(launch: &[Value], file_name: &str) -> std::result::Result<PathBuf, String> {
+    let object = sources::object_of_file_name(file_name)
+        .ok_or_else(|| format!("{file_name} does not name an object"))?;
+    let returned: Vec<PathBuf> = launch
+        .iter()
+        .filter(|m| m["event"] == "al/updateSnappointsEvent")
+        .flat_map(|m| m["body"]["breakpoints"].as_array().unwrap())
+        .filter_map(|b| b["source"]["path"].as_str())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let path = returned
+        .iter()
+        .find(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            sources::object_of_file_name(&name) == Some(object)
+        })
+        .cloned()
+        .or_else(|| Some(returned.first()?.with_file_name(file_name)))
+        .ok_or_else(|| format!("the adapter returned no source, wanted {file_name}"))?;
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("{} does not exist", path.display()))
+    }
+}
+
+/// Set the breakpoint of an oracle's `bpSetup` in the file our adapter wrote
+/// for that object, and compare the answer with the host's.
+async fn set_host_breakpoint(st: &TestState, launch: &[Value], bp: &Value) -> Vec<String> {
+    let host_path = bp["path"].as_str().unwrap();
+    // The host sets a breakpoint on a decompiled `al-preview://` copy when the
+    // zip has no source. We write no file for that object.
+    if host_path.starts_with("al-preview://") {
+        return Vec::new();
+    }
+    let path = match adapter_source(launch, host_path.rsplit('/').next().unwrap()) {
+        Ok(path) => path,
+        Err(error) => return vec![format!("breakpoint source: {error}")],
+    };
+    let r = send(
+        st,
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": bp["line"]}]}),
+    )
+    .await;
+    let want = &bp["response"]["body"]["breakpoints"][0]["verified"];
+    let ours = &r[0]["body"]["breakpoints"][0]["verified"];
+    if ours == want {
+        Vec::new()
+    } else {
+        vec![format!("breakpoint verified: ours {ours} vs host {want}")]
+    }
+}
+
 /// Compare our replay of `zip` with the host oracle trace `oracle`. The host's
 /// variable dump `golden-<zip8>*.json` is looked up in `golden_dir`.
 async fn parity_run(
@@ -750,35 +809,8 @@ async fn parity_run(
     if ours != theirs {
         diffs.push(format!("snappoint lines: ours {ours:?} vs host {theirs:?}"));
     }
-    if let Some(bp) = oracle["bpSetup"].as_object() {
-        let base = bp["path"]
-            .as_str()
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_string();
-        let path = sources
-            .path()
-            .join(zip_name.trim_end_matches(".zip"))
-            .join(&base);
-        let line = bp["line"].as_i64().unwrap();
-        let r = send(
-            &st,
-            "setBreakpoints",
-            json!({"source": {"path": path}, "breakpoints": [{"line": line}]}),
-        )
-        .await;
-        let want = bp["response"]["body"]["breakpoints"][0]["verified"].clone();
-        // A host breakpoint on a decompiled `al-preview://` copy names a file
-        // we do not have here, so it cannot be set the same way.
-        let decompiled = bp["path"].as_str().unwrap().starts_with("al-preview://");
-        if !decompiled && r[0]["body"]["breakpoints"][0]["verified"] != want {
-            diffs.push(format!(
-                "breakpoint verified: ours {} vs host {want}",
-                r[0]["body"]["breakpoints"][0]["verified"]
-            ));
-        }
+    if let Some(bp) = oracle.get("bpSetup").filter(|bp| bp.is_object()) {
+        diffs.extend(set_host_breakpoint(&st, &launch, bp).await);
     }
 
     let host_stops = oracle["stops"].as_array().unwrap();
@@ -1172,6 +1204,105 @@ fn same_stem_different_zips_use_different_folders() {
     let second = sources::folder_name(Path::new("/b/snap.zip"), b"second zip");
     assert_ne!(first, second);
     assert!(first.starts_with("snap-"), "{first}");
+}
+
+/// A snapshot of Page 42 that ran rows 1 and 2, with a snappoint on row 1 and
+/// `text` as the page's source.
+fn page_zip(text: &str) -> Vec<u8> {
+    use al_bc::snapshot::archive::test_support as zip;
+    let mut page = zip::plain_ctx();
+    page.frames = vec![("OnAfterGetRecord", (8, 42), "Sales Order", (1, 8))];
+    page.lines = [(0, 1, true), (1, 2, false)]
+        .map(|(ordinal, line, vars)| zip::LineSpec {
+            ordinal,
+            line,
+            vars,
+        })
+        .into();
+    zip::make_zip(&[
+        ("version", zip::real_version_bytes()),
+        ("1.mdc", zip::build_mdc(&page)),
+        ("Page%42.al", text.as_bytes().to_vec()),
+    ])
+}
+
+/// Two archives named `snap.zip` replay one after the other into one sources
+/// folder. The host's breakpoint goes into the file of the archive that is
+/// replaying and stops there. The other archive's file, and a path built from
+/// the zip's name, do not verify.
+#[tokio::test]
+async fn a_host_breakpoint_uses_the_source_of_the_archive_that_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = test_state();
+    let sources = dir.path().join("sources");
+    st.replay = ReplayState::new(sources.clone());
+    let by_zip_name = sources.join("snap").join("Page%42.al");
+    let bp = |verified: bool| {
+        json!({
+            "path": "/host/snap/Page%42.al",
+            "line": 3,
+            "response": {"body": {"breakpoints": [{"verified": verified}]}},
+        })
+    };
+    let mut earlier: Option<PathBuf> = None;
+    for text in ["page 42 A\n// 2\n// 3\n", "page 42 B\n// 2\n// 3\n"] {
+        let folder = dir.path().join(&text[8..9]);
+        std::fs::create_dir(&folder).unwrap();
+        let zip = folder.join("snap.zip");
+        std::fs::write(&zip, page_zip(text)).unwrap();
+        let args = json!({"snapshotFileName": zip, "request": "launch"});
+        let launch = send(&st, "launch", args).await;
+        assert_eq!(launch[0]["success"], true, "{launch:?}");
+
+        let source = adapter_source(&launch, "Page%42.al").unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+        for other in earlier.iter().chain([&by_zip_name]) {
+            let r = send(
+                &st,
+                "setBreakpoints",
+                json!({"source": {"path": other}, "breakpoints": [{"line": 3}]}),
+            )
+            .await;
+            assert_eq!(r[0]["body"]["breakpoints"][0]["verified"], false);
+        }
+        assert_eq!(
+            set_host_breakpoint(&st, &launch, &bp(true)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(set_host_breakpoint(&st, &launch, &bp(false)).await.len(), 1);
+
+        for (op, line) in [("configurationDone", 2), ("continue", 3)] {
+            let m = send(&st, op, json!({"threadId": 1})).await;
+            assert!(m.iter().any(|e| e["event"] == "stopped"), "{op}: {m:?}");
+            let stack = send(&st, "stackTrace", json!({"threadId": 1})).await;
+            let top = &stack[0]["body"]["stackFrames"][0];
+            assert_eq!(top["line"], line, "{op}");
+            assert_eq!(top["source"]["path"], json!(source), "{op}");
+        }
+        earlier = Some(source);
+    }
+}
+
+/// The parity run reports a breakpoint whose file the adapter did not write.
+#[test]
+fn a_source_the_adapter_did_not_write_is_an_error() {
+    let event = |path: &str| {
+        json!({"event": "al/updateSnappointsEvent",
+               "body": {"breakpoints": [{"source": {"path": path}}]}})
+    };
+    for (path, name, expected) in [
+        ("", "Page%42.al", "returned no source"),
+        ("/missing/Page%42.al", "Page%42.al", "does not exist"),
+        ("/missing/Page%43.al", "Page%42.al", "does not exist"),
+        (
+            "/missing/Page%42.al",
+            "notes.txt",
+            "does not name an object",
+        ),
+    ] {
+        let error = adapter_source(&[event(path)], name).unwrap_err();
+        assert!(error.contains(expected), "{path}: {error}");
+    }
 }
 
 #[test]

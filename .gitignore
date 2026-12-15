@@ -27,6 +27,11 @@ crates/*/bridge/bin/
 .env.*
 *.env
 
+# Snapshots, host traces and variable dumps hold tenant data
+.snapshots/
+oracle-*.json
+golden-*.json
+
 # cargo-mutants output
 /mutants.out/
 /mutants.out.old/

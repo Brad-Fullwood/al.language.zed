@@ -289,6 +289,22 @@ published/installed in the selected tenant and is not automatically uninstalled.
 Use a disposable sandbox. Never commit credentials, tenant launch files, or
 captured service data.
 
+### Snapshot replay against Microsoft's adapter
+
+`replay_parity_env_zip` replays one snapshot zip and compares snappoints, breakpoint, stops, stack
+and variables with traces recorded from Microsoft's debug adapter. It needs no tenant:
+
+```bash
+AL_SNAPSHOT_PARITY_ZIP=/path/<context>.zip AL_SNAPSHOT_PARITY_ORACLE_DIR=/path/traces \
+  cargo test --locked -p al-dap --lib replay_parity_env_zip -- --ignored --nocapture
+```
+
+The trace folder holds `oracle-<first 8 characters of the zip name>-<mode>.json` for the modes
+`continue`, `next`, `stepin` and `breakpoint`, and one `golden-<same 8 characters>*.json` variable
+dump. The breakpoint goes into the source file the adapter returns for the object, and a file that
+does not exist is a difference. Keep the zip, traces and dump outside the repository, because they
+hold tenant data. `.gitignore` covers their names except `*.zip`.
+
 ### Recorded runs
 
 One row per full run. Cells are PASS, FAIL or SKIP with a short reason.
