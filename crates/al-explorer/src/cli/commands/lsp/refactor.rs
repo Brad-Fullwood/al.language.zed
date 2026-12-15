@@ -222,6 +222,8 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
             breakpoints,
             output,
             config,
+            allow_production,
+            company,
             timeout_ms,
         } => {
             let mut points = Vec::with_capacity(breakpoints.len());
@@ -270,6 +272,12 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
             });
             if let Some(config) = config {
                 params["config"] = serde_json::json!(config);
+            }
+            if *allow_production {
+                params["allowProduction"] = serde_json::json!(true);
+            }
+            if let Some(company) = company {
+                params["company"] = serde_json::json!(company);
             }
             if let Some(timeout_ms) = timeout_ms {
                 params["timeoutMs"] = serde_json::json!(timeout_ms);
@@ -346,6 +354,8 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
             path,
             bc_version,
             config,
+            allow_production,
+            company,
             timeout_ms,
         } => {
             let snapshot_path = match std::path::Path::new(path).canonicalize() {
@@ -360,6 +370,12 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
             });
             if let Some(config) = config {
                 params["config"] = serde_json::json!(config);
+            }
+            if *allow_production {
+                params["allowProduction"] = serde_json::json!(true);
+            }
+            if let Some(company) = company {
+                params["company"] = serde_json::json!(company);
             }
             if let Some(timeout_ms) = timeout_ms {
                 params["timeoutMs"] = serde_json::json!(timeout_ms);

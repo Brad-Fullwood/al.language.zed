@@ -1246,12 +1246,12 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshot",
             method: "tests.snapshot_capture",
-            description: "Not available yet: it needs the TestRunnerHub client, which is not \
-                          built, and returns a 'not implemented' error. Meant to capture \
-                          breakpoint-sampled variables while one exact [Test] method \
-                          runs on live Business Central. This is a live mutation and requires \
-                          a launch configuration; snapshot validation and file-to-file diff \
-                          remain separate daemon methods available through al_call.",
+            description: "Run one [Test] method on the Business Central server of the launch \
+                          configuration and save the variables at each breakpoint it stops on. \
+                          This executes the published app's code on that server. Production is \
+                          refused unless allowProduction is true. Snapshot validation and \
+                          file-to-file diff are separate daemon methods available through \
+                          al_call.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
@@ -1275,6 +1275,8 @@ fn tools() -> &'static [ToolDef] {
                         },
                         "outputPath": {"type": "string"},
                         "config": {"type": "string"},
+                        "company": {"type": "string"},
+                        "allowProduction": {"type": "boolean"},
                         "timeoutMs": {"type": "integer", "minimum": 1}
                     }),
                     &[
@@ -1291,18 +1293,20 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshotreplay",
             method: "tests.snapshot_replay",
-            description: "Not available yet: it needs the TestRunnerHub client, which is not \
-                          built, and returns a 'not implemented' error. Meant to re-run the \
-                          exact test recorded by a baseline snapshot on live \
-                          Business Central, recapture the same source breakpoints, and return \
-                          field-level divergences. The baseline must be inside the project and \
-                          the current BC runtime version is required explicitly.",
+            description: "Run the test of a baseline snapshot again on the Business Central \
+                          server of the launch configuration, stop on the same breakpoints and \
+                          return each variable that differs. This executes the published app's \
+                          code on that server. Production is refused unless allowProduction is \
+                          true. The baseline must be inside the project, and bcVersion names \
+                          the server's current version.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
                         "snapshotPath": {"type": "string"},
                         "bcVersion": {"type": "string"},
                         "config": {"type": "string"},
+                        "company": {"type": "string"},
+                        "allowProduction": {"type": "boolean"},
                         "timeoutMs": {"type": "integer", "minimum": 1}
                     }),
                     &["snapshotPath", "bcVersion"],

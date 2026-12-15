@@ -538,6 +538,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
             timeout,
         },
         runner,
+        live::client_gone(),
     )
     .await
     {

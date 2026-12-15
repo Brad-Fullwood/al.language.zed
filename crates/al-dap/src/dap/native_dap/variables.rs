@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::dap::types::DATABASE_STATISTICS_NODE;
 use crate::dap::Result;
 
 use super::{
@@ -273,7 +274,7 @@ fn local_nodes_from_frame_variables(variables: &serde_json::Value) -> Vec<serde_
     );
     if nodes
         .get(start)
-        .is_some_and(|node| bc_node_is(node, "<Database Statistics>"))
+        .is_some_and(|node| bc_node_is(node, DATABASE_STATISTICS_NODE))
     {
         start += 1;
     }
