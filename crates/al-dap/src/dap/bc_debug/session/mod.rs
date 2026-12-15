@@ -49,7 +49,10 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 32;
 /// dropped Break event leaves the debugger silently stuck.
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 
+pub(super) mod hub;
 mod transport;
+
+use hub::{hub_http_client, hub_query, open_hub, OpenHub};
 
 use transport::*;
 
@@ -244,25 +247,8 @@ impl BcDebugSession {
         }
         let hub_url = config.debug_hub_url();
 
-        // Microsoft puts the query parameters on the hub URL, so negotiate and the
-        // WebSocket both carry them (HubBasedDebuggerService.cs:176-200). The
-        // SignalR client appends `negotiateVersion` and `id` after them.
-        let query = config
-            .debug_hub_query(access_token, attaching)
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        let negotiate_url = format!("{hub_url}/negotiate?{query}&negotiateVersion=1");
-        // The negotiate URL carries the token in its query. Redirects and the
-        // Referer header would send it to any origin a 3xx names.
-        let http = reqwest::Client::builder()
-            .danger_accept_invalid_certs(config.accept_invalid_certs)
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .build()
-            .map_err(|e| DapError::ConnectionFailed(format!("HTTP client error: {e}")))?;
+        let query = hub_query(config, access_token, attaching);
+        let http = hub_http_client(config.accept_invalid_certs)?;
 
         // Microsoft reads the server info before it opens the hub and fails the
         // start when the request fails (DebugAdapterStartRequestHandler.cs:169-176,
@@ -279,172 +265,21 @@ impl BcDebugSession {
             warn!("dev/metadata has no parsable debuggerVersion, using the newest hub call shapes");
         }
 
-        // The query holds the bearer token, so only the path is logged.
-        info!("SignalR negotiate: {hub_url}/negotiate");
-        let negotiate_send = http
-            .post(&negotiate_url)
-            .header(AUTHORIZATION, format!("Bearer {access_token}"))
-            .header("Content-Length", "0")
-            .body("")
-            .send();
-        let negotiate_resp = within(deadline_at, deadline, "negotiate", negotiate_send)
-            .await?
-            .map_err(|e| {
-                // reqwest errors print the URL, which carries the bearer token.
-                DapError::ConnectionFailed(format!("SignalR negotiate failed: {}", e.without_url()))
-            })?;
-
-        let status = negotiate_resp.status();
-        // Microsoft's connection keeps a CookieContainer (HubBasedService.cs:57-58),
-        // so the Application Gateway affinity cookie set by negotiate reaches the
-        // WebSocket. reqwest's cookie store is not enabled here, so the name=value
-        // pairs are forwarded by hand.
-        let cookie_header = negotiate_resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .filter_map(|value| value.split(';').next())
-            .map(str::trim)
-            .filter(|pair| pair.contains('='))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let affinity_cookie = negotiate_resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| {
-                let value = value
-                    .strip_prefix("ApplicationGatewayAffinity=")?
-                    .split(';')
-                    .next()?;
-                (!value.is_empty()).then(|| value.to_string())
-            });
-        info!(
-            affinity_cookie = affinity_cookie.is_some(),
-            "SignalR negotiate cookies"
-        );
-        let is_success = status.is_success();
-        let read_body = async {
-            if is_success {
-                let bytes = al_bc::bc_client::read_body_capped(
-                    negotiate_resp,
-                    al_bc::bc_client::MAX_BC_JSON_RESPONSE_BYTES,
-                )
-                .await
-                .map_err(|e| {
-                    DapError::ConnectionFailed(format!("Failed to read negotiate response: {e}"))
-                })?;
-                Ok::<_, DapError>(String::from_utf8_lossy(&bytes).into_owned())
-            } else {
-                Ok(al_bc::bc_client::read_error_body_capped(negotiate_resp).await)
-            }
-        };
-        let resp_text: String = within(deadline_at, deadline, "negotiate", read_body).await??;
-        debug!(
-            "Negotiate response (HTTP {}): {} bytes",
-            status,
-            resp_text.len()
-        );
-
-        if !is_success {
-            return Err(DapError::ConnectionFailed(format!(
-                "SignalR negotiate failed (HTTP {status}): {}",
-                negotiate_body_excerpt(&resp_text, 200)
-            )));
-        }
-
-        let negotiate: serde_json::Value = serde_json::from_str(&resp_text).map_err(|e| {
-            DapError::ConnectionFailed(format!(
-                "Bad negotiate JSON: {e}: {}",
-                negotiate_body_excerpt(&resp_text, 200)
-            ))
-        })?;
-
-        // Resolve the WebSocket connection identifier from the negotiate
-        // response, validating the version the server actually negotiated.
-        // We request `negotiateVersion=1`; a spec-compliant
-        // server echoes the version it agreed to and, for v1, returns a
-        // `connectionToken` distinct from `connectionId`. A server that
-        // negotiates down to v0 returns no `connectionToken` and the
-        // `connectionId` doubles as the `?id=` value.
-        let resolved = resolve_negotiate_connection(&negotiate)?;
-        let connection_id = resolved.connection_id;
-
-        let ws_url = hub_url
-            .replace("https://", "wss://")
-            .replace("http://", "ws://");
-        let ws_url = format!(
-            "{ws_url}?{query}&id={}",
-            percent_encode_url(&resolved.ws_id)
-        );
-        // Redact the connection_token from the log line — it grants access to
-        // the active debug session and must not appear in plaintext logs.
-        let log_url = ws_url.split('?').next().unwrap_or(&ws_url);
-        info!("SignalR WebSocket: {log_url}?<redacted>");
-
-        let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
-            .uri(&ws_url)
-            .header("Authorization", format!("Bearer {access_token}"))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header(
-                "Sec-WebSocket-Key",
-                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
-            )
-            .header("Host", websocket_host_header(&ws_url)?);
-        if !cookie_header.is_empty() {
-            request = request.header("Cookie", cookie_header);
-        }
-        let request = request
-            .body(())
-            .map_err(|e| DapError::ConnectionFailed(format!("WS request build error: {e}")))?;
-
-        let connector = websocket_connector(config.accept_invalid_certs)?;
-        let (ws_stream, _) = within(
-            deadline_at,
-            deadline,
-            "websocket upgrade",
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+        let OpenHub {
+            mut sink,
+            mut source,
+            initial_frames,
+            connection_id,
+            affinity_cookie,
+        } = open_hub(
+            &http,
+            &hub_url,
+            &query,
+            access_token,
+            config.accept_invalid_certs,
+            (deadline_at, deadline),
         )
-        .await?
-        .map_err(|e| DapError::ConnectionFailed(format!("WebSocket connect failed: {e}")))?;
-
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-
-        let handshake = "{\"protocol\":\"json\",\"version\":1}\x1e";
-        within(
-            deadline_at,
-            deadline,
-            "handshake",
-            ws_sink.send(tokio_tungstenite::tungstenite::Message::Text(
-                handshake.into(),
-            )),
-        )
-        .await?
-        .map_err(|e| DapError::ConnectionFailed(format!("SignalR handshake failed: {e}")))?;
-
-        // Read handshake response. A SignalR server signals a
-        // protocol/version mismatch here via `{"error":...}`; validate it so a
-        // rejected handshake fails loudly instead of limping on against an
-        // adapter that will misbehave on every later invoke.
-        let first_reply =
-            within(deadline_at, deadline, "handshake reply", ws_source.next()).await?;
-        let initial_frames = if let Some(msg) = first_reply {
-            let msg = msg.map_err(|e| DapError::ConnectionFailed(format!("WS read error: {e}")))?;
-            debug!("SignalR handshake response: {} bytes", msg.len());
-            if let tokio_tungstenite::tungstenite::Message::Text(text) = &msg {
-                validate_handshake_and_take_frames(text)?
-            } else {
-                Vec::new()
-            }
-        } else {
-            return Err(DapError::ConnectionFailed(
-                "WebSocket closed before SignalR handshake response".to_string(),
-            ));
-        };
+        .await?;
 
         info!("SignalR connection established");
 
@@ -466,7 +301,7 @@ impl BcDebugSession {
         tokio::spawn(async move {
             while let Some(msg) = ws_rx.recv().await {
                 let framed = format!("{msg}\x1e"); // SignalR record separator
-                if let Err(e) = ws_sink
+                if let Err(e) = sink
                     .send(tokio_tungstenite::tungstenite::Message::Text(framed.into()))
                     .await
                 {
@@ -494,7 +329,7 @@ impl BcDebugSession {
                 }
             }
 
-            while let Some(msg) = ws_source.next().await {
+            while let Some(msg) = source.next().await {
                 let msg = match msg {
                     Ok(m) => m,
                     Err(e) => {
