@@ -70,10 +70,13 @@ object's members are fetched when you select it. Single-line inputs are capped a
 | **Event Chain** | F2 | Event suggestions from the index as you type, then a full multi-hop subscriber chain (`trace`, depth 10) with colored edge types. |
 | **Call Graph / Impact** | F3 | Enter a symbol (e.g. `Customer."Credit Limit"`) → impact results grouped by reference type with package tags. |
 | **Profiler** | F4 | Load an `.alcpuprofile`. Hotspot table (procedure / object / self ms / total ms / hits), which keeps the procedure and its self time on a screen under 62 columns, synthetic nodes skipped, capped at 500k nodes. |
-| **Test Runner** | F5 | Hierarchical codeunit → method tree with status icons (○/✓/✗/⊘). `r` runs the selected codeunit, `R` runs all, error detail pane on the right. |
+| **Test Runner** | F5 | Hierarchical codeunit → method tree with status icons (○/✓/✗/⊘). `r` runs the selected codeunit, `R` runs all, error detail pane on the right. The highlight stays on the same test when the list is read again. |
 
 Every view uses the same keys: arrows or `j`/`k`, Tab/Enter to move between panes, `Esc` to back out. The
 TUI renders immediately with a "Loading workspace…" status while symbols load on a background thread.
+The event, impact, test list and object member lookups run on threads of their own too. An edited query
+replaces the one in flight, an answer that comes late is dropped, and Ctrl+C quits without waiting for
+the daemon. Opening an object in Zed is the one action that waits for its answer.
 
 ## Zed integration
 

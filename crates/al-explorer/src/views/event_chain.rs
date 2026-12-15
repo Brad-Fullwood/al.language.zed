@@ -1,7 +1,6 @@
 //! Event chain view: the publisher/subscriber chain for a selected event,
 //! fetched from the daemon and rendered as a depth-indented tree.
 
-use al_protocol::DaemonClient;
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::{
@@ -12,10 +11,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
-use crate::cli::commands::request_checked;
-use crate::{
-    App, MAX_INPUT_LEN, advance_list_selection, ensure_daemon_client, input_focused_style,
-};
+use crate::views::lookup::Lookup;
+use crate::{App, MAX_INPUT_LEN, advance_list_selection, input_focused_style};
 
 #[derive(Debug, Clone)]
 struct TraceRow {
@@ -26,19 +23,28 @@ struct TraceRow {
     object: String,
 }
 
+/// What the question in flight is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Suggestions,
+    Trace,
+}
+
+const START_STATUS: &str = "Type an event name, matches appear as you type";
+
 pub(crate) struct EventChainView {
     pub(crate) query: String,
     pub(crate) input_focused: bool,
     rows: Vec<TraceRow>,
     list_state: ListState,
-    /// Live event-name suggestions for search-as-you-type. Refreshed on each
-    /// keystroke and rendered in the
-    /// results area until a trace is run.
+    /// Live event-name suggestions for search-as-you-type, shown in the results
+    /// area until a trace is run. The list stays until the answer for the
+    /// edited query replaces it.
     suggestions: Vec<String>,
     suggestion_state: ListState,
     status: String,
-    client: Option<DaemonClient>,
-    project_root: std::path::PathBuf,
+    pub(crate) lookup: Lookup,
+    asked: Asked,
 }
 
 impl EventChainView {
@@ -50,92 +56,101 @@ impl EventChainView {
             list_state: ListState::default(),
             suggestions: Vec::new(),
             suggestion_state: ListState::default(),
-            status: String::from("Type an event name — matches appear as you type"),
-            client: None,
-            project_root,
+            status: START_STATUS.to_string(),
+            lookup: Lookup::new(project_root),
+            asked: Asked::Suggestions,
         }
     }
 
-    fn ensure_client(&mut self) {
-        ensure_daemon_client(&mut self.client, &self.project_root, &mut self.status);
-    }
-
-    /// refresh the search-as-you-type suggestion list from the
-    /// daemon's `events` substring search. Cheap (index-backed) and
-    /// synchronous — runs on each keystroke.
+    /// Ask the daemon's `events` substring search for the edited query. The
+    /// answer arrives in [`Self::poll`].
     fn refresh_suggestions(&mut self) {
-        self.suggestions.clear();
-        self.suggestion_state.select(None);
         let q = self.query.trim().to_string();
         if q.len() < 2 {
-            self.status = String::from("Type an event name — matches appear as you type");
+            self.lookup.cancel();
+            self.suggestions.clear();
+            self.suggestion_state.select(None);
+            self.status = START_STATUS.to_string();
             return;
         }
-        self.ensure_client();
-        let Some(client) = self.client.as_mut() else {
-            return;
-        };
-        match request_checked(client, "events", Some(serde_json::json!({ "name": q }))) {
-            Ok(val) => {
-                self.suggestions = match parse_event_suggestions(&val) {
-                    Ok(suggestions) => suggestions,
-                    Err(error) => {
-                        self.client = None;
-                        self.status = format!("Invalid daemon event response: {error}");
-                        return;
-                    }
-                };
-                self.status = format!(
-                    "{} matching events — ↓ to select, Enter to trace",
-                    self.suggestions.len()
-                );
-            }
-            Err(e) => {
-                self.client = None;
-                self.status = format!("Daemon error: {e}");
-            }
-        }
+        self.status = format!("Searching for '{q}'…");
+        self.asked = Asked::Suggestions;
+        self.lookup
+            .ask(vec![("events", Some(serde_json::json!({ "name": q })))]);
     }
 
     fn run_trace(&mut self) {
-        if self.query.trim().is_empty() {
+        let event = self.query.trim().to_string();
+        if event.is_empty() {
             self.status = "Enter an event name to search".to_string();
             return;
         }
-        self.ensure_client();
-        let Some(client) = self.client.as_mut() else {
-            return;
-        };
-        let params = serde_json::json!({ "event": self.query.trim(), "depth": 10 });
         self.rows.clear();
         self.list_state.select(None);
-        match request_checked(client, "trace", Some(params)) {
-            Ok(val) => {
-                self.rows = match parse_trace_rows(&val) {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        self.client = None;
-                        self.status = format!("Invalid daemon trace response: {error}");
-                        return;
-                    }
-                };
-                if self.rows.is_empty() {
-                    self.status = format!("No event chain found for '{}'", self.query.trim());
-                } else {
-                    self.status = format!(
-                        "{} steps in event chain for '{}'",
-                        self.rows.len(),
-                        self.query.trim()
-                    );
-                    self.list_state.select(Some(0));
-                }
+        self.status = format!("Tracing '{event}'…");
+        self.asked = Asked::Trace;
+        let params = serde_json::json!({ "event": event, "depth": 10 });
+        self.lookup.ask(vec![("trace", Some(params))]);
+    }
+
+    /// Show the answer to the newest question. Called once per frame.
+    pub(crate) fn poll(&mut self) {
+        let Some(answer) = self.lookup.poll() else {
+            return;
+        };
+        let shown = answer.and_then(|results| match self.asked {
+            Asked::Suggestions => self.show_suggestions(&results[0]),
+            Asked::Trace => self.show_trace(&results[0]),
+        });
+        self.status = shown.unwrap_or_else(|error| {
+            if self.asked == Asked::Suggestions {
+                self.suggestions.clear();
+                self.suggestion_state.select(None);
             }
-            Err(e) => {
-                // Connection may have dropped — reset so next query reconnects
-                self.client = None;
-                self.status = format!("Daemon error: {e}");
+            error
+        });
+    }
+
+    /// The status to show, or why the answer cannot be used.
+    fn show_suggestions(&mut self, value: &serde_json::Value) -> Result<String, String> {
+        let suggestions = parse_event_suggestions(value)
+            .map_err(|error| format!("Invalid daemon event response: {error}"))?;
+        // Down may have moved into the list before this answer came.
+        let selected = self.suggestion_state.selected().map(|row| {
+            let name = self.suggestions.get(row);
+            suggestions
+                .iter()
+                .position(|suggestion| Some(suggestion) == name)
+                .unwrap_or(0)
+        });
+        self.suggestions = suggestions;
+        if self.suggestions.is_empty() {
+            self.suggestion_state.select(None);
+            if self.rows.is_empty() {
+                self.input_focused = true;
             }
+        } else {
+            self.suggestion_state.select(selected);
         }
+        Ok(format!(
+            "{} matching events, ↓ to select, Enter to trace",
+            self.suggestions.len()
+        ))
+    }
+
+    fn show_trace(&mut self, value: &serde_json::Value) -> Result<String, String> {
+        self.rows = parse_trace_rows(value)
+            .map_err(|error| format!("Invalid daemon trace response: {error}"))?;
+        let event = self.query.trim();
+        if self.rows.is_empty() {
+            return Ok(format!("No event chain found for '{event}'"));
+        }
+        self.list_state.select(Some(0));
+        self.input_focused = false;
+        Ok(format!(
+            "{} steps in event chain for '{event}'",
+            self.rows.len()
+        ))
     }
 
     fn next_row(&mut self) {
@@ -218,17 +233,14 @@ pub(crate) fn handle_event_chain_key(app: &mut App, key: crossterm::event::KeyEv
                 view.refresh_suggestions();
             }
             KeyCode::Esc => {
+                view.lookup.cancel();
                 view.query.clear();
                 view.rows.clear();
                 view.suggestions.clear();
+                view.suggestion_state.select(None);
                 view.status = "Cleared".to_string();
             }
-            KeyCode::Enter => {
-                view.run_trace();
-                if !view.rows.is_empty() {
-                    view.input_focused = false;
-                }
-            }
+            KeyCode::Enter => view.run_trace(),
             KeyCode::Down | KeyCode::Tab => {
                 // Prefer the live suggestion list when present,
                 // otherwise fall back to the trace rows.
@@ -261,9 +273,6 @@ pub(crate) fn handle_event_chain_key(app: &mut App, key: crossterm::event::KeyEv
                     let event = s.rsplit("::").next().unwrap_or(s).to_string();
                     view.query = event;
                     view.run_trace();
-                    if !view.rows.is_empty() {
-                        view.list_state.select(Some(0));
-                    }
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::BackTab => {
@@ -426,4 +435,98 @@ pub(crate) fn render_event_chain(f: &mut Frame, area: Rect, view: &mut EventChai
         Paragraph::new(view.status.clone()).style(Style::default().fg(Color::DarkGray)),
         chunks[2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::views::lookup::tests::{SlowDaemon, until};
+    use crossterm::event::KeyEvent;
+
+    /// A daemon with the publisher `Publisher::OnFoo<name>` for each search.
+    fn app_with_slow_daemon() -> (SlowDaemon, App) {
+        let (daemon, lookup) = SlowDaemon::new(|method, params| match method {
+            "events" => Ok(serde_json::json!([{
+                "objectName": "Publisher",
+                "methodName": format!("OnFoo{}", params["name"].as_str().unwrap()),
+            }])),
+            _ => Ok(serde_json::json!([{
+                "depth": 0, "edgeType": "root", "nodeType": "Publisher",
+                "name": params["event"], "object": "Publisher",
+            }])),
+        });
+        let mut app = App::for_test();
+        app.event_chain.lookup = lookup;
+        (daemon, app)
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        for key in keys {
+            handle_event_chain_key(app, KeyEvent::from(*key));
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_while_the_daemon_is_slow_and_the_last_query_wins() {
+        let (daemon, mut app) = app_with_slow_daemon();
+        press(&mut app, &[KeyCode::Char('a'), KeyCode::Char('b')]);
+        daemon.wait_for(1);
+        press(&mut app, &['c', 'd', 'e'].map(KeyCode::Char));
+        assert_eq!(app.event_chain.query, "abcde");
+        daemon.answer_one();
+        daemon.wait_for(2);
+        app.event_chain.poll();
+        assert!(
+            app.event_chain.suggestions.is_empty(),
+            "a late answer shows"
+        );
+        daemon.answer_one();
+        until(|| {
+            app.event_chain.poll();
+            !app.event_chain.suggestions.is_empty()
+        });
+        assert_eq!(app.event_chain.suggestions, ["Publisher::OnFooabcde"]);
+        let seen = daemon.seen.lock().unwrap().clone();
+        assert_eq!(seen[1]["name"], "abcde");
+        assert_eq!(seen.len(), 2, "the queries in between are skipped");
+    }
+
+    #[test]
+    fn backspace_to_empty_drops_the_query_in_flight() {
+        let (daemon, mut app) = app_with_slow_daemon();
+        press(&mut app, &[KeyCode::Char('a'), KeyCode::Char('b')]);
+        daemon.wait_for(1);
+        press(&mut app, &[KeyCode::Backspace, KeyCode::Backspace]);
+        assert!(!app.lookup_in_flight());
+        daemon.answer_one();
+        // A second question shows that the first answer has gone through.
+        press(&mut app, &[KeyCode::Char('x'), KeyCode::Char('y')]);
+        daemon.wait_for(2);
+        app.event_chain.poll();
+        assert!(app.event_chain.suggestions.is_empty());
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(app.event_chain.query, "");
+        assert!(!app.lookup_in_flight());
+    }
+
+    #[test]
+    fn a_suggestion_is_traced_and_the_trace_takes_the_focus() {
+        let (daemon, mut app) = app_with_slow_daemon();
+        press(&mut app, &[KeyCode::Char('a'), KeyCode::Char('b')]);
+        daemon.answer_one();
+        until(|| {
+            app.event_chain.poll();
+            !app.event_chain.suggestions.is_empty()
+        });
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        daemon.answer_one();
+        until(|| {
+            app.event_chain.poll();
+            !app.event_chain.rows.is_empty()
+        });
+        assert_eq!(app.event_chain.rows[0].name, "OnFooab");
+        assert!(!app.event_chain.input_focused);
+        assert_eq!(app.event_chain.list_state.selected(), Some(0));
+    }
 }

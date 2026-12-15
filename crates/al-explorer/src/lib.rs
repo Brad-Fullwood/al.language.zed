@@ -24,7 +24,6 @@ mod tui;
 // paths keep resolving unchanged.
 pub(crate) use app::App;
 
-use al_protocol::DaemonClient;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::ListState;
 use types::SymbolEntry;
@@ -59,19 +58,6 @@ pub(crate) fn wrap_prev(current: Option<usize>, len: usize) -> usize {
     match current {
         Some(0) | None => len.saturating_sub(1),
         Some(i) => i - 1,
-    }
-}
-
-pub(crate) fn ensure_daemon_client(
-    client: &mut Option<DaemonClient>,
-    project_root: &std::path::Path,
-    status: &mut String,
-) {
-    if client.is_none() {
-        match DaemonClient::connect(project_root) {
-            Ok(c) => *client = Some(c),
-            Err(e) => *status = format!("Cannot connect to daemon: {e}"),
-        }
     }
 }
 

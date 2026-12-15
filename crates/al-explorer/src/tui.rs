@@ -122,10 +122,12 @@ fn run_app<B: Backend<Error = io::Error>>(
 ) -> io::Result<()> {
     loop {
         app.poll_init();
-        app.test_runner.poll_run();
+        app.poll_lookups();
         terminal.draw(|f| ui(f, &mut app))?;
 
-        if event::poll(std::time::Duration::from_millis(250))? {
+        // An answer does not wake `event::poll`, so wait less while one is due.
+        let tick = if app.lookup_in_flight() { 20 } else { 250 };
+        if event::poll(std::time::Duration::from_millis(tick))? {
             let evt = event::read()?;
             match evt {
                 Event::Key(key) => {
