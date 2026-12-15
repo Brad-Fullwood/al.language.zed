@@ -675,6 +675,11 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
     }
     let workspace = al_workspace::Workspace::new();
     workspace.file_index.add_file(source_path, source);
+    let outcomes_path = temp.path().join("src/LiveOutcomeTests.Codeunit.al");
+    let outcomes_source = std::fs::read_to_string(&outcomes_path)?;
+    workspace
+        .file_index
+        .add_file(outcomes_path, outcomes_source);
     let classified = al_test::router::classify_all(&workspace)?;
     let exact = classified
         .iter()
@@ -690,6 +695,22 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
             exact.decision, exact.reasons
         ))
         .into());
+    }
+    let outcomes: Vec<_> = classified
+        .iter()
+        .filter(|entry| entry.codeunit_id == 98103)
+        .map(|entry| (entry.method_name.as_str(), &entry.decision))
+        .collect();
+    let live = &al_test::router::RoutingDecision::LiveBc;
+    if outcomes
+        != [
+            ("Passes", live),
+            ("FailsOnPurpose", live),
+            ("ReadsANewValue", live),
+            ("TakesAMinute", live),
+        ]
+    {
+        return Err(failure(format!("live outcome tests routed as {outcomes:?}")).into());
     }
     Ok(())
 }
