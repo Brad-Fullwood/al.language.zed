@@ -89,7 +89,8 @@ pub enum ScanError {
     Utf16 { path: PathBuf },
 }
 
-/// The text of one AL source file on disk.
+/// The text of one AL source file on disk, with a lone carriage return read as
+/// a line feed ([`al_syntax::lone_cr_to_lf`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceText {
     pub text: String,
@@ -106,9 +107,10 @@ impl SourceText {
             [0xff, 0xfe, ..] => u16::from_le_bytes,
             [0xfe, 0xff, ..] => u16::from_be_bytes,
             _ => {
-                return String::from_utf8(bytes)
-                    .ok()
-                    .map(|text| Self { text, utf16: false });
+                return String::from_utf8(bytes).ok().map(|text| Self {
+                    text: al_syntax::lone_cr_to_lf(text),
+                    utf16: false,
+                });
             }
         };
         let pairs = bytes[2..].chunks_exact(2);
@@ -120,9 +122,10 @@ impl SourceText {
         if units.first() == Some(&0) {
             return None;
         }
-        String::from_utf16(&units)
-            .ok()
-            .map(|text| Self { text, utf16: true })
+        String::from_utf16(&units).ok().map(|text| Self {
+            text: al_syntax::lone_cr_to_lf(text),
+            utf16: true,
+        })
     }
 }
 

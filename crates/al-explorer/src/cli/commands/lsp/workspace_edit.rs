@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use al_bc::output_set::{OutputTarget, check_targets};
 use al_protocol::source_digest;
+use al_syntax::lone_cr_to_lf;
 use serde_json::Value;
 
 type Changes = serde_json::Map<String, Value>;
@@ -95,14 +96,16 @@ fn plan(
             .and_then(|url| url.to_file_path().ok())
             .ok_or_else(|| format!("Cannot resolve URI to file path: {uri}"))?;
         let original = files.read(&path)?;
-        if digests[uri] != source_digest(&original) {
+        // The text the daemon works on, with the same positions.
+        let read = lone_cr_to_lf(original.clone());
+        if digests[uri] != source_digest(&read) {
             return Err(changed_meanwhile(&path));
         }
         // Two spellings of one path would each carry a part of its edits.
         if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
             return Err(format!("the edit names {} twice", path.display()));
         }
-        let ranges = byte_ranges(&original, edits)
+        let ranges = byte_ranges(&read, edits)
             .map_err(|error| format!("Cannot edit {}: {error}", path.display()))?;
         let mut edited = original.clone();
         for (start, end, new_text) in ranges.iter().rev() {

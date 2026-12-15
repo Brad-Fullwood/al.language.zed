@@ -535,6 +535,9 @@ pub fn build_verified_app_from_project_with_packages(
                 continue;
             }
         };
+        // The package gets the file as it is.
+        let packed = content.clone();
+        let content = al_syntax::lone_cr_to_lf(content);
         let parsed = AlParser::parse_quick_with_symbols(&content, &app.preprocessor_symbols);
         for error in &parsed.errors {
             let range = al_syntax::ts_range_to_syntax(&error.range, content.as_bytes());
@@ -569,7 +572,7 @@ pub fn build_verified_app_from_project_with_packages(
         // `ReferenceSourceFileName` is the project-relative path; the in-archive
         // path is `src/<rel>` (alc's `src/` prefix).
         objects.extend(extract_objects_from_tree(&content, &rel, &parsed.tree));
-        sources.push(SourceFile::from_project_path(&rel, content));
+        sources.push(SourceFile::from_project_path(&rel, packed));
     }
     timings.input_parse_ns = timings
         .input_parse_ns
@@ -818,6 +821,40 @@ mod tests {
         assert!(names.contains(&"src/src/Hello.al"));
         assert!(contents.has_source());
         assert!(!contents.has_compiled_code());
+    }
+
+    /// Every error of such a file used to be on line 1.
+    #[test]
+    fn a_source_with_lone_carriage_returns_is_checked_by_line_and_packed_as_it_is() {
+        const SOURCE: &str =
+            "codeunit 50100 Demo\r{\r    // note\r    procedure Greet()\r    begin\r    end;\r}\r";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{ "id":"aaaaaaaa-1111-2222-3333-444444444444", "name":"Min App",
+                 "publisher":"Spike", "version":"1.0.0.0", "platform":"26.0.0.0",
+                 "application":"26.5.0.0", "runtime":"14.0", "target":"Cloud",
+                 "idRanges":[{"from":50100,"to":50149}] }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Demo.al"), SOURCE).unwrap();
+
+        let built =
+            build_app_from_project(dir.path(), "17.0.34.45391", "2026-06-16T00:00:00Z").unwrap();
+
+        let entry = |name: &str| {
+            let bytes = al_symbols::app_inspect::read_app_entry(&built.bytes, name).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(entry("SymbolReference.json").contains("Greet"));
+        assert_eq!(entry("src/Demo.al").trim_start_matches('\u{feff}'), SOURCE);
+
+        let broken = SOURCE.replace("Greet()", "Greet(");
+        std::fs::write(dir.path().join("Demo.al"), broken).unwrap();
+        let result =
+            build_verified_app_from_project(dir.path(), "17.0.34.45391", "2026-06-16T00:00:00Z")
+                .unwrap();
+        assert_eq!(result.diagnostics[0].line, 4, "{:?}", result.diagnostics);
     }
 
     #[test]

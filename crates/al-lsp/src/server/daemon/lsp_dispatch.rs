@@ -191,7 +191,10 @@ pub(super) fn dispatch_signature_help(
 
 /// The digest of the text of each file in `edit`, by URI. The client writes
 /// the files, and the digest tells it that a file has changed since.
-fn source_digests(workspace: &Workspace, edit: &al_analysis::queries::WorkspaceEdit) -> serde_json::Value {
+fn source_digests(
+    workspace: &Workspace,
+    edit: &al_analysis::queries::WorkspaceEdit,
+) -> serde_json::Value {
     edit.changes
         .iter()
         .filter_map(|(uri, _)| {

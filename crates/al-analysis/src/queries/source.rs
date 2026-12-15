@@ -962,7 +962,7 @@ pub fn event_source(
         .file_index
         .get_cached_parse(file)
         .or_else(|| {
-            let text = std::fs::read_to_string(file).ok()?;
+            let text = al_syntax::lone_cr_to_lf(std::fs::read_to_string(file).ok()?);
             let symbols = workspace.file_index.preprocessor_symbols_for(file);
             let result = al_syntax::AlParser::parse_quick_with_symbols(&text, &symbols);
             Some((text, result.tree))

@@ -158,7 +158,9 @@ pub struct DocumentStoreMemoryStats {
 }
 
 struct Document {
+    /// The text as the client has it, which is what its positions refer to.
     text: Rope,
+    /// The text for every reader, with a lone carriage return as a line feed.
     /// Cached Arc<String> -- updated on every change, avoids repeated Rope::to_string().
     /// Arc allows get_text_arc() to return a cheap pointer copy instead of a string clone.
     text_cache: std::sync::Arc<String>,
@@ -446,7 +448,7 @@ impl DocumentStore {
             uri.clone(),
             Document {
                 text: Rope::from_str(&text),
-                text_cache: std::sync::Arc::new(text),
+                text_cache: std::sync::Arc::new(al_syntax::lone_cr_to_lf(text)),
                 version: 0,
                 client_version,
             },
@@ -467,18 +469,19 @@ impl DocumentStore {
         text: String,
     ) -> Result<(std::sync::Arc<String>, i32), DocumentMutationError> {
         self.validate_size(&uri, text.len())?;
-        let text = std::sync::Arc::new(text);
+        let rope = Rope::from_str(&text);
+        let text = std::sync::Arc::new(al_syntax::lone_cr_to_lf(text));
         let version = match self.docs.entry(uri.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 let document = entry.get_mut();
-                document.text = Rope::from_str(&text);
+                document.text = rope;
                 document.text_cache = std::sync::Arc::clone(&text);
                 document.version += 1;
                 document.version
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(Document {
-                    text: Rope::from_str(&text),
+                    text: rope,
                     text_cache: std::sync::Arc::clone(&text),
                     version: 0,
                     client_version: 0,
@@ -741,7 +744,7 @@ impl DocumentStore {
             }
         }
 
-        let text = std::sync::Arc::new(candidate.to_string());
+        let text = std::sync::Arc::new(al_syntax::lone_cr_to_lf(candidate.to_string()));
         doc.text = candidate;
         doc.text_cache = std::sync::Arc::clone(&text);
         doc.version += 1;
@@ -1588,6 +1591,36 @@ mod tests {
                 "line 0 must run up to the newline past U+{:04X}",
                 sep as u32
             );
+        }
+    }
+
+    /// The text that is handed out is converted and the edited one is not: a line
+    /// feed that a later change puts behind a carriage return makes one line break
+    /// of the two, as it does in the client.
+    #[test]
+    fn a_lone_carriage_return_is_read_as_a_line_feed() {
+        let insert = |line, character, text: &str| TextChange {
+            range: Some(TextRange {
+                start_line: line,
+                start_character: character,
+                end_line: line,
+                end_character: character,
+            }),
+            text: text.to_string(),
+        };
+        let store = DocumentStore::new();
+        let uri = test_uri("cr");
+        store.open(uri.clone(), "a\rb\r\nc".to_string()).unwrap();
+        assert_eq!(store.get_text(&uri).unwrap(), "a\nb\r\nc");
+
+        for (change, expected) in [
+            (insert(1, 1, "\rx"), "a\nb\nx\r\nc"),
+            (insert(3, 1, "\r"), "a\nb\nx\r\nc\n"),
+            (insert(4, 0, "\n"), "a\nb\nx\r\nc\r\n"),
+            (insert(4, 0, "end"), "a\nb\nx\r\nc\r\nend"),
+        ] {
+            let (text, _) = store.apply_changes_and_get(&uri, &[change]).unwrap();
+            assert_eq!(*text, expected);
         }
     }
 

@@ -101,6 +101,26 @@ pub fn byte_col_to_utf16_col(line: &str, byte_col: usize) -> u32 {
     utf16
 }
 
+/// `text` with a line feed for each carriage return that has none behind it.
+///
+/// `alc` ends a line and a comment at a lone carriage return. The parser counts
+/// rows on line feeds only, so every text is converted before it is parsed.
+/// Both characters take one byte and one UTF-16 unit, so a position in the
+/// result is the same position in `text`.
+#[must_use]
+pub fn lone_cr_to_lf(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            bytes[index] = b'\n';
+        }
+    }
+    String::from_utf8(bytes).expect("one ASCII character replaced another")
+}
+
 /// Convert a UTF-16 code unit column (as supplied by LSP) to a byte offset within `line`.
 /// If `utf16_col` is past the end of the string, the byte length of `line` is returned
 /// (clamp-to-end semantics).
@@ -394,6 +414,18 @@ mod range_conversion_tests {
             byte_col_to_utf16_col(start_line, range.start_point.column),
             byte_col_to_utf16_col(end_line, range.end_point.column),
         )
+    }
+
+    #[test]
+    fn only_a_carriage_return_without_a_line_feed_is_converted() {
+        for (text, converted) in [
+            ("a\rb\r\nc\n\r", "a\nb\r\nc\n\n"),
+            ("\r\r\n\r", "\n\r\n\n"),
+            ("\u{e9}\r\u{1f600}", "\u{e9}\n\u{1f600}"),
+            ("", ""),
+        ] {
+            assert_eq!(super::lone_cr_to_lf(text.to_string()), converted);
+        }
     }
 
     #[test]

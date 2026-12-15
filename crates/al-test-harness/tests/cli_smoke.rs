@@ -1033,17 +1033,31 @@ fn a_rename_writes_names_that_compile_and_refuses_the_others() {
 }
 
 /// The writer compares the file with the text the daemon read, so a byte order
-/// mark and the line ends have to survive that path.
+/// mark and the line ends have to survive that path. With carriage returns
+/// alone the rename answered `null`.
 #[test]
 fn a_rename_keeps_the_byte_order_mark_and_the_line_ends() {
-    const SOURCE: &str = "\u{feff}codeunit 50104 Demo\r\n{\r\n    procedure First()\r\n    begin\r\n        First();\r\n    end;\r\n}\r\n";
-    for (line, column, old, new) in [
-        ("3", "15", "First", "Second"),
-        ("1", "18", "Demo", "Sample"),
-    ] {
-        let (results, text) = run_on_one_file(SOURCE, &[&["rename", "Test.al", line, column, new]]);
-        assert!(results[0].0, "{}", results[0].1);
-        assert_eq!(text, SOURCE.replace(old, new));
+    const SOURCE: &str = "codeunit 50104 Demo\n{\n    // First\n    procedure First()\n    begin\n        First();\n    end;\n}\n";
+    for (mark, line_end) in [("", "\r"), ("\u{feff}", "\r\n"), ("\u{feff}", "\r")] {
+        let object_column = if mark.is_empty() { "17" } else { "18" };
+        let source = format!("{mark}{}", SOURCE.replace('\n', line_end));
+        let (results, text) = run_on_one_file(
+            &source,
+            &[
+                &["rename", "Test.al", "6", "10", "Second"],
+                &["rename", "Test.al", "1", object_column, "Sample"],
+                &["format", "--check", "Test.al"],
+            ],
+        );
+        for (done, output) in &results {
+            assert!(done, "{line_end:?}: {output}");
+        }
+        assert_eq!(
+            text,
+            source
+                .replace("First()", "Second()")
+                .replace("Demo", "Sample")
+        );
     }
 }
 
