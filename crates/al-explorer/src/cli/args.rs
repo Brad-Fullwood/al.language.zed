@@ -447,6 +447,10 @@ Examples:
         /// Deploy incrementally through the RAD API instead of a full upload
         #[arg(long)]
         incremental: bool,
+        /// Publish a package built by the native emitter, which Microsoft's
+        /// compiler has not checked
+        #[arg(long)]
+        allow_unverified_native: bool,
     },
     /// Create a new AL project
     New {

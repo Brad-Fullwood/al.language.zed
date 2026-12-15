@@ -20,6 +20,13 @@ pub(crate) fn directive_parts(directive: &str) -> (String, &str) {
     (rest[..end].to_ascii_lowercase(), &rest[end..])
 }
 
+/// Whether `text` defines or undefines a preprocessor symbol.
+pub fn defines_symbols(text: &str) -> bool {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with('#'))
+        .any(|line| matches!(directive_parts(line).0.as_str(), "define" | "undef"))
+}
+
 /// Directives in `tree` whose branch may differ from the one alc takes, with
 /// the reason. alc compares symbols case-sensitively and has no limits on
 /// their number, while the scanner ignores case and keeps a bounded list. A

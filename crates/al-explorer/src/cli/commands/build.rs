@@ -123,13 +123,21 @@ const PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200
 /// The daemon's `publish` method is the only publish path: it calls
 /// `al_publish::publish`, which resolves the launch configuration, compiles,
 /// and uploads (or RAD-deploys with `--incremental`).
-pub fn cmd_publish(config: Option<&str>, incremental: bool, json: bool) -> ExitCode {
+pub fn cmd_publish(
+    config: Option<&str>,
+    incremental: bool,
+    allow_unverified_native: bool,
+    json: bool,
+) -> ExitCode {
     let mut client = match connect(None) {
         Ok(client) => client,
         Err(error) => return report_error(&error, json),
     };
     set_command_timeout(&mut client, PUBLISH_TIMEOUT);
-    let mut params = serde_json::json!({ "incremental": incremental });
+    let mut params = serde_json::json!({
+        "incremental": incremental,
+        "allowUnverifiedNative": allow_unverified_native,
+    });
     if let Some(config) = config {
         params["config"] = serde_json::json!(config);
     }
@@ -160,7 +168,8 @@ fn publish_steps_text(result: &Value) -> String {
     let mut out = String::new();
     let server = text_field(result, "server", "?");
     let method = text_field(result, "method", "?");
-    let _ = writeln!(out, "Publish to {server} ({method}):");
+    let compiler = text_field(result, "compiler", "?");
+    let _ = writeln!(out, "Publish to {server} ({method}, compiler {compiler}):");
     for step in result
         .get("steps")
         .and_then(|value| value.as_array())
@@ -371,6 +380,21 @@ pub fn cmd_pack_native(
             terminal_text(&out_path.display().to_string()),
             built.bytes.len()
         );
+        // Warnings give advice, and information names checks that could not
+        // decide because a package is missing. Neither stops the build.
+        for diagnostic in &verified.diagnostics {
+            eprintln!(
+                "{}",
+                diagnostic_line(
+                    &diagnostic.file,
+                    diagnostic.line,
+                    diagnostic.column,
+                    &format!("{:?}", diagnostic.severity),
+                    diagnostic.code,
+                    &diagnostic.message,
+                )
+            );
+        }
         if let Some(comparison) = &comparison {
             print_comparison(comparison);
         }

@@ -24,6 +24,7 @@ pub mod symbol_reference;
 #[cfg(test)]
 mod symbol_reference_tests;
 pub mod translation;
+mod type_check;
 pub mod type_text;
 pub mod verification;
 

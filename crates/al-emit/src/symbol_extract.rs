@@ -133,6 +133,9 @@ pub struct EmitObject {
     /// alongside the symbol entry lets the native verifier inspect procedure
     /// bodies without reparsing a potentially different file revision.
     pub source_text: String,
+    /// The file has a `#define` or `#undef`, whose symbols `source_text` can
+    /// depend on without containing them.
+    pub file_defines_symbols: bool,
     /// Object declaration range in 0-based UTF-16 coordinates. Native build
     /// diagnostics use this instead of collapsing structural errors to 1:1.
     pub source_range: al_syntax::SyntaxRange,
@@ -228,6 +231,7 @@ pub fn extract_objects_from_tree(source: &str, source_file: &str, tree: &Tree) -
         value
     };
     let doc_comments = DocCommentReader::new(tree, src, namespace);
+    let file_defines_symbols = al_syntax::preprocessor::defines_symbols(source);
     let mut out = Vec::new();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
@@ -239,6 +243,7 @@ pub fn extract_objects_from_tree(source: &str, source_file: &str, tree: &Tree) -
                     entry: ex.entry,
                     source_file: source_file.to_string(),
                     source_text: object_view(source, child.byte_range()),
+                    file_defines_symbols,
                     source_range: al_syntax::ts_range_to_syntax(&child.range(), src),
                     enum_value_properties: ex.enum_value_properties,
                     query_elements: ex.query_elements,
