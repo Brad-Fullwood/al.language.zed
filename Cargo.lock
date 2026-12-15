@@ -94,7 +94,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "url",
  "urlencoding",
  "wiremock",
@@ -227,7 +226,6 @@ dependencies = [
  "futures",
  "interprocess",
  "libc",
- "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -428,7 +426,6 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "url",
- "wiremock",
 ]
 
 [[package]]
