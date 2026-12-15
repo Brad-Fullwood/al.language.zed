@@ -170,6 +170,13 @@ the code the project can change.
   minute. A daemon started by the client's own command gets the request deadline
   (`AL_REQUEST_TIMEOUT_MS`, 30 s by default) to answer its first `handshake`, a daemon that was
   already running gets 10 s.
+- A daemon that a client starts gets `AL_DAEMON_START_TIMEOUT_MS` (30 s by default) to open its
+  endpoint, and less when `AL_REQUEST_TIMEOUT_MS` or `--timeout-ms` is set to less. A daemon that
+  exits first fails the command at once with the last line it wrote to stderr. One that opens
+  nothing is stopped, and the error gives the endpoint, the time waited and the log path. Clients
+  that find another one starting the daemon wait for the same endpoint, and take over when that
+  client gives up. On Linux and macOS the daemon runs in its own session, so it outlives the
+  terminal that started it.
 - `status` reports `memory` and `diag` with `{"cmd":"summary"}` reports `process`, both
   `{residentBytes, peakResidentBytes}`. `residentBytes` is null off Linux. These are what the
   operating system sees, unlike the per-structure byte totals in `diag`, which count only

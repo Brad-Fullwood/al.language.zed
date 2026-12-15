@@ -12,24 +12,24 @@ S34_EDITOR_FILE="src/JourneyEditor.Codeunit.al"
 # plain mount of the store at the container's data dir is enough. Without it the container builds the Base
 # Application index from nothing, which took 345 s there. The stamp names the al-lsp build and the packages
 # the store was primed for, so a new binary or new symbols prime it again.
-JOURNEY_DATA_HOME="${JOURNEY_DATA_HOME:-/home/bradf/.cache/al-zed-fix/journey-xdg-data}"
 s34_prime_source_index() {
-  local store="$JOURNEY_DATA_HOME/al-lsp/source-index" stamp want
+  local home want; home=$(journey_cache_dir)
+  local store="$home/al-lsp/source-index"
   want="$(stat -c '%s-%Y' "$ALLSP" 2>/dev/null) $(cd "$PROJ/.alpackages" 2>/dev/null && stat -c '%n-%s' -- *.app 2>/dev/null | tr '\n' ' ')"
-  if [[ "$(cat "$JOURNEY_DATA_HOME/primed.stamp" 2>/dev/null)" == "$want" ]] && compgen -G "$store/*.summary" > /dev/null; then
+  if [[ "$(cat "$home/primed.stamp" 2>/dev/null)" == "$want" ]] && journey_owns "$home" cache && compgen -G "$store/*.summary" > /dev/null; then
     echo "source index store primed already: $store" > "$OUT/04/prime-source-index.txt"; return 0
   fi
-  mkdir -p "$OUT/04/prime"; rm -rf "$OUT/04/prime/proj" "$JOURNEY_DATA_HOME"
-  mkdir -p "$JOURNEY_DATA_HOME"
+  mkdir -p "$OUT/04/prime"; rm -rf "$OUT/04/prime/proj"
+  journey_clear_dir "$home" cache || return 1
   cp -a "$PROJ" "$OUT/04/prime/proj"
   cp "$S34_DIR/JourneyEditor.Codeunit.al" "$OUT/04/prime/proj/src/JourneyEditor.Codeunit.al"
   (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build -q -p al-test-harness --bin journey-lsp) || return 1
-  XDG_DATA_HOME="$JOURNEY_DATA_HOME" XDG_CACHE_HOME="${XDG_CACHE_HOME:-/home/bradf/.cache/al-zed-fix/xdg-f2}" AL_TEST_DIAG_TIMEOUT_MS=120000 AL_LSP_BIN="$ALLSP" RUST_LOG=warn \
+  XDG_DATA_HOME="$home" XDG_CACHE_HOME="${XDG_CACHE_HOME:-$OUT/04/prime/cache}" AL_TEST_DIAG_TIMEOUT_MS=120000 AL_LSP_BIN="$ALLSP" RUST_LOG=warn \
     run_step 04 prime-source-index 600 "$TARGET_DIR/debug/journey-lsp" --project "$OUT/04/prime/proj" --out "$OUT/04/prime" --prime-only
   local rc=$?
   # No summaries (a project with no .alpackages, or an index that never finished) is a failed prime.
   compgen -G "$store/*.summary" > /dev/null || return 1
-  [[ $rc == 0 ]] && printf '%s' "$want" > "$JOURNEY_DATA_HOME/primed.stamp"
+  [[ $rc == 0 ]] && printf '%s' "$want" > "$home/primed.stamp"
   return $rc
 }
 
@@ -59,7 +59,7 @@ JSON
   # the settings prompt sentinel so the notification does not cover the shots (journey-22).
   local -a mount_args=(--no-settings-prompt)
   if s34_prime_source_index; then
-    mount_args+=(--source-index "$JOURNEY_DATA_HOME/al-lsp/source-index")
+    mount_args+=(--source-index "$(journey_cache_dir)/al-lsp/source-index")
   else
     record 04 zed.source-index-prime NIGGLE "could not prime the dependency source index on the host, the container builds it from nothing (see $(step_log 04 prime-source-index))"
   fi
@@ -99,7 +99,7 @@ stage_03() {
 
   # al-lsp spawned by Zed (the extension started it)
   local procs; procs=$(grep -o 'AL_LSP_PROCS: [0-9]*' "$log" | tail -1 | grep -o '[0-9]*$')
-  if [[ -n "$procs" && "$procs" -ge 1 ]]; then
+  if [[ "$procs" == 1 ]]; then
     record 03 zed.al-lsp-spawn PASS "AL_LSP_PROCS: $procs stdio server(s)"
   else
     record 03 zed.al-lsp-spawn FAIL "AL_LSP_PROCS: ${procs:-missing}, see $log"

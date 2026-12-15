@@ -47,9 +47,9 @@ AL
   record "$s" sources PASS "codeunit 50143 (1 passing test) and 50144 (1 failing test) written"
 
   # Test codeunits must compile under Microsoft alc too.
-  local arc=0
-  journey_alc_build "$OUT/$s/alc.app" alc 06 || arc=$?
-  if [[ "$arc" == 0 ]]; then record "$s" alc-compiles-tests PASS "alc exit 0"; else record "$s" alc-compiles-tests FAIL "alc exit $arc, see $s/alc.log"; fi
+  local arc=0 why=""
+  why=$(journey_no_alc) || journey_alc_build "$OUT/$s/alc.app" alc 06 || arc=$?
+  if [[ -n "$why" ]]; then record "$s" alc-compiles-tests ABSENT "$why"; elif [[ "$arc" == 0 ]]; then record "$s" alc-compiles-tests PASS "alc exit 0"; else record "$s" alc-compiles-tests FAIL "alc exit $arc, see $s/alc.log"; fi
 
   # Discovery
   if journey_alx "$s" discover 60 tests --json; then

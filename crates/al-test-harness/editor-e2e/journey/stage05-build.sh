@@ -130,6 +130,11 @@ stage_05() {
 
   if ! compgen -G "$PROJ/.alpackages/Microsoft_System_*.app" >/dev/null; then record "$s" symbols NIGGLE "no Microsoft_System_*.app in .alpackages (stage 2 not run or failed), builds will fail"; fi
 
+  local why
+  if why=$(journey_no_alc); then
+    record "$s" compare ABSENT "native and alc builds not compared: $why"; return 0
+  fi
+
   # --- good build, native then alc ---
   local nat="$OUT/$s/native.app" ref="$OUT/$s/alc.app"
   local nrc=0 arc=0

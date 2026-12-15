@@ -39,8 +39,9 @@ the container runs the old binary. The container image is built on first run
 crates/al-test-harness/editor-e2e/drive.sh
 ```
 
-Prints `PASS (zed) — screenshot: …` only if `al-lsp` actually spawned inside
-Zed (the proof the extension activated and the file was recognized as AL).
+Prints `PICTURE: PASS` (a new picture exists), `BEHAVIOUR: PASS` (one `al-lsp` runs
+inside Zed, the requested file is the active tab and a line of it is readable) and
+`PASS (zed), screenshot: ...`. A failed run exits 1 and keeps `*.failed.png` and `*.failed.log`.
 Then look at the PNG — you should see AL syntax highlighting and the file tree.
 
 ```bash
@@ -48,17 +49,19 @@ Then look at the PNG — you should see AL syntax highlighting and the file tree
 crates/al-test-harness/editor-e2e/drive.sh --vscode
 
 # Side-by-side comparison -> target/al-editor-compare.png
-crates/al-test-harness/editor-e2e/drive.sh --compare
+# DIR holds .app symbol packages (the fixture has none, and the run fails without them)
+crates/al-test-harness/editor-e2e/drive.sh --compare --symbols DIR
 
 # A different AL file from the bundled fixture project
 crates/al-test-harness/editor-e2e/drive.sh --file src/Table50100.al
 
-# Force-rebuild the container image (e.g. after editing the Containerfile)
+# Force-rebuild the container image (after editing the Containerfile, or when a run
+# says that tesseract is missing)
 crates/al-test-harness/editor-e2e/drive.sh --build-image
 ```
 
-Always **open and inspect the screenshot** — a PASS means the LSP came up, but
-only the image confirms the highlighting/layout rendered correctly.
+Always **open and inspect the screenshot**. The verdicts do not check the
+highlighting or the layout.
 
 ## What this verifies vs. the native harness
 
