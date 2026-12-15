@@ -112,10 +112,49 @@ impl BridgeFunctions {
 fn start_runtime(
     runtime_config: &Path,
 ) -> Result<HostfxrContext<InitializedForRuntimeConfig>, SemanticError> {
-    netcorehost::nethost::load_hostfxr()
+    let hostfxr = hostfxr_path().map_err(SemanticError::HostInit)?;
+    netcorehost::hostfxr::Hostfxr::load_from_path(&hostfxr)
         .map_err(|e| SemanticError::HostInit(format!("Failed to load hostfxr: {e}")))?
         .initialize_for_runtime_config(path_to_pdcstring(runtime_config)?)
         .map_err(|e| SemanticError::HostInit(format!("Failed to initialize runtime: {e}")))
+}
+
+// The `libnethost` that build.rs links from the pinned host package.
+#[cfg(feature = "semantic")]
+unsafe extern "system" {
+    fn get_hostfxr_path(
+        buffer: *mut netcorehost::pdcstring::PdUChar,
+        buffer_size: *mut usize,
+        parameters: *const std::ffi::c_void,
+    ) -> c_int;
+}
+
+/// The hostfxr library of the installed .NET runtime, found by `libnethost`
+/// through DOTNET_ROOT, the global install location and PATH.
+#[cfg(feature = "semantic")]
+fn hostfxr_path() -> Result<PathBuf, String> {
+    let mut size = 0usize;
+    // With no buffer the call reports the size the path needs.
+    // SAFETY: a null buffer with a size of zero is the documented size query.
+    unsafe { get_hostfxr_path(std::ptr::null_mut(), &mut size, std::ptr::null()) };
+    if size == 0 {
+        return Err(
+            "No .NET runtime found. Install the .NET 8 runtime or set DOTNET_ROOT.".to_string(),
+        );
+    }
+    let mut buffer = vec![0; size];
+    // SAFETY: the buffer holds `size` characters, as the size query asked.
+    let status = unsafe { get_hostfxr_path(buffer.as_mut_ptr(), &mut size, std::ptr::null()) };
+    if status != 0 {
+        return Err(format!(
+            "No .NET runtime found (get_hostfxr_path returned {status:#x}). Install the .NET 8 \
+             runtime or set DOTNET_ROOT."
+        ));
+    }
+    let path =
+        netcorehost::pdcstring::PdCStr::from_slice_with_nul(&buffer[..size.min(buffer.len())])
+            .map_err(|e| format!("get_hostfxr_path returned an invalid path: {e}"))?;
+    Ok(PathBuf::from(path.to_os_string()))
 }
 
 /// One analysis state in the .NET runtime of this process.

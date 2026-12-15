@@ -120,6 +120,29 @@ The bridge is behind the `semantic` Cargo feature. Release binaries are built wi
 `DotNetHost` is a no-op stub returning `NotInitialized`. The `al.enableCodeAnalysis` setting (default
 true) further gates whether the bridge is initialized at all.
 
+### Native host library
+
+A build with `--features semantic` links `libnethost`, which finds the installed .NET runtime, from
+one of two places. The default build does not use .NET and links neither.
+
+- **Pinned package (default).** `crates/al-semantic/build.rs` builds `AlBridge.csproj` with
+  `-p:AlNethostRid=<rid>`, so the restore downloads `Microsoft.NETCore.App.Host.<rid>` version 8.0.33
+  (`AlNethostVersion` in the project, `NETHOST_VERSION` in build.rs) into the NuGet packages folder
+  (`NUGET_PACKAGES`, or `.nuget/packages` in the home folder). build.rs records the NuGet content hash
+  (SHA-512 of the package content) of that version for `linux-x64`, `linux-arm64`, `linux-musl-x64`,
+  `linux-musl-arm64`, `osx-x64`, `osx-arm64`, `win-x64`, `win-arm64` and `win-x86`, and stops the
+  build when `.nupkg.metadata` of the package carries another hash. Once the package is in the
+  folder, the build works without network access.
+- **Installed SDK.** `AL_NETHOST_DIR` names a folder that holds `libnethost.a` (`libnethost.lib` on
+  Windows), usually the host pack of an installed SDK:
+  `<dotnet root>/packs/Microsoft.NETCore.App.Host.<rid>/<version>/runtimes/<rid>/native`. build.rs
+  then skips the download and the hash check and says so in a build warning.
+
+When the library is missing, the build stops with the restore command and the `AL_NETHOST_DIR`
+alternative. Cross builds (`AL_BRIDGE_PREBUILT`) run no restore: the host build of the bridge restores
+the package of the target into a NuGet folder in the workspace, and the cross container gets that
+folder through `NUGET_PACKAGES`.
+
 ## Microsoft comparison
 
 The bridge executes Microsoft's `CodeAnalysis` engine and compiler/analyzer diagnostic APIs. It does

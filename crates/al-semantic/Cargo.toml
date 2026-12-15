@@ -15,8 +15,9 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 al-types = { path = "../al-types", version = "0.1.0" }
 # In-process .NET hosting. Without this feature, bridge initialization returns
-# `SemanticError::NotInitialized`.
-netcorehost = { version = "0.17", optional = true }
+# `SemanticError::NotInitialized`. The `nethost` features are off: build.rs
+# links libnethost from a pinned package, and src/host.rs declares its one function.
+netcorehost = { version = "0.18", optional = true, default-features = false, features = ["net7_0"] }
 
 [features]
 default = []
