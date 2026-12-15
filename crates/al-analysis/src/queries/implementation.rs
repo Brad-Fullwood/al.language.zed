@@ -2,6 +2,7 @@
 //!
 //! Returns all codeunits that implement a given AL interface name.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
@@ -26,7 +27,7 @@ pub fn find_implementations(
     let node = al_syntax::find_node_at_position(&tree, &text, position.into())?;
     let interface_name = super::node_clean_name(node, text.as_bytes())?;
 
-    let interface_lower = interface_name.to_lowercase();
+    let interface_lower = interface_name.identifier_key();
     let mut locations: Vec<Location> = Vec::new();
 
     let codeunits = workspace
@@ -36,7 +37,7 @@ pub fn find_implementations(
         if entry
             .implements
             .iter()
-            .any(|iface| iface.to_lowercase() == interface_lower)
+            .any(|iface| iface.identifier_key() == interface_lower)
         {
             if let Some((file_uri, range)) =
                 super::get_or_create_virtual_file(workspace, entry, None)
@@ -167,7 +168,7 @@ fn find_implements_clause_match(
                 continue;
             };
             if let Ok(t) = token.utf8_text(source) {
-                if al_syntax::clean_identifier(t).to_lowercase() == interface_lower {
+                if al_syntax::clean_identifier(t).identifier_key() == interface_lower {
                     return true;
                 }
             }

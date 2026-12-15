@@ -223,7 +223,7 @@ impl ObjectProcedures {
         for node in procedure_declarations(object) {
             if let Some(name) = procedure_name(node, parse.0.as_bytes()) {
                 by_name
-                    .entry(name.to_ascii_lowercase())
+                    .entry(name.identifier_key())
                     .or_default()
                     .push(CachedProcedure {
                         range: node.byte_range(),
@@ -240,7 +240,7 @@ impl ObjectProcedures {
     /// The overloads of `procedure`, in source order.
     fn named(&self, procedure: &str) -> &[CachedProcedure] {
         self.by_name
-            .get(&procedure.to_ascii_lowercase())
+            .get(&procedure.identifier_key())
             .map_or(&[], Vec::as_slice)
     }
 }
@@ -253,7 +253,7 @@ fn procedures_of(
     object: tree_sitter::Node<'_>,
     ctx: &mut DispatchCtx,
 ) -> Arc<ObjectProcedures> {
-    let key = object_name.to_ascii_lowercase();
+    let key = object_name.identifier_key();
     if let Some(cached) = ctx.object_procedures.get(&key) {
         if Arc::ptr_eq(&cached.parse, parse) {
             return Arc::clone(cached);
@@ -429,7 +429,7 @@ pub(crate) fn calls_try_function(
     let mut named = procedure_declarations(root)
         .into_iter()
         .filter(|node| {
-            procedure_name(*node, source).is_some_and(|name| name.eq_ignore_ascii_case(procedure))
+            procedure_name(*node, source).is_some_and(|name| name.is_identifier(procedure))
         })
         .peekable();
     named.peek().is_some() && named.all(|node| super::events::is_try_function(node, source))
@@ -696,7 +696,7 @@ fn globals_for_call(
         let next = &mut ctx.next_codeunit_instance;
         Some(
             *ctx.single_instances
-                .entry(object_name.to_ascii_lowercase())
+                .entry(object_name.identifier_key())
                 .or_insert_with(|| {
                     *next += 1;
                     *next
@@ -790,7 +790,7 @@ pub fn object_declaration_named<'t>(
     let found = root.named_children(&mut cursor).find(|object| {
         object.kind() == "object_declaration"
             && declared_object_name(*object, source)
-                .is_some_and(|declared| declared.eq_ignore_ascii_case(name))
+                .is_some_and(|declared| declared.is_identifier(name))
     });
     found
 }

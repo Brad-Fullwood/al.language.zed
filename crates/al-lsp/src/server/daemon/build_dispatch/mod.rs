@@ -321,6 +321,7 @@ fn current_workspace_symbols(
             .map(Ok)
             .unwrap_or_else(|| {
                 std::fs::read_to_string(&path)
+                    .map(al_syntax::lone_cr_to_lf)
                     .map_err(|error| format!("read {} failed: {error}", path.display()))
             })?;
         let parsed = parse_for_file(workspace, Some(&path), &source);

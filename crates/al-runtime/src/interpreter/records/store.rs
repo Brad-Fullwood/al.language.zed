@@ -52,15 +52,12 @@ pub struct RecordStore {
 impl RecordStore {
     /// Resolve a field name through the parsed workspace schema.
     pub(super) fn resolve_field(&self, name: &str) -> Result<FieldNo, String> {
-        let key = name.unquote_identifier().to_ascii_lowercase();
+        let key = name.unquote_identifier().identifier_key();
         let qualified_field = || {
             // `Rec.CalcFields(Rec.Balance)`: a field argument may name its
             // record variable first.
             let dot = unquoted_dot(name)?;
-            let field = name[dot + 1..]
-                .trim()
-                .unquote_identifier()
-                .to_ascii_lowercase();
+            let field = name[dot + 1..].trim().unquote_identifier().identifier_key();
             self.field_by_name.get(&field).copied()
         };
         self.field_by_name
@@ -112,7 +109,7 @@ pub(super) fn records_disabled_error() -> Eval {
 
 /// Lowercased table-name store key.
 fn key_for(table_name: &str) -> String {
-    table_name.unquote_identifier().to_ascii_lowercase()
+    table_name.unquote_identifier().identifier_key()
 }
 
 /// Which backing store a record variable reads and writes.

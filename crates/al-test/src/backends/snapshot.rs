@@ -11,6 +11,7 @@
 //! server. The unit tests implement them with scripted fakes, so the capture
 //! logic runs without a server.
 
+use al_syntax::IdentifierText;
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
@@ -380,9 +381,7 @@ where
         .iter()
         .map(|method| method.name.clone())
         .collect::<Vec<_>>();
-    if returned_methods.len() != 1
-        || !returned_methods[0].eq_ignore_ascii_case(&request.method_name)
-    {
+    if returned_methods.len() != 1 || !returned_methods[0].is_identifier(&request.method_name) {
         return Err(SnapshotCaptureError::UnexpectedTestResult {
             expected: request.method_name.clone(),
             returned: returned_methods,

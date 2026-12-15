@@ -18,6 +18,7 @@
 //!    dynamic dispatch, or other apps are conservatively missed. False negatives
 //!    are possible; observed writes are never reported as removable rights.
 
+use al_syntax::IdentifierText;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -362,7 +363,7 @@ pub fn permission_set_audit(workspace: &Workspace) -> Result<PermissionAuditRepo
                 perm_sets.push((object.info.name.clone(), grants));
                 perm_set_paths.insert(source.path.clone());
             } else {
-                declared_names.insert(object.info.name.to_lowercase());
+                declared_names.insert(object.info.name.identifier_key());
             }
         }
     }
@@ -455,7 +456,7 @@ fn grant_covers_object(
     };
     grant.object_type.eq_ignore_ascii_case(expected_grant_type)
         && (grant.object == "*"
-            || grant.object.eq_ignore_ascii_case(object_name)
+            || grant.object.is_identifier(object_name)
             || grant.object.parse::<i32>() == Ok(object_id))
 }
 
@@ -479,7 +480,7 @@ fn compute_over_broad(
         for grant in grants {
             let key = (
                 grant.object_type.to_lowercase(),
-                grant.object.to_lowercase(),
+                grant.object.identifier_key(),
             );
             if !seen.insert(key) {
                 continue;
@@ -524,7 +525,7 @@ fn compute_over_broad(
             }
             let total_refs = count_object_refs(reference_counts, &grant.object);
 
-            let baseline = usize::from(declared_names.contains(&grant.object.to_lowercase()));
+            let baseline = usize::from(declared_names.contains(&grant.object.identifier_key()));
             if total_refs <= baseline {
                 out.push(OverBroadGrantEntry {
                     permission_set: set_name.clone(),
@@ -564,7 +565,7 @@ fn workspace_reference_counts(
 /// Total identifier references to `object` across the snapshot.
 fn count_object_refs(reference_counts: &HashMap<String, usize>, object: &str) -> usize {
     reference_counts
-        .get(&object.to_lowercase())
+        .get(&object.identifier_key())
         .copied()
         .unwrap_or(0)
 }
@@ -601,7 +602,7 @@ fn compute_over_granted_rights(
             {
                 continue;
             }
-            let object_lower = grant.object.to_lowercase();
+            let object_lower = grant.object.identifier_key();
             if !seen.insert(object_lower.clone()) {
                 continue;
             }
@@ -749,7 +750,7 @@ fn collect_observed_writes(scan_sources: &[&WorkspaceSource]) -> ObservedWrites 
                     let table = match variable {
                         None => own_table.clone(),
                         Some(variable) => {
-                            let key = variable.to_lowercase();
+                            let key = variable.identifier_key();
                             locals
                                 .get(&key)
                                 .or_else(|| globals.get(&key))
@@ -761,7 +762,7 @@ fn collect_observed_writes(scan_sources: &[&WorkspaceSource]) -> ObservedWrites 
                         Some(table) => {
                             writes
                                 .by_table
-                                .entry(table.to_lowercase())
+                                .entry(table.identifier_key())
                                 .or_default()
                                 .insert(right);
                         }
@@ -788,7 +789,7 @@ fn implicit_record_table(
 ) -> Option<String> {
     use al_symbols::ObjectKind;
     match object.kind {
-        ObjectKind::Table => Some(object.info.name.to_lowercase()),
+        ObjectKind::Table => Some(object.info.name.identifier_key()),
         ObjectKind::TableExtension => super::dead_code::extends_target(object_node, text),
         ObjectKind::Page => object_source_table(object_node, text),
         ObjectKind::PageExtension => {
@@ -808,7 +809,7 @@ fn page_source_tables(scan_sources: &[&WorkspaceSource]) -> HashMap<String, Stri
                 continue;
             }
             if let Some(table) = object_source_table(node, &source.text) {
-                tables.insert(object.info.name.to_lowercase(), table);
+                tables.insert(object.info.name.identifier_key(), table);
             }
         }
     }
@@ -835,7 +836,7 @@ fn object_source_table(object_node: tree_sitter::Node<'_>, text: &str) -> Option
         .utf8_text(bytes)
         .ok()?;
     let table = al_syntax::clean_identifier(value.trim());
-    (!table.is_empty()).then(|| table.to_lowercase())
+    (!table.is_empty()).then(|| table.identifier_key())
 }
 
 /// Read the `Permissions` property of a permission-set object.

@@ -3,6 +3,7 @@
 //! Uses `petgraph::DiGraph` with typed nodes and edges to represent
 //! the full relationship graph across all loaded packages and workspace files.
 
+use al_syntax::IdentifierText;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -377,8 +378,8 @@ impl InsightGraph {
                     Some((
                         idx,
                         *target_kind,
-                        target_object.to_lowercase(),
-                        target_event.to_lowercase(),
+                        target_object.identifier_key(),
+                        target_event.identifier_key(),
                     ))
                 } else {
                     None
@@ -569,7 +570,7 @@ impl InsightGraph {
     }
 
     fn add_object_and_members(&mut self, entry: &Arc<SymbolEntry>) {
-        let obj_key = NodeKey::Object(entry.kind, entry.name.to_lowercase());
+        let obj_key = NodeKey::Object(entry.kind, entry.name.identifier_key());
         let obj_idx = self.ensure_node(
             obj_key,
             InsightNode::Object {
@@ -607,8 +608,8 @@ impl InsightGraph {
 
                 let key = NodeKey::Event(
                     entry.kind,
-                    entry.name.to_lowercase(),
-                    method.name.to_lowercase(),
+                    entry.name.identifier_key(),
+                    method.name.identifier_key(),
                 );
                 let event_idx = self.ensure_node(
                     key,
@@ -626,8 +627,8 @@ impl InsightGraph {
 
                 let key = NodeKey::Subscriber(
                     entry.kind,
-                    entry.name.to_lowercase(),
-                    method.name.to_lowercase(),
+                    entry.name.identifier_key(),
+                    method.name.identifier_key(),
                 );
                 let sub_idx = self.ensure_node(
                     key,
@@ -644,8 +645,8 @@ impl InsightGraph {
             } else {
                 let key = NodeKey::Procedure(
                     entry.kind,
-                    entry.name.to_lowercase(),
-                    method.name.to_lowercase(),
+                    entry.name.identifier_key(),
+                    method.name.identifier_key(),
                 );
                 let proc_idx = self.ensure_node(
                     key,
@@ -669,8 +670,8 @@ impl InsightGraph {
     ) {
         if let Some(ref extends_name) = entry.extends {
             if let Some(base_kind) = entry.kind.base_kind() {
-                let ext_key = NodeKey::Object(entry.kind, entry.name.to_lowercase());
-                let base_key = NodeKey::Object(base_kind, extends_name.to_lowercase());
+                let ext_key = NodeKey::Object(entry.kind, entry.name.identifier_key());
+                let base_key = NodeKey::Object(base_kind, extends_name.identifier_key());
 
                 // Objects are per-package now, so resolve the extension
                 // node in its own package rather than taking the first node
@@ -695,12 +696,12 @@ impl InsightGraph {
 
                 let sub_key = NodeKey::Subscriber(
                     entry.kind,
-                    entry.name.to_lowercase(),
-                    method.name.to_lowercase(),
+                    entry.name.identifier_key(),
+                    method.name.identifier_key(),
                 );
 
-                let target_obj_lower = target_object.to_lowercase();
-                let target_event_lower = target_event.to_lowercase();
+                let target_obj_lower = target_object.identifier_key();
+                let target_event_lower = target_event.identifier_key();
 
                 // When the attribute encodes the publisher object type, use it directly.
                 // Otherwise fall back to searching all known object kinds.
@@ -740,9 +741,9 @@ impl InsightGraph {
                     // is a relation between the two objects as well.
                     if prop.name.eq_ignore_ascii_case("CalcFormula") {
                         if let Some(formula) = crate::analysis::parse_calc_formula(&prop.value) {
-                            let src_key = NodeKey::Object(entry.kind, entry.name.to_lowercase());
+                            let src_key = NodeKey::Object(entry.kind, entry.name.identifier_key());
                             let target_key =
-                                NodeKey::Object(ObjectKind::Table, formula.table.to_lowercase());
+                                NodeKey::Object(ObjectKind::Table, formula.table.identifier_key());
                             if let (Some(src_idx), Some(target_idx)) = (
                                 self.get_node_in_package(&src_key, &entry.package),
                                 self.get_node_in_package(&target_key, &entry.package),
@@ -768,10 +769,10 @@ impl InsightGraph {
                             continue;
                         }
 
-                        let src_key = NodeKey::Object(entry.kind, entry.name.to_lowercase());
+                        let src_key = NodeKey::Object(entry.kind, entry.name.identifier_key());
                         for related_table in related_tables {
                             let target_key =
-                                NodeKey::Object(ObjectKind::Table, related_table.to_lowercase());
+                                NodeKey::Object(ObjectKind::Table, related_table.identifier_key());
 
                             if let (Some(src_idx), Some(target_idx)) = (
                                 self.get_node_in_package(&src_key, &entry.package),

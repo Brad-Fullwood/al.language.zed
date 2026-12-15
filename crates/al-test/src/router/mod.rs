@@ -234,11 +234,8 @@ pub fn classify_codeunits(
         let kind = ObjectKind::Codeunit;
         for proc in &cu.tests {
             let (handler_support, handler_reasons) = local_handler_support(workspace, cu, proc);
-            let key = NodeKey::Procedure(
-                kind,
-                cu.name.to_ascii_lowercase(),
-                proc.name.to_ascii_lowercase(),
-            );
+            let key =
+                NodeKey::Procedure(kind, cu.name.identifier_key(), proc.name.identifier_key());
             let Some(root) = CallGraph::node_id_for(&insight, &key) else {
                 out.push(conservative_result(
                     cu,
@@ -261,8 +258,8 @@ pub fn classify_codeunits(
             for lifecycle in cu.test_initializers.iter().chain(&cu.test_cleanups) {
                 let lifecycle_key = NodeKey::Procedure(
                     kind,
-                    cu.name.to_ascii_lowercase(),
-                    lifecycle.name.to_ascii_lowercase(),
+                    cu.name.identifier_key(),
+                    lifecycle.name.identifier_key(),
                 );
                 let Some(lifecycle_root) = CallGraph::node_id_for(&insight, &lifecycle_key) else {
                     decision = RoutingDecision::LiveBc;
@@ -292,11 +289,8 @@ pub fn classify_codeunits(
                 }
             }
             for handler in &proc.handler_functions {
-                let handler_key = NodeKey::Procedure(
-                    kind,
-                    cu.name.to_ascii_lowercase(),
-                    handler.to_ascii_lowercase(),
-                );
+                let handler_key =
+                    NodeKey::Procedure(kind, cu.name.identifier_key(), handler.identifier_key());
                 let Some(handler_root) = CallGraph::node_id_for(&insight, &handler_key) else {
                     decision = RoutingDecision::LiveBc;
                     push_reason(
@@ -351,7 +345,7 @@ pub fn classify_codeunits(
                         line: cu
                             .tests
                             .iter()
-                            .find(|test| test.name.eq_ignore_ascii_case(&result.method_name))
+                            .find(|test| test.name.is_identifier(&result.method_name))
                             .map(|test| test.line),
                     },
                 );
@@ -396,7 +390,7 @@ pub(super) fn object_scope<'t>(
         .and_then(|infos| {
             infos
                 .iter()
-                .find(|info| info.name.eq_ignore_ascii_case(object))
+                .find(|info| info.name.is_identifier(object))
                 .map(|info| info.range)
         })
     else {
@@ -430,7 +424,7 @@ fn build_procedure_catalog(workspace: &Workspace) -> ProcedureCatalog {
         })
         .collect();
     for (path, object_name) in objects {
-        let object = object_name.to_ascii_lowercase();
+        let object = object_name.identifier_key();
         let Some((text, tree)) = workspace.file_index.get_cached_parse(&path) else {
             continue;
         };
@@ -450,7 +444,7 @@ fn build_procedure_catalog(workspace: &Workspace) -> ProcedureCatalog {
                 {
                     let clean = name.unquote_identifier().into_owned();
                     catalog.insert(
-                        (object.clone(), clean.to_ascii_lowercase()),
+                        (object.clone(), clean.identifier_key()),
                         ProcedureLocation {
                             file: path.clone(),
                             object: object_name.clone(),
@@ -484,7 +478,7 @@ fn classify_reachable(
     let mut queue = VecDeque::from([root]);
     let root_object = graph
         .node_info(root)
-        .map(|info| info.object.to_ascii_lowercase());
+        .map(|info| info.object.identifier_key());
     // Workspace tables with triggers or procedures that reachable code uses:
     // their code runs locally (Validate, Insert(true), Rec.Proc()), so every
     // declaration is classified and its callees followed.
@@ -493,7 +487,7 @@ fn classify_reachable(
     let mut walked_objects: HashSet<String> = HashSet::new();
     loop {
         while let Some(table) = tables.pop() {
-            if !classified_tables.insert(table.to_ascii_lowercase()) {
+            if !classified_tables.insert(table.identifier_key()) {
                 continue;
             }
             classify_table_code(
@@ -506,8 +500,8 @@ fn classify_reachable(
                 |name| {
                     let key = NodeKey::Procedure(
                         ObjectKind::Table,
-                        table.to_ascii_lowercase(),
-                        name.to_ascii_lowercase(),
+                        table.identifier_key(),
+                        name.identifier_key(),
                     );
                     if let Some(id) = CallGraph::node_id_for(insight, &key) {
                         if visited.insert(id) {
@@ -535,15 +529,12 @@ fn classify_reachable(
             );
             continue;
         };
-        let key = (
-            info.object.to_ascii_lowercase(),
-            info.name.to_ascii_lowercase(),
-        );
+        let key = (info.object.identifier_key(), info.name.identifier_key());
         if let Some(location) = catalog.get(&key) {
             if location.single_instance_state
                 && !root_object
                     .as_deref()
-                    .is_some_and(|root| root.eq_ignore_ascii_case(&location.object))
+                    .is_some_and(|root| root.is_identifier(&location.object))
             {
                 decision = RoutingDecision::LiveBc;
                 push_reason(
@@ -980,9 +971,7 @@ fn record_subtypes(body: &str) -> Vec<String> {
             {
                 let subtype = text["record".len()..].unquote_identifier().into_owned();
                 if !subtype.is_empty()
-                    && !out
-                        .iter()
-                        .any(|seen: &String| seen.eq_ignore_ascii_case(&subtype))
+                    && !out.iter().any(|seen: &String| seen.is_identifier(&subtype))
                 {
                     out.push(subtype);
                 }
@@ -991,7 +980,7 @@ fn record_subtypes(body: &str) -> Vec<String> {
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
-    out.sort_by_key(|name| name.to_ascii_lowercase());
+    out.sort_by_key(|name| name.identifier_key());
     out
 }
 

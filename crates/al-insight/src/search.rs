@@ -13,6 +13,7 @@
 //!   traversal through direct/trigger calls as well as event subscriptions.
 //!   Cycle detection prevents infinite loops.
 
+use al_syntax::IdentifierText;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -67,7 +68,7 @@ pub fn trace_event(
     event_name: &str,
     max_depth: usize,
 ) -> Vec<TraceStep> {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
     let mut steps = Vec::new();
     let mut truncated = false;
 
@@ -308,7 +309,7 @@ pub fn trace_event_chain(
     event_name: &str,
     max_depth: usize,
 ) -> EventChain {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
 
     // Find all event nodes matching the name. `insight.index` is a HashMap so
     // the natural iteration order is non-deterministic across rebuilds. Sort
@@ -622,9 +623,9 @@ fn entry_point_order(
             is_local,
         } => Some((
             *object_kind,
-            object_name.to_lowercase(),
+            object_name.identifier_key(),
             object_name.clone(),
-            name.to_lowercase(),
+            name.identifier_key(),
             name.clone(),
             *is_local,
         )),

@@ -279,11 +279,11 @@ fn score_overload(candidate: &OverloadCandidate, arg_types: &[Option<InferredTyp
         if let Some(param_type_str) = candidate.types.get(i) {
             if let Some(inferred) = arg_type {
                 let (param_base, param_subtype) = parse_type_string(param_type_str);
-                if param_base.eq_ignore_ascii_case(&inferred.base) {
+                if param_base.is_identifier(&inferred.base) {
                     score += 50;
                     if let (Some(p_sub), Some(a_sub)) = (param_subtype, inferred.subtype.as_deref())
                     {
-                        if p_sub.eq_ignore_ascii_case(a_sub) {
+                        if p_sub.is_identifier(a_sub) {
                             score += 25;
                         }
                     }
@@ -402,7 +402,7 @@ fn lookup_parameter_names(
     let candidates: Vec<OverloadCandidate> = symbols
         .iter()
         .flat_map(|e| e.methods.iter())
-        .filter(|m| m.name.eq_ignore_ascii_case(func_name))
+        .filter(|m| m.name.is_identifier(func_name))
         .map(|m| OverloadCandidate {
             names: m.parameters.iter().map(|p| p.name.clone()).collect(),
             types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
@@ -421,7 +421,7 @@ fn lookup_parameter_names(
     let candidates: Vec<OverloadCandidate> = builtins
         .iter()
         .flat_map(|bt| bt.methods.iter())
-        .filter(|m| m.name.eq_ignore_ascii_case(func_name))
+        .filter(|m| m.name.is_identifier(func_name))
         .map(|m| OverloadCandidate {
             names: m.parameters.iter().map(|p| p.name.clone()).collect(),
             types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
@@ -474,7 +474,7 @@ fn lookup_via_receiver(
         .iter()
         .filter_map(|tn| cache.get_type(tn))
         .flat_map(|bt| bt.methods.iter())
-        .filter(|m| m.name.eq_ignore_ascii_case(func_name))
+        .filter(|m| m.name.is_identifier(func_name))
         .map(|m| OverloadCandidate {
             names: m.parameters.iter().map(|p| p.name.clone()).collect(),
             types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
@@ -491,7 +491,7 @@ fn lookup_via_receiver(
             .get_by_name(subtype)
             .iter()
             .flat_map(|e| e.methods.iter())
-            .filter(|m| m.name.eq_ignore_ascii_case(func_name))
+            .filter(|m| m.name.is_identifier(func_name))
             .map(|m| OverloadCandidate {
                 names: m.parameters.iter().map(|p| p.name.clone()).collect(),
                 types: m.parameters.iter().map(|p| p.type_name.clone()).collect(),
@@ -536,9 +536,7 @@ fn overload_candidates_from_symbols(
     for sym in symbols {
         if let Some(children) = &sym.children {
             for child in children {
-                if child.name.eq_ignore_ascii_case(func_name)
-                    && super::is_procedure_symbol(child.kind)
-                {
+                if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
                     if let Some(detail) = &child.detail {
                         let params = parse_detail_params(detail);
                         if !params.is_empty() {

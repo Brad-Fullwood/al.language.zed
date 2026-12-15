@@ -88,7 +88,7 @@ impl SubscriberIndex {
                     };
                     let params = collect_params(procedure, source)
                         .into_iter()
-                        .map(|param| param.name.to_ascii_lowercase())
+                        .map(|param| param.name.identifier_key())
                         .collect();
                     let (publisher_kind, publisher, event, element) = binding;
                     pending.push((
@@ -110,7 +110,7 @@ impl SubscriberIndex {
             // A bare `50100` names its publisher by ID.
             let publisher = match publisher.parse::<i64>() {
                 Ok(id) => match objects_by_id.get(&(kind.clone(), id)) {
-                    Some(name) => name.to_ascii_lowercase(),
+                    Some(name) => name.identifier_key(),
                     None => continue,
                 },
                 Err(_) => publisher,
@@ -146,9 +146,9 @@ fn index(ctx: &mut DispatchCtx) -> Arc<SubscriberIndex> {
 fn event_key(publisher_kind: &str, publisher: &str, event: &str, element: &str) -> EventKey {
     (
         publisher_kind.to_ascii_lowercase(),
-        publisher.unquote_identifier().to_ascii_lowercase(),
-        event.to_ascii_lowercase(),
-        element.to_ascii_lowercase(),
+        publisher.unquote_identifier().identifier_key(),
+        event.identifier_key(),
+        element.identifier_key(),
     )
 }
 
@@ -188,7 +188,7 @@ pub(crate) fn raise(
     for subscriber in index.subscribers(&key) {
         let mut positions = Vec::with_capacity(subscriber.params.len());
         for param in &subscriber.params {
-            match names.iter().position(|name| name.eq_ignore_ascii_case(param)) {
+            match names.iter().position(|name| name.is_identifier(param)) {
                 Some(position) => positions.push(Some(position)),
                 None if param == "sender" && sender.is_some() => positions.push(None),
                 None => {
@@ -287,9 +287,9 @@ fn subscriber_binding(
     };
     Some((
         kind,
-        target.trim().unquote_identifier().to_ascii_lowercase(),
-        unquote_literal(event).to_ascii_lowercase(),
-        unquote_literal(element).to_ascii_lowercase(),
+        target.trim().unquote_identifier().identifier_key(),
+        unquote_literal(event).identifier_key(),
+        unquote_literal(element).identifier_key(),
     ))
 }
 

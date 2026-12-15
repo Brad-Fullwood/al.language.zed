@@ -88,7 +88,7 @@ fn object_calls_through_an_instance(
                 let names_it = node
                     .child_by_field_name("member")
                     .and_then(|member| al_syntax::node_text_clean(member, source))
-                    .is_some_and(|member| member.eq_ignore_ascii_case(proc_name));
+                    .is_some_and(|member| member.is_identifier(proc_name));
                 let through_this = node
                     .prev_sibling()
                     .and_then(|receiver| receiver.utf8_text(source).ok())
@@ -106,7 +106,8 @@ fn object_calls_through_an_instance(
 }
 
 /// Whether `haystack` contains `needle` as a whole identifier, comparing
-/// ASCII case-insensitively.
+/// ASCII case-insensitively. A needle with a letter outside ASCII is looked up
+/// with [`al_syntax::contains_identifier`].
 ///
 /// Called for every indexed file on every `textDocument/codeAction` request,
 /// which editors fire as the cursor moves. Lowercasing each file first — as
@@ -122,6 +123,12 @@ pub(in crate::queries) fn contains_identifier_ignore_ascii_case(
     haystack: &[u8],
     needle: &[u8],
 ) -> bool {
+    if !needle.is_ascii() {
+        return match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+            (Ok(haystack), Ok(needle)) => al_syntax::contains_identifier(haystack, needle),
+            _ => true,
+        };
+    }
     let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let Some(&first) = needle.first() else {
         return false;

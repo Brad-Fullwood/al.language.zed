@@ -43,7 +43,7 @@ pub(crate) fn indexed_variable<'tree>(
         .named_child(0)
         .filter(|n| matches!(n.kind(), "name" | "object_keyword" | "type_keyword"))?;
     let text = name.utf8_text(source).ok()?;
-    Some((text.unquote_identifier().to_ascii_lowercase(), suffix))
+    Some((text.unquote_identifier().identifier_key(), suffix))
 }
 
 /// The 1-based position an `index_suffix` names.
@@ -68,7 +68,7 @@ pub(crate) fn eval_index(
     }
     let value = if let Ok(literal) = text.parse::<i64>() {
         Value::Integer(literal)
-    } else if let Some(value) = stack.lookup(&text.unquote_identifier().to_ascii_lowercase()) {
+    } else if let Some(value) = stack.lookup(&text.unquote_identifier().identifier_key()) {
         value.clone()
     } else {
         eval_standalone_expression(text, stack, ctx)?

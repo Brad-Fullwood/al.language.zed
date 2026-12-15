@@ -12,6 +12,7 @@
 
 use al_protocol::jsonrpc::Response;
 use al_symbols::source_availability::is_workspace_package;
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
 /// Which part of the loaded symbol space an answer should cover.
@@ -102,7 +103,7 @@ pub(crate) fn workspace_object_names(workspace: &Workspace) -> std::collections:
             entry
                 .value()
                 .iter()
-                .map(|info| info.name.to_lowercase())
+                .map(|info| info.name.identifier_key())
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -147,7 +148,7 @@ fn row_is_workspace(
                     .get("objectName")
                     .or_else(|| value.get("object_name"))
                     .and_then(|v| v.as_str())
-                    .is_some_and(|name| workspace_names.contains(&name.to_lowercase()))
+                    .is_some_and(|name| workspace_names.contains(&name.identifier_key()))
             };
             is_workspace(row)
                 || row.get("publisher").is_some_and(is_workspace)

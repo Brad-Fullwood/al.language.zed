@@ -6,6 +6,7 @@ use super::{read_derived_cache, write_derived_cache};
 use crate::events;
 use crate::model::{ObjectKind, SymbolEntry};
 use crate::source_availability::{self, SourceAvailability, SourceAvailabilitySummary};
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 impl SymbolIndex {
@@ -44,7 +45,7 @@ impl SymbolIndex {
         kind: crate::model::ObjectKind,
         name: &str,
     ) -> Option<Arc<crate::model::ComposedObject>> {
-        let key = (kind, name.to_lowercase());
+        let key = (kind, name.identifier_key());
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
         }
@@ -73,7 +74,7 @@ impl SymbolIndex {
         };
         let key = (
             entry.kind,
-            format!("{}\u{1}{package_key}", entry.name.to_lowercase()),
+            format!("{}\u{1}{package_key}", entry.name.identifier_key()),
         );
         if let Some(cached) = self.composed_cache.get(&key) {
             return Some(Arc::clone(cached.value()));
@@ -132,7 +133,7 @@ impl SymbolIndex {
     /// Call when a workspace file defining or extending this object changes.
     pub fn invalidate_composed(&self, name: &str) {
         self.move_composed_epoch();
-        let lower = name.to_lowercase();
+        let lower = name.identifier_key();
         let per_package_prefix = format!("{lower}\u{1}");
         self.composed_cache
             .retain(|k, _| k.1 != lower && !k.1.starts_with(per_package_prefix.as_str()));
@@ -163,7 +164,7 @@ impl SymbolIndex {
         let affected: std::collections::HashSet<String> = entries
             .flat_map(|entry| {
                 [
-                    Some(entry.name.to_lowercase()),
+                    Some(entry.name.identifier_key()),
                     entry.extends.as_deref().map(str::to_lowercase),
                 ]
             })

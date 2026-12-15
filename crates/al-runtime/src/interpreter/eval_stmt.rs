@@ -1119,7 +1119,7 @@ fn simple_lvalue_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
     {
-        return (!quoted.is_empty() && !quoted.contains('"')).then(|| quoted.to_ascii_lowercase());
+        return (!quoted.is_empty() && !quoted.contains('"')).then(|| quoted.identifier_key());
     }
     let inner = text.unquote_identifier();
     if inner.is_empty() {
@@ -1127,13 +1127,13 @@ fn simple_lvalue_name(node: Node<'_>, source: &[u8]) -> Option<String> {
     }
     let mut chars = inner.chars();
     let first = chars.next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
+    if !(first.is_alphabetic() || first == '_') {
         return None;
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !chars.all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
-    Some(inner.to_ascii_lowercase())
+    Some(inner.identifier_key())
 }
 
 /// Evaluate an optional argument-list node into a `Vec<Value>`.

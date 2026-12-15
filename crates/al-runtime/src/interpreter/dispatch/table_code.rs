@@ -374,8 +374,7 @@ fn field_section<'t>(
     sections_with_keyword(fields, "field", source)
         .into_iter()
         .find(|section| {
-            parse_field_def(*section, source)
-                .is_ok_and(|(_, name, _, _)| name.eq_ignore_ascii_case(field))
+            parse_field_def(*section, source).is_ok_and(|(_, name, _, _)| name.is_identifier(field))
         })
 }
 
@@ -428,7 +427,7 @@ fn named_child_declarations<'t>(
                 && child
                     .child_by_field_name("name")
                     .and_then(|node| node.utf8_text(source).ok())
-                    .is_some_and(|text| text.unquote_identifier().eq_ignore_ascii_case(name))
+                    .is_some_and(|text| text.unquote_identifier().is_identifier(name))
         })
         .collect();
     found

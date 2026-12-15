@@ -1,5 +1,6 @@
 //! Hover information query.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Position, Range};
@@ -177,7 +178,7 @@ pub fn hover_native(
     }
 
     if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, position.into()) {
-        if proc_info.name.eq_ignore_ascii_case(clean_name) {
+        if proc_info.name.is_identifier(clean_name) {
             let mut content = format_procedure_hover(&proc_info);
             if let Some(doc) =
                 resolution::extract_doc_comment(&text, proc_info.range.start_point.row)
@@ -192,7 +193,7 @@ pub fn hover_native(
         }
 
         for param in &proc_info.parameters {
-            if param.name.eq_ignore_ascii_case(clean_name) {
+            if param.name.is_identifier(clean_name) {
                 let content = format!("```al\n{}\n```\n*(parameter)*", param);
                 return Ok(Some(HoverResult {
                     contents: content,
@@ -212,7 +213,7 @@ pub fn hover_native(
                         let pname = al_syntax::clean_identifier(name_text);
                         let pname = pname.as_str();
                         for param in &proc_info.parameters {
-                            if param.name.eq_ignore_ascii_case(pname) {
+                            if param.name.is_identifier(pname) {
                                 let content = format!("```al\n{}\n```\n*(parameter)*", param);
                                 return Ok(Some(HoverResult {
                                     contents: content,

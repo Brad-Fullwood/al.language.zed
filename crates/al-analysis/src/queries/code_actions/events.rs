@@ -55,7 +55,7 @@ pub(super) fn source_action_move_tooltip(
     // Resolve the table's file; without it there is nowhere to put the tooltip.
     let table_path = workspace
         .file_index
-        .find_by_object_name(&source_table.to_lowercase())?;
+        .find_by_object_name(&source_table.identifier_key())?;
     let table_uri = Url::from_file_path(&table_path).ok()?;
     // The client applies the returned `TextEdit` to its *buffer*. Deriving the
     // line from the indexed on-disk snapshot while the table is open with
@@ -272,10 +272,7 @@ fn find_table_field_declaration(table_text: &str, field_name: &str) -> Option<u3
         let Some(name_part) = parts.get(1) else {
             continue;
         };
-        if name_part
-            .unquote_identifier()
-            .eq_ignore_ascii_case(field_name)
-        {
+        if name_part.unquote_identifier().is_identifier(field_name) {
             return Some(index as u32);
         }
     }

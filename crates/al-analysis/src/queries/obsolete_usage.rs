@@ -208,9 +208,7 @@ fn obsolete_names(workspace: &Workspace, facts: &super::native_facts::Facts) -> 
             continue;
         }
         for method in &object.methods {
-            let summary = definitions
-                .entry(method.name.to_ascii_lowercase())
-                .or_default();
+            let summary = definitions.entry(method.name.identifier_key()).or_default();
             summary.total += 1;
             if let Some(attribute) = method
                 .attributes
@@ -261,7 +259,7 @@ pub(crate) fn declared_procedure_names(tree: &tree_sitter::Tree, text: &str) -> 
                     | al_syntax::types::SyntaxSymbolKind::Event
             )
         })
-        .map(|procedure| procedure.name.unquote_identifier().to_ascii_lowercase())
+        .map(|procedure| procedure.name.unquote_identifier().identifier_key())
         .collect()
 }
 
@@ -371,11 +369,11 @@ fn bound_call(
         .iter()
         .chain(
             workspace_methods
-                .get(&(object_kind, object_name.to_lowercase()))
+                .get(&(object_kind, object_name.identifier_key()))
                 .into_iter()
                 .flatten(),
         )
-        .filter(|method| method.name.eq_ignore_ascii_case(name))
+        .filter(|method| method.name.is_identifier(name))
         .cloned()
         .collect();
     if overloads.is_empty() {

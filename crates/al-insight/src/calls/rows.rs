@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::index::CallEdge;
+use al_syntax::IdentifierText;
 
 /// One callable member of an object, as its object's walk meets it.
 #[derive(Debug)]
@@ -144,7 +145,7 @@ pub fn object_call_rows(
                             edges: sink.0.capture_edges(|graph| {
                                 populate_call_edges_from_nodes(
                                     declarations
-                                        .get(&name.to_lowercase())
+                                        .get(&name.identifier_key())
                                         .map_or(&[], Vec::as_slice),
                                     source,
                                     kind,

@@ -1592,9 +1592,8 @@ impl LanguageServer for AlLsp {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let generation = self.workspace.generation_lock.write().await;
         let uri = params.text_document.uri.clone();
-        let text = params.text_document.text.clone();
         let client_version = params.text_document.version;
-        tracing::debug!(uri = %uri, len = text.len(), "did_open");
+        tracing::debug!(uri = %uri, len = params.text_document.text.len(), "did_open");
 
         if let Err(error) = self.workspace.documents.open_with_client_version(
             uri.clone(),
@@ -1619,8 +1618,10 @@ impl LanguageServer for AlLsp {
         }
         // The file's last Microsoft diagnostics stay until the pass this open
         // starts replaces them, so they do not blink out on open.
-        al_workspace::on_document_change(&self.workspace, &uri, &text);
         let snapshot = self.workspace.documents.get_text_and_client_version(&uri);
+        if let Some((text, _)) = &snapshot {
+            al_workspace::on_document_change(&self.workspace, &uri, text);
+        }
         drop(generation);
 
         // Diagnostics carry and revalidate the client version. A didChange can

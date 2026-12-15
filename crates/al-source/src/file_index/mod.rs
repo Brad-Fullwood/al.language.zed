@@ -4,6 +4,7 @@
 //! object declarations, and provides fast lookup by object name or file path.
 //! This is the single implementation used by both LSP (stdio) and daemon modes.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -88,7 +89,8 @@ pub enum ScanError {
     Utf16 { path: PathBuf },
 }
 
-/// The text of one AL source file on disk.
+/// The text of one AL source file on disk, with a lone carriage return read as
+/// a line feed ([`al_syntax::lone_cr_to_lf`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceText {
     pub text: String,
@@ -105,9 +107,10 @@ impl SourceText {
             [0xff, 0xfe, ..] => u16::from_le_bytes,
             [0xfe, 0xff, ..] => u16::from_be_bytes,
             _ => {
-                return String::from_utf8(bytes)
-                    .ok()
-                    .map(|text| Self { text, utf16: false });
+                return String::from_utf8(bytes).ok().map(|text| Self {
+                    text: al_syntax::lone_cr_to_lf(text),
+                    utf16: false,
+                });
             }
         };
         let pairs = bytes[2..].chunks_exact(2);
@@ -119,9 +122,10 @@ impl SourceText {
         if units.first() == Some(&0) {
             return None;
         }
-        String::from_utf16(&units)
-            .ok()
-            .map(|text| Self { text, utf16: true })
+        String::from_utf16(&units).ok().map(|text| Self {
+            text: al_syntax::lone_cr_to_lf(text),
+            utf16: true,
+        })
     }
 }
 
@@ -522,7 +526,7 @@ impl FileIndex {
 
     pub fn lookup_procedures(&self, name: &str) -> Option<Vec<CachedProcedureInfo>> {
         self.procedures
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .map(|v| v.value().clone())
     }
 
@@ -876,7 +880,7 @@ impl FileIndex {
                         (
                             info.kind.to_ascii_lowercase(),
                             info.id,
-                            info.name.to_lowercase(),
+                            info.name.identifier_key(),
                         )
                     })
                     .collect()
@@ -924,7 +928,7 @@ impl FileIndex {
                 if info.name.is_empty() {
                     continue;
                 }
-                let obj_name = info.name.to_lowercase();
+                let obj_name = info.name.identifier_key();
                 let entry = ObjectEntry {
                     kind: info.kind.clone(),
                     path: path.clone(),
@@ -967,7 +971,7 @@ impl FileIndex {
                             | al_syntax::types::SyntaxSymbolKind::Event
                     );
                     if is_proc {
-                        let proc_key = child.name.to_lowercase();
+                        let proc_key = child.name.identifier_key();
                         let info = CachedProcedureInfo {
                             file: path.clone(),
                             selection_range: child.selection_range,
@@ -1038,7 +1042,7 @@ impl FileIndex {
     /// [`object_path_of_kind`]: Self::object_path_of_kind
     pub fn object_path(&self, name: &str) -> Option<PathBuf> {
         self.objects
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .and_then(|owners| owners.first().map(|e| e.path.clone()))
     }
 
@@ -1046,7 +1050,7 @@ impl FileIndex {
     /// e.g. resolving `Enum Foo` passes `["enum", "enumextension"]` so a
     /// same-named table can never win.
     pub fn object_path_of_kind(&self, name: &str, kinds: &[&str]) -> Option<PathBuf> {
-        self.objects.get(&name.to_lowercase()).and_then(|owners| {
+        self.objects.get(&name.identifier_key()).and_then(|owners| {
             owners
                 .iter()
                 .find(|e| kinds.iter().any(|k| e.kind.eq_ignore_ascii_case(k)))
@@ -1075,7 +1079,7 @@ impl FileIndex {
         kind: Option<&str>,
     ) -> Option<CachedObjectInfo> {
         self.object_infos_in(path).into_iter().find(|info| {
-            info.name.eq_ignore_ascii_case(name)
+            info.name.is_identifier(name)
                 && kind.is_none_or(|expected| info.kind.eq_ignore_ascii_case(expected))
         })
     }
@@ -1164,7 +1168,7 @@ impl FileIndex {
         kind_matches: impl Fn(&str) -> bool,
     ) -> Option<PathBuf> {
         let from_app = from.and_then(|from| self.app_root_for(from));
-        let owners = self.objects.get(&name.to_lowercase())?;
+        let owners = self.objects.get(&name.identifier_key())?;
         owners
             .iter()
             .filter(|e| kind_matches(&e.kind))
@@ -1175,7 +1179,7 @@ impl FileIndex {
     /// Every file that declares an object named `name` (all kinds).
     pub fn object_paths(&self, name: &str) -> Vec<PathBuf> {
         self.objects
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .map(|owners| owners.iter().map(|e| e.path.clone()).collect())
             .unwrap_or_default()
     }

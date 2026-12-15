@@ -2,6 +2,7 @@
 //! the calls it makes.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn classify_procedure_ast(
@@ -502,7 +503,7 @@ fn record_method_route(
     method: &str,
 ) -> (RoutingDecision, String) {
     let table_procedure = table.is_some_and(|table| {
-        catalog.contains_key(&(table.to_ascii_lowercase(), method.to_ascii_lowercase()))
+        catalog.contains_key(&(table.identifier_key(), method.identifier_key()))
             && workspace
                 .file_index
                 .object_path_of_kind(table, &["table"])
@@ -786,7 +787,7 @@ pub(super) fn classify_call(
         }
         let is_builtin = al_runtime::interpreter::dispatch::supports_global_builtin(&receiver);
         let is_same_object_procedure =
-            catalog.contains_key(&(object.to_ascii_lowercase(), receiver.to_ascii_lowercase()));
+            catalog.contains_key(&(object.identifier_key(), receiver.identifier_key()));
         if !is_builtin && !is_same_object_procedure {
             promote(
                 decision,
@@ -1200,7 +1201,7 @@ pub(super) fn find_callable_node<'a>(
             if node
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(source).ok())
-                .is_some_and(|n| n.unquote_identifier().eq_ignore_ascii_case(name))
+                .is_some_and(|n| n.unquote_identifier().is_identifier(name))
             {
                 return Some(node);
             }

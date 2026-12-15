@@ -5,6 +5,7 @@
 //! event, trigger, interface, and dependency graph. A file-local token scan
 //! cannot see the transaction stack that gives either operation its meaning.
 
+use al_syntax::IdentifierText;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -544,8 +545,8 @@ fn callable_key(
     procedure_name: &str,
     attributes: &[(String, String)],
 ) -> NodeKey {
-    let object = object_name.to_lowercase();
-    let procedure = procedure_name.to_lowercase();
+    let object = object_name.identifier_key();
+    let procedure = procedure_name.identifier_key();
     if attributes
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case(al_insight::attr_names::EVENT_SUBSCRIBER))
@@ -590,8 +591,8 @@ fn subscriber_event_is_resolved(insight: &InsightGraph, object: &str, event: &st
         insight
             .get_node(&NodeKey::Event(
                 *kind,
-                object.to_lowercase(),
-                event.to_lowercase(),
+                object.identifier_key(),
+                event.identifier_key(),
             ))
             .is_some()
     })

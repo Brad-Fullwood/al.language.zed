@@ -426,6 +426,7 @@ fn find_member_line_in_file(
     member_name: &str,
 ) -> Result<Option<u32>, String> {
     let content = std::fs::read_to_string(path)
+        .map(al_syntax::lone_cr_to_lf)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let lower = member_name.to_lowercase();
     let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';

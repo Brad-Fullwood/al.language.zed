@@ -19,6 +19,7 @@
 //! alone can meet the renamed declaration. The code compiles in both cases
 //! when the types agree, so the rename is refused and names the use.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{is_member_access, BindKey, RenameError};
@@ -68,7 +69,7 @@ impl Names<'_> {
 }
 
 fn same_name(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    a.is_identifier(b)
 }
 
 impl<'a> File<'a> {
@@ -169,7 +170,7 @@ impl<'a> File<'a> {
         callable: bool,
         names: Names<'_>,
     ) -> Result<(), RenameError> {
-        if names.same() || !contains_name(self.text, names.new) {
+        if names.same() || !al_syntax::contains_identifier(self.text, names.new) {
             return Ok(());
         }
         for node in self.other_uses(self.tree.root_node(), callable, names.new) {
@@ -653,7 +654,7 @@ pub(super) fn check_declarations(
 }
 
 /// The open document, or else the indexed file.
-fn parsed(workspace: &Workspace, uri: &Url) -> Option<(std::sync::Arc<String>, Tree)> {
+pub(super) fn parsed(workspace: &Workspace, uri: &Url) -> Option<(std::sync::Arc<String>, Tree)> {
     al_source::parsing::get_or_parse(&workspace.documents, uri).or_else(|| {
         workspace
             .file_index
@@ -743,15 +744,6 @@ fn with_records<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
         .filter(|n| n.kind() == "with_statement")
         .filter_map(|with| with.child_by_field_name("value"))
         .filter(move |value| value.end_byte() < node.end_byte())
-}
-
-/// Whether `text` holds `name` in any letter case, to skip most files.
-fn contains_name(text: &str, name: &str) -> bool {
-    text.len() >= name.len()
-        && text
-            .as_bytes()
-            .windows(name.len())
-            .any(|window| window.eq_ignore_ascii_case(name.as_bytes()))
 }
 
 fn is_table(object: Node) -> bool {

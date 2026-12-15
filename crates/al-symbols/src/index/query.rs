@@ -3,6 +3,7 @@
 use super::{fold_name, SymbolIndex};
 use super::{read_derived_cache, write_derived_cache};
 use crate::model::{ObjectKind, SymbolEntry};
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 /// The entries a [`SymbolIndex::search_with_status`] call found, and whether
@@ -172,7 +173,7 @@ impl SymbolIndex {
     }
 
     pub fn get_by_name(&self, name: &str) -> Vec<Arc<SymbolEntry>> {
-        let key = name.to_lowercase();
+        let key = name.identifier_key();
         self.by_name
             .get(&key)
             .map(|v| v.value().clone())
@@ -182,7 +183,7 @@ impl SymbolIndex {
     /// Exact name match returning the first entry (case-insensitive).
     /// Avoids cloning the entire Vec when only one match is needed.
     pub fn find_by_name(&self, name: &str) -> Option<Arc<SymbolEntry>> {
-        let key = name.to_lowercase();
+        let key = name.identifier_key();
         self.by_name
             .get(&key)
             .and_then(|v| v.first().map(Arc::clone))
@@ -207,7 +208,7 @@ impl SymbolIndex {
         for name in interfaces {
             for entry in self.get_by_name(name.trim_matches('"')) {
                 if entry.kind == ObjectKind::Interface {
-                    methods.extend(entry.methods.iter().map(|m| m.name.to_ascii_lowercase()));
+                    methods.extend(entry.methods.iter().map(|m| m.name.identifier_key()));
                 }
             }
         }
@@ -222,7 +223,7 @@ impl SymbolIndex {
     }
 
     pub fn get_extensions_of(&self, base_name: &str) -> Vec<Arc<SymbolEntry>> {
-        let target = base_name.to_lowercase();
+        let target = base_name.identifier_key();
         self.by_extends
             .get(&target)
             .map(|v| v.value().clone())

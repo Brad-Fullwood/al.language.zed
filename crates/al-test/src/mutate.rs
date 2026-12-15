@@ -15,6 +15,7 @@
 //! mutated. Structural IDs/properties and declarations outside executable
 //! procedure/trigger bodies are never mutation targets.
 
+use al_syntax::IdentifierText;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -1315,7 +1316,7 @@ async fn run_interp_tests_against_mutant(
         .into_iter()
         .map(|result| {
             (
-                (result.codeunit_id, result.method_name.to_ascii_lowercase()),
+                (result.codeunit_id, result.method_name.identifier_key()),
                 result.decision,
             )
         })
@@ -1333,7 +1334,7 @@ async fn run_interp_tests_against_mutant(
             codeunit_name: test.codeunit_name,
             method_name: Some(test.method_name.clone()),
         };
-        match decisions.get(&(test.codeunit_id, test.method_name.to_ascii_lowercase())) {
+        match decisions.get(&(test.codeunit_id, test.method_name.identifier_key())) {
             Some(RoutingDecision::Interp) => pure_tests.push(id),
             Some(RoutingDecision::InterpRecord) => record_tests.push(id),
             Some(RoutingDecision::LiveBc) | None => live_bc_count += 1,

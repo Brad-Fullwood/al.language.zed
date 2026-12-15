@@ -1,6 +1,7 @@
 //! Go-to-definition query.
 
 use al_symbols::SymbolEntry;
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
@@ -95,7 +96,9 @@ pub fn definition(
     // (`Customer`) is a plain unquoted identifier, so the quoted/spaced checks
     // below miss it; detect the type-subtype position explicitly and carry the
     // leading type keyword so the object resolves kind-correctly.
-    let type_subtype_kw = type_reference_subtype_keyword(node, source);
+    // `Codeunit::Foo` and `Database::Foo` carry it before the `::`.
+    let type_subtype_kw = type_reference_subtype_keyword(node, source)
+        .or_else(|| object_scope_keyword(&text, node.start_byte()));
     let looks_like_object_name = node.kind() == "quoted_identifier"
         || clean_name.contains(' ')
         || is_object_modifier_target(node)
@@ -299,11 +302,27 @@ fn range_contains(range: Range, position: Position) -> bool {
     after_start && before_end
 }
 
+/// The object type before `::` of an object name that starts at `byte`:
+/// `Codeunit` in `Codeunit::Foo`, `Record` in `Database::Foo`.
+fn object_scope_keyword(text: &str, byte: usize) -> Option<String> {
+    if !text.get(..byte)?.trim_end().ends_with("::") {
+        return None;
+    }
+    let scope = super::binding::qualifier_before(text, byte);
+    if scope.eq_ignore_ascii_case("database") {
+        return Some("Record".to_string());
+    }
+    is_object_type(&scope).then_some(scope)
+}
+
 /// If `node` is the subtype identifier of a `type_reference` (e.g. `Customer`
 /// in `Record Customer`), return the leading AL type keyword (`Record`). Used
 /// to resolve a variable's declared-type reference to its object definition,
 /// kind-correctly.
-fn type_reference_subtype_keyword(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+pub(super) fn type_reference_subtype_keyword(
+    node: tree_sitter::Node,
+    source: &[u8],
+) -> Option<String> {
     // The subtype token nests a few levels below the `type_reference`
     // (`identifier` → `name` → `name_or_keyword` → … → `type_reference`), so
     // walk up to the enclosing type_reference rather than checking only the
@@ -349,7 +368,7 @@ pub(super) fn find_same_file_procedure_decl(
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(name_text) = name_node.utf8_text(source) {
-                        if al_syntax::clean_identifier(name_text).eq_ignore_ascii_case(target) {
+                        if al_syntax::clean_identifier(name_text).is_identifier(target) {
                             return Some(name_node.range());
                         }
                     }

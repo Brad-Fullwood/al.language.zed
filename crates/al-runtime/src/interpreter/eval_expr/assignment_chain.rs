@@ -123,7 +123,7 @@ pub(super) fn eval_expression_node(
                 lhs_node
                     .utf8_text(source)
                     .ok()
-                    .map(|s| s.unquote_identifier().to_ascii_lowercase())
+                    .map(|s| s.unquote_identifier().identifier_key())
             })
             .unwrap_or_default();
 
@@ -486,7 +486,7 @@ fn extract_identifier_name(node: Node<'_>, source: &[u8]) -> Option<String> {
                 return child
                     .utf8_text(source)
                     .ok()
-                    .map(|s| s.unquote_identifier().to_ascii_lowercase());
+                    .map(|s| s.unquote_identifier().identifier_key());
             }
             "unary_expression" | "postfix_expression" | "primary_expression" => {
                 if let Some(name) = extract_identifier_name(child, source) {

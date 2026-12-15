@@ -4,6 +4,7 @@
 //! base objects. This module merges a base object with all applicable
 //! extensions to produce a `ComposedObject`.
 
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 use super::index::{fold_name, SymbolIndex};
@@ -118,7 +119,7 @@ fn compose(base: Arc<SymbolEntry>, extensions: Vec<Arc<SymbolEntry>>) -> Compose
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
         all_fields.retain(|field| {
-            let name = field.name.to_lowercase();
+            let name = field.name.identifier_key();
             if seen_ids.contains(&field.id) || seen_names.contains(&name) {
                 false
             } else {
@@ -142,7 +143,7 @@ fn compose(base: Arc<SymbolEntry>, extensions: Vec<Arc<SymbolEntry>>) -> Compose
         let mut seen_ordinals = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
         all_enum_values.retain(|value| {
-            let name = value.name.to_lowercase();
+            let name = value.name.identifier_key();
             if seen_ordinals.contains(&value.ordinal) || seen_names.contains(&name) {
                 false
             } else {

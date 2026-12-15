@@ -269,7 +269,7 @@ fn resolve_source_locations(
             else {
                 continue;
             };
-            let object_name = source.object_at_byte(start_byte).info.name.to_lowercase();
+            let object_name = source.object_at_byte(start_byte).info.name.identifier_key();
             collect_proc_location(
                 node,
                 bytes,
@@ -283,8 +283,8 @@ fn resolve_source_locations(
     }
 
     for hint in hints.iter_mut() {
-        let proc_lc = hint.procedure.to_lowercase();
-        let obj_lc = hint.object.to_lowercase();
+        let proc_lc = hint.procedure.identifier_key();
+        let obj_lc = hint.object.identifier_key();
 
         // `callFrame.url` is the file URI of the source (CpuProfileGenerator.cs:
         // 316-352), so the file plus the procedure name picks the right object
@@ -347,7 +347,7 @@ fn collect_proc_location(
         as u32
         + 1;
     let loc = (file_path.to_string(), line);
-    let name_key = name.to_lowercase();
+    let name_key = name.identifier_key();
     if !object_name.is_empty() {
         qualified.insert((object_name.to_string(), name_key.clone()), loc.clone());
     }
@@ -395,7 +395,9 @@ pub fn profiler_code_lenses(
     for hint in active_hints {
         if let Some(ref hint_file) = hint.file {
             if hint_file == &file_path {
-                by_proc.entry(hint.procedure.to_lowercase()).or_insert(hint);
+                by_proc
+                    .entry(hint.procedure.identifier_key())
+                    .or_insert(hint);
             }
         }
     }
@@ -424,7 +426,7 @@ fn collect_profiler_lenses(
             if let Some(name_node) = node.child_by_field_name("name") {
                 if let Ok(name_text) = name_node.utf8_text(source) {
                     let name_clean = name_text.unquote_identifier();
-                    let name_lc = name_clean.to_lowercase();
+                    let name_lc = name_clean.identifier_key();
                     if let Some(hint) = by_proc.get(&name_lc) {
                         let start_row = name_node.start_position().row as u32;
                         let row_text = lines.line(name_node.start_position().row);

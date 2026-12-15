@@ -1,5 +1,6 @@
 //! LSP method dispatchers — hover, definition, references, completions, etc.
 
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
@@ -188,6 +189,28 @@ pub(super) fn dispatch_signature_help(
     }
 }
 
+/// The digest of the text of each file in `edit`, by URI. The client writes
+/// the files, and the digest tells it that a file has changed since.
+fn source_digests(
+    workspace: &Workspace,
+    edit: &al_analysis::queries::WorkspaceEdit,
+) -> serde_json::Value {
+    edit.changes
+        .iter()
+        .filter_map(|(uri, _)| {
+            let text = workspace.documents.get_text(uri).or_else(|| {
+                let (text, _) = workspace
+                    .file_index
+                    .get_cached_parse(&uri.to_file_path().ok()?)?;
+                Some(text.to_string())
+            })?;
+            let digest = al_protocol::source_digest(&text);
+            Some((uri.to_string(), serde_json::Value::String(digest)))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 pub(super) async fn dispatch_rename(
     workspace: &Arc<Workspace>,
     id: u64,
@@ -204,6 +227,9 @@ pub(super) async fn dispatch_rename(
         Ok(document) => document,
         Err(response) => return response,
     };
+    // Another request does not refresh the files from disk between the edit and
+    // the digests of their text.
+    let _generation = workspace.generation_lock.read().await;
     let ws = Arc::clone(workspace);
     // `_supplied` is still bound here, so the supplied document stays in the
     // store until the blocking pass returns.
@@ -212,22 +238,21 @@ pub(super) async fn dispatch_rename(
     offload(id, "rename", move || {
         let result = al_analysis::queries::rename::rename(&ws, &uri, position, &new_name);
         match result {
-            Ok(Some(we)) => serialized_response(id, &we, "textDocument/rename"),
+            Ok(Some(edit)) => {
+                let digests = source_digests(&ws, &edit);
+                let mut response = serialized_response(id, &edit, "textDocument/rename");
+                if let Some(result) = response.result.as_mut() {
+                    result["sourceDigests"] = digests;
+                }
+                response
+            }
             Ok(None) => Response::null(id),
-            Err(
-                error @ (al_analysis::queries::rename::RenameError::Collision { .. }
-                | al_analysis::queries::rename::RenameError::ChangedMeaning { .. }
-                | al_analysis::queries::rename::RenameError::InterfaceMethod { .. }
-                | al_analysis::queries::rename::RenameError::Utf16File { .. }
-                | al_analysis::queries::rename::RenameError::UnreadableImplementation {
-                    ..
-                }),
-            ) => rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
-            Err(error) => rpc_error(
+            Err(error @ al_analysis::queries::rename::RenameError::State(_)) => rpc_error(
                 id,
                 error_codes::INTERNAL_ERROR,
                 &format!("rename query failed: {error}"),
             ),
+            Err(refusal) => rpc_error(id, error_codes::INVALID_PARAMS, &refusal.to_string()),
         }
     })
     .await
@@ -575,7 +600,7 @@ fn resolve_unique_kind_by_name(
         .map(|e| e.kind)
         .collect();
     for info in workspace_file_objects(workspace) {
-        if !info.name.eq_ignore_ascii_case(name) {
+        if !info.name.is_identifier(name) {
             continue;
         }
         match workspace_object_identity(&info) {
@@ -700,13 +725,11 @@ pub(super) fn dispatch_object(
             None => return invalid_params(id),
         },
     };
-    let name_lower = name.to_lowercase();
+    let name_lower = name.identifier_key();
     let kind_lower = kind.to_string().to_lowercase();
     let mut workspace_objects = Vec::new();
     for info in workspace_file_objects(workspace) {
-        if info.name.eq_ignore_ascii_case(&name_lower)
-            && info.kind.eq_ignore_ascii_case(&kind_lower)
-        {
+        if info.name.is_identifier(&name_lower) && info.kind.eq_ignore_ascii_case(&kind_lower) {
             match workspace_object_to_json(&info) {
                 Ok(object) => workspace_objects.push(object),
                 Err(error) => {
@@ -809,7 +832,7 @@ fn member_signatures(object: &mut serde_json::Value) {
             .get("properties")?
             .as_array()?
             .iter()
-            .find(|p| text(p, "name").eq_ignore_ascii_case(name))
+            .find(|p| text(p, "name").is_identifier(name))
             .map(|p| text(p, "value"))
     }
     let Some(object) = object.as_object_mut() else {
@@ -1225,7 +1248,7 @@ pub(super) fn dispatch_subscribers(
 fn package_of_object(workspace: &Workspace, object_name: &str) -> String {
     if workspace_file_objects(workspace)
         .iter()
-        .any(|info| info.name.eq_ignore_ascii_case(object_name))
+        .any(|info| info.name.is_identifier(object_name))
     {
         return WORKSPACE_PACKAGE.to_string();
     }

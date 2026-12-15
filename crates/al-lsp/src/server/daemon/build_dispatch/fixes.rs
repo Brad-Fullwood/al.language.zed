@@ -133,7 +133,7 @@ pub(in crate::server::daemon) async fn dispatch_format(
 
     let content = match params.get("content") {
         Some(value) => match value.as_str() {
-            Some(text) => text.to_string(),
+            Some(text) => al_syntax::lone_cr_to_lf(text.to_string()),
             None => {
                 return rpc_error(
                     id,

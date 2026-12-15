@@ -650,13 +650,13 @@ fn unexecuted_handlers(
     let Some(test) = cu
         .tests
         .iter()
-        .find(|test| test.name.eq_ignore_ascii_case(proc_name))
+        .find(|test| test.name.is_identifier(proc_name))
     else {
         return Vec::new();
     };
     test.handler_functions
         .iter()
-        .filter(|name| !called.contains(&name.to_ascii_lowercase()))
+        .filter(|name| !called.contains(&name.identifier_key()))
         .cloned()
         .collect()
 }
@@ -672,7 +672,7 @@ fn configured_handlers(
     let Some(test) = cu
         .tests
         .iter()
-        .find(|test| test.name.eq_ignore_ascii_case(proc_name))
+        .find(|test| test.name.is_identifier(proc_name))
     else {
         return Err(undeclared_method(proc_name, codeunit_name));
     };
@@ -737,7 +737,7 @@ fn procedure_has_attribute(node: Node<'_>, source: &[u8], wanted: &str) -> bool 
                 .next()
                 .unwrap_or("")
                 .trim();
-            name.eq_ignore_ascii_case(wanted)
+            name.is_identifier(wanted)
         })
     };
     let mut cursor = node.walk();
@@ -807,7 +807,7 @@ fn find_procedure_node<'a>(root: Node<'a>, source: &[u8], proc_name: &str) -> Op
                     .utf8_text(source)
                     .unwrap_or("")
                     .unquote_identifier();
-                if name.eq_ignore_ascii_case(proc_name) {
+                if name.is_identifier(proc_name) {
                     return Some(current);
                 }
             }
@@ -815,7 +815,7 @@ fn find_procedure_node<'a>(root: Node<'a>, source: &[u8], proc_name: &str) -> Op
             for child in current.named_children(&mut cursor) {
                 if matches!(child.kind(), "identifier" | "quoted_identifier") {
                     let name = child.utf8_text(source).unwrap_or("").unquote_identifier();
-                    if name.eq_ignore_ascii_case(proc_name) {
+                    if name.is_identifier(proc_name) {
                         return Some(current);
                     }
                 }

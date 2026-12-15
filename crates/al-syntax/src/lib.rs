@@ -4,6 +4,7 @@ pub mod complexity;
 pub mod context;
 pub mod folding;
 pub mod formatting;
+mod identifier;
 pub mod language_data;
 mod lexical;
 pub mod lint;
@@ -26,6 +27,7 @@ pub use folding::extract_folding_ranges;
 pub use formatting::{
     format_al, format_range, BlankLinesBetweenProcedures, BraceStyle, FormatOptions, KeywordCasing,
 };
+pub use identifier::{contains_identifier, identifier_key, same_identifier};
 pub use lint::{lint, lint_rules, LintDiagnostic, LintRuleInfo, LintSeverity};
 pub use navigation::{
     collect_call_site_names, collect_call_site_names_in, collect_call_sites,
@@ -33,8 +35,9 @@ pub use navigation::{
     collect_primary_expression_names_under, count_call_references, count_identifier_occurrences,
     find_event_subscriber_attributes, find_event_subscriber_references, find_node_at_position,
     find_object_declaration, find_object_declarations, find_procedure_at, find_variable_references,
-    find_variable_references_under, procedure_info, procedure_keyword_row,
-    EventSubscriberAttribute, ObjectInfo, ParameterInfo, ProcedureInfo, SubscriberArgument,
+    find_variable_references_under, handler_list_entries, procedure_info, procedure_keyword_row,
+    EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo, ProcedureInfo,
+    SubscriberArgument,
 };
 pub use parser::{
     grammar_fingerprint, missing_semicolon_insert_byte, missing_semicolon_insert_byte_at, AlParser,
@@ -98,6 +101,26 @@ pub fn byte_col_to_utf16_col(line: &str, byte_col: usize) -> u32 {
     utf16
 }
 
+/// `text` with a line feed for each carriage return that has none behind it.
+///
+/// `alc` ends a line and a comment at a lone carriage return. The parser counts
+/// rows on line feeds only, so every text is converted before it is parsed.
+/// Both characters take one byte and one UTF-16 unit, so a position in the
+/// result is the same position in `text`.
+#[must_use]
+pub fn lone_cr_to_lf(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            bytes[index] = b'\n';
+        }
+    }
+    String::from_utf8(bytes).expect("one ASCII character replaced another")
+}
+
 /// Convert a UTF-16 code unit column (as supplied by LSP) to a byte offset within `line`.
 /// If `utf16_col` is past the end of the string, the byte length of `line` is returned
 /// (clamp-to-end semantics).
@@ -149,7 +172,7 @@ pub fn clean_identifier(text: &str) -> String {
     clean_identifier_text(text).unwrap_or_default()
 }
 
-/// Identifier cleanup for text that did not come straight from a syntax node.
+/// Identifier cleanup and comparison.
 pub trait IdentifierText {
     /// Trim whitespace, drop one leading and one trailing `"`, and unescape
     /// `""` to `"`.
@@ -161,6 +184,12 @@ pub trait IdentifierText {
     /// the user types (`"Sales Hea`) still loses its opening quote. Borrows
     /// when there is nothing to unescape.
     fn unquote_identifier(&self) -> std::borrow::Cow<'_, str>;
+
+    /// [`same_identifier`] as a method.
+    fn is_identifier(&self, other: &str) -> bool;
+
+    /// [`identifier_key`] as a method.
+    fn identifier_key(&self) -> String;
 }
 
 impl IdentifierText for str {
@@ -173,6 +202,14 @@ impl IdentifierText for str {
         } else {
             std::borrow::Cow::Borrowed(text)
         }
+    }
+
+    fn is_identifier(&self, other: &str) -> bool {
+        same_identifier(self, other)
+    }
+
+    fn identifier_key(&self) -> String {
+        identifier_key(self)
     }
 }
 
@@ -377,6 +414,18 @@ mod range_conversion_tests {
             byte_col_to_utf16_col(start_line, range.start_point.column),
             byte_col_to_utf16_col(end_line, range.end_point.column),
         )
+    }
+
+    #[test]
+    fn only_a_carriage_return_without_a_line_feed_is_converted() {
+        for (text, converted) in [
+            ("a\rb\r\nc\n\r", "a\nb\r\nc\n\n"),
+            ("\r\r\n\r", "\n\r\n\n"),
+            ("\u{e9}\r\u{1f600}", "\u{e9}\n\u{1f600}"),
+            ("", ""),
+        ] {
+            assert_eq!(super::lone_cr_to_lf(text.to_string()), converted);
+        }
     }
 
     #[test]

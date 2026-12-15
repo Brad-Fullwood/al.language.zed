@@ -968,6 +968,179 @@ fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
     assert!(test_run.0, "the test still passes: {}", test_run.1);
 }
 
+/// Writes `source` as the only file of a project, runs each command there and
+/// returns whether it succeeded with its output, and the text of the file at
+/// the end.
+fn run_on_one_file(source: &str, commands: &[&[&str]]) -> (Vec<(bool, String)>, String) {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("Test.al");
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::write(&file, source).unwrap();
+    let results = commands
+        .iter()
+        .map(|args| {
+            let output = run_al_in(project.path(), args);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status.success(), text)
+        })
+        .collect();
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    (results, std::fs::read_to_string(&file).unwrap())
+}
+
+/// A name of 121 characters was written into the file, which then no longer
+/// compiled, and `a×b` was written without the quotes it needs.
+#[test]
+fn a_rename_writes_names_that_compile_and_refuses_the_others() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    procedure First()
+    var
+        Total: Integer;
+    begin
+        Total := 1;
+    end;
+}
+"#;
+    let long = "x".repeat(121);
+    let object = "x".repeat(31);
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["rename", "Test.al", "5", "9", &long],
+            &["rename", "Test.al", "1", "17", &object],
+            &["rename", "Test.al", "5", "9", ""],
+            &["rename", "Test.al", "5", "9", "a×b"],
+        ],
+    );
+    for (result, says) in results.iter().zip([
+        "it is 121 characters long, and the compiler allows 120",
+        "it is 31 characters long, and the compiler allows 30 for the name of a codeunit",
+        "a name cannot be empty",
+    ]) {
+        assert!(!result.0 && result.1.contains(says), "{}", result.1);
+    }
+    assert!(results[3].0, "{}", results[3].1);
+    assert_eq!(text, SOURCE.replace("Total", "\"a×b\""));
+}
+
+/// The writer compares the file with the text the daemon read, so a byte order
+/// mark and the line ends have to survive that path. With carriage returns
+/// alone the rename answered `null`.
+#[test]
+fn a_rename_keeps_the_byte_order_mark_and_the_line_ends() {
+    const SOURCE: &str = "codeunit 50104 Demo\n{\n    // First\n    procedure First()\n    begin\n        First();\n    end;\n}\n";
+    for (mark, line_end) in [("", "\r"), ("\u{feff}", "\r\n"), ("\u{feff}", "\r")] {
+        let object_column = if mark.is_empty() { "17" } else { "18" };
+        let source = format!("{mark}{}", SOURCE.replace('\n', line_end));
+        let (results, text) = run_on_one_file(
+            &source,
+            &[
+                &["rename", "Test.al", "6", "10", "Second"],
+                &["rename", "Test.al", "1", object_column, "Sample"],
+                &["format", "--check", "Test.al"],
+            ],
+        );
+        for (done, output) in &results {
+            assert!(done, "{line_end:?}: {output}");
+        }
+        assert_eq!(
+            text,
+            source
+                .replace("First()", "Second()")
+                .replace("Demo", "Sample")
+        );
+    }
+}
+
+/// The rename used to leave the old name in the `[HandlerFunctions]` string,
+/// and the test was then skipped.
+#[test]
+fn a_renamed_handler_still_serves_its_test() {
+    const SOURCE: &str = r#"codeunit 50104 HandlerDemo
+{
+    Subtype = Test;
+
+    [Test]
+    [HandlerFunctions('MyMessage')]
+    procedure TriggerDemo()
+    begin
+        Message('Test');
+    end;
+
+    [MessageHandler]
+    procedure MyMessage(Msg: Text[1024])
+    begin
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "rename", "Test.al", "13", "17", "HandleTest"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].0, "{}", results[0].1);
+    assert_eq!(text, SOURCE.replace("MyMessage", "HandleTest"));
+    assert!(results[1].0, "{}", results[1].1);
+    assert!(results[1].1.contains("\"passed\":1"), "{}", results[1].1);
+}
+
+/// A call that spells an accented name in the other letter case was missed by
+/// rename and dead code, and its test was skipped as one for live Business
+/// Central.
+#[test]
+fn an_accented_call_in_the_other_letter_case_is_the_same_procedure() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    Subtype = Test;
+
+    [Test]
+    procedure First()
+    var
+        "Größe": Integer;
+    begin
+        "über"("GRÖßE");
+        if "größe" <> 7 then
+            Error('%1', "Größe");
+    end;
+
+    local procedure "Über"(var "Ärger": Integer)
+    begin
+        "ärger" := 7;
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "test-run", "50104"],
+            &["--compact", "dead-code"],
+            &["--compact", "rename", "Test.al", "15", "21", "Grow"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].1.contains("\"passed\":1"), "{}", results[0].1);
+    assert!(!results[1].1.contains("Über"), "{}", results[1].1);
+    assert!(results[2].0, "{}", results[2].1);
+    assert_eq!(
+        text,
+        SOURCE
+            .replace("\"über\"", "\"Grow\"")
+            .replace("\"Über\"", "\"Grow\"")
+    );
+    assert!(results[3].1.contains("\"passed\":1"), "{}", results[3].1);
+}
+
 /// The daemon builds natively when the official compiler is off. An edit of
 /// `preprocessorSymbols` takes effect on the next build of the same daemon.
 #[test]

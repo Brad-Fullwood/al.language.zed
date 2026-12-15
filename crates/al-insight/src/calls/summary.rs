@@ -9,6 +9,7 @@
 //! path uses, so both paths give the same graph.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 /// What the graph and transaction lint read from one parsed source file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,7 +67,7 @@ impl SourceFileSummary {
                 let mut calls = Vec::new();
                 let mut declarations = procedures_by_name(node, bytes);
                 for decl in &procedures {
-                    let key = decl.name.as_str().to_lowercase();
+                    let key = decl.name.as_str().identifier_key();
                     let Some(nodes) = declarations.remove(&key) else {
                         continue;
                     };
@@ -227,7 +228,7 @@ pub fn register_dependency_summary_nodes(
         let object_kind = declared_object_kind(path, &object.kind)?;
         let object_id = declared_object_id(path, object.id, object_kind)?;
         let object_index = insight.ensure_node(
-            NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
+            NodeKey::Object(object_kind, object.name.as_str().identifier_key()),
             InsightNode::Object {
                 kind: object_kind,
                 id: object_id,
@@ -314,7 +315,7 @@ fn resolve_summary_objects<'a>(
             call_graph.set_resolution_state(proc_id, EdgeResolutionState::Resolving);
             for calls in object
                 .calls
-                .get(&decl.name.to_lowercase())
+                .get(&decl.name.identifier_key())
                 .into_iter()
                 .flatten()
             {
@@ -459,7 +460,7 @@ fn pass_read_nodes(
         }
         if let Some(object_node) = CallGraph::node_id_for(
             insight,
-            &NodeKey::Object(object_kind, object.name.as_str().to_lowercase()),
+            &NodeKey::Object(object_kind, object.name.as_str().identifier_key()),
         ) {
             nodes.push(object_node);
         }

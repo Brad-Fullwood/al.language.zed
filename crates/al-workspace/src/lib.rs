@@ -2,6 +2,7 @@
 //!
 //! Per-project documents, symbols, configuration, and semantic state.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1748,7 +1749,7 @@ fn file_object_identities(
             (
                 info.kind.to_ascii_lowercase(),
                 info.id,
-                info.name.to_ascii_lowercase(),
+                info.name.identifier_key(),
             )
         })
         .collect()
