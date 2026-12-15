@@ -482,8 +482,8 @@ pub struct Workspace {
     pub config: RwLock<AlConfig>,
     /// Builtins loaded once at init, read-only afterward.
     pub builtins: std::sync::RwLock<Arc<Vec<BuiltinType>>>,
-    /// Compiler error codes -- code -> description mapping for diagnostic enrichment.
-    pub error_codes: DashMap<String, String>,
+    /// The compiler's error codes by code, for the `errorCodes` method.
+    pub error_codes: DashMap<String, al_semantic::ErrorCodeInfo>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
     pub bridge_restart_count: std::sync::atomic::AtomicU32,
     /// Builds the bridge value in tests instead of loading the runtime.

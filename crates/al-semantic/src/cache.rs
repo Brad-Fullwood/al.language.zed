@@ -18,7 +18,9 @@ use super::{BuiltinType, ErrorCodeInfo};
 /// OS NAME_MAX (typically 255). A pathological caller passing a multi-KB
 /// "version" string could otherwise build a filename the OS rejects.
 const MAX_SANITIZED_VERSION_LEN: usize = 64;
-const CACHE_SCHEMA_VERSION: u32 = 1;
+/// Version 2: error codes have the message format of each code, where
+/// version 1 had an empty text for all of them.
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -177,8 +179,18 @@ pub fn write_builtins(version: &str, types: &[BuiltinType]) {
     write_cache(version, "builtins", types, types.len());
 }
 
+/// The cached error codes of `version`. None with `AL_ERROR_CODES_LIVE` set,
+/// so the catalog is read from the compiler again.
 pub fn read_error_codes(version: &str) -> Option<Vec<ErrorCodeInfo>> {
-    read_cache(version, "error_codes")
+    if std::env::var_os("AL_ERROR_CODES_LIVE").is_some() {
+        return None;
+    }
+    let codes: Vec<ErrorCodeInfo> = read_cache(version, "error_codes")?;
+    if let Err(error) = super::bridge::validate_error_codes(&codes) {
+        warn!(%error, "Invalid error-code cache, will regenerate");
+        return None;
+    }
+    Some(codes)
 }
 
 pub fn write_error_codes(version: &str, codes: &[ErrorCodeInfo]) {
@@ -213,6 +225,45 @@ mod tests {
         assert_eq!(loaded[0].methods[0].name, "StrLen");
 
         let path = cache_dir().join(format!("builtins-{version}.json"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Version 1 stored an empty text for every code.
+    #[test]
+    fn an_error_code_cache_of_schema_1_is_read_again() {
+        let version = "test.error.codes.schema.1";
+        let path = cache_dir().join(format!("error_codes-{version}.json"));
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        let old = serde_json::json!({
+            "schemaVersion": 1,
+            "toolchainVersion": version,
+            "kind": "error_codes",
+            "data": [{"code": "AL0122", "message": "", "severity": "error"}],
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(read_error_codes(version).is_none());
+        assert!(!path.exists(), "the old file is removed");
+
+        let blank = [ErrorCodeInfo {
+            code: "AL0122".to_string(),
+            message: " ".to_string(),
+            severity: "error".to_string(),
+        }];
+        write_error_codes(version, &blank);
+        assert!(
+            read_error_codes(version).is_none(),
+            "a blank text is refused"
+        );
+
+        let codes = [ErrorCodeInfo {
+            code: "AL0122".to_string(),
+            message: "Cannot implicitly convert type '{0}' to '{1}'.".to_string(),
+            severity: "error".to_string(),
+        }];
+        write_error_codes(version, &codes);
+        let read = read_error_codes(version).expect("the new file is read");
+        assert_eq!(read[0].message, codes[0].message);
+        assert_eq!(read[0].severity, "error");
         let _ = std::fs::remove_file(path);
     }
 

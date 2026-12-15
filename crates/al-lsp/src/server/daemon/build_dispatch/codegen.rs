@@ -258,13 +258,21 @@ pub(in crate::server::daemon) async fn dispatch_error_codes(
 ) -> Response {
     // Load the semantic catalog before reading the shared error-code index.
     crate::semantic::ensure_error_codes_loaded(workspace).await;
-    let value: Vec<serde_json::Value> = workspace
+    // Sorted by code, so a page of `limit` and `offset` is the same in every
+    // process.
+    let mut codes: Vec<al_semantic::ErrorCodeInfo> = workspace
         .error_codes
         .iter()
-        .map(|entry| {
+        .map(|entry| entry.value().clone())
+        .collect();
+    codes.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    let value: Vec<serde_json::Value> = codes
+        .into_iter()
+        .map(|code| {
             serde_json::json!({
-                "code": entry.key().clone(),
-                "description": entry.value().clone(),
+                "code": code.code,
+                "description": code.message,
+                "severity": code.severity,
             })
         })
         .collect();

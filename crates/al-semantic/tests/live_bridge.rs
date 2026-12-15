@@ -162,6 +162,23 @@ async fn live_bridge_satisfies_its_public_contracts() {
         error_codes.len() > 100,
         "error-code catalog is implausibly small"
     );
+    let conversion = error_codes
+        .iter()
+        .find(|code| code.code == "AL0122")
+        .expect("AL0122 is in the catalog");
+    assert!(
+        conversion
+            .message
+            .starts_with("Cannot implicitly convert type"),
+        "{conversion:?}"
+    );
+    assert_eq!(conversion.severity, "error");
+    assert!(
+        error_codes
+            .iter()
+            .all(|code| !code.message.trim().is_empty()),
+        "every code has a description"
+    );
 }
 
 const PROBE_APP_JSON: &str = r#"{

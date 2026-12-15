@@ -416,7 +416,7 @@ fn validate_builtins(types: &[BuiltinType]) -> Result<(), SemanticError> {
     Ok(())
 }
 
-fn validate_error_codes(codes: &[ErrorCodeInfo]) -> Result<(), SemanticError> {
+pub(crate) fn validate_error_codes(codes: &[ErrorCodeInfo]) -> Result<(), SemanticError> {
     if codes.is_empty() {
         return Err(SemanticError::SerializationError(
             "Bridge returned an empty error-code catalog".to_string(),
@@ -425,7 +425,8 @@ fn validate_error_codes(codes: &[ErrorCodeInfo]) -> Result<(), SemanticError> {
     let mut names = std::collections::HashSet::with_capacity(codes.len());
     for code in codes {
         let id = code.code.trim();
-        if id.is_empty() || !names.insert(id.to_ascii_uppercase()) {
+        if id.is_empty() || code.message.trim().is_empty() || !names.insert(id.to_ascii_uppercase())
+        {
             return Err(SemanticError::SerializationError(format!(
                 "Bridge returned an invalid or duplicate error code: {:?}",
                 code.code
@@ -1128,17 +1129,11 @@ impl SemanticBridge {
         self.call("stats", serde_json::Value::Null).await
     }
 
-    /// Set `AL_ERROR_CODES_LIVE=1` for fresh extraction (bypasses disk cache).
+    /// The catalog of the compiler's codes, from the disk cache when it has
+    /// one for this version.
     pub async fn error_codes(&self) -> Result<Vec<ErrorCodeInfo>, SemanticError> {
-        let live = std::env::var("AL_ERROR_CODES_LIVE").is_ok();
-
-        if !live {
-            if let Some(cached) = super::cache::read_error_codes(&self.version) {
-                if validate_error_codes(&cached).is_ok() {
-                    return Ok(cached);
-                }
-                tracing::warn!("Ignoring invalid semantic error-code cache");
-            }
+        if let Some(cached) = super::cache::read_error_codes(&self.version) {
+            return Ok(cached);
         }
 
         let result = self.call("errorCodes", serde_json::Value::Null).await?;

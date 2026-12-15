@@ -1174,20 +1174,17 @@ async fn run_semantic_analysis(
     let semantic_start = std::time::Instant::now();
     let outcome = bridge.analyze(req).await;
     // Release the bridge read guard before anything below takes the bridge
-    // lock again. `ensure_error_codes_loaded` goes back through
-    // `get_or_init_bridge`, and tokio's RwLock is fair: a second read from this
-    // task queues behind a restart or shutdown writer, which in turn waits for
-    // this task's first read to end.
+    // lock again. tokio's RwLock is fair: a second read from this task queues
+    // behind a restart or shutdown writer, which in turn waits for this
+    // task's first read to end.
     drop(guard);
     match outcome {
         Ok(results) => {
             let semantic_elapsed = semantic_start.elapsed();
             tracing::debug!(uri = %uri, count = results.len(), elapsed_us = semantic_elapsed.as_micros() as u64, "semantic analysis complete");
-            server.ensure_error_codes_loaded().await;
-
             results
                 .iter()
-                .map(|entry| semantic_entry_to_lsp(server, entry))
+                .map(semantic_to_diagnostic)
                 .collect::<Vec<_>>()
                 .into()
         }
@@ -1250,21 +1247,6 @@ async fn run_semantic_analysis(
             ))])
         }
     }
-}
-
-/// A bridge diagnostic as an LSP diagnostic, its message extended with the
-/// error code's description from the compiler's catalog.
-fn semantic_entry_to_lsp(
-    server: &AlServer,
-    entry: &crate::semantic::DiagnosticEntry,
-) -> Diagnostic {
-    let mut diag = semantic_to_diagnostic(entry);
-    if let Some(desc) = server.error_code_description(&entry.code) {
-        if !diag.message.contains(&desc) {
-            diag.message = format!("{} — {}", diag.message, desc);
-        }
-    }
-    diag
 }
 
 /// Work-done progress for the whole-project compiler pass, shown in the
@@ -1459,7 +1441,6 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             ),
         )
         .await;
-    server.ensure_error_codes_loaded().await;
     tracing::info!(
         findings = entries.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1473,7 +1454,7 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             by_file
                 .entry(uri)
                 .or_default()
-                .push(semantic_entry_to_lsp(server, entry));
+                .push(semantic_to_diagnostic(entry));
         }
     }
     // Every project file gets an entry, an empty one when it is clean, so a

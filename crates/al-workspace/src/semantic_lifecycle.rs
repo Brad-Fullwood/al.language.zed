@@ -90,9 +90,7 @@ pub async fn ensure_error_codes_loaded(workspace: &Workspace) {
                     }
                     tracing::info!(count = codes.len(), "Loaded error codes via bridge");
                     for ec in codes {
-                        workspace
-                            .error_codes
-                            .insert(ec.code.clone(), ec.message.clone());
+                        workspace.error_codes.insert(ec.code.clone(), ec);
                     }
                 }
                 Err(error) => tracing::warn!(%error, "Failed to load error codes via bridge"),
@@ -1058,7 +1056,14 @@ mod tests {
         async fn another_toolchain_replaces_the_bridge_and_its_catalogs() {
             let ws = workspace_with(true).await;
             let old = generation(&ws).await;
-            ws.error_codes.insert("AL0001".into(), "old text".into());
+            ws.error_codes.insert(
+                "AL0001".into(),
+                al_semantic::ErrorCodeInfo {
+                    code: "AL0001".into(),
+                    message: "old text".into(),
+                    severity: "error".into(),
+                },
+            );
             ws.bridge_restart_count
                 .store(MAX_RESTARTS, Ordering::Relaxed);
 

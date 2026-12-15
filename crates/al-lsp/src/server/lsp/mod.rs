@@ -517,50 +517,6 @@ impl AlServer {
         Ok(())
     }
 
-    pub(crate) async fn ensure_error_codes_loaded(&self) {
-        if !self.workspace.error_codes.is_empty() {
-            return;
-        }
-
-        // As in `ensure_builtins_loaded`, the bridge read guard ends with the
-        // match arm, before the warning waits on the client.
-        let fetched = match self.get_or_init_bridge().await {
-            Some(guard) => match guard.as_ref() {
-                Some(bridge) => Some(bridge.error_codes().await),
-                None => None,
-            },
-            None => None,
-        };
-        match fetched {
-            Some(Ok(codes)) => {
-                tracing::info!(count = codes.len(), "Loaded error codes via bridge");
-                for ec in codes {
-                    self.workspace
-                        .error_codes
-                        .insert(ec.code.clone(), ec.message.clone());
-                }
-            }
-            Some(Err(error)) => {
-                tracing::warn!(%error, "Failed to load error codes via bridge");
-                self.client
-                    .show_message(
-                        MessageType::WARNING,
-                        format!("Failed to load AL error codes: {error}"),
-                    )
-                    .await;
-            }
-            None => {}
-        }
-    }
-
-    /// Look up an error code description for diagnostic enrichment.
-    pub(crate) fn error_code_description(&self, code: &str) -> Option<String> {
-        self.workspace
-            .error_codes
-            .get(code)
-            .map(|v| v.value().clone())
-    }
-
     /// Wait for a usable workspace generation, then release the read guard and
     /// return the document snapshot the request will be served from.
     ///

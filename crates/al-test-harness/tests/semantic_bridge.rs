@@ -34,7 +34,19 @@ fn code_analysis_dll() -> Option<PathBuf> {
 }
 
 fn al(args: &[&str]) -> (bool, String) {
-    let out = Command::new(al_explorer_binary())
+    al_with(args, false)
+}
+
+/// Run al-explorer. With `live` set, a daemon it starts reads the error codes
+/// from the compiler instead of the disk cache.
+fn al_with(args: &[&str], live: bool) -> (bool, String) {
+    let mut command = Command::new(al_explorer_binary());
+    if live {
+        command.env("AL_ERROR_CODES_LIVE", "1");
+    } else {
+        command.env_remove("AL_ERROR_CODES_LIVE");
+    }
+    let out = command
         .args(args)
         .current_dir(test_project_dir())
         .output()
@@ -59,16 +71,10 @@ fn error_codes_and_builtins_reflect_live_toolchain() {
     // first so the assertions below describe the current build.
     stop_project_daemon(&test_project_dir());
 
-    let empty_hint = "got an empty catalog with a toolchain present — is `al-lsp` built with \
+    let empty_hint = "got an empty catalog with a toolchain present. Is `al-lsp` built with \
          `--features semantic`?";
 
-    let (ok, out) = al(&["error-codes"]);
-    assert!(ok, "`al-explorer error-codes` failed:\n{out}");
-    let code_lines = out.lines().filter(|l| l.starts_with("AL")).count();
-    assert!(
-        code_lines > 100,
-        "expected many AL error codes; {empty_hint}\n{out}"
-    );
+    check_error_codes();
 
     let (ok, out) = al(&["builtins"]);
     assert!(ok, "`al-explorer builtins` failed:\n{out}");
@@ -76,4 +82,96 @@ fn error_codes_and_builtins_reflect_live_toolchain() {
         !out.contains("No builtin types loaded"),
         "expected built-in types; {empty_hint}\n{out}"
     );
+}
+
+/// The `errorCodes` rows of a fresh daemon, whole and in pages of 250.
+fn error_code_rows(live: bool) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    stop_project_daemon(&test_project_dir());
+    let rows = |args: &[&str]| -> Vec<serde_json::Value> {
+        let (ok, out) = al_with(args, live);
+        assert!(ok, "`al-explorer {args:?}` failed:\n{out}");
+        let json = out.lines().next().expect("one line of JSON");
+        let page: serde_json::Value =
+            serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {out}"));
+        // A paged answer wraps the rows in `items`.
+        page.get("items")
+            .unwrap_or(&page)
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("no items: {out}"))
+    };
+    let whole = rows(&["--compact", "error-codes"]);
+    let mut pages = Vec::new();
+    for offset in (0..whole.len()).step_by(250) {
+        let offset = offset.to_string();
+        pages.extend(rows(&[
+            "--compact",
+            "--limit",
+            "250",
+            "--offset",
+            &offset,
+            "error-codes",
+        ]));
+    }
+    (whole, pages)
+}
+
+fn row<'a>(rows: &'a [serde_json::Value], code: &str) -> &'a serde_json::Value {
+    rows.iter()
+        .find(|row| row["code"] == code)
+        .unwrap_or_else(|| panic!("{code} is missing"))
+}
+
+/// Every code has a description and its severity, the list is sorted by code,
+/// and the pages of a daemon that read the compiler and of one that read the
+/// disk cache are the same.
+fn check_error_codes() {
+    let (live, live_pages) = error_code_rows(true);
+    assert!(live.len() > 100, "{}", live.len());
+    let codes: Vec<&str> = live.iter().map(|r| r["code"].as_str().unwrap()).collect();
+    let mut sorted = codes.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(codes, sorted, "sorted by code, each code once");
+    assert!(codes
+        .iter()
+        .all(|code| !code.starts_with("AL-") && *code != "AL0000"));
+    let blank: Vec<&str> = live
+        .iter()
+        .filter(|r| {
+            r["description"]
+                .as_str()
+                .is_none_or(|d| d.trim().is_empty())
+        })
+        .map(|r| r["code"].as_str().unwrap())
+        .collect();
+    assert!(blank.is_empty(), "codes without a description: {blank:?}");
+    assert_eq!(live_pages, live, "the pages together are the whole list");
+
+    let check = |rows: &[serde_json::Value]| {
+        let error = row(rows, "AL0122");
+        assert!(
+            error["description"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot implicitly convert"),
+            "{error}"
+        );
+        assert_eq!(error["severity"], "error");
+        let warning = row(rows, "AL0432");
+        assert!(
+            warning["description"]
+                .as_str()
+                .unwrap()
+                .contains("is marked for removal"),
+            "{warning}"
+        );
+        assert_eq!(warning["severity"], "warning");
+    };
+    check(&live);
+
+    let (cached, cached_pages) = error_code_rows(false);
+    check(&cached);
+    assert_eq!(cached, live);
+    assert_eq!(cached_pages, live_pages);
 }

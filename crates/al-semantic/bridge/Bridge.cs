@@ -961,9 +961,15 @@ internal class CodeAnalysisBridge
         return ExtractCompletions(comp, sm, root, lookupOffset);
     }
 
+    /// <summary>
+    /// One entry for each code of the compiler's ErrorCode enum, sorted by code.
+    /// The description is the localized message format of the code, else its
+    /// title. The descriptors of this compiler have no titles, and a few codes
+    /// have no format: their description names the code and says so. The
+    /// values 0 and below (None, Unknown, Void) are placeholders, not codes.
+    /// </summary>
     public object? HandleErrorCodes()
     {
-        var results = new List<object>();
         if (_errorCodeEnum?.IsEnum != true)
             throw new MissingMemberException("CodeAnalysis does not expose the ErrorCode catalog.");
 
@@ -972,41 +978,34 @@ internal class CodeAnalysisBridge
             null, new[] { _errorCodeEnum }, null);
         var descProp = _navDiagnosticInfoType?.GetProperty("Descriptor",
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-
         if (ctor == null || descProp == null)
-        {
-            if (_errorCodeEnum.IsEnum)
-                foreach (var n in Enum.GetNames(_errorCodeEnum))
-                    if (n != "None" && n != "Unknown")
-                    {
-                        var v = Convert.ToInt32(Enum.Parse(_errorCodeEnum, n));
-                        results.Add(new { code = $"AL{v:D4}", message = n, severity = "error", category = "", description = "" });
-                    }
-            return results;
-        }
+            throw new MissingMemberException("CodeAnalysis does not expose the descriptor of an ErrorCode.");
 
+        var results = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (var ec in Enum.GetValues(_errorCodeEnum))
         {
-            try
+            if (Convert.ToInt64(ec) <= 0) continue;
+            var desc = descProp.GetValue(ctor.Invoke(new[] { ec }))
+                ?? throw new InvalidOperationException($"CodeAnalysis has no descriptor for {ec}.");
+            var dt = desc.GetType();
+            var id = Prop<string>(desc, dt, "Id");
+            if (string.IsNullOrWhiteSpace(id))
+                throw new InvalidOperationException($"The descriptor of {ec} has no ID.");
+            var message = Text(Prop(desc, dt, "MessageFormat"));
+            if (message.Length == 0) message = Text(Prop(desc, dt, "Title"));
+            if (message.Length == 0) message = $"{ec}. The compiler gives no description of this code.";
+            results.Add(id, new
             {
-                var info = ctor.Invoke(new[] { ec });
-                var desc = descProp.GetValue(info);
-                if (desc == null) continue;
-                var dt = desc.GetType();
-                var id = Prop<string>(desc, dt, "Id") ?? "";
-                if (string.IsNullOrEmpty(id)) continue;
-                results.Add(new
-                {
-                    code = id,
-                    message = Prop(desc, dt, "Title")?.ToString() ?? ec.ToString() ?? id,
-                    severity = NormSev(Prop(desc, dt, "DefaultSeverity")?.ToString() ?? "Warning"),
-                    category = Prop<string>(desc, dt, "Category") ?? "",
-                    description = Prop(desc, dt, "Description")?.ToString() ?? "",
-                });
-            }
-            catch { /* skip */ }
+                code = id,
+                message,
+                severity = NormSev(Prop(desc, dt, "DefaultSeverity")?.ToString() ?? "Warning"),
+                category = Prop<string>(desc, dt, "Category") ?? "",
+                description = Text(Prop(desc, dt, "Description")),
+            });
         }
-        return results;
+        return results.Values.ToList();
+
+        static string Text(object? value) => value?.ToString()?.Trim() ?? "";
     }
 
     private object? ParseSource(string source, string filePath, object? parseOptions = null)

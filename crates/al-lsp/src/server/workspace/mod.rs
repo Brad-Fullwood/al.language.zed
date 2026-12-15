@@ -611,9 +611,7 @@ async fn load_caches_from_disk(
         if let Some(cached) = crate::semantic::cache::read_error_codes(version) {
             info!(count = cached.len(), "Loaded error codes from disk cache");
             for ec in cached {
-                workspace
-                    .error_codes
-                    .insert(ec.code.clone(), ec.message.clone());
+                workspace.error_codes.insert(ec.code.clone(), ec);
             }
         }
     }

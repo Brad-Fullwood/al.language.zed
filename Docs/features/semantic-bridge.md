@@ -18,7 +18,7 @@ process and communicate via C-ABI function pointers.
 | `typeAt(file, pos, [unsavedText], packageCache)` | hover fallback (semantic type at cursor) | `queries/hover.rs` |
 | `completions(file, pos, [unsavedText], packageCache)` | member-access completion fallback | `queries/completions.rs` |
 | `builtins()` | built-in types/methods catalog | LSP startup → `SemanticCache` |
-| `errorCodes()` | error-code → severity/message catalog | diagnostic message enrichment |
+| `errorCodes()` | error-code → severity/message catalog | the `errorCodes` RPC and `al-explorer error-codes` |
 | `ping()` | health check | live contract test only |
 
 ## How it works
@@ -104,6 +104,13 @@ plausible empty results.
   sanitized toolchain version, turning a ~500 ms CLR call into a cache hit. Each atomic cache envelope
   also stores the exact unsanitized version, schema, and catalog kind, so sanitized-name collisions,
   stale formats, oversized files, partial writes, and corrupt JSON fail closed and regenerate.
+- **Error-code catalog.** `errorCodes()` reads each `ErrorCode` value of the CodeAnalysis assembly
+  through `DiagnosticDescriptor`: the localized message format, else the title, else
+  "`<name>`. The compiler gives no description of this code.". The placeholder values 0 and below
+  (`AL0000`, `AL-0001`, `AL-0002`) are left out. Each entry keeps its severity, and the list is sorted
+  by code, so `--limit`/`--offset` pages are the same in every daemon. Cache schema 2 replaced the
+  schema 1 files, whose messages were empty. `AL_ERROR_CODES_LIVE=1` makes a daemon read the
+  catalog from the compiler and write the cache again.
 - **One-shot user notification** when the bridge fails persistently (the LSP won't spam you).
 
 ## Feature gating
