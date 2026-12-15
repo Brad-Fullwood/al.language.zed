@@ -1,5 +1,6 @@
 //! AL syntax layer — tree-sitter parsing, AST navigation, formatting, lint.
 
+pub mod binding;
 pub mod complexity;
 pub mod context;
 pub mod folding;
@@ -35,9 +36,9 @@ pub use navigation::{
     collect_primary_expression_names_under, count_call_references, count_identifier_occurrences,
     find_event_subscriber_attributes, find_event_subscriber_references, find_node_at_position,
     find_object_declaration, find_object_declarations, find_procedure_at, find_variable_references,
-    find_variable_references_under, handler_list_entries, procedure_info, procedure_keyword_row,
-    EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo, ProcedureInfo,
-    SubscriberArgument,
+    find_variable_references_under, handler_list_entries, is_call_reference, procedure_info,
+    procedure_keyword_row, EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo,
+    ProcedureInfo, SubscriberArgument,
 };
 pub use parser::{
     grammar_fingerprint, missing_semicolon_insert_byte, missing_semicolon_insert_byte_at, AlParser,

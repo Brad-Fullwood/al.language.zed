@@ -28,7 +28,7 @@ use super::text::{
     builtin_incstr, builtin_indexof, builtin_lowercase, builtin_maxstrlen, builtin_padstr,
     builtin_selectstr, builtin_strlen, builtin_strpos, builtin_uppercase,
 };
-use super::workspace_procedure::dispatch_workspace_procedure;
+use super::workspace_procedure::{declares_procedure, dispatch_workspace_procedure};
 use super::DispatchCtx;
 
 /// Resolve and execute a procedure call.
@@ -86,7 +86,10 @@ pub(crate) fn dispatch_call_scoped(
     };
     // Format, StrSubstNo, Message, Error and Confirm show the caption of an
     // Option or enum value.
-    let args = if receiver.is_none() && args.iter().any(|arg| matches!(arg, Value::Option { .. })) {
+    let builtin = receiver.is_none()
+        && supports_global_builtin(procedure)
+        && !declares_procedure(procedure, stack, ctx);
+    let args = if builtin && args.iter().any(|arg| matches!(arg, Value::Option { .. })) {
         match crate::interpreter::enums::with_captions(procedure, args, ctx) {
             Ok(args) => args,
             Err(construct) => return crate::interpreter::unsupported_error(construct),
@@ -103,8 +106,9 @@ pub(crate) fn dispatch_call_scoped(
         }
     }
     // Global builtins must never hijack an explicitly-qualified workspace
-    // method with the same name (for example `Helper.Format(...)`).
-    if receiver.is_none() {
+    // method with the same name (for example `Helper.Format(...)`), nor a
+    // procedure of the calling object.
+    if builtin {
         match procedure.to_ascii_lowercase().as_str() {
             "error" => return builtin_error(&args),
             "message" => {
@@ -517,8 +521,7 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
 /// implements natively — the single source of truth shared with the al-test
 /// router: bare global calls to any *other* name have no local implementation
 /// and must route to live BC. Every name listed here has a matching arm in
-/// `dispatch_call_scoped` (or the niladic identifier fallback in
-/// `eval_expr`); a unit test pins the agreement.
+/// `dispatch_call_scoped`; a unit test pins the agreement.
 pub fn supports_global_builtin(name: &str) -> bool {
     GLOBAL_BUILTINS
         .iter()

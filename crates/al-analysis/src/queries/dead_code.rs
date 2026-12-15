@@ -4,6 +4,9 @@
 //! and orphaned event subscribers. Returns a list of `UnusedSymbol` entries
 //! with the reason each symbol is considered dead.
 
+use al_syntax::binding::{
+    is_table, object_property, table_name, CallTarget, ObjectNames, RecordScope,
+};
 use al_syntax::IdentifierText;
 use serde::Serialize;
 
@@ -84,7 +87,10 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
     let mut parsed_files: Vec<crate::workspace_sources::WorkspaceSource> = sources;
     parsed_files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut call_uses = CallUses::default();
+    let mut call_uses = CallUses {
+        page_tables: page_source_tables(&parsed_files),
+        ..CallUses::default()
+    };
     // Build member-access names once for constant-time field lookups.
     let mut all_member_access_names: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(parsed_files.len() * 16);
@@ -194,8 +200,15 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
 /// unknown name) could be any object, so it keeps every procedure of that name
 /// alive. A procedure's call to itself is not a use, unless the object has
 /// another procedure of the same name (an overload).
+///
+/// A call without an argument list is filed the same way. Where `with` or an
+/// implicit record can give the name another meaning, every procedure it can
+/// mean counts as used.
 #[derive(Default)]
 struct CallUses {
+    /// Page name to the name of its source table, for the pages of the
+    /// workspace. Both are identifier keys.
+    page_tables: std::collections::HashMap<String, String>,
     /// (object key, procedure) for calls inside the object itself.
     own: std::collections::HashSet<(String, String)>,
     /// (object name, procedure) for calls through a variable of that type.
@@ -204,6 +217,21 @@ struct CallUses {
     any: std::collections::HashSet<String>,
     /// (object key, procedure) for unresolved calls made inside the object.
     any_own: std::collections::HashSet<(String, String)>,
+}
+
+/// The source table of each page of the workspace, by identifier key.
+fn page_source_tables(
+    sources: &[crate::workspace_sources::WorkspaceSource],
+) -> std::collections::HashMap<String, String> {
+    sources
+        .iter()
+        .flat_map(|source| {
+            source.object_nodes().filter_map(|(object, node)| {
+                let table = object_property(node, source.text.as_bytes(), "SourceTable")?;
+                Some((object.info.name.identifier_key(), table.identifier_key()))
+            })
+        })
+        .collect()
 }
 
 /// Identifies one object declaration in the workspace.
@@ -237,6 +265,17 @@ impl CallUses {
         > = std::collections::HashMap::new();
         let mut overloads: std::collections::HashMap<usize, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
+        let mut is_recursive = |object: tree_sitter::Node<'_>,
+                                declaration: Option<tree_sitter::Node<'_>>,
+                                name: &String| {
+            declaration
+                .and_then(|declaration| declaration_name(declaration, bytes))
+                .is_some_and(|declared| declared == *name)
+                && !overloads
+                    .entry(object.start_byte())
+                    .or_insert_with(|| overloaded_names(object, bytes))
+                    .contains(name)
+        };
 
         for (name, range) in al_syntax::collect_call_sites(&source.tree, text) {
             let Some(object) = objects
@@ -251,17 +290,10 @@ impl CallUses {
                 continue;
             };
             let key = object_key(&source.path, object);
-            let declaration = enclosing_declaration(node);
+            let declaration = enclosing_declaration(object, node);
             match call_receiver(node, bytes) {
                 Receiver::Own => {
-                    let recursive = declaration.is_some_and(|decl| {
-                        declaration_name(decl, bytes).is_some_and(|n| n == name)
-                            && !overloads
-                                .entry(object.start_byte())
-                                .or_insert_with(|| overloaded_names(object, bytes))
-                                .contains(&name)
-                    });
-                    if !recursive {
+                    if !is_recursive(object, declaration, &name) {
                         self.own.insert((key, name));
                     }
                 }
@@ -286,6 +318,79 @@ impl CallUses {
                 }
             }
         }
+
+        for &object in &objects {
+            let key = object_key(&source.path, object);
+            let found = ObjectNames::new(object, text).in_object();
+            for (declaration, implicit, call) in found.into_iter().flat_map(|found| {
+                let (declaration, records) = (found.declaration, found.records);
+                found
+                    .calls
+                    .into_iter()
+                    .map(move |call| (declaration, records.clone(), call))
+            }) {
+                let name = call.name.identifier_key();
+                let mut type_of = |receiver: &str| {
+                    let scope = declaration.unwrap_or(object);
+                    var_cache
+                        .entry(scope.start_byte())
+                        .or_insert_with(|| variable_types(object, declaration, text))
+                        .get(receiver)
+                        .cloned()
+                };
+                let (records, own) = match call.target {
+                    CallTarget::Bare { records, own } => (records, own),
+                    CallTarget::Member(None) => {
+                        self.any.insert(name);
+                        continue;
+                    }
+                    CallTarget::Member(Some(receiver)) => {
+                        let receiver = al_syntax::clean_identifier(
+                            receiver.utf8_text(bytes).unwrap_or_default(),
+                        )
+                        .identifier_key();
+                        if SELF_RECEIVERS.contains(&receiver.as_str()) {
+                            (Vec::new(), true)
+                        } else if let Some(target) = type_of(&receiver) {
+                            self.named.insert((target, name));
+                            continue;
+                        } else if !matches!(receiver.as_str(), "rec" | "xrec") {
+                            self.any.insert(name);
+                            continue;
+                        } else if is_table(object) {
+                            let table = table_name(object, bytes).unwrap_or_default();
+                            (vec![RecordScope::Table(table)], false)
+                        } else {
+                            if implicit.is_empty() {
+                                self.any.insert(name);
+                                continue;
+                            }
+                            (implicit, false)
+                        }
+                    }
+                };
+                for record in records {
+                    let target = match record {
+                        RecordScope::With(value) => {
+                            type_of(&al_syntax::clean_identifier(&value).identifier_key())
+                        }
+                        RecordScope::Table(object) | RecordScope::Base(object) => {
+                            Some(object.identifier_key())
+                        }
+                        RecordScope::SourceTableOf(page) => {
+                            self.page_tables.get(&page.identifier_key()).cloned()
+                        }
+                    };
+                    match target {
+                        Some(target) => self.named.insert((target, name.clone())),
+                        None => self.any.insert(name.clone()),
+                    };
+                }
+                if own && !is_recursive(object, declaration, &name) {
+                    self.own.insert((key.clone(), name));
+                }
+            }
+        }
     }
 
     /// Whether `procedure` of the object `key` (named by `targets`) is called.
@@ -305,17 +410,22 @@ impl CallUses {
     }
 }
 
-/// The procedure or trigger declaration that contains `node`.
-fn enclosing_declaration(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+/// The procedure or trigger declaration of `object` that contains `node`.
+/// Goes down from the object, because each `Node::parent` searches from the
+/// root of the tree.
+fn enclosing_declaration<'a>(
+    object: tree_sitter::Node<'a>,
+    node: tree_sitter::Node<'a>,
+) -> Option<tree_sitter::Node<'a>> {
+    let mut current = object;
+    while current != node {
+        current = current.child_with_descendant(node)?;
         if matches!(
-            n.kind(),
+            current.kind(),
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
         ) {
-            return Some(n);
+            return Some(current);
         }
-        current = n.parent();
     }
     None
 }
@@ -358,9 +468,9 @@ fn call_receiver(node: tree_sitter::Node<'_>, source: &[u8]) -> Receiver {
             _ => return Receiver::Unknown,
         },
         "scope_call_suffix" => return Receiver::Unknown,
-        // A section head such as `field(X; Mgt.Foo())` keeps flat tokens:
-        // the receiver is the token before the `.`.
-        "parenthesized_block" => match node.prev_sibling() {
+        // A section head such as `field(X; Mgt.Foo())`, an index and a list
+        // keep flat tokens: the receiver is the token before the `.`.
+        "parenthesized_block" | "bracketed_block" => match node.prev_sibling() {
             Some(dot) if dot.utf8_text(source).is_ok_and(|t| t == ".") => {
                 match dot.prev_sibling() {
                     Some(prev) => prev,
@@ -1408,6 +1518,95 @@ codeunit 50101 "Ship Helper"
     }
 
     #[test]
+    fn a_call_without_an_argument_list_counts() {
+        let ws = workspace_with_files(vec![
+            (
+                "/src/A.al",
+                r#"codeunit 50100 Helpers
+{
+    trigger OnRun()
+    var
+        N: Integer;
+        Hidden: Integer;
+        Parcel: Record Parcel;
+    begin
+        SaveValue;
+        N := ReadValue + this.Qualified + Hidden;
+        Parcel.Refresh;
+        Parcel.Weight := 1;
+    end;
+
+    local procedure SaveValue() begin end;
+    local procedure ReadValue(): Integer begin end;
+    local procedure Qualified(): Integer begin end;
+    local procedure Hidden(): Integer begin end;
+    local procedure Weight(): Integer begin end;
+    local procedure Loop() begin Loop; end;
+}
+"#,
+            ),
+            (
+                "/src/T.al",
+                r#"table 50100 Parcel
+{
+    fields { field(1; Weight; Integer) { CaptionClass = WeightCaption(); } }
+    procedure Refresh() begin Rec.Touch; end;
+    procedure Touch() begin Shared; end;
+    procedure Idle() begin end;
+    local procedure Shared() begin end;
+    local procedure WeightCaption(): Text begin end;
+}
+"#,
+            ),
+            (
+                "/src/X.al",
+                "tableextension 50101 ParcelExt extends Parcel { procedure FromBase() begin end; procedure Alone() begin end; }",
+            ),
+            (
+                "/src/P.al",
+                "page 50100 Card { SourceTable = Parcel; layout { area(Content) { field(F; Shown) { } } } trigger OnOpenPage() begin Rec.FromBase; end; local procedure Shown(): Text begin end; }",
+            ),
+        ]);
+        let unused = dead_code(&ws).unwrap();
+        let mut found: Vec<String> = unused
+            .iter()
+            .filter(|unused| unused.kind == UnusedKind::Procedure)
+            .map(|unused| format!("{}.{}", unused.object, unused.name))
+            .collect();
+        found.sort();
+        // `Hidden` is a local variable, `Weight` a field, and `Loop` only
+        // calls itself.
+        assert_eq!(
+            found,
+            [
+                "Helpers.Hidden",
+                "Helpers.Loop",
+                "Helpers.Weight",
+                "Parcel.Idle",
+                "ParcelExt.Alone",
+            ]
+        );
+    }
+
+    /// The record of the `with` and the source table of the page come from a
+    /// package without source, so the names can also mean the procedures of
+    /// the object.
+    #[test]
+    fn a_name_with_an_unknown_record_keeps_the_procedures_it_can_mean() {
+        let ws = workspace_with_files(vec![(
+            "/src/P.al",
+            "pageextension 50100 X extends Missing { trigger OnOpenPage() var R: Record Absent; begin with R do A; B; end; local procedure A() begin end; local procedure B() begin end; procedure Other() begin end; }",
+        ), (
+            "/src/T.al",
+            "table 50100 T { procedure B() begin end; procedure C() begin end; }",
+        )]);
+        let unused = dead_code(&ws).unwrap();
+        let mut names: Vec<&str> = unused.iter().map(|unused| unused.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["C", "Other"], "{unused:?}");
+    }
+
+    #[test]
     fn recursive_call_does_not_mark_used() {
         let ws = workspace_with_files(vec![(
             "/src/A.al",
@@ -1463,6 +1662,26 @@ codeunit 50101 "Ship Helper"
                 && u.reason == UnusedReason::PublisherRemoved),
             "{unused:?}"
         );
+    }
+
+    #[test]
+    fn a_call_counts_for_a_keyword_name_and_in_brackets() {
+        for call in [
+            "Code();",
+            "Total := Code();",
+            "Total := Retain[Code()];",
+            "Total := Retain[1 + Retain[Code()]];",
+            "if Total in [1, Code()] then;",
+            "if Total in [this.Code()] then;",
+        ] {
+            for name in ["Code", "Index"] {
+                let call = call.replace("Code", name);
+                let text = format!("codeunit 50100 Lib\n{{\n    trigger OnRun()\n    var\n        Retain: array[9] of Integer;\n        Total: Integer;\n    begin\n        {call}\n    end;\n\n    local procedure {name}(): Integer\n    begin\n    end;\n}}\n");
+                let unused =
+                    dead_code(&workspace_with_files(vec![("/src/Lib.al", &text)])).unwrap();
+                assert!(!flagged(&unused, name), "{call}: {unused:?}");
+            }
+        }
     }
 
     #[test]

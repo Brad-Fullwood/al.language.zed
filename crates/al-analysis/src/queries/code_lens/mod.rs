@@ -790,6 +790,23 @@ codeunit 50101 "Second CU"
         );
     }
 
+    #[test]
+    fn reference_lens_counts_a_keyword_name_and_calls_in_brackets() {
+        let uri = Url::parse("file:///project/Code.al").unwrap();
+        let ws = workspace_with_doc(
+            &uri,
+            "codeunit 50100 Post\n{\n    local procedure Code(): Integer\n    begin\n    end;\n\n    trigger OnRun()\n    var\n        Kept: array[9] of Integer;\n    begin\n        Code();\n        Kept[1] := Kept[Code()];\n        if 1 in [2, Code()] then;\n    end;\n}\n",
+        );
+        let lenses = code_lens(&ws, &uri).unwrap();
+        assert!(
+            lenses
+                .iter()
+                .any(|lens| lens.range.start.line == 2 && lens.kind == CodeLensKind::Reference(3)),
+            "{:?}",
+            lenses.iter().map(|lens| &lens.title).collect::<Vec<_>>()
+        );
+    }
+
     /// An assignment target sits in the same syntactic shape as a bare call,
     /// so it must not be counted.
     #[test]

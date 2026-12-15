@@ -1642,6 +1642,124 @@ fn a_call_in_the_argument_of_another_call_is_an_edge() {
 }
 
 #[test]
+fn a_call_without_an_argument_list_is_an_edge() {
+    let (insight, cg) = build_resolved_call_graph(&[
+        (
+            "/ws/Tab.al",
+            r#"table 50100 Parcel
+{
+    fields
+    {
+        field(1; Weight; Integer) { }
+        field(2; Cost; Integer) { }
+    }
+    procedure Refresh() begin end;
+    procedure Own() begin Local; end;
+    local procedure Local() begin end;
+}
+"#,
+        ),
+        (
+            "/ws/TabExt.al",
+            "tableextension 50101 ParcelExt extends Parcel { procedure Track() begin Refresh; end; }",
+        ),
+        (
+            "/ws/Cu.al",
+            r#"codeunit 50100 Caller
+{
+    trigger OnRun()
+    var
+        Parcel: Record Parcel;
+        Other: Codeunit Other;
+        Weight: Integer;
+        Any: Interface IAny;
+    begin
+        Act;
+        Weight := GetValue + this.GetValue;
+        Parcel.Track;
+        Parcel.Weight := Other.Total;
+        Weight := Parcel.Cost;
+        Any.Go;
+        with Parcel do begin
+            Refresh;
+            Cost := Cost;
+        end;
+        Loop;
+    end;
+
+    procedure Act() begin end;
+    procedure GetValue(): Integer begin end;
+    procedure Loop() begin Loop; end;
+    procedure Alone() begin Alone; end;
+    procedure Weight() begin end;
+    procedure Cost(): Integer begin end;
+}
+"#,
+        ),
+        (
+            "/ws/Other.al",
+            "codeunit 50101 Other implements IAny { procedure Total(): Integer begin end; procedure Go() begin end; }",
+        ),
+        ("/ws/IAny.al", "interface IAny { procedure Go(); }"),
+        (
+            "/ws/Pg.al",
+            "page 50100 Card { SourceTable = Parcel; layout { area(Content) { field(F; Shown) { CaptionClass = Title(); } } } trigger OnOpenPage() begin Refresh; end; local procedure Shown(): Text begin end; local procedure Title(): Text begin end; }",
+        ),
+        (
+            "/ws/PgExt.al",
+            "pageextension 50101 CardExt extends Card { trigger OnOpenPage() begin Track; end; }",
+        ),
+    ]);
+    for (kind, object, procedure, expected) in [
+        (ObjectKind::Codeunit, "Caller", "Act", vec!["OnRun"]),
+        (ObjectKind::Codeunit, "Caller", "GetValue", vec!["OnRun"]),
+        (
+            ObjectKind::Codeunit,
+            "Caller",
+            "Loop",
+            vec!["Loop", "OnRun"],
+        ),
+        // A local variable has the name, and in the `with` a field has it.
+        (ObjectKind::Codeunit, "Caller", "Weight", vec![]),
+        (ObjectKind::Codeunit, "Caller", "Cost", vec![]),
+        (ObjectKind::Codeunit, "Other", "Total", vec!["OnRun"]),
+        (ObjectKind::Codeunit, "Other", "Go", vec!["OnRun"]),
+        (ObjectKind::Table, "Parcel", "Local", vec!["Own"]),
+        (
+            ObjectKind::Table,
+            "Parcel",
+            "Refresh",
+            vec!["OnOpenPage", "OnRun", "Track"],
+        ),
+        (
+            ObjectKind::TableExtension,
+            "ParcelExt",
+            "Track",
+            vec!["OnOpenPage", "OnRun"],
+        ),
+        (ObjectKind::Page, "Card", "Shown", vec!["Card"]),
+        (ObjectKind::Page, "Card", "Title", vec!["Card"]),
+    ] {
+        let id = proc_node(&insight, kind, object, procedure);
+        let mut callers = callers_named(&cg, &insight, id);
+        callers.sort();
+        callers.dedup();
+        assert_eq!(callers, expected, "{object}.{procedure}");
+    }
+    // A procedure that only calls itself has no other caller.
+    let entries: Vec<String> = crate::search::find_entry_points(&insight, Some(&cg))
+        .into_iter()
+        .filter_map(|node| match node {
+            InsightNode::Procedure {
+                object_name, name, ..
+            } if object_name == "Caller" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(entries, ["Alone", "Cost", "OnRun", "Weight"]);
+}
+
+#[test]
 fn this_dot_call_is_an_edge_to_the_own_object() {
     let (insight, cg) = build_resolved_call_graph(&[(
         "/ws/This.al",
@@ -2049,4 +2167,22 @@ fn head_call_sites_keep_source_order_across_nested_blocks() {
         })
         .collect();
     assert_eq!(names, ["First", "Second", "Third", "Fourth"]);
+}
+
+/// `Code` is a type keyword and can name a procedure. An index and the list
+/// after `in` are flat tokens.
+#[test]
+fn call_sites_include_keyword_names_indexes_and_lists() {
+    let source = "codeunit 50100 Post\n{\n    procedure Start()\n    begin\n        Code();\n        if Kept[Index(Third())] in [One(), Mgt.Two()] then;\n    end;\n}\n";
+    let result = al_syntax::AlParser::parse_quick(source);
+    let mut names: Vec<String> = extract_call_sites(&result.tree, source, "Start")
+        .into_iter()
+        .map(|site| match site {
+            CallSite::BareCall { name } => name.to_string(),
+            CallSite::MemberCall { object, method } => format!("{object}.{method}"),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Code", "Index", "Mgt.Two", "One", "Third"]);
 }

@@ -1,70 +1,33 @@
 //! Whether an identifier sits in a call position, for the reference lens.
 
-/// Walk parents of an `identifier` / `quoted_identifier` node to decide
-/// whether it sits in a call position. Mirrors the private
-/// `al_syntax::is_call_reference` so we don't expose it just for this.
+/// Whether `node` is the name of a call, with an argument list or as a
+/// whole statement such as `MyProc;` or `CurrPage.Update;`. In a larger
+/// expression `Rec.Amount` is read as a field.
 pub(super) fn is_call_site(node: tree_sitter::Node<'_>) -> bool {
-    let Some(name_parent) = node.parent() else {
+    if al_syntax::is_call_reference(node) {
+        return true;
+    }
+    if !matches!(node.kind(), "identifier" | "quoted_identifier") {
+        return false;
+    }
+    let callee = match node.parent() {
+        Some(parent) if parent.kind() == "name" => parent,
+        _ => node,
+    };
+    let Some(outer) = callee.parent() else {
         return false;
     };
-    let outer = if name_parent.kind() == "name" {
-        let Some(p) = name_parent.parent() else {
-            return false;
-        };
-        p
-    } else {
-        name_parent
+    let Some(postfix) = outer.parent() else {
+        return false;
     };
     match outer.kind() {
         "primary_expression" => {
-            let Some(postfix) = outer.parent() else {
-                return false;
-            };
-            if postfix.kind() != "postfix_expression" {
-                return false;
-            }
-            let mut cursor = postfix.walk();
-            let has_call = postfix
-                .children(&mut cursor)
-                .any(|c| c.kind() == "call_suffix");
-            // AL permits a parameterless call with no parentheses
-            // (`MyProc;`), which produces no `call_suffix` at all. Missing
-            // those made a procedure every caller invokes that way read
-            // "0 references", which is what a developer uses to decide it
-            // is dead.
-            has_call || is_bare_statement_expression(postfix)
+            postfix.kind() == "postfix_expression" && is_bare_statement_expression(postfix)
         }
-        "member_call_suffix" | "scope_call_suffix" => {
-            let inner = if name_parent.kind() == "name" {
-                name_parent
-            } else {
-                node
-            };
-            field_name_of(outer, inner).as_deref() == Some("member")
-        }
-        // `CurrPage.Update;` — the parenthesis-less form of a member call.
-        // Only in statement position: inside a larger expression a
-        // `member_suffix` is field access, not a call.
         "member_suffix" => {
-            let inner = if name_parent.kind() == "name" {
-                name_parent
-            } else {
-                node
-            };
-            if field_name_of(outer, inner).as_deref() != Some("member") {
-                return false;
-            }
-            let Some(postfix) = outer.parent() else {
-                return false;
-            };
-            if postfix
-                .child(postfix.child_count().saturating_sub(1))
-                .map(|last| last.id())
-                != Some(outer.id())
-            {
-                return false;
-            }
-            is_bare_statement_expression(postfix)
+            outer.child_by_field_name("member") == Some(callee)
+                && postfix.child(postfix.child_count().saturating_sub(1)) == Some(outer)
+                && is_bare_statement_expression(postfix)
         }
         _ => false,
     }
@@ -93,18 +56,6 @@ fn is_bare_statement_expression(postfix: tree_sitter::Node<'_>) -> bool {
     expression
         .parent()
         .is_some_and(|parent| parent.kind() == "expression_statement")
-}
-
-fn field_name_of(parent: tree_sitter::Node<'_>, child: tree_sitter::Node<'_>) -> Option<String> {
-    let child_id = child.id();
-    for i in 0..parent.child_count() {
-        if let Some(c) = parent.child(i) {
-            if c.id() == child_id {
-                return parent.field_name_for_child(i as u32).map(|s| s.to_string());
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

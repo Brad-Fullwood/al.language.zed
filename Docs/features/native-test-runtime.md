@@ -182,8 +182,11 @@ Supported behavior:
   starts from the row's new place. A `Next` that cannot move returns 0 and leaves the buffer as it
   was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
-  `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
-  precedence.
+  `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A table procedure comes before a field
+  of the same name, and the field before a record method.
+- A procedure of the running object written without parentheses (`Refresh;`, `Total := GetTotal;`,
+  `this.Refresh;`) runs as the call, and an error in it reaches the caller. A local variable or
+  parameter of the same name comes first.
 - Code primary keys are caseless and Integer/Decimal key values unify.
 - SetRange/SetFilter (descending `%N` substitution so `%10` is safe), Count/CountApprox/IsEmpty,
   Reset/SetCurrentKey, Ascending (reverse iteration over the current key, restored by Reset),

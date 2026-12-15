@@ -84,7 +84,15 @@ ends with a step whose `edge_type` is `truncated`.
   request hang indefinitely on Windows. The path-sorted input keeps output deterministic either way).
   It is quote- and comment-aware so
   `Message('FindFirst()')` and fields inside `/* */` don't create false positives, and it excludes
-  event publishers (they're entry points). Orphaned subscribers are reported both when the publisher
+  event publishers (they're entry points). A call without parentheses counts as a call
+  (`Refresh;`, `Total := GetTotal;`, `Rec.Recalculate`, and an expression in a property or a page field
+  such as `CaptionClass = GetCaption;`). A procedure named after a keyword (`Code();`) and calls in an
+  index or a list (`Kept[Index(No)]`, `in [First()]`) count too. `al-syntax/src/binding.rs` holds the order in which a bare
+  name is looked up, and dead code, entry points, the call graph, rename, the test router and the
+  interpreter use it. A variable, parameter, field, label or enum value with the name of a procedure is
+  no call. When the receiver is unknown, or the source of the record of a page is not available, every
+  procedure the name can mean counts as used, so dead code does not offer it for deletion. A procedure
+  that only calls itself is an entry point. Orphaned subscribers are reported both when the publisher
   *object* is gone (`publisherRemoved`) and, for codeunit publishers, whose events are all declared
   in source, when the named *event* is gone (`eventRemoved`). Platform events on tables/pages are
   never flagged, since they are declared nowhere.
