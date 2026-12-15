@@ -996,6 +996,42 @@ fn run_on_one_file(source: &str, commands: &[&[&str]]) -> (Vec<(bool, String)>, 
     (results, std::fs::read_to_string(&file).unwrap())
 }
 
+/// A name of 121 characters was written into the file, which then no longer
+/// compiled, and `a×b` was written without the quotes it needs.
+#[test]
+fn a_rename_writes_names_that_compile_and_refuses_the_others() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    procedure First()
+    var
+        Total: Integer;
+    begin
+        Total := 1;
+    end;
+}
+"#;
+    let long = "x".repeat(121);
+    let object = "x".repeat(31);
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["rename", "Test.al", "5", "9", &long],
+            &["rename", "Test.al", "1", "17", &object],
+            &["rename", "Test.al", "5", "9", ""],
+            &["rename", "Test.al", "5", "9", "a×b"],
+        ],
+    );
+    for (result, says) in results.iter().zip([
+        "it is 121 characters long, and the compiler allows 120",
+        "it is 31 characters long, and the compiler allows 30 for the name of a codeunit",
+        "a name cannot be empty",
+    ]) {
+        assert!(!result.0 && result.1.contains(says), "{}", result.1);
+    }
+    assert!(results[3].0, "{}", results[3].1);
+    assert_eq!(text, SOURCE.replace("Total", "\"a×b\""));
+}
+
 /// The rename used to leave the old name in the `[HandlerFunctions]` string,
 /// and the test was then skipped.
 #[test]

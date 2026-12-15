@@ -654,7 +654,7 @@ pub(super) fn check_declarations(
 }
 
 /// The open document, or else the indexed file.
-fn parsed(workspace: &Workspace, uri: &Url) -> Option<(std::sync::Arc<String>, Tree)> {
+pub(super) fn parsed(workspace: &Workspace, uri: &Url) -> Option<(std::sync::Arc<String>, Tree)> {
     al_source::parsing::get_or_parse(&workspace.documents, uri).or_else(|| {
         workspace
             .file_index

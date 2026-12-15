@@ -79,6 +79,9 @@ fn declared_in_workspace_source(workspace: &Workspace, key: &BindKey) -> bool {
 pub enum RenameError {
     #[error(transparent)]
     State(#[from] WorkspaceStateError),
+    /// Microsoft's compiler would refuse the new name.
+    #[error("cannot rename to '{new_name}': {rule}")]
+    InvalidName { new_name: String, rule: String },
     /// The new name is already declared where the renamed symbol is visible.
     #[error("'{new_name}' is already a {what} in '{scope}'; renaming '{old_name}' to it would declare it twice")]
     Collision {
@@ -150,14 +153,7 @@ fn rename_edits(
     position: Position,
     new_name: &str,
 ) -> Result<Option<WorkspaceEdit>, RenameError> {
-    // Reject a new name that cannot be spelled in AL at all, and work out the
-    // spelling for the rest. Without this, renaming to `` or to a name holding
-    // a newline returns a WorkspaceEdit that writes syntax errors
-    // workspace-wide.
-    let Some(new_name) = parse_rename_name(new_name) else {
-        return Ok(None);
-    };
-    let new_name = &new_name;
+    let new_name = &RenameName::parse(new_name)?;
     if in_package_file(uri) {
         return Ok(None);
     }
@@ -301,6 +297,7 @@ fn rename_edits(
     // A procedure that declares or implements an interface method of the
     // workspace is renamed with every other declaration of that method.
     let targets = interface_family::interface_family(workspace, &cursor_decl)?;
+    new_name.check_object_name(workspace, &cursor_decl)?;
     interface_family::check_collisions(
         workspace,
         &cursor_decl,
@@ -416,9 +413,11 @@ mod capture;
 mod handler_list;
 #[cfg(test)]
 mod letter_case_tests;
+mod new_name;
 #[cfg(test)]
 mod test_support;
 pub(crate) use handler_list::handler_list_uses;
+use new_name::RenameName;
 
 pub(in crate::queries) mod interface_family;
 
@@ -857,125 +856,6 @@ fn subscriber_edits(
         });
     }
     edits
-}
-
-/// The identifier a rename request names, plus how AL has to spell it.
-///
-/// A client sends `newName` as free text and the two spellings of one AL name
-/// both arrive: an editor that prefilled its box from [`prepare_rename`] sends
-/// the placeholder back unquoted (`Posting Date`), while a client that echoes
-/// the source sends `"Posting Date"`. Both name the same field, so the request
-/// is reduced to the identifier and the spelling is derived from that
-/// identifier rather than from whichever form arrived.
-pub(crate) struct RenameName {
-    /// The identifier, with the surrounding quotes and `""` escapes removed.
-    clean: String,
-    /// Whether AL needs double quotes to write `clean`.
-    needs_quoting: bool,
-}
-
-impl RenameName {
-    /// `clean` as a quoted AL identifier, re-doubling any embedded `"`.
-    fn quoted(&self) -> String {
-        format!("\"{}\"", self.clean.replace('"', "\"\""))
-    }
-
-    /// The text to splice over an occurrence currently spelled
-    /// `original_text`. An occurrence already written with quotes keeps them,
-    /// so a rename does not reflow the file's existing style.
-    fn spelled_over(&self, original_text: &str) -> String {
-        if self.needs_quoting || is_quoted(original_text) {
-            self.quoted()
-        } else {
-            self.clean.clone()
-        }
-    }
-
-    /// `clean` inside an AL string literal, for the `[EventSubscriber]`
-    /// arguments that name an event or element by string.
-    fn as_string_literal(&self) -> String {
-        format!("'{}'", self.clean.replace('\'', "''"))
-    }
-}
-
-/// Parse a client's `newName` into the identifier it names, or `None` when no
-/// AL spelling of it exists.
-///
-/// Rejects the empty name, an interior whose `"` are not all doubled escapes,
-/// and any control character: an interior holding a newline would split the
-/// identifier across two lines in every file the rename touches, and the LSP
-/// specification puts no constraint on `newName`, so the daemon path passes
-/// whatever arrives on the wire.
-pub(crate) fn parse_rename_name(new_name: &str) -> Option<RenameName> {
-    let raw = new_name.trim();
-    let clean = if is_quoted(raw) {
-        let inner = &raw[1..raw.len() - 1];
-        if !quotes_are_all_doubled(inner) {
-            return None;
-        }
-        inner.replace("\"\"", "\"")
-    } else {
-        raw.to_string()
-    };
-    if clean.is_empty() || clean.trim() != clean {
-        return None;
-    }
-    if clean.chars().any(char::is_control) {
-        return None;
-    }
-    Some(RenameName {
-        needs_quoting: needs_quoting(&clean),
-        clean,
-    })
-}
-
-fn is_quoted(text: &str) -> bool {
-    text.len() >= 2 && text.starts_with('"') && text.ends_with('"')
-}
-
-/// Whether every `"` in a quoted identifier's interior is half of a `""` escape.
-fn quotes_are_all_doubled(inner: &str) -> bool {
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i + 1) != Some(&b'"') {
-            return false;
-        }
-        i += 2;
-    }
-    true
-}
-
-/// Whether AL requires double quotes around `name`.
-///
-/// Compiler error AL0107 states the rule: a bare name holds letters, digits and
-/// underscores, does not start with a digit, and is not a reserved keyword;
-/// anything else goes in double quotes. Microsoft does not publish the reserved
-/// set, so every word in the grammar's keyword table is quoted. Quoting a name
-/// that would also have been legal bare still names the same identifier, while
-/// leaving a reserved word bare is AL0107.
-fn needs_quoting(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return true;
-    };
-    if !is_identifier_start(first) || !chars.all(is_identifier_continue) {
-        return true;
-    }
-    al_syntax::language_data::is_keyword(name)
-}
-
-/// The grammar's `identifier` rule: `[A-Za-z_\u{80}-\u{FFFF}]`.
-fn is_identifier_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || ('\u{80}'..='\u{FFFF}').contains(&c)
-}
-
-fn is_identifier_continue(c: char) -> bool {
-    is_identifier_start(c) || c.is_ascii_digit()
 }
 
 #[cfg(test)]
@@ -1922,66 +1802,7 @@ mod tests {
     }
 
     #[test]
-    fn unspellable_new_names_rejected() {
-        assert!(parse_rename_name("").is_none());
-        assert!(parse_rename_name("   ").is_none());
-        assert!(parse_rename_name("\"\"").is_none()); // empty quoted
-        assert!(parse_rename_name("\"bad\"quote\"").is_none()); // undoubled quote
-        assert!(parse_rename_name("\"My\nField\"").is_none()); // splits across lines
-        assert!(parse_rename_name("My\tField").is_none());
-        assert!(parse_rename_name("\" Padded \"").is_none());
-    }
-
-    #[test]
-    fn a_name_that_needs_quoting_gets_quoted() {
-        let quoted = |name: &str| parse_rename_name(name).expect("spellable").quoted();
-        assert_eq!(
-            parse_rename_name("my var with spaces")
-                .unwrap()
-                .spelled_over("MyVar"),
-            "\"my var with spaces\""
-        );
-        assert_eq!(
-            parse_rename_name("2Start").unwrap().spelled_over("MyVar"),
-            "\"2Start\""
-        );
-        assert_eq!(
-            parse_rename_name("has-dash").unwrap().spelled_over("MyVar"),
-            "\"has-dash\""
-        );
-        // A reserved keyword is a legal name once quoted (AL0107).
-        assert_eq!(
-            parse_rename_name("begin").unwrap().spelled_over("MyVar"),
-            "\"begin\""
-        );
-        // An embedded quote is re-doubled on the way out.
-        assert_eq!(quoted("Cust \"Main\" Rec"), "\"Cust \"\"Main\"\" Rec\"");
-        assert_eq!(
-            parse_rename_name("\"Cust \"\"Main\"\" Rec\"")
-                .unwrap()
-                .clean,
-            "Cust \"Main\" Rec"
-        );
-    }
-
-    #[test]
-    fn a_plain_name_stays_unquoted_unless_the_occurrence_is_quoted() {
-        let plain = parse_rename_name("NewVar").unwrap();
-        assert!(!plain.needs_quoting);
-        assert_eq!(plain.spelled_over("MyVar"), "NewVar");
-        assert_eq!(plain.spelled_over("\"My Var\""), "\"NewVar\"");
-        assert!(!parse_rename_name("_leading").unwrap().needs_quoting);
-        assert!(!parse_rename_name("Var123").unwrap().needs_quoting);
-        // Unicode identifiers are plain per the grammar's `identifier` rule.
-        assert!(!parse_rename_name("Ørnamental").unwrap().needs_quoting);
-        // A pre-quoted plain name is still the same identifier.
-        let prequoted = parse_rename_name("\"NewVar\"").unwrap();
-        assert_eq!(prequoted.clean, "NewVar");
-        assert_eq!(prequoted.spelled_over("MyVar"), "NewVar");
-    }
-
-    #[test]
-    fn rename_to_an_unspellable_name_produces_no_edit() {
+    fn rename_to_an_unspellable_name_is_refused() {
         let ws = Workspace::new();
         let uri = test_uri();
         open_doc(
@@ -2001,11 +1822,15 @@ mod tests {
             line: 6,
             character: 8,
         };
-        assert!(rename(&ws, &uri, pos, "").is_none());
-        assert!(
-            rename(&ws, &uri, pos, "\"My\nField\"").is_none(),
-            "a newline in the new name must not be spliced into the file"
-        );
+        for name in ["", "\"My\nField\""] {
+            assert!(
+                matches!(
+                    super::rename(&ws, &uri, pos, name),
+                    Err(RenameError::InvalidName { .. })
+                ),
+                "{name:?}"
+            );
+        }
         assert!(rename(&ws, &uri, pos, "NewVar").is_some());
     }
 
