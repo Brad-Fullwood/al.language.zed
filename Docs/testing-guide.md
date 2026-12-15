@@ -116,12 +116,13 @@ an isolated Podman container**, not on the host desktop.
 ```bash
 crates/al-test-harness/editor-e2e/drive.sh                 # screenshot AL in Zed
 crates/al-test-harness/editor-e2e/drive.sh --file src/Table50100.al
-crates/al-test-harness/editor-e2e/drive.sh --compare       # Zed | VS Code side-by-side
+crates/al-test-harness/editor-e2e/drive.sh --compare --symbols DIR  # Zed and VS Code side by side, DIR holds .app symbol packages
 ```
 
 Traps that make a "passing" e2e run lie:
 
-- **A PASS only means `al-lsp` spawned.** You must **open the screenshot**
+- **A PASS means one `al-lsp` runs, the file is in front and its text is readable.** It
+  does not check colours or layout. You must **open the screenshot**
   (default `target/zed-extension-screenshot.png`) and confirm the
   highlighting/behavior you changed.
 - **The compiled extension artifacts are gitignored.** The harness rebuilds

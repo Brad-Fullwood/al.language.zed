@@ -385,3 +385,231 @@ fn the_checklist_generator_asks_for_its_input() {
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     assert!(text(&output).contains("Usage:"), "{}", text(&output));
 }
+
+/// A checkout with the `editor-e2e` scripts, whose builds do nothing and whose
+/// container is a shell script.
+struct Editors {
+    machine: Machine,
+}
+
+const SHOWN_TEXT: &str = "procedure Post(Amount: Decimal)";
+
+impl Editors {
+    fn new() -> Self {
+        let machine = Machine::new();
+        let checkout = machine.path("checkout");
+        for folder in ["scripts", "tree-sitter-al", "crates/al-test-harness"] {
+            fs::create_dir_all(checkout.join(folder)).unwrap();
+        }
+        let copied = Command::new("cp")
+            .arg("-r")
+            .arg(scripts())
+            .arg(checkout.join("crates/al-test-harness/editor-e2e"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let source = checkout.join("crates/al-test-harness/data/test_al_project/src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("HelloWorld.al"),
+            format!("codeunit 50100 \"Hello World\"\n{{\n    {SHOWN_TEXT}\n}}\n"),
+        )
+        .unwrap();
+        program(
+            &checkout.join("scripts/check-zed-wasm-component.sh"),
+            "exit 0",
+        );
+        program(&checkout.join("target/debug/al-lsp"), "exit 0");
+        program(
+            &machine.path("bin/cargo"),
+            "mkdir -p target/wasm32-wasip2/release; echo x > target/wasm32-wasip2/release/zed_al.wasm",
+        );
+        program(&machine.path("bin/rustup"), "exit 0");
+        program(&machine.path("bin/tree-sitter"), "exit 0");
+        Self { machine }
+    }
+
+    /// The container: a run where both editors show the file, then `change`.
+    fn drive(&self, args: &[&str], change: &str) -> Output {
+        program(
+            &self.machine.path("bin/podman"),
+            &format!(
+                r#"[[ $1 == run ]] || exit 0
+for a in "$@"; do [[ $a == *:/out:rw ]] && O=${{a%:/out:rw}}; done
+for f in zed vscode compare; do echo "new $f" > "$O/$f.png"; done
+for f in zed vscode; do
+  echo '{SHOWN_TEXT}' > "$O/$f.txt"
+  printf 'active_file=src/HelloWorld.al\npackages=5 abc\nsymbols=loaded\n' > "$O/$f.state"
+done
+sed -i 's,src/,,' "$O/zed.state"
+procs=1
+rc=0
+{change}
+echo "SHOT: /out/vscode.png (1 bytes)"
+echo "AL_LSP_PROCS: $procs stdio server(s) running"
+echo "AL_LSP_DEV: $procs stdio server(s) from dev/"
+[[ -f $O/compare.png ]] && echo "COMPARE: /out/compare.png (1 bytes)"
+exit $rc"#
+            ),
+        );
+        self.machine
+            .bash()
+            .arg(
+                self.machine
+                    .path("checkout/crates/al-test-harness/editor-e2e/drive.sh"),
+            )
+            .args(args)
+            .arg("--out")
+            .arg(self.machine.path("shots/result.png"))
+            .output()
+            .unwrap()
+    }
+
+    fn compare(&self, change: &str) -> Output {
+        self.drive(&["--compare"], change)
+    }
+
+    fn shot(&self, name: &str) -> PathBuf {
+        self.machine.path("shots").join(name)
+    }
+}
+
+/// A failed run with `reason` whose two verdicts are as given.
+#[track_caller]
+fn assert_fails(output: &Output, picture: &str, behaviour: &str, reason: &str) {
+    let said = text(output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    for expected in [
+        format!("PICTURE: {picture}"),
+        format!("BEHAVIOUR: {behaviour}"),
+        reason.to_owned(),
+    ] {
+        assert!(said.contains(&expected), "no `{expected}` in:\n{said}");
+    }
+}
+
+#[test]
+fn a_comparison_passes_when_both_editors_show_the_file() {
+    let editors = Editors::new();
+    let output = editors.compare("");
+    let said = text(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("PICTURE: PASS"), "{said}");
+    assert!(said.contains("BEHAVIOUR: PASS"), "{said}");
+    for name in ["result.png", "zed.png", "vscode.png"] {
+        assert!(editors.shot(name).exists(), "{name}: {said}");
+    }
+    assert!(!editors.shot("result.failed.png").exists(), "{said}");
+}
+
+#[test]
+fn a_picture_of_an_earlier_run_does_not_pass() {
+    let editors = Editors::new();
+    fs::create_dir_all(editors.shot("")).unwrap();
+    fs::write(editors.shot("result.png"), "old").unwrap();
+    let output = editors.drive(&["--vscode"], "rm \"$O/vscode.png\"");
+    assert_fails(&output, "FAIL", "PASS", "no vscode.png from this run");
+    assert!(!editors.shot("result.png").exists());
+
+    fs::write(editors.shot("zed.png"), "old").unwrap();
+    let output = editors.compare("rm \"$O/zed.png\"");
+    assert_fails(&output, "FAIL", "PASS", "no zed.png from this run");
+    assert!(!editors.shot("zed.png").exists());
+}
+
+#[test]
+fn a_container_that_fails_after_the_picture_fails_the_run() {
+    let editors = Editors::new();
+    let output = editors.compare("rc=3");
+    assert_fails(&output, "FAIL", "PASS", "exit code 3");
+    for name in ["result.failed.png", "zed.failed.png", "vscode.failed.png"] {
+        assert!(editors.shot(name).exists(), "{name}: {}", text(&output));
+    }
+    let log = fs::read_to_string(editors.shot("result.failed.log")).unwrap();
+    assert!(log.contains("COMPARE:"), "{log}");
+    assert!(!editors.shot("result.png").exists());
+}
+
+#[test]
+fn more_than_one_language_server_fails_the_run() {
+    let editors = Editors::new();
+    for (mode, count) in [
+        ("--compare", "2"),
+        ("--compare", "10"),
+        ("", "2"),
+        ("", "10"),
+    ] {
+        let args: &[&str] = if mode.is_empty() { &[] } else { &[mode] };
+        let output = editors.drive(args, &format!("procs={count}"));
+        assert_fails(
+            &output,
+            "PASS",
+            "FAIL",
+            &format!("{count} al-lsp servers run inside Zed"),
+        );
+    }
+}
+
+#[test]
+fn another_tab_or_a_dialog_in_front_fails_the_run() {
+    let editors = Editors::new();
+    let news = "sed -i 's/^active_file=.*/active_file=tab Home/' \"$O/vscode.state\"";
+    assert_fails(
+        &editors.compare(news),
+        "PASS",
+        "FAIL",
+        "the active tab in vscode is 'tab Home'",
+    );
+    assert!(editors.shot("vscode.failed.png").exists());
+    assert_fails(
+        &editors.compare("echo 'Welcome to VS Code' > \"$O/vscode.txt\""),
+        "PASS",
+        "FAIL",
+        "no known line of src/HelloWorld.al is readable",
+    );
+}
+
+#[test]
+fn both_editors_need_the_same_symbols() {
+    let editors = Editors::new();
+    assert_fails(
+        &editors.compare("sed -i 's/^symbols=.*/symbols=missing System/' \"$O/vscode.state\""),
+        "PASS",
+        "FAIL",
+        "symbols in vscode: missing System",
+    );
+    assert_fails(
+        &editors.compare("sed -i 's/^packages=.*/packages=4 def/' \"$O/zed.state\""),
+        "PASS",
+        "FAIL",
+        "different symbol packages: '4 def' and '5 abc'",
+    );
+}
+
+#[test]
+fn the_container_reports_a_runner_that_failed_after_its_picture() {
+    let editors = Editors::new();
+    let container = editors
+        .machine
+        .path("checkout/crates/al-test-harness/editor-e2e/container");
+    let montage = editors.machine.path("bin/montage");
+    program(&montage, "echo both > \"${@: -1}\"");
+    program(&container.join("run-vscode.sh"), "echo frame > \"$OUT\"");
+    for (code, expected) in [(0, Some(0)), (4, Some(1))] {
+        program(
+            &container.join("run-zed.sh"),
+            &format!("echo frame > \"$OUT\"; exit {code}"),
+        );
+        let frames = editors.machine.path("frames");
+        let output = editors
+            .machine
+            .bash()
+            .env("OUTD", &frames)
+            .arg(container.join("compare.sh"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), expected, "{}", text(&output));
+        assert!(frames.join("compare.png").exists());
+        assert!(text(&output).contains(&format!("CHILD_EXIT: zed {code}, vscode 0")));
+    }
+}

@@ -99,7 +99,7 @@ stage_03() {
 
   # al-lsp spawned by Zed (the extension started it)
   local procs; procs=$(grep -o 'AL_LSP_PROCS: [0-9]*' "$log" | tail -1 | grep -o '[0-9]*$')
-  if [[ -n "$procs" && "$procs" -ge 1 ]]; then
+  if [[ "$procs" == 1 ]]; then
     record 03 zed.al-lsp-spawn PASS "AL_LSP_PROCS: $procs stdio server(s)"
   else
     record 03 zed.al-lsp-spawn FAIL "AL_LSP_PROCS: ${procs:-missing}, see $log"
