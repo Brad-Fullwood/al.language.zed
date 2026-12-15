@@ -240,7 +240,7 @@ one continuous debugging session rather than isolated commands.
 
 | `cmd` | Relevant parameters | Result/effect |
 | --- | --- | --- |
-| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication. The session waits for the next Web client session, so `breakOnNext` and `sessionId` are refused. |
+| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication. The session waits for the next Web client session, so `breakOnNext` and `sessionId` are refused. A project configuration is refused when it has `request` `attach`, `snapshot`, `snapshotFileName`, a `sessionId` or a `breakOnNext` other than `WebClient`. The error names the request to send through the debug adapter, and the retained session stays. |
 | `breakpoint` | `file`, `line`, `condition?`, `objectType?`, `objectId?` | Replace the breakpoints for that file and return BC verification details. Object metadata is normally resolved from the workspace index. |
 | `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. `warnings` lists, once, each queued breakpoint Business Central did not arm when the session bound, with its reason. After a fatal debugger error from Business Central, this and every other command return that error until `stop`. |
 | `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. `StatementSpan` lines are Business Central's zero-based lines inside the object. `fileLine` is the one-based line in the AL file that `state` shows. |
@@ -275,7 +275,7 @@ without waiting for `DebugAdapterConfigurationDone`, so the daemon checks for th
 after `start` instead of waiting for the next command.
 
 This is a structured MCP control plane, not a second wire-level DAP endpoint. Zed's `launch`
-request owns the compile-and-publish convenience flow. `al_debug start` attaches to the configured
+request owns the compile-and-publish convenience flow. `al_debug start` connects to the configured
 BC debug service. A client can call `al_build` to produce a fresh artifact, but publishing that
 artifact is not part of `al_debug start` today. The target app must already be published, and the BC
 runtime must be available and authenticated. Connection details can come from `.zed/debug.json`,

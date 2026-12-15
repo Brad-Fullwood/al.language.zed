@@ -203,6 +203,15 @@ pub(super) fn resolve_debug_config(
     workspace: &Workspace,
     params: &serde_json::Value,
 ) -> Result<al_dap::dap::bc_debug::BcDebugConfig, String> {
+    resolve_server_config(workspace, params).map(|picked| debug_config_from_server_config(&picked))
+}
+
+/// The entry of the project's launch file that `params.config` names, or the
+/// first one.
+fn resolve_server_config(
+    workspace: &Workspace,
+    params: &serde_json::Value,
+) -> Result<al_bc::launch::BcServerConfig, String> {
     use al_bc::launch::find_launch_config;
 
     let project_root = project_root(workspace).ok_or_else(|| "No active project".to_string())?;
@@ -215,9 +224,7 @@ pub(super) fn resolve_debug_config(
         })?;
 
     let config_name = optional_non_empty_string(params, "config")?;
-    let bc_cfg = pick_named_config(&debug_file.configs, config_name)?;
-
-    Ok(debug_config_from_server_config(bc_cfg))
+    pick_named_config(&debug_file.configs, config_name).cloned()
 }
 
 pub(super) fn debug_config_from_server_config(
@@ -525,7 +532,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
             id,
             error_codes::INVALID_PARAMS,
             format!(
-                "'{field}' is not supported by `debug start`: the session always waits for the next Web client session"
+                "'{field}' is not supported by `debug start`: the session always waits for the next Web client session. An attach through `al-lsp --dap` uses it"
             ),
         );
     }
@@ -533,23 +540,18 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     // Look up the named config in the project's debug configuration.
     // or fall back to parsing full DAP args from params for backward compat.
     let inline = params.get("config").is_none() && has_inline_debug_config(params);
-    let config = if inline {
-        BcDebugConfig::from_dap_args(params)
+    let resolved = if inline {
+        check_start_mode(params).map(|()| BcDebugConfig::from_dap_args(params))
     } else {
-        match resolve_debug_config(workspace, params) {
-            Ok(c) => c,
-            Err(msg) => {
-                return Response {
-                    id,
-                    result: None,
-                    error: Some(RpcError {
-                        code: error_codes::INVALID_PARAMS,
-                        message: msg,
-                    }),
-                    ..Default::default()
-                };
-            }
-        }
+        resolve_server_config(workspace, params).and_then(|picked| {
+            check_start_mode(&picked.debug_args)
+                .map_err(|reason| format!("Debug config {:?}: {reason}", picked.name))?;
+            Ok(debug_config_from_server_config(&picked))
+        })
+    };
+    let config = match resolved {
+        Ok(config) => config,
+        Err(message) => return Response::error(id, error_codes::INVALID_PARAMS, message),
     };
     if let Err(message) = config.validate_native() {
         return Response::error(id, error_codes::INVALID_PARAMS, message);
@@ -778,6 +780,38 @@ fn refused_start_field(params: &serde_json::Value) -> Option<&'static str> {
     ["breakOnNext", "sessionId"]
         .into_iter()
         .find(|field| params.get(*field).is_some())
+}
+
+/// Refuse a configuration that asks for another kind of session than the one
+/// `debug start` opens, and name the debug adapter request that runs it. A
+/// launch that names a client or a session also needs the attach request,
+/// because an adapter launch does not read those fields either.
+fn check_start_mode(config: &serde_json::Value) -> Result<(), String> {
+    use al_dap::dap::request_mode::{request_mode, requested_command, RequestMode};
+
+    let (wanted, request) = match request_mode(requested_command(config)?, config)? {
+        RequestMode::Attach => ("an attach".to_string(), "attach"),
+        RequestMode::Capture => ("a snapshot capture".to_string(), "attach"),
+        RequestMode::Replay => ("a snapshot replay".to_string(), "launch"),
+        RequestMode::Launch => {
+            let parsed = al_dap::dap::bc_debug::BcDebugConfig::from_dap_args(config);
+            if let Some(session) = parsed.session_id {
+                (format!("session {session}"), "attach")
+            } else if let Some(client) = parsed
+                .break_on_next
+                .filter(|client| !client.eq_ignore_ascii_case("WebClient"))
+            {
+                (format!("a {client} session"), "attach")
+            } else {
+                return Ok(());
+            }
+        }
+    };
+    Err(format!(
+        "it asks for {wanted}, and `debug start` only runs a launch that waits for the next Web \
+         client session. Start it from the editor's debug panel or through `al-lsp --dap`, with \
+         `request` set to `{request}`"
+    ))
 }
 
 async fn debug_breakpoint(workspace: &Workspace, id: u64, params: &serde_json::Value) -> Response {
@@ -2934,6 +2968,125 @@ mod review_a2_tests {
                 "{params}: {}",
                 error.message
             );
+        }
+    }
+
+    /// A configuration that asks for an attach, a replay, a capture or another
+    /// client only inside the launch file is refused by name, with the debug
+    /// adapter as the way to start it. The retained session gets no request.
+    #[tokio::test]
+    async fn start_refuses_a_named_configuration_it_cannot_run() {
+        use al_dap::dap::bc_debug::BcDebugConfig;
+        use al_dap::native_debug::NativeDebugSession;
+
+        // The fields, what they ask for, and the request the error names.
+        let cases = [
+            (
+                serde_json::json!({"request": "attach"}),
+                "an attach",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "attach", "breakOnNext": "Background"}),
+                "an attach",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "attach", "sessionId": 73}),
+                "an attach",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "attach", "snapshot": "capture",
+                                   "breakOnNext": "WebClient"}),
+                "a snapshot capture",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "launch", "snapshotFileName": "a.zip"}),
+                "a snapshot replay",
+                "set to `launch`",
+            ),
+            (
+                serde_json::json!({"request": "launch", "breakOnNext": "Background"}),
+                "a Background session",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "launch", "sessionId": 73}),
+                "session 73",
+                "set to `attach`",
+            ),
+            (
+                serde_json::json!({"request": "restart"}),
+                "unsupported request type",
+                "restart",
+            ),
+        ];
+        for (fields, expected, route) in cases {
+            let mut entry = serde_json::json!({
+                "name": "Named", "type": "al", "environmentType": "OnPrem",
+                "server": "http://localhost", "serverInstance": "BC",
+                "authentication": "AAD",
+            });
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(".vscode")).unwrap();
+            std::fs::write(
+                dir.path().join(".vscode/launch.json"),
+                serde_json::json!({"version": "0.2.0", "configurations": [entry]}).to_string(),
+            )
+            .unwrap();
+            let ws = Workspace::new();
+            crate::server::daemon::set_test_project_root(&ws, dir.path());
+            let (session, sent) = NativeDebugSession::test_refusing_recorded_with_config(
+                BcDebugConfig {
+                    environment_type: "OnPrem".into(),
+                    ..BcDebugConfig::default()
+                },
+                "x",
+            );
+            *ws.debug_session.lock().await = Some(session);
+
+            // By name, and as the project's first configuration.
+            for params in [
+                serde_json::json!({"config": "Named", "accessToken": "t"}),
+                serde_json::json!({"accessToken": "t"}),
+            ] {
+                let response = debug_start(&ws, 1, &params).await;
+                let error = response.error.expect("refused");
+                assert_eq!(
+                    error.code,
+                    al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+                    "{fields}: {}",
+                    error.message
+                );
+                for part in ["\"Named\"", expected, route] {
+                    assert!(
+                        error.message.contains(part),
+                        "{fields}: no {part} in {}",
+                        error.message
+                    );
+                }
+            }
+            assert!(sent.lock().unwrap().is_empty(), "{fields}");
+            assert!(ws.debug_session.lock().await.is_some(), "{fields}");
+        }
+    }
+
+    /// A launch runs, also one that names the Web client or no session id.
+    #[test]
+    fn a_launch_that_waits_for_the_web_client_is_accepted() {
+        for config in [
+            serde_json::json!({}),
+            serde_json::json!({"request": "launch"}),
+            serde_json::json!({"request": "launch", "breakOnNext": "WebClient"}),
+            serde_json::json!({"request": "launch", "sessionId": -1}),
+        ] {
+            assert_eq!(check_start_mode(&config), Ok(()), "{config}");
         }
     }
 

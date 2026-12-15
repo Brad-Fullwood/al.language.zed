@@ -141,8 +141,9 @@ live in [ROADMAP.md](../ROADMAP.md).
   contract remains available for app-specific validation.
 - `debug start` from the CLI and the `al_debug` MCP tool runs in launch style and waits for the
   next Web client session. It has no attach, so a request with `breakOnNext` or `sessionId` is
-  refused. A named launch configuration that holds either field is accepted, and the field is not
-  used.
+  refused. A project configuration that asks for an attach, a snapshot capture or replay, a
+  `sessionId` or a `breakOnNext` other than `WebClient` is refused too, before a sign-in or a change
+  to the retained session. Start those from the editor's debug panel or through `al-lsp --dap`.
 - Native `.app` output matches `alc` on the measured fixtures: entry names, manifest, symbol file,
   documentation, translations and resources. `crates/al-emit/tests/fixtures/package` is a project
   with its `alc` package, and the ignored tests in `emit_differential.rs` build more projects with
