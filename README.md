@@ -505,7 +505,7 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
    later. Project diagnostics start after the answer.
 
-`make install` supports Linux and macOS. On Windows, clone the release tag in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed`, skip step 3, and `zed: install dev extension` on that clone downloads `al-lsp` from that release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download.
+`make install` supports Linux and macOS. On Windows, clone a published release in step 1 and skip step 3. Take the newest tag on the [releases page](https://github.com/Brad-Fullwood/al.language.zed/releases), for example `git clone --recurse-submodules --branch v0.4.0 https://github.com/Brad-Fullwood/al.language.zed`. `zed: install dev extension` on that clone downloads `al-lsp` from the same release. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download, so on Linux and macOS that clone needs `make install`.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 
