@@ -22,7 +22,7 @@ use crate::type_text::{TypeShape, TypeSubject};
 
 /// How deep sections nest inside an object. Deeper ones are left out, because
 /// each level is a native call and the source decides the depth.
-const MAX_SECTION_DEPTH: usize = 128;
+const MAX_SECTION_DEPTH: usize = 64;
 
 /// One declaration with documentation comments.
 #[derive(Debug, Clone)]

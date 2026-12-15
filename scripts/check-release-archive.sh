@@ -20,6 +20,27 @@ fail() {
     exit 1
 }
 
+# Extracts zip <1> into <2> and prints its names. Python reads it, because the
+# Windows runner has no unzip. Python writes a link as an ordinary file, so a
+# link is refused here.
+unpack_zip() {
+    local python
+    for python in python3 python; do
+        "$python" -c '' >/dev/null 2>&1 && break
+        python=
+    done
+    [ -n "$python" ] || fail "reading a .zip needs python3"
+    "$python" -I -c '
+import stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for entry in archive.infolist():
+        if stat.S_ISLNK(entry.external_attr >> 16):
+            sys.exit(f"check-release-archive: the archive holds a link: {entry.filename}")
+        sys.stdout.buffer.write(entry.filename.encode() + b"\n")
+    archive.extractall(sys.argv[2])
+' "$1" "$2"
+}
+
 [ "$#" -eq 2 ] || {
     echo "usage: $0 <archive> <digest list>" >&2
     exit 2
@@ -44,8 +65,7 @@ case "$name" in
         explorer=al-explorer
         ;;
     *.zip)
-        unzip -Z1 "$archive" >"$work/table"
-        unzip -q "$archive" -d "$work/files"
+        unpack_zip "$archive" "$work/files" >"$work/table"
         lsp=al-lsp.exe
         explorer=al-explorer.exe
         ;;
