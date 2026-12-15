@@ -363,6 +363,7 @@ LSP execute commands include:
 - `al.formatFile`
 - `al.lintFile`
 - `al.getStatus`
+- `al.doctor`
 - `al.reindex`
 - `al.compile`
 - `al.applyRecommendedSettings`
@@ -382,6 +383,8 @@ runnables in `languages/al/runnables.scm`. Every one of them runs `command = "al
 work once `al-explorer` is on `PATH`. Stable Zed task definitions cannot address a binary the
 extension downloaded into its own work directory. See
 [Language assets](Docs/features/language-assets.md#al-explorer-must-be-on-path) for the install step.
+Run the code action **AL: Doctor** in an AL file to check the setup, including whether the tasks will
+find `al-explorer`. The language server runs it, so it works before anything is installed.
 
 Two surfaces cover the same operations with no `PATH` install, because both run the `al-lsp` process
 the extension resolves for itself: LSP execute commands cover compilation, formatting, linting,
@@ -504,6 +507,9 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    them from that Business Central environment. Until the packages are there, references to them
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
    later. Project diagnostics start after the answer.
+4. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. `make install` puts it
+   in `~/.local/bin`. When a task would not find it, the server says so once, with the install step
+   for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
 
 `make install` supports Linux and macOS. On Windows, clone a published release in step 1 with `git clone --recurse-submodules --branch v0.5.0 https://github.com/Brad-Fullwood/al.language.zed` and skip step 3. `zed: install dev extension` on that clone downloads `al-lsp` from the same release. If the [releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list v0.5.0 yet, use the newest tag it lists. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download, so on Linux and macOS that clone needs `make install`.
 

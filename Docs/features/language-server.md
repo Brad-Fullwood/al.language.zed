@@ -148,11 +148,12 @@ startup and on `al.reindex`, and the other packages load.
 | `al.sortMembers` | Sort the members of a document, or show why it cannot be sorted safely |
 | `al.lintFile` | Re-publish diagnostics for a file |
 | `al.getStatus` | Health snapshot JSON (version, bridge presence, toolchain, indexed counts) |
+| `al.doctor` | Check the server, the project, ALTool, the .NET SDK, the index and whether a task finds `al-explorer`, and open the report. Also the code action "AL: Doctor" |
 | `al.reindex` | Re-run workspace init in the background (aborting any in-flight reindex) |
 | `al.compile` | Build the project (`alc` when the toolchain is found, else the native emitter, `al.useOfficialCompiler` forces either) |
 | `al.applyRecommendedSettings` | Add the recommended AL settings that the Zed settings file (`~/.config/zed/settings.json` on Linux) does not set yet, keep the values it already sets, add `al-lsp` to the AL language servers, keep a `.bak` copy of the old file, and write through a symbolic link |
 
-Zed starts the server only after you trust the project in Zed's Restricted Mode dialog ("Trust and Continue"). On the first open of an AL project with no AL settings in Zed, the server asks once whether to add the recommended settings to Zed's settings file. Project diagnostics start while the question is open. When symbol packages are missing, the server asks whether to download them and starts project diagnostics after the answer.
+Zed starts the server only after you trust the project in Zed's Restricted Mode dialog ("Trust and Continue"). On the first open of an AL project with no AL settings in Zed, the server asks once whether to add the recommended settings to Zed's settings file. Project diagnostics start while the question is open. After that question the server says once per user when the AL tasks would not find `al-explorer`, with the install step (`server/first_check.rs`). When symbol packages are missing, the server asks whether to download them and starts project diagnostics after the answer.
 
 ### CodeLens command IDs
 

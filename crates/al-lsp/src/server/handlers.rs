@@ -187,6 +187,17 @@ pub(crate) fn handle_code_action(
             }),
             ..Default::default()
         }));
+
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: super::first_check::DOCTOR.to_string(),
+            kind: Some(CodeActionKind::SOURCE),
+            command: Some(Command {
+                title: super::first_check::DOCTOR.to_string(),
+                command: "al.doctor".to_string(),
+                arguments: None,
+            }),
+            ..Default::default()
+        }));
     }
 
     if kind_requested(only, &CodeActionKind::REFACTOR) {

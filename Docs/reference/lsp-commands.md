@@ -55,6 +55,7 @@ receive the `source` actions (*AL: Format File*, *AL: Lint File*).
 | `al.sortMembers` | sort the members of a document. Argument: the document URI. Shows a warning with the reason when the document cannot be sorted safely |
 | `al.lintFile` | re-publish diagnostics for a file |
 | `al.getStatus` | health snapshot JSON |
+| `al.doctor` | check the setup and open the report. Returns `{ "path": "<report file>" }`. Needs no `al-explorer` |
 | `al.reindex` | re-run workspace init in background |
 | `al.compile` | build with `alc` when the toolchain is found, else the verified native emitter with structured diagnostics (`al.useOfficialCompiler` forces either) |
 | `al.applyRecommendedSettings` | add the recommended AL settings missing from Zed's `settings.json`, keep values already set, and keep a `.bak` copy |

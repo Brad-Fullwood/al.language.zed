@@ -340,6 +340,8 @@ pub struct LspClient {
     buffered_notifications: Vec<(String, Value)>,
     root_path: PathBuf,
     open_docs: HashMap<String, i32>, // uri -> version
+    /// The button pressed on a message that offers it, see [`press`](Self::press).
+    button: Option<String>,
     /// The server's `initialize` response, kept for capability checks.
     initialize_result: Value,
 }
@@ -358,6 +360,16 @@ impl LspClient {
         project_root: impl AsRef<Path>,
         snippet_support: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_with_env(project_root, snippet_support, &[]).await
+    }
+
+    /// Like [`spawn_with_snippets`](Self::spawn_with_snippets), with variables
+    /// set on top of this process's environment.
+    pub async fn spawn_with_env(
+        project_root: impl AsRef<Path>,
+        snippet_support: bool,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let binary = find_binary();
         let root_path = project_root.as_ref().to_path_buf();
 
@@ -367,7 +379,8 @@ impl LspClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .current_dir(&root_path);
+            .current_dir(&root_path)
+            .envs(env.iter().copied());
         // Only force RUST_LOG=debug if the test author hasn't already set it.
         // Allows quiet CI runs via `RUST_LOG=warn cargo test -p al-test-harness`.
         if std::env::var_os("RUST_LOG").is_none() {
@@ -424,6 +437,7 @@ impl LspClient {
             buffered_notifications: Vec::new(),
             root_path,
             open_docs: HashMap::new(),
+            button: None,
             initialize_result: Value::Null,
         }
     }
@@ -495,21 +509,7 @@ impl LspClient {
             // The server blocks on window/showMessageRequest (e.g. "download packages?")
             // until it receives a response; reply with null so we don't deadlock.
             while let Ok((method, params)) = self.notifications.try_recv() {
-                if let Some(req_id) = params.get("__server_req_id__") {
-                    tracing::debug!(method = %method, "harness: auto-dismissing server request during init");
-                    let response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": serde_json::Value::Null
-                    });
-                    let writer = self
-                        .writer
-                        .as_mut()
-                        .ok_or("writer closed while replying to server initialization request")?;
-                    send_message(writer, &response).await?;
-                } else {
-                    self.buffered_notifications.push((method, params));
-                }
+                self.receive(method, params).await?;
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -1137,10 +1137,43 @@ impl LspClient {
         self.request(method, params).await
     }
 
+    /// Keep a message from the server, and answer it when it is a request: with
+    /// the button [`press`](Self::press) named, or with null.
+    async fn receive(
+        &mut self,
+        method: String,
+        mut params: Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let req_id = params
+            .as_object_mut()
+            .and_then(|map| map.remove("__server_req_id__"));
+        if let Some(req_id) = req_id {
+            let button = self.button.as_deref().and_then(|button| {
+                let actions = params["actions"].as_array()?;
+                actions.iter().find(|action| action["title"] == button)
+            });
+            let reply = serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": button });
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or("writer closed while replying to a server request")?;
+            send_message(writer, &reply).await?;
+        }
+        self.buffered_notifications.push((method, params));
+        Ok(())
+    }
+
+    /// Press the button `title` on each later message that offers it, while
+    /// [`execute_command_answering_requests`](Self::execute_command_answering_requests) runs.
+    pub fn press(&mut self, title: &str) {
+        self.button = Some(title.to_string());
+    }
+
     /// `workspace/executeCommand` for a command that asks the editor to do
     /// something (`window/showDocument`, `window/showMessageRequest`) and waits
     /// for the answer. Each such server request is answered with a null result,
     /// as an editor that shows the document would, so the command completes.
+    /// The requests stay in [`drain_notifications`](Self::drain_notifications).
     pub async fn execute_command_answering_requests(
         &mut self,
         command: &str,
@@ -1163,16 +1196,8 @@ impl LspClient {
         let response = loop {
             tokio::select! {
                 answer = &mut rx => break answer.map_err(|_| "channel closed")?,
-                Some((_, params)) = self.notifications.recv() => {
-                    if let Some(req_id) = params.get("__server_req_id__") {
-                        let reply = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": Value::Null,
-                        });
-                        let writer = self.writer.as_mut().ok_or("writer closed")?;
-                        send_message(writer, &reply).await?;
-                    }
+                Some((method, params)) = self.notifications.recv() => {
+                    self.receive(method, params).await?;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     return Err(format!(

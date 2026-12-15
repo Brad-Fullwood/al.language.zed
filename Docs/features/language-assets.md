@@ -50,7 +50,16 @@ resolve only once `al-explorer` is on `PATH`. Run `make install`, which copies `
 it installs a release (`prune_release_dirs` in `src/lib.rs`).
 
 Until that is done the task entries appear in the picker and fail with "command not found". The
-same operations are also available without `PATH` through LSP commands (`al.downloadSymbols`,
+server looks for `al-explorer` when a project opens: on the `PATH` Zed gives it, and on Linux and
+macOS also through the login shell that runs the tasks. When neither has it, one message per user
+gives the install step for the platform and shell and a button that opens the
+report described below. The task **AL: Doctor** is an `al-explorer`
+command too, so a new install starts with the code action of the same name in an AL file
+(`al.doctor`). It opens a report about the server, the project, ALTool, the .NET SDK, the index and
+`al-explorer`, with the install step for what is missing. Remove `al-lsp/.explorer-notice-shown` in
+the user data folder to see the message again.
+
+The same operations are also available without `PATH` through LSP commands (`al.downloadSymbols`,
 `al.compile`, …) and the resolved **AL Tools** MCP server, neither of which needs the sidecar.
 
 ## Snippets
