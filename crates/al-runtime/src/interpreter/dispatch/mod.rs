@@ -39,7 +39,7 @@ pub use frames::{bind_object_globals, bind_procedure_locals};
 pub use routing::{dispatch_call, supports_global_builtin, GLOBAL_BUILTINS};
 pub use workspace_procedure::object_declaration_named;
 
-pub(crate) use datetime::{clock_current_datetime, clock_time, clock_today};
+pub(crate) use datetime::clock_time;
 pub(crate) use frames::declared_text_length;
 pub(crate) use render::{render_value, render_value_xml, substitute_placeholders_with};
 pub(crate) use routing::dispatch_call_scoped;
@@ -221,6 +221,10 @@ pub struct DispatchCtx {
     /// The workspace's event subscribers, indexed on first raise.
     #[doc(hidden)]
     pub event_subscribers: Option<Arc<events::SubscriberIndex>>,
+    /// The procedures of each workspace object called so far, by lowercased
+    /// object name, each with the parse it was read from.
+    #[doc(hidden)]
+    pub object_procedures: HashMap<String, Arc<workspace_procedure::ObjectProcedures>>,
     /// The workspace's table relations, indexed on the first rename.
     #[doc(hidden)]
     pub relations: Option<Arc<crate::interpreter::records::RelationIndex>>,
@@ -285,6 +289,7 @@ impl DispatchCtx {
             random_state: DEFAULT_RANDOM_SEED,
             expr_fragment_cache: HashMap::new(),
             event_subscribers: None,
+            object_procedures: HashMap::new(),
             relations: None,
             json: Default::default(),
             codeunit_instances: HashMap::new(),

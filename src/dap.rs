@@ -1,6 +1,12 @@
 use serde_json::{json, Value};
 use zed_extension_api as zed;
 
+/// The adapter's own rules for the session kind, so a malformed configuration
+/// fails here before al-lsp starts.
+#[path = "../crates/al-dap/src/dap/request_mode.rs"]
+mod request_mode;
+use request_mode::RequestMode;
+
 /// Parse and validate a debug task's raw JSON configuration string. Pulled out
 /// of `build_dap_binary` so its error paths (malformed JSON, non-object
 /// config) are unit-testable without a `zed::Worktree` — a WASM host
@@ -116,15 +122,15 @@ pub fn build_dap_binary(
 }
 
 pub fn dap_request_kind(config: Value) -> zed::Result<zed::StartDebuggingRequestArgumentsRequest> {
-    let request = config
-        .get("request")
-        .and_then(|r| r.as_str())
-        .unwrap_or("launch");
-
-    match request {
-        "attach" => Ok(zed::StartDebuggingRequestArgumentsRequest::Attach),
-        "launch" => Ok(zed::StartDebuggingRequestArgumentsRequest::Launch),
-        other => Err(format!("AL DAP: unsupported request type `{other}`")),
+    let command = request_mode::requested_command(&config);
+    let mode = command.and_then(|command| request_mode::request_mode(command, &config));
+    match mode.map_err(|error| format!("AL DAP: {error}"))? {
+        RequestMode::Attach | RequestMode::Capture => {
+            Ok(zed::StartDebuggingRequestArgumentsRequest::Attach)
+        }
+        RequestMode::Launch | RequestMode::Replay => {
+            Ok(zed::StartDebuggingRequestArgumentsRequest::Launch)
+        }
     }
 }
 
@@ -401,6 +407,22 @@ mod tests {
     fn dap_request_kind_passes_a_capture_attach_and_a_replay_launch() {
         for (config, expected) in snapshot_configs() {
             assert_eq!(dap_request_kind(config).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dap_request_kind_rejects_a_malformed_session_kind() {
+        for config in [
+            json!({ "request": false }),
+            json!({ "request": "" }),
+            json!({ "request": "launch", "snapshotFileName": false }),
+            json!({ "request": "launch", "snapshotFileName": "" }),
+            json!({ "request": "attach", "snapshotFileName": "a.zip" }),
+            json!({ "request": "attach", "snapshot": false }),
+            json!({ "request": "launch", "snapshot": "capture" }),
+        ] {
+            let error = dap_request_kind(config.clone()).expect_err(&config.to_string());
+            assert!(error.starts_with("AL DAP: "), "{error}");
         }
     }
 

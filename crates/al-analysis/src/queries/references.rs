@@ -1,5 +1,6 @@
 //! Find references query.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
@@ -54,6 +55,18 @@ pub fn references(
                 });
             }
         }
+        for r in super::rename::handler_list_uses(
+            file_uri,
+            ftext,
+            ftree,
+            std::slice::from_ref(&cursor_decl),
+            clean_name,
+        ) {
+            locations.push(Location {
+                uri: file_uri.clone(),
+                range: al_syntax::ts_range_to_syntax(&r, bytes).into(),
+            });
+        }
         // Event subscribers name the event via a string literal inside
         // `[EventSubscriber(...)]`, which the identifier walk cannot see (audit
         // 2026-06-20); surface them so `references` on an event lists its
@@ -68,10 +81,7 @@ pub fn references(
                     continue;
                 };
                 // On a subscriber's literal the cursor name keeps its quotes.
-                if event
-                    .name
-                    .eq_ignore_ascii_case(clean_name.trim_matches('\''))
-                {
+                if event.name.is_identifier(clean_name.trim_matches('\'')) {
                     locations.push(Location {
                         uri: file_uri.clone(),
                         range: al_syntax::ts_range_to_syntax(&event.range, bytes).into(),

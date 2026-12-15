@@ -94,12 +94,24 @@ path uses LSP handlers directly and does not go through the daemon. See
   the number that decides whether a daemon is worth restarting. The per-structure totals beside
   them count only allocations the workspace owns. Current resident size comes from `/proc/self/status`
   on Linux and is null elsewhere. The peak comes from `getrusage` on every Unix.
-- **Startup and refresh:** a workspace `.al` file that cannot be read, is not valid UTF-8 or is
-  over the per-file size cap is left out of the index with a warning naming it, and the other
-  files are indexed. A file the document store rejects (over `maxDocumentSizeBytes`, or without a
+- **Startup and refresh:** a workspace `.al` file that cannot be read, is neither UTF-8 nor UTF-16
+  with a byte order mark, or is over 50 MiB is left out of the index, and the other files are
+  indexed. A file the document store rejects (over `maxDocumentSizeBytes`, or without a
   file URI) is skipped the same way. Daemon and MCP startup continue, and a skipped file is read
-  again on the next request. A file that changes while it is read keeps its previous indexed text
-  and is read again on the next request.
+  again on the next request. A file that changes while it is read is read again, and after a few
+  tries keeps its previous indexed text until the next request.
+- **Incomplete index:** while a source file is left out, or the project could not be scanned (more
+  than 10,000 `.al` files, more than the total size limit, a folder that cannot be listed), every
+  response whose result depends on the index carries a top-level `warnings` array next to `result`
+  that names the files and the reason. `al-explorer` prints it to stderr, MCP puts it in
+  `diagnostics`, and the editor shows one message per change of the missing files. `freeIds`, and
+  `generate` without an `id`, refuse, because the missing file can hold the ID. The file and size
+  limits are fixed: open the folder of one app, or move AL files that are not part of the app
+  into a folder whose name starts with a dot. The next request after the repair answers without
+  the warning. The other responses have no `warnings` field.
+- **UTF-16 source:** the Microsoft compiler reads UTF-16 with a byte order mark, so such a file is
+  decoded for the index, search and navigation. The commands that write source write UTF-8, so
+  `format`, `fix`, `sortMembers`, code actions and a rename that would change the file are refused.
 - **Changes on disk:** before each request other than `handshake`, `ping` and `shutdown` the
   daemon reads what changed in the project since the last one. A metadata walk reads each `.al` file that is new or whose size or mtime moved,
   and drops deleted ones. `app.json`, `.zed/debug.json` and `.vscode/launch.json` are hashed by
@@ -136,6 +148,8 @@ focused submodules:
 - `lsp_dispatch.rs`: the LSP-style queries (hover, definition, references, implementations,
   completions, signatureHelp, rename, documentSymbols, foldingRanges, semanticTokens, inlayHints,
   codeActions, search, object, byId, events, subscribers, composed, packages, deps).
+  `rename` also answers `sourceDigests`, the SHA-256 of the text of each edited file by URI. A client
+  that writes the edit compares them with the files first.
 - `build_dispatch/`: build, analysis, codegen, fixes, ID allocation, symbol/auth, tests, and XLIFF
   (`mod.rs`, `build/`, `codegen.rs`, `fixes.rs`, `free_ids.rs`, `symbols_auth.rs`, `tests_dispatch/`,
   `xliff.rs`).

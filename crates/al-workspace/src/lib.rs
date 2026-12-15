@@ -2,6 +2,7 @@
 //!
 //! Per-project documents, symbols, configuration, and semantic state.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,8 +24,9 @@ pub use dependency_sources::{
 };
 pub use doctor::{doctor, DoctorReport, ProjectInfo, ToolchainInfo};
 pub use semantic_lifecycle::{
-    ensure_builtins_loaded, ensure_error_codes_loaded, get_or_init_bridge, restart_bridge,
-    restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
+    ensure_builtins_loaded, ensure_error_codes_loaded, fetch_builtins, get_or_init_bridge,
+    restart_bridge, restart_bridge_if_current, restart_can_help, set_builtins, set_toolchain,
+    shutdown_bridge, MAX_RESTARTS,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
 pub use sent_diagnostics::SentDiagnostics;
@@ -48,7 +50,7 @@ use al_insight::index::CallGraph;
 use al_project::config::AlConfig;
 use al_semantic::SemanticCache;
 use al_source::documents::DocumentStore;
-use al_source::file_index::FileIndex;
+use al_source::file_index::{FileIndex, IndexGap};
 
 /// Callback for surfacing bridge/toolchain notifications to the user.
 ///
@@ -451,6 +453,9 @@ pub struct Workspace {
     /// initialize multiple in-process CLR bridge generations.
     semantic_lifecycle_lock: tokio::sync::Mutex<()>,
     pub file_index: Arc<FileIndex>,
+    /// The directory the daemon was started for, which its per-request refresh
+    /// scans when the workspace has no app.json project.
+    pub scan_root: std::sync::OnceLock<PathBuf>,
     /// Serializes publication of a fully staged source/package/project
     /// generation. LSP request handlers hold a read guard while querying; a
     /// reindex holds the write guard only for the final in-memory swap.
@@ -478,8 +483,8 @@ pub struct Workspace {
     pub config: RwLock<AlConfig>,
     /// Builtins loaded once at init, read-only afterward.
     pub builtins: std::sync::RwLock<Arc<Vec<BuiltinType>>>,
-    /// Compiler error codes -- code -> description mapping for diagnostic enrichment.
-    pub error_codes: DashMap<String, String>,
+    /// The compiler's error codes by code, for the `errorCodes` method.
+    pub error_codes: DashMap<String, al_semantic::ErrorCodeInfo>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
     pub bridge_restart_count: std::sync::atomic::AtomicU32,
     /// Builds the bridge value in tests instead of loading the runtime.
@@ -488,6 +493,8 @@ pub struct Workspace {
     /// One-shot guard for user-visible initialization failure notifications.
     pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
+    /// The packages of the published generation that could not be read.
+    pub package_load_failures: std::sync::RwLock<Vec<al_symbols::PackageLoadFailure>>,
     /// In-memory cache of builtin types indexed by name for O(1) lookups.
     pub semantic_cache: std::sync::RwLock<SemanticCache>,
     /// The daemon's native debug session. Its methods take `&mut self`, so each
@@ -643,6 +650,7 @@ impl Workspace {
             toolchain: RwLock::new(None),
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
+            scan_root: std::sync::OnceLock::new(),
             semantic: RwLock::new(None),
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
@@ -658,6 +666,7 @@ impl Workspace {
             bridge_factory: std::sync::OnceLock::new(),
             semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
             package_info: std::sync::RwLock::new(Vec::new()),
+            package_load_failures: std::sync::RwLock::new(Vec::new()),
             semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
             debug_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             notify_sink: std::sync::OnceLock::new(),
@@ -719,12 +728,21 @@ impl Workspace {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// Replace the complete package inventory for a published generation.
+    /// Replace the complete package inventory for a published generation:
+    /// the loaded packages, and the ones that could not be read.
     ///
     /// The inventory is derived from the validated package batch. If an older
     /// writer panicked, the replacement payload is complete, so overwriting the
     /// inaccessible value and clearing the poison is safe.
-    pub fn replace_package_info(&self, packages: Vec<PackageInfo>) {
+    pub fn replace_package_info(
+        &self,
+        packages: Vec<PackageInfo>,
+        failures: Vec<al_symbols::PackageLoadFailure>,
+    ) {
+        *self
+            .package_load_failures
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = failures;
         match self.package_info.write() {
             Ok(mut guard) => *guard = packages,
             Err(poisoned) => {
@@ -1658,7 +1676,7 @@ pub async fn initialize_core_workspace(
                     "workspace: skipping unreadable symbol package"
                 );
             }
-            package_load_failures = failures;
+            package_load_failures.clone_from(&failures);
             total_symbols = loaded.iter().map(|p| p.object_count).sum();
             package_count = loaded.len();
             tracing::info!(
@@ -1673,7 +1691,7 @@ pub async fn initialize_core_workspace(
             workspace.invalidate_insight_graph();
 
             let pkg_info: Vec<PackageInfo> = loaded.iter().map(PackageInfo::from).collect();
-            workspace.replace_package_info(pkg_info);
+            workspace.replace_package_info(pkg_info, failures);
 
             // Scan workspace .al files. The helper runs the synchronous walk
             // in block_in_place because this still holds the &Workspace borrow.
@@ -1704,7 +1722,7 @@ pub async fn initialize_core_workspace(
     let has_toolchain = match al_project::toolchain::find_toolchain_for(Some(project_root)) {
         Ok(tc) => {
             tracing::info!(version = %tc.version, "workspace: toolchain found");
-            *workspace.toolchain.write().await = Some(tc);
+            set_toolchain(workspace, tc).await;
             true
         }
         Err(e) => {
@@ -1743,7 +1761,7 @@ fn file_object_identities(
             (
                 info.kind.to_ascii_lowercase(),
                 info.id,
-                info.name.to_ascii_lowercase(),
+                info.name.identifier_key(),
             )
         })
         .collect()
@@ -1881,11 +1899,11 @@ fn scan_workspace_files(
 
 /// Log each file a scan set aside. It stays out of the index until a later
 /// scan reads it cleanly.
-fn warn_skipped_files(skipped: &[(PathBuf, String)]) {
-    for (path, reason) in skipped {
+fn warn_skipped_files(skipped: &[IndexGap]) {
+    for gap in skipped {
         tracing::warn!(
-            path = %path.display(),
-            reason = %reason,
+            path = %gap.path.display(),
+            reason = %gap.message,
             "workspace: AL file skipped, not indexed"
         );
     }
@@ -2093,7 +2111,8 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     project.packages_dir = staged_project.packages_dir;
     project.packages = staged_project.packages;
     workspace.symbols.replace_with(&symbols);
-    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect());
+    let failed_packages = failures.len();
+    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect(), failures);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
@@ -2103,26 +2122,32 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     tracing::info!(
         root = %root.display(),
         packages = loaded.len(),
-        failed_packages = failures.len(),
+        failed_packages,
         symbols = workspace.symbols.len(),
         "workspace: the symbol package folders changed on disk and their packages were loaded again"
     );
 }
 
+/// What [`al_source::file_index::read_source`] answered for one file.
+pub type DiskRead =
+    Result<Option<al_source::file_index::SourceText>, al_source::file_index::ScanError>;
+
 /// Apply files the editor reported changed on disk and does not have open:
-/// `Some(text)` re-indexes the file, `None` drops it. Then invalidate what
-/// was derived from them, as [`refresh_workspace_files`] does.
-pub fn apply_disk_changes(
-    workspace: &Workspace,
-    changes: Vec<(std::path::PathBuf, Option<String>)>,
-) {
+/// source re-indexes the file, `None` drops it, and a failed read drops it and
+/// records the file as missing from the index. Then invalidate what was
+/// derived from them, as [`refresh_workspace_files`] does.
+pub fn apply_disk_changes(workspace: &Workspace, changes: Vec<(PathBuf, DiskRead)>) {
     if changes.is_empty() {
         return;
     }
-    for (path, text) in changes {
-        match text {
-            Some(text) => workspace.file_index.add_file(path, text),
-            None => workspace.file_index.remove_file(&path),
+    for (path, read) in changes {
+        match read {
+            Ok(Some(source)) => workspace.file_index.add_source(path, source),
+            Ok(None) => workspace.file_index.remove_file(&path),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "workspace: changed AL file not read");
+                workspace.file_index.record_unread_file(&path, &error);
+            }
         }
     }
     forget_vanished_workspace_objects(workspace);

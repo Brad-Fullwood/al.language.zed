@@ -157,7 +157,8 @@ fn check_edit(
         text,
         applied.err()
     );
-    let expected = format!("{}{marker}{}", &text[..rs], &text[re..]);
+    // The store hands out a lone carriage return as a line feed.
+    let expected = al_syntax::lone_cr_to_lf(format!("{}{marker}{}", &text[..rs], &text[re..]));
     prop_assert_eq!(
         store.get_text(&u).unwrap(),
         expected,
@@ -192,7 +193,7 @@ proptest! {
             text: String::new(),
         };
         if store.apply_changes(&u, &[change]).is_ok() {
-            prop_assert_eq!(store.get_text(&u).unwrap(), text);
+            prop_assert_eq!(store.get_text(&u).unwrap(), al_syntax::lone_cr_to_lf(text));
         }
     }
 
@@ -241,7 +242,7 @@ proptest! {
             text: covered,
         };
         if store.apply_changes(&u, &[change]).is_ok() {
-            prop_assert_eq!(store.get_text(&u).unwrap(), text);
+            prop_assert_eq!(store.get_text(&u).unwrap(), al_syntax::lone_cr_to_lf(text));
         }
     }
 }

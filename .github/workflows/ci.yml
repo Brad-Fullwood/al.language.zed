@@ -190,6 +190,15 @@ jobs:
         with:
           arguments: --workspace
 
+      # The grammar generator has its own Cargo.lock outside the workspace.
+      # scripts/check-dependency-policy.sh runs the same checks for a release.
+      - name: Run cargo-deny for the grammar generator
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: tree-sitter-al/generator/Cargo.toml
+          arguments: --all-features
+          command: check advisories
+
       # A dependency nothing uses still compiles, still reaches cargo-deny,
       # and hides which crate owns a capability: al-lsp carried thirteen
       # after the al-core split moved their code elsewhere.
@@ -345,8 +354,12 @@ jobs:
       - name: Install cross
         run: cargo install cross --version 0.2.5 --locked
 
+      # The restore also downloads the pinned .NET host package for the cross
+      # build script, which checks its recorded hash.
       - name: Pre-build semantic bridge on host (cross)
-        run: dotnet build crates/al-semantic/bridge/AlBridge.csproj -c Release --nologo -o "$GITHUB_WORKSPACE/prebuilt-bridge"
+        env:
+          NUGET_PACKAGES: ${{ github.workspace }}/prebuilt-nuget
+        run: dotnet build crates/al-semantic/bridge/AlBridge.csproj -c Release --nologo -o "$GITHUB_WORKSPACE/prebuilt-bridge" -p:AlNethostRid=linux-x64
 
       # The build script runs inside the cross image, so it gets the commit from
       # AL_BUILD_HASH instead of running git there. 12 characters, as the
@@ -358,7 +371,8 @@ jobs:
       - name: Build al-lsp binary (cross)
         env:
           AL_BRIDGE_PREBUILT: ${{ github.workspace }}/prebuilt-bridge
-          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge -e AL_BUILD_HASH"
+          NUGET_PACKAGES: ${{ github.workspace }}/prebuilt-nuget
+          CROSS_CONTAINER_OPTS: "-e AL_BRIDGE_PREBUILT=${{ github.workspace }}/prebuilt-bridge -e NUGET_PACKAGES=${{ github.workspace }}/prebuilt-nuget -e AL_BUILD_HASH"
         run: cross build -p al-lsp --bin al-lsp --release --features semantic --target x86_64-unknown-linux-gnu --locked
 
       - name: Build al-explorer binary (cross)

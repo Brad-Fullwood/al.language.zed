@@ -20,7 +20,7 @@ mod workspace_lifecycle_tests {
             ..Default::default()
         }]);
 
-        apply_disk_changes(&workspace, vec![(path, None)]);
+        apply_disk_changes(&workspace, vec![(path, Ok(None))]);
 
         assert!(workspace.symbols.find_by_name("Probe").is_none());
     }
@@ -819,9 +819,14 @@ mod workspace_lifecycle_tests {
             version: "1.0.0.0".to_string(),
             object_count: 42,
         });
-        workspace
-            .error_codes
-            .insert("AL0118".to_string(), "Unknown identifier".to_string());
+        workspace.error_codes.insert(
+            "AL0118".to_string(),
+            al_semantic::ErrorCodeInfo {
+                code: "AL0118".to_string(),
+                message: "Unknown identifier".to_string(),
+                severity: "error".to_string(),
+            },
+        );
 
         let stats = workspace.memory_stats().unwrap();
         assert_eq!(stats.package_count, 1, "one package must be counted");

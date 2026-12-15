@@ -11,6 +11,7 @@
 //! for `.alpackages` versions. A throwaway `FileIndex` parses cached package
 //! files with the same code, so there is no second object header parser.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 
 use al_dap::dap::native_dap::{bc_object_type, kind_to_object_type};
@@ -298,7 +299,7 @@ fn objects_named(
         .into_iter()
         .filter(|(_, info)| {
             kind_to_object_type(&info.kind.to_ascii_lowercase()) == object_type
-                && info.name.eq_ignore_ascii_case(name)
+                && info.name.is_identifier(name)
         })
         .filter_map(|(_, info)| i32::try_from(info.id?).ok())
         .collect();

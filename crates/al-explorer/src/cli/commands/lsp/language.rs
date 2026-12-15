@@ -3,24 +3,39 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+use super::workspace_edit::apply_rename;
 use crate::cli::commands::*;
 
-pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
+/// What one `lint` invocation covers.
+#[derive(Clone, Copy)]
+pub enum LintTarget<'a> {
+    /// One file, or every `.al` file below one directory.
+    Path(&'a str),
+    Project,
+}
+
+pub fn cmd_lint(target: LintTarget<'_>, json: bool) -> ExitCode {
+    // `many` is the response with one row per file, where a single file answers
+    // with its diagnostics alone.
+    let (params, file, many) = match target {
+        LintTarget::Project => (serde_json::json!({ "all": true }), None, true),
+        LintTarget::Path(path) => {
+            let uri = match file_to_uri(path) {
+                Ok(uri) => uri,
+                Err(error) => return report_error(&error, json),
+            };
+            let directory = std::path::Path::new(path).is_dir();
+            let key = if directory { "directory" } else { "uri" };
+            (serde_json::json!({ key: uri }), Some(path), directory)
+        }
+    };
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
-    let mut params = serde_json::json!({ "all": all });
-    if let Some(f) = file {
-        let uri = match file_to_uri(f) {
-            Ok(uri) => uri,
-            Err(error) => return report_error(&error, json),
-        };
-        params["uri"] = serde_json::json!(uri);
-    }
     match request_checked(&mut client, "lint", Some(params)) {
         Ok(result) => {
-            let diagnostic_count: usize = match lint_diagnostic_count(&result, all) {
+            let diagnostic_count: usize = match lint_diagnostic_count(&result, many) {
                 Ok(count) => count,
                 Err(error) => return report_error(&error, json),
             };
@@ -32,7 +47,7 @@ pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
                     ExitCode::SUCCESS
                 };
             }
-            if all {
+            if many {
                 if let Some(files) = list_rows(&result).as_array() {
                     for file_result in files {
                         let fname = file_result
@@ -74,11 +89,11 @@ pub fn cmd_lint(file: Option<&str>, all: bool, json: bool) -> ExitCode {
     }
 }
 
-fn lint_diagnostic_count(result: &serde_json::Value, all: bool) -> Result<usize, String> {
+fn lint_diagnostic_count(result: &serde_json::Value, many: bool) -> Result<usize, String> {
     let files_or_diagnostics = result
         .as_array()
         .ok_or_else(|| "validated lint response was not an array".to_string())?;
-    if !all {
+    if !many {
         return Ok(files_or_diagnostics.len());
     }
     files_or_diagnostics
@@ -95,6 +110,17 @@ fn lint_diagnostic_count(result: &serde_json::Value, all: bool) -> Result<usize,
         })
 }
 
+/// A command that rewrites one file names its project-wide form when it gets a
+/// directory.
+pub(super) fn refuse_directory(command: &str, path: &str) -> Result<(), String> {
+    if std::path::Path::new(path).is_dir() {
+        return Err(format!(
+            "'{path}' is a directory. `{command}` takes one file, or --all for the whole project"
+        ));
+    }
+    Ok(())
+}
+
 pub fn cmd_format(file: Option<&str>, check: bool, stdin: bool, all: bool, json: bool) -> ExitCode {
     if stdin {
         return cmd_format_stdin(check, json);
@@ -106,6 +132,9 @@ pub fn cmd_format(file: Option<&str>, check: bool, stdin: bool, all: bool, json:
     let Some(file) = file else {
         return report_error("No file specified. Use --stdin or --all.", json);
     };
+    if let Err(error) = refuse_directory("format", file) {
+        return report_error(&error, json);
+    }
 
     let mut client = match connect(None) {
         Ok(c) => c,
@@ -633,7 +662,9 @@ pub fn cmd_rename(
                 return exit_code;
             }
             if json {
-                let (value, code) = rename_outcome(&result, json, dry_run, apply_workspace_edit);
+                let (value, code) = rename_outcome(&result, json, dry_run, |changes| {
+                    apply_rename(changes, &result["sourceDigests"])
+                });
                 if code == ExitCode::SUCCESS {
                     print_json(&value);
                 }
@@ -654,7 +685,8 @@ pub fn cmd_rename(
                     }
                     eprintln!("\n{total_edits} total edits (dry run, not applied)");
                 } else {
-                    let files_changed: usize = match apply_workspace_edit(changes) {
+                    let files_changed: usize = match apply_rename(changes, &result["sourceDigests"])
+                    {
                         Ok(files_changed) => files_changed,
                         Err(e) => {
                             eprintln!("Error applying edits: {}", terminal_text(&e));
@@ -716,252 +748,9 @@ fn rename_outcome(
     (value, ExitCode::SUCCESS)
 }
 
-/// Apply a WorkspaceEdit `changes` map to disk.
-///
-/// Each key is a `file://` URI and each value is an array of LSP TextEdit
-/// objects (`{ range: { start, end }, newText }`).  Edits are applied in
-/// reverse position order so that later offsets are not invalidated by earlier
-/// mutations.  Returns the number of files that were written.
-///
-/// The whole edit is all-or-nothing. Every file's new content is computed
-/// first, then written; a rename touching five files whose third is read-only
-/// used to leave the first two rewritten, exit 1, and hand the user a
-/// workspace carrying both the old and the new name.
-fn apply_workspace_edit(
-    changes: &serde_json::Map<String, serde_json::Value>,
-) -> Result<usize, String> {
-    let mut staged: Vec<(std::path::PathBuf, String)> = Vec::new();
-
-    for (uri, edits_val) in changes {
-        let edits = match edits_val.as_array() {
-            Some(a) if !a.is_empty() => a,
-            _ => continue,
-        };
-
-        let path = url::Url::parse(uri)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .ok_or_else(|| format!("Cannot resolve URI to file path: {uri}"))?;
-
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-
-        let lines: Vec<&str> = content.split('\n').collect();
-
-        /// Convert a 0-based LSP (line, character) — where character is a
-        /// UTF-16 code unit index — to a byte offset in `content`.
-        fn lsp_pos_to_byte_offset(
-            lines: &[&str],
-            line: u64,
-            character: u64,
-        ) -> Result<usize, String> {
-            if line as usize >= lines.len() {
-                // Position is past EOF — clamp to end of content.
-                return Ok(lines
-                    .iter()
-                    .map(|l| l.len() + 1)
-                    .sum::<usize>()
-                    .saturating_sub(1));
-            }
-            let line_start: usize = lines[..line as usize]
-                .iter()
-                .map(|l| l.len() + 1) // +1 for the '\n' we split on
-                .sum();
-            let line_str = lines[line as usize];
-            let mut utf16_count = 0u64;
-            for (byte_pos, ch) in line_str.char_indices() {
-                if utf16_count >= character {
-                    return Ok(line_start + byte_pos);
-                }
-                utf16_count += ch.len_utf16() as u64;
-            }
-            // character is at or beyond the end of the line.
-            Ok(line_start + line_str.len())
-        }
-
-        // Parse and sort edits in reverse start-position order so that
-        // applying them from the end does not shift the offsets of earlier edits.
-        let mut parsed_edits: Vec<(u64, u64, u64, u64, &str)> = edits
-            .iter()
-            .map(|e| {
-                let range = e.get("range").ok_or("missing range")?;
-                let start = range.get("start").ok_or("missing start")?;
-                let end = range.get("end").ok_or("missing end")?;
-                let sl = start
-                    .get("line")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("missing start.line")?;
-                let sc = start
-                    .get("character")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("missing start.character")?;
-                let el = end
-                    .get("line")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("missing end.line")?;
-                let ec = end
-                    .get("character")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("missing end.character")?;
-                let new_text = e
-                    .get("newText")
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing newText")?;
-                Ok((sl, sc, el, ec, new_text))
-            })
-            .collect::<Result<_, &str>>()
-            .map_err(|e| format!("Invalid edit in {uri}: {e}"))?;
-
-        parsed_edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-
-        // Pre-compute all byte ranges from the *original* lines before any
-        // mutation so that later edits don't shift the offsets used by earlier
-        // ones.  The edits are already sorted descending, so applying them in
-        // order produces correct results.
-        let mut byte_ranges: Vec<(usize, usize, &str)> = Vec::with_capacity(parsed_edits.len());
-        for (sl, sc, el, ec, new_text) in &parsed_edits {
-            let start_byte = lsp_pos_to_byte_offset(&lines, *sl, *sc)?;
-            let end_byte = lsp_pos_to_byte_offset(&lines, *el, *ec)?;
-            if start_byte > content.len() || end_byte > content.len() || start_byte > end_byte {
-                return Err(format!(
-                    "Edit range out of bounds in {uri}: {sl}:{sc}-{el}:{ec}"
-                ));
-            }
-            byte_ranges.push((start_byte, end_byte, new_text));
-        }
-
-        let mut new_content = content.clone();
-        for (start_byte, end_byte, new_text) in byte_ranges {
-            new_content.replace_range(start_byte..end_byte, new_text);
-        }
-
-        if new_content != content {
-            staged.push((path, new_content));
-        }
-    }
-
-    write_all_or_nothing(staged)
-}
-
-/// Write every staged `(path, content)` pair, or none of them.
-///
-/// Each file is written to a temp file in its own directory and persisted over
-/// the original, so a crash mid-write cannot truncate a source file. If any
-/// write fails, the files already persisted are restored from the contents read
-/// before the first write.
-fn write_all_or_nothing(staged: Vec<(std::path::PathBuf, String)>) -> Result<usize, String> {
-    let mut rollback: Vec<(std::path::PathBuf, String)> = Vec::with_capacity(staged.len());
-    for (path, new_content) in &staged {
-        let previous = std::fs::read_to_string(path)
-            .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-        match persist_atomically(path, new_content) {
-            Ok(()) => rollback.push((path.clone(), previous)),
-            Err(error) => {
-                let mut report = error;
-                for (done, content) in rollback.iter().rev() {
-                    if let Err(error) = persist_atomically(done, content) {
-                        report.push_str(&format!(
-                            "\nand {} could not be rolled back: {error}",
-                            done.display()
-                        ));
-                    }
-                }
-                return Err(report);
-            }
-        }
-    }
-    Ok(staged.len())
-}
-
-/// Replace `path`'s contents through a temp file in the same directory.
-fn persist_atomically(path: &std::path::Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
-
-    let directory = path.parent().unwrap_or(std::path::Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("Cannot stage {}: {error}", path.display()))?;
-    temp.write_all(content.as_bytes())
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-    // `NamedTempFile` is 0600; a source file must keep the mode it had.
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(temp.path(), metadata.permissions());
-    }
-    temp.persist(path)
-        .map_err(|error| format!("Cannot replace {}: {error}", path.display()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod exit_status_tests {
     use super::*;
-
-    /// A `changes` map renaming `old` to `new` on line 0 of each file.
-    fn rename_edit(paths: &[&std::path::Path]) -> serde_json::Map<String, serde_json::Value> {
-        paths
-            .iter()
-            .map(|path| {
-                (
-                    url::Url::from_file_path(path).unwrap().to_string(),
-                    serde_json::json!([{
-                        "range": {
-                            "start": { "line": 0, "character": 0 },
-                            "end": { "line": 0, "character": 3 },
-                        },
-                        "newText": "new",
-                    }]),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_failed_file_write_leaves_the_whole_workspace_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        // "A.al" sorts before "locked/B.al", and `changes` is a BTreeMap, so
-        // the writable file is written before the failure is hit.
-        let writable = dir.path().join("A.al");
-        let locked_dir = dir.path().join("locked");
-        std::fs::create_dir(&locked_dir).unwrap();
-        let unwritable = locked_dir.join("B.al");
-        std::fs::write(&writable, "old text\n").unwrap();
-        std::fs::write(&unwritable, "old text\n").unwrap();
-        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-
-        let result = apply_workspace_edit(&rename_edit(&[&writable, &unwritable]));
-
-        let writable_after = std::fs::read_to_string(&writable).unwrap();
-        let unwritable_after = std::fs::read_to_string(&unwritable).unwrap();
-        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let error = result.expect_err("an unwritable directory must fail the edit");
-        assert!(error.contains("B.al"), "{error}");
-        assert_eq!(
-            writable_after, "old text\n",
-            "the file written before the failure must be rolled back"
-        );
-        assert_eq!(unwritable_after, "old text\n");
-    }
-
-    #[test]
-    fn a_successful_edit_writes_every_file_and_keeps_its_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("A.al");
-        let second = dir.path().join("B.al");
-        std::fs::write(&first, "old text\n").unwrap();
-        std::fs::write(&second, "old text\n").unwrap();
-        let before = std::fs::metadata(&first).unwrap().permissions();
-
-        let changed = apply_workspace_edit(&rename_edit(&[&first, &second])).unwrap();
-
-        assert_eq!(changed, 2);
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "new text\n");
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), "new text\n");
-        assert_eq!(std::fs::metadata(&first).unwrap().permissions(), before);
-    }
 
     #[test]
     fn lint_counts_findings_in_single_and_all_responses() {

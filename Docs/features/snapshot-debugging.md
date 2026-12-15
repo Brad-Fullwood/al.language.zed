@@ -133,7 +133,11 @@ Tested on a BC 29.0 Sandbox:
 - A Zed capture with breakpoints in the project's own files recorded 6 stops, in a page extension
   and a codeunit, with variables at each stop.
 - A capture with no snappoints recorded an AL error, and replay showed it as described above.
-- `WebServiceClient` capture failed, see Limits.
+
+Tested on a BC 29.1.57326.59368 Sandbox:
+
+- A `WebServiceClient` capture finished 5 seconds after the status became `Started` recorded 3 stops,
+  and the request answered 200. See [Web service requests](#web-service-requests).
 
 With `--dap-legacy` (the setting `al.useOfficialDap`) a `launch` with `snapshotFileName` goes to
 Microsoft's `EditorServices.Host`, which replays it. The proxy does not compile, publish or edit that
@@ -191,26 +195,63 @@ A customer tenant also needs `--purpose <TEXT>`. A refusal by the tenant guard e
 
 `start` requires `--break-on-next` and takes `--config` (default: the first configuration), `--snap` (repeatable, optional),
 `--user`, `--session-id`, `--verbosity snappoint|full` (default `snappoint`) and `--allow-production`.
-`status` and `finish` take `--context` and `--allow-production` (required for a Production environment), `finish` also `--out` (a folder inside the project, relative or absolute). `show` takes `--vars`, `--fields`,
+`status` and `finish` take `--context` and `--allow-production` (required for a Production environment), `finish` also `--out` (a folder inside the project, relative or absolute), `--wait-started` and `--after`. `show` takes `--vars`, `--fields`,
 `--stop` and `--json`. `--vars` applies to the text and the JSON output. `--fields` shapes the text output only, because JSON carries the whole record. The session record is kept on this machine, so `status` and `finish` use the newest unfinished session started in this project when `--context` is left out.
+
+## Web service requests
+
+Business Central drops the context of a `WebServiceClient` capture when the captured request ends.
+After that `status` and `finish` answer 404 and the capture is lost, so the finish has to arrive
+while the request runs:
+
+1. Arm the capture: `snapshot start --break-on-next WebServiceClient --snap <spec>`.
+2. Run `snapshot finish --wait-started 60 --after 5`. It reads the status twice a second, waits for
+   `Started` for up to 60 seconds, records for 5 more seconds and then finishes.
+3. Send the request from another terminal while the command waits.
+
+`--wait-started` takes 1 to 1800 seconds. `--after` takes 0 to 540 and defaults to 5. When no session
+starts in time, no finish is sent and the capture stays armed. The JSON result holds the status that
+ended the wait as `statusBeforeFinish`.
+
+Choose `--after` by the number of stops you need. Each stop costs about 2 seconds, so a request that
+normally takes 0.3 seconds took 12.8 seconds with a snappoint that it passes 8
+times. Measured on BC 29.1 for that request:
+
+| Finish sent after | Stops in the zip | Answer to the request |
+| --- | --- | --- |
+| 1 s | 0 | 500 |
+| 3 s | 1 | 200 |
+| 6 s | 2 | 200 |
+| 10 s | 5 | 200 |
+| after the request ended | none, the finish answers 404 | 200 |
+
+A finish that is too early cuts stops or makes the request fail. One that is too late loses the
+capture. Add snappoints only where you need them, and use `WebClient` when the same code also runs
+from a page: that capture lasts until you finish it.
+
+A request is sometimes not bound: it ends at normal speed and the status stays `Initialized`. This
+happened to the first request in 4 of 6 full live contract runs and in none of 11 captures outside
+it. Three of the four runs repeated the request, and the fourth or sixth was captured. The cause is
+not known. Repeat the request until the finish command ends.
 
 ## MCP
 
 The `al_snapshot` tool takes `action` (`start`, `status`, `finish`, `list`, `show`) and the same
 parameters under camelCase names: `config`, `snaps`, `breakOnNext`, `userId`, `sessionId`,
-`verbosity`, `allowProduction`, `accessToken`, `context`, `outputDir`, `path`, `vars`, `fields`, `stop`
+`verbosity`, `allowProduction`, `accessToken`, `context`, `outputDir`, `waitStartedSeconds`,
+`finishAfterSeconds`, `path`, `vars`, `fields`, `stop`
 and `json`. `breakOnNext` is required for `start`. A cloud `al_snapshot` call needs the declaration fields `cliTenant` (the tenant GUID) and `cliPurpose` (customer tenants only). See [mcp-tools](../reference/mcp-tools.md).
 
 ## Limits
 
 - The server drops a debugging context that no session attached to within 30 minutes, and a started
   session 10 minutes after it started. The error "the server no longer knows this debugging context"
-  means one of these happened or the session was finished elsewhere.
-- `WebServiceClient` capture did not work on the BC 29.0 Sandbox used for testing. The server dropped
-  the debugging context before the first status call in every attempt. This happened with and without
-  a user and with and without a web service request. The likely cause is that the attach and status
-  calls, made with the same user's token, count as that user's next web service session. This is
-  unproven. `WebClient` capture works.
+  means one of these happened, the captured web service request ended, or the session was finished
+  elsewhere. The local session is then retired, with the status `Gone`: `status` and `finish` without
+  `--context` no longer select it. After any other error the session stays selectable and a retry works.
+- The server drops a `WebServiceClient` capture when the captured request ends, see
+  [Web service requests](#web-service-requests). `WebClient` captures end when you finish them.
+- The adapter in Zed finishes on disconnect only. For a web service request use the CLI or MCP.
 - A per-tenant extension is recorded only when its `app.json` has
   `"resourceExposurePolicy": { "allowDebugging": true }`. Microsoft's default is false, and without
   it the extension's code is not recorded.

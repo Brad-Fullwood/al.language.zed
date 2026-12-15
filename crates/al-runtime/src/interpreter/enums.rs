@@ -46,7 +46,7 @@ pub(crate) fn workspace_enum_values(
                 && object
                     .child_by_field_name("name")
                     .and_then(|name| name.utf8_text(bytes).ok())
-                    .is_some_and(|name| name.unquote_identifier().eq_ignore_ascii_case(type_name))
+                    .is_some_and(|name| name.unquote_identifier().is_identifier(type_name))
         })?;
     let mut members = Vec::new();
     let mut stack = vec![object];
@@ -189,7 +189,7 @@ pub(crate) fn member_of_type(
         return members
             .into_iter()
             .enumerate()
-            .find(|(_, name)| name.eq_ignore_ascii_case(member))
+            .find(|(_, name)| name.is_identifier(member))
             .map(|(ordinal, name)| (name, ordinal as i64));
     }
     if type_name.is_empty() {
@@ -197,7 +197,7 @@ pub(crate) fn member_of_type(
     }
     workspace_enum_members(ctx, type_name)?
         .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(member))
+        .find(|(name, _)| name.is_identifier(member))
 }
 
 /// The text Format 0 and 1, StrSubstNo and Message show for an Option or enum
@@ -242,7 +242,7 @@ pub(crate) fn workspace_enum_ordinal(
 ) -> Option<i64> {
     workspace_enum_members(ctx, type_name)?
         .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(member))
+        .find(|(name, _)| name.is_identifier(member))
         .map(|(_, ordinal)| ordinal)
 }
 
@@ -366,7 +366,7 @@ pub(crate) fn evaluate_option(
     let found = entries
         .iter()
         .find(|(name, _, caption)| {
-            name.eq_ignore_ascii_case(wanted) || caption.eq_ignore_ascii_case(wanted)
+            name.is_identifier(wanted) || caption.eq_ignore_ascii_case(wanted)
         })
         .or_else(|| {
             let number = wanted.parse::<i64>().ok()?;

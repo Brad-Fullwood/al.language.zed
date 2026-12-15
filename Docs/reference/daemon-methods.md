@@ -69,6 +69,23 @@ Tests: `tests.discover`, `tests.run`, `tests.coverage`, `tests.run_batch`, `test
 `tests.last_results`, `tests.affected`, `tests.classify`, `tests.snapshot_validate`,
 `tests.snapshot_capture`, `tests.snapshot_replay`, `tests.snapshot_diff`, `tests.mutate`.
 
+`tests.run` takes `codeunit` (required), `codeunitName`, `method`, `config` and `timeoutMs`.
+`tests.run_batch` takes `codeunitIds` (required), `codeunitNames` and `methodNames` (parallel
+arrays), `filter`, `config`, `parallel`, `timeoutMs`, `junitOut`, `coberturaOut` and `coverage`.
+`parallel` runs up to four codeunits at once, and without it they run one after the other.
+`tests.run_auto` takes the same options without the three arrays. An ID that no object declares, or
+of a codeunit that is not a test codeunit, returns `INVALID_PARAMS` and nothing runs.
+
+`junitOut` and `coberturaOut` are checked together before a test runs. Two names for one file, a path
+below the other path, a folder, a link, a read-only file or a folder that cannot be written returns
+`INVALID_PARAMS`. `outputPath` of `tests.snapshot_capture` gets the same check.
+
+These methods refuse a parameter they do not take with `INVALID_PARAMS`, because without it the
+request would cover more than the caller meant. The table is `CHECKED_PARAMS` in `daemon/mod.rs`:
+the `tests` methods except the snapshot ones, `source`, `format`, `fix`, `fix.applicationArea`,
+`fix.tooltips`, `fix.dataClassification`, `sortMembers` and `organizeFiles`. Other methods ignore a
+parameter they do not know.
+
 ## Insight (`insight_dispatch.rs`)
 
 `trace`, `traceChain`, `entrypoints`, `graphExport`, `insightStats`, `deadCode`, `nativeCheck`,
@@ -198,17 +215,25 @@ of `xlf.generate`, `xlf` of `xlf.refresh`, `dir` of `newProject`, `outputDir` of
 `profiling`, and `junitOut`, `coberturaOut` and `outputPath`. A trusted project whose package folder
 resolves outside the project can read that folder through these methods and write nothing there.
 Anything else is refused with `-32002`, whose message names the path and the project root.
-`xlf.refresh` also refuses an `xlf` whose name does not end in `.xlf`. The same dispatchers answer MCP's `al_call`, where the caller may
+`xlf.refresh` also refuses an `xlf` whose name does not end in `.xlf`, and files whose units it cannot identify, with a code from `Docs/features/xliff-translation.md`. The same dispatchers answer MCP's `al_call`, where the caller may
 be an agent and the path may be anything it asks for, so the boundary holds for every caller.
 
 A read-only single-file method (`parse`, `lint`, `metrics`, `hover`, `definition`, `references`,
 `implementations`, `completions`, `signatureHelp`, `rename`, `documentSymbols`, `foldingRanges`,
-`semanticTokens`, `inlayHints`, `codeActions`) also accepts `text` beside the path. The daemon then
+`semanticTokens`, `inlayHints`, `codeActions`) needs `file` or `uri`, and its error names them when
+both are missing. A blank one, and both together, are refused. `lint` and `metrics` take `all: true`
+in their place for the whole project, and then do not read a locator. `lint` also takes `directory`
+in their place, a directory inside the project, and answers with one row per file below it. Each of these methods also
+accepts `text` beside the path. The daemon then
 analyses that text and never opens the path, and the document it holds for the request is dropped
 when the request is answered. `rename` belongs here because it returns a `WorkspaceEdit` for the
 client to apply and writes nothing itself. `text` is refused for a path inside the project, where
 the daemon's own copy is authoritative, and refused outright by any method that rewrites the file it
 names (`format`, `fix`, `sortMembers`): supplied content is analysed, never written back.
+
+`sortMembers` answers an error with the reason when the one file it was given cannot be sorted
+safely. With `all` it sorts the other files, lists each refused file in `files` with
+`"changed": false` and a `reason`, and counts them in `refusedFiles`.
 
 `al-explorer` uses that: on `-32002` from a read-only method it reads the file itself and asks
 again with `text`, so `al-explorer parse ../elsewhere/Foo.al` works while the daemon still opens
@@ -223,7 +248,8 @@ Required parameters that the error names only after the call: `tests.affected` n
 `tests.snapshot_diff` accepts `pathA` and `pathB`. `snapshot` takes `cmd` `start`, `status`, `finish`,
 `list` or `show`. `start` requires `breakOnNext` and accepts `config` (a launch configuration name, the first one when omitted), `snaps` (optional: SnapPoint also records an
 exception), `userId`, `sessionId`, `verbosity` (`snappoint` by default, or `full`), `allowProduction` and `accessToken`. `status` and `finish` accept `context` (default: the
-latest session), `finish` also `outputDir` (a path inside the project, relative paths start at the project root, default `.snapshots`). `show` requires
+latest session), `finish` also `outputDir` (a path inside the project, relative paths start at the project root, default `.snapshots`), `waitStartedSeconds` (1 to 1800: wait for the
+status `Started` first) and `finishAfterSeconds` (0 to 540, default 5, needs `waitStartedSeconds`). A finish that waited returns `statusBeforeFinish`. `show` requires
 `path` and accepts `vars`, `fields`, `stop` and `json`. A Production environment is refused without
 `allowProduction`. `source` requires `name` and accepts the
 disambiguators `kind`, `package`, `proc`, or `trigger` (`proc` and `trigger` are mutually

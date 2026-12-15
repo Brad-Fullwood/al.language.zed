@@ -186,6 +186,11 @@
             "description": "List of folders containing resources to be packaged with this extension.",
             "items": { "type": "string" }
         },
+        "publicResourceFolders": {
+            "type": "array",
+            "description": "List of folders containing resources to be packaged with this extension that other extensions can read. Requires runtime 18.0.",
+            "items": { "type": "string" }
+        },
         "supportedLocales": {
             "type": "array",
             "description": "List of locales supported in Help if different from all locales. The first locale is the default, e.g. [\"da-DK\", \"en-US\"].",

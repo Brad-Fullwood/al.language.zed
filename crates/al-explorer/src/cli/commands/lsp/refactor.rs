@@ -48,6 +48,11 @@ pub fn cmd_profiler_hints(hotspots: &[String], json: bool) -> ExitCode {
 }
 
 pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool) -> ExitCode {
+    if let Some(Err(error)) =
+        file.map(|file| super::language::refuse_directory("sort-members", file))
+    {
+        return report_error(&error, json);
+    }
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
@@ -63,6 +68,12 @@ pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool
     };
     match request_checked(&mut client, "sortMembers", Some(params)) {
         Ok(result) => {
+            let refused: Vec<_> = result["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|file| file.get("reason").is_some())
+                .collect();
             if json {
                 print_json(&result);
             } else {
@@ -71,7 +82,11 @@ pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !changed {
-                    println!("Already sorted — no changes.");
+                    if refused.is_empty() {
+                        println!("Already sorted — no changes.");
+                    } else {
+                        println!("No members sorted.");
+                    }
                 } else if dry_run {
                     // The file is untouched; say what would change instead of
                     // reporting a sort that did not happen.
@@ -96,8 +111,19 @@ pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool
                 } else {
                     println!("Members sorted.");
                 }
+                for file in &refused {
+                    eprintln!(
+                        "Not sorted: {}: {}",
+                        text_field(file, "file", "?"),
+                        text_field(file, "reason", "?")
+                    );
+                }
             }
-            ExitCode::SUCCESS
+            if refused.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(e) => report_error(&e, json),
     }

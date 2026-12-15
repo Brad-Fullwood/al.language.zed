@@ -4,6 +4,7 @@
 //! by walking the tree-sitter AST. Handles local variables, global variables,
 //! parameters, and trigger-implicit variables (Rec, xRec, etc.).
 use super::types::SyntaxPosition as Position;
+use crate::IdentifierText;
 use tracing::{debug, trace};
 use tree_sitter::{Node, Tree};
 
@@ -29,6 +30,8 @@ pub enum VariableScope {
     /// Local variable in a procedure/trigger var section.
     Local,
     Parameter,
+    /// Named return value, as `Total` in `procedure Sum() Total: Decimal`.
+    ReturnValue,
     /// Global variable in the object's var section.
     Global,
     SelfImplicit,
@@ -41,6 +44,7 @@ impl std::fmt::Display for VariableScope {
         f.write_str(match self {
             VariableScope::Local => "local variable",
             VariableScope::Parameter => "parameter",
+            VariableScope::ReturnValue => "return value",
             VariableScope::Global => "global variable",
             VariableScope::SelfImplicit => "self",
             VariableScope::TriggerImplicit => "trigger variable",
@@ -102,14 +106,11 @@ impl<'a> TypeResolver<'a> {
 
     /// Resolve the type of a named identifier at a given position.
     ///
-    /// Searches in order: local variables, parameters, global variables,
+    /// Searches in order: local variables, parameters, return value, global variables,
     /// trigger-implicit variables.
     pub fn resolve_type(&self, name: &str, position: Position) -> Option<VariableDecl> {
         let vars = self.scoped_variables(position);
-        let result = vars
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name))
-            .cloned();
+        let result = vars.iter().find(|v| v.name.is_identifier(name)).cloned();
         match &result {
             Some(decl) => debug!(
                 name,
@@ -215,6 +216,7 @@ impl<'a> TypeResolver<'a> {
         if let Some(proc) = proc_node {
             self.collect_local_vars(proc, &mut result);
             self.collect_parameters(proc, &mut result);
+            result.extend(self.parse_return_value(proc));
 
             if proc.kind() == "trigger_declaration" {
                 self.add_trigger_only_implicit_vars(root, &mut result);
@@ -361,6 +363,22 @@ impl<'a> TypeResolver<'a> {
                 }
             }
         }
+    }
+
+    /// The named return value of a procedure or trigger.
+    fn parse_return_value(&self, proc_node: Node<'a>) -> Option<VariableDecl> {
+        let name_node = proc_node.child_by_field_name("return_var")?;
+        let name = self.node_text_clean(name_node)?;
+        let (type_name, type_subtype) =
+            self.parse_type_reference(proc_node.child_by_field_name("return_type")?);
+        Some(VariableDecl {
+            name,
+            type_name,
+            type_subtype,
+            is_var: false,
+            scope: VariableScope::ReturnValue,
+            range: name_node.range(),
+        })
     }
 
     /// Collect the globals of every object in the file. Fallback used when no
@@ -545,7 +563,7 @@ impl<'a> TypeResolver<'a> {
                 "identifier" | "quoted_identifier" | "name" | "name_or_keyword"
             ) && self
                 .node_text_clean(node)
-                .is_some_and(|text| text.eq_ignore_ascii_case(name))
+                .is_some_and(|text| text.is_identifier(name))
             {
                 matches.push(node.range());
             }

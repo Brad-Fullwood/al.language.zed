@@ -2,26 +2,10 @@
 //! resolve an object name (or file+line) to a concrete source location.
 
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
-use crate::server::daemon::{invalid_params, rpc_error};
-
-fn optional_non_empty_string<'a>(
-    params: &'a serde_json::Value,
-    key: &str,
-) -> Result<Option<&'a str>, String> {
-    let Some(value) = params.get(key) else {
-        return Ok(None);
-    };
-    let Some(value) = value.as_str() else {
-        return Err(format!("'{key}' must be a non-empty string"));
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("'{key}' must be a non-empty string"));
-    }
-    Ok(Some(value))
-}
+use crate::server::daemon::{invalid_params, optional_non_empty_string, rpc_error};
 
 /// Return the absolute file path and the 1-based declaration line of a
 /// workspace object by name.
@@ -82,7 +66,7 @@ pub(in crate::server::daemon) fn dispatch_location(
                     .object_infos_in(&path)
                     .into_iter()
                     .filter(|info| {
-                        info.name.eq_ignore_ascii_case(name)
+                        info.name.is_identifier(name)
                             && kind_filter.is_none_or(|kind| {
                                 info.kind.eq_ignore_ascii_case(&kind.to_string())
                             })
@@ -219,40 +203,11 @@ pub(in crate::server::daemon) fn dispatch_location(
         ..Default::default()
     }
 }
-/// The parameters `source` reads, and those any request may carry.
-const SOURCE_PARAMS: &[&str] = &[
-    "name",
-    "kind",
-    "package",
-    "listProcedures",
-    "proc",
-    "procedure",
-    "trigger",
-];
-const PROJECTION_PARAMS: &[&str] = &["limit", "offset", "fields", "scope"];
-
 pub(in crate::server::daemon) fn dispatch_source(
     workspace: &Workspace,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
-    // An unknown key was ignored, so `procedure` (the CLI's flag name)
-    // through `al_call` returned the whole 173 KB codeunit instead of one
-    // procedure. `procedure` is accepted now, and other names are refused.
-    if let Some(unknown) = params.as_object().and_then(|object| {
-        object.keys().find(|key| {
-            !SOURCE_PARAMS.contains(&key.as_str()) && !PROJECTION_PARAMS.contains(&key.as_str())
-        })
-    }) {
-        return rpc_error(
-            id,
-            error_codes::INVALID_PARAMS,
-            &format!(
-                "source does not take '{unknown}'; it takes name, kind, package, listProcedures, \
-                 proc (or procedure) and trigger"
-            ),
-        );
-    }
     let name = match optional_non_empty_string(params, "name") {
         Ok(Some(name)) => name,
         Ok(None) => return invalid_params(id),
@@ -550,15 +505,24 @@ mod tests {
     #[test]
     fn source_rejects_malformed_or_empty_optional_selectors() {
         let ws = empty_ws();
-        for params in [
-            serde_json::json!({ "name": "Customer", "package": 42 }),
-            serde_json::json!({ "name": "Customer", "proc": "" }),
-            serde_json::json!({ "name": "Customer", "trigger": false }),
+        for (params, problem) in [
+            (
+                serde_json::json!({ "name": "Customer", "package": 42 }),
+                "'package' must be a string",
+            ),
+            (
+                serde_json::json!({ "name": "Customer", "proc": "" }),
+                "'proc' must not be empty",
+            ),
+            (
+                serde_json::json!({ "name": "Customer", "trigger": false }),
+                "'trigger' must be a string",
+            ),
         ] {
             let response = dispatch_source(&ws, 5, &params);
             let error = response.error.expect("malformed selector must be rejected");
             assert_eq!(error.code, error_codes::INVALID_PARAMS);
-            assert!(error.message.contains("must be a non-empty string"));
+            assert!(error.message.contains(problem), "{}", error.message);
         }
     }
 
@@ -591,20 +555,9 @@ mod tests {
             .is_some_and(|code| code.contains("procedure DoWork")));
     }
 
-    /// `al_call source` with `procedure` (the CLI flag's name) returned the
-    /// whole codeunit: the key was ignored.
     #[test]
-    fn source_refuses_a_parameter_it_does_not_take() {
+    fn source_accepts_procedure_for_proc() {
         let ws = al_workspace::Workspace::new();
-        let response = dispatch_source(
-            &ws,
-            1,
-            &serde_json::json!({ "name": "Sales-Post", "procedre": "PostItemLine" }),
-        );
-        let error = response.error.expect("unknown key refused");
-        assert_eq!(error.code, error_codes::INVALID_PARAMS);
-        assert!(error.message.contains("'procedre'"), "{}", error.message);
-
         // `procedure` is accepted as `proc`: the lookup gets as far as the
         // missing object.
         let response = dispatch_source(

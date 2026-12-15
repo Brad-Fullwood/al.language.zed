@@ -67,7 +67,7 @@ ends with a step whose `edge_type` is `truncated`.
 | **Obsolescence** | `queries/obsolescence.rs` | Inventory of `[Obsolete]` symbols with state/reason/tag and caller counts. |
 | **Obsolete usage** | `queries/obsolete_usage.rs` | `obsolete --used`: the workspace's calls to obsolete procedures, each with file, range, reason and tag. A call on a package object's variable is matched to its overloads by argument count and argument types. |
 | **Package diff** | `queries/package_diff.rs` | `package-diff <old.app> <new.app>`: the changes between two versions of a dependency, kept to the ones the workspace's code uses (`--all` for every change), each with its consumers in `impact`'s row shape. |
-| **Free IDs** | `queries/free_ids.rs` | `free-ids`: the next free object ID, table field number or enum ordinal inside `app.json` `idRanges`, counting every workspace object and the package objects inside the same range. |
+| **Free IDs** | `queries/free_ids.rs` | `free-ids`: the next free object ID, table field number or enum ordinal inside `app.json` `idRanges`, counting every workspace object and the package objects inside the same range. Without `--kind` or `--object` it gives a row per object kind with the numbers that kind uses and has free in each range. A table and a page can have the same ID, so the summary gives a range its `capacity` and no used count of its own, and `usedCount` is the sum over the kinds. |
 | **Native check** | `queries/native_check.rs` | `native-check`: `AL-NC000` project configuration that cannot be read or parsed, `AL-NC001` duplicate object IDs, `AL-NC002` IDs outside `idRanges`, `AL-NC003` duplicate object names, `AL-NC004` names without a mandatory affix from `AppSourceCop.json`, `AL-NC005` an extension whose target is in neither the workspace nor a loaded package, `AL-NC006` duplicate field or enum value IDs within one object. It runs only when at least one package is loaded, since without the base app every extension of a standard object would be reported. |
 | **Data-classification audit** | `queries/audit.rs` | GDPR posture: every table field's `DataClassification` (a field with none inherits the table's) and a risk level. CustomerContent is reported as itself, not as personal data. |
 | **Permission audit** | `queries/audit.rs` | Permission-set coverage plus unused object grants (`overBroad`) and granted I/M/D rights without a corresponding observed write (`overGrantedRights`). |
@@ -84,10 +84,24 @@ ends with a step whose `edge_type` is `truncated`.
   request hang indefinitely on Windows. The path-sorted input keeps output deterministic either way).
   It is quote- and comment-aware so
   `Message('FindFirst()')` and fields inside `/* */` don't create false positives, and it excludes
-  event publishers (they're entry points). Orphaned subscribers are reported both when the publisher
+  event publishers (they're entry points). A call without parentheses counts as a call
+  (`Refresh;`, `Total := GetTotal;`, `Rec.Recalculate`, and an expression in a property or a page field
+  such as `CaptionClass = GetCaption;`). A procedure named after a keyword (`Code();`) and calls in an
+  index or a list (`Kept[Index(No)]`, `in [First()]`) count too. `al-syntax/src/binding.rs` holds the order in which a bare
+  name is looked up, and dead code, entry points, the call graph, rename, the test router and the
+  interpreter use it. A variable, parameter, field, label or enum value with the name of a procedure is
+  no call. When the receiver is unknown, or the source of the record of a page is not available, every
+  procedure the name can mean counts as used, so dead code does not offer it for deletion. A procedure
+  that only calls itself is an entry point. Orphaned subscribers are reported both when the publisher
   *object* is gone (`publisherRemoved`) and, for codeunit publishers, whose events are all declared
   in source, when the named *event* is gone (`eventRemoved`). Platform events on tables/pages are
   never flagged, since they are declared nowhere.
+  Both are reported only when the project and every dependency in `app.json`, direct or through another
+  package, is loaded at the version asked for. While one is absent, older than asked for, being indexed
+  or unreadable, the subscriber of a publisher that is not found is `publisherUnknown` with low
+  confidence, and the note names the dependency and its state, such as
+  `Base Application 29.0.0.0 (absent)`. Keep the subscriber and load the package: the next call in the
+  same session reads it. `[InternalEvent]` publishers count like integration and business events.
 - **SQL scan** is a quote-aware text state machine tracking loop nesting via a block stack, so a
   loop's `end;` pops the loop and a single-statement loop body (`for … do stmt;`) is popped after
   its one statement. Both the parenthesised (`Item.FindFirst()`) and bare (`Item.FindFirst;`) call

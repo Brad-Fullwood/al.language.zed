@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use al_protocol::jsonrpc::{error_codes, Request, Response, RpcError};
 use al_protocol::socket_path;
+use al_source::file_index::{incomplete_index_warning, GapReason, IndexGap};
 use al_workspace::Workspace;
 use interprocess::local_socket::{
     tokio::{prelude::*, Stream as LocalSocketStream},
@@ -94,10 +95,6 @@ impl BoundSocket {
 
 #[cfg(unix)]
 static BOUND_SOCKET: std::sync::OnceLock<BoundSocket> = std::sync::OnceLock::new();
-
-/// The directory this daemon was started for, which the per-request refresh
-/// scans when the workspace has no app.json project.
-static SCAN_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Remove this daemon's socket, unless another socket has taken the path
 /// since, in which case the path belongs to that one and stays.
@@ -607,7 +604,7 @@ async fn load_project(workspace: &Arc<Workspace>, project_root: &Path) -> Result
     initialize_daemon_workspace(workspace, project_root)
         .await
         .map_err(|error| error.to_string())?;
-    let _ = SCAN_ROOT.set(project_root.to_path_buf());
+    let _ = workspace.scan_root.set(project_root.to_path_buf());
     persist_dependency_source_summaries(workspace, project_root);
 
     // Warm the dependency AL source index and the graphs built on it now,
@@ -1071,14 +1068,19 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
     // daemon was started for when it has no app.json.
     let project_root = workspace
         .project
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|project| project.root.clone()));
-    let Some(scan_root) = project_root.or_else(|| SCAN_ROOT.get().cloned()) else {
+        .read()
+        .await
+        .as_ref()
+        .map(|project| project.root.clone());
+    let Some(scan_root) = project_root.or_else(|| workspace.scan_root.get().cloned()) else {
         return;
     };
     let _serialized = REFRESH.lock().await;
+    // A rename reads many files and answers with their digests, so it holds the
+    // read side.
+    let _generation = workspace.generation_lock.write().await;
     let scan_workspace = std::sync::Arc::clone(workspace);
+    let failed_root = scan_root.clone();
     let scanned = tokio::task::spawn_blocking(move || {
         let delta = al_workspace::refresh_workspace_files(&scan_workspace, &scan_root)?;
         sync_disk_documents(&scan_workspace, &delta);
@@ -1096,7 +1098,14 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
         Ok(Err(error)) => {
             tracing::warn!(%error, "daemon: could not refresh workspace files from disk")
         }
-        Err(error) => tracing::warn!(%error, "daemon: workspace refresh worker failed"),
+        Err(error) => {
+            tracing::warn!(%error, "daemon: workspace refresh worker failed");
+            workspace.file_index.record_scan_failure(IndexGap {
+                message: format!("the scan of '{}' stopped: {error}", failed_root.display()),
+                path: failed_root,
+                reason: GapReason::ScanFailed,
+            });
+        }
     }
 }
 
@@ -1125,6 +1134,8 @@ fn sync_disk_documents(workspace: &Workspace, delta: &al_source::file_index::Sca
             .get(path)
             .map(|entry| entry.value().clone())
         else {
+            // The file changed into one the index set aside.
+            workspace.documents.close(&uri);
             continue;
         };
         if let Err(error) = workspace.documents.replace_or_open(uri.clone(), text) {
@@ -1225,13 +1236,98 @@ async fn dispatch_request_inner(
         // named in the log before they do it.
         tracing::info!(%method, "daemon: request may spend a Business Central credential");
     }
-    let response = dispatch_method(workspace, req, shutdown).await;
+    let response = match refuse_utf16_edit(workspace, declared, &params, req.dispatch_id()).await {
+        Some(refusal) => refusal,
+        None => dispatch_method(workspace, req, shutdown).await,
+    };
     let response = path_refusal_advice(declared, response);
     // `scope` first, so a `limit` counts the rows that survive it rather than
     // the rows it was about to drop. Both are applied once, here, for every
     // method that takes them. See `scope` and `projection`.
     let response = scope::apply(workspace, &method, &params, response);
-    projection::apply(&method, &params, response)
+    let response = projection::apply(&method, &params, response);
+    warn_incomplete_index(workspace, &method, response)
+}
+
+/// The methods whose answer does not depend on which source files are
+/// indexed: they read one named file, a package, a server or the disk.
+/// Every other method's answer carries a warning while the index is missing
+/// files of the project.
+pub(crate) const INDEX_INDEPENDENT_METHODS: &[&str] = &[
+    "authenticate",
+    "builtinTypes",
+    "clearCache",
+    "debug",
+    "documentSymbols",
+    "downloadSymbols",
+    "environmentVersion",
+    "errorCodes",
+    "foldingRanges",
+    "format",
+    "handshake",
+    "newProject",
+    "packages",
+    "parse",
+    "ping",
+    "profiling",
+    "rules",
+    "semanticTokens",
+    "setup",
+    "shutdown",
+    "snapshot",
+    "sortMembers",
+    "tests.last_results",
+    "xlf.suggest",
+    "xlf.untranslated",
+];
+
+/// Add the warning that names the files the source index is missing. An
+/// error that already names them is left as it is.
+fn warn_incomplete_index(workspace: &Workspace, method: &str, mut response: Response) -> Response {
+    if workspace.file_index.is_complete() || INDEX_INDEPENDENT_METHODS.contains(&method) {
+        return response;
+    }
+    if let Some(warning) = incomplete_index_warning(&workspace.file_index.gaps()) {
+        let named = response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains(&warning));
+        if !named {
+            response.warnings.push(warning);
+        }
+    }
+    response
+}
+
+/// Refuse a method that edits the file it names, or answers with edits for
+/// it, when the file is UTF-16. The edits are written as UTF-8.
+async fn refuse_utf16_edit(
+    workspace: &Workspace,
+    declared: Option<&Dispatcher>,
+    params: &serde_json::Value,
+    id: u64,
+) -> Option<Response> {
+    let edits = declared.is_some_and(|dispatcher| {
+        dispatcher.path == PathUse::Write || dispatcher.method == "codeActions"
+    });
+    if !edits {
+        return None;
+    }
+    let named = path_from_params(params).ok().flatten()?;
+    let path = match workspace.project.read().await.as_ref() {
+        Some(project) => project.root.join(named),
+        None => named,
+    };
+    let canonical = std::fs::canonicalize(&path).ok();
+    let file = [Some(path), canonical]
+        .into_iter()
+        .flatten()
+        .find(|path| workspace.file_index.is_utf16(path))?;
+    Some(rpc_error(
+        id,
+        error_codes::INVALID_PARAMS,
+        &al_source::file_index::ScanError::Utf16 { path: file }.to_string(),
+    ))
 }
 
 /// Tell a caller whose path was refused what it can do instead, which depends
@@ -1441,6 +1537,96 @@ fn unknown_method(id: u64, method: &str) -> Response {
     )
 }
 
+/// The parameters of each method whose request covers more when a key is left
+/// out: it runs every test, reads every record or rewrites every file. A key
+/// the method does not read is refused there before it starts, because it was
+/// meant to narrow the request. `methodName` in a `tests.run` request ran the
+/// whole codeunit.
+const CHECKED_PARAMS: &[(&str, &[&str])] = &[
+    (
+        "source",
+        &[
+            "name",
+            "kind",
+            "package",
+            "listProcedures",
+            "proc",
+            "procedure",
+            "trigger",
+        ],
+    ),
+    ("format", &["uri", "file", "content", "check"]),
+    ("fix", &["uri", "file", "rule", "dryRun"]),
+    ("fix.applicationArea", &["value", "dryRun"]),
+    ("fix.tooltips", &["fromTable", "dryRun"]),
+    ("fix.dataClassification", &["value", "dryRun"]),
+    ("sortMembers", &["uri", "file", "content", "all", "dryRun"]),
+    ("organizeFiles", &["dryRun"]),
+    ("tests.discover", &[]),
+    ("tests.classify", &[]),
+    ("tests.coverage", &[]),
+    (
+        "tests.run",
+        &["codeunit", "codeunitName", "method", "config", "timeoutMs"],
+    ),
+    (
+        "tests.run_batch",
+        &[
+            "codeunitIds",
+            "codeunitNames",
+            "methodNames",
+            "filter",
+            "config",
+            "parallel",
+            "timeoutMs",
+            "junitOut",
+            "coberturaOut",
+            "coverage",
+        ],
+    ),
+    (
+        "tests.run_auto",
+        &[
+            "filter",
+            "config",
+            "parallel",
+            "timeoutMs",
+            "junitOut",
+            "coberturaOut",
+            "coverage",
+        ],
+    ),
+    ("tests.last_results", &["codeunitId", "methodName"]),
+    ("tests.affected", &["changedFiles"]),
+    ("tests.mutate", &["files", "parallel", "timeoutMs"]),
+];
+
+/// The parameters any request may carry: the list projection, and the tenant
+/// the caller typed for a cloud connection.
+const COMMON_PARAMS: &[&str] = &[
+    "limit",
+    "offset",
+    "fields",
+    "scope",
+    "cliTenant",
+    "cliPurpose",
+];
+
+/// Why `method` refuses `params`, when they hold a key it does not read.
+fn unread_param(method: &str, params: &serde_json::Value) -> Option<String> {
+    let (_, taken) = CHECKED_PARAMS.iter().find(|(name, _)| *name == method)?;
+    let unread = params
+        .as_object()?
+        .keys()
+        .find(|key| !taken.contains(&key.as_str()) && !COMMON_PARAMS.contains(&key.as_str()))?;
+    let takes = if taken.is_empty() {
+        "it takes no parameters of its own".to_string()
+    } else {
+        format!("it takes {}", taken.join(", "))
+    };
+    Some(format!("{method} does not take '{unread}'; {takes}"))
+}
+
 async fn dispatch_method(
     workspace: &std::sync::Arc<Workspace>,
     req: Request,
@@ -1450,6 +1636,14 @@ async fn dispatch_method(
     // connection loop restores the original id on the wire.
     let id = req.dispatch_id();
     let params = req.params.unwrap_or(serde_json::Value::Null);
+    if let Some(message) = unread_param(&req.method, &params) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
+    if reads_document(&req.method) {
+        if let Err(rejection) = require_document_locator(&req.method, &params) {
+            return rejection.into_response(id);
+        }
+    }
     // Every request that reaches this function comes from the CLI or MCP, so a
     // cloud connection it makes needs the tenant the caller typed
     // (`cliTenant`, with `cliPurpose` for a customer tenant) and checks it
@@ -1904,6 +2098,28 @@ pub(crate) fn optional_bool_param(
     }
 }
 
+/// The trimmed text of `key`, or `None` when the key is absent. A blank text
+/// and a value that is no string, `null` included, are errors.
+pub(crate) fn optional_non_empty_string<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("'{key}' must be a string when supplied"))?
+                .trim();
+            if value.is_empty() {
+                Err(format!("'{key}' must not be empty"))
+            } else {
+                Ok(Some(value))
+            }
+        }
+    }
+}
+
 pub(crate) fn optional_bounded_usize_param(
     params: &serde_json::Value,
     key: &str,
@@ -2130,7 +2346,7 @@ pub(crate) fn ensure_document(
             "Document URI is not a local file",
         )
     })?;
-    let read_result = blocking(|| al_source::file_index::read_source_file(&path));
+    let read_result = blocking(|| al_source::file_index::read_source(&path));
     let content = read_result
         .map_err(|error| {
             rpc_error(
@@ -2139,7 +2355,8 @@ pub(crate) fn ensure_document(
                 &format!("Failed to load {}: {error}", path.display()),
             )
         })?
-        .ok_or_else(|| file_not_found(id))?;
+        .ok_or_else(|| file_not_found(id))?
+        .text;
     workspace
         .documents
         .open(uri.clone(), content)
@@ -2202,7 +2419,7 @@ fn path_from_params(params: &serde_json::Value) -> Result<Option<PathBuf>, PathR
     let file_value = params.get("file");
     if uri_value.is_some() && file_value.is_some() {
         return Err(PathRejection::invalid(
-            "'uri' and 'file' are mutually exclusive",
+            "'uri' and 'file' are mutually exclusive, name the document with one of them",
         ));
     }
 
@@ -2337,6 +2554,48 @@ pub(crate) fn reads_document(method: &str) -> bool {
     al_protocol::methods::TEXT_CAPABLE_METHODS.contains(&method)
 }
 
+/// Whether `all: true` makes this document method answer for the whole project.
+fn has_whole_project_default(method: &str) -> bool {
+    matches!(method, "lint" | "metrics")
+}
+
+/// Check how a [`reads_document`] request names its document, before its
+/// dispatcher runs.
+///
+/// A dispatcher reads its position or range first and answers from an open
+/// document when `uri` names one, so a missing, blank or second locator would
+/// otherwise be reported as something else or not at all. `all: true` covers
+/// the project, and a locator beside it is not read. `lint` also takes a
+/// `directory`, which its dispatcher checks.
+fn require_document_locator(method: &str, params: &serde_json::Value) -> Result<(), PathRejection> {
+    let whole_project = has_whole_project_default(method);
+    if whole_project && params.get("all").is_some_and(|all| all != false) {
+        return Ok(());
+    }
+    if method == "lint" && params.get("directory").is_some() {
+        return Ok(());
+    }
+    if path_from_params(params)?.is_some() {
+        return Ok(());
+    }
+    if text_from_params(params)?.is_some() {
+        return Err(PathRejection::invalid(TEXT_WITHOUT_LOCATOR));
+    }
+    let all = if method == "lint" {
+        ". The method answers for the files below a 'directory', and for the whole project with \
+         'all': true"
+    } else if whole_project {
+        ". The method answers for the whole project with 'all': true"
+    } else {
+        ""
+    };
+    Err(PathRejection::invalid(format!(
+        "{method} needs the document to read: 'file' (a path) or 'uri' (a file URI){all}"
+    )))
+}
+
+const TEXT_WITHOUT_LOCATOR: &str = "'text' needs the 'uri' or 'file' it stands for";
+
 /// The document a read-only single-file request works on, and the guard that
 /// removes it again when the caller supplied its text.
 ///
@@ -2362,13 +2621,7 @@ pub(crate) fn read_document_from_params<'a>(
     if let Some(text) = supplied {
         let path = path_from_params(params)
             .map_err(|rejection| rejection.into_response(id))?
-            .ok_or_else(|| {
-                rpc_error(
-                    id,
-                    error_codes::INVALID_PARAMS,
-                    "'text' needs the 'uri' or 'file' it stands for",
-                )
-            })?;
+            .ok_or_else(|| rpc_error(id, error_codes::INVALID_PARAMS, TEXT_WITHOUT_LOCATOR))?;
         if let Ok(inside) = containment::resolve_within_project(workspace, &path) {
             return Err(rpc_error(
                 id,
@@ -2429,7 +2682,13 @@ pub(crate) fn read_document_from_params<'a>(
 
     let uri = match file_uri_from_params(workspace, params) {
         Ok(Some(uri)) => uri,
-        Ok(None) => return Err(invalid_params(id)),
+        Ok(None) => {
+            return Err(rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "name the document with 'file' (a path) or 'uri' (a file URI)",
+            ))
+        }
         Err(rejection) => return Err(rejection.into_response(id)),
     };
     ensure_document(workspace, &uri, id)?;

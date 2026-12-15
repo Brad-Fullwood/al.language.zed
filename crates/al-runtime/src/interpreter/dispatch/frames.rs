@@ -78,6 +78,21 @@ pub(super) struct ReturnDecl {
     pub(super) type_name: String,
 }
 
+/// The parameters and return of a procedure or trigger declaration.
+pub(super) struct Signature {
+    pub(super) params: Vec<ParamDecl>,
+    pub(super) return_decl: Option<ReturnDecl>,
+}
+
+impl Signature {
+    pub(super) fn of(node: tree_sitter::Node<'_>, source: &[u8]) -> Self {
+        Self {
+            params: collect_params(node, source),
+            return_decl: collect_return(node, source),
+        }
+    }
+}
+
 /// The zero value for a declared type as written in source, so `Text[30]`
 /// resolves through the same table as `Text`.
 pub(super) fn default_for_declared_type(type_text: &str) -> Option<Value> {
@@ -87,10 +102,7 @@ pub(super) fn default_for_declared_type(type_text: &str) -> Option<Value> {
 
 /// Read the `return_var` / `return_type` fields the AL grammar attaches to a
 /// `procedure_declaration`. `None` for a procedure with no return type.
-pub(super) fn collect_return(
-    proc_node: tree_sitter::Node<'_>,
-    source: &[u8],
-) -> Option<ReturnDecl> {
+fn collect_return(proc_node: tree_sitter::Node<'_>, source: &[u8]) -> Option<ReturnDecl> {
     let type_name = proc_node
         .child_by_field_name("return_type")?
         .utf8_text(source)

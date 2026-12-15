@@ -123,6 +123,8 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
         state: Option<TranslationState>,
         note: Option<String>,
         developer_note: Option<String>,
+        generator_note: Option<String>,
+        removed: bool,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -131,6 +133,7 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
         Target,
         Note,
         DeveloperNote,
+        GeneratorNote,
     }
 
     fn attr(element: &BytesStart<'_>, name: &str) -> Result<Option<String>, quick_xml::Error> {
@@ -148,6 +151,9 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
     let mut units: HashMap<String, TranslationUnit> = HashMap::new();
     let mut depth = 0usize;
     let mut unit: Option<OpenUnit> = None;
+    // The depth of the open unit's direct children. An `<alt-trans>` has a
+    // source and target of its own one level further down.
+    let mut child_depth = 0usize;
     // The body element being read, with its depth and the text so far.
     let mut body: Option<(Body, usize, String)> = None;
 
@@ -165,12 +171,16 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                 let name = name.as_ref();
                 let read = |key: &str| attr(&element, key).map_err(|error| fail(&reader, &error));
                 if name == b"trans-unit" {
+                    child_depth = depth + 2;
                     unit = Some(OpenUnit {
                         id: read("id")?,
                         object_target: read("al-object-target")?,
                         ..OpenUnit::default()
                     });
-                } else if let Some(open) = unit.as_mut().filter(|_| body.is_none()) {
+                } else if let Some(open) = unit
+                    .as_mut()
+                    .filter(|_| body.is_none() && depth + 1 == child_depth)
+                {
                     let kind = match name {
                         b"source" => Some(Body::Source),
                         b"target" => {
@@ -178,10 +188,15 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                             open.state = Some(TranslationState::from_xliff_state(&state));
                             Some(Body::Target)
                         }
-                        b"note" if read("from")?.as_deref() == Some("Developer") => {
-                            Some(Body::DeveloperNote)
-                        }
-                        b"note" => Some(Body::Note),
+                        b"note" => match read("from")?.as_deref() {
+                            Some("Developer") => Some(Body::DeveloperNote),
+                            Some("Xliff Generator") => Some(Body::GeneratorNote),
+                            Some(super::refresh::REMOVED_NOTE) => {
+                                open.removed = true;
+                                None
+                            }
+                            _ => Some(Body::Note),
+                        },
                         _ => None,
                     };
                     match (kind, empty) {
@@ -215,18 +230,8 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                 }
             }
             Event::GeneralRef(reference) => {
-                let resolved = match reference
-                    .resolve_char_ref()
-                    .map_err(|error| fail(&reader, &error))?
-                {
-                    Some(ch) => ch.to_string(),
-                    None => {
-                        let name = reference.decode().map_err(|error| fail(&reader, &error))?;
-                        quick_xml::escape::resolve_predefined_entity(&name)
-                            .ok_or_else(|| fail(&reader, &format!("unknown entity `&{name};`")))?
-                            .to_string()
-                    }
-                };
+                let resolved =
+                    resolve_reference(&reference).map_err(|error| fail(&reader, &error))?;
                 if let Some((_, _, buffer)) = body.as_mut() {
                     buffer.push_str(&resolved);
                 }
@@ -242,6 +247,7 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                                 Body::Target => open.target = Some(text),
                                 Body::Note => open.note = Some(text),
                                 Body::DeveloperNote => open.developer_note = Some(text),
+                                Body::GeneratorNote => open.generator_note = Some(text),
                             }
                         }
                     }
@@ -253,7 +259,10 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                             // Files that carry only a Developer note (older
                             // generators put the object path there) keep it
                             // as the unit's note too.
-                            let note = open.note.or_else(|| open.developer_note.clone());
+                            let note = open
+                                .generator_note
+                                .or(open.note)
+                                .or_else(|| open.developer_note.clone());
                             TranslationUnit {
                                 object_type: object_type_from_id(&id),
                                 object_id: 0,
@@ -265,6 +274,7 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
                                 note,
                                 developer_note: open.developer_note,
                                 object_target: open.object_target,
+                                removed: open.removed,
                             }
                         });
                     }
@@ -281,6 +291,22 @@ pub fn parse_xliff(content: &str) -> Result<HashMap<String, TranslationUnit>, Xl
         });
     }
     Ok(units)
+}
+
+/// The text of a character reference or of one of XML's five named entities.
+pub(super) fn resolve_reference(
+    reference: &quick_xml::events::BytesRef<'_>,
+) -> Result<String, quick_xml::Error> {
+    if let Some(ch) = reference.resolve_char_ref()? {
+        return Ok(ch.to_string());
+    }
+    let name = reference.decode()?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            quick_xml::escape::EscapeError::UnrecognizedEntity(0..name.len(), name.to_string())
+                .into()
+        })
 }
 
 /// Record a finished unit. A unit without an id or a source is skipped.

@@ -3,6 +3,7 @@
 //! Uses tree-sitter static analysis to find `[Test]` codeunits and `[Test]` procedures
 //! in AL source files. No runtime connection to BC required.
 
+use al_syntax::IdentifierText;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -97,6 +98,82 @@ pub fn discover_tests(workspace: &Workspace) -> Result<Vec<TestCodeunit>, TestQu
 
     results.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(results)
+}
+
+/// A codeunit that [`discover_tests`] does not return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtherCodeunit {
+    /// Declared in the workspace or a package, and not a test codeunit.
+    /// `place` is the workspace file or the package.
+    NotTest { name: String, place: String },
+    /// A test codeunit of a package, which has no source to run locally.
+    PackagedTests {
+        name: String,
+        package: String,
+        /// The `[Test]` procedures the package's symbols list.
+        methods: Vec<String>,
+    },
+}
+
+/// What codeunit `id` is when [`discover_tests`] does not return it. `None`
+/// when neither the workspace nor a loaded package declares it.
+///
+/// A package's symbols carry the `Subtype` property and the `[Test]`
+/// attributes, which BC's compiler writes for every test codeunit. The
+/// workspace wins over a package that has the same ID, because a package can
+/// be an earlier build of the open project.
+pub fn other_codeunit(
+    workspace: &Workspace,
+    id: i32,
+) -> Result<Option<OtherCodeunit>, TestQueryError> {
+    let sources =
+        crate::workspace_sources::snapshot(workspace).map_err(super::WorkspaceQueryError::from)?;
+    for source_file in &sources {
+        for (object, _) in source_file.object_nodes() {
+            if object.normalized_id == id
+                && al_syntax::language_data::is_test_container_kind(&object.info.kind)
+            {
+                return Ok(Some(OtherCodeunit::NotTest {
+                    name: object.info.name.clone(),
+                    place: source_file.path.display().to_string(),
+                }));
+            }
+        }
+    }
+
+    let mut not_test = None;
+    for entry in workspace.symbols.get_by_id(ObjectKind::Codeunit, id) {
+        if al_symbols::source_availability::is_workspace_package(&entry.package) {
+            continue;
+        }
+        let methods: Vec<String> = entry
+            .methods
+            .iter()
+            .filter(|method| {
+                method
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name.eq_ignore_ascii_case("Test"))
+            })
+            .map(|method| method.name.clone())
+            .collect();
+        let test_subtype = entry.properties.iter().any(|property| {
+            property.name.eq_ignore_ascii_case("Subtype")
+                && property.value.eq_ignore_ascii_case("Test")
+        });
+        if test_subtype || !methods.is_empty() {
+            return Ok(Some(OtherCodeunit::PackagedTests {
+                name: entry.name.clone(),
+                package: entry.package.clone(),
+                methods,
+            }));
+        }
+        not_test.get_or_insert_with(|| OtherCodeunit::NotTest {
+            name: entry.name.clone(),
+            place: format!("package '{}'", entry.package),
+        });
+    }
+    Ok(not_test)
 }
 
 /// One discovered test affected by a set of changed files.
@@ -216,9 +293,9 @@ pub fn files_reachable_from_tests(
         // Tests live only in codeunits; the file's first object may be a
         // table the codeunit sits after.
         let kind = ObjectKind::Codeunit;
-        let object = codeunit.name.to_lowercase();
+        let object = codeunit.name.identifier_key();
         for procedure in &codeunit.tests {
-            let key = NodeKey::Procedure(kind, object.clone(), procedure.name.to_lowercase());
+            let key = NodeKey::Procedure(kind, object.clone(), procedure.name.identifier_key());
             let node = CallGraph::node_id_for(&insight, &key).ok_or_else(|| {
                 TestQueryError::MissingTestGraphNode {
                     object: codeunit.name.clone(),
@@ -331,7 +408,7 @@ fn affected_via_call_graph(
     for (kind, object, procedure) in
         al_insight::analysis::workspace_procedures_using_tables(&workspace.file_index, &tables)
     {
-        let (object, procedure) = (object.to_lowercase(), procedure.to_lowercase());
+        let (object, procedure) = (object.identifier_key(), procedure.identifier_key());
         // A subscriber or an event publisher has its own node kind.
         seeds.extend(
             [
@@ -355,9 +432,9 @@ fn affected_via_call_graph(
     let mut affected = Vec::new();
     for cu in discover_tests(workspace)? {
         let kind = ObjectKind::Codeunit;
-        let obj_lower = cu.name.to_lowercase();
+        let obj_lower = cu.name.identifier_key();
         for proc in &cu.tests {
-            let key = NodeKey::Procedure(kind, obj_lower.clone(), proc.name.to_lowercase());
+            let key = NodeKey::Procedure(kind, obj_lower.clone(), proc.name.identifier_key());
             let node_id = CallGraph::node_id_for(&insight, &key).ok_or_else(|| {
                 TestQueryError::MissingTestGraphNode {
                     object: cu.name.clone(),
@@ -394,8 +471,8 @@ fn changed_tables(workspace: &Workspace, objects: &HashSet<(ObjectKind, String)>
             _ => None,
         })
         .collect();
-    tables.sort_by_key(|table| table.to_lowercase());
-    tables.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    tables.sort_by_key(|table| table.identifier_key());
+    tables.dedup_by(|a, b| a.is_identifier(b));
     tables
 }
 
@@ -418,7 +495,7 @@ fn object_identities_for_path(
                     path: path.to_path_buf(),
                     kind: info.kind.clone(),
                 })?;
-        Ok((kind, info.name.to_lowercase()))
+        Ok((kind, info.name.identifier_key()))
     };
 
     let p = std::path::Path::new(path);
@@ -559,7 +636,7 @@ fn has_exact_attribute(proc_node: tree_sitter::Node, source: &[u8], wanted: &str
         node.utf8_text(source).ok().is_some_and(|text| {
             let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
             let name = inner.split(['(', ';']).next().unwrap_or("").trim();
-            name.eq_ignore_ascii_case(wanted)
+            name.is_identifier(wanted)
         })
     };
     let mut cursor = proc_node.walk();
@@ -629,6 +706,18 @@ fn collect_test_procs_iterative(
 }
 
 fn handler_functions(proc_node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
+    procedure_attributes(proc_node)
+        .into_iter()
+        .flat_map(|attribute| al_syntax::handler_list_entries(attribute, source))
+        .map(|entry| entry.name)
+        .collect()
+}
+
+/// The attributes of a procedure: those inside its declaration and those right
+/// before it, with comments between them skipped.
+pub(in crate::queries) fn procedure_attributes(
+    proc_node: tree_sitter::Node<'_>,
+) -> Vec<tree_sitter::Node<'_>> {
     let mut attributes = Vec::new();
     let mut cursor = proc_node.walk();
     attributes.extend(
@@ -645,61 +734,14 @@ fn handler_functions(proc_node: tree_sitter::Node, source: &[u8]) -> Vec<String>
         }
         sibling = node.prev_sibling();
     }
-    for attribute in attributes {
-        let text = attribute.utf8_text(source).unwrap_or("").trim();
-        let Some(open) = text.find('(') else { continue };
-        let name = text[..open].trim().trim_start_matches('[').trim();
-        if !name.eq_ignore_ascii_case("HandlerFunctions") {
-            continue;
-        }
-        let inner = text[open + 1..]
-            .trim_end_matches(']')
-            .trim_end_matches(')')
-            .trim()
-            .trim_matches('\'');
-        return inner
-            .split(',')
-            .map(|handler| {
-                handler
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string()
-            })
-            .filter(|handler| !handler.is_empty())
-            .collect();
-    }
-    Vec::new()
+    attributes
 }
 
 fn has_test_attribute(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
-    // In AL tree-sitter grammar, attributes are children of procedure_declaration
-    let mut cursor = proc_node.walk();
-    for child in proc_node.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            if let Ok(text) = child.utf8_text(source) {
-                if is_test_attribute(text) {
-                    return true;
-                }
-            }
-        }
-    }
-    let mut sibling = proc_node.prev_sibling();
-    while let Some(s) = sibling {
-        match s.kind() {
-            "attribute" => {
-                if let Ok(text) = s.utf8_text(source) {
-                    if is_test_attribute(text) {
-                        return true;
-                    }
-                }
-            }
-            "comment" => {}
-            _ => break,
-        }
-        sibling = s.prev_sibling();
-    }
-    false
+    procedure_attributes(proc_node)
+        .iter()
+        .filter_map(|attribute| attribute.utf8_text(source).ok())
+        .any(is_test_attribute)
 }
 
 /// Return true if the attribute text is `[Test]` (case-insensitive, not TestPermissions etc.).

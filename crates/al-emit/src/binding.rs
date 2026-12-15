@@ -41,7 +41,7 @@ use al_symbols::model::{ObjectKind, SymbolEntry};
 use al_syntax::{IdentifierText, SourceLines};
 use tree_sitter::{Node, Tree};
 
-use crate::{EmitObject, ExternalSymbols, VerificationDiagnostic, VerificationSeverity};
+use crate::{ExternalSymbols, VerificationDiagnostic, VerificationSeverity};
 
 /// Fields every table has and no `fields` block declares.
 pub(crate) const SYSTEM_FIELDS: &[&str] = &[
@@ -117,12 +117,16 @@ const SYSTEM_NAMES: &[&str] = &[
     "usersecurityid",
     "windowslanguage",
     "workdate",
+    "sessioninformation",
+    "companyproperty",
+    "lookupmode",
 ];
 
 /// Global system functions that `builtin_functions.json` does not list. Taken
 /// from a probe compiled with `alc` 18.1: every name here is a bare call that
-/// alc does not report as AL0118 in a codeunit. Only consulted for a called name.
-const GLOBAL_FUNCTIONS: &[&str] = &[
+/// alc does not report as AL0118 in a codeunit. A call without arguments can
+/// leave out the parentheses, so bare names are looked up here too.
+pub(crate) const GLOBAL_FUNCTIONS: &[&str] = &[
     "abs",
     "applicationpath",
     "arraylen",
@@ -243,6 +247,19 @@ const GLOBAL_FUNCTIONS: &[&str] = &[
     "rounddatetime",
     "currenttransactiontype",
     "break",
+    // Platform functions that compiled BCApps and ALAppExtensions sources call.
+    "applicationarea",
+    "applicationidentifier",
+    "erase",
+    "exists",
+    "getcurrentmoduleexecutioncontext",
+    "getexecutioncontext",
+    "iscollectingerrors",
+    "locktimeout",
+    "locktimeoutduration",
+    "rename",
+    "secretstrsubstno",
+    "sid",
 ];
 
 /// What the pass knows about one table: the fields and procedures declared by
@@ -263,6 +280,8 @@ struct TableFacts {
 #[derive(Debug, Default, Clone)]
 pub struct BindingSymbols {
     tables: HashMap<String, TableFacts>,
+    /// Every object name, lowercase and unquoted, whatever its kind.
+    objects: HashSet<String>,
     /// Tables shared with other requests, read under `tables`. The editor
     /// builds the package tables once and layers each request's workspace
     /// objects on them. Only the base's own tables are read, not its base.
@@ -270,7 +289,7 @@ pub struct BindingSymbols {
 }
 
 /// One table as seen through both layers of a [`BindingSymbols`].
-struct TableView<'a> {
+pub(crate) struct TableView<'a> {
     own: Option<&'a TableFacts>,
     base: Option<&'a TableFacts>,
 }
@@ -282,14 +301,14 @@ impl<'a> TableView<'a> {
             .or_else(|| self.base.and_then(|facts| facts.display.as_deref()))
     }
 
-    fn has_field(&self, lowercase_name: &str) -> bool {
+    pub(crate) fn has_field(&self, lowercase_name: &str) -> bool {
         [self.own, self.base]
             .into_iter()
             .flatten()
             .any(|facts| facts.fields.contains(lowercase_name))
     }
 
-    fn has_member(&self, lowercase_name: &str) -> bool {
+    pub(crate) fn has_member(&self, lowercase_name: &str) -> bool {
         [self.own, self.base]
             .into_iter()
             .flatten()
@@ -305,14 +324,16 @@ impl BindingSymbols {
     /// An empty table set read on top of `base`. `base` is not copied.
     pub fn layered_on(base: std::sync::Arc<BindingSymbols>) -> Self {
         Self {
-            tables: HashMap::new(),
             base: Some(base),
+            ..Self::default()
         }
     }
 
     /// Add one table or table extension. The editor feeds package symbols
     /// through here, the build feeds workspace objects through here.
     pub fn add_entry(&mut self, entry: &SymbolEntry) {
+        self.objects
+            .insert(entry.name.unquote_identifier().identifier_key());
         let (name, declared) = match entry.kind {
             ObjectKind::Table => (entry.name.as_str(), true),
             ObjectKind::TableExtension => match entry.extends.as_deref() {
@@ -323,23 +344,24 @@ impl BindingSymbols {
         };
         let facts = self
             .tables
-            .entry(name.unquote_identifier().to_ascii_lowercase())
+            .entry(name.unquote_identifier().identifier_key())
             .or_default();
         if declared {
             facts.declared = true;
             facts.display = Some(entry.name.unquote_identifier().into_owned());
         }
         for field in &entry.fields {
-            facts.fields.insert(field.name.to_ascii_lowercase());
+            facts.fields.insert(field.name.identifier_key());
         }
         for method in &entry.methods {
-            facts.members.insert(method.name.to_ascii_lowercase());
+            facts.members.insert(method.name.identifier_key());
         }
     }
 
     /// Add the tables a build loaded from `.alpackages`.
     pub fn add_external(&mut self, external: &ExternalSymbols) {
         for (kind, name) in &external.object_kinds {
+            self.objects.insert(name.clone());
             if *kind == ObjectKind::Table {
                 self.tables.entry(name.clone()).or_default().declared = true;
             }
@@ -356,7 +378,15 @@ impl BindingSymbols {
         }
     }
 
-    fn table(&self, lowercase_name: &str) -> Option<TableView<'_>> {
+    pub(crate) fn has_object(&self, lowercase_name: &str) -> bool {
+        self.objects.contains(lowercase_name)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.objects.contains(lowercase_name))
+    }
+
+    pub(crate) fn table(&self, lowercase_name: &str) -> Option<TableView<'_>> {
         let view = TableView {
             own: self.tables.get(lowercase_name),
             base: self
@@ -370,34 +400,6 @@ impl BindingSymbols {
             .any(|facts| facts.declared)
             .then_some(view)
     }
-}
-
-/// Bind every workspace object's bodies. Used by the native build.
-pub fn bind_objects(
-    objects: &[EmitObject],
-    external: &ExternalSymbols,
-) -> Vec<VerificationDiagnostic> {
-    let mut symbols = BindingSymbols::new();
-    symbols.add_external(external);
-    for object in objects {
-        symbols.add_entry(&object.entry);
-    }
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&al_syntax::parser::language()).is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for object in objects {
-        if let Some(tree) = parser.parse(&object.source_text, None) {
-            out.extend(bind_tree(
-                &symbols,
-                &object.source_file,
-                &object.source_text,
-                &tree,
-            ));
-        }
-    }
-    out
 }
 
 /// Bind the bodies of one parsed file. Positions in the result are one-based,
@@ -443,7 +445,7 @@ pub fn bind_tree(
     out
 }
 
-fn contains_kind(root: Node, kind: &str) -> bool {
+pub(crate) fn contains_kind(root: Node, kind: &str) -> bool {
     let mut found = false;
     al_syntax::walk_tree_until(root, &mut |node| {
         if node.kind() == kind {
@@ -494,22 +496,29 @@ impl ObjectScope {
             .ok()?
             .to_ascii_lowercase();
         let (table, check_names) = match kind.as_str() {
-            "codeunit" => (None, true),
+            "codeunit" => match table_property(object, src, "TableNo") {
+                Some(table) => {
+                    let key = table.identifier_key();
+                    let known = symbols.table(&key).is_some();
+                    (Some(key), known)
+                }
+                None => (None, !has_property(object, src, "TableNo")),
+            },
             "table" => {
                 let name = al_syntax::extract_object_name(object, src)?;
-                let key = name.to_ascii_lowercase();
+                let key = name.identifier_key();
                 let known = symbols.table(&key).is_some();
                 (Some(key), known)
             }
+            // The globals of the base table are in scope in its extension,
+            // and this pass does not load them.
             "tableextension" => {
                 let target = al_syntax::object_extends_target(object, src)?;
-                let key = target.to_ascii_lowercase();
-                let known = symbols.table(&key).is_some();
-                (Some(key), known)
+                (Some(target.identifier_key()), false)
             }
-            "page" => match source_table(object, src) {
+            "page" => match table_property(object, src, "SourceTable") {
                 Some(source) => {
-                    let key = source.to_ascii_lowercase();
+                    let key = source.identifier_key();
                     let known = symbols.table(&key).is_some();
                     (Some(key), known)
                 }
@@ -532,7 +541,7 @@ impl ObjectScope {
                             .child_by_field_name("name")
                             .and_then(|n| al_syntax::node_text_clean(n, src))
                         {
-                            procedures.insert(name.to_ascii_lowercase());
+                            procedures.insert(name.identifier_key());
                         }
                     }
                     "object_section" => collect_section_names(child, src, &mut section_names),
@@ -559,7 +568,12 @@ impl ObjectScope {
 }
 
 /// The `SourceTable` property value of a page, unquoted.
-fn source_table(object: Node, src: &[u8]) -> Option<String> {
+pub(crate) fn source_table(object: Node, src: &[u8]) -> Option<String> {
+    table_property(object, src, "SourceTable")
+}
+
+/// The table a property such as `SourceTable` or `TableNo` names, unquoted.
+fn table_property(object: Node, src: &[u8], property: &str) -> Option<String> {
     let body = object.child_by_field_name("body")?;
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
@@ -567,7 +581,7 @@ fn source_table(object: Node, src: &[u8]) -> Option<String> {
             continue;
         }
         let name = child.child_by_field_name("name")?.utf8_text(src).ok()?;
-        if name.eq_ignore_ascii_case("SourceTable") {
+        if name.eq_ignore_ascii_case(property) {
             let value = child.child_by_field_name("value")?.utf8_text(src).ok()?;
             let clean = value.unquote_identifier().into_owned();
             // A numeric id is not a name this pass can look up.
@@ -578,7 +592,7 @@ fn source_table(object: Node, src: &[u8]) -> Option<String> {
     None
 }
 
-fn has_property(object: Node, src: &[u8], property: &str) -> bool {
+pub(crate) fn has_property(object: Node, src: &[u8], property: &str) -> bool {
     let Some(body) = object.child_by_field_name("body") else {
         return false;
     };
@@ -610,7 +624,7 @@ fn collect_section_names(section: Node, src: &[u8], names: &mut HashSet<String>)
         }
         if matches!(node.kind(), "identifier" | "quoted_identifier") {
             if let Ok(text) = node.utf8_text(src) {
-                names.insert(text.unquote_identifier().to_ascii_lowercase());
+                names.insert(text.unquote_identifier().identifier_key());
             }
         }
         let mut cursor = node.walk();
@@ -632,13 +646,13 @@ fn collect_declarations(section: Node, src: &[u8], scope: &mut Scope) {
             .and_then(|t| record_var(t, src));
         for name in names {
             if let Some(text) = al_syntax::node_text_clean(name, src) {
-                scope.insert(text.to_ascii_lowercase(), record.clone());
+                scope.insert(text.identifier_key(), record.clone());
             }
         }
     });
 }
 
-fn is_declaration(kind: &str) -> bool {
+pub(crate) fn is_declaration(kind: &str) -> bool {
     matches!(
         kind,
         "regular_variable_declaration" | "label_declaration" | "parameter"
@@ -723,7 +737,7 @@ impl<'a> Checker<'a> {
         if has_ancestor_between(postfix, body, "with_statement") {
             return;
         }
-        let key = text.to_ascii_lowercase();
+        let key = text.identifier_key();
         let scope = self.scope_of(procedure).clone();
         let resolved = scope
             .get(&key)
@@ -770,11 +784,11 @@ impl<'a> Checker<'a> {
         let Some(text) = al_syntax::node_text_clean(member, self.src) else {
             return;
         };
-        let table_key = record.table.to_ascii_lowercase();
+        let table_key = record.table.identifier_key();
         let Some(facts) = self.symbols.table(&table_key) else {
             return;
         };
-        let key = text.to_ascii_lowercase();
+        let key = text.identifier_key();
         if facts.has_field(&key)
             || facts.has_member(&key)
             || SYSTEM_FIELDS.contains(&key.as_str())
@@ -820,7 +834,7 @@ impl<'a> Checker<'a> {
             || al_syntax::language_data::system_object_id(text).is_some()
             || al_syntax::language_data::implicit_variables()
                 .iter()
-                .any(|v| v.name.eq_ignore_ascii_case(text))
+                .any(|v| v.name.is_identifier(text))
         {
             return;
         }
@@ -835,7 +849,17 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if is_call && (GLOBAL_FUNCTIONS.contains(&key) || key == "run") {
+        // A name before `.` can be an object such as an enum, or the start
+        // of a namespace when more members follow.
+        if first_suffix.is_some_and(|s| matches!(s.kind(), "member_suffix" | "member_call_suffix"))
+            && (self.symbols.has_object(key) || postfix.named_child_count() > 2)
+        {
+            return;
+        }
+        if follows_type_operator(postfix, self.src) || in_misread_for(postfix, self.src) {
+            return;
+        }
+        if GLOBAL_FUNCTIONS.contains(&key) || is_call && key == "run" {
             // `Run` is the instance method of a codeunit.
             return;
         }
@@ -872,28 +896,48 @@ impl<'a> Checker<'a> {
                     let record = procedure
                         .child_by_field_name("return_type")
                         .and_then(|t| record_var(t, src));
-                    scope.insert(ret.to_ascii_lowercase(), record);
+                    scope.insert(ret.identifier_key(), record);
                 }
                 scope
             })
     }
 
     fn report(&mut self, node: Node, code: &'static str, message: String) {
-        let start = node.start_position();
-        let end = node.end_position();
-        let column = |point: tree_sitter::Point| {
-            al_syntax::byte_col_to_utf16_col(self.lines.line(point.row), point.column) + 1
-        };
-        self.out.push(VerificationDiagnostic {
-            file: self.file.to_string(),
-            line: start.row as u32 + 1,
-            column: column(start),
-            end_line: end.row as u32 + 1,
-            end_column: column(end),
-            severity: VerificationSeverity::Error,
+        self.out.push(diagnostic_at(
+            self.file,
+            self.lines,
+            node.start_position(),
+            node.end_position(),
+            VerificationSeverity::Error,
             code,
             message,
-        });
+        ));
+    }
+}
+
+/// A diagnostic with one-based lines, columns in UTF-16 units and an
+/// exclusive end, as `alc` reports them.
+pub(crate) fn diagnostic_at(
+    file: &str,
+    lines: &SourceLines,
+    start: tree_sitter::Point,
+    end: tree_sitter::Point,
+    severity: VerificationSeverity,
+    code: &'static str,
+    message: String,
+) -> VerificationDiagnostic {
+    let column = |point: tree_sitter::Point| {
+        al_syntax::byte_col_to_utf16_col(lines.line(point.row), point.column) + 1
+    };
+    VerificationDiagnostic {
+        file: file.to_string(),
+        line: start.row as u32 + 1,
+        column: column(start),
+        end_line: end.row as u32 + 1,
+        end_column: column(end),
+        severity,
+        code,
+        message,
     }
 }
 
@@ -934,7 +978,53 @@ fn has_ancestor_between(node: Node, stop: Node, kind: &str) -> bool {
 
 /// A bare name that is a direct argument of a Record method names a field
 /// there (`SetRange(Status, ...)`), and `alc` resolves it against the table.
-fn is_record_method_argument(postfix: Node, src: &[u8]) -> bool {
+/// Query and test page methods that take a column or field name as their
+/// argument.
+const QUERY_COLUMN_METHODS: &[&str] = &[
+    "ColumnCaption",
+    "ColumnName",
+    "ColumnNo",
+    "FindFirstField",
+    "FindNextField",
+    "FindPreviousField",
+];
+
+/// The name is the type after `as` or `is`.
+fn follows_type_operator(postfix: Node, src: &[u8]) -> bool {
+    let mut current = postfix;
+    loop {
+        if let Some(previous) = current.prev_sibling() {
+            return previous.kind() == "binary_operator"
+                && previous.utf8_text(src).is_ok_and(|text| {
+                    text.eq_ignore_ascii_case("as") || text.eq_ignore_ascii_case("is")
+                });
+        }
+        match current.parent() {
+            Some(parent) if parent.kind() != "statement" => current = parent,
+            _ => return false,
+        }
+    }
+}
+
+/// The grammar reads `for Rec.Field := A to B` as a loop over `Rec` whose
+/// first bound starts with `Field := A`. Names in such a header are not bound.
+pub(crate) fn in_misread_for(node: Node, src: &[u8]) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if parent.kind() == "for_statement" {
+            return parent
+                .child_by_field_name("assign")
+                .is_some_and(|assign| assign.utf8_text(src).is_ok_and(|text| text != ":="))
+                && parent
+                    .child_by_field_name("body")
+                    .is_none_or(|body| body.id() != current.id());
+        }
+        current = parent;
+    }
+    false
+}
+
+pub(crate) fn is_record_method_argument(postfix: Node, src: &[u8]) -> bool {
     if postfix.named_child_count() != 1 {
         return false;
     }
@@ -956,7 +1046,12 @@ fn is_record_method_argument(postfix: Node, src: &[u8]) -> bool {
                         .and_then(|n| al_syntax::node_text_clean(n, src)),
                     _ => None,
                 };
-                return method.is_some_and(|m| al_syntax::language_data::is_record_method(&m));
+                return method.is_some_and(|m| {
+                    al_syntax::language_data::is_record_method(&m)
+                        || QUERY_COLUMN_METHODS
+                            .iter()
+                            .any(|q| m.eq_ignore_ascii_case(q))
+                });
             }
             "statement" | "begin_end_block" | "statement_list" => return false,
             _ => current = parent,
@@ -1160,6 +1255,19 @@ mod tests {
         assert_eq!(codes(&[("t.al", TABLE), ("c.al", &source)]), vec![]);
         let table = "table 50102 T2\n{\n    fields\n    {\n        field(1; Code; Code[20]) { }\n    }\n    procedure Mine()\n    begin\n    end;\n    trigger OnInsert()\n    begin\n        Mine();\n        Insert();\n        Message('x');\n    end;\n}\n";
         assert_eq!(codes(&[("t2.al", table)]), vec![]);
+    }
+
+    /// Compiled with `alc`: the second name alone is undeclared.
+    #[test]
+    fn a_name_in_another_letter_case_outside_ascii_is_declared() {
+        let source = "codeunit 50100 C\n{\n    trigger OnRun()\n    begin\n        ÜMSATZ := 1;\n        Umsatz := 1;\n        \"über\"();\n    end;\n\n    local procedure Über()\n    begin\n    end;\n\n    var\n        \"Ümsatz\": Integer;\n}\n";
+        assert_eq!(
+            codes(&[("c.al", source)]),
+            vec![(
+                "AL0118",
+                "The name 'Umsatz' does not exist in the current context.".to_string()
+            )]
+        );
     }
 
     #[test]

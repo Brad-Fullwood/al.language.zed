@@ -5,12 +5,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
 };
 
 use crate::{
-    App, MAX_INPUT_LEN, advance_list_selection, input_focused_style, truncate_with_ellipsis,
+    App, MAX_INPUT_LEN, input_focused_style, truncate_with_ellipsis, wrap_next, wrap_prev,
 };
 
 #[derive(Debug, Clone)]
@@ -26,7 +25,7 @@ pub(crate) struct ProfilerView {
     pub(crate) file_path: String,
     pub(crate) input_focused: bool,
     hotspots: Vec<HotspotRow>,
-    list_state: ListState,
+    table_state: TableState,
     status: String,
     /// Total session duration (ms).
     duration_ms: f64,
@@ -38,7 +37,7 @@ impl ProfilerView {
             file_path: String::new(),
             input_focused: true,
             hotspots: Vec::new(),
-            list_state: ListState::default(),
+            table_state: TableState::default(),
             status: String::from("Enter path to .alcpuprofile and press Enter to load"),
             duration_ms: 0.0,
         }
@@ -92,6 +91,14 @@ impl ProfilerView {
             }
         };
 
+        let reading = match al_types::profile_timing::read_profile(&json) {
+            Ok(reading) => reading,
+            Err(reason) => {
+                self.status = format!("This is not a readable CPU profile: {reason}");
+                return;
+            }
+        };
+
         let start = json
             .get("startTime")
             .and_then(|v| v.as_f64())
@@ -101,9 +108,9 @@ impl ProfilerView {
         self.duration_ms = (end - start) / 1000.0;
 
         let nodes = match json.get("nodes").and_then(|v| v.as_array()) {
-            Some(n) => n,
-            None => {
-                self.status = "No 'nodes' array found in profile".to_string();
+            Some(nodes) if reading.timing.is_some() => nodes,
+            _ => {
+                self.status = reading.message().to_string();
                 return;
             }
         };
@@ -173,27 +180,35 @@ impl ProfilerView {
             "No hotspots found in profile (all hitCount=0?)".to_string()
         } else if truncated {
             format!(
-                "{count} hotspots loaded (profile truncated to first {MAX_PROFILE_NODES} nodes) — duration {:.1}ms",
+                "{count} hotspots loaded (profile truncated to first {MAX_PROFILE_NODES} nodes), duration {:.1}ms",
                 self.duration_ms
             )
         } else {
             format!(
-                "{count} hotspots loaded — duration {:.1}ms",
+                "{count} hotspots loaded, duration {:.1}ms",
                 self.duration_ms
             )
         };
+        self.status = format!("{}. {}", self.status, reading.message());
         if !self.hotspots.is_empty() {
-            self.list_state.select(Some(0));
+            self.table_state.select(Some(0));
             self.input_focused = false;
         }
     }
 
     fn next_row(&mut self) {
-        advance_list_selection(&mut self.list_state, self.hotspots.len(), true);
+        self.select(wrap_next);
     }
 
     fn prev_row(&mut self) {
-        advance_list_selection(&mut self.list_state, self.hotspots.len(), false);
+        self.select(wrap_prev);
+    }
+
+    fn select(&mut self, step: fn(Option<usize>, usize) -> usize) {
+        if !self.hotspots.is_empty() {
+            let row = step(self.table_state.selected(), self.hotspots.len());
+            self.table_state.select(Some(row));
+        }
     }
 }
 
@@ -212,6 +227,7 @@ pub(crate) fn handle_profiler_key(app: &mut App, key: crossterm::event::KeyEvent
             KeyCode::Esc => {
                 view.file_path.clear();
                 view.hotspots.clear();
+                view.table_state.select(None);
                 view.status = "Cleared".to_string();
             }
             KeyCode::Enter => {
@@ -220,7 +236,7 @@ pub(crate) fn handle_profiler_key(app: &mut App, key: crossterm::event::KeyEvent
             KeyCode::Down | KeyCode::Tab => {
                 if !view.hotspots.is_empty() {
                     view.input_focused = false;
-                    view.list_state.select(Some(0));
+                    view.table_state.select(Some(0));
                 }
             }
             _ => {}
@@ -233,6 +249,84 @@ pub(crate) fn handle_profiler_key(app: &mut App, key: crossterm::event::KeyEvent
                 view.input_focused = true;
             }
             _ => {}
+        }
+    }
+}
+
+const HIGHLIGHT: &str = ">> ";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Procedure,
+    Object,
+    SelfTime,
+    TotalTime,
+    Hits,
+}
+
+struct Column {
+    field: Field,
+    width: u16,
+}
+
+/// The columns that fit in `width`. The procedure and its self time are in
+/// every set. The object and the total time need 60 columns, the hits 70.
+fn profiler_columns(width: u16) -> Vec<Column> {
+    let figures: &[(Field, u16)] = match width {
+        0..60 => &[(Field::SelfTime, 10)],
+        60..70 => &[(Field::SelfTime, 10), (Field::TotalTime, 10)],
+        _ => &[
+            (Field::SelfTime, 10),
+            (Field::TotalTime, 10),
+            (Field::Hits, 8),
+        ],
+    };
+    // One blank column goes before each figure, the default spacing of a table.
+    let taken: u16 = figures.iter().map(|(_, width)| width + 1).sum();
+    let names = width.saturating_sub(HIGHLIGHT.len() as u16 + taken);
+    let names = if width < 60 {
+        vec![(Field::Procedure, names)]
+    } else {
+        let object = names.saturating_sub(1) * 2 / 5;
+        vec![
+            (Field::Procedure, names.saturating_sub(1 + object)),
+            (Field::Object, object),
+        ]
+    };
+    names
+        .iter()
+        .chain(figures)
+        .map(|&(field, width)| Column { field, width })
+        .collect()
+}
+
+impl Column {
+    fn heading(&self) -> Cell<'static> {
+        self.aligned(match self.field {
+            Field::Procedure => "Procedure".to_string(),
+            Field::Object => "Object/File".to_string(),
+            Field::SelfTime => "Self(ms)".to_string(),
+            Field::TotalTime => "Total(ms)".to_string(),
+            Field::Hits => "Hits".to_string(),
+        })
+    }
+
+    fn cell(&self, row: &HotspotRow) -> Cell<'static> {
+        let (text, color) = match self.field {
+            Field::Procedure => (row.procedure.clone(), Color::Green),
+            Field::Object => (row.object.clone(), Color::DarkGray),
+            Field::SelfTime => (format!("{:.1}", row.self_time_ms), Color::Yellow),
+            Field::TotalTime => (format!("{:.1}", row.total_time_ms), Color::White),
+            Field::Hits => (row.hit_count.to_string(), Color::Magenta),
+        };
+        self.aligned(text).style(Style::default().fg(color))
+    }
+
+    fn aligned(&self, text: String) -> Cell<'static> {
+        let width = usize::from(self.width);
+        match self.field {
+            Field::Procedure | Field::Object => Cell::from(truncate_with_ellipsis(&text, width)),
+            _ => Cell::from(format!("{text:>width$}")),
         }
     }
 }
@@ -251,7 +345,7 @@ pub(crate) fn render_profiler(f: &mut Frame, area: Rect, view: &mut ProfilerView
     let cursor = if view.input_focused { "█" } else { "" };
     let input_block = Block::default()
         .borders(Borders::ALL)
-        .title(" Profile Path (.alcpuprofile — Enter to load, Tab to navigate) ")
+        .title(" Profile Path (.alcpuprofile, Enter to load, Tab to navigate) ")
         .border_style(input_style);
     let input_inner = input_block.inner(chunks[0]);
     f.render_widget(input_block, chunks[0]);
@@ -269,74 +363,50 @@ pub(crate) fn render_profiler(f: &mut Frame, area: Rect, view: &mut ProfilerView
         Style::default().fg(Color::DarkGray)
     };
 
-    let items: Vec<ListItem> = if view.hotspots.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
-            "No profile loaded — enter a path above and press Enter",
-            Style::default().fg(Color::DarkGray),
-        )))]
-    } else {
-        let header_text = format!(
-            "{:<40} {:<30} {:>10} {:>10} {:>8}",
-            "Procedure", "Object/File", "Self(ms)", "Total(ms)", "Hits"
-        );
-        let mut rows: Vec<ListItem> = vec![ListItem::new(Line::from(Span::styled(
-            header_text,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )))];
-
-        for h in &view.hotspots {
-            let procedure = truncate_with_ellipsis(&h.procedure, 39);
-            let object = truncate_with_ellipsis(&h.object, 29);
-            let line = Line::from(vec![
-                Span::styled(
-                    format!("{:<40} ", procedure),
-                    Style::default().fg(Color::Green),
-                ),
-                Span::styled(
-                    format!("{:<30} ", object),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{:>10.1} ", h.self_time_ms),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(
-                    format!("{:>10.1} ", h.total_time_ms),
-                    Style::default().fg(Color::White),
-                ),
-                Span::styled(
-                    format!("{:>8}", h.hit_count),
-                    Style::default().fg(Color::Magenta),
-                ),
-            ]);
-            rows.push(ListItem::new(line));
-        }
-        rows
-    };
-
     let title = if view.hotspots.is_empty() {
         " Hotspots "
     } else {
         " Hotspots (j/k navigate, Esc back to input) "
     };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(list_style);
 
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(list_style),
+    if view.hotspots.is_empty() {
+        f.render_widget(
+            Paragraph::new("No profile loaded. Enter a path above and press Enter")
+                .style(Style::default().fg(Color::DarkGray))
+                .block(block),
+            chunks[1],
+        );
+    } else {
+        let columns = profiler_columns(block.inner(chunks[1]).width);
+        let table = Table::new(
+            view.hotspots
+                .iter()
+                .map(|hotspot| Row::new(columns.iter().map(|column| column.cell(hotspot)))),
+            columns
+                .iter()
+                .map(|column| Constraint::Length(column.width)),
         )
-        .highlight_style(
+        .header(
+            Row::new(columns.iter().map(Column::heading)).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .block(block)
+        .row_highlight_style(
             Style::default()
                 .bg(Color::Blue)
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol(">> ");
-    f.render_stateful_widget(list, chunks[1], &mut view.list_state);
+        .highlight_symbol(HIGHLIGHT);
+        f.render_stateful_widget(table, chunks[1], &mut view.table_state);
+    }
 
     f.render_widget(
         Paragraph::new(view.status.clone()).style(Style::default().fg(Color::DarkGray)),
@@ -353,6 +423,7 @@ mod tests {
         // One real hotspot followed by many empty nodes; exercises the bounded
         // iteration path introduced by the node-count cap.
         let mut nodes = vec![serde_json::json!({
+            "id": 1,
             "hitCount": 5u64,
             "callFrame": { "functionName": "DoWork", "url": "Cod50000.al" }
         })];
@@ -471,6 +542,17 @@ mod tests {
         assert_eq!(view.hotspots[0].procedure, "Maybe");
         assert!((view.hotspots[0].self_time_ms - 6.0).abs() < 1e-9);
         assert_eq!(view.hotspots[0].hit_count, 4);
+    }
+
+    #[test]
+    fn the_status_says_what_the_profile_holds() {
+        let status = |profile| load_view(&profile).status;
+        assert!(status(serde_json::json!({ "kind": 1 })).contains("empty"));
+        assert!(status(serde_json::json!({ "any": "value" })).contains("not a readable"));
+        let hits = serde_json::json!({
+            "nodes": [{ "id": 1, "hitCount": 2, "callFrame": { "functionName": "A" } }],
+        });
+        assert!(status(hits).contains("estimates"));
     }
 
     #[test]

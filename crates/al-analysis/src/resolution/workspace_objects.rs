@@ -39,7 +39,7 @@ pub(crate) fn resolve_workspace_object_definition_of_type(
         let typed = al_insight::calls::indexed_objects(&workspace.file_index)
             .into_iter()
             .find(|(_, info)| {
-                info.name.eq_ignore_ascii_case(name)
+                info.name.is_identifier(name)
                     && al_syntax::type_resolver::object_kind_to_al_type(&info.kind)
                         .eq_ignore_ascii_case(al_type)
             });
@@ -115,7 +115,7 @@ pub(super) fn resolve_object_path(
             .object_infos_in(path)
             .iter()
             .any(|info| {
-                info.name.eq_ignore_ascii_case(name)
+                info.name.is_identifier(name)
                     && al_type.is_none_or(|al_type| {
                         al_syntax::type_resolver::object_kind_to_al_type(&info.kind)
                             .eq_ignore_ascii_case(al_type)
@@ -231,7 +231,7 @@ pub(super) fn workspace_extensions_of(
             .filter(|object| object.start_byte() == object_range.start_byte)
             .any(|object| {
                 al_syntax::object_extends_target(object, content.as_bytes())
-                    .is_some_and(|target| target.eq_ignore_ascii_case(&base))
+                    .is_some_and(|target| target.is_identifier(&base))
             });
         extends_base
     });
@@ -277,7 +277,7 @@ pub(super) fn workspace_member(
         if let Some(children) = symbol.children {
             for child in children {
                 if crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind))
-                    && child.name.eq_ignore_ascii_case(member_name)
+                    && child.name.is_identifier(member_name)
                 {
                     tracing::debug!(
                         member = %member_name,
@@ -310,7 +310,7 @@ pub(super) fn workspace_member(
                 }
 
                 if AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember
-                    && child.name.eq_ignore_ascii_case(member_name)
+                    && child.name.is_identifier(member_name)
                 {
                     tracing::debug!(
                         member = %member_name,
@@ -337,9 +337,7 @@ pub(super) fn workspace_member(
 
     let resolver = al_syntax::TypeResolver::new(&tree, &content);
     for var in resolver.variables_at(Position::default().into()) {
-        if var.scope == al_syntax::VariableScope::Global
-            && var.name.eq_ignore_ascii_case(member_name)
-        {
+        if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
             tracing::debug!(
                 member = %member_name,
                 found = "variable",

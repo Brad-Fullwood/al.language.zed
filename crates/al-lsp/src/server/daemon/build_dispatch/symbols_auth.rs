@@ -982,6 +982,11 @@ fn refresh_workspace_after_download(
         package_info.push(al_workspace::PackageInfo::from(package));
     }
     drop(package_info);
+    workspace
+        .package_load_failures
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|failure| !downloaded_paths.contains(&failure.path));
     workspace.invalidate_insight_graph();
     Ok(loaded.len())
 }

@@ -1,6 +1,7 @@
 //! The record and object variables a procedure declares, by name.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 /// Extract a mapping of `lowercase_variable_name -> table_name` for all
 /// `Record "X"` variables in a procedure's `var` section and parameters.
@@ -69,7 +70,7 @@ pub(super) fn find_procedure_node<'a>(
     source: &[u8],
     procedure_name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
-    let proc_name_lower = procedure_name.to_lowercase();
+    let proc_name_lower = procedure_name.identifier_key();
     let root = tree.root_node();
 
     find_procedure_in_node(root, source, &proc_name_lower)
@@ -91,7 +92,7 @@ pub(super) fn find_procedures_in_node<'a>(
             let named = node
                 .child_by_field_name("name")
                 .and_then(|name| name.utf8_text(source).ok())
-                .is_some_and(|name| name.unquote_identifier().to_lowercase() == proc_name_lower);
+                .is_some_and(|name| name.unquote_identifier().identifier_key() == proc_name_lower);
             if named {
                 found.push(node);
             }
@@ -116,7 +117,7 @@ pub(super) fn find_procedure_in_node<'a>(
             if let Some(name_node) = node.child_by_field_name("name") {
                 if let Ok(name_text) = name_node.utf8_text(source) {
                     let clean = name_text.unquote_identifier();
-                    if clean.to_lowercase() == proc_name_lower {
+                    if clean.identifier_key() == proc_name_lower {
                         return Some(node);
                     }
                 }
@@ -212,7 +213,7 @@ pub(super) fn collect_record_from_regular_var_decl(
                     continue;
                 };
                 let name = text.unquote_identifier();
-                result.insert(name.to_lowercase(), table_name.clone());
+                result.insert(name.identifier_key(), table_name.clone());
             }
         }
     }
@@ -240,7 +241,7 @@ pub(super) fn collect_record_from_parameter(
     let (type_kw, subtype) = parse_type_reference_for_record(type_node, source);
     if type_kw.eq_ignore_ascii_case("record") {
         if let Some(table_name) = subtype {
-            result.insert(name.to_lowercase(), table_name);
+            result.insert(name.identifier_key(), table_name);
         }
     }
 }
@@ -372,7 +373,7 @@ pub(super) fn extract_object_subtype(
     );
     if is_object_var {
         if let Some(obj_name) = subtype {
-            result.insert(name.to_lowercase(), obj_name);
+            result.insert(name.identifier_key(), obj_name);
         }
     }
 }

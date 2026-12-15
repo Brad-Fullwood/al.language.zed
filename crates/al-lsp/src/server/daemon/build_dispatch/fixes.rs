@@ -2,15 +2,41 @@
 //! and field-annotation fixers.
 
 use super::super::{
-    ensure_document, file_not_found, file_uri_from_params, invalid_params, offload,
-    optional_bool_param, read_document_from_params, require_document_text, require_project_root,
-    rpc_error,
+    containment, ensure_document, file_not_found, file_uri_from_params, invalid_params, offload,
+    optional_bool_param, optional_non_empty_string, read_document_from_params,
+    require_document_text, require_project_root, rpc_error, PathRejection,
 };
 use super::build::write_al_file_and_refresh;
 use super::serialized_response;
 use al_protocol::jsonrpc::{error_codes, Response};
 use al_workspace::Workspace;
 use std::sync::Arc;
+
+/// The directory a lint request names, resolved inside the project.
+fn lint_directory(
+    workspace: &Workspace,
+    params: &serde_json::Value,
+) -> Result<Option<std::path::PathBuf>, PathRejection> {
+    let Some(raw) =
+        optional_non_empty_string(params, "directory").map_err(PathRejection::invalid)?
+    else {
+        return Ok(None);
+    };
+    let path = match url::Url::parse(raw) {
+        Ok(uri) if uri.scheme() == "file" => uri
+            .to_file_path()
+            .map_err(|()| PathRejection::invalid("'directory' must identify a local directory"))?,
+        _ => std::path::PathBuf::from(raw),
+    };
+    let resolved = containment::resolve_param_within_project(workspace, "directory", &path)?;
+    if !resolved.is_dir() {
+        return Err(PathRejection::invalid(format!(
+            "'directory' '{}' is not a directory",
+            resolved.display()
+        )));
+    }
+    Ok(Some(resolved))
+}
 
 pub(in crate::server::daemon) async fn dispatch_lint(
     workspace: &Arc<Workspace>,
@@ -21,8 +47,20 @@ pub(in crate::server::daemon) async fn dispatch_lint(
         Ok(all) => all,
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
+    let directory = match lint_directory(workspace, params) {
+        Ok(directory) => directory,
+        Err(rejection) => return rejection.into_response(id),
+    };
+    let names_a_file = params.get("uri").is_some() || params.get("file").is_some();
+    if directory.is_some() && (all || names_a_file) {
+        return rpc_error(
+            id,
+            error_codes::INVALID_PARAMS,
+            "'directory' cannot be combined with 'uri', 'file' or 'all': true",
+        );
+    }
 
-    if all {
+    if all || directory.is_some() {
         // Run the same syntax + file-local + symbol-aware workspace rules used
         // by editor diagnostics. Clean files remain present so "scanned all,
         // clean" is distinguishable from "scanned nothing".
@@ -56,12 +94,31 @@ pub(in crate::server::daemon) async fn dispatch_lint(
                 };
             let mut results: Vec<serde_json::Value> = Vec::new();
             for (path, diagnostics) in diagnostics {
+                if let Some(directory) = &directory {
+                    let inside = path.starts_with(directory)
+                        || path
+                            .canonicalize()
+                            .is_ok_and(|path| path.starts_with(directory));
+                    if !inside {
+                        continue;
+                    }
+                }
                 let diags: Vec<serde_json::Value> =
                     diagnostics.iter().map(syntax_diag_to_json).collect();
                 results.push(serde_json::json!({
                     "file": path.display().to_string(),
                     "diagnostics": diags,
                 }));
+            }
+            if let Some(directory) = directory.filter(|_| results.is_empty()) {
+                return rpc_error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    &format!(
+                        "the project has no AL source file below '{}'",
+                        directory.display()
+                    ),
+                );
             }
             Response {
                 id,
@@ -133,7 +190,7 @@ pub(in crate::server::daemon) async fn dispatch_format(
 
     let content = match params.get("content") {
         Some(value) => match value.as_str() {
-            Some(text) => text.to_string(),
+            Some(text) => al_syntax::lone_cr_to_lf(text.to_string()),
             None => {
                 return rpc_error(
                     id,

@@ -147,6 +147,22 @@ pub fn list_app_entries(data: &[u8]) -> Result<AppContents, AppReaderError> {
     })
 }
 
+/// The bytes of the entry `name`.
+pub fn read_app_entry(data: &[u8], name: &str) -> Result<Vec<u8>, AppReaderError> {
+    let (_, mut archive) = open_archive(data)?;
+    let file = archive.by_name(name)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_APP_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_APP_FILE_SIZE {
+        return Err(AppReaderError::EntryTooLarge {
+            name: name.to_string(),
+            size: bytes.len() as u64,
+            limit: MAX_APP_FILE_SIZE,
+        });
+    }
+    Ok(bytes)
+}
+
 pub fn list_app_file(path: &Path) -> Result<AppContents, AppReaderError> {
     let size = std::fs::metadata(path)?.len();
     if size > MAX_APP_FILE_SIZE {

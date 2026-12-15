@@ -4,6 +4,7 @@
 use super::{fold_name, package_identity_key, SymbolIndex};
 use super::{read_derived_cache, write_derived_cache};
 use crate::model::SymbolEntry;
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 impl SymbolIndex {
@@ -54,7 +55,8 @@ impl SymbolIndex {
         self.remove_selected_entries(to_remove);
     }
 
-    pub(super) fn clear_loaded_packages(&self) {
+    /// Remove every package that was loaded from a file.
+    pub fn clear_loaded_packages(&self) {
         let identities: std::collections::HashSet<String> = self
             .app_paths
             .iter()
@@ -165,7 +167,7 @@ impl SymbolIndex {
         let removed_names: Vec<String> = if update_sorted_names {
             to_remove
                 .iter()
-                .map(|(_, entry)| entry.name.to_lowercase())
+                .map(|(_, entry)| entry.name.identifier_key())
                 .collect()
         } else {
             Vec::new()

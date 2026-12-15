@@ -95,6 +95,49 @@ pub fn checked_entry_name(name: &str) -> Result<&str, EmitError> {
     Ok(name)
 }
 
+/// Percent-encode a package path the way alc names an entry. `/` and the
+/// characters a URI path can hold stay as they are.
+pub fn encode_entry_path(path: &str) -> String {
+    encode_path(path, |byte| {
+        byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=@[]:/".contains(&byte)
+    })
+}
+
+/// The `ReferenceSourceFileName` of the project file `relative`.
+///
+/// .NET encodes a relative URI only when the path is ASCII. With another
+/// character in the path it encodes `%`, `#` and `?` alone.
+pub fn source_file_reference(relative: &str) -> String {
+    let relative = relative.replace('\\', "/");
+    if relative.is_ascii() {
+        encode_entry_path(&relative)
+    } else {
+        encode_path(&relative, |byte| !b"%#?".contains(&byte))
+    }
+}
+
+/// The package entry of the project source file `relative`. The entry name
+/// encodes the file reference, so `For Review/T.al` is `src/For%2520Review/T.al`.
+pub fn source_entry_path(relative: &str) -> String {
+    let reference = source_file_reference(relative);
+    format!(
+        "src/{}",
+        encode_entry_path(reference.trim_start_matches('/'))
+    )
+}
+
+fn encode_path(path: &str, keep: impl Fn(u8) -> bool) -> String {
+    let mut out = Vec::with_capacity(path.len());
+    for byte in path.bytes() {
+        if keep(byte) {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+        }
+    }
+    String::from_utf8(out).expect("whole characters are kept or encoded")
+}
+
 /// Write a plain Deflated ZIP of `entries` (name → bytes), in order. Used both
 /// for the `.app` payload and for nested OPC bundles (e.g. a control add-in's
 /// `addin/<name>.zip`).
@@ -160,6 +203,35 @@ pub fn write_app_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names alc 18.0.43 gives these project files.
+    #[test]
+    fn paths_are_encoded_like_alc() {
+        for (path, reference, entry) in [
+            ("a b.al", "a%20b.al", "src/a%2520b.al"),
+            (
+                "a(1)'[x]&+~!@$,;=.al",
+                "a(1)'[x]&+~!@$,;=.al",
+                "src/a(1)'[x]&+~!@$,;=.al",
+            ),
+            (
+                "a^b{c}`.al",
+                "a%5Eb%7Bc%7D%60.al",
+                "src/a%255Eb%257Bc%257D%2560.al",
+            ),
+            ("a#b%20.al", "a%23b%2520.al", "src/a%2523b%252520.al"),
+            (
+                "日 本#.al",
+                "日 本%23.al",
+                "src/%E6%97%A5%20%E6%9C%AC%2523.al",
+            ),
+            ("src\\T.al", "src/T.al", "src/src/T.al"),
+        ] {
+            assert_eq!(source_file_reference(path), reference);
+            assert_eq!(source_entry_path(path), entry);
+        }
+        assert_eq!(encode_entry_path("sub/A b^é.txt"), "sub/A%20b%5E%C3%A9.txt");
+    }
     use al_symbols::app_inspect::{list_app_entries, AppEntryKind};
 
     #[test]

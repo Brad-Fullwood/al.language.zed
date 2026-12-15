@@ -54,6 +54,7 @@ pub(super) fn validate(method: &str, params: Option<&Value>, result: &Value) -> 
                 ("success", Kind::Boolean),
                 ("server", Kind::String),
                 ("method", Kind::String),
+                ("compiler", Kind::String),
                 ("diagnostics", Kind::Array),
                 ("steps", Kind::Array),
             ],
@@ -282,11 +283,21 @@ pub(super) fn validate(method: &str, params: Option<&Value>, result: &Value) -> 
                 ("hitCount", Kind::Unsigned),
             ],
         ),
-        "sortMembers" => fields(
-            result,
-            "sortMembers",
-            &[("changed", Kind::Boolean), ("dryRun", Kind::Boolean)],
-        ),
+        "sortMembers" => {
+            fields(
+                result,
+                "sortMembers",
+                &[("changed", Kind::Boolean), ("dryRun", Kind::Boolean)],
+            )?;
+            if params.and_then(|params| params.get("all")) != Some(&Value::Bool(true)) {
+                return Ok(());
+            }
+            named_array_objects(
+                result,
+                "files",
+                &[("file", Kind::String), ("changed", Kind::Boolean)],
+            )
+        }
         "organizeFiles" => {
             fields(
                 result,
@@ -838,9 +849,11 @@ fn validate_snapshot(params: Option<&Value>, result: &Value) -> Result<(), Strin
                     ("empty", Kind::Boolean),
                 ],
             )?;
+            optional_kind(result, "state", Kind::String, false)?;
             optional_kind(result, "zipPath", Kind::String, true)?;
             optional_kind(result, "cpuProfilePath", Kind::String, true)?;
             optional_kind(result, "message", Kind::String, false)?;
+            optional_kind(result, "statusBeforeFinish", Kind::String, false)?;
             if result.get("empty").and_then(Value::as_bool) == Some(false)
                 && !result.get("zipPath").is_some_and(Value::is_string)
             {
@@ -904,8 +917,14 @@ fn validate_profiling(params: Option<&Value>, result: &Value) -> Result<(), Stri
             fields(
                 result,
                 "profiling.analyze",
-                &[("durationMs", Kind::Number), ("hotspots", Kind::Array)],
+                &[
+                    ("state", Kind::String),
+                    ("message", Kind::String),
+                    ("durationMs", Kind::Number),
+                    ("hotspots", Kind::Array),
+                ],
             )?;
+            optional_kind(result, "timingSource", Kind::String, true)?;
             named_array_objects(
                 result,
                 "hotspots",
@@ -1149,11 +1168,11 @@ fn validate_source(params: Option<&Value>, result: &Value) -> Result<(), String>
 }
 
 fn validate_lint(params: Option<&Value>, result: &Value) -> Result<(), String> {
-    let all = params
-        .and_then(|value| value.get("all"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if all {
+    let per_file = params.is_some_and(|params| {
+        params.get("all").and_then(Value::as_bool) == Some(true)
+            || params.get("directory").is_some()
+    });
+    if per_file {
         array_objects(
             result,
             "lint --all",

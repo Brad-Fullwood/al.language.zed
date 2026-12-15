@@ -5,6 +5,7 @@
 //
 // Architecture: Rust (all logic) -> netcorehost -> this DLL -> CodeAnalysis.dll
 
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,17 +17,14 @@ public static class Bridge
 {
     private const int MaxRequestBytes = 32 * 1024 * 1024;
     private const int MaxResponseBytes = 256 * 1024 * 1024;
-    private static readonly object InitLock = new();
-    private static readonly object RequestLock = new();
-    private static CodeAnalysisBridge? _bridge;
-    private static string? _codeAnalysisPath;
     /// <summary>
-    /// Captured exception message from the last failed <c>Init</c> attempt,
-    /// returned through <c>HandleRequest</c> so the Rust side has something
-    /// more informative than "code -2" to log. Reset to null on a successful
-    /// init.
+    /// The analysis states in use, one for each bridge value the host holds.
+    /// The runtime starts once per process, so a restart, a second workspace
+    /// and another toolchain path each get a new entry here, with its own
+    /// assemblies, caches and lock.
     /// </summary>
-    private static string? _lastInitError;
+    private static readonly ConcurrentDictionary<long, CodeAnalysisBridge> Bridges = new();
+    private static long _lastHandle;
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -38,13 +36,18 @@ public static class Bridge
     };
 
     /// <summary>
-    /// Initialize: load CodeAnalysis.dll and cache types.
-    /// Args: UTF-8 path to CodeAnalysis.dll
-    /// Returns: 0 on success, negative on error.
+    /// Load CodeAnalysis.dll into a new analysis state.
+    /// Args: UTF-8 path to CodeAnalysis.dll, and where to put the error text.
+    /// Returns the handle that names the state in <c>HandleRequest</c> and
+    /// <c>Release</c>, or 0 with the error text, which the caller frees with
+    /// <c>FreeBuffer</c>.
     /// </summary>
     [UnmanagedCallersOnly]
-    public static unsafe int Init(byte* pathPtr, int pathLen)
+    public static unsafe long Init(byte* pathPtr, int pathLen, byte** errorPtr, int* errorLen)
     {
+        if (errorPtr == null || errorLen == null) return 0;
+        *errorPtr = null;
+        *errorLen = 0;
         try
         {
             if (pathPtr == null || pathLen <= 0 || pathLen > MaxRequestBytes)
@@ -55,40 +58,31 @@ public static class Bridge
             if (!File.Exists(path))
                 throw new FileNotFoundException("CodeAnalysis assembly was not found.", path);
 
-            lock (InitLock)
-            {
-                if (_bridge is not null)
-                {
-                    if (string.Equals(_codeAnalysisPath, path, StringComparison.Ordinal)) return 0;
-                    throw new InvalidOperationException(
-                        $"AlBridge is already initialized for '{_codeAnalysisPath}'. " +
-                        "A process can host only one AL CodeAnalysis toolchain.");
-                }
+            var requestedDir = Path.GetDirectoryName(path)
+                ?? throw new InvalidOperationException("CodeAnalysis assembly has no parent directory.");
+            var codeAnalysis = BuildForThisRuntime(path);
+            var alExtDir = Path.GetDirectoryName(codeAnalysis)!;
 
-                var requestedDir = Path.GetDirectoryName(path)
-                    ?? throw new InvalidOperationException("CodeAnalysis assembly has no parent directory.");
-                var codeAnalysis = BuildForThisRuntime(path);
-                var alExtDir = Path.GetDirectoryName(codeAnalysis)!;
-
-                var context = new ToolchainLoadContext(alExtDir, Path.Combine(alExtDir, "..", "Analyzers"));
-                var asm = context.LoadFromAssemblyPath(codeAnalysis);
-                var bridge = new CodeAnalysisBridge(asm, alExtDir, context, requestedDir);
-                _bridge = bridge;
-                _codeAnalysisPath = path;
-                _lastInitError = null;
-                return 0;
-            }
+            var context = new ToolchainLoadContext(alExtDir, Path.Combine(alExtDir, "..", "Analyzers"));
+            var asm = context.LoadFromAssemblyPath(codeAnalysis);
+            var bridge = new CodeAnalysisBridge(asm, alExtDir, context, requestedDir);
+            var handle = Interlocked.Increment(ref _lastHandle);
+            Bridges[handle] = bridge;
+            return handle;
         }
         catch (Exception ex)
         {
-            // Capture the exception so HandleRequest can surface it back to
-            // Rust on the next call. Previously the catch was bare and the
-            // caller saw only "code -2", which made remote diagnosis of a
-            // missing CodeAnalysis dependency essentially impossible.
-            _lastInitError = ex.ToString();
-            return -2;
+            *errorPtr = AllocateResponse(Encoding.UTF8.GetBytes(ex.ToString()), errorLen);
+            return 0;
         }
     }
+
+    /// <summary>
+    /// Forget the state of <paramref name="handle"/>. It takes no lock, so a
+    /// request that still runs on the state does not hold the caller up.
+    /// </summary>
+    [UnmanagedCallersOnly]
+    public static void Release(long handle) => Bridges.TryRemove(handle, out _);
 
     /// <summary>
     /// The CodeAnalysis build for the newest framework this runtime can run.
@@ -119,11 +113,12 @@ public static class Bridge
     }
 
     /// <summary>
-    /// Handle a JSON request. Returns pointer to UTF-8 JSON response.
+    /// Handle a JSON request on the state <c>Init</c> returned
+    /// <paramref name="handle"/> for. Returns pointer to UTF-8 JSON response.
     /// Caller must free with FreeBuffer.
     /// </summary>
     [UnmanagedCallersOnly]
-    public static unsafe byte* HandleRequest(byte* requestPtr, int requestLen, int* responseLen)
+    public static unsafe byte* HandleRequest(long handle, byte* requestPtr, int requestLen, int* responseLen)
     {
         if (responseLen == null) return null;
         *responseLen = 0;
@@ -133,7 +128,9 @@ public static class Bridge
             if (requestPtr == null || requestLen <= 0 || requestLen > MaxRequestBytes)
                 throw new ArgumentOutOfRangeException(nameof(requestLen), "Bridge request length is invalid.");
             var json = new UTF8Encoding(false, true).GetString(requestPtr, requestLen);
-            lock (RequestLock)
+            if (!Bridges.TryGetValue(handle, out var bridge))
+                throw new InvalidOperationException($"AlBridge: no analysis state has the handle {handle}.");
+            lock (bridge)
             {
                 using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.ValueKind != JsonValueKind.Object)
@@ -142,29 +139,16 @@ public static class Bridge
                 if (string.IsNullOrWhiteSpace(method)) throw new JsonException("Bridge method is required.");
                 doc.RootElement.TryGetProperty("params", out var prms);
 
-                // Reject calls that arrive before a successful Init. Without this
-                // explicit guard the `_bridge?.Handle*` calls below silently return
-                // null and the caller sees `{ "result": null }` — indistinguishable
-                // from "no results for this query". Surface the original init error
-                // (if any) so the daemon can log a real reason.
-                if (method != "ping" && _bridge is null)
-                {
-                    throw new InvalidOperationException(
-                        _lastInitError is null
-                            ? "AlBridge: Init was never called or has not completed."
-                            : $"AlBridge: Init failed previously: {_lastInitError}");
-                }
-
                 object? result = method switch
                 {
-                    "ping" => new { status = "ok", initialized = _bridge is not null },
-                    "analyze" => _bridge?.HandleAnalyze(prms),
-                    "analyzeProject" => _bridge?.HandleAnalyzeProject(prms),
-                    "builtins" => _bridge?.HandleBuiltins(),
-                    "typeAt" => _bridge?.HandleTypeAt(prms),
-                    "completions" => _bridge?.HandleCompletions(prms),
-                    "errorCodes" => _bridge?.HandleErrorCodes(),
-                    "stats" => _bridge?.HandleStats(),
+                    "ping" => new { status = "ok", initialized = true },
+                    "analyze" => bridge.HandleAnalyze(prms),
+                    "analyzeProject" => bridge.HandleAnalyzeProject(prms),
+                    "builtins" => bridge.HandleBuiltins(),
+                    "typeAt" => bridge.HandleTypeAt(prms),
+                    "completions" => bridge.HandleCompletions(prms),
+                    "errorCodes" => bridge.HandleErrorCodes(),
+                    "stats" => bridge.HandleStats(),
                     _ => throw new Exception($"Unknown method: {method}"),
                 };
 
@@ -193,16 +177,6 @@ public static class Bridge
         }
 
         return AllocateResponse(responseBytes, responseLen);
-    }
-
-    /// <summary>Return the detailed exception captured by the last failed Init.</summary>
-    [UnmanagedCallersOnly]
-    public static unsafe byte* GetLastError(int* responseLen)
-    {
-        if (responseLen == null) return null;
-        *responseLen = 0;
-        var bytes = Encoding.UTF8.GetBytes(_lastInitError ?? "Unknown bridge initialization failure.");
-        return AllocateResponse(bytes, responseLen);
     }
 
     private static unsafe byte* AllocateResponse(byte[] responseBytes, int* responseLen)
@@ -459,16 +433,16 @@ internal class CodeAnalysisBridge
     private sealed record ProjectTree(object Tree, string Text, DateTime WriteTimeUtc, long Length);
 
     // The last text sent for each editor buffer, with its version. A request
-    // names a buffer the bridge holds by version alone. Read and written under
-    // RequestLock.
-    private static readonly Dictionary<string, (string Version, string Text)> OpenTexts = new(PathComparer);
+    // names a buffer the bridge holds by version alone. Requests on one state
+    // run one at a time.
+    private readonly Dictionary<string, (string Version, string Text)> _openTexts = new(PathComparer);
     private const int MaxOpenTexts = 1000;
 
     // Keep in step with STALE_OPEN_DOCUMENT in bridge.rs: the caller sends
     // the request again with every text when it reads this.
     private const string StaleOpenDocument = "stale open document";
 
-    private static Dictionary<string, string> ReadOpenDocuments(JsonElement prms)
+    private Dictionary<string, string> ReadOpenDocuments(JsonElement prms)
     {
         var documents = new Dictionary<string, string>(PathComparer);
         if (!prms.TryGetProperty("openDocuments", out var list) || list.ValueKind != JsonValueKind.Array)
@@ -485,11 +459,11 @@ internal class CodeAnalysisBridge
                 documents[full] = text;
                 if (version != null)
                 {
-                    if (OpenTexts.Count >= MaxOpenTexts && !OpenTexts.ContainsKey(full)) OpenTexts.Clear();
-                    OpenTexts[full] = (version, text);
+                    if (_openTexts.Count >= MaxOpenTexts && !_openTexts.ContainsKey(full)) _openTexts.Clear();
+                    _openTexts[full] = (version, text);
                 }
             }
-            else if (version != null && OpenTexts.TryGetValue(full, out var known) && known.Version == version)
+            else if (version != null && _openTexts.TryGetValue(full, out var known) && known.Version == version)
             {
                 documents[full] = known.Text;
             }
@@ -987,9 +961,15 @@ internal class CodeAnalysisBridge
         return ExtractCompletions(comp, sm, root, lookupOffset);
     }
 
+    /// <summary>
+    /// One entry for each code of the compiler's ErrorCode enum, sorted by code.
+    /// The description is the localized message format of the code, else its
+    /// title. The descriptors of this compiler have no titles, and a few codes
+    /// have no format: their description names the code and says so. The
+    /// values 0 and below (None, Unknown, Void) are placeholders, not codes.
+    /// </summary>
     public object? HandleErrorCodes()
     {
-        var results = new List<object>();
         if (_errorCodeEnum?.IsEnum != true)
             throw new MissingMemberException("CodeAnalysis does not expose the ErrorCode catalog.");
 
@@ -998,41 +978,34 @@ internal class CodeAnalysisBridge
             null, new[] { _errorCodeEnum }, null);
         var descProp = _navDiagnosticInfoType?.GetProperty("Descriptor",
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-
         if (ctor == null || descProp == null)
-        {
-            if (_errorCodeEnum.IsEnum)
-                foreach (var n in Enum.GetNames(_errorCodeEnum))
-                    if (n != "None" && n != "Unknown")
-                    {
-                        var v = Convert.ToInt32(Enum.Parse(_errorCodeEnum, n));
-                        results.Add(new { code = $"AL{v:D4}", message = n, severity = "error", category = "", description = "" });
-                    }
-            return results;
-        }
+            throw new MissingMemberException("CodeAnalysis does not expose the descriptor of an ErrorCode.");
 
+        var results = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (var ec in Enum.GetValues(_errorCodeEnum))
         {
-            try
+            if (Convert.ToInt64(ec) <= 0) continue;
+            var desc = descProp.GetValue(ctor.Invoke(new[] { ec }))
+                ?? throw new InvalidOperationException($"CodeAnalysis has no descriptor for {ec}.");
+            var dt = desc.GetType();
+            var id = Prop<string>(desc, dt, "Id");
+            if (string.IsNullOrWhiteSpace(id))
+                throw new InvalidOperationException($"The descriptor of {ec} has no ID.");
+            var message = Text(Prop(desc, dt, "MessageFormat"));
+            if (message.Length == 0) message = Text(Prop(desc, dt, "Title"));
+            if (message.Length == 0) message = $"{ec}. The compiler gives no description of this code.";
+            results.Add(id, new
             {
-                var info = ctor.Invoke(new[] { ec });
-                var desc = descProp.GetValue(info);
-                if (desc == null) continue;
-                var dt = desc.GetType();
-                var id = Prop<string>(desc, dt, "Id") ?? "";
-                if (string.IsNullOrEmpty(id)) continue;
-                results.Add(new
-                {
-                    code = id,
-                    message = Prop(desc, dt, "Title")?.ToString() ?? ec.ToString() ?? id,
-                    severity = NormSev(Prop(desc, dt, "DefaultSeverity")?.ToString() ?? "Warning"),
-                    category = Prop<string>(desc, dt, "Category") ?? "",
-                    description = Prop(desc, dt, "Description")?.ToString() ?? "",
-                });
-            }
-            catch { /* skip */ }
+                code = id,
+                message,
+                severity = NormSev(Prop(desc, dt, "DefaultSeverity")?.ToString() ?? "Warning"),
+                category = Prop<string>(desc, dt, "Category") ?? "",
+                description = Text(Prop(desc, dt, "Description")),
+            });
         }
-        return results;
+        return results.Values.ToList();
+
+        static string Text(object? value) => value?.ToString()?.Trim() ?? "";
     }
 
     private object? ParseSource(string source, string filePath, object? parseOptions = null)

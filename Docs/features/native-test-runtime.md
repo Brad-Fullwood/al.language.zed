@@ -182,8 +182,11 @@ Supported behavior:
   starts from the row's new place. A `Next` that cannot move returns 0 and leaves the buffer as it
   was.
 - A record method or table procedure written without parentheses (`R.Insert;`,
-  `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A field of the same name takes
-  precedence.
+  `if R.FindFirst then`, `exit(R.Count)`) runs as the call. A table procedure comes before a field
+  of the same name, and the field before a record method.
+- A procedure of the running object written without parentheses (`Refresh;`, `Total := GetTotal;`,
+  `this.Refresh;`) runs as the call, and an error in it reaches the caller. A local variable or
+  parameter of the same name comes first.
 - Code primary keys are caseless and Integer/Decimal key values unify.
 - SetRange/SetFilter (descending `%N` substitution so `%10` is safe), Count/CountApprox/IsEmpty,
   Reset/SetCurrentKey, Ascending (reverse iteration over the current key, restored by Reset),
@@ -258,12 +261,27 @@ access, PureLogic fails with a capability error instead of running it against th
   LiveBc with file/line reasons.
 - **Whole codeunits:** a codeunit runs locally only when every discovered test is local. Mixed
   Interp/InterpRecord codeunits use WithRecords. Any LiveBc method keeps the whole codeunit on BC.
+- **Selection:** a request is matched with the workspace once (`al-test/src/selection.rs`), and
+  routing, both backends, the summaries, history, JUnit, coverage and mutation testing read that
+  match. A codeunit named without a method runs every test it declares, also when the request names
+  one of its methods too. Names compare as AL names, without quotes and in any case, and the answer
+  uses the declared spelling. A name the codeunit does not declare fails. Codeunits are reported in
+  the order the request names them, and each test of a codeunit that needs BC is skipped by name.
+- **Codeunits without a local test:** an ID that no object declares, and a codeunit that is not a
+  test codeunit, are errors, and the valid codeunits of that request do not run either. A test
+  codeunit that only a symbol package declares is skipped with the package named. A test of the
+  project that needs BC keeps the plain skip message.
 - **Entry points:** single-codeunit, batch, automatic/MCP, and TUI runs use the same router.
 - **Backends:** InterpMode executes the test bodies with per-test deadlines (30 s by default) and
   parallel codeunit support. A test body still running 5 s after its deadline fails with a message
   saying the runner stopped waiting for it, and the run goes on to the next test. The runner then
   raises the test's cancel flag, so the body stops at its next check. LiveBcMode makes no
   call to BC. It reports each test routed to it as skipped.
+- **Codeunits at once:** a local run executes one codeunit after the other, and `--parallel` runs up to
+  four at once. Logic tests and record tests of one request share that ceiling. The results have the
+  same order and the same coverage either way. Cancelling the MCP call ends the run, also in the
+  middle of a test. A request from the command line runs to its end when the client leaves. A test body
+  that does not stop after its deadline keeps its thread without counting towards the four.
 - **Lifecycle/handlers:** initialize, test, and cleanup share one per-test record context. Cleanup
   always runs. MessageHandler, ConfirmHandler, StrMenuHandler, and HyperlinkHandler execute locally
   (including `var Reply`/`var Choice` write-back), while handlers requiring real page, report,
@@ -341,6 +359,13 @@ al-explorer test-snapshot replay <snapshot> --bc-version <current-version> [--co
 characters). Whole-codeunit targets are expanded before routing, so summaries and routing metadata
 contain only selected methods and a filter that matches nothing does not contact live BC.
 
+`--junit-out` and `--cobertura-out` are paths inside the project. Both are checked before a test
+runs, and two names for one file are refused. After the run each report is written in full to a
+hidden temp file beside its path, then the files are renamed over the earlier reports. A full disk or
+an ended process during the write leaves the earlier reports as they were. When a rename fails after
+another one worked, the error lists the replaced and the unchanged files. The results are in the
+history (`test-results`) in both cases. A replaced report keeps its permissions.
+
 MCP `al_runtests` maps to `tests.run_auto`: pure logic and supported workspace records run locally.
 The remaining tests are reported as skipped and need no launch configuration, so `test-run-all` runs every local test
 and exits nonzero only when a local test fails. Its result includes a
@@ -384,8 +409,6 @@ starts `Not supported by the local runtime:` and names the construct. `asserterr
 that error, so a test that expects an error does not pass on a gap. The differences from BC that
 remain in local runs are listed in [current limitations](../current-limitations.md#native-test-runtime).
 
-`make live-bc-contracts` checks publish, snapshot debugging, profiling and the symbol download against a tenant
-and environment you supply. Its DAP control loop and its live test run are reported SKIP until the TestRunnerHub
-client exists, because both start a test through the client that is not built (`AL_LIVE_BC_TRY_DAP=1` runs the DAP
-step). The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
+`make live-bc-contracts` checks publish, the DAP control loop, snapshot debugging, profiling and the symbol download
+against a tenant and environment you supply. Its live test run is reported SKIP until the TestRunnerHub client exists. The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
 so a plain `cargo test` run does not count it as a pass.

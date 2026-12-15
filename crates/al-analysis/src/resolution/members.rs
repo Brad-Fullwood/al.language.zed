@@ -260,7 +260,7 @@ fn record_system_field(receiver: &ResolvedType, member_name: &str) -> Option<Res
     }
     let (name, type_name) = RECORD_SYSTEM_FIELDS
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(member_name))?;
+        .find(|(name, _)| name.is_identifier(member_name))?;
     Some(ResolvedMember {
         name: (*name).to_string(),
         type_info: Some(ResolvedType {
@@ -328,7 +328,7 @@ pub(crate) fn resolve_member(
                     enum_values,
                 } = &members;
                 for method in methods {
-                    if method.name.eq_ignore_ascii_case(&target_name) {
+                    if method.name.is_identifier(&target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "Procedure",
@@ -355,7 +355,7 @@ pub(crate) fn resolve_member(
                 }
 
                 for field in fields {
-                    if field.name.eq_ignore_ascii_case(&target_name) {
+                    if field.name.is_identifier(&target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "Field",
@@ -374,7 +374,7 @@ pub(crate) fn resolve_member(
                 }
 
                 for value in enum_values {
-                    if value.name.eq_ignore_ascii_case(&target_name) {
+                    if value.name.is_identifier(&target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "EnumValue",
@@ -409,7 +409,7 @@ pub(crate) fn resolve_member(
 
         if let Some(builtin) = builtin_for(&cache, receiver) {
             for method in &builtin.methods {
-                if method.name.eq_ignore_ascii_case(&target_name) {
+                if method.name.is_identifier(&target_name) {
                     tracing::debug!(
                         member = %target_name,
                         result = "BuiltinMethod",
@@ -460,7 +460,7 @@ pub(crate) fn resolve_builtin_overloads(
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
         for method in &builtin.methods {
-            if method.name.eq_ignore_ascii_case(target_name) {
+            if method.name.is_identifier(target_name) {
                 results.push(ResolvedMember {
                     name: method.name.clone(),
                     type_info: method.return_type.as_deref().map(parse_type_expr),

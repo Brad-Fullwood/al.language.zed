@@ -15,6 +15,7 @@
 //! Merged from the standalone `al-dap` crate.
 
 mod editor_services;
+pub mod launch_build;
 pub mod package_source;
 pub mod snappoints;
 

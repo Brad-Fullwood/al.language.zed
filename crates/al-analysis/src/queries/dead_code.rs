@@ -4,10 +4,15 @@
 //! and orphaned event subscribers. Returns a list of `UnusedSymbol` entries
 //! with the reason each symbol is considered dead.
 
+use al_syntax::binding::{
+    is_table, object_property, table_name, CallTarget, ObjectNames, RecordScope,
+};
 use al_syntax::IdentifierText;
 use serde::Serialize;
 
 use al_workspace::Workspace;
+
+use super::deps::{dependency_states, DependencyState, DependencyStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,8 +27,13 @@ pub enum UnusedKind {
 pub enum UnusedReason {
     /// No references found across any workspace files.
     ZeroReferences,
-    /// Event subscriber targets a publisher that no longer exists.
+    /// Event subscriber targets a publisher that no longer exists. Reported
+    /// only when every dependency of the project is loaded.
     PublisherRemoved,
+    /// Event subscriber targets a publisher that is not in the loaded symbols
+    /// while a dependency that can declare it is absent, being indexed or
+    /// unreadable. The note names those dependencies.
+    PublisherUnknown,
     /// The publisher object still exists but no longer declares the event the
     /// subscriber names (removed or renamed).
     EventRemoved,
@@ -50,7 +60,8 @@ pub enum Confidence {
     /// number, report layouts, the platform).
     Medium,
     /// The symbol's container is reached through reflection (`RecordRef`,
-    /// `FieldRef`), so a missing name reference says little about use.
+    /// `FieldRef`), so a missing name reference says little about use, or the
+    /// publisher of a subscriber is unknown. No reason to delete the symbol.
     Low,
 }
 
@@ -84,7 +95,10 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
     let mut parsed_files: Vec<crate::workspace_sources::WorkspaceSource> = sources;
     parsed_files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut call_uses = CallUses::default();
+    let mut call_uses = CallUses {
+        page_tables: page_source_tables(&parsed_files),
+        ..CallUses::default()
+    };
     // Build member-access names once for constant-time field lookups.
     let mut all_member_access_names: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(parsed_files.len() * 16);
@@ -109,14 +123,15 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                 let mut procs = Vec::new();
                 collect_procedures(node, source.text.as_bytes(), &mut procs);
                 interface_methods
-                    .entry(object.info.name.to_ascii_lowercase())
+                    .entry(object.info.name.identifier_key())
                     .or_default()
-                    .extend(procs.into_iter().map(|p| p.0.to_ascii_lowercase()));
+                    .extend(procs.into_iter().map(|p| p.0.identifier_key()));
             }
         }
     }
 
     let reflective_tables = reflective_table_names(&parsed_files);
+    let index = PublisherIndex::new(workspace);
 
     // Keep the query on the daemon dispatch thread. Rayon worker startup made
     // this small, latency-sensitive request hang indefinitely on Windows even
@@ -160,7 +175,7 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                         node,
                         &obj_info.name,
                         &all_member_access_names,
-                        reflective_tables.contains(&obj_info.name.to_ascii_lowercase()),
+                        reflective_tables.contains(&obj_info.name.identifier_key()),
                         &mut local,
                     );
                 }
@@ -170,7 +185,7 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                     file_text,
                     node,
                     &obj_info.name,
-                    workspace,
+                    &index,
                     &mut local,
                 );
             }
@@ -194,8 +209,15 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
 /// unknown name) could be any object, so it keeps every procedure of that name
 /// alive. A procedure's call to itself is not a use, unless the object has
 /// another procedure of the same name (an overload).
+///
+/// A call without an argument list is filed the same way. Where `with` or an
+/// implicit record can give the name another meaning, every procedure it can
+/// mean counts as used.
 #[derive(Default)]
 struct CallUses {
+    /// Page name to the name of its source table, for the pages of the
+    /// workspace. Both are identifier keys.
+    page_tables: std::collections::HashMap<String, String>,
     /// (object key, procedure) for calls inside the object itself.
     own: std::collections::HashSet<(String, String)>,
     /// (object name, procedure) for calls through a variable of that type.
@@ -204,6 +226,21 @@ struct CallUses {
     any: std::collections::HashSet<String>,
     /// (object key, procedure) for unresolved calls made inside the object.
     any_own: std::collections::HashSet<(String, String)>,
+}
+
+/// The source table of each page of the workspace, by identifier key.
+fn page_source_tables(
+    sources: &[crate::workspace_sources::WorkspaceSource],
+) -> std::collections::HashMap<String, String> {
+    sources
+        .iter()
+        .flat_map(|source| {
+            source.object_nodes().filter_map(|(object, node)| {
+                let table = object_property(node, source.text.as_bytes(), "SourceTable")?;
+                Some((object.info.name.identifier_key(), table.identifier_key()))
+            })
+        })
+        .collect()
 }
 
 /// Identifies one object declaration in the workspace.
@@ -237,6 +274,17 @@ impl CallUses {
         > = std::collections::HashMap::new();
         let mut overloads: std::collections::HashMap<usize, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
+        let mut is_recursive = |object: tree_sitter::Node<'_>,
+                                declaration: Option<tree_sitter::Node<'_>>,
+                                name: &String| {
+            declaration
+                .and_then(|declaration| declaration_name(declaration, bytes))
+                .is_some_and(|declared| declared == *name)
+                && !overloads
+                    .entry(object.start_byte())
+                    .or_insert_with(|| overloaded_names(object, bytes))
+                    .contains(name)
+        };
 
         for (name, range) in al_syntax::collect_call_sites(&source.tree, text) {
             let Some(object) = objects
@@ -251,17 +299,10 @@ impl CallUses {
                 continue;
             };
             let key = object_key(&source.path, object);
-            let declaration = enclosing_declaration(node);
+            let declaration = enclosing_declaration(object, node);
             match call_receiver(node, bytes) {
                 Receiver::Own => {
-                    let recursive = declaration.is_some_and(|decl| {
-                        declaration_name(decl, bytes).is_some_and(|n| n == name)
-                            && !overloads
-                                .entry(object.start_byte())
-                                .or_insert_with(|| overloaded_names(object, bytes))
-                                .contains(&name)
-                    });
-                    if !recursive {
+                    if !is_recursive(object, declaration, &name) {
                         self.own.insert((key, name));
                     }
                 }
@@ -286,6 +327,79 @@ impl CallUses {
                 }
             }
         }
+
+        for &object in &objects {
+            let key = object_key(&source.path, object);
+            let found = ObjectNames::new(object, text).in_object();
+            for (declaration, implicit, call) in found.into_iter().flat_map(|found| {
+                let (declaration, records) = (found.declaration, found.records);
+                found
+                    .calls
+                    .into_iter()
+                    .map(move |call| (declaration, records.clone(), call))
+            }) {
+                let name = call.name.identifier_key();
+                let mut type_of = |receiver: &str| {
+                    let scope = declaration.unwrap_or(object);
+                    var_cache
+                        .entry(scope.start_byte())
+                        .or_insert_with(|| variable_types(object, declaration, text))
+                        .get(receiver)
+                        .cloned()
+                };
+                let (records, own) = match call.target {
+                    CallTarget::Bare { records, own } => (records, own),
+                    CallTarget::Member(None) => {
+                        self.any.insert(name);
+                        continue;
+                    }
+                    CallTarget::Member(Some(receiver)) => {
+                        let receiver = al_syntax::clean_identifier(
+                            receiver.utf8_text(bytes).unwrap_or_default(),
+                        )
+                        .identifier_key();
+                        if SELF_RECEIVERS.contains(&receiver.as_str()) {
+                            (Vec::new(), true)
+                        } else if let Some(target) = type_of(&receiver) {
+                            self.named.insert((target, name));
+                            continue;
+                        } else if !matches!(receiver.as_str(), "rec" | "xrec") {
+                            self.any.insert(name);
+                            continue;
+                        } else if is_table(object) {
+                            let table = table_name(object, bytes).unwrap_or_default();
+                            (vec![RecordScope::Table(table)], false)
+                        } else {
+                            if implicit.is_empty() {
+                                self.any.insert(name);
+                                continue;
+                            }
+                            (implicit, false)
+                        }
+                    }
+                };
+                for record in records {
+                    let target = match record {
+                        RecordScope::With(value) => {
+                            type_of(&al_syntax::clean_identifier(&value).identifier_key())
+                        }
+                        RecordScope::Table(object) | RecordScope::Base(object) => {
+                            Some(object.identifier_key())
+                        }
+                        RecordScope::SourceTableOf(page) => {
+                            self.page_tables.get(&page.identifier_key()).cloned()
+                        }
+                    };
+                    match target {
+                        Some(target) => self.named.insert((target, name.clone())),
+                        None => self.any.insert(name.clone()),
+                    };
+                }
+                if own && !is_recursive(object, declaration, &name) {
+                    self.own.insert((key.clone(), name));
+                }
+            }
+        }
     }
 
     /// Whether `procedure` of the object `key` (named by `targets`) is called.
@@ -305,17 +419,22 @@ impl CallUses {
     }
 }
 
-/// The procedure or trigger declaration that contains `node`.
-fn enclosing_declaration(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let mut current = node.parent();
-    while let Some(n) = current {
+/// The procedure or trigger declaration of `object` that contains `node`.
+/// Goes down from the object, because each `Node::parent` searches from the
+/// root of the tree.
+fn enclosing_declaration<'a>(
+    object: tree_sitter::Node<'a>,
+    node: tree_sitter::Node<'a>,
+) -> Option<tree_sitter::Node<'a>> {
+    let mut current = object;
+    while current != node {
+        current = current.child_with_descendant(node)?;
         if matches!(
-            n.kind(),
+            current.kind(),
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
         ) {
-            return Some(n);
+            return Some(current);
         }
-        current = n.parent();
     }
     None
 }
@@ -325,7 +444,7 @@ fn declaration_name(declaration: tree_sitter::Node<'_>, source: &[u8]) -> Option
         .child_by_field_name("name")?
         .utf8_text(source)
         .ok()?;
-    Some(al_syntax::clean_identifier(name).to_ascii_lowercase())
+    Some(al_syntax::clean_identifier(name).identifier_key())
 }
 
 /// Lowercase names declared by more than one procedure of `object`.
@@ -338,7 +457,7 @@ fn overloaded_names(
     let mut seen = std::collections::HashSet::new();
     procs
         .into_iter()
-        .map(|p| p.0.to_ascii_lowercase())
+        .map(|p| p.0.identifier_key())
         .filter(|name| !seen.insert(name.clone()))
         .collect()
 }
@@ -358,9 +477,9 @@ fn call_receiver(node: tree_sitter::Node<'_>, source: &[u8]) -> Receiver {
             _ => return Receiver::Unknown,
         },
         "scope_call_suffix" => return Receiver::Unknown,
-        // A section head such as `field(X; Mgt.Foo())` keeps flat tokens:
-        // the receiver is the token before the `.`.
-        "parenthesized_block" => match node.prev_sibling() {
+        // A section head such as `field(X; Mgt.Foo())`, an index and a list
+        // keep flat tokens: the receiver is the token before the `.`.
+        "parenthesized_block" | "bracketed_block" => match node.prev_sibling() {
             Some(dot) if dot.utf8_text(source).is_ok_and(|t| t == ".") => {
                 match dot.prev_sibling() {
                     Some(prev) => prev,
@@ -380,7 +499,7 @@ fn call_receiver(node: tree_sitter::Node<'_>, source: &[u8]) -> Receiver {
     if !is_simple || text.is_empty() {
         return Receiver::Unknown;
     }
-    let lower = al_syntax::clean_identifier(text).to_ascii_lowercase();
+    let lower = al_syntax::clean_identifier(text).identifier_key();
     if SELF_RECEIVERS.contains(&lower.as_str()) {
         Receiver::Own
     } else {
@@ -411,8 +530,8 @@ fn variable_types(
     vars.into_iter()
         .map(|(name, target)| {
             (
-                name.to_lowercase(),
-                al_syntax::clean_identifier(&target).to_ascii_lowercase(),
+                name.identifier_key(),
+                al_syntax::clean_identifier(&target).identifier_key(),
             )
         })
         .collect()
@@ -431,7 +550,7 @@ pub(crate) fn extends_target(object: tree_sitter::Node<'_>, text: &str) -> Optio
         .child_by_field_name("name")
         .or_else(|| clause.named_child(1))?;
     let name = name.utf8_text(text.as_bytes()).ok()?;
-    Some(al_syntax::clean_identifier(name).to_ascii_lowercase())
+    Some(al_syntax::clean_identifier(name).identifier_key())
 }
 
 fn find_unused_procedures(
@@ -448,7 +567,7 @@ fn find_unused_procedures(
 
     collect_procedures(object, source, &mut procs);
     let key = object_key(std::path::Path::new(file_path), object);
-    let mut targets = vec![object_name.to_ascii_lowercase()];
+    let mut targets = vec![object_name.identifier_key()];
     targets.extend(extends_target(object, file_text));
 
     for (proc_name, is_event, line, is_local) in &procs {
@@ -457,7 +576,7 @@ fn find_unused_procedures(
             continue;
         }
 
-        let lname = proc_name.to_ascii_lowercase();
+        let lname = proc_name.identifier_key();
         // An interface implementation is called through the interface.
         if implemented.contains(&lname) {
             continue;
@@ -524,7 +643,7 @@ fn implemented_methods(
         al_syntax::walk_tree(*clause, &mut |n| {
             if n.kind() == "name" {
                 if let Ok(t) = n.utf8_text(text.as_bytes()) {
-                    names.push(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                    names.push(al_syntax::clean_identifier(t).identifier_key());
                 }
             }
         });
@@ -535,7 +654,7 @@ fn implemented_methods(
                 "comma" | "," => {}
                 "identifier" | "quoted_identifier" | "name" => {
                     if let Ok(t) = sibling.utf8_text(text.as_bytes()) {
-                        names.push(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                        names.push(al_syntax::clean_identifier(t).identifier_key());
                     }
                 }
                 _ => break,
@@ -630,6 +749,7 @@ fn is_framework_invoked_procedure(node: tree_sitter::Node, source: &[u8]) -> boo
                 name.as_str(),
                 "integrationevent"
                     | "businessevent"
+                    | "internalevent"
                     | "eventsubscriber"
                     | "test"
                     | "testpermissions"
@@ -680,7 +800,7 @@ fn find_unused_fields(
     let key_fields = key_field_names(object, file_text);
 
     for (field_name, line) in &fields {
-        let field_key = field_name.to_ascii_lowercase();
+        let field_key = field_name.identifier_key();
         // A field in a `key(...)` is used by the table's sorting and filtering.
         let referenced = all_member_access_names.contains(&field_key)
             || local_primary_names.contains(&field_key)
@@ -751,7 +871,7 @@ fn reflective_table_names(
             {
                 continue;
             }
-            let name = object.info.name.to_ascii_lowercase();
+            let name = object.info.name.identifier_key();
             if let Some(id) = object.info.id {
                 by_id.insert(id, name.clone());
             }
@@ -845,7 +965,7 @@ fn table_of_argument(
         ("type_keyword", Some(scope)) if primary_text.eq_ignore_ascii_case("database") => {
             let member = scope.child_by_field_name("member")?;
             let name = al_syntax::clean_identifier(member.utf8_text(text.as_bytes()).ok()?)
-                .to_ascii_lowercase();
+                .identifier_key();
             table_names.contains(&name).then_some(name)
         }
         // Open(50100)
@@ -868,7 +988,7 @@ fn table_of_argument(
             match subtype.trim().parse::<i64>() {
                 Ok(id) => by_id.get(&id).cloned(),
                 Err(_) => {
-                    let name = subtype.to_ascii_lowercase();
+                    let name = subtype.identifier_key();
                     table_names.contains(&name).then_some(name)
                 }
             }
@@ -890,7 +1010,7 @@ fn key_field_names(object: tree_sitter::Node<'_>, text: &str) -> std::collection
                 continue;
             }
             if let Ok(t) = part.utf8_text(text.as_bytes()) {
-                names.insert(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                names.insert(al_syntax::clean_identifier(t).identifier_key());
             }
         }
     });
@@ -917,14 +1037,71 @@ fn collect_table_fields(object: tree_sitter::Node<'_>, text: &str) -> Vec<(Strin
     fields
 }
 
+/// Where the publishers of the subscribers are looked up, and what can be
+/// missing there.
+struct PublisherIndex<'a> {
+    workspace: &'a Workspace,
+    /// Read once, when a publisher is not found.
+    dependencies: std::cell::OnceCell<Option<Vec<DependencyStatus>>>,
+}
+
+impl<'a> PublisherIndex<'a> {
+    fn new(workspace: &'a Workspace) -> Self {
+        Self {
+            workspace,
+            dependencies: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn dependencies(&self) -> Option<&[DependencyStatus]> {
+        self.dependencies
+            .get_or_init(|| dependency_states(self.workspace))
+            .as_deref()
+    }
+
+    /// Why an object that is not found can still exist. `None` when the index
+    /// holds the source of the project and all its dependencies.
+    fn missing_object_reason(&self) -> Option<String> {
+        let Some(dependencies) = self.dependencies() else {
+            return Some("the dependencies in app.json are not loaded".to_string());
+        };
+        let open: Vec<String> = dependencies
+            .iter()
+            .filter(|dependency| dependency.state != DependencyState::Complete)
+            .map(ToString::to_string)
+            .collect();
+        if !open.is_empty() {
+            return Some(format!(
+                "not all dependencies are loaded: {}",
+                open.join(", ")
+            ));
+        }
+        (!self.workspace.file_index.is_complete())
+            .then(|| "source files of the project are missing from the index".to_string())
+    }
+
+    /// Why an event that `package` does not declare can still exist: an older
+    /// version is loaded than the project asks for.
+    fn missing_event_reason(&self, package: &str) -> Option<String> {
+        self.dependencies()?
+            .iter()
+            .find(|dependency| {
+                dependency.name.eq_ignore_ascii_case(package)
+                    && dependency.state != DependencyState::Complete
+            })
+            .map(|dependency| format!("the publisher's package is not loaded: {dependency}"))
+    }
+}
+
 fn find_orphaned_subscribers(
     file_path: &str,
     file_text: &str,
     object: tree_sitter::Node<'_>,
     object_name: &str,
-    workspace: &Workspace,
+    index: &PublisherIndex<'_>,
     results: &mut Vec<UnusedSymbol>,
 ) {
+    let workspace = index.workspace;
     let source = file_text.as_bytes();
     let mut subscribers = Vec::new();
 
@@ -956,23 +1133,38 @@ fn find_orphaned_subscribers(
         let kind = target_kind
             .as_deref()
             .and_then(|kind| kind.parse::<al_symbols::ObjectKind>().ok());
-        let target_lower = target_object.to_lowercase();
+        let target_lower = target_object.identifier_key();
         let symbol = symbol_publisher(workspace, kind, &target_lower);
         let workspace_object = workspace_publisher(workspace, kind, &target_lower);
         let exists_in_symbols = symbol.is_some();
         let exists_in_workspace = workspace_object.is_some();
 
-        if !exists_in_symbols && !exists_in_workspace {
+        let mut report = |reason, confidence, note| {
             results.push(UnusedSymbol {
                 kind: UnusedKind::Subscriber,
                 name: proc_name.clone(),
                 object: object_name.to_string(),
                 file: Some(file_path.to_string()),
                 line: Some(*line),
-                reason: UnusedReason::PublisherRemoved,
-                confidence: Confidence::High,
-                note: None,
+                reason,
+                confidence,
+                note,
             });
+        };
+        let unknown = |why: String| {
+            (
+                UnusedReason::PublisherUnknown,
+                Confidence::Low,
+                Some(format!("'{target_object}': {why}")),
+            )
+        };
+
+        if !exists_in_symbols && !exists_in_workspace {
+            let (reason, confidence, note) = match index.missing_object_reason() {
+                Some(why) => unknown(why),
+                None => (UnusedReason::PublisherRemoved, Confidence::High, None),
+            };
+            report(reason, confidence, note);
             continue;
         }
 
@@ -983,28 +1175,38 @@ fn find_orphaned_subscribers(
         if target_event.is_empty() {
             continue;
         }
+        let package = symbol.as_ref().map(|entry| entry.package.clone());
         let Some(published) = publisher_event_names(workspace, symbol, workspace_object) else {
             // Cannot enumerate the publisher's events with confidence (e.g. a
             // table/page whose platform events are not declared in source):
             // stay silent rather than emit a false positive.
             continue;
         };
-        if !published.contains(&target_event.to_lowercase()) {
-            results.push(UnusedSymbol {
-                kind: UnusedKind::Subscriber,
-                name: proc_name.clone(),
-                object: object_name.to_string(),
-                file: Some(file_path.to_string()),
-                line: Some(*line),
-                reason: UnusedReason::EventRemoved,
-                confidence: Confidence::High,
-                note: Some(format!(
-                    "'{target_object}' no longer publishes '{target_event}'"
-                )),
-            });
+        if !published.contains(&target_event.identifier_key()) {
+            let why = package.and_then(|package| index.missing_event_reason(&package));
+            let (reason, confidence, note) = why.map_or_else(
+                || {
+                    (
+                        UnusedReason::EventRemoved,
+                        Confidence::High,
+                        Some(format!(
+                            "'{target_object}' no longer publishes '{target_event}'"
+                        )),
+                    )
+                },
+                unknown,
+            );
+            report(reason, confidence, note);
         }
     }
 }
+
+/// The attributes that make a procedure an event.
+const EVENT_ATTRIBUTES: [&str; 3] = [
+    al_insight::attr_names::INTEGRATION_EVENT,
+    al_insight::attr_names::BUSINESS_EVENT,
+    al_insight::attr_names::INTERNAL_EVENT,
+];
 
 /// Event names published by `object_lower`, or `None` when they cannot be
 /// enumerated reliably.
@@ -1028,14 +1230,12 @@ fn publisher_event_names(
                 .iter()
                 .filter(|method| {
                     method.attributes.iter().any(|attr| {
-                        attr.name
-                            .eq_ignore_ascii_case(al_insight::attr_names::INTEGRATION_EVENT)
-                            || attr
-                                .name
-                                .eq_ignore_ascii_case(al_insight::attr_names::BUSINESS_EVENT)
+                        EVENT_ATTRIBUTES
+                            .iter()
+                            .any(|event| attr.name.eq_ignore_ascii_case(event))
                     })
                 })
-                .map(|method| method.name.to_lowercase())
+                .map(|method| method.name.identifier_key())
                 .collect(),
         );
     }
@@ -1076,7 +1276,7 @@ fn workspace_publisher(
         infos.value().iter().find_map(|info| {
             let kind_matches = kind
                 .is_none_or(|kind| info.kind.parse::<al_symbols::ObjectKind>().ok() == Some(kind));
-            (kind_matches && info.name.eq_ignore_ascii_case(object_lower))
+            (kind_matches && info.name.is_identifier(object_lower))
                 .then(|| (infos.key().clone(), info.clone()))
         })
     })
@@ -1098,12 +1298,15 @@ fn collect_declared_event_names(
         ) {
             let attributes = get_preceding_attribute(node, source).unwrap_or_default();
             let lower = attributes.to_lowercase();
-            if lower.contains("integrationevent") || lower.contains("businessevent") {
+            if EVENT_ATTRIBUTES
+                .iter()
+                .any(|event| lower.contains(&event.to_lowercase()))
+            {
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
                 {
-                    names.insert(name.unquote_identifier().to_lowercase());
+                    names.insert(name.unquote_identifier().identifier_key());
                 }
             }
             continue;
@@ -1227,21 +1430,13 @@ fn parse_subscriber_args(attr_text: &str) -> (String, String) {
     // arg[1] is the target object (e.g., Codeunit::"Sales-Post" or "Sales-Post")
     let target_object = args
         .get(1)
-        .map(|s| {
-            let s = s.trim();
-            let s = if let Some(pos) = s.find("::") {
-                &s[pos + 2..]
-            } else {
-                s
-            };
-            s.trim_matches('"').trim_matches('\'').to_string()
-        })
+        .map(|s| al_syntax::clean_attr_arg(s))
         .unwrap_or_default();
 
     // arg[2] is the target event
     let target_event = args
         .get(2)
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+        .map(|s| al_syntax::clean_attr_arg(s))
         .unwrap_or_default();
 
     (target_object, target_event)
@@ -1291,6 +1486,233 @@ mod tests {
                 .add_file(PathBuf::from(name), content.to_string());
         }
         ws
+    }
+
+    /// A project without dependencies, so a publisher that is not found in the
+    /// files does not exist.
+    fn project_with_files(files: Vec<(&str, &str)>) -> Workspace {
+        let ws = workspace_with_files(files);
+        let app_json = serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "Project",
+            "publisher": "Test",
+            "version": "1.0.0.0"
+        }))
+        .unwrap();
+        *ws.project.try_write().unwrap() = Some(al_project::project::AlProject {
+            root: PathBuf::from("/src"),
+            app_json,
+            packages_dir: PathBuf::from("/src/.alpackages"),
+            packages: Vec::new(),
+            server_configs: Vec::new(),
+            launch_config_error: None,
+        });
+        ws
+    }
+
+    const PUBLISHER_APP: &str = "22222222-2222-2222-2222-222222222222";
+    const PUBLISHER_FILE: &str = "Test_Publisher App_2.0.0.0.app";
+
+    /// A package that holds public symbols and no source: codeunit 50200
+    /// `Vendor Post` with the event `OnAfterPost`.
+    fn publisher_package(version: &str) -> Vec<u8> {
+        use std::io::Write;
+        let manifest = format!(
+            r#"<?xml version="1.0"?><Package><App Id="{PUBLISHER_APP}" Name="Publisher App" Publisher="Test" Version="{version}" /></Package>"#
+        );
+        let symbols = r#"{"Codeunits":[{"Id":50200,"Name":"Vendor Post","Methods":[
+            {"Name":"OnAfterPost","Attributes":[{"Name":"IntegrationEvent","Arguments":[]}]}]}]}"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in [
+            ("NavxManifest.xml", manifest.as_str()),
+            ("SymbolReference.json", symbols),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let mut data = Vec::from(&b"NAVX"[..]);
+        data.resize(40, 0);
+        data.extend(zip.finish().unwrap().into_inner());
+        data
+    }
+
+    /// An extension of `Publisher App` 2.0 with three subscribers: to its
+    /// event, to an event it does not have and to a codeunit it does not have.
+    async fn extension_project(
+        package: Option<&[u8]>,
+    ) -> (tempfile::TempDir, std::sync::Arc<Workspace>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            format!(
+                r#"{{"id":"11111111-1111-1111-1111-111111111111","name":"Extension","publisher":"Test",
+                "version":"1.0.0.0","dependencies":[{{"id":"{PUBLISHER_APP}","name":"Publisher App",
+                "publisher":"Test","version":"2.0.0.0"}}]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Subscriber.al"),
+            r#"codeunit 50101 "Vendor Subscriber"
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Post", 'OnAfterPost', '', false, false)]
+    local procedure Live()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Post", 'OnBeforePost', '', false, false)]
+    local procedure NoEvent()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Vendor Release", 'OnAfterRelease', '', false, false)]
+    local procedure NoObject()
+    begin
+    end;
+}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join(".alpackages")).unwrap();
+        if let Some(bytes) = package {
+            copy_package(dir.path(), bytes);
+        }
+        let ws = std::sync::Arc::new(Workspace::new());
+        al_workspace::initialize_core_workspace(&ws, dir.path())
+            .await
+            .unwrap();
+        (dir, ws)
+    }
+
+    fn copy_package(root: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(root.join(".alpackages").join(PUBLISHER_FILE), bytes).unwrap();
+    }
+
+    /// Name, reason, confidence and note of every subscriber finding.
+    fn subscribers(ws: &Workspace) -> Vec<(String, UnusedReason, Confidence, Option<String>)> {
+        let mut rows: Vec<_> = dead_code(ws)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == UnusedKind::Subscriber)
+            .map(|row| (row.name, row.reason, row.confidence, row.note))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    fn unknown(name: &str, state: &str) -> (String, UnusedReason, Confidence, Option<String>) {
+        let object = if name == "NoObject" {
+            "Vendor Release"
+        } else {
+            "Vendor Post"
+        };
+        (
+            name.to_string(),
+            UnusedReason::PublisherUnknown,
+            Confidence::Low,
+            Some(format!(
+                "'{object}': not all dependencies are loaded: Publisher App 2.0.0.0 ({state})"
+            )),
+        )
+    }
+
+    fn removed() -> Vec<(String, UnusedReason, Confidence, Option<String>)> {
+        vec![
+            (
+                "NoEvent".to_string(),
+                UnusedReason::EventRemoved,
+                Confidence::High,
+                Some("'Vendor Post' no longer publishes 'OnBeforePost'".to_string()),
+            ),
+            (
+                "NoObject".to_string(),
+                UnusedReason::PublisherRemoved,
+                Confidence::High,
+                None,
+            ),
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_is_unknown_until_its_package_is_loaded() {
+        let (dir, ws) = extension_project(None).await;
+        let all = |state| ["Live", "NoEvent", "NoObject"].map(|name| unknown(name, state));
+        assert_eq!(subscribers(&ws), all("absent"));
+
+        // The package is on disk and the index does not hold it yet.
+        copy_package(dir.path(), &publisher_package("2.0.0.0"));
+        assert_eq!(subscribers(&ws), all("being indexed"));
+
+        // The same session loads it. It holds symbols only, no source.
+        al_workspace::refresh_project_files(&ws).await;
+        assert_eq!(subscribers(&ws), removed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_in_an_unreadable_package_is_unknown() {
+        let (_dir, ws) = extension_project(Some(b"not a package")).await;
+        assert_eq!(
+            subscribers(&ws),
+            ["Live", "NoEvent", "NoObject"].map(|name| unknown(name, "unreadable"))
+        );
+    }
+
+    /// The project asks for version 2, which can have the event and the
+    /// codeunit that version 1 lacks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publisher_in_an_older_package_is_unknown() {
+        let (_dir, ws) = extension_project(Some(&publisher_package("1.0.0.0"))).await;
+        let mut event = unknown("NoEvent", "absent, 1.0.0.0 is loaded");
+        event.3 = Some(
+            "'Vendor Post': the publisher's package is not loaded: \
+             Publisher App 2.0.0.0 (absent, 1.0.0.0 is loaded)"
+                .to_string(),
+        );
+        assert_eq!(
+            subscribers(&ws),
+            [event, unknown("NoObject", "absent, 1.0.0.0 is loaded")]
+        );
+    }
+
+    #[test]
+    fn a_publisher_without_a_loaded_project_is_unknown() {
+        let ws = workspace_with_files(vec![(
+            "/src/S.al",
+            "codeunit 50101 S\n{\n    [EventSubscriber(ObjectType::Table, Database::Customer, 'OnBeforeInsertEvent', '', false, false)]\n    local procedure Handle(var Rec: Record Customer; RunTrigger: Boolean)\n    begin\n    end;\n}\n",
+        )]);
+        assert_eq!(
+            subscribers(&ws),
+            [(
+                "Handle".to_string(),
+                UnusedReason::PublisherUnknown,
+                Confidence::Low,
+                Some("'Customer': the dependencies in app.json are not loaded".to_string())
+            )]
+        );
+    }
+
+    /// `[InternalEvent]` declares an event that the same app subscribes to.
+    #[test]
+    fn an_internal_event_is_a_publisher() {
+        let ws = project_with_files(vec![(
+            "/src/P.al",
+            r#"codeunit 50100 "Internal Publisher"
+{
+    [InternalEvent(false)]
+    local procedure OnInternalPost()
+    begin
+    end;
+}
+
+codeunit 50101 "Internal Subscriber"
+{
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Internal Publisher", 'OnInternalPost', '', false, false)]
+    local procedure Handle()
+    begin
+    end;
+}"#,
+        )]);
+        assert!(dead_code(&ws).unwrap().is_empty());
     }
 
     /// A file may declare several objects. An unused member belongs to the
@@ -1408,6 +1830,95 @@ codeunit 50101 "Ship Helper"
     }
 
     #[test]
+    fn a_call_without_an_argument_list_counts() {
+        let ws = workspace_with_files(vec![
+            (
+                "/src/A.al",
+                r#"codeunit 50100 Helpers
+{
+    trigger OnRun()
+    var
+        N: Integer;
+        Hidden: Integer;
+        Parcel: Record Parcel;
+    begin
+        SaveValue;
+        N := ReadValue + this.Qualified + Hidden;
+        Parcel.Refresh;
+        Parcel.Weight := 1;
+    end;
+
+    local procedure SaveValue() begin end;
+    local procedure ReadValue(): Integer begin end;
+    local procedure Qualified(): Integer begin end;
+    local procedure Hidden(): Integer begin end;
+    local procedure Weight(): Integer begin end;
+    local procedure Loop() begin Loop; end;
+}
+"#,
+            ),
+            (
+                "/src/T.al",
+                r#"table 50100 Parcel
+{
+    fields { field(1; Weight; Integer) { CaptionClass = WeightCaption(); } }
+    procedure Refresh() begin Rec.Touch; end;
+    procedure Touch() begin Shared; end;
+    procedure Idle() begin end;
+    local procedure Shared() begin end;
+    local procedure WeightCaption(): Text begin end;
+}
+"#,
+            ),
+            (
+                "/src/X.al",
+                "tableextension 50101 ParcelExt extends Parcel { procedure FromBase() begin end; procedure Alone() begin end; }",
+            ),
+            (
+                "/src/P.al",
+                "page 50100 Card { SourceTable = Parcel; layout { area(Content) { field(F; Shown) { } } } trigger OnOpenPage() begin Rec.FromBase; end; local procedure Shown(): Text begin end; }",
+            ),
+        ]);
+        let unused = dead_code(&ws).unwrap();
+        let mut found: Vec<String> = unused
+            .iter()
+            .filter(|unused| unused.kind == UnusedKind::Procedure)
+            .map(|unused| format!("{}.{}", unused.object, unused.name))
+            .collect();
+        found.sort();
+        // `Hidden` is a local variable, `Weight` a field, and `Loop` only
+        // calls itself.
+        assert_eq!(
+            found,
+            [
+                "Helpers.Hidden",
+                "Helpers.Loop",
+                "Helpers.Weight",
+                "Parcel.Idle",
+                "ParcelExt.Alone",
+            ]
+        );
+    }
+
+    /// The record of the `with` and the source table of the page come from a
+    /// package without source, so the names can also mean the procedures of
+    /// the object.
+    #[test]
+    fn a_name_with_an_unknown_record_keeps_the_procedures_it_can_mean() {
+        let ws = workspace_with_files(vec![(
+            "/src/P.al",
+            "pageextension 50100 X extends Missing { trigger OnOpenPage() var R: Record Absent; begin with R do A; B; end; local procedure A() begin end; local procedure B() begin end; procedure Other() begin end; }",
+        ), (
+            "/src/T.al",
+            "table 50100 T { procedure B() begin end; procedure C() begin end; }",
+        )]);
+        let unused = dead_code(&ws).unwrap();
+        let mut names: Vec<&str> = unused.iter().map(|unused| unused.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["C", "Other"], "{unused:?}");
+    }
+
+    #[test]
     fn recursive_call_does_not_mark_used() {
         let ws = workspace_with_files(vec![(
             "/src/A.al",
@@ -1446,7 +1957,7 @@ codeunit 50101 "Ship Helper"
     /// names `ObjectType::Codeunit`, so its publisher does not exist.
     #[test]
     fn subscriber_target_kind_is_checked() {
-        let ws = workspace_with_files(vec![
+        let ws = project_with_files(vec![
             (
                 "/src/P.al",
                 "page 50100 \"Sales-Post\"\n{\n    [IntegrationEvent(false, false)]\n    procedure OnAfterPost()\n    begin\n    end;\n}\n",
@@ -1463,6 +1974,47 @@ codeunit 50101 "Ship Helper"
                 && u.reason == UnusedReason::PublisherRemoved),
             "{unused:?}"
         );
+    }
+
+    #[test]
+    fn a_publisher_named_with_its_namespace_is_found() {
+        let publisher = "namespace My.Posting;\ncodeunit 50100 \"Doc. Post\"\n{\n    [IntegrationEvent(false, false)]\n    procedure OnAfterPost()\n    begin\n    end;\n}\n";
+        let subscriber = |object: &str| {
+            format!("namespace My.Reading;\ncodeunit 50101 S\n{{\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::{object}, 'OnAfterPost', '', false, false)]\n    local procedure Handle()\n    begin\n    end;\n}}\n")
+        };
+        for (object, reported) in [
+            (r#"My.Posting."Doc. Post""#, false),
+            (r#"My.Posting."Doc. Gone""#, true),
+        ] {
+            let text = subscriber(object);
+            let ws =
+                project_with_files(vec![("/src/P.al", publisher), ("/src/S.al", text.as_str())]);
+            let unused = dead_code(&ws).unwrap();
+            let removed = unused
+                .iter()
+                .any(|u| u.name == "Handle" && u.reason == UnusedReason::PublisherRemoved);
+            assert_eq!(removed, reported, "{object}: {unused:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_counts_for_a_keyword_name_and_in_brackets() {
+        for call in [
+            "Code();",
+            "Total := Code();",
+            "Total := Retain[Code()];",
+            "Total := Retain[1 + Retain[Code()]];",
+            "if Total in [1, Code()] then;",
+            "if Total in [this.Code()] then;",
+        ] {
+            for name in ["Code", "Index"] {
+                let call = call.replace("Code", name);
+                let text = format!("codeunit 50100 Lib\n{{\n    trigger OnRun()\n    var\n        Retain: array[9] of Integer;\n        Total: Integer;\n    begin\n        {call}\n    end;\n\n    local procedure {name}(): Integer\n    begin\n    end;\n}}\n");
+                let unused =
+                    dead_code(&workspace_with_files(vec![("/src/Lib.al", &text)])).unwrap();
+                assert!(!flagged(&unused, name), "{call}: {unused:?}");
+            }
+        }
     }
 
     #[test]
@@ -1483,6 +2035,38 @@ codeunit 50101 "Ship Helper"
                 .any(|u| u.name == "NeverCalled" && u.confidence == Confidence::High),
             "{unused:?}"
         );
+    }
+
+    #[test]
+    fn a_call_in_another_letter_case_outside_ascii_counts() {
+        let ws = workspace_with_files(vec![(
+            "/src/Lib.al",
+            r#"codeunit 50100 "Lib"
+{
+    trigger OnRun()
+    begin
+        "über"();
+        ÉTÉ();
+        "wi"();
+    end;
+
+    local procedure "Über"()
+    begin
+    end;
+
+    local procedure Été()
+    begin
+    end;
+
+    local procedure "Wİ"()
+    begin
+    end;
+}"#,
+        )]);
+        let unused = dead_code(&ws).unwrap();
+        assert!(!flagged(&unused, "Über") && !flagged(&unused, "Été"));
+        // `İ` is not `i`, so nothing calls this one.
+        assert!(flagged(&unused, "Wİ"), "{unused:?}");
     }
 
     #[test]
@@ -1795,7 +2379,7 @@ codeunit 50101 "Ship Helper"
 
     #[test]
     fn orphaned_subscriber_detected() {
-        let ws = workspace_with_files(vec![(
+        let ws = project_with_files(vec![(
             "/src/MySub.al",
             r#"codeunit 50102 "My Subscriber"
 {

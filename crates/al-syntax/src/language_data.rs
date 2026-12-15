@@ -312,6 +312,15 @@ pub fn nav_type_kind_id(name: &str) -> Option<i32> {
     })
 }
 
+/// The spelling of an AL type keyword as Microsoft's `NavTypeKind` has it
+/// (`record` → `Record`). `None` for unknown types.
+pub fn nav_type_kind_name(name: &str) -> Option<&'static str> {
+    NAV_TYPE_KINDS
+        .keys()
+        .find(|known| known.eq_ignore_ascii_case(name))
+        .map(String::as_str)
+}
+
 /// The id of a platform system-permission object by its AL display name (e.g.
 /// `Tools, Object Designer` → 5210), case-insensitive. `None` for unknown names.
 pub fn system_object_id(name: &str) -> Option<i32> {

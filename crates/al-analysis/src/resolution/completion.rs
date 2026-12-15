@@ -6,6 +6,7 @@
 //! per symbol-index generation, because otherwise every keystroke after a `.`
 //! re-read and re-parsed several thousand lines of extracted source.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 
 use al_workspace::{Workspace, WorkspaceStateError};
@@ -111,7 +112,7 @@ fn proc_docs_for_file(path: &Path, generation: u64, symbols: &[String]) -> ProcD
                 if let Some(doc) =
                     extract_doc_comment(&content, child.selection_range.start.line as usize)
                 {
-                    map.entry(child.name.to_lowercase())
+                    map.entry(child.name.identifier_key())
                         .or_insert_with(|| format_xml_doc(&doc));
                 }
             }
@@ -178,7 +179,7 @@ fn proc_doc(docs: &[ProcDocs], name: &str) -> Option<String> {
     if docs.is_empty() {
         return None;
     }
-    let key = name.to_lowercase();
+    let key = name.identifier_key();
     docs.iter().find_map(|map| map.get(&key).cloned())
 }
 
@@ -419,7 +420,7 @@ pub(crate) fn enum_completion_items(
     {
         if let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) {
             for symbol in al_syntax::extract_document_symbols(&tree, &file_text) {
-                if !symbol.name.eq_ignore_ascii_case(enum_name) {
+                if !symbol.name.is_identifier(enum_name) {
                     continue;
                 }
                 if let Some(children) = symbol.children {

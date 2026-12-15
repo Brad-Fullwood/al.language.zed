@@ -61,8 +61,8 @@ fn build_upgrade_report(
     detect_new_permissions(baseline, current, &mut issues);
     issues.sort_by(|left, right| {
         left.object
-            .to_ascii_lowercase()
-            .cmp(&right.object.to_ascii_lowercase())
+            .identifier_key()
+            .cmp(&right.object.identifier_key())
             .then_with(|| left.member.cmp(&right.member))
             .then_with(|| left.description.cmp(&right.description))
     });
@@ -187,8 +187,8 @@ fn breaking_change_to_upgrade_issue(change: BreakingChange) -> UpgradeIssue {
 fn surface_key(entry: &SymbolEntry) -> (String, String, String) {
     (
         entry.kind.to_string().to_ascii_lowercase(),
-        entry.namespace.to_ascii_lowercase(),
-        entry.name.to_ascii_lowercase(),
+        entry.namespace.identifier_key(),
+        entry.name.identifier_key(),
     )
 }
 
@@ -266,7 +266,7 @@ fn detect_obsolete_transitions(
                     old_entry
                         .fields
                         .iter()
-                        .find(|old_field| old_field.name.eq_ignore_ascii_case(&field.name))
+                        .find(|old_field| old_field.name.is_identifier(&field.name))
                 })
             else {
                 continue;
@@ -423,7 +423,7 @@ fn same_method_contract(
     baseline: &al_symbols::MethodSymbol,
     current: &al_symbols::MethodSymbol,
 ) -> bool {
-    baseline.name.eq_ignore_ascii_case(&current.name)
+    baseline.name.is_identifier(&current.name)
         && baseline.parameters.len() == current.parameters.len()
         && baseline
             .parameters

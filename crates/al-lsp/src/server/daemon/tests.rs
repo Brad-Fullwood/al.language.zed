@@ -512,6 +512,137 @@ mod dispatch_tests {
         );
     }
 
+    /// `params` without the keys `method` refuses, for a test that sends every
+    /// method the same request.
+    fn without_unread_params(method: &str, mut params: serde_json::Value) -> serde_json::Value {
+        if let Some((_, taken)) = super::super::CHECKED_PARAMS
+            .iter()
+            .find(|(name, _)| *name == method)
+        {
+            params
+                .as_object_mut()
+                .expect("params object")
+                .retain(|key, _| taken.contains(&key.as_str()));
+        }
+        params
+    }
+
+    /// A key the method does not read was dropped, and the request then
+    /// covered more than the caller asked for: `methodName` in a `tests.run`
+    /// request ran the whole codeunit, and `dry_run` in a fix request rewrote
+    /// the files.
+    #[tokio::test]
+    async fn a_request_with_an_unread_key_is_refused_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspace, _) = project_with_doc(dir.path());
+        let workspace = std::sync::Arc::new(workspace);
+        let shutdown = Notify::new();
+        let file = dir.path().join("Untidy.al");
+        let source = "codeunit 50100 Untidy { procedure Run() begin end; }";
+        std::fs::write(&file, source).unwrap();
+        workspace
+            .file_index
+            .add_file(file.clone(), source.to_string());
+
+        for (method, params, unread) in [
+            (
+                "tests.run",
+                serde_json::json!({"codeunit": 50110, "methodName": "Good"}),
+                "methodName",
+            ),
+            (
+                "tests.run_batch",
+                serde_json::json!({"codeunitIds": [50110], "methods": ["Good"]}),
+                "methods",
+            ),
+            (
+                "tests.run_auto",
+                serde_json::json!({"codeunitIds": [50110]}),
+                "codeunitIds",
+            ),
+            (
+                "tests.last_results",
+                serde_json::json!({"codeunit": 50110}),
+                "codeunit",
+            ),
+            (
+                "tests.discover",
+                serde_json::json!({"filter": "Good"}),
+                "filter",
+            ),
+            (
+                "tests.affected",
+                serde_json::json!({"changedFiles": [], "depth": 1}),
+                "depth",
+            ),
+            (
+                "tests.mutate",
+                serde_json::json!({"file": "src/T.al"}),
+                "file",
+            ),
+            (
+                "source",
+                serde_json::json!({"name": "Sales-Post", "procedre": "PostItemLine"}),
+                "procedre",
+            ),
+            (
+                "format",
+                serde_json::json!({"file": "Untidy.al", "dryRun": true}),
+                "dryRun",
+            ),
+            ("fix", serde_json::json!({"dry_run": true}), "dry_run"),
+            (
+                "fix.applicationArea",
+                serde_json::json!({"dry_run": true}),
+                "dry_run",
+            ),
+            (
+                "fix.tooltips",
+                serde_json::json!({"file": "Untidy.al"}),
+                "file",
+            ),
+            (
+                "fix.dataClassification",
+                serde_json::json!({"dry_run": true}),
+                "dry_run",
+            ),
+            (
+                "sortMembers",
+                serde_json::json!({"all": true, "dry_run": true}),
+                "dry_run",
+            ),
+            (
+                "organizeFiles",
+                serde_json::json!({"dry_run": true}),
+                "dry_run",
+            ),
+        ] {
+            let response =
+                dispatch_request(&workspace, Request::new(1, method, Some(params)), &shutdown)
+                    .await;
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{method} ignored '{unread}'"));
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{method}: {error}");
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("{method} does not take '{unread}'; it takes ")),
+                "{method}: {error}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    }
+
+    /// A misspelled method name in the parameter table would check nothing.
+    #[test]
+    fn checked_params_name_only_methods_that_dispatch() {
+        let dispatched = dispatched_method_literals();
+        for (method, _) in super::super::CHECKED_PARAMS {
+            assert!(dispatched.contains(*method), "{method}");
+        }
+    }
+
     /// Every method that opens or rewrites the file its caller names refuses a
     /// path outside the project, driven through the dispatcher rather than
     /// through the helper the dispatcher is supposed to call. `rename` passed
@@ -536,13 +667,16 @@ mod dispatch_tests {
             // Every parameter any path method needs beside the path itself, so
             // the request reaches the containment check rather than stopping at
             // a missing argument.
-            let params = serde_json::json!({
-                "file": outside.to_str().unwrap(),
-                "line": 0,
-                "character": 0,
-                "newName": "Renamed",
-                "rule": "AL-NL002",
-            });
+            let params = without_unread_params(
+                dispatcher.method,
+                serde_json::json!({
+                    "file": outside.to_str().unwrap(),
+                    "line": 0,
+                    "character": 0,
+                    "newName": "Renamed",
+                    "rule": "AL-NL002",
+                }),
+            );
             let response = dispatch_request(
                 &workspace,
                 Request::new(1, dispatcher.method, Some(params)),
@@ -906,33 +1040,36 @@ mod dispatch_tests {
                 "snapshot" => "list",
                 _ => "summary",
             };
-            let params = serde_json::json!({
-                "cmd": cmd,
-                "path": file,
-                "outputDir": directory,
-                "file": file,
-                "line": 1,
-                "xlf": file,
-                "generated": file,
-                "from": file,
-                "to": file,
-                "dir": directory,
-                "project": directory,
-                "snapshotPath": file,
-                "pathA": file,
-                "pathB": file,
-                "outputPath": file,
-                "junitOut": file,
-                "coberturaOut": file,
-                "files": [file],
-                "codeunitIds": [50100],
-                "codeunitNames": ["X"],
-                "codeunitId": 50100,
-                "codeunitName": "X",
-                "methodName": "M",
-                "bcVersion": "26.0",
-                "breakpoints": [{ "file": file, "line": 1 }],
-            });
+            let params = without_unread_params(
+                dispatcher.method,
+                serde_json::json!({
+                    "cmd": cmd,
+                    "path": file,
+                    "outputDir": directory,
+                    "file": file,
+                    "line": 1,
+                    "xlf": file,
+                    "generated": file,
+                    "from": file,
+                    "to": file,
+                    "dir": directory,
+                    "project": directory,
+                    "snapshotPath": file,
+                    "pathA": file,
+                    "pathB": file,
+                    "outputPath": file,
+                    "junitOut": file,
+                    "coberturaOut": file,
+                    "files": [file],
+                    "codeunitIds": [50100],
+                    "codeunitNames": ["X"],
+                    "codeunitId": 50100,
+                    "codeunitName": "X",
+                    "methodName": "M",
+                    "bcVersion": "26.0",
+                    "breakpoints": [{ "file": file, "line": 1 }],
+                }),
+            );
             let response = dispatch_request(
                 &workspace,
                 Request::new(1, dispatcher.method, Some(params)),
@@ -1730,6 +1867,169 @@ mod dispatch_tests {
                 .is_some_and(serde_json::Value::is_object),
             "a healthy cache must report concrete statistics"
         );
+    }
+
+    /// A temporary project with object IDs 50100 to 50199.
+    fn ranged_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+                "version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    }
+
+    /// An answer computed while a source file is missing from the index names
+    /// that file, and no free object ID is given. The repair of the file is
+    /// seen by the next request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_name_the_source_files_missing_from_the_index() {
+        let dir = ranged_project();
+        let file = dir.path().join("Name.al");
+        let source = "codeunit 50100 Ordinary { procedure Foo() begin end; }";
+        std::fs::write(&file, source).unwrap();
+        let warm = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&warm, dir.path())
+            .await
+            .unwrap();
+        let shutdown = Notify::new();
+        let ask = |ws: std::sync::Arc<al_workspace::Workspace>, method: &'static str, params| {
+            let shutdown = &shutdown;
+            async move { dispatch_request(&ws, Request::new(1, method, Some(params)), shutdown).await }
+        };
+        let codeunit = || serde_json::json!({"kind": "codeunit"});
+        let next = |response: &al_protocol::jsonrpc::Response| {
+            response
+                .result
+                .as_ref()
+                .and_then(|r| r["nextFree"].as_i64())
+        };
+
+        for (state, bytes) in [
+            ("not text", [source.as_bytes(), b"\xff"].concat()),
+            (
+                "oversized",
+                [
+                    source.as_bytes(),
+                    &vec![b' '; al_source::file_index::MAX_AL_FILE_BYTES as usize],
+                ]
+                .concat(),
+            ),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let cold = std::sync::Arc::new(al_workspace::Workspace::new());
+            super::initialize_daemon_workspace(&cold, dir.path())
+                .await
+                .unwrap();
+            for (start, ws) in [("warm", &warm), ("cold", &cold)] {
+                let free = ask(ws.clone(), "freeIds", codeunit()).await;
+                let error = free.error.unwrap_or_else(|| panic!("{start} {state}"));
+                assert!(
+                    error.message.contains("Name.al"),
+                    "{start} {state}: {error}"
+                );
+
+                let generated = ask(
+                    ws.clone(),
+                    "generate",
+                    serde_json::json!({"type": "page", "name": "New Page", "table": "Ordinary"}),
+                )
+                .await;
+                let error = generated.error.unwrap_or_else(|| panic!("{start} {state}"));
+                assert!(
+                    error.message.contains("Name.al"),
+                    "{start} {state}: {error}"
+                );
+
+                for (method, params) in [
+                    ("search", serde_json::json!({"query": "Ordinary"})),
+                    ("deps", serde_json::json!({})),
+                    ("status", serde_json::json!({})),
+                ] {
+                    let answer = ask(ws.clone(), method, params).await;
+                    assert!(
+                        answer.warnings.iter().any(|w| w.contains("Name.al")),
+                        "{start} {state} {method}: {:?}",
+                        answer.warnings
+                    );
+                }
+                let pong = ask(ws.clone(), "ping", serde_json::json!({})).await;
+                assert!(pong.warnings.is_empty(), "{:?}", pong.warnings);
+            }
+
+            std::fs::write(&file, source).unwrap();
+            for ws in [&warm, &cold] {
+                let free = ask(ws.clone(), "freeIds", codeunit()).await;
+                assert_eq!(next(&free), Some(50101), "{state} repaired: {free:?}");
+                assert!(free.warnings.is_empty());
+            }
+        }
+
+        // An ordinary save, and a file that is really gone.
+        std::fs::write(&file, source.replace("50100", "50101")).unwrap();
+        let saved = ask(warm.clone(), "freeIds", codeunit()).await;
+        assert_eq!(next(&saved), Some(50100), "{saved:?}");
+        std::fs::remove_file(&file).unwrap();
+        let deleted = ask(warm.clone(), "freeIds", codeunit()).await;
+        assert_eq!(next(&deleted), Some(50100), "{deleted:?}");
+        assert!(deleted.warnings.is_empty());
+    }
+
+    /// A UTF-16 file is read like any other, and nothing is written into it:
+    /// the edits are UTF-8.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_utf16_file_is_read_and_not_edited() {
+        let dir = ranged_project();
+        let file = dir.path().join("Wide.al");
+        let bytes =
+            utf16("codeunit 50100 Wide { procedure B() begin end; procedure A() begin end; }");
+        std::fs::write(&file, &bytes).unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&ws, dir.path())
+            .await
+            .unwrap();
+        let shutdown = Notify::new();
+        let ask = |method: &'static str, params| {
+            let request = Request::new(1, method, Some(params));
+            let (ws, shutdown) = (&ws, &shutdown);
+            async move { dispatch_request(ws, request, shutdown).await }
+        };
+
+        let free = ask("freeIds", serde_json::json!({"kind": "codeunit"})).await;
+        assert_eq!(free.result.unwrap()["nextFree"], 50101);
+        let symbols = ask("documentSymbols", serde_json::json!({"file": "Wide.al"})).await;
+        assert!(symbols.result.unwrap().to_string().contains("Wide"));
+        for method in ["format", "sortMembers", "fix", "codeActions"] {
+            let refused = ask(
+                method,
+                serde_json::json!({"file": "Wide.al", "write": true, "line": 0, "character": 0}),
+            )
+            .await;
+            let error = refused
+                .error
+                .unwrap_or_else(|| panic!("{method} must refuse"));
+            assert!(error.message.contains("UTF-16"), "{method}: {error}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn every_index_independent_method_is_a_daemon_method() {
+        for method in super::INDEX_INDEPENDENT_METHODS {
+            assert!(
+                DISPATCHERS.iter().any(|known| known.method == *method),
+                "{method}"
+            );
+        }
     }
 
     /// Every request reads `app.json` and the debug configuration files again

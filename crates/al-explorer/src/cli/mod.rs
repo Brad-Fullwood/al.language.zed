@@ -148,7 +148,7 @@ pub fn run(cli: Cli) -> ExitCode {
         ),
         Commands::Lint {
             file,
-            all,
+            all: _,
             analyzers,
         } => {
             if analyzers.is_some() {
@@ -162,14 +162,14 @@ pub fn run(cli: Cli) -> ExitCode {
             }
             let targets = commands::resolve_lint_targets(&file);
             match targets.as_slice() {
-                [] => lsp::cmd_lint(None, all, cli.json),
-                [only] => lsp::cmd_lint(Some(only), all, cli.json),
+                [] => lsp::cmd_lint(lsp::LintTarget::Project, cli.json),
+                [only] => lsp::cmd_lint(lsp::LintTarget::Path(only), cli.json),
                 many => {
                     // Multiple distinct files: lint each in turn and fail the
                     // whole invocation if any file reports findings or errors.
                     let mut overall = ExitCode::SUCCESS;
                     for target in many {
-                        let code = lsp::cmd_lint(Some(target), all, cli.json);
+                        let code = lsp::cmd_lint(lsp::LintTarget::Path(target), cli.json);
                         if code != ExitCode::SUCCESS {
                             overall = ExitCode::FAILURE;
                         }
@@ -231,6 +231,7 @@ pub fn run(cli: Cli) -> ExitCode {
         } => lsp::cmd_hints(&file, start_line, end_line, cli.json),
         Commands::Fix {
             file,
+            all: _,
             dry_run,
             rule,
         } => lsp::cmd_fix(file.as_deref(), dry_run, rule.as_deref(), cli.json),
@@ -244,7 +245,13 @@ pub fn run(cli: Cli) -> ExitCode {
         Commands::Publish {
             config,
             incremental,
-        } => build::cmd_publish(config.as_deref(), incremental, cli.json),
+            allow_unverified_native,
+        } => build::cmd_publish(
+            config.as_deref(),
+            incremental,
+            allow_unverified_native,
+            cli.json,
+        ),
         Commands::New {
             dir,
             name,

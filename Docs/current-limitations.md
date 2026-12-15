@@ -8,11 +8,40 @@ live in [ROADMAP.md](../ROADMAP.md).
 
 ## Compiler and semantic analysis
 
-- Native builds validate syntax, project configuration, dependencies, object and
-  member declarations, declared-symbol bindings, local procedure call arity,
-  literal return contracts, basic loop-control validity, local event subscriber
-  signatures, transaction rules, and package integrity. They do not reproduce
-  every Microsoft type-inference, path-sensitive control-flow, or analyzer rule.
+- Native builds (`pack-native`, and the daemon build with `al.useOfficialCompiler: false` or no
+  toolchain) check syntax, project configuration, dependencies, object and member declarations,
+  name binding, transaction rules and package integrity. One check of procedure and trigger bodies
+  in `crates/al-emit/src/type_check.rs` serves both paths and reports under `alc`'s codes:
+  - AL0121, AL0123 and AL0155: a local, return value or global name declared twice, in any case.
+  - AL0134 and AL0185: a type name that is not an AL type, and an object that no source or loaded
+    package declares.
+  - AL0122: a value assigned, returned with `exit`, or used as an `if`, `while` or `until`
+    condition whose type `alc` does not convert. The conversion table is the one `alc` 18.1 gave
+    for each pair of simple types (Integer, Decimal, BigInteger, Boolean, Text, Code, Char, Date,
+    Time, DateTime, Duration, Guid, Option, Enum, Record).
+  - AL0126, AL0135, AL0133 and AL0130: a call to a procedure of the project with too few
+    arguments, no overload for the argument count, an argument of the wrong type, or a `var`
+    argument that is not a variable.
+  - AL0137, AL0139, AL0173, and AL0118 or AL0873 for `continue`: `break` or `continue` outside a
+    loop, `exit` with a value in a procedure without a return type, `not` on a type that is not
+    Boolean or a number, and `continue` before runtime 15.
+- A native result is one of three. A proven error fails the build. Advice (ALN2203, ALN2204,
+  ALN2209, ALN2210) is a warning and the package is written. A name that a dependency not loaded at
+  the version `app.json` asks for could declare is the information ALN2005: the build is written
+  and the result says that the project's symbols are incomplete.
+- An expression whose type is not known gives no diagnostic: a field reached through a
+  `with` or a misread `for Rec.Field := ...` header, a member of a package object, a platform
+  function outside the list in `crates/al-emit/src/binding.rs`, and a value of a complex type such
+  as a JsonObject or a codeunit. Names inside a table extension are not checked, because the base
+  table's globals are in scope there. Overload resolution, implicit conversions of complex types,
+  path-sensitive control flow and analyzer rules are left to `alc`. A clean native build does not
+  prove that `alc` accepts the project.
+- The corpus test `crates/al-emit/tests/corpus_native_checks.rs` runs the body checks over the
+  BCApps and ALAppExtensions apps and fails on any of these codes. On 419 W1 apps (24505 files)
+  with the Microsoft 29.0 packages it finds none. Apps under a country folder build on that
+  country's Base Application, so they are left out unless `AL_CORPUS_COUNTRIES` is set. With them
+  (855 apps) 48 files give 160 AL0132 and AL0185 errors, all on country objects and fields that
+  the W1 packages do not declare.
 - Exact CodeCop, AppSourceCop, UICop, and PerTenantCop compatibility requires the
   optional Microsoft CodeAnalysis bridge or official compiler.
 - A dependency `.app` package that embeds no AL source exposes declarations but
@@ -90,10 +119,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   States) does: `Format` gives a Date as `MM/DD/YY` and a Time as ` 1:30:01 PM`, and `Evaluate`
   reads those forms. A test that asserts on such text for another language passes on a server
   in that language and fails in the native run.
-- A call to a workspace procedure in the local runtime uses the cached parse of the file, then finds
-  the procedure node and collects its parameters and return type again on every call
-  (`crates/al-runtime/src/interpreter/dispatch/workspace_procedure.rs`). A test that calls one
-  procedure many thousands of times pays for that repeated walk.
+- The local runtime reads an object's procedures once per test and again when the file changes. A call
+  still costs more in a larger object: 10,000 calls of one small procedure took 0.17 s in a codeunit
+  with 2 procedures and 0.64 s in one with 402. A call of a table procedure or trigger reads the
+  table's declarations again every time.
 
 ## Debugging and Business Central
 
@@ -103,48 +132,54 @@ live in [ROADMAP.md](../ROADMAP.md).
   family. Deployment against a specific BC service tier is a live-environment
   integration profile. `make live-bc-contracts` is that strict profile:
   absent tenant/environment/version/token inputs report `UNAVAILABLE` with exit
-  2, while the repository fixture must pass publish, snapshot debugging,
-  profiling and the symbol download. The live DAP control loop (attach,
-  breakpoint verification, stack, evaluation, step, continue and disconnect) is
-  reported SKIP in the default profile: its breakpoint is reached by starting a
-  test, which needs the TestRunnerHub client. `AL_LIVE_BC_TRY_DAP=1` runs that
-  step. The `liveBc`-routed test run is SKIP for the same reason. The profile
+  2, while the repository fixture must pass publish, the live DAP control loop
+  (attach, breakpoint verification, stack, evaluation, step, continue and
+  disconnect), snapshot debugging, profiling and the symbol download. The
+  `liveBc`-routed test run is SKIP, because it needs the TestRunnerHub client. The profile
   ends with a count of the steps passed, skipped and failed, and a skipped step
   is no evidence that the step works. A complete caller-supplied project
   contract remains available for app-specific validation.
 - `debug start` from the CLI and the `al_debug` MCP tool runs in launch style and waits for the
   next Web client session. It has no attach, so a request with `breakOnNext` or `sessionId` is
-  refused. A named launch configuration that holds either field is accepted, and the field is not
-  used.
-- Native `.app` output is not equivalent to `alc` output on real customer projects. Parity is
-  measured on fixtures only. On one real project the native package differed from `alc` 18.1 in
-  107 of 139 objects: page extension variables, `ActionChanges`, `DocComments.xml`, option members,
-  `CalcFormula` text, method parameter `Temporary`, XLIFF units and entry names for folders with
-  spaces are dropped or wrong. The `TargetObject` app id of extensions and manifest `Features` were
-  fixed after that measurement.
-  Builds use `alc` by default when the toolchain is found, so this applies to the native fallback and `al.useOfficialCompiler: false`. The native
-  verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`, `Continue`
-  and record fields only warn (ALN2202 to ALN2210).
-- Native `.app` output has current `alc` 17 differential coverage for the small
-  through XL generated Base Application benchmark projects plus an env-gated fixture for
-  base-page modification/customization bindings, a report layout, and an app
-  logo. Projects outside those measured package/version/resource shapes use
-  `pack-native --validate` or the official compiler backend as their
-  compatibility gate.
-- Native XLIFF matches `alc` byte-for-byte on the current self-contained and
-  Base Application fixtures, including object/field captions, named page,
-  request-page, action, and page-extension change/control captions or ToolTips,
-  trans-unit IDs/order, object targets, notes, and metadata (order described
-  under **Unit order** in `Docs/features/xliff-translation.md`).
-- The native `.app` holds the `TextData/<app>.TextData.en-US.xliff` entry but no
-  `Translations/<app>.g.xlf` entry, which alc adds when `TranslationFile` is set.
-  `xlf generate` writes the `.g.xlf` on disk, ordered by id where alc orders by
-  object type and object name. Report-layout
-  captions are intentionally not extracted because current `alc` 17 omits them.
-  Native packages deterministically carry declared app logos and report layouts.
-  Undeclared loose files under `res/` are not package resources (`alc` 17 omitted
-  the measured `.res` input). Unmeasured resource shapes use
-  `pack-native --validate` or official `alc`.
+  refused. A project configuration that asks for an attach, a snapshot capture or replay, a
+  `sessionId` or a `breakOnNext` other than `WebClient` is refused too, before a sign-in or a change
+  to the retained session. Start those from the editor's debug panel or through `al-lsp --dap`.
+- Native `.app` output matches `alc` on the measured fixtures: entry names, manifest, symbol file,
+  documentation, translations and resources. `crates/al-emit/tests/fixtures/package` is a project
+  with its `alc` package, and the ignored tests in `emit_differential.rs` build more projects with
+  both. Builds use `alc` by default when the toolchain is found, so the limits below apply to the
+  native fallback and to `al.useOfficialCompiler: false`. `pack-native --validate` compares the
+  native package of a project with the one `alc` writes and names the differences. Known ones:
+  - A base page control that an extension moves (`movefirst`, `moveafter` and the like) has no
+    definition in the change. `alc` copies the moved control from the base page.
+  - An anchor that names a base page area or group is written in the spelling of the source, `alc`
+    writes the spelling of the base object.
+  - An extension of an enum in another app, and a column or data item that a report extension adds
+    to a report in another app, miss values `alc` reads from the base object: the order of the
+    implementations, the type of the column, the owner and depth of the data item.
+  - The control add-in type of another app has no public key token.
+  - The source files are in name order. `alc` writes them in the order the folder returns.
+  - `alc` writes a permission set with documentation twice in `DocComments.xml`, native once.
+  - Captions in an unknown `...ML` language code are left out.
+  - The features `GenerateCaptions`, `AllTranslationItems`, `LcgTranslationFile` and
+    `TranslationsWithNamespaces` change the translation files of `alc` and not the native ones. The
+    build names the feature in the warning `ALN0109`.
+  - Some resource folders `alc` accepts are refused with `ALN0108`: a link to a folder, a path that
+    leaves the project, and names `alc` writes wrongly. The list is in
+    `Docs/features/native-app-emitter.md`.
+  - A native build writes `Translations/<app>.g.xlf` in the package only. `alc` also writes it to
+    the project folder, as `xlf generate` does.
+  - Captions of report layouts are left out, as `alc` does.
+  - Three rules of `alc` for `app.json` are not checked: a key written twice (AL0317), a comment
+    (AL1156) and a locale name that does not exist (AL1036). A placeholder that
+    `Directory.App.Props.json` fills in is not replaced.
+- The grammar reads one name per global label declaration. `T1, T2: Label 'text';` compiles with
+  `alc` and is a syntax error here.
+- `publish` refuses a package the native emitter would build unless the caller passes
+  `--allow-unverified-native` (daemon parameter `allowUnverifiedNative`). The first publish step
+  names the compiler and the native verification level, and the result carries `compiler` and
+  `verificationLevel`. A debug launch has the same rule with the configuration field
+  `allowUnverifiedNative`, so a launch without the AL toolchain stops until the field is true.
 - Snapshot sessions: commands on one debugging context take turns through a lock
   file `.<context>.lock` in the session store, which stays after the command.
   On Windows the output folder of `snapshot finish` is checked and written by

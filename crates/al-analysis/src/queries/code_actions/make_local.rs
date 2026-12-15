@@ -1,28 +1,61 @@
 //! Make-procedure-local source action.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use al_syntax::IdentifierText;
 use url::Url;
 
 use super::single_edit_ws;
 use super::{CodeActionEntry, CodeActionKind, Range, TextEdit};
+use crate::queries::rename::interface_family;
 use al_workspace::Workspace;
 
-/// Scan other workspace files for a call-site identifier matching `proc_name`.
-/// Returns on the first match. Any other file containing the literal
-/// identifier (followed by `(` or whitespace, case-insensitive) counts as
-/// an external caller, including same-name procedures in unrelated objects
-/// — promoting to `local` is non-reversible by tooling, so false positives
-/// are preferable to silently breaking call sites.
-fn external_caller_exists(workspace: &Workspace, current_uri: &Url, proc_name: &str) -> bool {
+/// The other open documents of the project, as the editor has them. A map,
+/// because the daemon holds every project file as an open document.
+fn other_open_documents(workspace: &Workspace, current_uri: &Url) -> HashMap<PathBuf, Arc<String>> {
+    workspace
+        .documents
+        .open_uris()
+        .into_iter()
+        .filter(|uri| uri != current_uri)
+        .filter_map(|uri| {
+            let path = uri.to_file_path().ok()?;
+            let text = workspace.documents.get_text_arc(&uri)?;
+            (!al_workspace::is_virtual_package_file(&path)).then_some((path, text))
+        })
+        .collect()
+}
+
+/// Scan the open documents and the other workspace files for an identifier
+/// matching `proc_name`. Returns on the first match. Any other file containing
+/// the literal identifier (followed by `(` or whitespace, case-insensitive)
+/// counts as an external caller, including same-name procedures in unrelated
+/// objects, since withholding the action is better than breaking a call.
+fn external_caller_exists(
+    workspace: &Workspace,
+    current_uri: &Url,
+    open: &HashMap<PathBuf, Arc<String>>,
+    proc_name: &str,
+) -> bool {
     let current_path = current_uri.to_file_path().ok();
     let needle = proc_name.as_bytes();
+    for text in open.values() {
+        if al_project::cancel::cancelled()
+            || contains_identifier_ignore_ascii_case(text.as_bytes(), needle)
+        {
+            return true;
+        }
+    }
     for entry in workspace.file_index.files.iter() {
         // A newer request for the document took over. Counting a caller
         // withholds the refactor, the safe answer for a result nobody reads.
         if al_project::cancel::cancelled() {
             return true;
         }
-        if current_path.as_ref().is_some_and(|p| entry.key() == p) {
+        if current_path.as_ref().is_some_and(|p| entry.key() == p) || open.contains_key(entry.key())
+        {
             continue;
         }
         if contains_identifier_ignore_ascii_case(entry.value().as_bytes(), needle) {
@@ -32,8 +65,49 @@ fn external_caller_exists(workspace: &Workspace, current_uri: &Url, proc_name: &
     false
 }
 
+/// Whether `object` reaches its procedure `proc_name` in a way that needs the
+/// procedure to be accessible from outside: through a variable, `Rec` or a
+/// `with`. The compiler accepts only a plain call and `this.` for a local one.
+fn object_calls_through_an_instance(
+    object: tree_sitter::Node<'_>,
+    source: &[u8],
+    proc_name: &str,
+) -> bool {
+    let mut stack = vec![object];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "with_statement"
+                if contains_identifier_ignore_ascii_case(
+                    &source[node.byte_range()],
+                    proc_name.as_bytes(),
+                ) =>
+            {
+                return true;
+            }
+            "member_suffix" | "member_call_suffix" => {
+                let names_it = node
+                    .child_by_field_name("member")
+                    .and_then(|member| al_syntax::node_text_clean(member, source))
+                    .is_some_and(|member| member.is_identifier(proc_name));
+                let through_this = node
+                    .prev_sibling()
+                    .and_then(|receiver| receiver.utf8_text(source).ok())
+                    .is_some_and(|receiver| receiver.eq_ignore_ascii_case("this"));
+                if names_it && !through_this {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    false
+}
+
 /// Whether `haystack` contains `needle` as a whole identifier, comparing
-/// ASCII case-insensitively.
+/// ASCII case-insensitively. A needle with a letter outside ASCII is looked up
+/// with [`al_syntax::contains_identifier`].
 ///
 /// Called for every indexed file on every `textDocument/codeAction` request,
 /// which editors fire as the cursor moves. Lowercasing each file first — as
@@ -45,7 +119,16 @@ fn external_caller_exists(workspace: &Workspace, current_uri: &Url, proc_name: &
 /// parameterless procedure be called bare (`Helper;`), and demanding parens
 /// missed those callers, letting "make local" break them. Over-detecting only
 /// withholds the refactor, which is the safe direction for a guard.
-fn contains_identifier_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+pub(in crate::queries) fn contains_identifier_ignore_ascii_case(
+    haystack: &[u8],
+    needle: &[u8],
+) -> bool {
+    if !needle.is_ascii() {
+        return match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+            (Ok(haystack), Ok(needle)) => al_syntax::contains_identifier(haystack, needle),
+            _ => true,
+        };
+    }
     let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let Some(&first) = needle.first() else {
         return false;
@@ -139,7 +222,8 @@ pub(super) fn source_action_make_local(
     }
 }
 
-/// Make method local — offer to add `local` keyword when procedure has no external callers.
+/// Offer to add `local` to a procedure that the compiler accepts as local and
+/// that nothing outside its object calls.
 pub(super) fn source_action_make_local_in(
     workspace: &Workspace,
     uri: &Url,
@@ -177,12 +261,55 @@ pub(super) fn source_action_make_local_in(
         .find(|(kind, _)| matches!(*kind, "kw_internal" | "kw_protected"))
         .map_or(keyword, |(_, node)| *node);
 
-    // Conservatively suppress the action on any same-name call in another file.
+    let mut object = node;
+    while object.kind() != "object_declaration" {
+        object = object.parent()?;
+    }
+    let source = text.as_bytes();
+    let keyword_is = |keyword: &str| {
+        object
+            .child_by_field_name("kind")
+            .and_then(|kind| kind.utf8_text(source).ok())
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(keyword))
+    };
+    if keyword_is("interface") || keyword_is("controladdin") {
+        return None;
+    }
+    if crate::queries::tests::procedure_attributes(node)
+        .iter()
+        .filter_map(|attribute| attribute.utf8_text(source).ok())
+        .any(crate::queries::tests::is_framework_invoked_attribute)
+    {
+        return None;
+    }
+
     let proc_name = node
         .child_by_field_name("name")
-        .and_then(|n| n.utf8_text(text.as_bytes()).ok())
+        .and_then(|n| n.utf8_text(source).ok())
         .map(|s| s.unquote_identifier().into_owned())?;
-    if external_caller_exists(workspace, uri, &proc_name) {
+    if object_calls_through_an_instance(object, source, &proc_name) {
+        return None;
+    }
+    let outside_object = [&source[..object.start_byte()], &source[object.end_byte()..]];
+    if outside_object
+        .iter()
+        .any(|part| contains_identifier_ignore_ascii_case(part, proc_name.as_bytes()))
+    {
+        return None;
+    }
+    let open = other_open_documents(workspace, uri);
+    if external_caller_exists(workspace, uri, &open, &proc_name) {
+        return None;
+    }
+    let parameters = al_syntax::procedure_info(node, source)?.parameters.len();
+    if interface_family::may_implement_interface_method(
+        workspace,
+        (uri, text, tree),
+        &open,
+        object,
+        &proc_name,
+        parameters,
+    ) {
         return None;
     }
 
@@ -319,11 +446,16 @@ mod tests {
                 format!("codeunit {} Other{index} {{ }}", 50200 + index),
             );
         }
-        assert!(!external_caller_exists(&ws, &uri, "UniquelyNamedHelperABC"));
+        assert!(!external_caller_exists(
+            &ws,
+            &uri,
+            &HashMap::new(),
+            "UniquelyNamedHelperABC"
+        ));
         let flag = al_project::cancel::CancelFlag::default();
         flag.cancel();
         assert!(al_project::cancel::run_with(&flag, || {
-            external_caller_exists(&ws, &uri, "UniquelyNamedHelperABC")
+            external_caller_exists(&ws, &uri, &HashMap::new(), "UniquelyNamedHelperABC")
         }));
     }
 
@@ -596,5 +728,362 @@ mod tests {
             "make_local",
         );
         assert!(updated.contains("local procedure"), "{updated}");
+    }
+
+    fn at_line(line: u32) -> Range {
+        let at = super::super::Position { line, character: 4 };
+        Range { start: at, end: at }
+    }
+
+    /// Whether the action is offered for the procedure named `procedure` in
+    /// the open document `target`, with `others` as the rest of the project.
+    fn offered(ws: &Workspace, target: &str, procedure: &str) -> bool {
+        let uri = Url::parse("file:///test/Target.al").unwrap();
+        open_doc(ws, &uri, target);
+        ws.file_index
+            .add_file(uri.to_file_path().unwrap(), target.to_string());
+        let line = target
+            .lines()
+            .position(|line| line.contains(&format!("procedure {procedure}(")))
+            .expect("the declaration is in the source");
+        source_actions(ws, &uri, at_line(line as u32))
+            .iter()
+            .any(|action| action.title == "Make procedure local")
+    }
+
+    fn index(ws: &Workspace, name: &str, text: &str) {
+        ws.file_index
+            .add_file(format!("/test/{name}").into(), text.to_string());
+    }
+
+    /// The test framework calls these, and the compiler refuses `local` on
+    /// them (AL0245).
+    #[test]
+    fn make_local_is_withheld_for_test_and_handler_methods() {
+        let source = r#"codeunit 50102 "Total Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    [HandlerFunctions('MyMessage')]
+    procedure VerifyTotal()
+    begin
+    end;
+
+    [MessageHandler]
+    procedure MyMessage(Msg: Text[1024])
+    begin
+    end;
+
+    // The confirm dialog of the posting run.
+    [Scope('OnPrem')]
+    [ConfirmHandler]
+    internal procedure MyConfirm(Question: Text[1024]; var Reply: Boolean)
+    begin
+    end;
+
+    procedure PlainHelper()
+    begin
+    end;
+}
+"#;
+        for withheld in ["VerifyTotal", "MyMessage", "MyConfirm"] {
+            assert!(!offered(&Workspace::new(), source, withheld), "{withheld}");
+        }
+        assert!(offered(&Workspace::new(), source, "PlainHelper"));
+    }
+
+    const IMPLEMENTATION: &str = r#"codeunit 50103 Impl implements IDemo
+{
+    procedure CountDemo(): Integer
+    begin
+    end;
+
+    procedure CountDemo(Filter: Text): Integer
+    begin
+    end;
+
+    procedure NotInTheInterface()
+    begin
+    end;
+}
+"#;
+
+    const INTERFACE: &str = "interface IDemo\n{\n    procedure CountDemo(): Integer\n}\n";
+
+    /// A local procedure cannot implement an interface member (AL0582).
+    #[test]
+    fn make_local_is_withheld_for_the_members_an_interface_requires() {
+        let same_file = format!("{INTERFACE}{IMPLEMENTATION}");
+        let at = same_file.find("codeunit").unwrap();
+        let uri = Url::parse("file:///test/Both.al").unwrap();
+        let ws = Workspace::new();
+        open_doc(&ws, &uri, &same_file);
+        let line = same_file[..at].lines().count() as u32 + 2;
+        assert!(
+            !source_actions(&ws, &uri, at_line(line))
+                .iter()
+                .any(|action| action.title == "Make procedure local"),
+            "interface in the same file"
+        );
+
+        let ws = Workspace::new();
+        index(&ws, "IDemo.al", INTERFACE);
+        assert!(!offered(&ws, IMPLEMENTATION, "CountDemo"), "another file");
+        assert!(offered(&ws, IMPLEMENTATION, "NotInTheInterface"));
+    }
+
+    /// The compiler accepts `local` on an overload that has other parameters
+    /// than the interface member.
+    #[test]
+    fn make_local_is_offered_for_an_overload_the_interface_does_not_have() {
+        let ws = Workspace::new();
+        index(
+            &ws,
+            "IDemo.al",
+            "interface IDemo { procedure Unrelated(); procedure Refresh(Id: Integer) }",
+        );
+        let source = "codeunit 50103 Impl implements IDemo\n{\n\
+                      \x20   procedure Refresh()\n    begin\n    end;\n}\n";
+        // The name also appears in the interface file, which counts as a
+        // possible caller.
+        assert!(!offered(&ws, source, "Refresh"));
+
+        let ws = Workspace::new();
+        ws.symbols
+            .add_entries(&[interface_symbol("IDemo", None, vec![method("Refresh", 1)])]);
+        assert!(offered(&ws, source, "Refresh"));
+        let ws = Workspace::new();
+        ws.symbols
+            .add_entries(&[interface_symbol("IDemo", None, vec![method("Refresh", 0)])]);
+        assert!(!offered(&ws, source, "Refresh"));
+    }
+
+    fn method(name: &str, parameters: usize) -> al_symbols::MethodSymbol {
+        al_symbols::MethodSymbol {
+            name: name.to_string(),
+            parameters: (0..parameters)
+                .map(|index| al_symbols::ParameterSymbol {
+                    name: format!("P{index}"),
+                    type_name: "Integer".to_string(),
+                    is_var: false,
+                })
+                .collect(),
+            return_type: None,
+            attributes: Vec::new(),
+            is_local: false,
+        }
+    }
+
+    fn interface_symbol(
+        name: &str,
+        extends: Option<&str>,
+        methods: Vec<al_symbols::MethodSymbol>,
+    ) -> al_symbols::SymbolEntry {
+        al_symbols::SymbolEntry {
+            kind: al_symbols::ObjectKind::Interface,
+            name: name.to_string(),
+            extends: extends.map(str::to_string),
+            methods,
+            package: "Vendor_Contracts_1.0.0.0".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// A member can come from an interface the implemented one extends, and
+    /// either can come from a package.
+    #[test]
+    fn make_local_is_withheld_for_a_member_of_an_extended_interface() {
+        let source = IMPLEMENTATION.replace("IDemo", "IDerived");
+
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[
+            interface_symbol("IBase", None, vec![method("CountDemo", 0)]),
+            interface_symbol("IDerived", Some("IBase"), vec![]),
+        ]);
+        assert!(!offered(&ws, &source, "CountDemo"), "both from a package");
+        assert!(offered(&ws, &source, "NotInTheInterface"));
+
+        let ws = Workspace::new();
+        index(&ws, "IDerived.al", "interface IDerived extends IBase { }");
+        ws.symbols.add_entries(&[interface_symbol(
+            "IBase",
+            None,
+            vec![method("CountDemo", 0)],
+        )]);
+        assert!(!offered(&ws, &source, "CountDemo"), "base from a package");
+        assert!(offered(&ws, &source, "NotInTheInterface"));
+    }
+
+    /// The members of an interface that cannot be found are unknown, so no
+    /// procedure of the object is known to be free of it.
+    #[test]
+    fn make_local_is_withheld_when_an_implemented_interface_cannot_be_read() {
+        assert!(!offered(
+            &Workspace::new(),
+            IMPLEMENTATION,
+            "NotInTheInterface"
+        ));
+        let ws = Workspace::new();
+        index(&ws, "IDemo.al", "interface IDemo extends IMissing { }");
+        assert!(!offered(&ws, IMPLEMENTATION, "NotInTheInterface"));
+        let ws = Workspace::new();
+        index(&ws, "IDemo.al", "interface IDemo { procedure ( }");
+        assert!(!offered(&ws, IMPLEMENTATION, "NotInTheInterface"));
+    }
+
+    /// Only the members of a codeunit, table, page and the like can be local:
+    /// AL0732 in an interface and AL0415 in a control add-in.
+    #[test]
+    fn make_local_is_withheld_for_the_members_of_an_interface_or_control_addin() {
+        assert!(!offered(&Workspace::new(), INTERFACE, "CountDemo"));
+        assert!(!offered(
+            &Workspace::new(),
+            "controladdin Chart\n{\n    procedure Draw(Data: Text);\n}\n",
+            "Draw"
+        ));
+    }
+
+    /// A call from another object of the same file stops compiling (AL0161).
+    #[test]
+    fn make_local_is_withheld_when_another_object_of_the_file_calls_the_procedure() {
+        let source = r#"codeunit 50105 "First Caller"
+{
+    procedure CallBefore()
+    var
+        Foo: Codeunit Foo;
+    begin
+        Foo.ActBefore();
+    end;
+}
+codeunit 50104 Foo
+{
+    procedure ActBefore()
+    begin
+    end;
+
+    procedure ActNow()
+    begin
+    end;
+
+    procedure CalledInside()
+    begin
+    end;
+
+    trigger OnRun()
+    begin
+        CalledInside();
+        this.CalledInside();
+    end;
+}
+codeunit 50106 "Second Caller"
+{
+    procedure CallAfter()
+    var
+        Foo: Codeunit Foo;
+    begin
+        Foo.ActNow();
+    end;
+}
+"#;
+        assert!(!offered(&Workspace::new(), source, "ActBefore"));
+        assert!(!offered(&Workspace::new(), source, "ActNow"));
+        assert!(offered(&Workspace::new(), source, "CalledInside"));
+        assert!(offered(&Workspace::new(), source, "CallAfter"));
+    }
+
+    /// A local procedure cannot be called through a variable, also from
+    /// inside its own object (AL0161).
+    #[test]
+    fn make_local_is_withheld_when_the_object_calls_it_through_another_instance() {
+        let source = r#"table 50104 Foo
+{
+    procedure CalledOnOther()
+    begin
+    end;
+
+    procedure "Called On Rec"()
+    begin
+    end;
+
+    procedure CalledInWith()
+    begin
+    end;
+
+    procedure CalledPlain()
+    begin
+    end;
+
+    trigger OnInsert()
+    var
+        Other: Record Foo;
+    begin
+        Other.CalledOnOther();
+        Rec."Called On Rec"();
+        with Other do
+            CalledInWith();
+        // Other.CalledPlain()
+        CalledPlain();
+        this.CalledPlain();
+    end;
+}
+"#;
+        assert!(!offered(&Workspace::new(), source, "CalledOnOther"));
+        assert!(!offered(&Workspace::new(), source, "\"Called On Rec\""));
+        assert!(!offered(&Workspace::new(), source, "CalledInWith"));
+        assert!(offered(&Workspace::new(), source, "CalledPlain"));
+    }
+
+    /// An open document is read as the editor has it, not as it was saved.
+    #[test]
+    fn make_local_reads_the_unsaved_text_of_other_documents() {
+        let source = "codeunit 50104 Foo\n{\n    procedure ActNow()\n    begin\n    end;\n}\n";
+        let calling = "codeunit 50105 Caller { trigger OnRun() var Foo: Codeunit Foo; \
+                       begin Foo.ActNow(); end; }";
+        let idle = "codeunit 50105 Caller { }";
+        let caller = Url::parse("file:///test/Caller.al").unwrap();
+
+        let ws = Workspace::new();
+        index(&ws, "Caller.al", idle);
+        assert!(offered(&ws, source, "ActNow"));
+        open_doc(&ws, &caller, calling);
+        assert!(!offered(&ws, source, "ActNow"), "unsaved new caller");
+
+        let ws = Workspace::new();
+        index(&ws, "Caller.al", calling);
+        assert!(!offered(&ws, source, "ActNow"));
+        open_doc(&ws, &caller, idle);
+        assert!(offered(&ws, source, "ActNow"), "unsaved removal");
+
+        let ws = Workspace::new();
+        index(&ws, "IDemo.al", "interface IDemo { }");
+        assert!(offered(&ws, IMPLEMENTATION, "CountDemo"));
+        open_doc(
+            &ws,
+            &Url::parse("file:///test/IDemo.al").unwrap(),
+            INTERFACE,
+        );
+        assert!(!offered(&ws, IMPLEMENTATION, "CountDemo"), "unsaved member");
+    }
+
+    /// `local` is valid on both, and the platform still raises the event and
+    /// calls the subscriber.
+    #[test]
+    fn make_local_stays_offered_for_event_publishers_and_subscribers() {
+        let source = r#"codeunit 50104 Foo
+{
+    [IntegrationEvent(false, false)]
+    procedure OnDone()
+    begin
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::Foo, 'OnDone', '', false, false)]
+    procedure HandleDone()
+    begin
+    end;
+}
+"#;
+        assert!(offered(&Workspace::new(), source, "OnDone"));
+        assert!(offered(&Workspace::new(), source, "HandleDone"));
     }
 }

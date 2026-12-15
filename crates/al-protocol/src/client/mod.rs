@@ -484,6 +484,10 @@ pub struct DaemonClient {
     /// frame has reached the daemon. Nothing can undo that, so every later
     /// request fails with this reason instead of a misleading parse error.
     desynced: Option<String>,
+    /// The `warnings` of the last response.
+    warnings: Vec<String>,
+    /// Told each warning of each response, when one is set.
+    warning_handler: Option<fn(&str)>,
     /// The project this client is connected to, when it is known.
     ///
     /// A second connection to the same daemon is how a request that has hit
@@ -842,6 +846,8 @@ impl DaemonClient {
             abandoned_ids: std::collections::HashSet::new(),
             partial_frame: Vec::new(),
             desynced: None,
+            warnings: Vec::new(),
+            warning_handler: None,
             project_root: None,
         })
     }
@@ -858,6 +864,17 @@ impl DaemonClient {
     /// deadline — the socket itself polls at a short fixed interval.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
         self.request_timeout = timeout;
+    }
+
+    /// The warnings the last response carried, such as a source index that is
+    /// missing files.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Call `handler` with each warning of each response.
+    pub fn set_warning_handler(&mut self, handler: fn(&str)) {
+        self.warning_handler = Some(handler);
     }
 
     /// Override how long `request` keeps retrying while the daemon reports
@@ -896,6 +913,7 @@ impl DaemonClient {
         params: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
+        self.warnings.clear();
         if let Some(reason) = &self.desynced {
             return Err(format!(
                 "Daemon connection is out of sync ({reason}); reconnect before sending more \
@@ -949,6 +967,11 @@ impl DaemonClient {
                     "Response ID mismatch: expected {}, got {}",
                     expected_id, response.id
                 ));
+            }
+
+            self.warnings = response.warnings;
+            if let Some(handler) = self.warning_handler {
+                self.warnings.iter().for_each(|warning| handler(warning));
             }
 
             if let Some(ref err) = response.error {

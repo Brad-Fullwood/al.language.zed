@@ -2,6 +2,7 @@
 //! `[EventSubscriber]` argument in the workspace, bound to the declaration it
 //! names.
 
+use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -333,8 +334,8 @@ fn declarations_of(
         found.push((
             (
                 object.kind.to_lowercase(),
-                object.name.to_lowercase(),
-                al_syntax::clean_identifier(&name).to_lowercase(),
+                object.name.identifier_key(),
+                al_syntax::clean_identifier(&name).identifier_key(),
             ),
             declaration,
         ));
@@ -411,9 +412,7 @@ fn sites_of<T>(
             }
             return;
         }
-        if matches!(node.kind(), "identifier" | "quoted_identifier")
-            && call_site::is_call_site(node)
-        {
+        if call_site::is_call_site(node) {
             call_sites.push(node.range());
         }
     });
@@ -465,7 +464,7 @@ fn event_subscriber_reference(
             .ok()
             .map(al_syntax::clean_attr_arg)
             .unwrap_or_default()
-            .to_lowercase()
+            .identifier_key()
     };
     let member_key = (clean(kind_arg), clean(object_arg), clean(event_arg));
     let range = al_syntax::ts_range_to_syntax(&event_arg.range(), source);

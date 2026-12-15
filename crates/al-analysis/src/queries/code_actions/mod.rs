@@ -735,6 +735,7 @@ mod events;
 mod if_to_case;
 mod implement_interface;
 mod make_local;
+pub(in crate::queries) use make_local::contains_identifier_ignore_ascii_case;
 mod namespace;
 mod promoted;
 #[cfg(test)]

@@ -355,9 +355,9 @@ fn check_extends(
     if kind.is_some() && entry.kind.base_kind() != kind {
         return;
     }
-    let target_lower = target_object.to_lowercase();
+    let target_lower = target_object.identifier_key();
     if let Some(ref extends_name) = entry.extends {
-        if extends_name.to_lowercase() == target_lower {
+        if extends_name.identifier_key() == target_lower {
             results.push(ImpactEntry {
                 kind: entry.kind,
                 id: entry.id,
@@ -379,13 +379,10 @@ fn check_source_table(
     target_object: &str,
     results: &mut Vec<ImpactEntry>,
 ) {
-    let target_lower = target_object.to_lowercase();
+    let target_lower = target_object.identifier_key();
     for prop in &entry.properties {
         if prop.name.eq_ignore_ascii_case("SourceTable")
-            && prop
-                .value
-                .unquote_identifier()
-                .eq_ignore_ascii_case(&target_lower)
+            && prop.value.unquote_identifier().is_identifier(&target_lower)
         {
             results.push(ImpactEntry {
                 kind: entry.kind,
@@ -416,8 +413,8 @@ fn check_member_consumers(
     member: &str,
     results: &mut Vec<ImpactEntry>,
 ) {
-    let target_lower = target_object.to_lowercase();
-    let member_lower = member.to_lowercase();
+    let target_lower = target_object.identifier_key();
+    let member_lower = member.identifier_key();
     for method in &entry.methods {
         // The attribute carries (event-element-name, target-object, target-event)
         // so it must have at least 3 arguments; otherwise it cannot identify a
@@ -444,16 +441,18 @@ fn check_member_consumers(
                         s[pos + 2..]
                             .trim_matches('"')
                             .trim_matches('\'')
-                            .to_lowercase(),
+                            .identifier_key(),
                     )
                 } else {
-                    Some(s.trim_matches('"').trim_matches('\'').to_lowercase())
+                    Some(s.trim_matches('"').trim_matches('\'').identifier_key())
                 }
             });
-            let target_event_arg = attr
-                .arguments
-                .get(2)
-                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_lowercase());
+            let target_event_arg = attr.arguments.get(2).map(|s| {
+                s.trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .identifier_key()
+            });
 
             if target_obj_arg.as_deref() == Some(&target_lower)
                 && target_event_arg.as_deref() == Some(&member_lower)
@@ -531,7 +530,7 @@ fn check_object_consumers(
             if prop.name.eq_ignore_ascii_case("TableRelation")
                 && extract_table_relation_tables(&prop.value)
                     .iter()
-                    .any(|table| table.eq_ignore_ascii_case(target_object))
+                    .any(|table| table.is_identifier(target_object))
             {
                 results.push(ImpactEntry {
                     kind: entry.kind,
@@ -599,7 +598,7 @@ fn search_workspace_files_for_member(
     member: &str,
     results: &mut Vec<ImpactEntry>,
 ) {
-    let object_lower = object_name.to_lowercase();
+    let object_lower = object_name.identifier_key();
     for source in workspace_sources {
         // Per object declaration, not per file: a file may hold several
         // objects, and the receiver bindings, the `extends` target and the
@@ -622,12 +621,12 @@ fn search_workspace_files_for_member(
             other_receivers.retain(|name| !receivers.contains(name));
             let rules_out = |reference: &tree_sitter::Range| {
                 receiver_of(&source.text, reference.start_byte)
-                    .is_some_and(|receiver| other_receivers.contains(&receiver.to_lowercase()))
+                    .is_some_and(|receiver| other_receivers.contains(&receiver.identifier_key()))
             };
             if refs.iter().all(rules_out) {
                 continue;
             }
-            let declares_target = (object.info.name.to_lowercase() == object_lower
+            let declares_target = (object.info.name.identifier_key() == object_lower
                 && kind_allows(kind, object.kind))
                 || (extends_target(object_text, &object_lower)
                     && (kind.is_none() || object.kind.base_kind() == kind));
@@ -636,12 +635,12 @@ fn search_workspace_files_for_member(
             // survey saw every such page reported as `confidence: low`.
             let source_table_target = kind_allows(kind, ObjectKind::Table)
                 && source_table_of(object_text)
-                    .is_some_and(|table| table.to_lowercase() == object_lower);
+                    .is_some_and(|table| table.identifier_key() == object_lower);
 
             let bound = refs.iter().any(|reference| {
                 match receiver_of(&source.text, reference.start_byte) {
                     Some(receiver) => {
-                        let lower = receiver.to_lowercase();
+                        let lower = receiver.identifier_key();
                         lower == object_lower
                         || receivers.contains(&lower)
                         // `Rec`/`xRec` inside the target object (or an
@@ -816,7 +815,7 @@ fn sort_and_dedupe(results: &mut Vec<ImpactEntry>) {
         (
             entry.package.clone(),
             entry.kind,
-            entry.name.to_lowercase(),
+            entry.name.identifier_key(),
             entry.name.clone(),
             entry.id,
             entry.proc.clone(),
@@ -826,7 +825,7 @@ fn sort_and_dedupe(results: &mut Vec<ImpactEntry>) {
             entry.note.clone(),
         )
     });
-    let key = |entry: &ImpactEntry| (entry.kind, entry.name.to_lowercase(), entry.impact_type);
+    let key = |entry: &ImpactEntry| (entry.kind, entry.name.identifier_key(), entry.impact_type);
     let object_level = |entry: &ImpactEntry| entry.proc.is_none() && entry.field.is_none();
     let specific: std::collections::HashSet<_> = results
         .iter()
@@ -836,7 +835,7 @@ fn sort_and_dedupe(results: &mut Vec<ImpactEntry>) {
     let described: std::collections::HashSet<_> = results
         .iter()
         .filter(|entry| !object_level(entry) || entry.impact_type != ImpactType::Read)
-        .map(|entry| (entry.kind, entry.name.to_lowercase()))
+        .map(|entry| (entry.kind, entry.name.identifier_key()))
         .collect();
     let mut seen = std::collections::HashSet::new();
     results.retain(|entry| {
@@ -845,7 +844,7 @@ fn sort_and_dedupe(results: &mut Vec<ImpactEntry>) {
         }
         if object_level(entry)
             && entry.impact_type == ImpactType::Read
-            && described.contains(&(entry.kind, entry.name.to_lowercase()))
+            && described.contains(&(entry.kind, entry.name.identifier_key()))
         {
             return false;
         }
@@ -898,7 +897,7 @@ fn extends_target(text: &str, object_lower: &str) -> bool {
         .strip_prefix('"')
         .and_then(|inner| inner.split('"').next())
         .unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(""));
-    name.to_lowercase() == object_lower
+    name.identifier_key() == object_lower
 }
 
 /// Lower-cased names of the variables and parameters declared under `root`
@@ -923,7 +922,7 @@ fn declared_receivers(
                 let mut cursor = node.walk();
                 for name in node.children_by_field_name("name", &mut cursor) {
                     if let Ok(text) = name.utf8_text(source) {
-                        names.insert(text.unquote_identifier().to_lowercase());
+                        names.insert(text.unquote_identifier().identifier_key());
                     }
                 }
             }
@@ -949,7 +948,7 @@ fn type_target_matches(type_text: &str, object_lower: &str, kind: Option<ObjectK
         .strip_prefix('"')
         .and_then(|inner| inner.split('"').next())
         .unwrap_or_else(|| target.split_whitespace().next().unwrap_or(""));
-    target.to_lowercase() == object_lower
+    target.identifier_key() == object_lower
 }
 
 /// Record methods whose first argument names a field, and what the call
@@ -980,7 +979,7 @@ fn field_argument_call(text: &str, offset: usize) -> Option<(String, ImpactType)
     let method = &before[start..];
     let (_, use_type) = FIELD_ARGUMENT_METHODS
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(method))?;
+        .find(|(name, _)| name.is_identifier(method))?;
     Some((receiver_before(text, start)?, *use_type))
 }
 

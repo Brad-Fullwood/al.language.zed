@@ -307,7 +307,7 @@ fn scan_skips_oversized_al_file_and_indexes_the_rest() {
         .expect("an oversized source is skipped, not fatal");
     assert_eq!(found, 2, "the skipped file is still one of the files found");
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].0, big);
+    assert_eq!(skipped[0].path, big);
     assert!(index.get_content(&dir.path().join("ok.al")).is_some());
     assert!(index.get_content(&big).is_none());
     assert_eq!(index.len(), 1);
@@ -322,12 +322,12 @@ fn scan_skips_invalid_utf8_and_keeps_the_other_files() {
     index.scan(dir.path()).unwrap();
 
     let invalid = dir.path().join("Invalid.al");
-    fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    fs::write(&invalid, [0xff, 0xff]).unwrap();
     let (_, skipped) = index
         .scan_reporting(dir.path())
         .expect("non-UTF-8 AL source is skipped, not fatal");
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].0, invalid);
+    assert_eq!(skipped[0].path, invalid);
     assert!(index.get_content(&existing).is_some());
     assert!(index.get_content(&invalid).is_none());
     assert_eq!(index.len(), 1);
@@ -339,7 +339,7 @@ fn scan_skips_unreadable_file() {
     let valid = dir.path().join("Valid.al");
     fs::write(&valid, "codeunit 1 Valid {}").unwrap();
     let invalid = dir.path().join("Invalid.al");
-    fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    fs::write(&invalid, [0xff, 0xff]).unwrap();
 
     let index = FileIndex::new();
     let (found, skipped) = index
@@ -347,8 +347,8 @@ fn scan_skips_unreadable_file() {
         .expect("an unreadable file is skipped, not fatal");
     assert_eq!(found, 2);
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].0, invalid);
-    assert!(!skipped[0].1.is_empty(), "the skip carries a reason");
+    assert_eq!(skipped[0].path, invalid);
+    assert!(!skipped[0].message.is_empty(), "the skip carries a reason");
     assert!(index.get_content(&valid).is_some());
     assert!(index.get_content(&invalid).is_none());
 }
@@ -428,7 +428,7 @@ fn incremental_scan_skips_file_that_grew_oversized_and_drops_its_entries() {
         .incremental_scan(dir.path())
         .expect("an oversized changed file is skipped, not fatal");
     assert_eq!(second.skipped.len(), 1);
-    assert_eq!(second.skipped[0].0, path);
+    assert_eq!(second.skipped[0].path, path);
     assert!(
         second.changed.contains(&path),
         "the dropped entries are reported as changed"
@@ -448,6 +448,188 @@ fn incremental_scan_skips_file_that_grew_oversized_and_drops_its_entries() {
     assert!(index.get_content(&path).is_some());
 }
 
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(|unit| {
+            if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+/// Each way a file can be missing is recorded with its reason, for a new index
+/// and for one that held the file, and is gone after the file is repaired or
+/// deleted, with no new index.
+#[test]
+fn gaps_name_the_missing_file_and_clear_when_it_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.Codeunit.al");
+    let good = "codeunit 50100 A { }";
+    let not_text = [good.as_bytes(), &[0xff]].concat();
+    let warm = FileIndex::new();
+    fs::write(&file, good).unwrap();
+    warm.incremental_scan(dir.path()).unwrap();
+    assert!(warm.is_complete());
+
+    let oversized = || {
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_AL_FILE_BYTES + 1)
+            .unwrap();
+    };
+    let invalid = || fs::write(&file, &not_text).unwrap();
+    let breakages: [(&dyn Fn(), GapReason); 2] = [
+        (&oversized, GapReason::TooLarge),
+        (&invalid, GapReason::NotText),
+    ];
+    for (break_it, reason) in breakages {
+        break_it();
+        let cold = FileIndex::new();
+        cold.scan(dir.path()).unwrap();
+        warm.incremental_scan(dir.path()).unwrap();
+        for index in [&cold, &warm] {
+            let gaps = index.gaps();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((&gaps[0].path, gaps[0].reason), (&file, reason));
+            assert!(gaps[0].message.contains("A.Codeunit.al"));
+            assert!(!index.is_complete());
+        }
+        // The gap survives a scan that finds nothing new.
+        warm.incremental_scan(dir.path()).unwrap();
+        assert!(!warm.is_complete());
+
+        fs::write(&file, good).unwrap();
+        for index in [&cold, &warm] {
+            index.incremental_scan(dir.path()).unwrap();
+            assert!(index.is_complete());
+            assert_eq!(index.get_content(&file).as_deref(), Some(good));
+        }
+    }
+
+    fs::write(&file, &not_text).unwrap();
+    warm.incremental_scan(dir.path()).unwrap();
+    assert!(!warm.is_complete());
+    fs::remove_file(&file).unwrap();
+    warm.incremental_scan(dir.path()).unwrap();
+    assert!(warm.is_complete(), "a deleted file is not missing");
+}
+
+/// The Microsoft compiler reads UTF-16 with a byte order mark, so the index
+/// does as well. The edit paths write UTF-8, so their reader refuses it.
+#[test]
+fn utf16_source_is_indexed_and_refused_for_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.Codeunit.al");
+    let text = "codeunit 50100 \"Größe 😀\"\r\n{\r\n}\r\n";
+    let index = FileIndex::new();
+    for big_endian in [false, true] {
+        fs::write(&file, utf16(text, big_endian)).unwrap();
+        index.incremental_scan(dir.path()).unwrap();
+        assert!(index.is_complete());
+        assert_eq!(index.get_content(&file).as_deref(), Some(text));
+        assert_eq!(index.object_infos_in(&file)[0].name, "Größe 😀");
+        assert!(index.is_utf16(&file));
+        let error = read_source_file(&file).unwrap_err();
+        assert!(error.to_string().contains("save it as UTF-8"), "{error}");
+    }
+    fs::write(&file, text).unwrap();
+    index.incremental_scan(dir.path()).unwrap();
+    assert!(!index.is_utf16(&file));
+    assert_eq!(read_source_file(&file).unwrap().as_deref(), Some(text));
+
+    let whole = utf16(text, false);
+    let odd = &whole[..whole.len() - 1];
+    let lone_surrogate = [0xff, 0xfe, 0x00, 0xd8];
+    let utf32 = [0xff, 0xfe, 0, 0, b'c', 0, 0, 0];
+    for bytes in [odd, &lone_surrogate, &utf32] {
+        assert_eq!(SourceText::decode(bytes.to_vec()), None);
+    }
+}
+
+/// Past the file limit the index keeps the last complete scan and says it is
+/// incomplete. Back under the limit the next scan clears that.
+#[test]
+fn crossing_the_file_limit_is_recorded_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    for number in 0..MAX_WORKSPACE_FILES {
+        fs::write(dir.path().join(format!("{number}.al")), "").unwrap();
+    }
+    let index = FileIndex::new();
+    index.scan(dir.path()).unwrap();
+    assert!(index.is_complete());
+
+    let extra = dir.path().join("Extra.al");
+    fs::write(&extra, "codeunit 60100 Extra { }").unwrap();
+    for _ in 0..2 {
+        assert!(index.incremental_scan(dir.path()).is_err());
+        let gaps = index.gaps();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].reason, GapReason::FileLimit);
+        assert_eq!(gaps[0].path, dir.path());
+        assert!(gaps[0].message.contains("folder of one app"));
+        assert!(!gaps[0].message.contains("increase"));
+        assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+    }
+    let cold = FileIndex::new();
+    assert!(cold.scan(dir.path()).is_err());
+    assert_eq!(cold.gaps()[0].reason, GapReason::FileLimit);
+
+    fs::remove_file(&extra).unwrap();
+    for index in [&index, &cold] {
+        index.incremental_scan(dir.path()).unwrap();
+        assert!(index.is_complete());
+        assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+    }
+}
+
+/// A save that overlaps one read is read again in the same scan, so it leaves
+/// no gap. A file that changes on every read is recorded and keeps its text.
+#[test]
+fn a_save_during_the_read_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.Codeunit.al");
+    fs::write(&file, "codeunit 50100 A { }").unwrap();
+    let index = FileIndex::new();
+    index.incremental_scan(dir.path()).unwrap();
+
+    fs::write(&file, "codeunit 50101 Before { }").unwrap();
+    let reads = std::cell::Cell::new(0);
+    let saving_until = |last: usize| {
+        let (file, reads) = (&file, &reads);
+        move |path: &Path, metadata: &FileMetadata| {
+            read_stable_file_with(path, metadata, |path| {
+                let bytes = fs::read(path);
+                reads.set(reads.get() + 1);
+                if reads.get() <= last {
+                    let padding = " ".repeat(reads.get());
+                    fs::write(file, format!("codeunit 50102 After {{ }}{padding}")).unwrap();
+                }
+                bytes
+            })
+        }
+    };
+    let delta = index
+        .incremental_scan_with(dir.path(), saving_until(1))
+        .unwrap();
+    assert!(delta.skipped.is_empty());
+    assert!(index.is_complete());
+    assert_eq!(index.object_infos_in(&file)[0].id, Some(50102));
+
+    reads.set(0);
+    index
+        .incremental_scan_with(dir.path(), saving_until(usize::MAX))
+        .unwrap();
+    assert_eq!(index.gaps()[0].reason, GapReason::ChangedWhileRead);
+    assert_eq!(index.object_infos_in(&file)[0].id, Some(50102));
+
+    index.incremental_scan(dir.path()).unwrap();
+    assert!(index.is_complete());
+}
+
 #[test]
 fn incremental_scan_skips_invalid_utf8_and_indexes_the_rest() {
     let dir = tempfile::tempdir().unwrap();
@@ -459,14 +641,17 @@ fn incremental_scan_skips_invalid_utf8_and_indexes_the_rest() {
     // In one refresh: a.al changes and b.al is not valid UTF-8.
     fs::write(&valid, "codeunit 1 New {}").unwrap();
     let invalid = dir.path().join("b.al");
-    fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    fs::write(&invalid, [0xff, 0xff]).unwrap();
     let delta = index
         .incremental_scan(dir.path())
         .expect("a non-UTF-8 file is skipped, not fatal");
 
     assert_eq!(delta.skipped.len(), 1);
-    assert_eq!(delta.skipped[0].0, invalid);
-    assert!(!delta.skipped[0].1.is_empty(), "the skip carries a reason");
+    assert_eq!(delta.skipped[0].path, invalid);
+    assert!(
+        !delta.skipped[0].message.is_empty(),
+        "the skip carries a reason"
+    );
     assert!(delta.changed.contains(&valid));
     assert_eq!(
         index.get_content(&valid).as_deref(),
@@ -782,6 +967,25 @@ fn two_app_workspace() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::write(&app_file, &index_source).expect("write app source");
     std::fs::write(&test_file, &index_source).expect("write test source");
     (root, app_file, test_file)
+}
+
+/// `app.json` accepts a GUID in three notations, so one app can be named in
+/// two of them.
+#[test]
+fn the_index_reads_one_form_of_an_application_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.json");
+    let manifest = r#"{"id":"{AAAAAAAA-1111-1111-1111-111111111111}",
+        "preprocessorSymbols":["CLEAN"],"features":"wrong",
+        "dependencies":[{"appId":"BBBBBBBB111111111111111111111111"}]}"#;
+    std::fs::write(&path, manifest).unwrap();
+    let identity = AppIdentity::read(&path).unwrap();
+    assert_eq!(identity.id, "aaaaaaaa-1111-1111-1111-111111111111");
+    assert_eq!(
+        identity.dependency_ids,
+        ["bbbbbbbb-1111-1111-1111-111111111111"]
+    );
+    assert_eq!(*identity.preprocessor_symbols, ["CLEAN".to_string()]);
 }
 
 #[test]
@@ -1699,7 +1903,7 @@ fn a_file_removed_after_its_read_in_a_scan_does_not_fail_it() {
     let delta = index
         .incremental_scan_with(root, |path, metadata| {
             read_stable_file_with(path, metadata, |path| {
-                let content = fs::read_to_string(path);
+                let content = fs::read(path);
                 fs::remove_file(path).unwrap();
                 content
             })

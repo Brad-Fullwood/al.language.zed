@@ -29,8 +29,8 @@ feature pages for implementation details and limitations.
 
 | Capability | This project | Microsoft |
 | --- | --- | --- |
-| Produce `.app` | 🟡 pure-Rust emitter, parity measured on fixtures only. On real projects it drops page extension variables, `ActionChanges`, `DocComments.xml`, option members, `CalcFormula` text and parameter `Temporary`, and encodes folder names with spaces differently. Use `alc` for packages that go to BC | 🔷 `alc` (parse→bind→type-check→emit) |
-| Compile-time validation | 🟡 syntax, project, declaration, declared-binding and integrity checks block the build. Body checks without a binder (ALN2202, ALN2203, ALN2208, ALN2209, ALN2402, ALN2404) only warn. Optional `alc` compatibility gate | 🔷 `alc` (authoritative complete semantics) |
+| Produce `.app` | 🟡 pure-Rust emitter, parity measured on fixtures. The known differences are in `Docs/current-limitations.md`, and `pack-native --validate` names them for a project | 🔷 `alc` (parse→bind→type-check→emit) |
+| Compile-time validation | 🟡 syntax, project, declaration, binding, body type and integrity checks block the build on what they prove. Expressions of unknown type are not checked. Optional `alc` compatibility gate | 🔷 `alc` (authoritative complete semantics) |
 | `.app` reading / inspection | ✅ native NAVX/ZIP, cached, composed objects | internal |
 | Symbol download | ✅ NuGet or BC server (one per run, chosen with `--source`), concurrent, deduped, no restart. Per-tenant apps need `--source server` | ✅ download-symbols |
 | OAuth (Entra) | ✅ PKCE + device code (`authenticate login --device-code` prints the code to stderr). Uses the AL extension client id, honours the `al.entraIdAuthentication` workspace setting (and a launch.json `entraIdAuthentication` block), uses the device code with no display on Linux, and exchanges the AL extension's cached refresh token. Access and refresh token fields are zeroized on drop. The access token string handed to callers and HTTP headers is a plain `String` | ✅ |
@@ -74,7 +74,7 @@ feature pages for implementation details and limitations.
 | Launch / attach / breakpoints (conditional) / step / stack / scopes / variables / evaluate | ✅ project files only, no dependency source, evaluate sends array element access and large strings unchanged | ✅ |
 | Pause-while-running | ❌ (BC limitation) | ❌ (BC limitation) |
 | Profiling | ✅ start/status/stop through the snapshot debugger (sampling gives a `.alcpuprofile`, instrumentation saves the snapshot zip only), analyze | ✅ |
-| Snapshot debugging | ✅ capture in Zed, CLI and MCP, replay in Zed (see [snapshot-debugging](./features/snapshot-debugging.md)). `WebServiceClient` capture failed on the test Sandbox | ✅ |
+| Snapshot debugging | ✅ capture in Zed, CLI and MCP, replay in Zed (see [snapshot-debugging](./features/snapshot-debugging.md)). A `WebServiceClient` capture is finished from the CLI or MCP while its request runs | ✅ |
 | BC runtime execution | 🔷 BC server | 🔷 BC server |
 | Delegate to Microsoft adapter | ⚠️ `al.useOfficialDap` cannot start the AL 18.1 host on Linux without a wrapper | n/a |
 
@@ -88,7 +88,7 @@ feature pages for implementation details and limitations.
 | MCP server | ✅ complete shared dispatcher via `al_call`, plus named aliases | ✅ AL agent tools |
 | Project/object scaffolding | ✅ (+ Copilot and API templates, an `agent` starter without the Agent API) | ✅ (fewer templates) |
 | Permission-set generation | ✅ (AL + XML) | ✅ (`AL: Generate permission set containing current extension objects`, AL and XML) |
-| XLIFF generate/refresh/untranslated/suggest | ✅ `.g.xlf` ids and `al-object-target` match `alc` 18.1 for `TranslationFile` and `GenerateCaptions`. Translation-memory and symbol-name suggestions | partial (3rd-party common) |
+| XLIFF generate/refresh/untranslated/suggest | ✅ `.g.xlf` ids and `al-object-target` match `alc` 18.1 for `TranslationFile` and `GenerateCaptions`. The other translation features are not honoured. Refresh edits the language file in place. Translation-memory and symbol-name suggestions | partial (3rd-party common) |
 
 ## Where Microsoft is still the authority (by design)
 

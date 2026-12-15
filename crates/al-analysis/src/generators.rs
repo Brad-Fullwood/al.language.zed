@@ -65,7 +65,8 @@ pub fn generate_page(config: &GeneratePageConfig) -> String {
     let page_name = crate::permissions::al_escape_name(&config.page_name);
     let table_name = crate::permissions::al_escape_name(&config.source_table.name);
     let fields = collect_normal_fields(&config.source_table.fields);
-    let field_lines = generate_field_controls(&fields);
+    let mut taken = Vec::with_capacity(fields.len() + 1);
+    let field_lines = generate_field_controls(&fields, &mut taken);
 
     let actions = if matches!(config.page_type, PageType::List) {
         "\n    actions\n    {\n        area(Processing)\n        {\n        }\n    }\n"
@@ -78,16 +79,13 @@ pub fn generate_page(config: &GeneratePageConfig) -> String {
     // type guidance says not to put a repeater in one: a `Card` opens a
     // FastTab group, a `Document` its header group. See
     // learn.microsoft.com/dynamics365/business-central/dev-itpro/developer/devenv-page-types-and-layouts
-    let (open_group, close_group) = match config.page_type {
-        PageType::List => (
-            "            repeater(Group)\n            {\n",
-            "            }\n",
-        ),
-        PageType::Card | PageType::Document => (
-            "            group(General)\n            {\n",
-            "            }\n",
-        ),
+    let (control, name) = match config.page_type {
+        PageType::List => ("repeater", "Group"),
+        PageType::Card | PageType::Document => ("group", "General"),
     };
+    // The controls of a page share one namespace, so a field named `Group`
+    // moves the repeater to another name.
+    let container = unique_identifier(name.to_string(), &mut taken);
 
     // `UsageCategory` is the department column of a searched page. A card is
     // opened from its list through `CardPageId`, and the property has no card
@@ -110,8 +108,11 @@ pub fn generate_page(config: &GeneratePageConfig) -> String {
     {{
         area(Content)
         {{
-{open_group}{field_lines}
-{close_group}        }}
+            {control}({container})
+            {{
+{field_lines}
+            }}
+        }}
     }}{actions}}}
 "#,
         id = config.object_id,
@@ -123,7 +124,14 @@ pub fn generate_report(config: &GenerateReportConfig) -> String {
     let report_name = crate::permissions::al_escape_name(&config.report_name);
     let table_name = crate::permissions::al_escape_name(&config.source_table.name);
     let fields = collect_normal_fields(&config.source_table.fields);
-    let column_lines = generate_report_columns(&fields);
+    let mut taken = Vec::with_capacity(fields.len() + 1);
+    let column_lines = generate_report_columns(&fields, &mut taken);
+    // The data item shares one namespace with its columns.
+    let data_item = match sanitize_identifier(&config.source_table.name) {
+        name if name.is_empty() => "Data".to_string(),
+        name => name,
+    };
+    let data_item = unique_identifier(data_item, &mut taken);
 
     format!(
         r#"report {id} "{report_name}"
@@ -133,7 +141,7 @@ pub fn generate_report(config: &GenerateReportConfig) -> String {
 
     dataset
     {{
-        dataitem("{table_var}"; "{table_name}")
+        dataitem("{data_item}"; "{table_name}")
         {{
 {column_lines}
         }}
@@ -154,7 +162,6 @@ pub fn generate_report(config: &GenerateReportConfig) -> String {
 }}
 "#,
         id = config.object_id,
-        table_var = sanitize_identifier(&config.source_table.name),
     )
 }
 
@@ -231,15 +238,14 @@ fn is_flow_field(f: &FieldSymbol) -> bool {
     })
 }
 
-fn generate_field_controls(fields: &[&FieldSymbol]) -> String {
+fn generate_field_controls(fields: &[&FieldSymbol], taken: &mut Vec<String>) -> String {
     if fields.is_empty() {
         return String::new();
     }
-    let mut taken = Vec::with_capacity(fields.len());
     fields
         .iter()
         .map(|f| {
-            let var_name = unique_identifier(al_identifier(&f.name), &mut taken);
+            let var_name = control_name(&f.name, taken);
             // Escape the field name before interpolating into the quoted
             // `Rec."..."` reference — an embedded `"` would otherwise break
             // the generated control.
@@ -254,15 +260,14 @@ fn generate_field_controls(fields: &[&FieldSymbol]) -> String {
         .join("\n")
 }
 
-fn generate_report_columns(fields: &[&FieldSymbol]) -> String {
+fn generate_report_columns(fields: &[&FieldSymbol], taken: &mut Vec<String>) -> String {
     if fields.is_empty() {
         return String::new();
     }
-    let mut taken = Vec::with_capacity(fields.len());
     fields
         .iter()
         .map(|f| {
-            let var_name = unique_identifier(al_identifier(&f.name), &mut taken);
+            let var_name = control_name(&f.name, taken);
             // Escape the field name before interpolating into the quoted
             // column identifier — an embedded `"` would otherwise break the
             // generated column.
@@ -304,7 +309,18 @@ fn generate_test_stubs(subject: &SymbolEntry) -> String {
 /// The placeholder `[Test]` procedure, shared with the scaffold's test template.
 pub(crate) use al_project::scaffold::default_test_stub;
 
-/// Camel-case `name` into a bare AL identifier for a page control or report
+/// The name of the page control or report column of the field `field_name`,
+/// unique among `taken` and in quotes when AL reserves the word.
+fn control_name(field_name: &str, taken: &mut Vec<String>) -> String {
+    let name = unique_identifier(al_identifier(field_name), taken);
+    if crate::queries::rename::needs_quoting(&name) {
+        format!("\"{name}\"")
+    } else {
+        name
+    }
+}
+
+/// Camel-case `name` into an AL identifier for a page control or report
 /// column.
 ///
 /// The result has to be a legal unquoted identifier, so only `[A-Za-z0-9_]`
@@ -730,6 +746,66 @@ mod tests {
         });
         assert!(out.contains(r#"column(itemNo; "Item No.")"#), "{out}");
         assert!(out.contains(r#"column(itemNo2; "ItemNo")"#), "{out}");
+    }
+
+    /// The name in a control or container line of `source`, without quotes.
+    fn declared_names(source: &str, containers: &[&str]) -> Vec<String> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let (keyword, rest) = line.trim().split_once('(')?;
+                let name = rest.split([';', ')']).next()?;
+                containers
+                    .contains(&keyword)
+                    .then(|| name.trim_matches('"').to_lowercase())
+            })
+            .collect()
+    }
+
+    /// `begin`, `end` and the like end the layout when they are not in quotes,
+    /// and a field can have the name of the group or repeater around it.
+    #[test]
+    fn keyword_and_container_names_stay_valid_and_unique() {
+        let names = [
+            "Begin", "End", "Key", "Var", "True", "Group", "General", "Group2", "Thing",
+        ];
+        let fields = (1..)
+            .zip(names)
+            .map(|(id, name)| make_field(id, name, "Integer"))
+            .collect();
+        let table = make_table("Thing", fields);
+        for (page_type, container) in [
+            (PageType::List, "repeater(Group3)"),
+            (PageType::Card, "group(General2)"),
+            (PageType::Document, "group(General2)"),
+        ] {
+            let page = generate_page(&GeneratePageConfig {
+                object_id: 50100,
+                page_name: "Things".to_string(),
+                page_type,
+                source_table: table.clone(),
+            });
+            assert_al_parses("page over keyword names", &page);
+            assert!(page.contains(container), "{page}");
+            assert!(page.contains(r#"field("begin"; Rec."Begin")"#), "{page}");
+            assert!(page.contains(r#"field("true"; Rec."True")"#), "{page}");
+            let mut declared = declared_names(&page, &["field", "group", "repeater"]);
+            assert_eq!(declared.len(), names.len() + 1, "{page}");
+            declared.sort();
+            declared.dedup();
+            assert_eq!(declared.len(), names.len() + 1, "{page}");
+        }
+        let report = generate_report(&GenerateReportConfig {
+            object_id: 50100,
+            report_name: "Things".to_string(),
+            source_table: table,
+        });
+        assert_al_parses("report over keyword names", &report);
+        assert!(report.contains(r#"column("begin"; "Begin")"#), "{report}");
+        assert!(
+            report.contains(r#"dataitem("Thing2"; "Thing")"#),
+            "{report}"
+        );
     }
 
     /// The whole point of the sanitisation: a page over a table with such a

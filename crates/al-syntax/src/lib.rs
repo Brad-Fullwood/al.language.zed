@@ -1,14 +1,17 @@
 //! AL syntax layer — tree-sitter parsing, AST navigation, formatting, lint.
 
+pub mod binding;
 pub mod complexity;
 pub mod context;
 pub mod folding;
 pub mod formatting;
+mod identifier;
 pub mod language_data;
 mod lexical;
 pub mod lint;
 pub mod navigation;
 pub mod parser;
+pub mod preprocessor;
 pub mod sort;
 pub mod source_lines;
 pub mod symbols;
@@ -25,6 +28,7 @@ pub use folding::extract_folding_ranges;
 pub use formatting::{
     format_al, format_range, BlankLinesBetweenProcedures, BraceStyle, FormatOptions, KeywordCasing,
 };
+pub use identifier::{contains_identifier, identifier_key, same_identifier};
 pub use lint::{lint, lint_rules, LintDiagnostic, LintRuleInfo, LintSeverity};
 pub use navigation::{
     collect_call_site_names, collect_call_site_names_in, collect_call_sites,
@@ -32,15 +36,16 @@ pub use navigation::{
     collect_primary_expression_names_under, count_call_references, count_identifier_occurrences,
     find_event_subscriber_attributes, find_event_subscriber_references, find_node_at_position,
     find_object_declaration, find_object_declarations, find_procedure_at, find_variable_references,
-    find_variable_references_under, procedure_info, procedure_keyword_row,
-    EventSubscriberAttribute, ObjectInfo, ParameterInfo, ProcedureInfo, SubscriberArgument,
+    find_variable_references_under, handler_list_entries, is_call_reference, procedure_info,
+    procedure_keyword_row, EventSubscriberAttribute, HandlerListEntry, ObjectInfo, ParameterInfo,
+    ProcedureInfo, SubscriberArgument,
 };
 pub use parser::{
     grammar_fingerprint, missing_semicolon_insert_byte, missing_semicolon_insert_byte_at, AlParser,
     ParseResult, SyntaxError, ALC_EXPECTED_TOKEN_CODE, ALC_MISSING_SEMICOLON_CODE,
     ALC_MISSING_SEMICOLON_MESSAGE,
 };
-pub use sort::sort_members;
+pub use sort::{sort_members, SortRefusal};
 pub use source_lines::{get_source_line, SourceLines};
 pub use symbols::{extract_document_symbols, extract_document_symbols_under};
 pub use tokens::{extract_semantic_tokens, SemanticToken};
@@ -51,15 +56,18 @@ pub use types::{
     SyntaxSymbolKind,
 };
 
-/// Clean an attribute argument: trim, strip a leading `Type::` prefix, and strip
-/// one surrounding `"`/`'` pair, unescaping the doubled quote inside it. A pure string helper shared by the navigation,
+/// Clean an attribute argument: trim, strip a leading `Type::` prefix with the
+/// namespace after it (`Codeunit::System.IO."Config. Management"`), and strip one
+/// surrounding `"`/`'` pair, unescaping the doubled quote inside it. A pure string helper shared by the navigation,
 /// insight and query layers.
 pub fn clean_attr_arg(s: &str) -> String {
     let s = s.trim();
     // `Codeunit::"Sales-Post"` names the object after the scope operator. A
     // quoted argument is a name in its own right, `::` inside it included.
     let s = match s.find("::") {
-        Some(pos) if !s.starts_with('"') && !s.starts_with('\'') => s[pos + 2..].trim(),
+        Some(pos) if !s.starts_with('"') && !s.starts_with('\'') => {
+            without_namespace(s[pos + 2..].trim())
+        }
         _ => s,
     };
     // One quote pair, with the doubled quote unescaped, so `"My ""Big"" Unit"`
@@ -75,6 +83,21 @@ pub fn clean_attr_arg(s: &str) -> String {
         }
     }
     s.trim_matches('"').trim_matches('\'').trim().to_string()
+}
+
+/// The object name of `System.IO."Config. Management"`, with its quotes. A dot
+/// between quotes belongs to the name.
+fn without_namespace(name: &str) -> &str {
+    let mut quoted = false;
+    let mut start = 0;
+    for (index, character) in name.char_indices() {
+        match character {
+            '"' => quoted = !quoted,
+            '.' if !quoted => start = index + 1,
+            _ => {}
+        }
+    }
+    name[start..].trim()
 }
 
 /// Convert a byte-offset column (as produced by tree-sitter) within a UTF-8 line to a
@@ -95,6 +118,26 @@ pub fn byte_col_to_utf16_col(line: &str, byte_col: usize) -> u32 {
         byte_pos += ch.len_utf8();
     }
     utf16
+}
+
+/// `text` with a line feed for each carriage return that has none behind it.
+///
+/// `alc` ends a line and a comment at a lone carriage return. The parser counts
+/// rows on line feeds only, so every text is converted before it is parsed.
+/// Both characters take one byte and one UTF-16 unit, so a position in the
+/// result is the same position in `text`.
+#[must_use]
+pub fn lone_cr_to_lf(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            bytes[index] = b'\n';
+        }
+    }
+    String::from_utf8(bytes).expect("one ASCII character replaced another")
 }
 
 /// Convert a UTF-16 code unit column (as supplied by LSP) to a byte offset within `line`.
@@ -148,7 +191,7 @@ pub fn clean_identifier(text: &str) -> String {
     clean_identifier_text(text).unwrap_or_default()
 }
 
-/// Identifier cleanup for text that did not come straight from a syntax node.
+/// Identifier cleanup and comparison.
 pub trait IdentifierText {
     /// Trim whitespace, drop one leading and one trailing `"`, and unescape
     /// `""` to `"`.
@@ -160,6 +203,12 @@ pub trait IdentifierText {
     /// the user types (`"Sales Hea`) still loses its opening quote. Borrows
     /// when there is nothing to unescape.
     fn unquote_identifier(&self) -> std::borrow::Cow<'_, str>;
+
+    /// [`same_identifier`] as a method.
+    fn is_identifier(&self, other: &str) -> bool;
+
+    /// [`identifier_key`] as a method.
+    fn identifier_key(&self) -> String;
 }
 
 impl IdentifierText for str {
@@ -172,6 +221,14 @@ impl IdentifierText for str {
         } else {
             std::borrow::Cow::Borrowed(text)
         }
+    }
+
+    fn is_identifier(&self, other: &str) -> bool {
+        same_identifier(self, other)
+    }
+
+    fn identifier_key(&self) -> String {
+        identifier_key(self)
     }
 }
 
@@ -379,6 +436,18 @@ mod range_conversion_tests {
     }
 
     #[test]
+    fn only_a_carriage_return_without_a_line_feed_is_converted() {
+        for (text, converted) in [
+            ("a\rb\r\nc\n\r", "a\nb\r\nc\n\n"),
+            ("\r\r\n\r", "\n\r\n\n"),
+            ("\u{e9}\r\u{1f600}", "\u{e9}\n\u{1f600}"),
+            ("", ""),
+        ] {
+            assert_eq!(super::lone_cr_to_lf(text.to_string()), converted);
+        }
+    }
+
+    #[test]
     fn byte_arithmetic_agrees_with_a_line_scan_including_multibyte_lines() {
         let mut source = String::new();
         for row in 0..400 {
@@ -512,6 +581,18 @@ mod clean_attr_arg_tests {
     #[test]
     fn strips_the_scope_prefix() {
         assert_eq!(clean_attr_arg("ObjectType::Codeunit"), "Codeunit");
+        for (argument, name) in [
+            ("Codeunit::System.Globalization.Language", "Language"),
+            (
+                r#"Codeunit::System.IO."Config. Management""#,
+                "Config. Management",
+            ),
+            (r#"Codeunit::"Config. Management""#, "Config. Management"),
+            (r#"Database::A."B ""C.D"" E""#, r#"B "C.D" E"#),
+            ("'A.B'", "A.B"),
+        ] {
+            assert_eq!(clean_attr_arg(argument), name, "{argument}");
+        }
         assert_eq!(clean_attr_arg(" Codeunit::\"Sales-Post\" "), "Sales-Post");
     }
 

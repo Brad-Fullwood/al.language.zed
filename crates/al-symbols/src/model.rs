@@ -5,6 +5,7 @@
 //! `SymbolReferenceJson` struct maps the raw JSON shape, then converts to
 //! a flat `Vec<SymbolEntry>`.
 
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -983,7 +984,7 @@ impl SymbolReferenceJson {
         for (kind, objects) in &collections {
             if matches!(kind, ObjectKind::Enum | ObjectKind::EnumExtension) {
                 for obj in objects {
-                    existing_enum_names.insert(obj.name.to_lowercase());
+                    existing_enum_names.insert(obj.name.identifier_key());
                 }
             }
             for obj in objects {
@@ -1045,7 +1046,7 @@ fn synthesize_option_enums(
 
     let mut entries = Vec::new();
     for ((_obj_kind, _obj_name, field_name), members) in sorted {
-        if existing_enum_names.contains(&field_name.to_lowercase()) {
+        if existing_enum_names.contains(&field_name.identifier_key()) {
             continue;
         }
         // Positional ordinals: empty Option members consume an ordinal slot

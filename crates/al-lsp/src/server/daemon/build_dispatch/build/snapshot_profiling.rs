@@ -4,7 +4,9 @@
 //! `bc_debug::snapshot_debugger` client, so there is one token path
 //! (`BcDebugConfig`). `analyze` reads a `.alcpuprofile` file.
 
+use al_bc::profiling::ProfilingError;
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+use al_types::profile_timing::ProfileState;
 
 use crate::server::daemon::snapshot_dispatch::{
     answer, profile_start, profile_status, profile_stop,
@@ -86,6 +88,10 @@ pub(in crate::server::daemon) async fn dispatch_profiling(
                         id,
                         result: Some(serde_json::json!({
                             "cmd": "analyze",
+                            "state": result.reading.state,
+                            "timingSource": result.reading.timing,
+                            "message": result.reading.message(),
+                            "empty": result.reading.state == ProfileState::Empty,
                             "durationMs": result.duration_ms,
                             "hotspots": hotspots,
                             "profilePath": result.profile_path.as_ref().map(|p| p.display().to_string()),
@@ -99,6 +105,26 @@ pub(in crate::server::daemon) async fn dispatch_profiling(
                         &format!("serialize profiling hotspots failed: {error}"),
                     ),
                 },
+                // The file was read, so its state is the answer.
+                Err(ProfilingError::ParseError(reason)) => {
+                    let message = format!("This is not a readable CPU profile: {reason}");
+                    Response {
+                        id,
+                        result: Some(serde_json::json!({
+                            "cmd": "analyze",
+                            "state": "invalid",
+                            "timingSource": null,
+                            "message": message,
+                            "success": false,
+                            "empty": false,
+                            "durationMs": 0.0,
+                            "hotspots": [],
+                            "profilePath": profile_path.display().to_string(),
+                        })),
+                        error: None,
+                        ..Default::default()
+                    }
+                }
                 Err(e) => Response {
                     id,
                     result: None,

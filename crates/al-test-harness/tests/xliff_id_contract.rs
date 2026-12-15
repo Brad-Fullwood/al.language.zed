@@ -135,7 +135,10 @@ fn emitted_ids(files: &[(&str, &str)]) -> BTreeSet<String> {
         .iter()
         .flat_map(|(path, source)| al_emit::extract_objects(source, path))
         .collect();
-    let xml = al_emit::assemble::xliff_xml(&objects, 15)
+    let xml = al_emit::translation::text_data_xliffs(&objects, &Default::default(), 15)
+        .into_iter()
+        .find(|(culture, _)| *culture == "en-US")
+        .map(|(_, xliff)| xliff)
         .map(|bytes| String::from_utf8(bytes).expect("XLIFF is UTF-8"))
         .unwrap_or_default();
     trans_unit_ids(&xml).into_iter().collect()

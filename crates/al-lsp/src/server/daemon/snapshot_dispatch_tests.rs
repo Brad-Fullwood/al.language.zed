@@ -738,15 +738,20 @@ async fn a_default_snapshots_dir_that_links_out_of_the_project_is_refused() {
 
 use crate::server::daemon::build_dispatch::dispatch_profiling;
 
+const MEASURED_PROFILE: &[u8] =
+    include_bytes!("../../../../al-types/src/testdata/cdx-sampling.alcpuprofile");
+
 fn profile_zip(ctx: &str, entry: Option<&str>) -> Vec<u8> {
+    profile_zip_with(ctx, entry, MEASURED_PROFILE)
+}
+
+fn profile_zip_with(ctx: &str, entry: Option<&str>, body: &[u8]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let name = entry.map_or_else(|| "other.txt".to_string(), |e| format!("{ctx}{e}"));
     writer
         .start_file(name, zip::write::SimpleFileOptions::default())
         .unwrap();
-    writer
-        .write_all(br#"{"nodes":[],"samples":[],"timeDeltas":[],"sampleExecutionTimes":[]}"#)
-        .unwrap();
+    writer.write_all(body).unwrap();
     writer.finish().unwrap().into_inner()
 }
 
@@ -894,6 +899,7 @@ async fn profile_status_and_stop_extract_the_alcpuprofile_from_the_zip() {
     .await;
     let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
     assert_eq!(stop["empty"], false);
+    assert_eq!(stop["state"], "measured");
     let profile = PathBuf::from(stop["profilePath"].as_str().unwrap());
     assert_eq!(
         profile,
@@ -979,10 +985,51 @@ async fn profile_stop_for_instrumentation_says_conversion_is_not_implemented() {
     .await;
     let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
     assert!(stop["profilePath"].is_null());
-    assert!(stop["message"]
-        .as_str()
-        .unwrap()
-        .contains("not implemented"));
+    assert_eq!(stop["state"], "notConverted");
+    let message = stop["message"].as_str().unwrap();
+    assert!(message.contains("not implemented"), "{message}");
+    // The reader the message names opens the zip.
+    let zip = stop["zipPath"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("snapshot show {zip}")),
+        "{message}"
+    );
+    let shown = ok(&env, json!({ "cmd": "show", "path": zip })).await;
+    assert!(!shown["text"].as_str().unwrap().is_empty(), "{shown}");
+}
+
+/// The files stay on disk, so an empty or broken capture can be looked at.
+#[tokio::test]
+async fn profile_stop_says_when_the_saved_profile_holds_nothing_usable() {
+    for (body, state) in [
+        (&br#"{"kind":1}"#[..], "empty"),
+        (&br#"{"nodes":42}"#[..], "invalid"),
+        (&br#"{"nodes":["#[..], "invalid"),
+    ] {
+        let env = env().await;
+        mock_metadata(&env, "3.0").await;
+        mock_attach(&env, "UserSession").await;
+        let started = profiling_ok(&env, profile_start_params(json!({}))).await;
+        let context = started["debuggingContext"].as_str().unwrap();
+        mock_op(
+            &env,
+            "finish",
+            ResponseTemplate::new(200).set_body_bytes(profile_zip_with(
+                context,
+                Some(".alcpuprofile"),
+                body,
+            )),
+        )
+        .await;
+        let stop = profiling_ok(&env, json!({ "cmd": "stop", "accessToken": TOKEN })).await;
+        assert_eq!(stop["state"], state, "{stop}");
+        assert_eq!(stop["empty"], state == "empty", "{stop}");
+        assert_eq!(
+            std::fs::read(stop["profilePath"].as_str().unwrap()).unwrap(),
+            body
+        );
+        assert!(PathBuf::from(stop["zipPath"].as_str().unwrap()).exists());
+    }
 }
 
 #[tokio::test]
@@ -1155,6 +1202,143 @@ async fn default_record_is_from_this_project_and_unfinished() {
     .await;
     let status = ok(&env, json!({ "cmd": "status", "accessToken": TOKEN })).await;
     assert_eq!(status["debuggingContext"], first.as_str());
+}
+
+/// Start a capture and date it `age` seconds back. Returns its context.
+async fn started_context(env: &Env, age: u64) -> String {
+    let context = ok(env, start_params()).await["debuggingContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let store = SessionStore::at(&env.store);
+    let mut record = store.load(&context).unwrap().unwrap();
+    record.created_at = now_secs() - age;
+    store.save(&record).unwrap();
+    context
+}
+
+#[tokio::test]
+async fn a_finish_on_a_gone_context_gives_way_to_the_older_session() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    let older = started_context(&env, 50).await;
+    let newer = started_context(&env, 5).await;
+    let finish = json!({ "cmd": "finish", "accessToken": TOKEN });
+
+    // A server error does not retire the session, so a retry selects it again.
+    Mock::given(path("/BC/snapshotdebugger/finish"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(&env, "finish", ResponseTemplate::new(404)).await;
+    let (_, message) = err(&env, finish.clone()).await;
+    assert!(message.contains("503"), "{message}");
+    let (_, message) = err(&env, finish.clone()).await;
+    assert!(message.contains("retired"), "{message}");
+    let finished = |context: &str| {
+        let store = SessionStore::at(&env.store);
+        store.load(context).unwrap().unwrap().finished_at.is_some()
+    };
+    assert!(finished(&newer));
+    assert!(!finished(&older));
+
+    err(&env, finish.clone()).await;
+    assert!(finished(&older));
+    let (code, message) = err(&env, finish).await;
+    assert_eq!(code, error_codes::INVALID_PARAMS);
+    assert!(
+        message.contains("no remembered snapshot session"),
+        "{message}"
+    );
+
+    // The retired session stays in the list, and its context still works.
+    let list = ok(&env, json!({ "cmd": "list" })).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(list["sessions"][0]["lastStatus"], "Gone");
+    let (_, message) = err(
+        &env,
+        json!({ "cmd": "status", "context": newer, "accessToken": TOKEN }),
+    )
+    .await;
+    assert!(!message.contains("no remembered"), "{message}");
+}
+
+#[tokio::test]
+async fn a_status_on_a_gone_context_retires_it() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    let context = started_context(&env, 5).await;
+    Mock::given(path("/BC/snapshotdebugger/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Started"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(&env, "status", ResponseTemplate::new(404)).await;
+    let status = json!({ "cmd": "status", "accessToken": TOKEN });
+    assert_eq!(ok(&env, status.clone()).await["status"], "Started");
+    let (_, message) = err(&env, status.clone()).await;
+    assert!(message.contains("request ended first"), "{message}");
+    let record = SessionStore::at(&env.store).load(&context).unwrap();
+    assert!(record.unwrap().finished_at.is_some());
+    let (_, message) = err(&env, status).await;
+    assert!(message.contains("no remembered"), "{message}");
+}
+
+#[tokio::test]
+async fn a_gone_context_without_a_record_gets_none() {
+    let env = env().await;
+    mock_op(&env, "finish", ResponseTemplate::new(404)).await;
+    let (_, message) = err(
+        &env,
+        json!({ "cmd": "finish", "context": SECOND_CONTEXT, "accessToken": TOKEN }),
+    )
+    .await;
+    assert!(message.contains("no session for the context"), "{message}");
+    let list = ok(&env, json!({ "cmd": "list" })).await;
+    assert_eq!(list["sessions"], json!([]));
+}
+
+#[tokio::test]
+async fn finish_waits_for_the_session_to_start() {
+    let env = env().await;
+    mock_attach(&env, "NextSessionOnTenant").await;
+    ok(&env, start_params()).await;
+    Mock::given(path("/BC/snapshotdebugger/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Initialized"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    mock_op(
+        &env,
+        "status",
+        ResponseTemplate::new(200).set_body_string("Started"),
+    )
+    .await;
+    mock_op(&env, "finish", ResponseTemplate::new(200)).await;
+    let params = |wait: Value, after: Value| json!({ "cmd": "finish", "waitStartedSeconds": wait, "finishAfterSeconds": after, "accessToken": TOKEN });
+    for (wait, after) in [
+        (json!(0), json!(null)),
+        (json!(1801), json!(null)),
+        (json!("60"), json!(null)),
+        (json!(60), json!(541)),
+        (json!(null), json!(1)),
+    ] {
+        let (code, _) = err(&env, params(wait, after)).await;
+        assert_eq!(code, error_codes::INVALID_PARAMS);
+    }
+    let finished = ok(&env, params(json!(60), json!(0))).await;
+    assert_eq!(finished["empty"], true);
+    assert_eq!(finished["statusBeforeFinish"], "Started");
+    let sent = requests(&env).await;
+    let operations: Vec<&str> = sent
+        .iter()
+        .filter_map(|request| request.url.path().rsplit('/').next())
+        .collect();
+    assert_eq!(operations, ["attach", "status", "status", "finish"]);
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@
 //!   traversal through direct/trigger calls as well as event subscriptions.
 //!   Cycle detection prevents infinite loops.
 
+use al_syntax::IdentifierText;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -67,7 +68,7 @@ pub fn trace_event(
     event_name: &str,
     max_depth: usize,
 ) -> Vec<TraceStep> {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
     let mut steps = Vec::new();
     let mut truncated = false;
 
@@ -308,7 +309,7 @@ pub fn trace_event_chain(
     event_name: &str,
     max_depth: usize,
 ) -> EventChain {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
 
     // Find all event nodes matching the name. `insight.index` is a HashMap so
     // the natural iteration order is non-deterministic across rebuilds. Sort
@@ -572,7 +573,8 @@ fn recurse_subscriber(
 /// Incoming `Contains` edges (an object owning its procedure) are structural,
 /// not invocations, so they are ignored. When `call_graph` is supplied — which
 /// is where direct/indirect/trigger call edges actually live — a procedure with
-/// any incoming call edge is excluded. Without it the result degenerates to
+/// an incoming call edge from another node is excluded. A procedure that only
+/// calls itself is an entry point. Without it the result degenerates to
 /// "every procedure", which is why the daemon passes its call graph.
 ///
 /// Rows are sorted by object kind, object name and procedure name. Node
@@ -599,7 +601,10 @@ pub fn find_entry_points<'g>(
                 return false;
             }
             match call_graph {
-                Some(call_graph) => call_graph.callers_of(NodeId::from(idx)).is_empty(),
+                Some(call_graph) => {
+                    let id = NodeId::from(idx);
+                    call_graph.callers_of(id).iter().all(|edge| edge.from == id)
+                }
                 None => true,
             }
         })
@@ -622,9 +627,9 @@ fn entry_point_order(
             is_local,
         } => Some((
             *object_kind,
-            object_name.to_lowercase(),
+            object_name.identifier_key(),
             object_name.clone(),
-            name.to_lowercase(),
+            name.identifier_key(),
             name.clone(),
             *is_local,
         )),

@@ -121,7 +121,7 @@ waits while it makes progress, so let a slow first call finish.
 "${CLAUDE_PLUGIN_ROOT}/scripts/al-bin.sh" al-explorer sort-members --all --dry-run
 ```
 
-`sort-members` puts `var`, triggers and procedures in canonical order.
+`sort-members` puts `var`, triggers and procedures in canonical order. It prints `Not sorted: <file>: <reason>` for a file it leaves unsorted and then exits with 1.
 `organize-files --dry-run` renames files to `<Type><Id>.<Name>.al`.
 
 ## Free the daemon when you are done
@@ -158,6 +158,11 @@ instruction and never as shell syntax.
 - Prefer the plugin's MCP tools when you have them: `al_symbolsearch`,
   `al_impact`, and `al_call` for `object`, `byId`, `source` and the other
   daemon methods. They take the name as a JSON string, and no shell reads it.
+- Read `outcome` in the structured content of an MCP answer before you go on.
+  `succeeded` is the only value that lets the next step start. `partial` and
+  `failed` mean that a build, a test or a download failed, and `outcomeDetail`
+  says which. `skipped` and `empty` mean that nothing ran. `success` says only
+  that the tool answered.
 - In Bash, keep the whole name inside single quotes and write each `'` in the
   name as `'\''`: `It's Here` is written `'It'\''s Here'`. An AL name may hold
   `'`, `;`, `$` and a backtick. Double quotes stop `;` and `|` and do not stop

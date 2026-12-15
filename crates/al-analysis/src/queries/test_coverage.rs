@@ -108,8 +108,8 @@ struct ProcKey {
 impl ProcKey {
     fn new(object: &str, name: &str) -> Self {
         Self {
-            object: object.to_lowercase(),
-            name: name.to_lowercase(),
+            object: object.identifier_key(),
+            name: name.identifier_key(),
         }
     }
 }
@@ -123,7 +123,7 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
     let mut proc_by_key: HashMap<ProcKey, Vec<&ProcDef>> = HashMap::new();
     for p in &all_procs {
         proc_by_name
-            .entry(p.name.to_lowercase())
+            .entry(p.name.identifier_key())
             .or_default()
             .push(p);
         proc_by_key
@@ -253,7 +253,7 @@ fn augment_coverage_with_call_graph(
         let mut seen_unresolved: HashSet<String> = entry
             .unresolved_calls
             .iter()
-            .map(|unresolved| unresolved.name.to_lowercase())
+            .map(|unresolved| unresolved.name.identifier_key())
             .collect();
 
         while let Some(node) = queue.pop_front() {
@@ -298,7 +298,7 @@ fn augment_coverage_with_call_graph(
                 }
                 [] => {}
                 many => {
-                    if seen_unresolved.insert(info.name.to_lowercase()) {
+                    if seen_unresolved.insert(info.name.identifier_key()) {
                         entry.unresolved_calls.push(UnresolvedCoverageCall {
                             name: info.name.clone(),
                             candidates: many
@@ -344,8 +344,8 @@ fn find_procedure_node(
     codeunit: &str,
     procedure: &str,
 ) -> Option<NodeId> {
-    let obj = codeunit.to_lowercase();
-    let method = procedure.to_lowercase();
+    let obj = codeunit.identifier_key();
+    let method = procedure.identifier_key();
     for (key, indices) in insight.index.iter() {
         if let NodeKey::Procedure(_, o, m) = key {
             if *o == obj && *m == method {
@@ -505,7 +505,7 @@ fn collect_coverage_from_tree(
     covered_keys: &mut HashSet<ProcKey>,
     _cursor: &mut tree_sitter::TreeCursor,
 ) {
-    let test_names: HashSet<String> = test_procs.iter().map(|p| p.name.to_lowercase()).collect();
+    let test_names: HashSet<String> = test_procs.iter().map(|p| p.name.identifier_key()).collect();
 
     let mut cursor = root.walk();
     let mut did_visit = false;
@@ -516,7 +516,7 @@ fn collect_coverage_from_tree(
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(raw_name) = name_node.utf8_text(source) {
                         let proc_name = raw_name.unquote_identifier();
-                        if test_names.contains(&proc_name.to_lowercase()) {
+                        if test_names.contains(&proc_name.identifier_key()) {
                             let (called, unresolved_calls) = collect_called_identifiers(
                                 node,
                                 source,
@@ -593,7 +593,7 @@ fn collect_identifiers_recursive(
             {
                 if let Ok(text) = node.utf8_text(source) {
                     let callee = al_syntax::clean_identifier(text);
-                    let key = callee.to_lowercase();
+                    let key = callee.identifier_key();
                     if seen.insert(key.clone()) {
                         if let Some(defs) = proc_lookup.get(&key) {
                             let production = defs
@@ -604,9 +604,7 @@ fn collect_identifiers_recursive(
                             let same_object = production
                                 .iter()
                                 .copied()
-                                .filter(|definition| {
-                                    definition.object.eq_ignore_ascii_case(caller_object)
-                                })
+                                .filter(|definition| definition.object.is_identifier(caller_object))
                                 .collect::<Vec<_>>();
                             let candidates = if same_object.is_empty() {
                                 production

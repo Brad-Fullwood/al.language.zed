@@ -313,7 +313,12 @@ fn inlay_hints_text(hints: &[serde_json::Value]) -> String {
     out
 }
 
+/// Without `file` the fix covers the project. The argument parser asks for
+/// `--all` or `--dry-run` there.
 pub fn cmd_fix(file: Option<&str>, dry_run: bool, rule: Option<&str>, json: bool) -> ExitCode {
+    if let Some(Err(error)) = file.map(|file| super::language::refuse_directory("fix", file)) {
+        return report_error(&error, json);
+    }
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
@@ -958,7 +963,7 @@ fn free_ids_text(result: &serde_json::Value) -> String {
                     "  {}-{} ({} IDs per kind)",
                     range["from"].as_i64().unwrap_or(0),
                     range["to"].as_i64().unwrap_or(0),
-                    range["free"].as_i64().unwrap_or(0)
+                    range["capacity"].as_i64().unwrap_or(0)
                 );
             }
             let kinds = result["kinds"].as_array().cloned().unwrap_or_default();
@@ -982,6 +987,22 @@ fn free_ids_text(result: &serde_json::Value) -> String {
                             .map(|id| id.to_string())
                             .unwrap_or_else(|| "-".to_string()),
                     );
+                    let ranges = row["ranges"].as_array().cloned().unwrap_or_default();
+                    if ranges.len() > 1 {
+                        for range in &ranges {
+                            let _ = writeln!(
+                                out,
+                                "{:<24} {:>6} {:>6}",
+                                format!(
+                                    "  {}-{}",
+                                    range["from"].as_i64().unwrap_or(0),
+                                    range["to"].as_i64().unwrap_or(0)
+                                ),
+                                range["used"].as_i64().unwrap_or(0),
+                                range["free"].as_i64().unwrap_or(0),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1078,8 +1099,11 @@ mod tests {
             serde_json::json!({
                 "mode": "summary",
                 "usedCount": 2,
-                "ranges": [{"from": 50100, "to": 50199, "used": 0, "free": 100}],
-                "kinds": [{"kind": "table", "used": 2, "free": 98, "nextFree": 50101}],
+                "ranges": [{"from": 50100, "to": 50199, "capacity": 100}],
+                "kinds": [{
+                    "kind": "table", "used": 2, "free": 98, "nextFree": 50101,
+                    "ranges": [{"from": 50100, "to": 50199, "capacity": 100, "used": 2, "free": 98}],
+                }],
             }),
             serde_json::json!({
                 "mode": "object",
@@ -1385,5 +1409,31 @@ mod terminal_text_tests {
             "kinds": [{"kind": CRAFTED_NAME, "used": 1, "free": 2, "nextFree": 3}],
         });
         assert_escaped(&free_ids_text(&summary));
+    }
+
+    #[test]
+    fn the_free_ids_summary_prints_each_kinds_use_of_each_range() {
+        let text = free_ids_text(&serde_json::json!({
+            "mode": "summary",
+            "ranges": [
+                {"from": 50100, "to": 50199, "capacity": 100},
+                {"from": 60000, "to": 60009, "capacity": 10},
+            ],
+            "kinds": [{"kind": "table", "used": 12, "free": 98, "nextFree": 50102, "ranges": [
+                {"from": 50100, "to": 50199, "capacity": 100, "used": 2, "free": 98},
+                {"from": 60000, "to": 60009, "capacity": 10, "used": 10, "free": 0},
+            ]}],
+        }));
+        assert_eq!(
+            text,
+            "Declared idRanges:\n\
+             \x20 50100-50199 (100 IDs per kind)\n\
+             \x20 60000-60009 (10 IDs per kind)\n\
+             \n\
+             kind                       used   free  next free\n\
+             table                        12     98      50102\n\
+             \x20 50100-50199                 2     98\n\
+             \x20 60000-60009                10      0\n"
+        );
     }
 }

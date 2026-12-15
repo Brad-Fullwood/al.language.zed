@@ -1947,6 +1947,17 @@ fn bare_record_method_in_table_code_reaches_the_tables_event_subscribers() {
     assert_reaches_the_subscriber(&result);
 }
 
+/// `Modify;` without parentheses is the same call.
+#[test]
+fn bare_record_method_without_parentheses_reaches_the_tables_event_subscribers() {
+    let result = classify_with_table_event_subscriber(
+        "OnAfterModifyEvent",
+        "Modify;",
+        "P.Validate(Name, 'x');",
+    );
+    assert_reaches_the_subscriber(&result);
+}
+
 /// The same subscriber reached from a record call in the test itself.
 #[test]
 fn modify_in_the_test_reaches_the_tables_event_subscribers() {
@@ -2798,4 +2809,100 @@ end;
         "{:?}",
         result.reasons
     );
+}
+
+/// The compiler reads `"über"` as a call of `"Über"`, so the test runs locally
+/// and the work of the called procedure counts.
+#[test]
+fn a_call_in_another_letter_case_outside_ascii_reaches_the_procedure() {
+    let route = |body: &str| {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Test.Codeunit.al"),
+            format!(
+                "codeunit 50150 T\n{{\nSubtype = Test;\n[Test]\nprocedure First()\nbegin\n    \
+                 \"über\"();\nend;\n\nlocal procedure \"Über\"()\nbegin\n    {body}\nend;\n}}\n"
+            ),
+        );
+        classify_all(&workspace).unwrap().remove(0).decision
+    };
+    assert_eq!(route("Error('x');"), RoutingDecision::Interp);
+    assert_eq!(route("Commit();"), RoutingDecision::LiveBc);
+}
+
+/// A name without an argument list is a call when the object declares a
+/// procedure of that name, also one named like a builtin. A variable of the
+/// name hides the procedure.
+#[test]
+fn a_call_without_parentheses_routes_as_the_call_with_them() {
+    let classify = |test: &str, helper: &str| {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Implicit.Codeunit.al"),
+            format!(
+                r#"codeunit 50151 "Implicit Calls"
+{{
+Subtype = Test;
+[Test]
+procedure First()
+{test}
+end;
+
+{helper}
+}}"#
+            ),
+        );
+        classify_all(&workspace).unwrap().remove(0)
+    };
+    let helper = |body: &str| format!("local procedure Helper(): Integer\nbegin\n{body}\nend;");
+    for (test, body, expected) in [
+        ("begin Helper; end;", "Commit();", RoutingDecision::LiveBc),
+        ("begin Helper(); end;", "Commit();", RoutingDecision::LiveBc),
+        (
+            "var N: Integer; begin N := Helper; end;",
+            "Commit();",
+            RoutingDecision::LiveBc,
+        ),
+        (
+            "begin if Helper <> 42 then Error('x'); end;",
+            "exit(42);",
+            RoutingDecision::Interp,
+        ),
+        (
+            "var N: Integer; Helper: Integer; begin N := Helper; end;",
+            "Commit();",
+            RoutingDecision::Interp,
+        ),
+    ] {
+        let result = classify(test.trim_end_matches(" end;"), &helper(body));
+        assert_eq!(result.decision, expected, "{test} {:?}", result.reasons);
+    }
+    for test in ["Commit;", "Commit();", "Message('x', 1);"] {
+        let name = if test.starts_with("Commit") {
+            "Commit()"
+        } else {
+            "Message(A: Text; B: Integer)"
+        };
+        let result = classify(
+            &format!("begin {test}"),
+            &format!("local procedure {name}\nbegin\nend;"),
+        );
+        assert_eq!(
+            result.decision,
+            RoutingDecision::Interp,
+            "{test} {:?}",
+            result.reasons
+        );
+    }
+    for (test, expected) in [
+        ("N := StrLen(Helper[1]);", RoutingDecision::LiveBc),
+        ("this.Helper;", RoutingDecision::Interp),
+        ("this.Missing;", RoutingDecision::LiveBc),
+    ] {
+        let result = classify(
+            &format!("var N: Integer; begin {test}"),
+            &helper("exit(1);"),
+        );
+        assert_eq!(result.decision, expected, "{test} {:?}", result.reasons);
+    }
 }

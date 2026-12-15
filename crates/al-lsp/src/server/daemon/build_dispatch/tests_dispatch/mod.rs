@@ -1,12 +1,16 @@
 //! Test-runner and coverage dispatchers.
 
 use super::super::containment::{
-    resolve_output_param_within_project, resolve_param_within_project,
+    resolve_output_param_within_project, resolve_param_within_project, stage_outputs,
 };
 use super::super::PathRejection;
-use super::super::{optional_bool_param, optional_bounded_usize_param, rpc_error};
+use super::super::{
+    optional_bool_param, optional_bounded_usize_param, optional_non_empty_string, rpc_error,
+};
 use super::ERR_NO_PROJECT;
+use al_bc::output_set::{check_targets, OutputTarget};
 use al_protocol::jsonrpc::{error_codes, Response};
+use al_test::output::{cobertura, junit};
 use al_workspace::Workspace;
 use std::path::PathBuf;
 
@@ -18,26 +22,6 @@ fn optional_timeout_ms(params: &serde_json::Value) -> Result<Option<u64>, String
     }
     optional_bounded_usize_param(params, "timeoutMs", 0, MAX_TIMEOUT_MS as usize)
         .map(|value| Some(value as u64))
-}
-
-fn optional_non_empty_string<'a>(
-    params: &'a serde_json::Value,
-    key: &str,
-) -> Result<Option<&'a str>, String> {
-    match params.get(key) {
-        None => Ok(None),
-        Some(value) => {
-            let value = value
-                .as_str()
-                .ok_or_else(|| format!("'{key}' must be a string when supplied"))?
-                .trim();
-            if value.is_empty() {
-                Err(format!("'{key}' must not be empty"))
-            } else {
-                Ok(Some(value))
-            }
-        }
-    }
 }
 
 fn optional_array<'a>(
@@ -145,16 +129,19 @@ fn live_reason(
         .map(|reason| reason.message.clone())
 }
 
-fn test_routing_details(
+/// Where each selected codeunit runs. A codeunit runs locally only when every
+/// discovered `[Test]` method of it fits one of the native capability tiers.
+/// Mixed pure and record codeunits use the record-enabled interpreter. Any
+/// `LiveBc` method keeps the whole codeunit on the server, so its lifecycle
+/// and shared state are not split across backends.
+fn codeunit_routes(
     classifications: &[al_test::router::ClassifyResult],
-    requested: &[al_test::session::TestId],
-) -> Vec<serde_json::Value> {
+) -> std::collections::HashMap<i32, al_test::router::RoutingDecision> {
     use al_test::router::RoutingDecision;
-    use std::collections::HashMap;
 
-    let mut codeunit_route: HashMap<i32, RoutingDecision> = HashMap::new();
+    let mut routes = std::collections::HashMap::new();
     for classification in classifications {
-        codeunit_route
+        routes
             .entry(classification.codeunit_id)
             .and_modify(|decision| {
                 *decision = match (*decision, classification.decision) {
@@ -169,84 +156,104 @@ fn test_routing_details(
             })
             .or_insert(classification.decision);
     }
+    routes
+}
 
+/// The route of one selected codeunit. A test codeunit without methods has
+/// nothing that needs a server.
+fn route_of(
+    routes: &std::collections::HashMap<i32, al_test::router::RoutingDecision>,
+    codeunit: &al_test::SelectedCodeunit,
+) -> al_test::router::RoutingDecision {
+    use al_test::router::RoutingDecision;
+
+    routes
+        .get(&codeunit.codeunit_id)
+        .copied()
+        .unwrap_or(match &codeunit.discovered {
+            Some(_) => RoutingDecision::Interp,
+            None => RoutingDecision::LiveBc,
+        })
+}
+
+fn test_routing_details(
+    classifications: &[al_test::router::ClassifyResult],
+    selection: &al_test::TestSelection,
+) -> Vec<serde_json::Value> {
+    use al_test::router::RoutingDecision;
+
+    fn note(message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "message": message,
+            "file": serde_json::Value::Null,
+            "line": serde_json::Value::Null,
+        })
+    }
+
+    let routes = codeunit_routes(classifications);
     let mut details = Vec::new();
-    for test in requested {
-        let matching = classifications.iter().filter(|classification| {
-            classification.codeunit_id == test.codeunit_id
-                && test
-                    .method_name
-                    .as_ref()
-                    .is_none_or(|method| classification.method_name.eq_ignore_ascii_case(method))
-        });
-        let mut matched = false;
-        for classification in matching {
-            matched = true;
-            let actual = codeunit_route
-                .get(&classification.codeunit_id)
-                .copied()
-                .unwrap_or(RoutingDecision::LiveBc);
-            let mut reasons = classification
-                .reasons
-                .iter()
-                .map(|reason| {
-                    serde_json::json!({
-                        "message": reason.message,
-                        "file": reason.file,
-                        "line": reason.line,
-                    })
+    for codeunit in selection.codeunits() {
+        let actual = route_of(&routes, codeunit);
+        for target in codeunit.targets() {
+            let classification = target.method_name.as_deref().and_then(|method| {
+                classifications.iter().find(|classification| {
+                    classification.codeunit_id == target.codeunit_id
+                        && classification.method_name == method
                 })
-                .collect::<Vec<_>>();
-            if reasons.is_empty() {
-                reasons.push(serde_json::json!({
-                    "message": "no unsupported runtime behavior was detected",
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }));
-            }
-            if actual != classification.decision {
-                let message = match actual {
-                    RoutingDecision::InterpRecord => {
-                        "this codeunit also contains a record-backed test, so its shared lifecycle runs on the local record runtime"
+            });
+            let mut reasons = Vec::new();
+            match classification {
+                Some(classification) => {
+                    reasons.extend(classification.reasons.iter().map(|reason| {
+                        serde_json::json!({
+                            "message": reason.message,
+                            "file": reason.file,
+                            "line": reason.line,
+                        })
+                    }));
+                    if reasons.is_empty() {
+                        reasons.push(note("no unsupported runtime behavior was detected"));
                     }
-                    RoutingDecision::LiveBc => {
-                        "this codeunit also contains a test that requires live BC; codeunit lifecycle and shared state keep every method on one backend"
+                    if actual != classification.decision {
+                        reasons.push(note(match actual {
+                            RoutingDecision::InterpRecord => {
+                                "this codeunit also contains a record-backed test, so its shared lifecycle runs on the local record runtime"
+                            }
+                            RoutingDecision::LiveBc => {
+                                "this codeunit also contains a test that requires live BC; codeunit lifecycle and shared state keep every method on one backend"
+                            }
+                            RoutingDecision::Interp => {
+                                "the complete codeunit is supported by the local interpreter"
+                            }
+                        }));
                     }
-                    RoutingDecision::Interp => {
-                        "the complete codeunit is supported by the local interpreter"
-                    }
-                };
-                reasons.push(serde_json::json!({
-                    "message": message,
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }));
+                }
+                None if target
+                    .method_name
+                    .as_deref()
+                    .is_some_and(|method| codeunit.lacks_method(method)) =>
+                {
+                    reasons.push(note(
+                        "the codeunit declares no test method with this name, so the test fails without running",
+                    ))
+                }
+                None => reasons.push(note(&match &codeunit.packaged {
+                    Some(packaged) => format!(
+                        "the test codeunit is in package '{}', which has no source to run locally",
+                        packaged.package
+                    ),
+                    None => "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe".to_string(),
+                })),
             }
             details.push(serde_json::json!({
-                "codeunitId": classification.codeunit_id,
-                "codeunitName": classification.codeunit_name,
-                "methodName": classification.method_name,
-                "classifiedDecision": classification.decision.as_str(),
+                "codeunitId": target.codeunit_id,
+                "codeunitName": target.codeunit_name,
+                "methodName": target.method_name,
+                "classifiedDecision": classification.map(|found| found.decision.as_str()),
                 "decision": actual.as_str(),
                 "runsLocally": actual.runs_locally(),
                 "execution": actual.execution_note(),
                 "reasons": reasons,
-            }));
-        }
-        if !matched {
-            details.push(serde_json::json!({
-                "codeunitId": test.codeunit_id,
-                "codeunitName": test.codeunit_name,
-                "methodName": test.method_name,
-                "classifiedDecision": serde_json::Value::Null,
-                "decision": RoutingDecision::LiveBc.as_str(),
-                "runsLocally": false,
-                "execution": RoutingDecision::LiveBc.execution_note(),
-                "reasons": [{
-                    "message": "the requested test was not present in the workspace test index, so the router cannot prove local execution is safe",
-                    "file": serde_json::Value::Null,
-                    "line": serde_json::Value::Null,
-                }],
             }));
         }
     }
@@ -315,17 +322,18 @@ pub(in crate::server::daemon) fn dispatch_tests_coverage(
         ..Default::default()
     }
 }
-/// Execute tests via BC REST API + Return results as diagnostics.
+/// Run one codeunit, or one method of it, and return the results with
+/// diagnostics.
 ///
 /// Params:
 /// - `codeunit` (i64): codeunit ID to run. Required.
 /// - `codeunitName` (str): display name for the result. Defaults to the ID as a string.
 /// - `method` (str, optional): run only this test method.
+/// - `timeoutMs` (u64, optional): the limit of each test, as in `tests.run_batch`.
 ///
-/// The normal router selects a local interpreter tier when possible. Only a
-/// LiveBc decision reads launch config from the project root
-/// (`.vscode/launch.json` or `.zed/debug.json`); the first config is used unless
-/// `config` names one explicitly.
+/// The router selects a local interpreter tier when possible. A test it sends
+/// to live BC is reported as skipped. An ID that names no codeunit, or one
+/// without tests, is an error.
 ///
 /// Response includes:
 /// - `result`: `TestCodeunitResult` JSON
@@ -382,6 +390,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
     });
     if let Some(method) = method {
         batch_params["methodNames"] = serde_json::json!([method]);
+    }
+    if let Some(timeout) = params.get("timeoutMs") {
+        batch_params["timeoutMs"] = timeout.clone();
     }
     if let Some(config_name) = config_name {
         batch_params["config"] = serde_json::Value::String(config_name.to_string());
@@ -475,9 +486,9 @@ pub(crate) async fn dispatch_tests_run_batch(
 ) -> Response {
     use al_test::backends::interp::InterpMode;
     use al_test::backends::live_bc::LiveBcMode;
-    use al_test::output::{cobertura, junit};
     use al_test::router::RoutingDecision;
-    use al_test::session::{RunOptions, TestEvent, TestId, TestSession};
+    use al_test::session::{ActiveUnits, RunOptions, TestEvent, TestId, TestSession};
+    use al_test::TestSelection;
     use tokio::sync::mpsc;
 
     let codeunit_ids = match optional_array(params, "codeunitIds") {
@@ -588,8 +599,8 @@ pub(crate) async fn dispatch_tests_run_batch(
             codeunit_id,
             method_name
                 .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase(),
+                .map(al_test::selection::al_name_key)
+                .unwrap_or_default(),
         );
         if !requested.insert(request_key) {
             return rpc_error(
@@ -618,8 +629,8 @@ pub(crate) async fn dispatch_tests_run_batch(
     let opts = RunOptions {
         timeout_ms,
         parallel,
-        // No RPC parameter yet; the backend default keeps the live-BC fan-out
-        // inside a typical on-prem concurrent-session limit.
+        // No RPC parameter yet, so `parallel` runs the default number of
+        // codeunits at once.
         max_parallel: None,
         // Validate output paths against project_root — a malicious client
         // could otherwise ask the daemon to overwrite arbitrary files
@@ -646,15 +657,27 @@ pub(crate) async fn dispatch_tests_run_batch(
             },
             None => None,
         },
-        filter,
         // Opt-in dynamic (executed-line) coverage. When set, interp-routed
         // tests run with a collector and we surface the per-file executed lines in
         // the RPC result + emit a dynamic-mode Cobertura doc to `coberturaOut`.
         coverage,
     };
+    let outputs: Vec<OutputTarget> = [
+        ("junitOut", &opts.junit_out),
+        ("coberturaOut", &opts.cobertura_out),
+    ]
+    .into_iter()
+    .filter_map(|(param, path)| path.clone().map(|path| OutputTarget { param, path }))
+    .collect();
+    if let Err(message) = check_targets(&outputs) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &message);
+    }
 
     let discovered = match al_analysis::queries::tests::discover_tests(workspace) {
-        Ok(discovered) => discovered,
+        Ok(discovered) => discovered
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect::<Vec<_>>(),
         Err(error) => {
             return rpc_error(
                 id,
@@ -663,110 +686,72 @@ pub(crate) async fn dispatch_tests_run_batch(
             );
         }
     };
-    if let Some(pattern) = opts.filter.as_deref() {
-        let mut filtered = Vec::new();
-        for test in tests {
-            match test.method_name.as_deref() {
-                Some(method) if al_test::session::method_name_matches(method, pattern) => {
-                    filtered.push(test);
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(codeunit) = discovered
-                        .iter()
-                        .find(|codeunit| codeunit.id == test.codeunit_id)
-                    {
-                        filtered.extend(
-                            codeunit
-                                .tests
-                                .iter()
-                                .filter(|method| {
-                                    al_test::session::method_name_matches(&method.name, pattern)
-                                })
-                                .map(|method| al_test::session::TestId {
-                                    codeunit_id: test.codeunit_id,
-                                    codeunit_name: test.codeunit_name.clone(),
-                                    method_name: Some(method.name.clone()),
-                                }),
-                        );
-                    } else {
-                        // Preserve conservative behavior for a caller-supplied
-                        // codeunit absent from workspace discovery; the live
-                        // backend can list and filter its methods.
-                        filtered.push(test);
-                    }
-                }
+    // Routing, the backends, the summaries and every report read this one
+    // selection, so they agree on which tests the request names.
+    let selection =
+        match TestSelection::resolve_in(workspace, &tests, &discovered, filter.as_deref()) {
+            Ok(selection) => selection,
+            Err(al_test::TestRunnerError::FilterMatchedNothing { pattern, .. }) => {
+                return rpc_error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    &format!("test filter '{pattern}' matched no requested test methods"),
+                );
             }
-        }
-        tests = filtered;
-        if tests.is_empty() && !codeunit_ids.is_empty() {
-            return rpc_error(
-                id,
-                error_codes::INVALID_PARAMS,
-                &format!("test filter '{pattern}' matched no requested test methods"),
-            );
-        }
-    }
-    let expected_summary_ids = tests
-        .iter()
-        .map(|test| test.codeunit_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    let classifications = match al_test::router::classify_codeunits(workspace, &discovered) {
-        Ok(classifications) => classifications,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("test routing analysis failed: {error}"),
-            );
-        }
-    };
-    let routing = test_routing_details(&classifications, &tests);
-    // A codeunit is executed locally only when every discovered [Test] method
-    // fits one of the native capability tiers. Mixed pure/record codeunits use
-    // the record-enabled interpreter; any LiveBc method keeps the
-    // whole codeunit on the authoritative server so codeunit-level lifecycle
-    // and shared state cannot be split across backends.
-    let mut local_capability: std::collections::HashMap<i32, (bool, bool)> =
-        std::collections::HashMap::new();
-    for c in &classifications {
-        let (is_local, needs_records) = match c.decision {
-            RoutingDecision::Interp => (true, false),
-            RoutingDecision::InterpRecord => (true, true),
-            RoutingDecision::LiveBc => (false, false),
+            Err(
+                error @ (al_test::TestRunnerError::CodeunitNotFound(_)
+                | al_test::TestRunnerError::NotATestCodeunit { .. }),
+            ) => return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("test selection failed: {error}"),
+                );
+            }
         };
-        local_capability
-            .entry(c.codeunit_id)
-            .and_modify(|state| {
-                state.0 &= is_local;
-                state.1 |= needs_records;
-            })
-            .or_insert((is_local, needs_records));
-    }
-    let (local_tests, live_tests): (Vec<TestId>, Vec<TestId>) = tests.into_iter().partition(|t| {
-        local_capability
-            .get(&t.codeunit_id)
-            .is_some_and(|(is_local, _)| *is_local)
-    });
-    let (record_tests, interp_tests): (Vec<TestId>, Vec<TestId>) =
-        local_tests.into_iter().partition(|t| {
-            local_capability
-                .get(&t.codeunit_id)
-                .is_some_and(|(_, needs_records)| *needs_records)
-        });
+    let selected_ids = selection
+        .codeunits()
+        .iter()
+        .map(|codeunit| codeunit.codeunit_id)
+        .collect::<Vec<_>>();
+    let expected_summary_ids = selected_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let selected_declarations = selection.discovered();
+    let classifications =
+        match al_test::router::classify_codeunits(workspace, &selected_declarations) {
+            Ok(classifications) => classifications,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("test routing analysis failed: {error}"),
+                );
+            }
+        };
+    let routing = test_routing_details(&classifications, &selection);
+    let routes = codeunit_routes(&classifications);
+    let (live_tests, local_tests) =
+        selection.partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::LiveBc);
+    let (record_tests, interp_tests) = local_tests
+        .partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::InterpRecord);
 
     let (tx, mut rx) = mpsc::channel::<TestEvent>(256);
+    let units = ActiveUnits::new(&opts);
     let mut run_handles = Vec::new();
     // When dynamic coverage is requested, hold a handle to the interp
     // backend (behind Arc — `run` takes &self) so we can read its aggregated
     // DynamicCoverageReport once the run completes.
     let mut interp_modes_for_report: Vec<std::sync::Arc<InterpMode>> = Vec::new();
     if !interp_tests.is_empty() {
-        let mode = std::sync::Arc::new(if opts.coverage {
+        let mode = if opts.coverage {
             InterpMode::with_coverage(std::sync::Arc::clone(workspace))
         } else {
             InterpMode::new(std::sync::Arc::clone(workspace))
-        });
+        };
+        let mode = std::sync::Arc::new(mode.sharing(&units));
         interp_modes_for_report.push(std::sync::Arc::clone(&mode));
         let tx_interp = tx.clone();
         let opts_for_run = opts.clone();
@@ -778,11 +763,12 @@ pub(crate) async fn dispatch_tests_run_batch(
         }));
     }
     if !record_tests.is_empty() {
-        let mode = std::sync::Arc::new(if opts.coverage {
+        let mode = if opts.coverage {
             InterpMode::with_records_and_coverage(std::sync::Arc::clone(workspace))
         } else {
             InterpMode::with_records(std::sync::Arc::clone(workspace))
-        });
+        };
+        let mode = std::sync::Arc::new(mode.sharing(&units));
         interp_modes_for_report.push(std::sync::Arc::clone(&mode));
         let tx_interp = tx.clone();
         let opts_for_run = opts.clone();
@@ -794,6 +780,7 @@ pub(crate) async fn dispatch_tests_run_batch(
         }));
     }
     let live_codeunit_ids = live_tests
+        .codeunits()
         .iter()
         .map(|test| test.codeunit_id)
         .collect::<std::collections::BTreeSet<_>>();
@@ -896,6 +883,9 @@ pub(crate) async fn dispatch_tests_run_batch(
         );
     }
 
+    // The local and live backends finish in any order.
+    summaries.sort_by_key(|summary| selected_ids.iter().position(|id| *id == summary.id));
+
     // Once every backend has finished, read the interpreter's aggregated
     // dynamic (executed-line) coverage. `None` unless coverage was requested; an
     // empty report when requested but no interp tests ran (e.g. all-live run).
@@ -976,49 +966,22 @@ pub(crate) async fn dispatch_tests_run_batch(
         }
     }
 
-    if let Some(path) = &opts.junit_out {
-        if let Err(e) = write_junit_to_path(&summaries, path).await {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("failed to write JUnit output '{}': {e}", path.display()),
-            );
-        }
-    }
-    if let Some(path) = &opts.cobertura_out {
-        // Emit dynamic executed-line coverage when requested; otherwise emit
-        // the historical STATIC call-graph report. The two are unambiguously
-        // distinguished in the emitted XML (coverage-mode attribute + comment).
-        if let Some(report) = &dynamic_coverage {
-            if let Err(e) = write_cobertura_dynamic_to_path(report, path).await {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!(
-                        "failed to write dynamic Cobertura output '{}': {e}",
-                        path.display()
-                    ),
-                );
-            }
-        } else {
-            let coverage = match al_analysis::queries::test_coverage::test_coverage(workspace) {
-                Ok(coverage) => coverage,
-                Err(error) => {
-                    return rpc_error(
-                        id,
-                        error_codes::INTERNAL_ERROR,
-                        &format!("static coverage analysis failed: {error}"),
-                    );
-                }
-            };
-            if let Err(e) = write_cobertura_to_path(&coverage, path).await {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!("failed to write Cobertura output '{}': {e}", path.display()),
-                );
-            }
-        }
+    if let Err(error) = write_reports(
+        workspace,
+        &project_root,
+        outputs,
+        &summaries,
+        dynamic_coverage.as_ref(),
+    )
+    .await
+    {
+        return rpc_error(
+            id,
+            error_codes::INTERNAL_ERROR,
+            &format!(
+                "the test results are in the history, but the reports were not all written: {error}"
+            ),
+        );
     }
 
     let total: usize = summaries.iter().map(|s| s.total).sum();
@@ -1035,12 +998,6 @@ pub(crate) async fn dispatch_tests_run_batch(
             );
         }
     };
-
-    // Suppress unused warning on imports until junit/cobertura helpers below.
-    let _ = (
-        junit::write_junit::<&mut Vec<u8>>,
-        cobertura::write_cobertura::<&mut Vec<u8>>,
-    );
 
     let mut result_obj = serde_json::json!({
         "summaries": summaries_json,
@@ -1198,17 +1155,6 @@ fn dynamic_coverage_to_json(
     })
 }
 
-async fn write_cobertura_dynamic_to_path(
-    report: &al_runtime::interpreter::coverage::DynamicCoverageReport,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut buf = Vec::new();
-    al_test::output::cobertura::write_cobertura_dynamic(report, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
-}
 pub(in crate::server::daemon) async fn dispatch_tests_run_auto(
     workspace: &std::sync::Arc<Workspace>,
     id: u64,
@@ -1380,28 +1326,52 @@ fn unit_test_result_path(project_root: &std::path::Path) -> std::path::PathBuf {
         .join(format!("{:016x}", hasher.finish()))
         .join("test-results.json")
 }
-async fn write_junit_to_path(
+/// Render every report, write them beside their targets and then replace the
+/// targets. A report that cannot be rendered or stored ends this before any
+/// earlier report is replaced.
+async fn write_reports(
+    workspace: &Workspace,
+    project_root: &std::path::Path,
+    outputs: Vec<OutputTarget>,
     summaries: &[al_test::result::TestCodeunitResult],
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    dynamic_coverage: Option<&al_runtime::interpreter::coverage::DynamicCoverageReport>,
+) -> Result<(), String> {
+    if outputs.is_empty() {
+        return Ok(());
     }
-    let mut buf = Vec::new();
-    al_test::output::junit::write_junit(summaries, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
+    let reports = outputs
+        .into_iter()
+        .map(|target| {
+            let report = render_report(workspace, target.param, summaries, dynamic_coverage)?;
+            Ok((target, report))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    stage_outputs(project_root, reports).await?.commit().await
 }
-async fn write_cobertura_to_path(
-    report: &al_analysis::queries::test_coverage::CoverageReport,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+
+/// The bytes of the report `param` asks for. Cobertura holds the executed
+/// lines when the run collected them and the static call graph otherwise, and
+/// the document names which of the two it is.
+fn render_report(
+    workspace: &Workspace,
+    param: &str,
+    summaries: &[al_test::result::TestCodeunitResult],
+    dynamic_coverage: Option<&al_runtime::interpreter::coverage::DynamicCoverageReport>,
+) -> Result<Vec<u8>, String> {
+    let mut report = Vec::new();
+    if param == "junitOut" {
+        junit::write_junit(summaries, &mut report)
+    } else if let Some(coverage) = dynamic_coverage {
+        cobertura::write_cobertura_dynamic(coverage, &mut report)
+    } else {
+        let coverage = al_analysis::queries::test_coverage::test_coverage(workspace)
+            .map_err(|error| format!("static coverage analysis failed: {error}"))?;
+        cobertura::write_cobertura(&coverage, &mut report)
     }
-    let mut buf = Vec::new();
-    al_test::output::cobertura::write_cobertura(report, &mut buf)?;
-    crate::server::daemon::containment::write_no_follow(path, buf).await
+    .map_err(|error| format!("render the report for '{param}' failed: {error}"))?;
+    Ok(report)
 }
+
 pub(in crate::server::daemon) fn dispatch_tests_affected(
     workspace: &Workspace,
     id: u64,

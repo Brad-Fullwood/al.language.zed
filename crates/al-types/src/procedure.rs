@@ -1,6 +1,7 @@
 //! Procedure-source abstraction for the AL interpreter.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A read-only source of AL procedures, keyed by file path and object name.
 pub trait ProcedureSource {
@@ -15,6 +16,12 @@ pub trait ProcedureSource {
     fn iter_paths(&self) -> Vec<PathBuf>;
     /// Cached `(source_text, parse_tree)` for `p`, if it has been indexed.
     fn get_cached_parse(&self, p: &Path) -> Option<(String, tree_sitter::Tree)>;
+    /// The same pair shared. `Arc::ptr_eq` on two results is true only when
+    /// they come from one parse, so it tells whether `p` changed in between.
+    /// The default copies the pair on each call, so every result looks changed.
+    fn cached_parse_entry(&self, p: &Path) -> Option<Arc<(String, tree_sitter::Tree)>> {
+        self.get_cached_parse(p).map(Arc::new)
+    }
     /// Object name (original casing) declared in `p`, if known.
     fn object_name(&self, p: &Path) -> Option<String>;
 }

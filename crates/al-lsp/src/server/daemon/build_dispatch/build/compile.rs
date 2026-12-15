@@ -43,7 +43,9 @@ fn build_result_json(
         "backend": backend,
         "validated": true,
         "verificationLevel": if backend == "native" {
-            serde_json::Value::String("native-syntax-project-binding-symbol-graph".to_string())
+            serde_json::Value::String(
+                al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL.to_string(),
+            )
         } else {
             serde_json::Value::Null
         },
@@ -189,7 +191,7 @@ pub(in crate::server::daemon) async fn dispatch_compile(
                         "output": "native workspace semantic validation failed; .app was not emitted",
                         "backend": "native",
                         "validated": true,
-                        "verificationLevel": "native-syntax-project-binding-symbol-graph",
+                        "verificationLevel": al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL,
                     }),
                     fallback,
                 ));
@@ -346,7 +348,7 @@ pub(in crate::server::daemon) async fn dispatch_package(
                         "output": "native workspace semantic validation failed; .app was not emitted",
                         "backend": "native",
                         "validated": true,
-                        "verificationLevel": "native-syntax-project-binding-symbol-graph",
+                        "verificationLevel": al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL,
                     }),
                     fallback,
                 )),

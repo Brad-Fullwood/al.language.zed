@@ -13,17 +13,22 @@
 pub mod assemble;
 pub mod binding;
 mod capped_read;
+mod doc_comments;
 pub mod manifest;
 pub mod method_id;
 pub mod package;
 pub mod project;
+mod resources;
 pub mod symbol_extract;
 pub mod symbol_reference;
 #[cfg(test)]
 mod symbol_reference_tests;
+pub mod translation;
+mod type_check;
+pub mod type_text;
 pub mod verification;
 
-pub use assemble::{assemble_app, trans_unit_order_key, SourceFile};
+pub use assemble::{assemble_app, SourceFile};
 pub use manifest::{AppManifest, Dependency, ResourceExposurePolicy};
 pub use method_id::{method_id, ParamSig};
 pub use package::{random_package_guid, write_app_package, EmitError};
@@ -37,4 +42,5 @@ pub use symbol_reference::{
     build_profile_symbol_references, build_symbol_reference, ExternalSymbols, ObjectRef, Resolver,
     SymbolRefMeta,
 };
+pub use translation::trans_unit_order_key;
 pub use verification::{VerificationDiagnostic, VerificationSeverity};

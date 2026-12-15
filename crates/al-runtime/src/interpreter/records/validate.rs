@@ -164,7 +164,7 @@ pub fn validate_relation(
         )
     })?;
     match &target_field {
-        Some(name) if !meta.field_by_name.contains_key(&name.to_ascii_lowercase()) => Err(format!(
+        Some(name) if !meta.field_by_name.contains_key(&name.identifier_key()) => Err(format!(
             "{field_name} relates to field '{name}', which table '{target}' does not declare"
         )),
         None if meta.pk_fields.len() != 1 => Err(format!(

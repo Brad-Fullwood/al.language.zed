@@ -91,6 +91,7 @@ pub(crate) const SUPPORTED_COMMANDS: &[&str] = &[
     "al.showSubscribers",
     "al.showEventSource",
     "al.showReport",
+    "al.sortMembers",
 ];
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -495,28 +496,10 @@ impl AlServer {
             Err(_) => true,
         };
 
-        // The bridge read guard ends with this match arm, before the warning
-        // below waits on the client: a bridge restart must not queue behind a
-        // user notification.
-        let fetched = match self.get_or_init_bridge().await {
-            Some(guard) => match guard.as_ref() {
-                Some(bridge) => Some(
-                    bridge
-                        .builtin_types()
-                        .await
-                        .map(|types| (types, bridge.version().to_string())),
-                ),
-                None => None,
-            },
-            None => None,
-        };
-        match fetched {
-            Some(Ok((types, version))) => {
-                tracing::info!(count = types.len(), "Loaded built-in types via bridge");
-                crate::semantic::set_builtins(&self.workspace, types, &version);
-                return Ok(());
-            }
-            Some(Err(error)) => {
+        match al_workspace::fetch_builtins(&self.workspace).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
                 tracing::warn!(%error, "Failed to load built-in types via bridge");
                 self.client
                     .show_message(
@@ -525,7 +508,6 @@ impl AlServer {
                     )
                     .await;
             }
-            None => {}
         }
         if poisoned {
             return Err(internal_error(
@@ -533,50 +515,6 @@ impl AlServer {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) async fn ensure_error_codes_loaded(&self) {
-        if !self.workspace.error_codes.is_empty() {
-            return;
-        }
-
-        // As in `ensure_builtins_loaded`, the bridge read guard ends with the
-        // match arm, before the warning waits on the client.
-        let fetched = match self.get_or_init_bridge().await {
-            Some(guard) => match guard.as_ref() {
-                Some(bridge) => Some(bridge.error_codes().await),
-                None => None,
-            },
-            None => None,
-        };
-        match fetched {
-            Some(Ok(codes)) => {
-                tracing::info!(count = codes.len(), "Loaded error codes via bridge");
-                for ec in codes {
-                    self.workspace
-                        .error_codes
-                        .insert(ec.code.clone(), ec.message.clone());
-                }
-            }
-            Some(Err(error)) => {
-                tracing::warn!(%error, "Failed to load error codes via bridge");
-                self.client
-                    .show_message(
-                        MessageType::WARNING,
-                        format!("Failed to load AL error codes: {error}"),
-                    )
-                    .await;
-            }
-            None => {}
-        }
-    }
-
-    /// Look up an error code description for diagnostic enrichment.
-    pub(crate) fn error_code_description(&self, code: &str) -> Option<String> {
-        self.workspace
-            .error_codes
-            .get(code)
-            .map(|v| v.value().clone())
     }
 
     /// Wait for a usable workspace generation, then release the read guard and
@@ -1474,7 +1412,18 @@ impl LanguageServer for AlLsp {
         }
         match self.await_ready().await {
             Ok(generation) => drop(generation),
-            Err(_) => return,
+            Err(_) => {
+                // The change may be the repair of what the first index build
+                // failed on, such as too many files or a broken app.json.
+                let failed = matches!(
+                    *self.workspace_init_state.borrow(),
+                    WorkspaceInitState::Failed(_)
+                );
+                if failed {
+                    commands::reindex(self).await;
+                }
+                return;
+            }
         }
         // The root the startup scan indexed: the project, or without one the
         // editor's workspace folder.
@@ -1536,17 +1485,13 @@ impl LanguageServer for AlLsp {
         let count = match tokio::task::spawn_blocking(move || {
             let changes = events
                 .into_iter()
-                .filter_map(|(path, deleted)| {
-                    if deleted {
-                        return Some((path, None));
-                    }
-                    match al_source::file_index::read_source_file(&path) {
-                        Ok(text) => Some((path, text)),
-                        Err(error) => {
-                            tracing::warn!(path = %path.display(), %error, "watched file could not be read");
-                            None
-                        }
-                    }
+                .map(|(path, deleted)| {
+                    let read = if deleted {
+                        Ok(None)
+                    } else {
+                        al_source::file_index::read_source(&path)
+                    };
+                    (path, read)
                 })
                 .collect::<Vec<_>>();
             let count = changes.len();
@@ -1567,6 +1512,7 @@ impl LanguageServer for AlLsp {
         tracing::info!(files = count, "files changed on disk");
         let scope = self.workspace.config.read().await.diagnostics_scope;
         drop(generation);
+        workspace::warn_incomplete_index(&self.workspace, &self.client, &self.init_controls).await;
         if scope == al_project::config::DiagnosticsScope::Project {
             self.schedule_workspace_diagnostics().await;
             self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
@@ -1646,9 +1592,8 @@ impl LanguageServer for AlLsp {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let generation = self.workspace.generation_lock.write().await;
         let uri = params.text_document.uri.clone();
-        let text = params.text_document.text.clone();
         let client_version = params.text_document.version;
-        tracing::debug!(uri = %uri, len = text.len(), "did_open");
+        tracing::debug!(uri = %uri, len = params.text_document.text.len(), "did_open");
 
         if let Err(error) = self.workspace.documents.open_with_client_version(
             uri.clone(),
@@ -1673,8 +1618,10 @@ impl LanguageServer for AlLsp {
         }
         // The file's last Microsoft diagnostics stay until the pass this open
         // starts replaces them, so they do not blink out on open.
-        al_workspace::on_document_change(&self.workspace, &uri, &text);
         let snapshot = self.workspace.documents.get_text_and_client_version(&uri);
+        if let Some((text, _)) = &snapshot {
+            al_workspace::on_document_change(&self.workspace, &uri, text);
+        }
         drop(generation);
 
         // Diagnostics carry and revalidate the client version. A didChange can
@@ -1870,10 +1817,9 @@ impl LanguageServer for AlLsp {
             // not freeze didOpen/didChange while restoring the saved source.
             drop(generation);
             let read_path = path.clone();
-            let disk_source = tokio::task::spawn_blocking(move || {
-                al_source::file_index::read_source_file(&read_path)
-            })
-            .await;
+            let disk_source =
+                tokio::task::spawn_blocking(move || al_source::file_index::read_source(&read_path))
+                    .await;
 
             let generation = self.workspace.generation_lock.write().await;
             if self.workspace.documents.contains(&uri) {
@@ -1890,7 +1836,7 @@ impl LanguageServer for AlLsp {
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.
-                    self.workspace.file_index.add_file(path, source);
+                    self.workspace.file_index.add_source(path, source);
                     // Invalidate the restored object's composed generation too;
                     // its identity can differ from the discarded overlay.
                     al_workspace::on_document_close(&self.workspace, &uri);
@@ -1903,6 +1849,7 @@ impl LanguageServer for AlLsp {
                 }
                 Ok(Err(error)) => {
                     self.workspace.file_index.remove_file(&path);
+                    self.workspace.file_index.record_unread_file(&path, &error);
                     al_workspace::on_document_close(&self.workspace, &uri);
                     tracing::error!(%error, "closed AL document could not be restored from disk");
                     Some(format!(
@@ -2193,8 +2140,11 @@ impl LanguageServer for AlLsp {
             *published_project = Some(project);
             gate.record(&self.trust_cache);
             *published_config = staged_config.clone();
-            self.workspace
-                .replace_package_info(loaded.iter().map(al_workspace::PackageInfo::from).collect());
+            // This load is all or nothing, so no package failed.
+            self.workspace.replace_package_info(
+                loaded.iter().map(al_workspace::PackageInfo::from).collect(),
+                Vec::new(),
+            );
             self.workspace.invalidate_insight_graph();
             self.workspace.mark_package_generation_changed();
             self.workspace.mark_generation_changed();
@@ -2889,6 +2839,10 @@ impl LanguageServer for AlLsp {
             }
             "al.formatFile" => {
                 commands::format_file(self, &params.arguments).await;
+                Ok(None)
+            }
+            "al.sortMembers" => {
+                commands::sort_members(self, &params.arguments).await;
                 Ok(None)
             }
             "al.lintFile" => {

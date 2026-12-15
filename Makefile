@@ -12,7 +12,7 @@
 #   make record-methods: regenerate the Microsoft-derived Record method catalog
 #   make check-record-methods: prove the catalog matches the pinned Microsoft DLL
 #   make repro-artifacts: regenerate generated artifacts; fail on any diff (CI drift guard)
-#   make live-bc-contracts: strict tenant-backed publish/snapshot/profiling/symbols profile (DAP and live test run are SKIP)
+#   make live-bc-contracts: strict tenant-backed publish/DAP/snapshot/profiling/symbols profile (the live test run is SKIP)
 #   make release-dryrun : release-readiness gate, never publishes (regenerates languages/al in the checkout)
 #   make plugin-validate: check the Claude Code plugin under plugin/
 #   make clean    : clean all build artifacts
@@ -409,7 +409,7 @@ shellcheck:
 # `cargo-deny` job in .github/workflows/ci.yml. zed-al is included deliberately.
 deny:
 	@if command -v cargo-deny >/dev/null 2>&1; then \
-		cargo deny --workspace check; \
+		bash scripts/check-dependency-policy.sh; \
 	else \
 		echo "  SKIPPED: cargo-deny is not installed — CI still runs it (see ci.yml). Install it with 'cargo install cargo-deny --locked'."; \
 	fi
@@ -440,8 +440,10 @@ microsoft-contracts:
 	fi
 	@$(MAKE) --no-print-directory check-record-methods
 	cargo build -p al-lsp --bin al-lsp --features semantic
+	cargo build -p al-explorer --bin al-explorer
 	cargo test -p al-semantic --features semantic --test live_bridge -- --ignored --nocapture
 	cargo test -p al-semantic --features semantic --test live_bridge_disk -- --ignored --nocapture
+	cargo test -p al-lsp --features semantic --test semantic_restart -- --ignored --nocapture
 	cargo test -p al-test-harness --test semantic_bridge -- --ignored --nocapture
 	cargo test -p al-test-harness --test pack_native_validate -- --ignored --nocapture
 	cargo test -p al-test-harness --test emit_differential -- --ignored --nocapture
@@ -490,6 +492,8 @@ release-dryrun:
 	cd tree-sitter-al && cargo test --manifest-path generator/Cargo.toml --all-targets
 	@echo "--- 3/22 focused grammar fixtures + pinned repository corpus ---"
 	tree-sitter-al/tests/run_repo_tests.sh
+	AL_CORPUS_DIR="$(CURDIR)/tree-sitter-al/tests/.repos" \
+		cargo test -p al-syntax --test corpus_transforms -- --ignored --nocapture
 	@echo "--- 4/22 grammar package manifest ---"
 	cd tree-sitter-al && cargo package --list
 	@echo "--- 5/22 repo-slug consistency ---"

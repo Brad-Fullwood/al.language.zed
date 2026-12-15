@@ -2,6 +2,7 @@
 //! parse tree.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 /// Extract `FieldSymbol` data from table/tableextension field sections.
 ///
@@ -139,7 +140,7 @@ pub(super) fn info_implements_from_tree(
     source: &[u8],
     object_name: &str,
 ) -> Vec<String> {
-    let want = object_name.unquote_identifier().to_lowercase();
+    let want = object_name.unquote_identifier().identifier_key();
     let mut cursor = root.walk();
     let objects: Vec<tree_sitter::Node> = root
         .children(&mut cursor)
@@ -150,7 +151,7 @@ pub(super) fn info_implements_from_tree(
         .iter()
         .find(|o| {
             object_decl_name(**o, source)
-                .map(|n| n.to_lowercase() == want)
+                .map(|n| n.identifier_key() == want)
                 .unwrap_or(false)
         })
         .or_else(|| objects.first());

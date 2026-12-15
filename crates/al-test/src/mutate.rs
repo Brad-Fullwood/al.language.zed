@@ -15,6 +15,7 @@
 //! mutated. Structural IDs/properties and declarations outside executable
 //! procedure/trigger bodies are never mutation targets.
 
+use al_syntax::IdentifierText;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -1061,9 +1062,13 @@ async fn run_baseline(
 ) -> Result<Vec<TestId>, MutationError> {
     use crate::backends::interp::InterpMode;
     use crate::router::RoutingDecision;
+    use crate::selection::TestSelection;
     use crate::session::{RunOptions, TestEvent, TestSession};
 
-    let discovered = al_analysis::queries::tests::discover_tests(workspace)?;
+    let discovered: Vec<_> = al_analysis::queries::tests::discover_tests(workspace)?
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect();
     let classifications = crate::router::classify_codeunits(workspace, &discovered)
         .map_err(|e| MutationError::BaselineRunFailed(format!("test routing failed: {e}")))?;
     let mut pure_tests = Vec::new();
@@ -1071,12 +1076,8 @@ async fn run_baseline(
     for result in classifications {
         let id = crate::session::TestId {
             codeunit_id: result.codeunit_id,
-            codeunit_name: discovered
-                .iter()
-                .find(|cu| cu.id == result.codeunit_id)
-                .map(|cu| cu.name.clone())
-                .unwrap_or_default(),
-            method_name: Some(result.method_name.clone()),
+            codeunit_name: result.codeunit_name,
+            method_name: Some(result.method_name),
         };
         match result.decision {
             RoutingDecision::Interp => pure_tests.push(id),
@@ -1084,6 +1085,11 @@ async fn run_baseline(
             RoutingDecision::LiveBc => {}
         }
     }
+    let select = |tests: &[crate::session::TestId]| {
+        TestSelection::resolve(tests, &discovered, None)
+            .map_err(|e| MutationError::BaselineRunFailed(e.to_string()))
+    };
+    let (pure_tests, record_tests) = (select(&pure_tests)?, select(&record_tests)?);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<TestEvent>(256);
     let opts = RunOptions {
@@ -1251,10 +1257,14 @@ async fn run_interp_tests_against_mutant(
 ) -> VariantOutcome {
     use crate::backends::interp::InterpMode;
     use crate::router::RoutingDecision;
+    use crate::selection::TestSelection;
     use crate::session::{RunOptions, TestEvent, TestSession};
 
     let discovered = match al_analysis::queries::tests::discover_tests(workspace) {
-        Ok(discovered) => discovered,
+        Ok(discovered) => discovered
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect::<Vec<_>>(),
         Err(error) => {
             return VariantOutcome {
                 variant: variant.clone(),
@@ -1306,7 +1316,7 @@ async fn run_interp_tests_against_mutant(
         .into_iter()
         .map(|result| {
             (
-                (result.codeunit_id, result.method_name.to_ascii_lowercase()),
+                (result.codeunit_id, result.method_name.identifier_key()),
                 result.decision,
             )
         })
@@ -1324,7 +1334,7 @@ async fn run_interp_tests_against_mutant(
             codeunit_name: test.codeunit_name,
             method_name: Some(test.method_name.clone()),
         };
-        match decisions.get(&(test.codeunit_id, test.method_name.to_ascii_lowercase())) {
+        match decisions.get(&(test.codeunit_id, test.method_name.identifier_key())) {
             Some(RoutingDecision::Interp) => pure_tests.push(id),
             Some(RoutingDecision::InterpRecord) => record_tests.push(id),
             Some(RoutingDecision::LiveBc) | None => live_bc_count += 1,
@@ -1340,6 +1350,19 @@ async fn run_interp_tests_against_mutant(
             survival_reason: Some(SurvivalReason::LiveBcOnly),
         };
     }
+    let select = |tests| TestSelection::resolve(tests, &discovered, None);
+    let (pure_tests, record_tests) = match (select(&pure_tests), select(&record_tests)) {
+        (Ok(pure_tests), Ok(record_tests)) => (pure_tests, record_tests),
+        (Err(error), _) | (_, Err(error)) => {
+            return VariantOutcome {
+                variant: variant.clone(),
+                killed: false,
+                killing_test: None,
+                error: Some(format!("test selection failed: {error}")),
+                survival_reason: None,
+            };
+        }
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<TestEvent>(256);
     let opts = RunOptions {
         // Mutants can turn terminating loops infinite. Honour the public

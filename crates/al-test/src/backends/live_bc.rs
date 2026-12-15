@@ -7,13 +7,12 @@
 //! runs the local ones and does not fail on the live ones. It makes no network
 //! call and needs no launch config.
 
-use std::collections::{BTreeMap, HashSet};
-
 use tokio::sync::mpsc;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestMethodResult, TestStatus};
-use crate::session::{method_name_matches, RunOptions, TestEvent, TestId, TestSession};
+use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
+use crate::session::{RunOptions, TestEvent, TestSession};
 use crate::test_runner::LIVE_BC_SKIP_MESSAGE;
 
 #[derive(Default)]
@@ -32,11 +31,21 @@ async fn send_event(tx: &mpsc::Sender<TestEvent>, event: TestEvent) -> Result<()
     })
 }
 
-fn skipped_result(name: String) -> TestMethodResult {
+/// A test of a package says so, because the reader cannot find it in the
+/// workspace.
+fn skipped_result(name: String, codeunit: &SelectedCodeunit) -> TestMethodResult {
+    let error = match &codeunit.packaged {
+        Some(packaged) => format!(
+            "{LIVE_BC_SKIP_MESSAGE}. Codeunit {} '{}' is in package '{}', which has no source to \
+             run locally",
+            codeunit.codeunit_id, packaged.name, packaged.package
+        ),
+        None => LIVE_BC_SKIP_MESSAGE.to_string(),
+    };
     TestMethodResult {
         name,
         status: TestStatus::Skip,
-        error: Some(LIVE_BC_SKIP_MESSAGE.to_string()),
+        error: Some(error),
         duration_ms: None,
         failure_kind: None,
     }
@@ -45,66 +54,30 @@ fn skipped_result(name: String) -> TestMethodResult {
 impl TestSession for LiveBcMode {
     async fn run(
         &self,
-        tests: Vec<TestId>,
-        opts: RunOptions,
+        tests: TestSelection,
+        _opts: RunOptions,
         tx: mpsc::Sender<TestEvent>,
     ) -> Result<(), TestRunnerError> {
-        // A whole-codeunit target has no method list here (BC would supply it),
-        // so it is kept and reported as one skipped entry named after the codeunit.
-        let requested = tests.len();
-        let tests: Vec<TestId> = match opts.filter.as_deref() {
-            None => tests,
-            Some(pattern) => tests
-                .into_iter()
-                .filter(|test| {
-                    test.method_name
-                        .as_deref()
-                        .is_none_or(|method| method_name_matches(method, pattern))
-                })
-                .collect(),
-        };
-        if let Some(pattern) = opts.filter.as_deref() {
-            if requested > 0 && tests.is_empty() {
-                return Err(TestRunnerError::FilterMatchedNothing {
-                    pattern: pattern.to_string(),
-                    requested,
-                });
-            }
-        }
-
-        // A malformed request can repeat a TestId. Counting it twice would
-        // inflate the session totals.
-        let mut seen: HashSet<(i32, Option<String>)> = HashSet::new();
-        let mut codeunits: BTreeMap<i32, (String, Vec<Option<String>>)> = BTreeMap::new();
-        for test in tests {
-            if !seen.insert((test.codeunit_id, test.method_name.clone())) {
-                continue;
-            }
-            codeunits
-                .entry(test.codeunit_id)
-                .or_insert_with(|| (test.codeunit_name.clone(), Vec::new()))
-                .1
-                .push(test.method_name);
-        }
-
-        let mut total = 0usize;
-        for (codeunit_id, (codeunit_name, methods)) in codeunits {
-            // "Run selected" can send the codeunit node and a method under it.
-            // The whole-codeunit entry covers the method, so it wins.
-            let methods: Vec<Option<String>> = if methods.iter().any(Option::is_none) {
-                vec![None]
-            } else {
-                methods
-            };
+        let (mut total, mut failed, mut skipped) = (0, 0, 0);
+        for codeunit in tests.codeunits() {
             let mut results = Vec::new();
-            for method in methods {
-                let id = TestId {
-                    codeunit_id,
-                    codeunit_name: codeunit_name.clone(),
-                    method_name: method.clone(),
+            // The whole of a codeunit whose methods are not known (BC would
+            // supply them) is one entry named after the codeunit.
+            for id in codeunit.targets() {
+                let result = match id.method_name.as_deref() {
+                    Some(method) if codeunit.lacks_method(method) => TestMethodResult {
+                        name: method.to_string(),
+                        status: TestStatus::Fail,
+                        error: Some(undeclared_method(method, &codeunit.codeunit_name)),
+                        duration_ms: None,
+                        failure_kind: None,
+                    },
+                    method => skipped_result(
+                        method.unwrap_or(&codeunit.codeunit_name).to_string(),
+                        codeunit,
+                    ),
                 };
                 send_event(&tx, TestEvent::CaseStarted { id: id.clone() }).await?;
-                let result = skipped_result(method.unwrap_or_else(|| codeunit_name.clone()));
                 send_event(
                     &tx,
                     TestEvent::CaseResult {
@@ -115,20 +88,18 @@ impl TestSession for LiveBcMode {
                 .await?;
                 results.push(result);
             }
-            total += results.len();
-            let summary = TestCodeunitResult {
-                name: codeunit_name,
-                id: codeunit_id,
-                total: results.len(),
-                passed: 0,
-                failed: 0,
-                skipped: results.len(),
-                methods: results,
-            };
+            let summary = TestCodeunitResult::from_methods(
+                codeunit.codeunit_name.clone(),
+                codeunit.codeunit_id,
+                results,
+            );
+            total += summary.total;
+            failed += summary.failed;
+            skipped += summary.skipped;
             send_event(
                 &tx,
                 TestEvent::SuiteComplete {
-                    codeunit_id,
+                    codeunit_id: codeunit.codeunit_id,
                     summary,
                 },
             )
@@ -140,8 +111,8 @@ impl TestSession for LiveBcMode {
             TestEvent::SessionComplete {
                 total,
                 passed: 0,
-                failed: 0,
-                skipped: total,
+                failed,
+                skipped,
             },
         )
         .await
@@ -151,6 +122,7 @@ impl TestSession for LiveBcMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::TestId;
 
     fn id(codeunit_id: i32, method: Option<&str>) -> TestId {
         TestId {
@@ -160,12 +132,12 @@ mod tests {
         }
     }
 
-    async fn run(
-        tests: Vec<TestId>,
-        opts: RunOptions,
-    ) -> (Result<(), TestRunnerError>, Vec<TestEvent>) {
+    async fn run(tests: Vec<TestId>) -> (Result<(), TestRunnerError>, Vec<TestEvent>) {
         let (tx, mut rx) = mpsc::channel(64);
-        let outcome = LiveBcMode::new().run(tests, opts, tx).await;
+        let selection = TestSelection::resolve(&tests, &[], None).expect("selection");
+        let outcome = LiveBcMode::new()
+            .run(selection, RunOptions::default(), tx)
+            .await;
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
@@ -175,14 +147,11 @@ mod tests {
 
     #[tokio::test]
     async fn every_test_is_skipped_with_the_message_and_none_fails() {
-        let (outcome, events) = run(
-            vec![
-                id(50100, Some("A")),
-                id(50100, Some("B")),
-                id(50200, Some("C")),
-            ],
-            RunOptions::default(),
-        )
+        let (outcome, events) = run(vec![
+            id(50100, Some("A")),
+            id(50100, Some("B")),
+            id(50200, Some("C")),
+        ])
         .await;
         outcome.expect("run succeeds");
         let skipped: Vec<_> = events
@@ -211,10 +180,11 @@ mod tests {
 
     #[tokio::test]
     async fn duplicates_and_codeunit_plus_method_count_once() {
-        let (outcome, events) = run(
-            vec![id(50100, Some("A")), id(50100, Some("A")), id(50100, None)],
-            RunOptions::default(),
-        )
+        let (outcome, events) = run(vec![
+            id(50100, Some("A")),
+            id(50100, Some("A")),
+            id(50100, None),
+        ])
         .await;
         outcome.expect("run succeeds");
         assert!(matches!(
@@ -224,19 +194,6 @@ mod tests {
                 skipped: 1,
                 ..
             })
-        ));
-    }
-
-    #[tokio::test]
-    async fn filter_selecting_nothing_is_an_error() {
-        let opts = RunOptions {
-            filter: Some("Nope*".to_string()),
-            ..RunOptions::default()
-        };
-        let (outcome, _) = run(vec![id(50100, Some("A"))], opts).await;
-        assert!(matches!(
-            outcome,
-            Err(TestRunnerError::FilterMatchedNothing { requested: 1, .. })
         ));
     }
 }

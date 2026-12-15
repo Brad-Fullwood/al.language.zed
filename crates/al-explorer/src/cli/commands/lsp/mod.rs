@@ -13,6 +13,7 @@ pub mod query;
 pub mod refactor;
 pub mod reports;
 pub mod tests;
+mod workspace_edit;
 
 pub use env::*;
 pub use language::*;

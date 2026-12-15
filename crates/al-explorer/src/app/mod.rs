@@ -15,6 +15,7 @@ use al_protocol::DaemonClient;
 use crate::types::{self, ObjectKind, SymbolEntry, SymbolIndex};
 use crate::views::call_graph::CallGraphView;
 use crate::views::event_chain::EventChainView;
+use crate::views::lookup::Lookup;
 use crate::views::profiler::ProfilerView;
 use crate::views::test_runner::TestRunnerView;
 use crate::{ActivePane, ClickTarget, DetailTarget, ViewMode, wrap_next, wrap_prev};
@@ -66,6 +67,8 @@ pub(crate) struct App {
 
     // Persistent daemon connection for open_selected_object
     pub(crate) daemon_client: Option<DaemonClient>,
+    /// Reads the members of the selected object.
+    pub(crate) members: Lookup,
 
     // Background workspace-init handoff. `Some` while the init thread is
     // still running; the event loop polls it every tick so the first frame
@@ -127,6 +130,7 @@ impl App {
             profiler: ProfilerView::new(),
             test_runner: TestRunnerView::new(project_root.clone()),
             daemon_client: None,
+            members: Lookup::new(project_root.clone()),
             init_rx: None,
             init_status: None,
             daemon_notice: None,
@@ -167,7 +171,7 @@ impl App {
                     "limit": 100_000,
                     // slim entries (no member arrays) — a full
                     // dump is ~60 MB JSON. Members hydrate lazily per
-                    // selected object (`hydrate_selected_object`).
+                    // selected object (`request_members`).
                     "summary": true
                 })),
             )
@@ -194,6 +198,23 @@ impl App {
         Ok((client, entries))
     }
 
+    /// Show every daemon answer that has arrived.
+    pub(crate) fn poll_lookups(&mut self) {
+        self.poll_members();
+        self.event_chain.poll();
+        self.call_graph.poll();
+        self.test_runner.poll_run();
+        self.test_runner.poll_discovery();
+    }
+
+    /// Whether a view waits for the daemon's answer to a key press.
+    pub(crate) fn lookup_in_flight(&self) -> bool {
+        self.members.is_waiting()
+            || self.event_chain.lookup.is_waiting()
+            || self.call_graph.lookup.is_waiting()
+            || self.test_runner.lookup.is_waiting()
+    }
+
     /// Poll the background init thread; returns once per tick from the
     /// event loop. Populates the browser on success, records the error on
     /// failure (shown in the objects pane).
@@ -207,7 +228,8 @@ impl App {
         match rx.try_recv() {
             Ok(Ok((client, entries))) => {
                 self.init_rx = None;
-                self.init_status = None;
+                self.init_status =
+                    (!client.warnings().is_empty()).then(|| client.warnings().join(" "));
                 self.daemon_client = Some(client);
                 self.symbols.load(entries);
                 self.packages = self.symbols.package_names();

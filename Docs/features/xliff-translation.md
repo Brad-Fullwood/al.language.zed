@@ -61,8 +61,8 @@ existing `.g.xlf`/language files stay compatible.
   - `TextData/<app>.TextData.en-US.xliff`, inside the `.app` only. Units are sorted by id and the file
     holds only table, field, page and control captions, without labels or enum value captions.
 
-  The native `.app` build writes the TextData file in the alc order. It writes no
-  `Translations/<app>.g.xlf` entry (see `Docs/current-limitations.md`).
+  The native `.app` build writes both files in the alc order, the `.g.xlf` when `TranslationFile`
+  is set. `al-emit/tests/package_contents.rs` compares their bytes with an alc package.
 
   **Verified against alc 18.1.** `crates/al-analysis/tests/xliff_alc.rs` compares ids and
   `al-object-target` with the `.g.xlf` alc wrote for a synthetic project, for `TranslationFile` and
@@ -80,29 +80,76 @@ existing `.g.xlf`/language files stay compatible.
   character references such as `&#246;`. Malformed XML is refused with an error, and `xlf refresh`
   then writes nothing. A path that is not a regular file (a FIFO or a device) is refused before it
   is opened.
-- **Refresh** (`refresh_xliff`): merges the generated base into an existing translation, carrying over
-  existing translations/state and marking changed source as `needs-review-translation`. Units no
-  longer present in the base are **kept** with state `final` (they are not deleted), appended in
-  sorted-ID order so the rewritten file is byte-stable across runs.
-- **Untranslated:** lists units with no target.
+- **Refresh** (`refresh_language_file`): brings a language file up to date with the generated file by
+  editing its text in place. See **Refreshing a language file** below.
+- **Untranslated:** lists units with no target. Units marked as removed and units in state `final` are
+  left out.
 - **Suggest** (`suggest_translations`): indexes translated/final units already present in
   the language file, then tries an exact normalized-source match, a fuzzy token-overlap match, and
   finally workspace object/table-field names. Results include an origin (`tm-exact`, `tm-fuzzy`, or
   `name`) and confidence score. This is deterministic translation-memory reuse, not machine
   translation.
-- **State model:** `new` / `translated` / `needs-review-translation` / `final`.
+- **State model:** `new`, `translated`, `needs-review-translation` and `final` have a meaning here. Any
+  other state, such as `needs-review-l10n` or `signed-off`, is read and written as it is.
 
 Defensive bound: `MAX_XLF_FILE_BYTES = 64 MiB`.
+
+## Refreshing a language file
+
+The refresh changes the parts listed here. All other bytes of the file stay, including inline
+elements in targets, unit attributes, translator notes, namespace declarations, unit order, line
+endings, a byte order mark and the XML declaration. A file that needs no change is not written.
+
+| Part | What the refresh does |
+| --- | --- |
+| Notes from `Developer` and `Xliff Generator` | Written from the generated file |
+| `al-object-target`, and `maxwidth` with its `size-unit` | Written when the generated unit has them |
+| Unit with a changed source | The new source is written, the target is kept with state `needs-review-translation`, and `approved="yes"` becomes `no`. An empty target keeps its state |
+| New unit | Added after the unit it follows in the generated file, with an empty target in state `new` |
+| Unit the generated file no longer has | Kept, and marked with `<note from="al-explorer xlf refresh">` |
+| Missing `source-language`, `target-language` or `original` | Filled in from the generated file, and the culture from a name such as `App.fr-FR.xlf`. A value the file has is kept, also when the file name says something else |
+
+**Removed units.** The note marks the removal, and `state`, `state-qualifier` and `approved` stay as
+the translator left them. When the unit is generated again the refresh deletes the note, so a unit
+that was `translated` is `translated` again and the file has its old bytes. A note is part of core
+XLIFF 1.2, so other tools show it and keep it. Versions up to 0.5.0 wrote state `final` on removed
+units. The earlier state is not in such a file, so a unit marked that way stays `final`.
+
+**Counts.** The result is read back before it is written. A unit counts as `preserved` when its source
+is unchanged and its target, attributes and notes are equal in the new text. A refresh that would
+lose one of them, or that a second refresh would change again, writes nothing.
+
+**Refused files.** The command exits with 1, names the file, the unit or line and one of these codes,
+and leaves the language file as it was. Both files are checked first. `untranslated` and `suggest`
+only read, and accept more.
+
+| Code | Reason |
+| --- | --- |
+| `malformed-xml` | Not well-formed XML, an undeclared entity or an undeclared namespace prefix |
+| `unsupported-encoding` | The declaration names an encoding other than UTF-8. A UTF-16 file is refused as well |
+| `not-xliff`, `unsupported-version` | The root is not `<xliff version="1.2">` |
+| `missing-file`, `multiple-files`, `missing-body`, `multiple-bodies` | The file does not have one `<file>` with one `<body>` |
+| `missing-unit-id`, `duplicate-unit-id`, `misplaced-unit` | A unit without an id of its own, or outside the body |
+| `missing-source`, `duplicate-source`, `duplicate-target` | A unit without one source, or with two targets. `<source/>` is an empty source and is accepted |
+| `source-language-mismatch` | The two files have different source languages |
+| `unknown-target-language` | Neither the header nor the file name gives a culture |
+| `unreadable-source` | A source placeholder without `equiv-text` cannot be compared with the generated text |
+| `segmented-source` | The source changed and the unit has a `<seg-source>` made from the old one |
+| `unsupported-content` | The generated text has an element or attribute from another namespace |
+| `not-preserved` | The check of the new text found a difference |
+
+The new file has the permissions of the old one.
 
 ## Microsoft comparison
 
 | Aspect | This project | Microsoft AL extension |
 | --- | --- | --- |
 | Generate `.g.xlf` | ✅ native | ✅ (via `alc`, `TranslationFile` feature) |
-| Refresh/merge translations | ✅ native | partial (3rd-party tools commonly used) |
+| Refresh/merge translations | ✅ native, edits the language file in place | partial (3rd-party tools commonly used) |
 | List untranslated | ✅ | ❌ (3rd-party) |
 | Suggest translations | ✅ translation-memory and symbol-name matching | ❌ |
-| ID compatibility | ✅ same ids and `al-object-target` as `alc` for the features above | reference |
+| ID compatibility | ✅ same ids and `al-object-target` as `alc` for `TranslationFile` and `GenerateCaptions`. Targets written with a namespace get another id | reference |
+| Other translation features | ❌ `AllTranslationItems`, `GenerateLockedTranslations`, `LcgTranslationFile` and `TranslationsWithNamespaces` are not honoured, and `xlf generate` orders units by id | ✅ |
 
 The generated `.g.xlf` and the ID scheme are deliberately Microsoft-compatible, so these workflows
 drop into an existing BC translation pipeline.
@@ -137,6 +184,8 @@ replaces a symbolic link at the generated file's name rather than writing throug
 
 ## Limitations
 
+- `refresh` reads UTF-8 files with one `<file>` element.
+- A `maxwidth` the generated file no longer has stays on the unit.
 - `suggest` reuses translations already present in the supplied language file and workspace symbol
   names. It does not call a machine-translation service or an external translation-memory database.
 - Suggestions are reported for review. This command does not rewrite the language file.

@@ -59,7 +59,8 @@ fn valid_project_emits_a_verified_navx_app_without_microsoft_stack() {
     assert_eq!(response["success"], true);
     assert_eq!(response["backend"], "native");
     assert_eq!(response["validated"], true);
-    assert_eq!(response["microsoftCompatibilityValidated"], false);
+    assert_eq!(response["microsoftSourceCompiled"], false);
+    assert!(response["microsoftPackageComparison"].is_null());
     assert_eq!(&std::fs::read(&app).unwrap()[..4], b"NAVX");
     std::fs::remove_dir_all(dir).unwrap();
 }

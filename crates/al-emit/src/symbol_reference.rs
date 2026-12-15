@@ -11,9 +11,12 @@ use serde_json::{json, Map, Value};
 
 use super::manifest::InternalsVisibleTo;
 use super::method_id::{combine_hash, fnv1_hash, fnv1_hash_bytes, member_id, method_id, ParamSig};
+use super::package::source_file_reference;
 use super::symbol_extract::{
-    ControlChange, EmitObject, PageControl, PermissionDecl, QueryElement, ReportLayout,
+    is_move_keyword, unquote, ControlChange, EmitObject, PageControl, PageView, PermissionDecl,
+    QueryColumn, QueryElement, ReportLayout, ViewChange,
 };
+use super::type_text::{TypeShape, TypeSubject};
 use al_symbols::model::{
     AttributeSymbol, EnumValueSymbol, FieldSymbol, KeySymbol, MethodSymbol, ObjectKind,
     ParameterSymbol, PropertyValue, SymbolEntry, VariableSymbol,
@@ -36,6 +39,9 @@ pub struct SymbolRefMeta {
 #[derive(Clone, Default)]
 pub struct ObjectRef {
     pub id: i32,
+    /// The name as its declaration spells it. Empty when unknown.
+    pub name: String,
+    pub namespace: String,
     pub module_id: Option<String>,
 }
 
@@ -45,7 +51,7 @@ pub struct ObjectRef {
 pub type Resolver = std::collections::HashMap<(ObjectKind, String), ObjectRef>;
 
 /// The object kind an AL type keyword (`Record`, `Codeunit`, `Page`, ...) refers to.
-fn type_keyword_kind(keyword: &str) -> Option<ObjectKind> {
+pub(crate) fn type_keyword_kind(keyword: &str) -> Option<ObjectKind> {
     Some(match keyword.to_ascii_lowercase().as_str() {
         "record" | "table" => ObjectKind::Table,
         "codeunit" => ObjectKind::Codeunit,
@@ -61,7 +67,11 @@ fn type_keyword_kind(keyword: &str) -> Option<ObjectKind> {
 }
 
 /// Look an object up by kind and (any-case) name.
-fn lookup<'r>(resolver: &'r Resolver, kind: ObjectKind, name: &str) -> Option<&'r ObjectRef> {
+pub(crate) fn lookup<'r>(
+    resolver: &'r Resolver,
+    kind: ObjectKind,
+    name: &str,
+) -> Option<&'r ObjectRef> {
     resolver.get(&(kind, name.to_lowercase()))
 }
 
@@ -71,30 +81,28 @@ pub(crate) fn qualified_key(namespace: &str, name: &str) -> Option<String> {
     (!namespace.is_empty()).then(|| format!("{namespace}.{name}").to_lowercase())
 }
 
-/// The object name of a subtype. The extractor writes a namespace qualified
-/// subtype as `Sales"."Tools"."Finder` (see `extract_type_reference`), and alc
-/// names only the object (`Finder`) in `Subtype.Name`.
-pub(crate) fn subtype_object_name(subtype: &str) -> &str {
-    subtype.rsplit("\".\"").next().unwrap_or(subtype)
+/// The resolver key of an object's id, for a reference such as `Record 18`.
+pub(crate) fn id_key(id: i32) -> String {
+    format!("id:{id}")
 }
 
-/// Look a subtype up. A qualified subtype resolves by its full name, so a
-/// project object does not shadow a dependency object of the same name in
-/// another namespace. An unqualified one resolves by name, where project
-/// objects shadow dependency objects, as alc resolves the file's own
+/// Look up the object a type names. A namespace qualified name resolves by its
+/// full name, so a project object does not shadow a dependency object of the
+/// same name in another namespace. An unqualified one resolves by name, where
+/// project objects shadow dependency objects, as alc resolves the file's own
 /// namespace first.
-fn lookup_subtype<'r>(
+pub(crate) fn lookup_subject<'r>(
     resolver: &'r Resolver,
-    kind: ObjectKind,
-    subtype: &str,
+    shape: &TypeShape,
 ) -> Option<&'r ObjectRef> {
-    if subtype.contains("\".\"") {
-        let qualified = subtype.split("\".\"").collect::<Vec<_>>().join(".");
-        if let Some(found) = lookup(resolver, kind, &qualified) {
-            return Some(found);
-        }
+    let kind = type_keyword_kind(shape.keyword())?;
+    match shape.subject.as_ref()? {
+        TypeSubject::Id(id) => lookup(resolver, kind, &id_key(*id)),
+        TypeSubject::Name(parts) => (parts.len() > 1)
+            .then(|| lookup(resolver, kind, &parts.join(".")))
+            .flatten()
+            .or_else(|| lookup(resolver, kind, parts.last()?)),
     }
-    lookup(resolver, kind, subtype_object_name(subtype))
 }
 
 /// Symbols loaded from *referenced* apps (`.alpackages`), used to resolve
@@ -106,6 +114,8 @@ pub struct ExternalSymbols {
     pub resolver: Resolver,
     /// (table name, field name) → field type.
     pub field_types: std::collections::HashMap<(String, String), String>,
+    /// (table name, field name) → field number.
+    pub field_ids: std::collections::HashMap<(String, String), i32>,
     /// Page name → its SourceTable name.
     pub page_source_tables: std::collections::HashMap<String, String>,
     /// `(kind, lowercase object name)` for binding checks that must distinguish
@@ -196,13 +206,18 @@ fn namespace_tree(objects: &[EmitObject]) -> NamespaceNode<'_> {
 
 /// Build the project resolver merged over `external` (referenced-app objects);
 /// project objects shadow referenced ones of the same kind and name.
-fn merged_resolver(objects: &[EmitObject], external: &Resolver) -> Resolver {
+pub(crate) fn merged_resolver(objects: &[EmitObject], external: &Resolver) -> Resolver {
     let mut resolver = external.clone();
     for o in objects {
         let local = ObjectRef {
             id: o.entry.id,
+            name: o.entry.name.clone(),
+            namespace: o.entry.namespace.clone(),
             module_id: None,
         };
+        if o.entry.id != 0 {
+            resolver.insert((o.entry.kind, id_key(o.entry.id)), local.clone());
+        }
         if let Some(key) = qualified_key(&o.entry.namespace, &o.entry.name) {
             resolver.insert((o.entry.kind, key), local.clone());
         }
@@ -236,13 +251,15 @@ pub fn build_symbol_reference_with_internals(
     // (table name, field name) → field type, for resolving page-field
     // SourceExpression types. Seeded from referenced apps; project tables override.
     let mut field_types = external.field_types.clone();
+    let mut field_ids = external.field_ids.clone();
     // page name → its SourceTable, so page extensions can resolve added-field
     // types. Seeded from referenced apps; project pages override.
     let mut page_source_tables = external.page_source_tables.clone();
-    // (report name, dataitem name) → related table, so report extensions can
-    // resolve added-column types against the base report's dataitems.
-    let mut report_dataitem_tables: std::collections::HashMap<(String, String), String> =
-        std::collections::HashMap::new();
+    // (report name, dataitem name) → where the base report has it, for the
+    // columns and dataitems a report extension adds.
+    let mut report_dataitems = BaseDataItems::new();
+    // enum name → the interfaces it implements, for the values of an extension.
+    let mut enum_interfaces = std::collections::HashMap::new();
     for o in objects {
         if matches!(o.entry.kind, ObjectKind::Table | ObjectKind::TableExtension) {
             let table_name = if o.entry.kind == ObjectKind::TableExtension {
@@ -253,8 +270,9 @@ pub fn build_symbol_reference_with_internals(
             for f in &o.entry.fields {
                 field_types.insert(
                     (table_name.to_lowercase(), f.name.to_lowercase()),
-                    f.type_name.clone(),
+                    field_type_text(f),
                 );
+                field_ids.insert((table_name.to_lowercase(), f.name.to_lowercase()), f.id);
             }
         }
         if o.entry.kind == ObjectKind::Page {
@@ -271,11 +289,16 @@ pub fn build_symbol_reference_with_internals(
             }
         }
         if o.entry.kind == ObjectKind::Report {
-            collect_dataitem_tables(
+            collect_base_dataitems(
                 &o.query_elements,
                 &o.entry.name.to_lowercase(),
-                &mut report_dataitem_tables,
+                None,
+                0,
+                &mut report_dataitems,
             );
+        }
+        if o.entry.kind == ObjectKind::Enum {
+            enum_interfaces.insert(o.entry.name.to_lowercase(), o.entry.implements.clone());
         }
     }
 
@@ -286,24 +309,15 @@ pub fn build_symbol_reference_with_internals(
         resolver: &resolver,
         meta,
         field_types: &field_types,
+        field_ids: &field_ids,
         page_source_tables: &page_source_tables,
-        report_dataitem_tables: &report_dataitem_tables,
+        report_dataitems: &report_dataitems,
+        enum_interfaces: &enum_interfaces,
     };
 
     let namespaces = namespace_tree(objects);
+    insert_namespaces(&mut root, &namespaces, &ctx);
     insert_object_groups(&mut root, &namespaces.objects, &ctx);
-    if !namespaces.children.is_empty() {
-        root.insert(
-            "Namespaces".into(),
-            Value::Array(
-                namespaces
-                    .children
-                    .iter()
-                    .map(|(name, node)| namespace_json(name, node, &ctx))
-                    .collect(),
-            ),
-        );
-    }
 
     let internals: Vec<Value> = internals_visible_to
         .iter()
@@ -339,85 +353,87 @@ fn insert_object_groups(
     }
 }
 
-fn namespace_json(name: &str, namespace: &NamespaceNode<'_>, ctx: &SymbolRefCtx<'_>) -> Value {
-    let mut value = Map::new();
-    insert_object_groups(&mut value, &namespace.objects, ctx);
-    if !namespace.children.is_empty() {
-        value.insert(
-            "Namespaces".into(),
-            Value::Array(
-                namespace
-                    .children
-                    .iter()
-                    .map(|(child_name, child)| namespace_json(child_name, child, ctx))
-                    .collect(),
-            ),
-        );
+fn insert_namespaces(
+    target: &mut Map<String, Value>,
+    parent: &NamespaceNode<'_>,
+    ctx: &SymbolRefCtx<'_>,
+) {
+    if parent.children.is_empty() {
+        return;
     }
-    value.insert("Name".into(), json!(name));
-    Value::Object(value)
+    let children = parent
+        .children
+        .iter()
+        .map(|(name, child)| {
+            let mut value = Map::new();
+            insert_namespaces(&mut value, child, ctx);
+            insert_object_groups(&mut value, &child.objects, ctx);
+            value.insert("Name".into(), json!(name));
+            Value::Object(value)
+        })
+        .collect();
+    target.insert("Namespaces".into(), Value::Array(children));
 }
 
-/// Per-profile `ProfileSymbolReferences/<MetadataName>.json` files — one per
-/// profile and profile extension. alc emits these alongside the main
-/// `SymbolReference.json`, each wrapping the profile's object JSON as
-/// `{ "Profiles"|"ProfileExtensions": [obj] }`, plus a `PageCustomizations`
-/// member only when a profile actually binds customizations. Each file carries
-/// alc's UTF-8 BOM.
-pub fn build_profile_symbol_references(
-    objects: &[EmitObject],
-    meta: &SymbolRefMeta,
-    external: &ExternalSymbols,
-) -> Vec<(String, Vec<u8>)> {
-    let resolver = merged_resolver(objects, &external.resolver);
-    let empty_ft: FieldTypes = std::collections::HashMap::new();
-    let empty_pst: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let empty_rdt: std::collections::HashMap<(String, String), String> =
-        std::collections::HashMap::new();
-    // A profile has no fields, no page source table and no report data items,
-    // so the three lookups are empty here by construction.
-    let ctx = SymbolRefCtx {
-        resolver: &resolver,
-        meta,
-        field_types: &empty_ft,
-        page_source_tables: &empty_pst,
-        report_dataitem_tables: &empty_rdt,
-    };
-
+/// alc's `ProfileSymbolReferences/<name>.json` files, read from the finished
+/// symbol file: one per profile, then one per profile extension. Each holds the
+/// object and the page customizations it names. alc looks only at objects
+/// without a namespace.
+pub fn build_profile_symbol_references(symbol_reference: &Value) -> Vec<(String, Vec<u8>)> {
+    let group = |key: &str| symbol_reference[key].as_array();
     let mut out = Vec::new();
-    for o in objects {
-        let group = match o.entry.kind {
-            ObjectKind::Profile => "Profiles",
-            ObjectKind::ProfileExtension => "ProfileExtensions",
-            _ => continue,
-        };
-        let obj = object_json(o, &meta.app_id, &meta.name, &ctx);
-        let mut doc = Map::new();
-        doc.insert(group.into(), json!([obj]));
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(
-            &serde_json::to_vec(&Value::Object(doc))
-                .expect("serde_json::Value serialization cannot fail"),
-        );
-        let filename = format!(
-            "ProfileSymbolReferences/{}.json",
-            metadata_name(&o.entry.name)
-        );
-        out.push((filename, bytes));
+    for key in ["Profiles", "ProfileExtensions"] {
+        for object in group(key).into_iter().flatten() {
+            let customizations: Vec<String> = object["Properties"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|property| property["Name"] == "Customizations")
+                .filter_map(|property| property["Value"].as_str())
+                .flat_map(|names| split_unquoted(names, ','))
+                .map(|name| name.trim().unquote_identifier().to_lowercase())
+                .collect();
+            let named = |page: &&Value| {
+                let name = page["Name"].as_str().unwrap_or_default().to_lowercase();
+                customizations.contains(&name)
+            };
+            let mut doc = Map::new();
+            if let Some(pages) = group("PageCustomizations") {
+                let pages: Vec<&Value> = pages.iter().filter(named).collect();
+                doc.insert("PageCustomizations".into(), json!(pages));
+            }
+            doc.insert(key.into(), json!([object]));
+            let name = metadata_name(object["Name"].as_str().unwrap_or_default());
+            out.push((
+                format!("ProfileSymbolReferences/{name}.json"),
+                format!("\u{feff}{}", Value::Object(doc)).into_bytes(),
+            ));
+        }
     }
     out
 }
 
 type FieldTypes = std::collections::HashMap<(String, String), String>;
 
-/// The five lookups every symbol-reference emitter needs, threaded as one
-/// reference instead of five parameters.
+/// A dataitem of a base report: its table, the dataitem around it and how many
+/// dataitems enclose it.
+struct BaseDataItem {
+    table: String,
+    owner: Option<String>,
+    depth: usize,
+}
+
+type BaseDataItems = std::collections::HashMap<(String, String), BaseDataItem>;
+
+/// The lookups every symbol-reference emitter needs, threaded as one reference.
 struct SymbolRefCtx<'a> {
     resolver: &'a Resolver,
     meta: &'a SymbolRefMeta,
     field_types: &'a FieldTypes,
+    field_ids: &'a std::collections::HashMap<(String, String), i32>,
     page_source_tables: &'a std::collections::HashMap<String, String>,
-    report_dataitem_tables: &'a std::collections::HashMap<(String, String), String>,
+    report_dataitems: &'a BaseDataItems,
+    enum_interfaces: &'a std::collections::HashMap<String, Vec<String>>,
 }
 
 /// The auto-generated strong-name `PublicKeyToken` alc assigns to an inline
@@ -448,15 +464,16 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         resolver,
         field_types,
         page_source_tables,
-        report_dataitem_tables,
+        report_dataitems,
         ..
     } = ctx;
     let e = &obj.entry;
     let mut m = Map::new();
 
     // Extension objects record the base object they extend. Report extensions
-    // name it `Target`; every other extension uses `TargetObject`. A base object
-    // in a *referenced* app is qualified `#<moduleid-no-dashes>#<name>`.
+    // name it `Target`, without its app; every other extension uses
+    // `TargetObject`, where a base object in a *referenced* app is qualified
+    // `#<moduleid-no-dashes>#<name>`.
     if let Some(target) = &e.extends {
         let key = if e.kind == ObjectKind::ReportExtension {
             "Target"
@@ -465,7 +482,10 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         };
         // Extensions name an object of their base kind (a table extension a table).
         let target_kind = e.kind.base_kind().unwrap_or(e.kind);
-        let value = qualified_object_name(target, target_kind, resolver);
+        let value = match target_kind {
+            ObjectKind::Report => target.clone(),
+            _ => qualified_object_name(target, target_kind, resolver),
+        };
         m.insert(key.into(), json!(value));
     }
 
@@ -483,47 +503,48 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         m.insert("Variables".into(), variables_json(&e.variables, resolver));
     }
 
-    if matches!(e.kind, ObjectKind::Page | ObjectKind::PageExtension) {
+    let methods = methods_json(&e.methods, &obj.internal_methods, e, resolver);
+    let is_page = matches!(
+        e.kind,
+        ObjectKind::Page | ObjectKind::PageExtension | ObjectKind::PageCustomization
+    );
+    if is_page && !methods.is_empty() {
+        m.insert("Methods".into(), Value::Array(methods.clone()));
+    }
+
+    let add_in_token = control_addin_public_key_token(app_name);
+    let base_controls = ControlCtx {
+        object_id: e.id,
+        // An extension's `actionref` names an action of its own or of the base page.
+        base_object_id: e
+            .extends
+            .as_deref()
+            .and_then(|page| lookup(resolver, ObjectKind::Page, &page.unquote_identifier()))
+            .map_or(e.id, |page| page.id),
+        own_actions: &declared_actions(obj),
+        add_in_token: &add_in_token,
+        source_table: "",
+        field_types,
+        resolver,
+        locals: &locals,
+        inject_editable_false: false,
+    };
+
+    if e.kind == ObjectKind::Page {
         let source_table = e
             .properties
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
             .map(|p| p.value.unquote_identifier().into_owned())
             .unwrap_or_default();
-        if !obj.page_controls.is_empty() {
-            m.insert(
-                "Controls".into(),
-                Value::Array(
-                    obj.page_controls
-                        .iter()
-                        .map(|c| {
-                            control_json(
-                                c,
-                                &ControlCtx {
-                                    object_id: e.id,
-                                    source_table: &source_table,
-                                    field_types,
-                                    resolver,
-                                    locals: &locals,
-                                    inject_editable_false: false,
-                                },
-                            )
-                        })
-                        .collect(),
-                ),
-            );
-        }
-        if !obj.page_actions.is_empty() {
-            m.insert(
-                "Actions".into(),
-                Value::Array(
-                    obj.page_actions
-                        .iter()
-                        .map(|a| action_json(a, e.id))
-                        .collect(),
-                ),
-            );
-        }
+        insert_controls(
+            &mut m,
+            obj,
+            &ControlCtx {
+                source_table: &source_table,
+                ..base_controls
+            },
+        );
     }
 
     // Page extensions and page customizations record layout change operations
@@ -539,27 +560,44 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             .and_then(|t| page_source_tables.get(&t.unquote_identifier().to_lowercase()))
             .cloned()
             .unwrap_or_default();
-        // alc forces every field added by a page customization non-editable in
-        // the published symbol surface. This remains true for runtime 17.0.
-        let inject_editable_false = e.kind == ObjectKind::PageCustomization;
+        let ctx = ControlCtx {
+            source_table: &base_table,
+            // alc forces every field added by a page customization non-editable in
+            // the published symbol surface. This remains true for runtime 17.0.
+            inject_editable_false: e.kind == ObjectKind::PageCustomization,
+            ..base_controls
+        };
         m.insert(
             "ControlChanges".into(),
             Value::Array(
                 obj.control_changes
                     .iter()
-                    .map(|ch| {
-                        control_change_json(
-                            ch,
-                            &ControlCtx {
-                                object_id: e.id,
-                                source_table: &base_table,
-                                field_types,
-                                resolver,
-                                locals: &locals,
-                                inject_editable_false,
-                            },
-                        )
-                    })
+                    .map(|change| control_change_json(change, &ctx))
+                    .collect(),
+            ),
+        );
+    }
+
+    // alc does not record a move of an action.
+    let action_changes: Vec<Value> = obj
+        .action_changes
+        .iter()
+        .filter(|change| !is_move_keyword(&change.kind))
+        .map(|change| action_change_json(change, &base_controls))
+        .collect();
+    if !action_changes.is_empty() {
+        m.insert("ActionChanges".into(), Value::Array(action_changes));
+    }
+    if !obj.views.is_empty() {
+        m.insert("Views".into(), views_json(&obj.views, &base_controls));
+    }
+    if !obj.view_changes.is_empty() {
+        m.insert(
+            "ViewChanges".into(),
+            Value::Array(
+                obj.view_changes
+                    .iter()
+                    .map(|change| view_change_json(change, &base_controls))
                     .collect(),
             ),
         );
@@ -569,29 +607,32 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         // alc always emits a report's request page (an empty one when the report
         // declares no `requestpage`); `Controls` appears only when non-empty.
         let mut request_page = Map::new();
-        if !obj.page_controls.is_empty() {
+        let page = &obj.request_page;
+        let page_locals: LocalTypes = e
+            .variables
+            .iter()
+            .chain(&page.variables)
+            .map(|v| (v.name.to_lowercase(), v.type_name.clone()))
+            .collect();
+        insert_controls(
+            &mut request_page,
+            obj,
+            &ControlCtx {
+                locals: &page_locals,
+                ..base_controls
+            },
+        );
+        if !page.variables.is_empty() {
             request_page.insert(
-                "Controls".into(),
-                Value::Array(
-                    obj.page_controls
-                        .iter()
-                        .map(|c| {
-                            control_json(
-                                c,
-                                &ControlCtx {
-                                    object_id: e.id,
-                                    source_table: "",
-                                    field_types,
-                                    resolver,
-                                    locals: &locals,
-                                    inject_editable_false: false,
-                                },
-                            )
-                        })
-                        .collect(),
-                ),
+                "Variables".into(),
+                variables_json(&page.variables, resolver),
             );
         }
+        let methods = methods_json(&page.methods, &page.internal_methods, e, resolver);
+        if !methods.is_empty() {
+            request_page.insert("Methods".into(), Value::Array(methods));
+        }
+        insert_properties(&mut request_page, &page.properties, property_json);
         request_page.insert("Id".into(), json!(0));
         request_page.insert("Name".into(), json!("RequestOptionsPage"));
         m.insert("RequestPage".into(), Value::Object(request_page));
@@ -600,11 +641,13 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             Value::Array(
                 obj.query_elements
                     .iter()
-                    .map(|el| report_dataitem_json(el, e.id, field_types, resolver))
+                    .map(|el| {
+                        report_dataitem_json(el, "Report", e.id, None, 0, field_types, resolver)
+                    })
                     .collect(),
             ),
         );
-        m.insert("Labels".into(), json!([]));
+        m.insert("Labels".into(), report_labels_json(&obj.report_labels));
         m.insert("Layouts".into(), report_layouts_json(&obj.report_layouts));
     }
 
@@ -620,25 +663,13 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             let control_changes: Vec<Value> = obj
                 .control_changes
                 .iter()
-                .map(|ch| {
-                    control_change_json(
-                        ch,
-                        &ControlCtx {
-                            object_id: e.id,
-                            source_table: "",
-                            field_types,
-                            resolver,
-                            locals: &locals,
-                            inject_editable_false: false,
-                        },
-                    )
-                })
+                .map(|change| control_change_json(change, &base_controls))
                 .collect();
             m.insert(
                 "RequestPage".into(),
                 json!({
                     "ControlChanges": control_changes,
-                    "ReferenceSourceFileName": obj.source_file,
+                    "ReferenceSourceFileName": source_file_reference(&obj.source_file),
                     "Name": "RequestPageExtension",
                 }),
             );
@@ -649,24 +680,38 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         let dataitems: Vec<Value> = obj
             .dataset_changes
             .iter()
-            .flat_map(|dc| dc.dataitems.iter())
-            .map(|el| report_dataitem_json(el, e.id, field_types, resolver))
+            .flat_map(|dc| {
+                let anchor = report_dataitems.get(&(base_report.clone(), dc.anchor.to_lowercase()));
+                let depth = anchor.map_or(0, |item| item.depth);
+                // `addafter` and `addbefore` put the dataitem next to the anchor.
+                let (owner, depth) = if matches!(dc.kind.as_str(), "addbefore" | "addafter") {
+                    (anchor.and_then(|item| item.owner.as_deref()), depth)
+                } else {
+                    (Some(dc.anchor.as_str()), depth + 1)
+                };
+                dc.dataitems.iter().map(move |item| (item, owner, depth))
+            })
+            .map(|(el, owner, depth)| {
+                report_dataitem_json(
+                    el,
+                    "ReportExtension",
+                    e.id,
+                    owner,
+                    depth,
+                    field_types,
+                    resolver,
+                )
+            })
             .collect();
         m.insert("DataItems".into(), Value::Array(dataitems));
         let mut columns: Vec<Value> = Vec::new();
         for dc in &obj.dataset_changes {
-            let table = report_dataitem_tables
+            let table = report_dataitems
                 .get(&(base_report.clone(), dc.anchor.to_lowercase()))
-                .cloned()
+                .map(|item| item.table.to_lowercase())
                 .unwrap_or_default();
-            for (name, source) in &dc.columns {
-                let ty = field_types
-                    .get(&(
-                        table.to_lowercase(),
-                        source.unquote_identifier().to_lowercase(),
-                    ))
-                    .cloned()
-                    .unwrap_or_else(|| "None".to_string());
+            for QueryColumn { name, source, .. } in &dc.columns {
+                let ty = column_type(source.as_deref(), &table, field_types);
                 columns.push(json!({
                     "OwningDataItemName": dc.anchor,
                     "TypeDefinition": type_def_json(&ty, resolver),
@@ -676,8 +721,25 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             }
         }
         m.insert("Columns".into(), Value::Array(columns));
-        m.insert("Labels".into(), json!([]));
+        m.insert("Labels".into(), report_labels_json(&obj.report_labels));
         m.insert("Layouts".into(), report_layouts_json(&obj.report_layouts));
+    }
+    if matches!(e.kind, ObjectKind::Enum | ObjectKind::EnumExtension) {
+        let interfaces = implemented_interfaces(e, ctx);
+        let values: Vec<Value> = e
+            .enum_values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let props = obj
+                    .enum_value_properties
+                    .get(i)
+                    .map(|p| p.as_slice())
+                    .unwrap_or(&[]);
+                enum_value_json(v, props, &interfaces, resolver)
+            })
+            .collect();
+        m.insert("Values".into(), Value::Array(values));
     }
     if !e.implements.is_empty() {
         m.insert("ImplementedInterfaces".into(), json!(e.implements));
@@ -697,18 +759,18 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     if !obj.field_groups.is_empty() {
         m.insert(
             "FieldGroups".into(),
-            Value::Array(
-                obj.field_groups
-                    .iter()
-                    .map(|g| json!({ "FieldNames": g.field_names, "Name": g.name }))
-                    .collect(),
-            ),
+            Value::Array(obj.field_groups.iter().map(key_json).collect()),
         );
     }
     if e.kind == ObjectKind::Query {
         m.insert(
             "Elements".into(),
-            Value::Array(obj.query_elements.iter().map(query_element_json).collect()),
+            Value::Array(
+                obj.query_elements
+                    .iter()
+                    .map(|el| query_element_json(el, resolver))
+                    .collect(),
+            ),
         );
     }
     if matches!(
@@ -725,35 +787,8 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
             ),
         );
     }
-    if matches!(e.kind, ObjectKind::Enum | ObjectKind::EnumExtension) {
-        let values: Vec<Value> = e
-            .enum_values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let props = obj
-                    .enum_value_properties
-                    .get(i)
-                    .map(|p| p.as_slice())
-                    .unwrap_or(&[]);
-                enum_value_json(v, props)
-            })
-            .collect();
-        m.insert("Values".into(), Value::Array(values));
-    }
-    // alc emits only the public method surface — `local` procedures are excluded.
-    let public_methods: Vec<&MethodSymbol> = e.methods.iter().filter(|mth| !mth.is_local).collect();
-    if !public_methods.is_empty() {
-        let is_interface = e.kind == ObjectKind::Interface;
-        m.insert(
-            "Methods".into(),
-            Value::Array(
-                public_methods
-                    .iter()
-                    .map(|mth| method_json(mth, e.id, is_interface, resolver))
-                    .collect(),
-            ),
-        );
+    if !is_page && !methods.is_empty() && e.kind != ObjectKind::ControlAddIn {
+        m.insert("Methods".into(), Value::Array(methods.clone()));
     }
     // ControlAddIns carry an assembly identity instead of object members. An
     // explicit `PublicKeyToken` property (external add-ins) is used as-is;
@@ -773,15 +808,38 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
         if metadata_name != e.name {
             m.insert("MetadataName".into(), json!(metadata_name));
         }
+        if !methods.is_empty() {
+            m.insert("Methods".into(), Value::Array(methods.clone()));
+        }
+        // alc writes the name and parameters of an event.
+        let events: Vec<Value> = obj
+            .add_in_events
+            .iter()
+            .map(|event| {
+                let mut m = Map::new();
+                insert_parameters(&mut m, event, resolver);
+                m.insert("Name".into(), json!(event.name));
+                Value::Object(m)
+            })
+            .collect();
+        if !events.is_empty() {
+            m.insert("Events".into(), Value::Array(events));
+        }
     }
-    m.insert("ReferenceSourceFileName".into(), json!(obj.source_file));
+    m.insert(
+        "ReferenceSourceFileName".into(),
+        json!(source_file_reference(&obj.source_file)),
+    );
+    if e.kind == ObjectKind::Page && has_action_refs(obj) {
+        m.insert("HasActionsV2".into(), json!(true));
+    }
     if !e.properties.is_empty() && e.kind != ObjectKind::ControlAddIn {
         m.insert(
             "Properties".into(),
             Value::Array(
                 e.properties
                     .iter()
-                    .map(|p| object_property_json(p, resolver))
+                    .map(|p| object_property_json(p, e, ctx))
                     .collect(),
             ),
         );
@@ -795,6 +853,121 @@ fn object_json(obj: &EmitObject, app_id: &str, app_name: &str, ctx: &SymbolRefCt
     }
     m.insert("Name".into(), json!(e.name));
     Value::Object(m)
+}
+
+/// The procedures another object can use. A local procedure is left out unless
+/// it publishes an event, which subscribers name.
+fn methods_json(
+    methods: &[MethodSymbol],
+    internal: &[bool],
+    owner: &SymbolEntry,
+    resolver: &Resolver,
+) -> Vec<Value> {
+    methods
+        .iter()
+        .enumerate()
+        .filter(|(_, mth)| !mth.is_local || is_event_publisher(mth))
+        .map(|(index, mth)| {
+            let is_internal = internal.get(index) == Some(&true);
+            method_json(mth, owner.id, is_internal, owner.kind, resolver)
+        })
+        .collect()
+}
+
+/// Every action of an object, with the actions its extension changes add.
+fn action_nodes(obj: &EmitObject) -> Vec<&PageControl> {
+    let mut pending: Vec<&PageControl> = obj
+        .page_actions
+        .iter()
+        .chain(
+            obj.action_changes
+                .iter()
+                .flat_map(|change| &change.controls),
+        )
+        .collect();
+    let mut nodes = Vec::new();
+    while let Some(node) = pending.pop() {
+        pending.extend(&node.children);
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn declared_actions(obj: &EmitObject) -> std::collections::HashSet<String> {
+    action_nodes(obj)
+        .iter()
+        .map(|node| node.name.to_lowercase())
+        .collect()
+}
+
+fn has_action_refs(obj: &EmitObject) -> bool {
+    action_nodes(obj)
+        .iter()
+        .any(|node| node.keyword == "actionref")
+}
+
+/// Split on `separator` outside quoted names.
+fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
+    let mut quoted = false;
+    text.split(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        c == separator && !quoted
+    })
+    .collect()
+}
+
+/// The interfaces of an enum, or of the enum an extension extends. `None` when
+/// that enum is in another app, whose symbols do not carry the list here.
+fn implemented_interfaces(e: &SymbolEntry, ctx: &SymbolRefCtx<'_>) -> Option<Vec<String>> {
+    match &e.extends {
+        Some(base) => ctx
+            .enum_interfaces
+            .get(&base.unquote_identifier().to_lowercase())
+            .cloned(),
+        None => Some(e.implements.clone()),
+    }
+}
+
+/// `IA = "Impl A", IB = "Impl B"` as alc writes it: the codeunit id for each
+/// interface of the enum in declaration order, 0 for one that is not named.
+fn implementation_ids(
+    value: &str,
+    interfaces: &Option<Vec<String>>,
+    resolver: &Resolver,
+) -> String {
+    let key = |name: &str| {
+        split_unquoted(name, '.')
+            .last()
+            .map(|part| part.trim().unquote_identifier().to_lowercase())
+            .unwrap_or_default()
+    };
+    let named: Vec<(String, i32)> = split_unquoted(value, ',')
+        .iter()
+        .filter_map(|pair| {
+            let parts = split_unquoted(pair, '=');
+            let [interface, codeunit] = parts.as_slice() else {
+                return None;
+            };
+            let id = lookup(resolver, ObjectKind::Codeunit, &key(codeunit)).map_or(0, |c| c.id);
+            Some((key(interface), id))
+        })
+        .collect();
+    let ids: Vec<String> = match interfaces {
+        Some(interfaces) => interfaces
+            .iter()
+            .map(|interface| {
+                named
+                    .iter()
+                    .find(|(name, _)| *name == key(interface))
+                    .map_or(0, |(_, id)| *id)
+                    .to_string()
+            })
+            .collect(),
+        None => named.iter().map(|(_, id)| id.to_string()).collect(),
+    };
+    ids.join(",")
 }
 
 /// Objects with a declared id use it. Interfaces have no declared id in AL, so
@@ -897,7 +1070,7 @@ fn guid_to_bytes_le(guid: &str) -> Option<[u8; 16]> {
 
 /// The method's effective return type: an explicit one, or the implicit
 /// `Boolean` of a `[TryFunction]`.
-fn effective_return_type(mth: &MethodSymbol) -> Option<String> {
+pub(crate) fn effective_return_type(mth: &MethodSymbol) -> Option<String> {
     if let Some(rt) = &mth.return_type {
         return Some(rt.clone());
     }
@@ -914,28 +1087,25 @@ fn effective_return_type(mth: &MethodSymbol) -> Option<String> {
 fn method_json(
     mth: &MethodSymbol,
     object_id: i32,
-    is_interface: bool,
+    is_internal: bool,
+    kind: ObjectKind,
     resolver: &Resolver,
 ) -> Value {
     let mut m = Map::new();
+    if is_internal {
+        m.insert("IsInternal".into(), json!(true));
+    }
+    if mth.is_local {
+        m.insert("IsLocal".into(), json!(true));
+    }
     if let Some(rt) = effective_return_type(mth) {
         m.insert("ReturnTypeDefinition".into(), type_def_json(&rt, resolver));
     }
-    if is_interface {
-        // alc records interface methods with MethodKind 5 (interface method).
+    if matches!(kind, ObjectKind::Interface | ObjectKind::ControlAddIn) {
+        // alc's kind for a method that is declared without a body.
         m.insert("MethodKind".into(), json!(5));
     }
-    if !mth.parameters.is_empty() {
-        m.insert(
-            "Parameters".into(),
-            Value::Array(
-                mth.parameters
-                    .iter()
-                    .map(|p| param_json(p, resolver))
-                    .collect(),
-            ),
-        );
-    }
+    insert_parameters(&mut m, mth, resolver);
     if !mth.attributes.is_empty() {
         m.insert(
             "Attributes".into(),
@@ -947,19 +1117,45 @@ fn method_json(
     Value::Object(m)
 }
 
-fn method_id_for(mth: &MethodSymbol, object_id: i32, resolver: &Resolver) -> i32 {
+fn insert_parameters(m: &mut Map<String, Value>, mth: &MethodSymbol, resolver: &Resolver) {
+    if !mth.parameters.is_empty() {
+        m.insert(
+            "Parameters".into(),
+            Value::Array(
+                mth.parameters
+                    .iter()
+                    .map(|p| param_json(p, resolver))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+/// Whether a procedure publishes an event.
+pub(crate) fn is_event_publisher(mth: &MethodSymbol) -> bool {
+    mth.attributes.iter().any(|attribute| {
+        ["IntegrationEvent", "BusinessEvent", "InternalEvent"]
+            .iter()
+            .any(|event| attribute.name.eq_ignore_ascii_case(event))
+    })
+}
+
+pub(crate) fn method_id_for(mth: &MethodSymbol, object_id: i32, resolver: &Resolver) -> i32 {
     let return_kind = effective_return_type(mth)
         .as_deref()
-        .map(nav_kind)
+        .map(|return_type| nav_kind(&TypeShape::parse(return_type)))
         .unwrap_or(0); // None = 0
     let disambiguate = method_requires_disambiguation(mth);
     let params: Vec<ParamSig> = mth
         .parameters
         .iter()
-        .map(|p| ParamSig {
-            kind: param_kind_for_hash(&p.type_name),
-            is_var: p.is_var,
-            subtype_hash: subtype_hash_for(&p.type_name, resolver),
+        .map(|p| {
+            let shape = TypeShape::parse(&p.type_name);
+            ParamSig {
+                kind: param_kind_for_hash(&shape),
+                is_var: p.is_var,
+                subtype_hash: subtype_hash_for(&shape, resolver),
+            }
         })
         .collect();
     method_id(
@@ -980,7 +1176,8 @@ fn method_requires_disambiguation(mth: &MethodSymbol) -> bool {
     }
     mth.parameters
         .iter()
-        .any(|p| is_subtype_kind(&base_type_name(&p.type_name)))
+        .map(|p| TypeShape::parse(&p.type_name))
+        .any(|shape| shape.dimensions.is_empty() && is_subtype_kind(shape.keyword()))
 }
 
 fn is_event_or_subscriber(mth: &MethodSymbol) -> bool {
@@ -1017,52 +1214,91 @@ fn is_subtype_kind(base: &str) -> bool {
     )
 }
 
-/// alc's `GetSubTypeHashCodeForNewVersions` (top-level): the referenced object's
-/// id for object-reference kinds, `FNV(name)` for an interface, `1` for scalars.
-fn subtype_hash_for(type_str: &str, resolver: &Resolver) -> i32 {
-    let (_, subtype) = split_type(type_str);
-    match base_type_name(type_str).to_ascii_lowercase().as_str() {
+/// alc's `GetSubTypeHashCodeForNewVersions`: the referenced object's id for an
+/// object type, the hash of the name for an interface, a hash over the arguments
+/// for `List` and `Dictionary`, and 1 for every other parameter type.
+fn subtype_hash_for(shape: &TypeShape, resolver: &Resolver) -> i32 {
+    if !shape.dimensions.is_empty() {
+        return 1;
+    }
+    subject_hash(shape, resolver).unwrap_or(1)
+}
+
+fn subject_hash(shape: &TypeShape, resolver: &Resolver) -> Option<i32> {
+    match shape.keyword().to_ascii_lowercase().as_str() {
         "record" | "table" | "codeunit" | "page" | "xmlport" | "query" | "enum" | "testpage"
-        | "testrequestpage" => subtype
-            .as_deref()
-            .zip(type_keyword_kind(&base_type_name(type_str)))
-            .and_then(|(s, kind)| lookup_subtype(resolver, kind, s).map(|r| r.id))
-            .unwrap_or(0),
-        // Interface: FNV of the name (NOT upper-cased, unlike method names).
-        "interface" => subtype
-            .as_deref()
-            .map(|s| fnv1_hash(subtype_object_name(s)))
-            .unwrap_or(0),
-        _ => 1,
+        | "testrequestpage" => Some(lookup_subject(resolver, shape).map_or(0, |found| found.id)),
+        "interface" => Some(
+            shape
+                .subject
+                .as_ref()
+                .and_then(TypeSubject::object_name)
+                .map_or(0, fnv1_hash),
+        ),
+        "list" | "dictionary" => Some(generic_hash(shape, resolver)),
+        _ => None,
     }
 }
 
-/// The base type keyword of an AL type string (before any `[len]` or subtype).
-fn base_type_name(type_str: &str) -> String {
-    let (base, _) = split_type(type_str);
-    base.split('[').next().unwrap_or(&base).trim().to_string()
+/// The hash of a `List` or `Dictionary` type (alc from runtime 11.0): its kind,
+/// the symbol kind of each argument (with the id for an enum), then each
+/// argument's own hash.
+fn generic_hash(shape: &TypeShape, resolver: &Resolver) -> i32 {
+    const NAMED_TYPE: i32 = 2;
+    const CODEUNIT: i32 = 11;
+    const ENUM: i32 = 22;
+    const INTERFACE: i32 = 25;
+
+    let arguments = &shape.arguments;
+    let mut hash = combine_hash(nav_kind(shape), arguments.len() as i32);
+    for argument in arguments {
+        let keyword = argument.keyword();
+        if keyword.eq_ignore_ascii_case("Enum") {
+            let id = lookup_subject(resolver, argument).map_or(0, |found| found.id);
+            hash = combine_hash(combine_hash(hash, ENUM), id);
+        } else if keyword.eq_ignore_ascii_case("Interface") {
+            hash = combine_hash(hash, INTERFACE);
+        } else if keyword.eq_ignore_ascii_case("Codeunit") {
+            hash = combine_hash(hash, CODEUNIT);
+        } else {
+            hash = combine_hash(hash, NAMED_TYPE);
+        }
+    }
+    for argument in arguments {
+        let argument_hash = subject_hash(argument, resolver).unwrap_or_else(|| {
+            let kind = nav_kind(argument);
+            argument
+                .length()
+                .map_or(kind, |length| combine_hash(kind, length))
+        });
+        hash = combine_hash(hash, argument_hash);
+    }
+    hash
 }
 
-/// The `NavTypeKind` id for an AL type string, from the generated
-/// `nav_type_kinds` data. Unknown types fall back to `None` (0).
-fn nav_kind(type_str: &str) -> i32 {
-    nav_type_kind_id(&base_type_name(type_str)).unwrap_or(0)
+/// The `NavTypeKind` id of a type, from the generated `nav_type_kinds` data.
+/// Unknown types have the id 0.
+fn nav_kind(shape: &TypeShape) -> i32 {
+    const ARRAY: i32 = 1;
+    if !shape.dimensions.is_empty() {
+        return ARRAY;
+    }
+    nav_type_kind_id(shape.keyword()).unwrap_or(0)
 }
 
-/// The parameter `NavTypeKind` id as it enters the method-id hash. alc masks the
-/// `_ReturnValue`/`_ClrOption` flag bits (`~0x80001`) for the object-reference /
-/// complex kinds in `ReturnValuesAddedForRuntimeVersion7` (`IgnoreReturnValue`).
-fn param_kind_for_hash(type_str: &str) -> i32 {
-    let kind = nav_kind(type_str);
-    if ignore_return_value(&base_type_name(type_str)) {
-        kind & !0x0008_0001
+/// The parameter `NavTypeKind` id as it enters the method-id hash. alc clears the
+/// `_ReturnValue` flag (`0x80000`) for the kinds that `ignore_return_value` lists.
+fn param_kind_for_hash(shape: &TypeShape) -> i32 {
+    let kind = nav_kind(shape);
+    if shape.dimensions.is_empty() && ignore_return_value(shape.keyword()) {
+        kind & !0x0008_0000
     } else {
         kind
     }
 }
 
 /// alc's `ReturnValuesAddedForRuntimeVersion7` set — the kinds whose param hash
-/// masks the flag bits. RE'd from the compiler (not AL language data).
+/// clears the flag. Read from the compiler (not AL language data).
 fn ignore_return_value(base: &str) -> bool {
     matches!(
         base.to_ascii_lowercase().as_str(),
@@ -1115,36 +1351,31 @@ fn param_json(p: &ParameterSymbol, resolver: &Resolver) -> Value {
 /// Split an `OptionMembers` property value into its members, each unquoted
 /// (`" ",Red` → `[" ", "Red"]`).
 fn option_members(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(|m| m.trim_matches('"').trim_matches('\'').to_string())
-        .collect()
+    TypeShape::parse(&format!("Option {value}")).option_members
+}
+
+/// A field's type with the members of its `OptionMembers` property.
+pub(crate) fn field_type_text(f: &FieldSymbol) -> String {
+    let mut shape = TypeShape::parse(&f.type_name);
+    if shape.name != "Option" {
+        return f.type_name.clone();
+    }
+    if let Some(members) = f
+        .properties
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("OptionMembers"))
+    {
+        shape.option_members = option_members(&members.value);
+    }
+    shape.to_text()
 }
 
 fn field_json(f: &FieldSymbol, resolver: &Resolver) -> Value {
     let mut m = Map::new();
-    let mut type_def = type_def_json(&f.type_name, resolver);
-    // An Option field embeds its members inside the TypeDefinition (after Name).
-    if base_type_name(&f.type_name).eq_ignore_ascii_case("Option") {
-        if let Some(p) = f
-            .properties
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case("OptionMembers"))
-        {
-            if let Some(obj) = type_def.as_object_mut() {
-                obj.insert(
-                    "OptionMembers".into(),
-                    Value::Array(
-                        option_members(&p.value)
-                            .into_iter()
-                            .map(Value::String)
-                            .collect(),
-                    ),
-                );
-            }
-        }
-    }
-    m.insert("TypeDefinition".into(), type_def);
+    m.insert(
+        "TypeDefinition".into(),
+        type_def_json(&field_type_text(f), resolver),
+    );
     if !f.properties.is_empty() {
         m.insert(
             "Properties".into(),
@@ -1215,6 +1446,12 @@ type LocalTypes = std::collections::HashMap<String, String>;
 #[derive(Clone, Copy)]
 struct ControlCtx<'a> {
     object_id: i32,
+    /// The extended page, or the object itself.
+    base_object_id: i32,
+    /// Lower case names of the actions the object declares.
+    own_actions: &'a std::collections::HashSet<String>,
+    /// The token of the control add-ins in this app.
+    add_in_token: &'a str,
     source_table: &'a str,
     field_types: &'a FieldTypes,
     resolver: &'a Resolver,
@@ -1252,31 +1489,50 @@ fn resolve_field_type(
 fn control_property_json(p: &PropertyValue) -> Value {
     let value = if p.name.eq_ignore_ascii_case("ApplicationArea") {
         format!("#{}", p.value)
+    } else if EXPRESSION_PROPERTIES
+        .iter()
+        .any(|name| p.name.eq_ignore_ascii_case(name))
+    {
+        p.value.clone()
     } else {
         normalize_property_value(&p.value)
     };
     json!({ "Name": p.name, "Value": value })
 }
 
-/// Properties on a `modify(...)` change keep boolean literals as written
-/// (`true`/`false`), unlike ordinary object/control properties (`1`/`0`).
-fn control_change_property_json(p: &PropertyValue) -> Value {
-    let value = if p.name.eq_ignore_ascii_case("ApplicationArea") {
-        format!("#{}", p.value)
-    } else {
-        p.value.clone()
-    };
-    json!({ "Name": p.name, "Value": value })
+/// Control and action properties that take a Boolean expression. alc writes the
+/// expression as it stands in the source, a plain `false` included.
+const EXPRESSION_PROPERTIES: &[&str] = &[
+    "Editable",
+    "Enabled",
+    "HideValue",
+    "QuickEntry",
+    "ShowMandatory",
+    "StyleExpr",
+    "Visible",
+];
+
+/// alc's number of a system part.
+fn system_part_kind(name: &str) -> Option<i32> {
+    match name.to_ascii_lowercase().as_str() {
+        "notes" => Some(1),
+        "links" => Some(2),
+        "mynotes" => Some(3),
+        "outlook" => Some(4),
+        _ => None,
+    }
 }
 
 fn control_json(c: &PageControl, ctx: &ControlCtx<'_>) -> Value {
     let ControlCtx {
         object_id,
+        add_in_token,
         source_table,
         field_types,
         resolver,
         locals,
         inject_editable_false,
+        ..
     } = *ctx;
     let mut m = Map::new();
     let kind = control_kind(&c.keyword);
@@ -1289,6 +1545,33 @@ fn control_json(c: &PageControl, ctx: &ControlCtx<'_>) -> Value {
             Value::Array(c.children.iter().map(|ch| control_json(ch, ctx)).collect()),
         );
     }
+    if !c.actions.is_empty() {
+        m.insert("Actions".into(), actions_json(&c.actions, ctx));
+    }
+    if let (true, Some(page)) = (c.keyword == "part", &c.source_expr) {
+        if let Some(page) = lookup_subject(resolver, &TypeShape::parse(&format!("Page {page}"))) {
+            m.insert(
+                "RelatedPagePartId".into(),
+                json!({ "Name": "", "Id": page.id }),
+            );
+        }
+    }
+    if let (true, Some(add_in)) = (c.keyword == "usercontrol", &c.source_expr) {
+        let name = unquote(add_in);
+        m.insert(
+            "RelatedControlAddIn".into(),
+            json!(qualified_object_name(
+                &name,
+                ObjectKind::ControlAddIn,
+                resolver
+            )),
+        );
+        if lookup(resolver, ObjectKind::ControlAddIn, &name)
+            .is_some_and(|add_in| add_in.module_id.is_none())
+        {
+            m.insert("RelatedControlAddInPublicKey".into(), json!(add_in_token));
+        }
+    }
     // Fields carry the resolved source type + a SourceExpression property;
     // containers get TypeDefinition None.
     if c.keyword == "field" {
@@ -1296,6 +1579,15 @@ fn control_json(c: &PageControl, ctx: &ControlCtx<'_>) -> Value {
         m.insert("TypeDefinition".into(), type_def_json(&ty, resolver));
     } else {
         m.insert("TypeDefinition".into(), json!({ "Name": "None" }));
+    }
+    let part = c.source_expr.as_deref().map(str::trim).unwrap_or_default();
+    if c.keyword == "systempart" {
+        if let Some(kind) = system_part_kind(&unquote(part)) {
+            m.insert("SystemPartKind".into(), json!(kind));
+        }
+    }
+    if c.keyword == "chartpart" {
+        m.insert("ChartPartId".into(), json!(unquote(part)));
     }
     let mut props: Vec<Value> = c.properties.iter().map(control_property_json).collect();
     // Page customizations force added fields non-editable (runtime < 16.0) unless
@@ -1312,6 +1604,15 @@ fn control_json(c: &PageControl, ctx: &ControlCtx<'_>) -> Value {
     if c.keyword == "field" {
         if let Some(expr) = &c.source_expr {
             props.push(json!({ "Name": "SourceExpression", "Value": expr }));
+        }
+    }
+    for (keyword, property, part_type) in [
+        ("systempart", "SystemPartId", "System"),
+        ("chartpart", "ChartPartId", "Chart"),
+    ] {
+        if c.keyword == keyword {
+            props.push(json!({ "Name": property, "Value": part }));
+            props.push(json!({ "Name": "PartType", "Value": part_type }));
         }
     }
     if !props.is_empty() {
@@ -1348,44 +1649,113 @@ fn control_change_json(ch: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
     if !ch.properties.is_empty() {
         m.insert(
             "Properties".into(),
-            Value::Array(
-                ch.properties
-                    .iter()
-                    .map(control_change_property_json)
-                    .collect(),
-            ),
+            Value::Array(ch.properties.iter().map(control_property_json).collect()),
         );
     }
-    // A modify operation publishes its direct properties and has no Controls
-    // member. Add/move operations retain the Controls collection.
-    if !ch.kind.eq_ignore_ascii_case("modify") {
+    if !controls.is_empty() {
         m.insert("Controls".into(), Value::Array(controls));
     }
     Value::Object(m)
 }
 
-fn action_json(a: &PageControl, object_id: i32) -> Value {
+fn action_change_json(change: &ControlChange, ctx: &ControlCtx<'_>) -> Value {
+    let mut m = Map::new();
+    m.insert("Anchor".into(), json!(change.anchor));
+    m.insert("ChangeKind".into(), json!(change_kind(&change.kind)));
+    insert_properties(&mut m, &change.properties, control_property_json);
+    if !change.controls.is_empty() {
+        m.insert("Actions".into(), actions_json(&change.controls, ctx));
+    }
+    Value::Object(m)
+}
+
+/// The controls and actions of a page, or of a report's request page.
+fn insert_controls(m: &mut Map<String, Value>, obj: &EmitObject, ctx: &ControlCtx<'_>) {
+    if !obj.page_controls.is_empty() {
+        m.insert(
+            "Controls".into(),
+            Value::Array(
+                obj.page_controls
+                    .iter()
+                    .map(|control| control_json(control, ctx))
+                    .collect(),
+            ),
+        );
+    }
+    if !obj.page_actions.is_empty() {
+        m.insert("Actions".into(), actions_json(&obj.page_actions, ctx));
+    }
+}
+
+fn view_change_json(change: &ViewChange, ctx: &ControlCtx<'_>) -> Value {
+    let mut m = Map::new();
+    if !change.anchor.is_empty() {
+        m.insert("Anchor".into(), json!(change.anchor));
+    }
+    m.insert("ChangeKind".into(), json!(change_kind(&change.kind)));
+    m.insert("Views".into(), views_json(&change.views, ctx));
+    Value::Object(m)
+}
+
+fn views_json(views: &[PageView], ctx: &ControlCtx<'_>) -> Value {
+    Value::Array(views.iter().map(|view| view_json(view, ctx)).collect())
+}
+
+fn view_json(view: &PageView, ctx: &ControlCtx<'_>) -> Value {
+    let mut m = Map::new();
+    if !view.control_changes.is_empty() {
+        m.insert(
+            "ControlChanges".into(),
+            Value::Array(
+                view.control_changes
+                    .iter()
+                    .map(|change| control_change_json(change, ctx))
+                    .collect(),
+            ),
+        );
+    }
+    insert_properties(&mut m, &view.properties, property_json);
+    m.insert("Id".into(), json!(member_id_for(ctx.object_id, &view.name)));
+    m.insert("Name".into(), json!(view.name));
+    Value::Object(m)
+}
+
+fn actions_json(actions: &[PageControl], ctx: &ControlCtx<'_>) -> Value {
+    Value::Array(
+        actions
+            .iter()
+            .map(|action| action_json(action, ctx))
+            .collect(),
+    )
+}
+
+fn action_json(a: &PageControl, ctx: &ControlCtx<'_>) -> Value {
     let mut m = Map::new();
     let kind = action_kind(&a.keyword);
     if kind != 0 {
         m.insert("Kind".into(), json!(kind));
     }
     if !a.children.is_empty() {
-        m.insert(
-            "Actions".into(),
-            Value::Array(
-                a.children
-                    .iter()
-                    .map(|ch| action_json(ch, object_id))
-                    .collect(),
-            ),
-        );
+        m.insert("Actions".into(), actions_json(&a.children, ctx));
     }
-    let props: Vec<Value> = a.properties.iter().map(control_property_json).collect();
-    if !props.is_empty() {
-        m.insert("Properties".into(), Value::Array(props));
+    if let (true, Some(target)) = (a.keyword == "actionref", &a.source_expr) {
+        let target = unquote(target);
+        let owner = if ctx.own_actions.contains(&target.to_lowercase()) {
+            ctx.object_id
+        } else {
+            ctx.base_object_id
+        };
+        m.insert("TargetId".into(), json!(member_id_for(owner, &target)));
+        m.insert("TargetName".into(), json!(target));
     }
-    m.insert("Id".into(), json!(member_id_for(object_id, &a.name)));
+    // `Visible` of an `actionref` takes a constant, not an expression.
+    let property = if a.keyword == "actionref" {
+        property_json
+    } else {
+        control_property_json
+    };
+    insert_properties(&mut m, &a.properties, property);
+    m.insert("Id".into(), json!(member_id_for(ctx.object_id, &a.name)));
     m.insert("Name".into(), json!(a.name));
     Value::Object(m)
 }
@@ -1492,59 +1862,106 @@ fn report_layouts_json(layouts: &[ReportLayout]) -> Value {
     )
 }
 
-/// An object's global variables, in alc's `Variables` shape.
-fn variables_json(vars: &[VariableSymbol], resolver: &Resolver) -> Value {
+fn report_labels_json(labels: &[String]) -> Value {
     Value::Array(
-        vars.iter()
-            .map(|v| json!({ "TypeDefinition": type_def_json(&v.type_name, resolver), "Name": v.name }))
+        labels
+            .iter()
+            .map(|name| json!({ "Id": member_id(name), "Name": name }))
             .collect(),
     )
 }
 
-/// Record each report dataitem's related table (recursively), keyed by
-/// `(report name, dataitem name)`, for resolving report-extension column types.
-fn collect_dataitem_tables(
+/// An object's global variables, in alc's `Variables` shape.
+fn variables_json(vars: &[VariableSymbol], resolver: &Resolver) -> Value {
+    Value::Array(
+        vars.iter()
+            .map(|v| {
+                let mut m = Map::new();
+                m.insert(
+                    "TypeDefinition".into(),
+                    type_def_json(&v.type_name, resolver),
+                );
+                if v.is_protected {
+                    m.insert("Protected".into(), json!(true));
+                }
+                m.insert("Name".into(), json!(v.name));
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// Record each report dataitem by `(report name, dataitem name)`.
+fn collect_base_dataitems(
     els: &[QueryElement],
     report: &str,
-    map: &mut std::collections::HashMap<(String, String), String>,
+    owner: Option<&str>,
+    depth: usize,
+    map: &mut BaseDataItems,
 ) {
     for el in els {
-        if let Some(rt) = &el.related_table {
-            map.insert((report.to_string(), el.name.to_lowercase()), rt.clone());
-        }
-        collect_dataitem_tables(&el.children, report, map);
+        map.insert(
+            (report.to_string(), el.name.to_lowercase()),
+            BaseDataItem {
+                table: el.related_table.clone().unwrap_or_default(),
+                owner: owner.map(str::to_string),
+                depth,
+            },
+        );
+        collect_base_dataitems(&el.children, report, Some(&el.name), depth + 1, map);
     }
 }
 
+/// The type of a report column, when its source is a field of the dataitem's table.
+fn column_type(source: Option<&str>, table: &str, field_types: &FieldTypes) -> String {
+    source
+        .and_then(|source| {
+            field_types.get(&(
+                table.to_lowercase(),
+                source.unquote_identifier().to_lowercase(),
+            ))
+        })
+        .cloned()
+        .unwrap_or_else(|| "None".to_string())
+}
+
+/// `object_kind` is `Report` or `ReportExtension`, as the filter control's id
+/// spells the object that declares the dataitem.
 fn report_dataitem_json(
     el: &QueryElement,
+    object_kind: &str,
     object_id: i32,
+    owner: Option<&str>,
+    depth: usize,
     field_types: &FieldTypes,
     resolver: &Resolver,
 ) -> Value {
     let mut m = Map::new();
+    if let Some(owner) = owner {
+        m.insert("OwningDataItemName".into(), json!(owner));
+    }
     if let Some(rt) = &el.related_table {
         m.insert(
             "RelatedTable".into(),
             json!(qualified_object_name(rt, ObjectKind::Table, resolver)),
         );
     }
-    // GetFilterControlId: member_id(Name + "Report" + objectId).
+    if depth > 0 {
+        m.insert("Indentation".into(), json!(depth));
+    }
+    // GetFilterControlId: member_id(Name + object kind + objectId).
     m.insert(
         "FilterControlId".into(),
-        json!(member_id(&format!("{}Report{object_id}", el.name))),
+        json!(member_id(&format!("{}{object_kind}{object_id}", el.name))),
     );
-    let table = el.related_table.clone().unwrap_or_default().to_lowercase();
+    let table = el.related_table.as_deref().unwrap_or_default();
     m.insert(
         "Columns".into(),
         Value::Array(
             el.columns
                 .iter()
-                .map(|(name, source)| {
-                    let ty = field_types
-                        .get(&(table.clone(), source.unquote_identifier().to_lowercase()))
-                        .cloned()
-                        .unwrap_or_else(|| "None".to_string());
+                .map(|QueryColumn { name, source, .. }| {
+                    let ty = column_type(source.as_deref(), table, field_types);
                     json!({
                         "OwningDataItemName": el.name,
                         "TypeDefinition": type_def_json(&ty, resolver),
@@ -1560,10 +1977,21 @@ fn report_dataitem_json(
         Value::Array(
             el.children
                 .iter()
-                .map(|c| report_dataitem_json(c, object_id, field_types, resolver))
+                .map(|child| {
+                    report_dataitem_json(
+                        child,
+                        object_kind,
+                        object_id,
+                        Some(&el.name),
+                        depth + 1,
+                        field_types,
+                        resolver,
+                    )
+                })
                 .collect(),
         ),
     );
+    insert_properties(&mut m, &el.properties, property_json);
     m.insert("Id".into(), json!(member_id(&el.name)));
     m.insert("Name".into(), json!(el.name));
     Value::Object(m)
@@ -1580,44 +2008,81 @@ fn qualified_object_name(name: &str, kind: ObjectKind, resolver: &Resolver) -> S
     }
 }
 
-fn query_element_json(el: &QueryElement) -> Value {
+fn query_element_json(el: &QueryElement, resolver: &Resolver) -> Value {
     let mut m = Map::new();
     if let Some(rt) = &el.related_table {
-        m.insert("RelatedTable".into(), json!(rt));
+        m.insert(
+            "RelatedTable".into(),
+            json!(qualified_object_name(rt, ObjectKind::Table, resolver)),
+        );
     }
     m.insert(
         "DataItems".into(),
-        Value::Array(el.children.iter().map(query_element_json).collect()),
-    );
-    m.insert(
-        "Columns".into(),
         Value::Array(
-            el.columns
+            el.children
                 .iter()
-                .map(|(name, source)| {
-                    json!({ "SourceColumn": source, "Id": member_id(name), "Name": name })
-                })
+                .map(|child| query_element_json(child, resolver))
                 .collect(),
         ),
     );
-    m.insert("Filters".into(), json!([]));
+    m.insert("Columns".into(), query_columns_json(&el.columns));
+    m.insert("Filters".into(), query_columns_json(&el.filters));
+    insert_properties(&mut m, &el.properties, property_json);
     m.insert("Id".into(), json!(member_id(&el.name)));
     m.insert("Name".into(), json!(el.name));
     Value::Object(m)
 }
 
-fn enum_value_json(v: &EnumValueSymbol, properties: &[PropertyValue]) -> Value {
+fn query_columns_json(columns: &[QueryColumn]) -> Value {
+    Value::Array(
+        columns
+            .iter()
+            .map(|column| {
+                let mut m = Map::new();
+                if let Some(source) = &column.source {
+                    m.insert("SourceColumn".into(), json!(source));
+                }
+                insert_properties(&mut m, &column.properties, property_json);
+                m.insert("Id".into(), json!(member_id(&column.name)));
+                m.insert("Name".into(), json!(column.name));
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// Add a `Properties` member when there are any.
+fn insert_properties(
+    m: &mut Map<String, Value>,
+    properties: &[PropertyValue],
+    value: impl Fn(&PropertyValue) -> Value,
+) {
+    if !properties.is_empty() {
+        m.insert(
+            "Properties".into(),
+            Value::Array(properties.iter().map(value).collect()),
+        );
+    }
+}
+
+fn enum_value_json(
+    v: &EnumValueSymbol,
+    properties: &[PropertyValue],
+    interfaces: &Option<Vec<String>>,
+    resolver: &Resolver,
+) -> Value {
     let mut m = Map::new();
     // alc orders Ordinal (omitted when 0) before Properties.
     if v.ordinal != 0 {
         m.insert("Ordinal".into(), json!(v.ordinal));
     }
-    if !properties.is_empty() {
-        m.insert(
-            "Properties".into(),
-            Value::Array(properties.iter().map(property_json).collect()),
-        );
-    }
+    insert_properties(&mut m, properties, |p| {
+        if p.name.eq_ignore_ascii_case("Implementation") {
+            json!({ "Name": p.name, "Value": implementation_ids(&p.value, interfaces, resolver) })
+        } else {
+            property_json(p)
+        }
+    });
     m.insert("Name".into(), json!(v.name));
     Value::Object(m)
 }
@@ -1632,10 +2097,57 @@ fn property_json(p: &PropertyValue) -> Value {
     json!({ "Name": p.name, "Value": value })
 }
 
+/// The numbers of a page's `ODataKeyFields`, or the names as written when the
+/// source table has no such field.
+fn field_numbers(names: &str, page: &SymbolEntry, ctx: &SymbolRefCtx<'_>) -> String {
+    let table = page
+        .properties
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))
+        .map(|p| p.value.unquote_identifier().to_lowercase())
+        .unwrap_or_default();
+    split_unquoted(names, ',')
+        .iter()
+        .map(|name| {
+            let field = name.trim().unquote_identifier().to_lowercase();
+            SYSTEM_FIELD_IDS
+                .iter()
+                .find(|(system, _)| *system == field)
+                .map(|(_, id)| *id)
+                .or_else(|| ctx.field_ids.get(&(table.clone(), field)).copied())
+                .map_or_else(|| name.trim().to_string(), |id| id.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Fields the platform adds to every table.
+const SYSTEM_FIELD_IDS: &[(&str, i32)] = &[
+    ("systemid", 2_000_000_000),
+    ("systemcreatedat", 2_000_000_001),
+    ("systemcreatedby", 2_000_000_002),
+    ("systemmodifiedat", 2_000_000_003),
+    ("systemmodifiedby", 2_000_000_004),
+];
+
 /// Object-level property serialization. Object-reference properties that name
 /// another object (`SourceTable`) are emitted as the resolved object id;
-/// `IncludedPermissionSets` keeps each referenced name quoted-as-needed.
-fn object_property_json(p: &PropertyValue, resolver: &Resolver) -> Value {
+/// `IncludedPermissionSets` and `Customizations` keep each referenced name quoted-as-needed.
+fn object_property_json(p: &PropertyValue, object: &SymbolEntry, ctx: &SymbolRefCtx<'_>) -> Value {
+    let resolver = ctx.resolver;
+    if ["DefaultImplementation", "UnknownValueImplementation"]
+        .iter()
+        .any(|name| p.name.eq_ignore_ascii_case(name))
+    {
+        let interfaces = implemented_interfaces(object, ctx);
+        return json!({
+            "Name": p.name,
+            "Value": implementation_ids(&p.value, &interfaces, resolver),
+        });
+    }
+    if p.name.eq_ignore_ascii_case("ODataKeyFields") {
+        return json!({ "Name": p.name, "Value": field_numbers(&p.value, object, ctx) });
+    }
     if p.name.eq_ignore_ascii_case("SourceTable") {
         let name = p.value.unquote_identifier();
         if let Some(r) = lookup(resolver, ObjectKind::Table, &name) {
@@ -1646,18 +2158,20 @@ fn object_property_json(p: &PropertyValue, resolver: &Resolver) -> Value {
         // Object-level ApplicationArea is `#`-prefixed, like the control-level one.
         return json!({ "Name": p.name, "Value": format!("#{}", p.value) });
     }
-    if p.name.eq_ignore_ascii_case("IncludedPermissionSets") {
-        // A comma list of permission-set names, each quoted only when it isn't a
-        // bare identifier (alc keeps `"PS A",PSC`).
-        let value = p
-            .value
-            .split(',')
-            .map(|s| {
-                let n = s.trim().trim_matches('"').trim_matches('\'');
-                if needs_quoting(n) {
-                    format!("\"{n}\"")
+    if ["IncludedPermissionSets", "Customizations"]
+        .iter()
+        .any(|name| p.name.eq_ignore_ascii_case(name))
+    {
+        // A list of object names, each quoted only when it is not a bare
+        // identifier (alc keeps `"PS A",PSC`).
+        let value = split_unquoted(&p.value, ',')
+            .iter()
+            .map(|name| {
+                let name = name.trim().unquote_identifier();
+                if needs_quoting(&name) {
+                    format!("\"{name}\"")
                 } else {
-                    n.to_string()
+                    name.into_owned()
                 }
             })
             .collect::<Vec<_>>()
@@ -1681,43 +2195,66 @@ fn attribute_json(a: &AttributeSymbol) -> Value {
     Value::Object(m)
 }
 
-/// `{ "Name": ... }`, with a `Subtype { [ModuleId,] Name, Id }` for subtype-bearing
-/// types (`Enum "X"`, `Record "X"`, …). A subtype defined in a *referenced* app
-/// carries its defining module id first (`ModuleId`). Scalar/length types keep the
-/// length in `Name` (alc emits `Text[100]` as the bare `Name`).
-fn type_def_json(type_str: &str, resolver: &Resolver) -> Value {
-    let (base, subtype) = split_type(type_str);
-    if let Some(sub) = subtype {
-        let mut st = Map::new();
-        let r = type_keyword_kind(&base).and_then(|kind| lookup_subtype(resolver, kind, &sub));
-        // External subtypes record the defining module id (before Name).
-        if let Some(module_id) = r.and_then(|r| r.module_id.as_deref()) {
-            st.insert("ModuleId".into(), json!(module_id));
-        }
-        st.insert("Name".into(), json!(subtype_object_name(&sub)));
-        // alc emits Subtype.Id for objects with a real id (Enum/Record/…) but
-        // not for interfaces (no declared numeric id).
-        if let Some(id) = r.map(|r| r.id).filter(|&id| id != 0) {
-            st.insert("Id".into(), json!(id));
-        }
-        json!({ "Name": base, "Subtype": Value::Object(st) })
-    } else {
-        json!({ "Name": base })
-    }
+/// alc's `TypeDefinition`: `Name` (with a text length), then whichever of
+/// `Subtype`, `Temporary`, `ArrayDimensions`, `TypeArguments` and
+/// `OptionMembers` the type has.
+fn type_def_json(type_text: &str, resolver: &Resolver) -> Value {
+    shape_json(&TypeShape::parse(type_text), resolver)
 }
 
-/// Split a type string into (base name, optional subtype). `Enum "Color"` →
-/// (`Enum`, `Color`); `Text[100]` → (`Text[100]`, None); `Integer` →
-/// (`Integer`, None).
-fn split_type(type_str: &str) -> (String, Option<String>) {
-    if let Some(q1) = type_str.find('"') {
-        let base = type_str[..q1].trim().to_string();
-        let rest = &type_str[q1 + 1..];
-        let sub = rest.rfind('"').map(|q2| rest[..q2].to_string());
-        (base, sub)
-    } else {
-        (type_str.to_string(), None)
+fn shape_json(shape: &TypeShape, resolver: &Resolver) -> Value {
+    let mut m = Map::new();
+    m.insert("Name".into(), json!(shape.name));
+    if let Some(subject) = &shape.subject {
+        let found = lookup_subject(resolver, shape);
+        let mut st = Map::new();
+        // A subtype from a referenced app records the defining module first.
+        if let Some(module_id) = found.and_then(|r| r.module_id.as_deref()) {
+            st.insert("ModuleId".into(), json!(module_id));
+        }
+        let name = found
+            .map(|r| r.name.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| subject.object_name());
+        if let Some(name) = name {
+            st.insert("Name".into(), json!(name));
+        }
+        // alc emits Subtype.Id for objects with a declared id (Enum/Record/…) but
+        // not for interfaces.
+        let id = match (found, subject) {
+            (Some(found), _) => found.id,
+            (None, TypeSubject::Id(id)) => *id,
+            (None, TypeSubject::Name(_)) => 0,
+        };
+        if id != 0 {
+            st.insert("Id".into(), json!(id));
+        }
+        m.insert("Subtype".into(), Value::Object(st));
     }
+    // alc writes an array with its element's name and subtype only.
+    if !shape.dimensions.is_empty() {
+        m.insert("ArrayDimensions".into(), json!(shape.dimensions));
+        return Value::Object(m);
+    }
+    if shape.temporary {
+        m.insert("Temporary".into(), json!(true));
+    }
+    if !shape.arguments.is_empty() {
+        m.insert(
+            "TypeArguments".into(),
+            Value::Array(
+                shape
+                    .arguments
+                    .iter()
+                    .map(|argument| shape_json(argument, resolver))
+                    .collect(),
+            ),
+        );
+    }
+    if shape.name == "Option" {
+        m.insert("OptionMembers".into(), json!(shape.option_members));
+    }
+    Value::Object(m)
 }
 
 /// Boolean property values serialise as `"1"`/`"0"` in `SymbolReference.json`.
@@ -1729,11 +2266,15 @@ fn normalize_property_value(v: &str) -> String {
     }
 }
 
-/// alc capitalises boolean literal attribute arguments (`false` → `False`).
+/// alc writes an attribute argument's value: a string without its quotes, a
+/// boolean capitalised (`false` → `False`).
 fn normalize_attr_value(v: &str) -> String {
     match v.to_ascii_lowercase().as_str() {
-        "true" => "True".to_string(),
-        "false" => "False".to_string(),
-        _ => v.to_string(),
+        "true" => return "True".to_string(),
+        "false" => return "False".to_string(),
+        _ => {}
     }
+    v.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .map_or_else(|| v.to_string(), |inner| inner.replace("''", "'"))
 }

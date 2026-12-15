@@ -13,7 +13,7 @@ real output (or inspect the screenshot), not just an exit code.
 | tree-sitter grammar or generator | Grammar crate/generator tests, fixture build, and `tree-sitter-al/tests/run_repo_tests.sh` |
 | `languages/al/*.scm`, `extension.toml`, language-server wiring, in-editor behavior | GUI e2e: `crates/al-test-harness/editor-e2e/drive.sh`, then **open the screenshot** |
 | Native `.app` emit / `alc` / live semantic bridge | env-gated harness tests with `AL_TOOL_PATH=…` (see below) |
-| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The DAP attach and live test run steps are reported as SKIP until the TestRunnerHub client exists |
+| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The live test run step is reported as SKIP until the TestRunnerHub client exists. The order of a debug session without a tenant: `cargo test -p al-test-harness --test dap_sequencing` |
 | Generated artifacts (`languages/al`, grammar, themes) | `make repro-artifacts` (and `scripts/check-release-hygiene.sh`) |
 | Anything you intend to release | `make release-dryrun` |
 
@@ -155,11 +155,15 @@ VS Code extension's `ms-dynamics-smb.al-<version>/bin/<platform>`, or the
 provenance is read from the extension's `package.json` or the tool's `.nuspec`
 respectively.
 
-The profile builds the semantic-feature LSP, runs the live CodeAnalysis and CLI
-catalog contracts, both `pack-native --validate` cases, all native-versus-`alc`
+The profile builds the semantic-feature LSP and `al-explorer`, runs the live
+CodeAnalysis and CLI catalog contracts, the bridge restarts in one process
+(`al-lsp/tests/semantic_restart.rs`), the `pack-native --validate` cases, all native-versus-`alc`
 emitter differentials (including the Base Application/resource fixture), and
 receiver-sensitive Zed built-in hover cases. It cannot silently omit the
-package-backed arm.
+package-backed arm. It passes with the default test threads and with
+`RUST_TEST_THREADS=1`. The live bridge tests of one file run one after another
+(`#[serial]`), because the bridge of a process answers one call at a time and
+hover and completion wait at most 2 seconds for their turn.
 
 When the pinned Microsoft AL extension changes, regenerate the shared `Record`
 method catalog from its `TableClass` metadata:
@@ -240,8 +244,6 @@ AL_LIVE_BC_TEST_CODEUNIT_NAME='Live Contract Tests' \
 AL_LIVE_BC_TEST_METHOD='PublishDebugAndSnapshot' \
 AL_LIVE_BC_BREAKPOINT_FILE='src/LiveContractTests.Codeunit.al' \
 AL_LIVE_BC_BREAKPOINT_LINE=13 \
-AL_LIVE_BC_EVAL='ObservedValue' \
-AL_LIVE_BC_EXPECT_EVAL='42' \
 AL_LIVE_BC_VERSION='26.5.0.0' \
 BC_ACCESS_TOKEN='<headless AAD bearer token>' \
   make live-bc-contracts
@@ -252,28 +254,39 @@ SKIP(reason) with the BC API it hits, and the test fails if any step FAILs. A
 summary table is printed at the end. Every `al-explorer` call the test makes
 carries `--tenant`. A custom project needs the same pieces as the fixture: a
 test codeunit with the supplied breakpoint, and an API page
-(`src/LiveContractApi.Page.al`, with a `LIVE_BC_SNAPPOINT` marker line inside
-code that runs on every read) so snapshot debugging and profiling have AL code
-to capture and sample.
+(`src/LiveContractApi.Page.al`, with the loop and the `LIVE_BC_SNAPPOINT` marker
+line of the fixture) so debugging and snapshot debugging have AL code to stop in
+and capture. Profiling samples page 98102 (`src/LiveWorkApi.Page.al`), which runs
+a loop for each of up to 10000 rows.
+
+The DAP, snapshot and profiling steps first GET both API pages until they answer,
+for up to 120 seconds. After a publish the API can answer 404 for a while, and the
+first request to it detaches the debugger without a stop.
 
 1. **publish** (`POST dev/apps`): the shared publish pipeline, which must report
    a completed upload/install step. The symbol download runs first so the
    compile finds the base app.
 2. **DAP attach**: native DAP over its real `Content-Length` transport through
-   initialize, launch compile/publish/attach, verified breakpoint, threads,
-   stack, scopes, locals, evaluate, step, continue, and disconnect. The
-   breakpoint is hit by running the test codeunit, which needs the same
-   TestRunnerHub client as step 3, so the step reports SKIP and names that
-   reason. `AL_LIVE_BC_TRY_DAP=1` runs it.
+   initialize, attach to the next web service session, verified breakpoint,
+   threads, stack, scopes, locals, evaluate, step, continue, and disconnect.
+   A GET on the fixture's API page is the session that binds. The step checks
+   the line it stops on and the value of `Total` before and after a step. The
+   whole exchange has one deadline, `AL_LIVE_BC_TIMEOUT_SECS` (default 300).
 3. **live test run**: SKIP, because running the
    test needs a client for BC's SignalR TestRunnerHub, which is not built yet.
 4. **snapshot debugging** (`snapshotdebugger/attach|status|finish`): start with
    `--break-on-next WebServiceClient` and a snappoint on the fixture API page,
-   read the API to trigger it, finish, and run `snapshot show` on the zip.
+   run `snapshot finish --wait-started 60 --after 5`, repeat a GET of the API page
+   until that command ends, and run `snapshot show` on the zip. The zip must hold
+   stops and every request must succeed. The detail lists the client type, the
+   statuses, the stops and each request's status and duration.
 5. **profiling** (`snapshotdebugger/attach`, execution context Profiling):
-   `profile start`, read the API for `AL_LIVE_BC_PROFILE_SECONDS` seconds
-   (default 60), `profile stop`, `profile analyze`. The profile must hold nodes
-   or samples.
+   `profile start`, one GET for 4000 rows of the work page (repeated up to 5 times
+   while the status stays `Initialized`), `profile stop`, `profile analyze`. The profile must hold
+   measured time for `OnAfterGetRecord` of the fixture page 98102, and its
+   totals must fit in the recording. When the check fails, the zip
+   and the profile are copied to a directory under the system temporary
+   directory, which the failure names.
 6. **symbol download** (`GET dev/packages`): `download-symbols --source server`
    downloads packages and leaves `.app` files in `.alpackages`.
 
@@ -284,6 +297,22 @@ published/installed in the selected tenant and is not automatically uninstalled.
 Use a disposable sandbox. Never commit credentials, tenant launch files, or
 captured service data.
 
+### Snapshot replay against Microsoft's adapter
+
+`replay_parity_env_zip` replays one snapshot zip and compares snappoints, breakpoint, stops, stack
+and variables with traces recorded from Microsoft's debug adapter. It needs no tenant:
+
+```bash
+AL_SNAPSHOT_PARITY_ZIP=/path/<context>.zip AL_SNAPSHOT_PARITY_ORACLE_DIR=/path/traces \
+  cargo test --locked -p al-dap --lib replay_parity_env_zip -- --ignored --nocapture
+```
+
+The trace folder holds `oracle-<first 8 characters of the zip name>-<mode>.json` for the modes
+`continue`, `next`, `stepin` and `breakpoint`, and one `golden-<same 8 characters>*.json` variable
+dump. The breakpoint goes into the source file the adapter returns for the object, and a file that
+does not exist is a difference. Keep the zip, traces and dump outside the repository, because they
+hold tenant data. `.gitignore` covers their names except `*.zip`.
+
 ### Recorded runs
 
 One row per full run. Cells are PASS, FAIL or SKIP with a short reason.
@@ -293,15 +322,19 @@ user names.
 | Date | Commit | BC version | publish | DAP attach | test run | snapshot debugging | profiling | symbol download |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-10-27 | 353fc565 plus the harness restructure | 29.0.54011.56136 (Sandbox) | PASS | FAIL: timed out waiting for a DAP message (AddBreakpoint answers null). Past that point the step could not pass either: it runs the test through `TestRunnerClient::run_codeunit`, which returns `LiveBcNotImplemented` | SKIP: no TestRunnerHub client | FAIL: the server answers 404 to status and finish for a context that attach accepted with a snappoint, so finish returns no zip | FAIL: 181 API requests over 60 s, the server returned an empty profile (`{"kind":1}`, no nodes or samples) | PASS |
+| 2026-12-15 | 6b74cb78 plus the snapshot and contract changes | 29.1.57326.59368 (Sandbox) | PASS | PASS | SKIP: no TestRunnerHub client | PASS: 3 stops | PASS: 5.8 s in `OnAfterGetRecord` of a 6.0 s recording | PASS |
 
-Notes on the failing cells of that run:
+Notes on the failing cells of the first run:
 
 - Snapshot debugging: `attach` with the same body, URL and cookie succeeds and
   stays `Initialized` when sent with curl or Python. The same attach sent by the
   daemon is dropped by the server at once. A session started without a
-  snappoint works. The cause is open.
+  snappoint works. On BC 29.1 the cause of the 404 was that the captured request had
+  ended before the finish.
 - Profiling: the fixture app sets `resourceExposurePolicy.allowDebugging`. The
-  server still returns an empty sampling profile for the API page loop.
+  server still returns an empty sampling profile for the API page loop. On BC 29.1
+  the cause was the length of the request: it ran about 16 ms of AL, less than one
+  sampling interval.
 
 ## 6. Reproducible generated artifacts
 
@@ -342,6 +375,19 @@ The repository suite clones the repositories configured in
 revisions and the per-repository results. The corpus measures compatibility. It
 does not replace focused valid/invalid fixtures or editor inspection.
 
+The same clones check Sort Members and the formatter:
+
+```bash
+AL_CORPUS_DIR="$PWD/tree-sitter-al/tests/.repos" \
+    cargo test -p al-syntax --test corpus_transforms -- --ignored --nocapture
+```
+
+Every file is sorted, parsed and sorted again, then formatted, parsed and formatted again. The
+test fails on a new syntax error or on a second run that changes the text, and prints the revision
+of the checkout, the path and the first member that differs. `AL_CORPUS_DIR` can also name one
+checkout. `AL_CORPUS_THREADS` sets the thread count (default 4) and `AL_CORPUS_REFUSED=1` lists the
+files that sorting refuses with the reason. 35,855 files take about 11 minutes in a debug build.
+
 ## 7. Release dry-run
 
 `make release-dryrun` is a release-readiness gate. It does not publish, but it rewrites files in the
@@ -353,7 +399,8 @@ lists any change, so commit or revert those paths first. Its numbered output is 
 2. Grammar generator tests: `cargo test --manifest-path generator/Cargo.toml --all-targets`
    in `tree-sitter-al`.
 3. Focused grammar fixtures and the pinned external repository corpus:
-   `tree-sitter-al/tests/run_repo_tests.sh`.
+   `tree-sitter-al/tests/run_repo_tests.sh`, then the sort and format check over the same clones:
+   `cargo test -p al-syntax --test corpus_transforms -- --ignored`.
 4. Grammar package-manifest listing: `cargo package --list` in `tree-sitter-al`.
 5. Binary-download repository-slug consistency: `scripts/check-repo-consistency.sh`
    and `scripts/test-use-api.sh`.

@@ -410,6 +410,44 @@ fn a_running_daemon_sees_files_written_after_it_started() {
     );
 }
 
+/// A source file the index cannot read may hold the ID, so `free-ids` refuses
+/// and names it. A search answers with the warning on stderr, so its JSON
+/// stays readable.
+#[test]
+fn commands_name_the_source_files_missing_from_the_index() {
+    let project = isolated_test_project();
+    let path = project.path().join("src").join("Damaged.Codeunit.al");
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let free_ids = ["--json", "free-ids", "--kind", "codeunit"];
+    let complete = run(&free_ids);
+    std::fs::write(&path, b"codeunit 50190 Damaged { } // \xff").expect("write");
+    let refused = run(&free_ids);
+    let search = run(&["--json", "search", "Hello World"]);
+    std::fs::remove_file(&path).expect("delete");
+    let repaired = run(&free_ids);
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    assert!(
+        !refused.0 && format!("{}{}", refused.1, refused.2).contains("Damaged.Codeunit.al"),
+        "{refused:?}"
+    );
+    assert!(search.0, "{search:?}");
+    serde_json::from_str::<serde_json::Value>(&search.1).expect("stdout is JSON");
+    assert!(
+        search.1.contains("Hello World") && search.2.contains("Damaged.Codeunit.al"),
+        "{search:?}"
+    );
+    assert!(complete.0 && complete.2.is_empty(), "{complete:?}");
+    assert_eq!(repaired, complete);
+}
+
 /// The daemon opens every file it scanned at startup as a document, and the
 /// per-file commands read that document. The refresh updated the index only,
 /// so `symbols` on an edited file kept listing the procedures it had when the
@@ -502,14 +540,22 @@ fn a_running_daemon_sees_an_app_json_edit() {
 
 /// A symbol package declaring one table, as a `.app` file holds it.
 fn table_package(app_id: &str, name: &str, table_id: i32, table: &str) -> Vec<u8> {
+    symbol_package(
+        app_id,
+        name,
+        serde_json::json!({
+            "Tables": [{ "Id": table_id, "Name": table, "Fields": [], "Methods": [] }]
+        }),
+    )
+}
+
+/// A symbol package holding `symbols` as its `SymbolReference.json`.
+fn symbol_package(app_id: &str, name: &str, symbols: serde_json::Value) -> Vec<u8> {
     use std::io::Write;
     let manifest = format!(
         r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
     );
-    let symbols = serde_json::json!({
-        "Tables": [{ "Id": table_id, "Name": table, "Fields": [], "Methods": [] }]
-    })
-    .to_string();
+    let symbols = symbols.to_string();
     let mut archive = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
@@ -619,6 +665,91 @@ fn test_run_by_id_alone_resolves_a_sibling_call() {
         output.status.success(),
         "`test-run 50145` failed:\n{combined}"
     );
+}
+
+/// An ordinary codeunit, an ID nothing declares, a test of a package and a
+/// test that needs a server all got the same skip text and exit code 4. The
+/// first two are errors. The other two stay skips, and the package is named.
+#[test]
+fn test_run_tells_apart_the_four_targets_it_cannot_run_locally() {
+    let project = isolated_test_project();
+    for (file, source) in [
+        (
+            "Ordinary.Codeunit.al",
+            "codeunit 50146 Ordinary { procedure Foo() begin end; }",
+        ),
+        (
+            "ServerTest.Codeunit.al",
+            r#"codeunit 50147 "Server Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure NeedsServer()
+    var
+        Client: HttpClient;
+        Response: HttpResponseMessage;
+    begin
+        Client.Get('https://example.invalid', Response);
+    end;
+}
+"#,
+        ),
+    ] {
+        std::fs::write(project.path().join("src").join(file), source).expect("write the fixture");
+    }
+    let packages = project.path().join(".alpackages");
+    std::fs::create_dir_all(&packages).expect("create .alpackages");
+    std::fs::write(
+        packages.join("Tests_Packaged Tests_1.0.0.0.app"),
+        symbol_package(
+            "00000000-0000-0000-0000-0000000001c2",
+            "Packaged Tests",
+            serde_json::json!({
+                "Codeunits": [{
+                    "Id": 50148,
+                    "Name": "Pkg Tests",
+                    "Properties": [{ "Name": "Subtype", "Value": "Test" }],
+                    "Methods": [
+                        { "Name": "Packaged", "Attributes": [{ "Name": "Test", "Arguments": [] }] }
+                    ]
+                }]
+            }),
+        ),
+    )
+    .expect("write the package");
+
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.code(), text)
+    };
+    let mut answers = Vec::new();
+    for id in ["50146", "59999", "50147", "50148"] {
+        answers.push((id, run(&["test-run", id]), run(&["--json", "test-run", id])));
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    let in_package = "Codeunit 50148 'Pkg Tests' is in package 'Packaged Tests'";
+    for (id, text, json) in answers {
+        for (code, output) in [text, json] {
+            let (expected_code, expected_text) = match id {
+                "50146" => (1, "codeunit 50146 'Ordinary' is not a test codeunit"),
+                "59999" => (1, "no codeunit with ID 59999"),
+                "50147" => (4, "TestRunnerHub"),
+                _ => (4, in_package),
+            };
+            assert_eq!(code, Some(expected_code), "{id}: {output}");
+            assert!(output.contains(expected_text), "{id}: {output}");
+            assert_eq!(
+                output.contains("TestRunnerHub"),
+                expected_code == 4,
+                "{id}: {output}"
+            );
+            assert_eq!(output.contains(in_package), id == "50148", "{id}: {output}");
+        }
+    }
 }
 
 /// A project with a local test and a test that routes to live BC, and no
@@ -776,6 +907,786 @@ fn permission_audit_names_the_clauses_it_could_not_read() {
         json_out.contains("\"parseIssues\""),
         "the JSON result must carry the parse issues:\n{json_out}"
     );
+}
+
+/// The rename used to leave `Z := Z + 2`, which compiles and turns the total
+/// from 42 into 2. `rename_binding.rs` has the language server side.
+#[test]
+fn a_rename_that_captures_a_global_is_refused_and_leaves_the_file_alone() {
+    const PROBE: &str = r#"codeunit 50110 Probe
+{
+    Subtype = Test;
+    var
+        Z: Integer;
+
+    [Test]
+    procedure VerifyTotal()
+    var
+        Counter: Integer;
+    begin
+        Z := 40;
+        Counter := Z + 2;
+        if Counter <> 42 then
+            Error('Expected 42, got %1', Counter);
+    end;
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("Test.al");
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::write(&file, PROBE).unwrap();
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text)
+    };
+
+    let refused = run(&["--compact", "rename", "Test.al", "10", "10", "Z"]);
+    let after_refusal = std::fs::read_to_string(&file).unwrap();
+    let accepted = run(&["--compact", "rename", "Test.al", "10", "10", "Total"]);
+    let test_run = run(&["--compact", "test-run", "50110"]);
+    let _ = run(&["daemon-shutdown"]);
+
+    assert!(!refused.0, "{}", refused.1);
+    assert!(
+        refused
+            .1
+            .contains("would change the meaning of 'Z' at Test.al:12"),
+        "{}",
+        refused.1
+    );
+    assert_eq!(after_refusal, PROBE);
+    assert!(accepted.0, "{}", accepted.1);
+    assert!(test_run.0, "the test still passes: {}", test_run.1);
+}
+
+/// Writes `source` as the only file of a project, runs each command there and
+/// returns whether it succeeded with its output, and the text of the file at
+/// the end.
+fn run_on_one_file(source: &str, commands: &[&[&str]]) -> (Vec<(bool, String)>, String) {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("Test.al");
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    std::fs::write(&file, source).unwrap();
+    let results = commands
+        .iter()
+        .map(|args| {
+            let output = run_al_in(project.path(), args);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status.success(), text)
+        })
+        .collect();
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    (results, std::fs::read_to_string(&file).unwrap())
+}
+
+/// A name of 121 characters was written into the file, which then no longer
+/// compiled, and `a×b` was written without the quotes it needs.
+#[test]
+fn a_rename_writes_names_that_compile_and_refuses_the_others() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    procedure First()
+    var
+        Total: Integer;
+    begin
+        Total := 1;
+    end;
+}
+"#;
+    let long = "x".repeat(121);
+    let object = "x".repeat(31);
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["rename", "Test.al", "5", "9", &long],
+            &["rename", "Test.al", "1", "17", &object],
+            &["rename", "Test.al", "5", "9", ""],
+            &["rename", "Test.al", "5", "9", "a×b"],
+        ],
+    );
+    for (result, says) in results.iter().zip([
+        "it is 121 characters long, and the compiler allows 120",
+        "it is 31 characters long, and the compiler allows 30 for the name of a codeunit",
+        "a name cannot be empty",
+    ]) {
+        assert!(!result.0 && result.1.contains(says), "{}", result.1);
+    }
+    assert!(results[3].0, "{}", results[3].1);
+    assert_eq!(text, SOURCE.replace("Total", "\"a×b\""));
+}
+
+/// The writer compares the file with the text the daemon read, so a byte order
+/// mark and the line ends have to survive that path. With carriage returns
+/// alone the rename answered `null`.
+#[test]
+fn a_rename_keeps_the_byte_order_mark_and_the_line_ends() {
+    const SOURCE: &str = "codeunit 50104 Demo\n{\n    // First\n    procedure First()\n    begin\n        First();\n    end;\n}\n";
+    for (mark, line_end) in [("", "\r"), ("\u{feff}", "\r\n"), ("\u{feff}", "\r")] {
+        let object_column = if mark.is_empty() { "17" } else { "18" };
+        let source = format!("{mark}{}", SOURCE.replace('\n', line_end));
+        let (results, text) = run_on_one_file(
+            &source,
+            &[
+                &["rename", "Test.al", "6", "10", "Second"],
+                &["rename", "Test.al", "1", object_column, "Sample"],
+                &["format", "--check", "Test.al"],
+            ],
+        );
+        for (done, output) in &results {
+            assert!(done, "{line_end:?}: {output}");
+        }
+        assert_eq!(
+            text,
+            source
+                .replace("First()", "Second()")
+                .replace("Demo", "Sample")
+        );
+    }
+}
+
+/// The rename used to leave the old name in the `[HandlerFunctions]` string,
+/// and the test was then skipped.
+#[test]
+fn a_renamed_handler_still_serves_its_test() {
+    const SOURCE: &str = r#"codeunit 50104 HandlerDemo
+{
+    Subtype = Test;
+
+    [Test]
+    [HandlerFunctions('MyMessage')]
+    procedure TriggerDemo()
+    begin
+        Message('Test');
+    end;
+
+    [MessageHandler]
+    procedure MyMessage(Msg: Text[1024])
+    begin
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "rename", "Test.al", "13", "17", "HandleTest"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].0, "{}", results[0].1);
+    assert_eq!(text, SOURCE.replace("MyMessage", "HandleTest"));
+    assert!(results[1].0, "{}", results[1].1);
+    assert!(results[1].1.contains("\"passed\":1"), "{}", results[1].1);
+}
+
+/// A call that spells an accented name in the other letter case was missed by
+/// rename and dead code, and its test was skipped as one for live Business
+/// Central.
+#[test]
+fn an_accented_call_in_the_other_letter_case_is_the_same_procedure() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    Subtype = Test;
+
+    [Test]
+    procedure First()
+    var
+        "Größe": Integer;
+    begin
+        "über"("GRÖßE");
+        if "größe" <> 7 then
+            Error('%1', "Größe");
+    end;
+
+    local procedure "Über"(var "Ärger": Integer)
+    begin
+        "ärger" := 7;
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "test-run", "50104"],
+            &["--compact", "dead-code"],
+            &["--compact", "rename", "Test.al", "15", "21", "Grow"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].1.contains("\"passed\":1"), "{}", results[0].1);
+    assert!(!results[1].1.contains("Über"), "{}", results[1].1);
+    assert!(results[2].0, "{}", results[2].1);
+    assert_eq!(
+        text,
+        SOURCE
+            .replace("\"über\"", "\"Grow\"")
+            .replace("\"Über\"", "\"Grow\"")
+    );
+    assert!(results[3].1.contains("\"passed\":1"), "{}", results[3].1);
+}
+
+/// The daemon builds natively when the official compiler is off. An edit of
+/// `preprocessorSymbols` takes effect on the next build of the same daemon.
+#[test]
+fn a_daemon_native_build_follows_an_edit_of_the_preprocessor_symbols() {
+    let project = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = project.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let manifest = |symbols: &str| {
+        format!(
+            r#"{{"id":"10000000-1111-2222-3333-123456789abc","name":"Symbols","publisher":"Pub","version":"1.0.0.0","runtime":"15.0","idRanges":[{{"from":50100,"to":50199}}],"dependencies":[],"preprocessorSymbols":{symbols}}}"#
+        )
+    };
+    write(".zed/settings.json", r#"{"al.useOfficialCompiler":false}"#);
+    write(
+        "src/Pick.al",
+        "#if PICKONE\ncodeunit 50100 Ordinary { }\n#else\ncodeunit 50101 Other { }\n#endif\n",
+    );
+    let mut exported = Vec::new();
+    for symbols in [r#"["PICKONE"]"#, "[]"] {
+        write("app.json", &manifest(symbols));
+        let output = run_al_in(project.path(), &["compile"]);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let app = std::fs::read(project.path().join("Pub_Symbols_1.0.0.0.app")).unwrap();
+        // The ZIP archive follows the 40 bytes of the NAVX header.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("SymbolReference.json").unwrap(),
+            &mut text,
+        )
+        .unwrap();
+        let symbols: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        exported.push(
+            symbols["Codeunits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|codeunit| codeunit["Name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+        );
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert_eq!(exported, [["Ordinary"], ["Other"]]);
+}
+
+#[test]
+fn a_daemon_native_build_packs_the_current_resources() {
+    let project = tempfile::tempdir().unwrap();
+    for folder in [".zed", "src", "assets"] {
+        std::fs::create_dir(project.path().join(folder)).unwrap();
+    }
+    let write = |name: &str, text: &str| std::fs::write(project.path().join(name), text).unwrap();
+    write(".zed/settings.json", r#"{"al.useOfficialCompiler":false}"#);
+    write("src/A.al", "codeunit 50100 A { }\n");
+    write(
+        "app.json",
+        r#"{"id":"10000000-1111-2222-3333-123456789abc","name":"Files","publisher":"Pub","version":"1.0.0.0","runtime":"15.0","idRanges":[{"from":50100,"to":50199}],"resourceFolders":["assets"]}"#,
+    );
+    let mut packed = Vec::new();
+    for text in ["first", "second"] {
+        write("assets/Greeting.txt", text);
+        let output = run_al_in(project.path(), &["compile"]);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let app = std::fs::read(project.path().join("Pub_Files_1.0.0.0.app")).unwrap();
+        // The ZIP archive follows the 40 bytes of the NAVX header.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
+        let mut entry = archive.by_name("resources/Greeting.txt").unwrap();
+        packed.push(std::io::read_to_string(&mut entry).unwrap());
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert_eq!(packed, ["first", "second"]);
+}
+
+/// `profile analyze` tells an unreadable file, a capture with nothing in it,
+/// hit counts and measured time apart, in the exit code and in the JSON.
+#[test]
+fn profile_analyze_reports_what_the_profile_holds() {
+    let project = isolated_test_project();
+    let measured = include_str!("../../al-types/src/testdata/cdx-sampling.alcpuprofile");
+    let hits_only = r#"{"nodes":[{"id":1,"callFrame":{"functionName":"Probe"},"hitCount":500}]}"#;
+    // Name, content, exit code, state, timing source, number of hotspots.
+    let cases = [
+        ("broken", "{", 1, "invalid", None, 0),
+        ("null", "null", 1, "invalid", None, 0),
+        ("other", r#"{"any":"value"}"#, 1, "invalid", None, 0),
+        ("nodes", r#"{"nodes":42}"#, 1, "invalid", None, 0),
+        ("no-session", r#"{"kind":1}"#, 1, "empty", None, 0),
+        ("hits", hits_only, 0, "estimated", Some("hitCount"), 1),
+        ("cdx", measured, 0, "measured", Some("timeDeltas"), 17),
+    ];
+    let runs: Vec<_> = cases
+        .iter()
+        .map(|(name, content, ..)| {
+            let file = format!("{name}.alcpuprofile");
+            let path = project.path().join(&file);
+            std::fs::write(&path, content).unwrap();
+            let json = run_al_in(project.path(), &["--json", "profile", "analyze", &file]);
+            let text = run_al_in(project.path(), &["profile", "analyze", &file]);
+            (json, text, std::fs::read_to_string(&path).unwrap())
+        })
+        .collect();
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    for ((name, content, code, state, source, hotspots), (json, text, kept)) in
+        cases.into_iter().zip(runs)
+    {
+        let stdout = String::from_utf8_lossy(&json.stdout);
+        assert_eq!(json.status.code(), Some(code), "{name}: {stdout}");
+        let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(result["state"], state, "{name}: {result}");
+        assert_eq!(result["timingSource"].as_str(), source, "{name}: {result}");
+        assert_eq!(
+            result["hotspots"].as_array().unwrap().len(),
+            hotspots,
+            "{name}: {result}"
+        );
+        assert_eq!(kept, content, "{name} is kept as it was");
+
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&text.stdout),
+            String::from_utf8_lossy(&text.stderr)
+        );
+        assert_eq!(text.status.code(), Some(code), "{name}: {shown}");
+        let message = result["message"].as_str().unwrap();
+        assert!(
+            !message.is_empty() && shown.contains(message),
+            "{name}: {shown}"
+        );
+    }
+}
+
+/// A project with the symbol `FEATURE`, one file that sorts, one that sorts
+/// only with that symbol and one that cannot be sorted.
+fn unsorted_project() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let manifest = std::fs::read_to_string(test_project_dir().join("app.json")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["preprocessorSymbols"] = serde_json::json!(["FEATURE"]);
+    let write = |name: &str, text: &str| std::fs::write(project.path().join(name), text).unwrap();
+    write("app.json", &manifest.to_string());
+    write("Wrapped.al", UNSORTED_WRAPPED);
+    write("Feature.al", UNSORTED_FEATURE);
+    write("Shared.al", UNSORTED_SHARED);
+    project
+}
+
+const UNSORTED_WRAPPED: &str = "codeunit 50120 Wrapped\n{\n    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n\n    procedure A()\n    begin\n    end;\n}\n";
+const SORTED_WRAPPED: &str = "codeunit 50120 Wrapped\n{\n    procedure A()\n    begin\n    end;\n\n    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n}\n";
+const UNSORTED_FEATURE: &str = "codeunit 50121 Feature\n{\n#if FEATURE\n\n    procedure Z() begin end;\n    procedure A() begin end;\n#endif\n}\n";
+const SORTED_FEATURE: &str = "codeunit 50121 Feature\n{\n#if FEATURE\n\n    procedure A() begin end;\n    procedure Z() begin end;\n#endif\n}\n";
+const UNSORTED_SHARED: &str =
+    "codeunit 50122 Shared\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+const SHARED_REASON: &str = "line 4 holds a member together with other code";
+
+#[test]
+fn sort_members_sorts_what_it_can_and_names_the_rest() {
+    let project = unsorted_project();
+    let read = |name: &str| std::fs::read_to_string(project.path().join(name)).unwrap();
+    let run = |args: &[&str]| run_al_in(project.path(), args);
+    let text = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    let refused = run(&["sort-members", "Shared.al"]);
+    let single = run(&["sort-members", "Wrapped.al"]);
+    let after_single = read("Wrapped.al");
+    std::fs::write(project.path().join("Wrapped.al"), UNSORTED_WRAPPED).unwrap();
+    let dry_run = run(&["--json", "sort-members", "--all", "--dry-run"]);
+    let after_dry_run = read("Wrapped.al");
+    let all = run(&["sort-members", "--all"]);
+    let again = run(&["--json", "sort-members", "--all"]);
+    let _ = run(&["daemon-shutdown"]);
+
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains(SHARED_REASON), "{}", text(&refused));
+    assert!(single.status.success(), "{}", text(&single));
+    assert_eq!(after_single, SORTED_WRAPPED);
+
+    assert_eq!(after_dry_run, UNSORTED_WRAPPED);
+    let dry_run: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(dry_run["modifiedFiles"], 2, "{dry_run}");
+    assert_eq!(dry_run["refusedFiles"], 1, "{dry_run}");
+
+    assert!(!all.status.success(), "a refused file fails the command");
+    assert!(text(&all).contains("Members sorted."), "{}", text(&all));
+    assert!(text(&all).contains(SHARED_REASON), "{}", text(&all));
+    assert_eq!(read("Wrapped.al"), SORTED_WRAPPED);
+    assert_eq!(read("Feature.al"), SORTED_FEATURE);
+    assert_eq!(read("Shared.al"), UNSORTED_SHARED);
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["changed"], false, "{again}");
+}
+
+/// A disposable project with a generated and a French translation file.
+struct TranslationProject {
+    directory: tempfile::TempDir,
+}
+
+const FRENCH_FILE: &str = "Translations/App.single.xlf";
+const GENERATED_FILE: &str = "Translations/App.g.xlf";
+const GENERATED_HEADER: &str =
+    r#"source-language="en-US" target-language="en-US" original="Hello App""#;
+/// Single quotes, and a culture and name that differ from the file name and
+/// the generated file.
+const FRENCH_HEADER: &str =
+    "source-language='en-US' target-language = 'fr-FR' original='Retain Me'";
+const GENERATED_UNIT: &str =
+    r#"<trans-unit id="T1" translate="yes"><source>Hello %1</source></trans-unit>"#;
+
+/// A project with an unsorted file and a path with spaces under `src`, and a
+/// file that does not parse in the sibling `examples`.
+fn project_with_a_broken_sibling() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::copy(test_project_dir().join("app.json"), root.join("app.json")).unwrap();
+    std::fs::create_dir_all(root.join("src/Sales Docs")).unwrap();
+    std::fs::create_dir_all(root.join("examples")).unwrap();
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("src/Customer.al"), UNSORTED_WRAPPED).unwrap();
+    std::fs::write(
+        root.join("src/Sales.al"),
+        "codeunit 50130 Sales\n{\n    procedure Run()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/Sales Docs/Sales Order.al"),
+        "codeunit 50131 \"Sales Order\"\n{\n    procedure Run()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("examples/Bad.al"),
+        "codeunit 50132 Bad\n{\n    procedure Run(\n    begin\n}\n",
+    )
+    .unwrap();
+    project
+}
+
+#[test]
+fn conflicting_and_missing_selectors_are_usage_errors_without_a_daemon() {
+    let project = project_with_a_broken_sibling();
+    let runtime_root = project.path().join(".cli-runtime");
+    let before = std::fs::read_to_string(project.path().join("src/Customer.al")).unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["lint", "src/Customer.al", "--all"], "cannot be used with"),
+        (
+            &["sort-members", "src/Customer.al", "--all", "--dry-run"],
+            "cannot be used with",
+        ),
+        (
+            &["format", "src/Customer.al", "--all"],
+            "cannot be used with",
+        ),
+        (&["fix", "src/Customer.al", "--all"], "cannot be used with"),
+        (
+            &["metrics", "src/Customer.al", "--all"],
+            "cannot be used with",
+        ),
+        (&["lint"], "required arguments"),
+        (&["format"], "required arguments"),
+        (&["sort-members"], "required arguments"),
+        (&["sort-members", "--dry-run"], "required arguments"),
+        (&["fix"], "required arguments"),
+        (&["metrics"], "required arguments"),
+    ];
+    for (args, needle) in cases {
+        let output = run_al_in_with_runtime(project.path(), args, Some(&runtime_root));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+
+        let mut json_args = vec!["--compact"];
+        json_args.extend_from_slice(args);
+        let output = run_al_in_with_runtime(project.path(), &json_args, Some(&runtime_root));
+        assert_eq!(output.status.code(), Some(2), "{json_args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            value["error"].as_str().unwrap().contains(needle),
+            "{json_args:?}: {value}"
+        );
+    }
+    assert!(
+        !runtime_root.exists(),
+        "a usage error started the daemon or wrote state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("src/Customer.al")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn lint_of_a_directory_covers_its_subtree() {
+    let project = project_with_a_broken_sibling();
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output, text)
+    };
+    let files = |args: &[&str]| -> BTreeSet<String> {
+        let (output, text) = run(args);
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{args:?}: {text}"));
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{args:?}: {value}"))
+            .iter()
+            .map(|row| {
+                let path = std::path::Path::new(row["file"].as_str().unwrap());
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect()
+    };
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+
+    let src = files(&["--json", "lint", "src"]);
+    let nested = files(&["--json", "lint", "src/Sales Docs"]);
+    // The editor splits a path with spaces over two arguments.
+    let split = files(&["--json", "lint", "src/Sales", "Docs"]);
+    let all = files(&["--json", "lint", "--all"]);
+    let (_, text) = run(&["lint", "src"]);
+    let (spaced, spaced_text) = run(&["lint", "src/Sales Docs/Sales Order.al"]);
+    let (broken, broken_text) = run(&["lint", "examples"]);
+    let (empty, empty_text) = run(&["lint", "empty"]);
+    let mut refused = Vec::new();
+    for command in ["format", "sort-members", "fix"] {
+        refused.push((command, run(&[command, "src"])));
+    }
+    let _ = run(&["daemon-shutdown"]);
+
+    let expected: BTreeSet<String> = names(&["Customer.al", "Sales.al", "Sales Order.al"]);
+    assert_eq!(src, expected);
+    assert_eq!(nested, names(&["Sales Order.al"]));
+    assert_eq!(split, nested);
+    assert!(all.contains("Bad.al"), "{all:?}");
+    assert!(text.contains("across 3 files"), "{text}");
+    assert!(!text.contains("Bad.al"), "{text}");
+    assert!(
+        !spaced_text.contains("cannot resolve"),
+        "{:?}: {spaced_text}",
+        spaced.status
+    );
+    assert!(!broken.status.success(), "{broken_text}");
+    assert!(broken_text.contains("Bad.al"), "{broken_text}");
+    assert!(!empty.status.success(), "{empty_text}");
+    assert!(empty_text.contains("no AL source file"), "{empty_text}");
+    for (command, (output, text)) in refused {
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(
+            text.contains("is a directory") && text.contains("--all"),
+            "{command}: {text}"
+        );
+    }
+}
+
+/// Every example the help of a file or project command prints is run as it
+/// stands.
+#[test]
+fn the_help_examples_of_the_file_commands_run() {
+    let project = project_with_a_broken_sibling();
+    std::fs::remove_dir_all(project.path().join("examples")).unwrap();
+    let mut ran = 0;
+    for command in ["lint", "format", "fix", "metrics", "sort-members"] {
+        let help = run_al_in(project.path(), &[command, "--help"]);
+        let help = String::from_utf8(help.stdout).unwrap();
+        let examples: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("  al-explorer "))
+            .collect();
+        assert!(!examples.is_empty(), "{command} has no examples: {help}");
+        for example in examples {
+            let args: Vec<&str> = example.split_whitespace().collect();
+            let output = run_al_in(project.path(), &args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // 1 is a finding, as in `lint` and `format --check`.
+            assert!(
+                matches!(output.status.code(), Some(0 | 1)) && !stderr.contains("rror:"),
+                "{example}: {:?} {stderr}",
+                output.status
+            );
+            ran += 1;
+        }
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert!(ran >= 15, "{ran} examples");
+}
+
+fn translation_file(header: &str, units: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n  <file datatype=\"xml\" {header}>\n    <body>\n      <group id=\"body\">{units}</group>\n    </body>\n  </file>\n</xliff>\n"
+    )
+}
+
+impl TranslationProject {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("create translation project");
+        std::fs::copy(
+            test_project_dir().join("app.json"),
+            directory.path().join("app.json"),
+        )
+        .expect("copy app.json");
+        std::fs::create_dir(directory.path().join("Translations")).unwrap();
+        Self { directory }
+    }
+
+    /// Refresh `french` from `generated` and return whether the command
+    /// succeeded, its output and the French file afterwards.
+    fn refresh(&self, generated: &str, french: &str) -> (bool, String, String) {
+        let path = self.directory.path().join(FRENCH_FILE);
+        std::fs::write(self.directory.path().join(GENERATED_FILE), generated).unwrap();
+        std::fs::write(&path, french).unwrap();
+        let output = run_al_in(
+            self.directory.path(),
+            &[
+                "--compact",
+                "xlf",
+                "refresh",
+                FRENCH_FILE,
+                "--generated",
+                GENERATED_FILE,
+            ],
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        (output.status.success(), text, after)
+    }
+}
+
+impl Drop for TranslationProject {
+    fn drop(&mut self) {
+        let _ = run_al_in(self.directory.path(), &["daemon-shutdown"]);
+    }
+}
+
+#[test]
+fn xlf_refresh_keeps_what_the_translator_wrote() {
+    let project = TranslationProject::new();
+    let french = translation_file(
+        FRENCH_HEADER,
+        r#"<trans-unit id="T1" approved="yes"><source>Hello %1</source><target state="final">Bonjour <x id="1" equiv-text="%1"/></target><note from="Translator">Keep Bonjour</note></trans-unit>"#,
+    );
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let (success, output, after) = project.refresh(&generated, &french);
+    assert!(success, "{output}");
+    assert!(output.contains(r#""preserved":1"#), "{output}");
+    assert_eq!(after, french);
+}
+
+#[test]
+fn xlf_refresh_refuses_ambiguous_files_and_writes_nothing() {
+    let project = TranslationProject::new();
+    let unit = r#"<trans-unit id="T1"><source>Hello %1</source><target state="translated">Bonjour</target></trans-unit>"#;
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let french = translation_file(FRENCH_HEADER, unit);
+    let unrelated = "<unrelated/>\n".to_string();
+    let without_source = generated.replace("<source>Hello %1</source>", "");
+    let twice = translation_file(FRENCH_HEADER, &unit.repeat(2));
+    let unclosed = french.replace("</target>", "");
+    let results: Vec<_> = [
+        (&generated, &twice, "duplicate-unit-id"),
+        (&generated, &unrelated, "not-xliff"),
+        (&unrelated, &french, "not-xliff"),
+        (&without_source, &french, "missing-source"),
+        (&generated, &unclosed, "malformed-xml"),
+    ]
+    .into_iter()
+    .map(|(generated, french, code)| {
+        let (success, output, after) = project.refresh(generated, french);
+        (
+            code,
+            !success && output.contains(code),
+            &after == french,
+            output,
+        )
+    })
+    .collect();
+    assert!(
+        results
+            .iter()
+            .all(|(_, refused, intact, _)| *refused && *intact),
+        "{results:#?}"
+    );
+
+    let empty = translation_file(FRENCH_HEADER, "");
+    let (success, output, after) = project.refresh(&translation_file(GENERATED_HEADER, ""), &empty);
+    assert!(success, "{output}");
+    assert_eq!(after, empty);
+}
+
+#[test]
+fn xlf_refresh_keeps_the_header_mode_and_state_through_a_removal() {
+    let project = TranslationProject::new();
+    let path = project.directory.path().join(FRENCH_FILE);
+    let generated = translation_file(GENERATED_HEADER, GENERATED_UNIT);
+    let without = translation_file(GENERATED_HEADER, "");
+    std::fs::write(&path, "").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    for state in ["translated", "needs-review-l10n", "final"] {
+        let french = translation_file(
+            FRENCH_HEADER,
+            &format!(
+                r#"<trans-unit id="T1"><source>Hello %1</source><target state="{state}">Bonjour</target></trans-unit>"#
+            ),
+        );
+        let (success, output, removed) = project.refresh(&without, &french);
+        assert!(success, "{output}");
+        assert_ne!(removed, french, "the removal is marked");
+        let kept = [FRENCH_HEADER.to_string(), format!("state=\"{state}\"")];
+        assert!(kept.iter().all(|text| removed.contains(text)), "{removed}");
+        let (success, output, restored) = project.refresh(&generated, &removed);
+        assert!(success, "{output}");
+        assert_eq!(restored, french);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+    }
 }
 
 fn help_commands() -> BTreeSet<String> {

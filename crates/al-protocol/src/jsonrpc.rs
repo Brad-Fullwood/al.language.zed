@@ -135,6 +135,12 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub error: Option<RpcError>,
+    /// What the caller should know about how far the answer can be trusted,
+    /// such as a source index that is missing files. An addition to JSON-RPC
+    /// that is left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for Response {
@@ -144,6 +150,7 @@ impl Default for Response {
             id: 0,
             result: None,
             error: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -155,6 +162,7 @@ impl Response {
             id,
             result: Some(result),
             error: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -167,6 +175,7 @@ impl Response {
                 code,
                 message: message.into(),
             }),
+            warnings: Vec::new(),
         }
     }
 
@@ -180,6 +189,7 @@ impl Response {
             id,
             result: Some(serde_json::Value::Null),
             error: None,
+            warnings: Vec::new(),
         }
     }
 

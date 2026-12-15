@@ -6,8 +6,10 @@
 use al_syntax::IdentifierText;
 use tree_sitter::Node;
 
-use crate::interpreter::dispatch::DispatchCtx;
+use crate::interpreter::dispatch::workspace_procedure::declares_procedure;
+use crate::interpreter::dispatch::{supports_global_builtin, DispatchCtx};
 use crate::interpreter::error_info;
+use crate::interpreter::eval_stmt::eval_call_parts;
 use crate::interpreter::indexing;
 use crate::interpreter::records;
 use crate::interpreter::scope::{Eval, ScopeStack};
@@ -17,7 +19,7 @@ use super::assignment_chain::eval_expression_node;
 use super::helpers::{named_child, utf8_text};
 use super::literals::{
     eval_date_literal, eval_datetime_literal, eval_set_literal, eval_time_literal,
-    int_literal_value, niladic_clock_builtin, unescape_al_string,
+    int_literal_value, unescape_al_string,
 };
 use super::member_access::eval_postfix;
 use super::operators::eval_unary;
@@ -145,22 +147,9 @@ fn eval_expr_inner(
                 // Declarations bind `"My Limit"` as `My Limit`.
                 let name = name.unquote_identifier();
                 let name = name.as_ref();
-                match stack.lookup(name) {
-                    Some(v) => Eval::Normal(v.clone()),
-                    // Niladic clock builtins may appear without parentheses
-                    // (`dt := CurrentDateTime`). Only treated as builtins when
-                    // not shadowed by a bound variable of the same name.
-                    None => match niladic_clock_builtin(name, ctx) {
-                        Some(v) => Eval::Normal(v),
-                        None => {
-                            records::implicit_field_get(name, stack, ctx).unwrap_or_else(|| {
-                                crate::interpreter::unsupported_error(format!(
-                                    "unbound identifier: {name}"
-                                ))
-                            })
-                        }
-                    },
-                }
+                eval_name(name, source, stack, ctx).unwrap_or_else(|| {
+                    crate::interpreter::unsupported_error(format!("unbound identifier: {name}"))
+                })
             }
             None => Eval::Error(error_info("invalid identifier text")),
         },
@@ -170,18 +159,12 @@ fn eval_expr_inner(
         // receivers are handled before they reach here.
         "object_keyword" | "type_keyword" => {
             let name = utf8_text(node, source).unwrap_or_default();
-            match stack.lookup(name) {
-                Some(value) => Eval::Normal(value.clone()),
-                None => niladic_clock_builtin(name, ctx)
-                    .map(Eval::Normal)
-                    .or_else(|| records::implicit_field_get(name, stack, ctx))
-                    .unwrap_or_else(|| {
-                        crate::interpreter::unsupported_error(format!(
-                            "the expression kind {}",
-                            node.kind()
-                        ))
-                    }),
-            }
+            eval_name(name, source, stack, ctx).unwrap_or_else(|| {
+                crate::interpreter::unsupported_error(format!(
+                    "the expression kind {}",
+                    node.kind()
+                ))
+            })
         }
         "unary_expression" => eval_unary(node, source, stack, ctx),
         // `-1:` or `-2.5:` in a case: the grammar makes a label with a leading
@@ -197,4 +180,30 @@ fn eval_expr_inner(
         // returning a default — failing loud is better than failing wrong.
         other => crate::interpreter::unsupported_error(format!("the expression kind {other}")),
     }
+}
+
+/// The value of the bare name `name`, in the order `al_syntax::binding`
+/// describes: a variable, a procedure of the object, a field of the implicit
+/// record, then a method of that record or a global builtin. A procedure,
+/// method or builtin is called without arguments.
+fn eval_name(
+    name: &str,
+    source: &[u8],
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Option<Eval> {
+    if let Some(value) = stack.lookup(name) {
+        return Some(Eval::Normal(value.clone()));
+    }
+    if !declares_procedure(name, stack, ctx) {
+        if let Some(field) = records::implicit_field_get(name, stack, ctx) {
+            return Some(field);
+        }
+        let record_method = stack.top().is_some_and(|frame| frame.implicit_record)
+            && records::supports_record_method(name);
+        if !record_method && !supports_global_builtin(name) {
+            return None;
+        }
+    }
+    Some(eval_call_parts(None, name, None, source, stack, ctx))
 }

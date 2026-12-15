@@ -29,7 +29,8 @@ report findings, such as `metrics`, `dead-code`, `sql-scan`, `duplicates`, `arch
 `upgrade`, `audit-data`, and `permission-audit`, print their findings and exit non-zero.
 `dead-code` exits 1 only when a finding has medium or high confidence. Low confidence findings
 (symbols reached through reflection or other channels static analysis cannot see) are printed
-and exit 0.
+and exit 0. A command line that does not parse, with a missing or a conflicting argument, exits 2
+before the daemon is asked.
 
 Daemon-backed commands use the same dispatcher as MCP and checkout-local contributor tasks. From
 MCP, call the corresponding daemon method through `al_call` with the same parameter object.
@@ -77,7 +78,7 @@ and writes paths only inside the project it has loaded. See
 | `event-source` | `--file <p> --line <n>` | Resolve publisher behind an `[EventSubscriber]` |
 | `builtins` | | Built-in types + method counts. Needs the semantic bridge (`AlBridge.dll`, next to al-lsp or in `AL_BRIDGE_DIR`) and ALTool, and exits 1 with a message when no catalog loads |
 | `rules` | | Registered native file, project-semantic, and transaction-stack lint rules |
-| `error-codes` | | AL compiler error codes. Same need as `builtins`, and exits 1 when no catalog loads |
+| `error-codes` | | AL compiler error codes with severity and message format, sorted by code. Same need as `builtins`, and exits 1 when no catalog loads |
 | `generate-completions <shell>` | | Generate shell completions for bash, zsh, fish, elvish, or PowerShell. `--json` returns `{ shell, script }` |
 
 ## LSP-style queries
@@ -103,7 +104,7 @@ and writes paths only inside the project it has loaded. See
 | `compile` | `--project <dir>` | Compile (alias `build`). `alc` when the toolchain is found, else native. `al.useOfficialCompiler` forces either |
 | `package` | | Package compiled app into `.app` |
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
-| `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` adds `alc` after native checks, with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
+| `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
 | `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, exit code 3 on refusal) |
 
@@ -111,14 +112,14 @@ and writes paths only inside the project it has loaded. See
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `format [file]` | `--check --stdin --all` | Format (check exits non-zero if changes needed) |
-| `lint [file]` | `--all` | Lint with the native rules (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
-| `fix [file]` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the loaded project. Report unfixable findings separately |
+| `format <file>`, `format --all` or `format --stdin` | `--check` | Format (check exits non-zero if changes needed). One of the three is required, and they cannot be combined |
+| `lint <file or directory>` or `lint --all` | | Lint with the native rules. A directory covers the `.al` files below it, and one without AL source is an error (daemon method `lint` with `directory`) (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
+| `fix <file>` or `fix --all` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the project. `fix --dry-run` with no file previews the project. Report unfixable findings separately |
 | `permissions` | `--format al\|xml --name <n> --id <N> --role-id <id>` | Generate permission set |
 | `new <dir>` | `--name --publisher --template <t> --runtime <major.minor>` | New project from a built-in or configured user template. Application minimum derives from runtime |
 | `generate <kind>` | `--id --name --table --page-type --subject` | Generate page/report/test (`test` requires `--subject`). Without `--id` the object takes the first free ID of its kind in the app.json `idRanges`. An `--id` outside them prints a warning |
-| `sort-members [file]` | `--all --dry-run` | Canonical member order |
-| `organize-files` | `--dry-run` | Rename `.al` files to `<Type><Id>.<Name>.al` |
+| `sort-members <file>` or `sort-members --all` | `--dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
+| `organize-files` | `--dry-run` | Rename every `.al` files to `<Type><Id>.<Name>.al` |
 | `add-application-area` | `--value <v> --dry-run` | Add `ApplicationArea` workspace-wide |
 | `add-tooltips` | `--from-table <t> --dry-run` | Add tooltips from base-app field data |
 | `add-data-classification` | `--value <v> --dry-run` | Add `DataClassification` to table fields |
@@ -133,8 +134,8 @@ and writes paths only inside the project it has loaded. See
 | `graph` | `--format json\|dot\|summary` (summary, the default, prints node and edge counts), global `--scope workspace\|packages\|all` | Insight graph export. The daemon exports every loaded package by default, and an explicit scope over 50000 nodes plus edges is refused with an error that names the size and the cap. Without `--scope`, a graph over the cap falls back to scope workspace, prints one stderr line with the counts and exits 0. An explicit `--scope all` over the cap keeps the error and exit 1. `--scope workspace` keeps the workspace's objects and the nodes one edge away |
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
-| `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
-| `metrics <file>` or `metrics --all` | `--all --threshold-cyclomatic N --threshold-cognitive N` | Complexity. Needs a file or `--all`, otherwise the daemon answers that it needs a `uri`/`file` parameter or `all: true` |
+| `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
+| `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
 | `sql-scan` | | SQL anti-patterns |
 | `duplicates` | `--min-tokens N --min-similarity R` | Duplicate code blocks |
@@ -154,15 +155,15 @@ and writes paths only inside the project it has loaded. See
 | Command | Subcommands / flags | Purpose |
 | --- | --- | --- |
 | `debug` | `start [--config]`, `breakpoint <file> <line> [--condition]`, `state`, `eval <expr>`, `continue`, `step [over\|into\|out]`, `history [--var]`, `stop [--forget]` | Drive a debug session |
-| `snapshot` | `start [--config <name>] --break-on-next <WebClient\|WebServiceClient\|Background\|ClientService> [--snap <spec>]... [--user] [--session-id] [--verbosity snappoint\|full] [--allow-production]`, `status [--context] [--allow-production]`, `finish [--context] [--out] [--allow-production]`, `list`, `show <zip> [--vars] [--fields] [--stop]` | Business Central snapshot debugging. `snapshot status` exits with code 1 when the session state is `Failed`. See [snapshot-debugging](../features/snapshot-debugging.md) |
-| `profile` | `start [--config <launch configuration>] [--kind sampling\|instrumentation] [--interval 50\|100\|150] [--break-on-next <WebClient\|WebServiceClient\|Background\|ClientService>] [--user] [--session-id <id>] [--allow-production]` (server and token come from the launch configuration, `--tenant` is the global flag), `status [--context] [--allow-production]`, `stop [--context] [--out] [--allow-production]`, `analyze <path> [--top N]` | CPU profiling through the snapshot debugger. `profile status` exits with code 1 when the session state is `Failed`. `stop` saves `<context>.alcpuprofile` for sampling. `--break-on-next` defaults to `WebClient`. |
+| `snapshot` | `start [--config <name>] --break-on-next <WebClient\|WebServiceClient\|Background\|ClientService> [--snap <spec>]... [--user] [--session-id] [--verbosity snappoint\|full] [--allow-production]`, `status [--context] [--allow-production]`, `finish [--context] [--out] [--wait-started <1-1800 s> [--after <0-540 s>]] [--allow-production]` (`--wait-started` polls until the session has started and finishes `--after` seconds later, default 5, which a web service capture needs), `list`, `show <zip> [--vars] [--fields] [--stop]` | Business Central snapshot debugging. `snapshot status` exits with code 1 when the session state is `Failed`. See [snapshot-debugging](../features/snapshot-debugging.md) |
+| `profile` | `start [--config <launch configuration>] [--kind sampling\|instrumentation] [--interval 50\|100\|150] [--break-on-next <WebClient\|WebServiceClient\|Background\|ClientService>] [--user] [--session-id <id>] [--allow-production]` (server and token come from the launch configuration, `--tenant` is the global flag), `status [--context] [--allow-production]`, `stop [--context] [--out] [--allow-production]`, `analyze <path> [--top N]` | CPU profiling through the snapshot debugger. `profile status` exits with code 1 when the session state is `Failed`. `stop` saves `<context>.alcpuprofile` for sampling. `analyze` exits with code 1 for an empty capture and for a file that is no CPU profile, and its JSON holds `state` (`measured`, `estimated`, `empty`, `invalid`) and `timingSource`. `--break-on-next` defaults to `WebClient`. |
 
 ## Tests
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
 | `tests` | | Discover `[Test]` codeunits/methods |
-| `test-run <id>` | `--name --method --config` | Run one codeunit/method using the selected native or live-BC backend. Exits 1 when a test failed. When no selected test ran (each was skipped or none was found) it exits 4 and prints `No test ran: <reason of the first skip>` on stderr, and `--json` adds `noTestRan` and `noTestRanReason`. A run where some tests ran and some were skipped exits as before and shows the skipped count |
+| `test-run <id>` | `--name --method --config` | Run one codeunit/method using the selected native or live-BC backend. Exits 1 when a test failed, when no codeunit has the ID and when the codeunit is not a test codeunit. When no selected test ran (each was skipped or none was found) it exits 4 and prints `No test ran: <reason of the first skip>` on stderr, and `--json` adds `noTestRan` and `noTestRanReason`. A run where some tests ran and some were skipped exits as before and shows the skipped count |
 | `test-run-all` | `--parallel --timeout-ms N --junit-out P --cobertura-out P --filter G --coverage` | Run all (router decides backend) |
 | `test-coverage` | | Qualified/transitive static coverage summary. A call to an overload that cannot be picked is listed in `unresolvedCalls` and not credited |
 | `test-classify` | | Routing decision per test |
@@ -175,4 +176,4 @@ and writes paths only inside the project it has loaded. See
 
 | Command | Subcommands | Purpose |
 | --- | --- | --- |
-| `xlf` | `generate [--project]`, `refresh <lang.xlf> [--generated <g.xlf>]`, `untranslated <lang.xlf>`, `suggest <lang.xlf>` | XLIFF workflows (`refresh` finds the `.g.xlf` when `--generated` is omitted) |
+| `xlf` | `generate [--project]`, `refresh <lang.xlf> [--generated <g.xlf>]`, `untranslated <lang.xlf>`, `suggest <lang.xlf>` | XLIFF workflows (`refresh` finds the `.g.xlf` when `--generated` is omitted, edits the language file in place, and exits with 1 without writing when either file is refused) |

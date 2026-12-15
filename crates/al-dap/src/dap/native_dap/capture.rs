@@ -170,7 +170,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<super::ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> std::result::Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
@@ -685,6 +685,10 @@ where
                     }
                     Err(e) => {
                         let text = format!("Snapshot status failed: {e}\r\n");
+                        if matches!(e, capture::CaptureError::Gone(_)) {
+                            say("stderr", text);
+                            return;
+                        }
                         if last_error.as_deref() != Some(&text) {
                             say("stderr", text.clone());
                             last_error = Some(text);
@@ -720,7 +724,9 @@ where
                 Err(error) => {
                     // Once the server has finished, a second finish returns nothing,
                     // so the retry advice would send the user to a dead end.
-                    let text = if record.finished_at.is_some() {
+                    let text = if record.last_status.as_deref() == Some(capture::GONE_STATUS) {
+                        format!("Snapshot finish failed: {error}\r\n")
+                    } else if record.finished_at.is_some() {
                         format!(
                             "Snapshot finish failed: {error}. The server has already finished this capture, so finishing it again returns nothing.\r\n"
                         )

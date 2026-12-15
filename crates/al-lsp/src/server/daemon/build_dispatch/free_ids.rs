@@ -43,11 +43,19 @@ pub(in crate::server::daemon) async fn dispatch_free_ids(
 }
 
 /// JSON-RPC code per failure class: a caller mistake or an exhausted range is
-/// `INVALID_PARAMS`, a broken manifest or missing project is `INTERNAL_ERROR`.
+/// `INVALID_PARAMS`. A broken manifest, a missing project or an incomplete
+/// source index is `INTERNAL_ERROR`.
 fn error_code(error: &FreeIdsError) -> i32 {
     match error {
-        FreeIdsError::NoProject | FreeIdsError::Manifest(_) => error_codes::INTERNAL_ERROR,
-        _ => error_codes::INVALID_PARAMS,
+        FreeIdsError::NoProject | FreeIdsError::Manifest(_) | FreeIdsError::IncompleteIndex(_) => {
+            error_codes::INTERNAL_ERROR
+        }
+        FreeIdsError::UnknownKind(_)
+        | FreeIdsError::NameScopedKind { .. }
+        | FreeIdsError::ObjectNotFound { .. }
+        | FreeIdsError::AmbiguousObject { .. }
+        | FreeIdsError::UnsupportedObjectKind { .. }
+        | FreeIdsError::Exhausted(_) => error_codes::INVALID_PARAMS,
     }
 }
 
@@ -326,6 +334,10 @@ mod tests {
                 .expect("table row");
             assert_eq!(table["used"].as_i64(), Some(2));
             assert_eq!(table["nextFree"].as_i64(), Some(50101));
+            assert_eq!(table["ranges"][0]["used"].as_i64(), Some(2));
+            assert_eq!(table["ranges"][0]["free"].as_i64(), Some(98));
+            assert_eq!(result["ranges"][0]["capacity"].as_i64(), Some(100));
+            assert!(result["ranges"][0].get("used").is_none(), "{result}");
         }
 
         #[tokio::test(flavor = "multi_thread")]

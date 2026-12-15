@@ -16,60 +16,54 @@ use crate::{DetailTarget, display_object_id};
 use super::App;
 
 impl App {
-    /// the startup symbol dump is slim (no member arrays — a full
-    /// dump is ~60 MB JSON). Hydrate the selected object's members from the
-    /// daemon on demand, replacing the slim entry in place.
-    fn hydrate_selected_object(&mut self) {
-        let Some(selected) = self.object_list_state.selected() else {
-            return;
-        };
-        let needs_members = match self.current_objects.get(selected) {
-            Some(e) => {
-                e.methods.is_empty()
-                    && e.fields.is_empty()
-                    && e.controls.is_empty()
-                    && e.enum_values.is_empty()
-                    && e.keys.is_empty()
-                    && e.properties.is_empty()
-            }
-            None => false,
-        };
-        if !needs_members {
-            return;
-        }
-        let (kind, id, name, package) = match self.current_objects.get(selected) {
-            Some(e) => (e.kind, e.id, e.name.clone(), e.package.clone()),
-            None => return,
-        };
-        if self.daemon_client.is_none() {
-            match DaemonClient::connect(&self.project_root) {
-                Ok(client) => self.daemon_client = Some(client),
-                Err(error) => {
-                    self.init_status = Some(format!(
-                        "Workspace interaction failed: cannot connect to daemon: {error}"
-                    ));
-                    return;
-                }
-            }
-        }
-        let Some(client) = self.daemon_client.as_mut() else {
-            return;
-        };
-        let result = request_checked(
-            client,
-            "object",
-            Some(serde_json::json!({
-                "kind": format!("{:?}", kind),
-                "name": name,
+    /// The startup symbol dump is slim, because a full one is ~60 MB JSON. Ask
+    /// the daemon for the members of the selected object. `poll_members` puts
+    /// them in place of the slim entry.
+    fn request_members(&mut self) {
+        let wanted = self.selected_slim_object().map(|entry| {
+            serde_json::json!({
+                "kind": format!("{:?}", entry.kind),
+                "name": entry.name,
                 // This call exists to load the members, so it waits for
                 // the call graph that carries a workspace object's.
                 "waitForMembers": true,
-            })),
-        );
-        let val = match result {
-            Ok(value) => value,
+            })
+        });
+        match wanted {
+            Some(params) => self.members.ask(vec![("object", Some(params))]),
+            None => self.members.cancel(),
+        }
+    }
+
+    /// The selected object, when it has no members yet.
+    fn selected_slim_object(&self) -> Option<&Arc<types::SymbolEntry>> {
+        let entry = self
+            .current_objects
+            .get(self.object_list_state.selected()?)?;
+        (entry.methods.is_empty()
+            && entry.fields.is_empty()
+            && entry.controls.is_empty()
+            && entry.enum_values.is_empty()
+            && entry.keys.is_empty()
+            && entry.properties.is_empty())
+        .then_some(entry)
+    }
+
+    /// Show the members that have arrived. Called once per frame. A selection
+    /// that moved on has replaced or cancelled the question, so an answer
+    /// belongs to the object selected now.
+    pub(crate) fn poll_members(&mut self) {
+        let Some(answer) = self.members.poll() else {
+            return;
+        };
+        let Some(entry) = self.selected_slim_object().cloned() else {
+            return;
+        };
+        let (kind, id) = (entry.kind, entry.id);
+        let (name, package) = (entry.name.clone(), entry.package.clone());
+        let val = match answer {
+            Ok(mut results) => results.remove(0),
             Err(error) => {
-                self.daemon_client = None;
                 self.init_status = Some(format!(
                     "Workspace interaction failed while loading {kind:?} {name:?}: {error}"
                 ));
@@ -104,12 +98,19 @@ impl App {
             ));
             return;
         };
-        self.current_objects[selected] = Arc::new(hydrated.clone());
+        if let Some(selected) = self.object_list_state.selected() {
+            self.current_objects[selected] = Arc::new(hydrated.clone());
+        }
         self.init_status = None;
+        self.render_details();
     }
 
     pub(crate) fn update_details_items(&mut self) {
-        self.hydrate_selected_object();
+        self.request_members();
+        self.render_details();
+    }
+
+    fn render_details(&mut self) {
         self.details_items.clear();
 
         if let Some(selected) = self.object_list_state.selected()
@@ -426,6 +427,7 @@ fn find_member_line_in_file(
     member_name: &str,
 ) -> Result<Option<u32>, String> {
     let content = std::fs::read_to_string(path)
+        .map(al_syntax::lone_cr_to_lf)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let lower = member_name.to_lowercase();
     let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -500,8 +502,8 @@ mod details_items_tests {
         FieldSymbol, KeySymbol, MethodSymbol, ObjectKind, ParameterSymbol, PropertyValue,
     };
 
-    /// An entry carrying members, so `hydrate_selected_object` returns before
-    /// it would reach for a daemon connection.
+    /// An entry carrying members, so `request_members` does not ask the
+    /// daemon.
     fn hydrated_table() -> types::SymbolEntry {
         types::SymbolEntry {
             kind: ObjectKind::Table,
@@ -616,8 +618,8 @@ mod details_items_tests {
         );
     }
 
-    /// An entry with no members at all would send `hydrate_selected_object`
-    /// looking for a daemon, so an empty section must not be rendered either.
+    /// An entry with no members at all makes `request_members` ask the
+    /// daemon, and an empty section must not be rendered either.
     #[test]
     fn sections_are_omitted_when_the_member_list_is_empty() {
         let mut entry = hydrated_table();
@@ -648,5 +650,48 @@ mod details_items_tests {
         let mut app = App::for_test();
         app.update_details_items();
         assert_eq!(rendered(&app), vec!["No object selected".to_string()]);
+    }
+
+    #[test]
+    fn members_arrive_after_the_selection_has_moved_on() {
+        use crate::views::lookup::tests::{SlowDaemon, until};
+
+        let slim = |name: &str, id| types::SymbolEntry {
+            name: name.to_string(),
+            id,
+            fields: Vec::new(),
+            keys: Vec::new(),
+            methods: Vec::new(),
+            properties: Vec::new(),
+            ..hydrated_table()
+        };
+        let (daemon, lookup) = SlowDaemon::new(|_, params| {
+            let mut full = hydrated_table();
+            full.name = params["name"].as_str().unwrap().to_string();
+            full.id = if full.name == "First" { 1 } else { 2 };
+            full.fields[0].name = format!("Field of {}", full.name);
+            serde_json::to_value([full]).map_err(|error| error.to_string())
+        });
+        let mut app = app_with(slim("First", 1));
+        app.current_objects.push(Arc::new(slim("Second", 2)));
+        app.members = lookup;
+        app.update_details_items();
+        daemon.wait_for(1);
+        app.next_object();
+        daemon.answer_one();
+        daemon.wait_for(2);
+        app.poll_members();
+        assert!(!rendered(&app).iter().any(|line| line.contains("Field of")));
+        daemon.answer_one();
+        until(|| {
+            app.poll_members();
+            !app.lookup_in_flight()
+        });
+        let lines = rendered(&app);
+        assert!(
+            lines.iter().any(|l| l.contains("Field of Second")),
+            "{lines:?}"
+        );
+        assert_eq!(app.init_status, None);
     }
 }

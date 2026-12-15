@@ -67,6 +67,39 @@ async fn initialize_session(
     initialized
 }
 
+/// A client that closes the output of the server and keeps its input open gets
+/// no further answer, so the process ends whichever request finds out.
+#[tokio::test]
+async fn mcp_exits_when_the_client_stops_reading() {
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "al_freeids", "arguments": {}}}),
+    ] {
+        let mut child = Command::new(al_lsp_binary())
+            .arg("mcp")
+            .arg("--project")
+            .arg(test_project_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn `al-lsp mcp`");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+        initialize_session(&mut stdin, &mut reader).await;
+        drop(reader);
+        send(&mut stdin, request.clone()).await;
+        let status = timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("still running after {request}"))
+            .expect("wait for the server");
+        assert_eq!(status.code(), Some(1), "after {request}");
+        drop(stdin);
+    }
+}
+
 #[tokio::test]
 async fn mcp_initialize_and_list_tools() {
     let mut child = Command::new(al_lsp_binary())
@@ -190,6 +223,196 @@ async fn mcp_al_call_reaches_the_complete_dispatcher() {
     assert_eq!(resp["result"]["isError"], false, "al_call errored: {resp}");
 
     child.start_kill().ok();
+}
+
+/// An agent that spells a selection key wrong got the result of a wider run.
+#[tokio::test]
+async fn mcp_al_call_refuses_an_unread_selection_key_and_a_missing_codeunit() {
+    let mut child = Command::new(al_lsp_binary())
+        .arg("mcp")
+        .arg("--project")
+        .arg(test_project_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp`");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+
+    for (id, method, params, expected) in [
+        (
+            3,
+            "tests.run",
+            json!({"codeunit": 59999, "methodName": "Good"}),
+            "tests.run does not take 'methodName'",
+        ),
+        (
+            4,
+            "tests.run_batch",
+            json!({"codeunitIds": [59999], "methods": ["Good"]}),
+            "tests.run_batch does not take 'methods'",
+        ),
+        (
+            5,
+            "tests.run",
+            json!({"codeunit": 59999, "method": "Good"}),
+            "no codeunit with ID 59999",
+        ),
+    ] {
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "al_call", "arguments": {"method": method, "params": params}}
+            }),
+        )
+        .await;
+        let response = read_until_id(&mut reader, id).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains(expected), "{response}");
+    }
+
+    child.start_kill().ok();
+}
+
+/// The server runs under a file size limit, which ends a write part way as a
+/// full disk does. The Cobertura report of this project passes the limit and
+/// the JUnit report does not. Linux only: the macOS runner wrote the report
+/// past the limit, and `output_set` tests the restore on every system.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mcp_test_run_keeps_both_reports_when_the_second_does_not_fit_on_the_disk() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    let procedures: String = (0..2000)
+        .map(|index| format!("    procedure ProcedureWithALongEnoughName{index}() begin end;\n"))
+        .collect();
+    std::fs::write(
+        project.path().join("Big.al"),
+        format!("codeunit 50120 Big\n{{\n{procedures}}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("Tests.al"),
+        "codeunit 50121 Tests\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Good()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    let reports = project.path().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    for name in ["junit.xml", "cobertura.xml"] {
+        std::fs::write(reports.join(name), "earlier").unwrap();
+    }
+
+    // The signal of the limit is ignored, so the write returns an error.
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 100; exec \"$0\" mcp --project \"$1\"")
+        .arg(al_lsp_binary())
+        .arg(project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp` with a file size limit");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "al_call", "arguments": {
+                "method": "tests.run_batch",
+                "params": {
+                    "codeunitIds": [50121],
+                    "junitOut": "reports/junit.xml",
+                    "coberturaOut": "reports/cobertura.xml"
+                }
+            }}
+        }),
+    )
+    .await;
+    let response = read_until_id(&mut reader, 2).await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let message = response.to_string();
+    assert!(message.contains("for 'coberturaOut' failed"), "{message}");
+    for name in ["junit.xml", "cobertura.xml"] {
+        assert_eq!(
+            std::fs::read_to_string(reports.join(name)).unwrap(),
+            "earlier",
+            "{name}"
+        );
+    }
+    let files = std::fs::read_dir(&reports).unwrap().count();
+    assert_eq!(files, 2, "a staged report was left behind");
+
+    child.start_kill().ok();
+}
+
+#[tokio::test]
+async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        test_project_dir().join("app.json"),
+        project.path().join("app.json"),
+    )
+    .unwrap();
+    let wrapped = project.path().join("Wrapped.al");
+    let shared = project.path().join("Shared.al");
+    let z = "    procedure Z(I: Integer): Boolean\n    begin\n        exit(I in\n            [1, 2]);\n    end;\n";
+    let a = "    procedure A()\n    begin\n    end;\n";
+    std::fs::write(&wrapped, format!("codeunit 50120 W\n{{\n{z}\n{a}}}\n")).unwrap();
+    let refused =
+        "codeunit 50122 S\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+    std::fs::write(&shared, refused).unwrap();
+
+    let mut child = Command::new(al_lsp_binary())
+        .arg("mcp")
+        .arg("--project")
+        .arg(project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn `al-lsp mcp`");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _ = initialize_session(&mut stdin, &mut reader).await;
+
+    let mut replies = Vec::new();
+    for (id, file) in [(3, &wrapped), (4, &shared)] {
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "al_call",
+                    "arguments": {"method": "sortMembers", "params": {"file": file}}
+                }
+            }),
+        )
+        .await;
+        replies.push(read_until_id(&mut reader, id).await);
+    }
+    child.start_kill().ok();
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    assert_eq!(
+        std::fs::read_to_string(&wrapped).unwrap(),
+        format!("codeunit 50120 W\n{{\n{a}\n{z}}}\n")
+    );
+    let reply = replies[1].to_string();
+    assert!(
+        reply.contains("line 4 holds a member together with other code"),
+        "{reply}"
+    );
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), refused);
 }
 
 /// Prove that an MCP client can drive the stateful debug dispatcher through

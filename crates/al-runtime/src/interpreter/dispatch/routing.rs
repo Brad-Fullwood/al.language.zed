@@ -10,6 +10,7 @@ use crate::interpreter::eval_error;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::Value;
 use crate::stubs;
+use al_syntax::IdentifierText;
 
 use super::datetime::{
     builtin_calcdate, builtin_createdatetime, builtin_date2dmy, builtin_date2dwy, builtin_dmy2date,
@@ -27,7 +28,7 @@ use super::text::{
     builtin_incstr, builtin_indexof, builtin_lowercase, builtin_maxstrlen, builtin_padstr,
     builtin_selectstr, builtin_strlen, builtin_strpos, builtin_uppercase,
 };
-use super::workspace_procedure::dispatch_workspace_procedure;
+use super::workspace_procedure::{declares_procedure, dispatch_workspace_procedure};
 use super::DispatchCtx;
 
 /// Resolve and execute a procedure call.
@@ -85,7 +86,10 @@ pub(crate) fn dispatch_call_scoped(
     };
     // Format, StrSubstNo, Message, Error and Confirm show the caption of an
     // Option or enum value.
-    let args = if receiver.is_none() && args.iter().any(|arg| matches!(arg, Value::Option { .. })) {
+    let builtin = receiver.is_none()
+        && supports_global_builtin(procedure)
+        && !declares_procedure(procedure, stack, ctx);
+    let args = if builtin && args.iter().any(|arg| matches!(arg, Value::Option { .. })) {
         match crate::interpreter::enums::with_captions(procedure, args, ctx) {
             Ok(args) => args,
             Err(construct) => return crate::interpreter::unsupported_error(construct),
@@ -102,8 +106,9 @@ pub(crate) fn dispatch_call_scoped(
         }
     }
     // Global builtins must never hijack an explicitly-qualified workspace
-    // method with the same name (for example `Helper.Format(...)`).
-    if receiver.is_none() {
+    // method with the same name (for example `Helper.Format(...)`), nor a
+    // procedure of the calling object.
+    if builtin {
         match procedure.to_ascii_lowercase().as_str() {
             "error" => return builtin_error(&args),
             "message" => {
@@ -115,7 +120,7 @@ pub(crate) fn dispatch_call_scoped(
                         Ok(message) => message,
                         Err(error) => return eval_error(error),
                     };
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -142,7 +147,7 @@ pub(crate) fn dispatch_call_scoped(
                         Some(Value::Boolean(reply)) => *reply,
                         _ => false,
                     };
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -183,7 +188,7 @@ pub(crate) fn dispatch_call_scoped(
                 if let Some((object, handler)) = ctx.test_handlers.str_menu.clone() {
                     let options = args.first().map(render_value).unwrap_or_default();
                     let instruction = args.get(2).map(render_value).unwrap_or_default();
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -220,7 +225,7 @@ pub(crate) fn dispatch_call_scoped(
                         return eval_error("Hyperlink requires a link argument");
                     }
                     let link = args.first().map(render_value).unwrap_or_default();
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -516,8 +521,7 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
 /// implements natively — the single source of truth shared with the al-test
 /// router: bare global calls to any *other* name have no local implementation
 /// and must route to live BC. Every name listed here has a matching arm in
-/// `dispatch_call_scoped` (or the niladic identifier fallback in
-/// `eval_expr`); a unit test pins the agreement.
+/// `dispatch_call_scoped`; a unit test pins the agreement.
 pub fn supports_global_builtin(name: &str) -> bool {
     GLOBAL_BUILTINS
         .iter()

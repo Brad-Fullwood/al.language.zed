@@ -4,11 +4,16 @@
 //! object declarations, and provides fast lookup by object name or file path.
 //! This is the single implementation used by both LSP (stdio) and daemon modes.
 
+use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use al_types::regular_file::MAX_APP_JSON_BYTES;
 use dashmap::DashMap;
+
+mod gaps;
+
+pub use gaps::{incomplete_index_warning, GapReason, IndexGap};
 
 /// Prevents runaway memory usage if a workspace root accidentally includes a huge directory tree.
 pub const MAX_WORKSPACE_FILES: usize = 10_000;
@@ -42,7 +47,9 @@ pub enum ScanError {
         source: std::io::Error,
     },
     #[error(
-        "workspace contains more than {limit} AL files; narrow the workspace root or increase the explicit limit"
+        "the project folder holds more than {limit} .al files, the most the source index reads; \
+         open the folder of one app, or move AL files that are not part of the app into a folder \
+         whose name starts with a dot, which the scan skips"
     )]
     FileLimit { limit: usize },
     #[error(
@@ -55,7 +62,9 @@ pub enum ScanError {
         limit: u64,
     },
     #[error(
-        "workspace AL source totals at least {size} bytes, exceeding the limit of {limit} bytes"
+        "the project folder holds at least {size} bytes of AL source, over the {limit} bytes the \
+         source index reads; open the folder of one app, or move AL files that are not part of the \
+         app into a folder whose name starts with a dot, which the scan skips"
     )]
     WorkspaceTooLarge { size: u64, limit: u64 },
     #[error("failed to read AL source '{}': {source}", path.display())]
@@ -68,6 +77,56 @@ pub enum ScanError {
     ChangedDuringScan { path: PathBuf },
     #[error("workspace source '{}' is not a regular file", path.display())]
     NotRegularFile { path: PathBuf },
+    #[error(
+        "AL source '{}' is neither UTF-8 nor UTF-16 with a byte order mark; save it as UTF-8",
+        path.display()
+    )]
+    NotText { path: PathBuf },
+    #[error(
+        "AL source '{}' is UTF-16, which is read but not edited; save it as UTF-8 first",
+        path.display()
+    )]
+    Utf16 { path: PathBuf },
+}
+
+/// The text of one AL source file on disk, with a lone carriage return read as
+/// a line feed ([`al_syntax::lone_cr_to_lf`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceText {
+    pub text: String,
+    /// The file is UTF-16 with a byte order mark, which the Microsoft compiler
+    /// also reads. `text` is the decoded content without the mark.
+    pub utf16: bool,
+}
+
+impl SourceText {
+    /// Decode the bytes of an AL source file. `None` when they are neither
+    /// UTF-8 nor UTF-16 with a byte order mark.
+    pub fn decode(bytes: Vec<u8>) -> Option<Self> {
+        let unit: fn([u8; 2]) -> u16 = match bytes.as_slice() {
+            [0xff, 0xfe, ..] => u16::from_le_bytes,
+            [0xfe, 0xff, ..] => u16::from_be_bytes,
+            _ => {
+                return String::from_utf8(bytes).ok().map(|text| Self {
+                    text: al_syntax::lone_cr_to_lf(text),
+                    utf16: false,
+                });
+            }
+        };
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+        // The UTF-32 byte order mark starts with the UTF-16 one.
+        if units.first() == Some(&0) {
+            return None;
+        }
+        String::from_utf16(&units).ok().map(|text| Self {
+            text: al_syntax::lone_cr_to_lf(text),
+            utf16: true,
+        })
+    }
 }
 
 /// Snapshot of file metadata used for change detection.
@@ -97,10 +156,11 @@ pub struct ScanDelta {
     /// set changed. A body-only edit leaves the object and call topology alone.
     pub topology_changed: bool,
     /// Files set aside this scan, with the reason. A file is set aside when it
-    /// cannot be read, is not valid UTF-8, or is over [`MAX_AL_FILE_BYTES`].
-    /// Its previous entries are removed and the next scan retries it. A skipped
-    /// file that was indexed is also listed in `changed`.
-    pub skipped: Vec<(PathBuf, String)>,
+    /// cannot be read, is not text, or is over [`MAX_AL_FILE_BYTES`]. Its
+    /// previous entries are removed and the next scan retries it. A skipped
+    /// file that was indexed is also listed in `changed`. A file that kept
+    /// changing while it was read is listed here and keeps its entries.
+    pub skipped: Vec<IndexGap>,
 }
 
 impl ScanDelta {
@@ -167,39 +227,16 @@ impl AppIdentity {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Ok(Self::default());
         };
-        let id = value
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_lowercase();
-        let dependency_ids = value
-            .get("dependencies")
-            .and_then(|v| v.as_array())
-            .map(|deps| {
-                deps.iter()
-                    .filter_map(|dep| {
-                        dep.get("id")
-                            .or_else(|| dep.get("appId"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_lowercase)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let preprocessor_symbols = value
-            .get("preprocessorSymbols")
-            .and_then(|v| v.as_array())
-            .map(|symbols| {
-                symbols
-                    .iter()
-                    .filter_map(|symbol| symbol.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (app, _) = al_types::app_json::AppJson::read(&value);
         Ok(Self {
-            id,
-            dependency_ids,
-            preprocessor_symbols,
+            id: app.id.to_lowercase(),
+            dependency_ids: app
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.id.is_empty())
+                .map(|dependency| dependency.id.to_lowercase())
+                .collect(),
+            preprocessor_symbols: app.preprocessor_symbols.into(),
         })
     }
 }
@@ -261,6 +298,13 @@ pub struct FileIndex {
     /// Source texts copied out of this index by the readers that return an
     /// owned `String`. See [`Self::text_copies`].
     text_copies: std::sync::atomic::AtomicUsize,
+    /// Source files the index does not hold, with the reason.
+    file_gaps: DashMap<PathBuf, IndexGap>,
+    /// Why the last scan failed, when it did. The entries are those of the
+    /// last scan that succeeded.
+    scan_failure: std::sync::RwLock<Option<IndexGap>>,
+    /// Indexed files that are UTF-16 on disk.
+    utf16: dashmap::DashSet<PathBuf>,
 }
 
 /// Deterministic accounting for the text and secondary indexes owned by a
@@ -291,6 +335,9 @@ impl FileIndex {
             dir_app_root: DashMap::new(),
             apps: DashMap::new(),
             text_copies: std::sync::atomic::AtomicUsize::new(0),
+            file_gaps: DashMap::new(),
+            scan_failure: std::sync::RwLock::new(None),
+            utf16: dashmap::DashSet::new(),
         }
     }
 
@@ -326,6 +373,8 @@ impl FileIndex {
         self.path_to_procedures.clear();
         self.dir_app_root.clear();
         self.apps.clear();
+        self.utf16.clear();
+        self.publish_gaps(&[]);
 
         for (key, value) in replacement.files {
             self.files.insert(key, value);
@@ -365,6 +414,19 @@ impl FileIndex {
         }
         for (key, value) in replacement.apps {
             self.apps.insert(key, value);
+        }
+        for key in replacement.utf16 {
+            self.utf16.insert(key);
+        }
+        for (key, value) in replacement.file_gaps {
+            self.file_gaps.insert(key, value);
+        }
+        if let Some(failure) = replacement
+            .scan_failure
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            self.record_scan_failure(failure);
         }
     }
 
@@ -464,7 +526,7 @@ impl FileIndex {
 
     pub fn lookup_procedures(&self, name: &str) -> Option<Vec<CachedProcedureInfo>> {
         self.procedures
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .map(|v| v.value().clone())
     }
 
@@ -510,32 +572,35 @@ impl FileIndex {
     /// exist on disk are removed from every index (primary + secondary
     /// object-name / object-id / procedure maps).
     ///
-    /// A file that cannot be read, is not valid UTF-8, or is over
+    /// A file that cannot be read, is not text, or is over
     /// [`MAX_AL_FILE_BYTES`] is skipped and reported; the other files are
     /// indexed. A walk failure, an inspection failure, or a total over
     /// [`MAX_WORKSPACE_SOURCE_BYTES`] fails the scan before anything is
-    /// published, so the previous generation stays in place.
+    /// published, so the previous generation stays in place. [`Self::gaps`]
+    /// answers what is missing after either.
     pub fn scan(&self, root: &Path) -> Result<usize, ScanError> {
         self.scan_reporting(root).map(|(found, _)| found)
     }
 
     /// Like [`Self::scan`], and also returns each skipped file with its reason.
     /// The count is the number of `.al` files found, skipped files included.
-    pub fn scan_reporting(
-        &self,
-        root: &Path,
-    ) -> Result<(usize, Vec<(PathBuf, String)>), ScanError> {
+    pub fn scan_reporting(&self, root: &Path) -> Result<(usize, Vec<IndexGap>), ScanError> {
+        self.scan_files(root)
+            .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
+    }
+
+    fn scan_files(&self, root: &Path) -> Result<(usize, Vec<IndexGap>), ScanError> {
         let paths = collect_al_files(root)?;
         let staged = stage_files(&paths, &self.racy)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
 
-        for (path, content, metadata) in staged.files {
-            self.add_file_with_meta(path, content, Some(metadata));
+        for (path, source, metadata) in staged.files {
+            self.add_source_with_meta(path, source, Some(metadata));
         }
 
         // A skipped file keeps no entries from an earlier scan, as in incremental_scan.
-        for (path, _) in &staged.skipped {
-            self.remove_file(path);
+        for gap in staged.skipped.iter().filter(|gap| drops_entries(gap)) {
+            self.remove_file(&gap.path);
         }
 
         // Drop entries for files that disappeared from disk between scans.
@@ -547,6 +612,7 @@ impl FileIndex {
                 self.remove_file(&path);
             }
         }
+        self.publish_gaps(&staged.skipped);
         Ok((paths.len(), staged.skipped))
     }
 
@@ -562,6 +628,7 @@ impl FileIndex {
     /// metadata recorded).
     pub fn incremental_scan(&self, root: &Path) -> Result<ScanDelta, ScanError> {
         self.incremental_scan_with(root, read_stable_file)
+            .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
     }
 
     /// [`Self::incremental_scan`] with the file reader as a parameter, so a
@@ -569,7 +636,7 @@ impl FileIndex {
     fn incremental_scan_with(
         &self,
         root: &Path,
-        read: impl Fn(&Path, &FileMetadata) -> Result<String, ScanError>,
+        read: impl Fn(&Path, &FileMetadata) -> Result<SourceText, ScanError>,
     ) -> Result<ScanDelta, ScanError> {
         let mut delta = ScanDelta::default();
         let paths = collect_al_files(root)?;
@@ -636,8 +703,8 @@ impl FileIndex {
             if unchanged && !self.racy.contains(path) {
                 continue;
             }
-            let content = match read(path, current_meta) {
-                Ok(content) => content,
+            let (source, read_meta) = match read_settled(path, current_meta, &read) {
+                Ok(read) => read,
                 Err(err) => {
                     set_aside(err, &mut delta.skipped, &self.racy)?;
                     continue;
@@ -647,7 +714,8 @@ impl FileIndex {
                 && self
                     .files
                     .get(path)
-                    .is_some_and(|indexed| *indexed.value() == content)
+                    .is_some_and(|indexed| *indexed.value() == source.text)
+                && read_meta == *current_meta
             {
                 // Racy but the same text: settled once the tick has passed.
                 if !is_racy(current_meta, SystemTime::now()) {
@@ -655,7 +723,7 @@ impl FileIndex {
                 }
                 continue;
             }
-            staged.push((path.clone(), content, current_meta.clone()));
+            staged.push((path.clone(), source, read_meta));
         }
 
         // Discovery and every changed-file read completed successfully. Only
@@ -667,9 +735,9 @@ impl FileIndex {
         for (app_root, identity) in fresh_apps {
             self.apps.insert(app_root, identity);
         }
-        for (path, content, metadata) in staged {
+        for (path, source, metadata) in staged {
             let before = self.topology_of(&path);
-            self.add_file_with_meta(path.clone(), content, Some(metadata));
+            self.add_source_with_meta(path.clone(), source, Some(metadata));
             let after = self.topology_of(&path);
             delta.topology_changed |= before != after;
             delta.changed.push(path);
@@ -677,7 +745,8 @@ impl FileIndex {
 
         // A skipped file that was indexed loses its entries. It is listed as
         // changed, and the next scan retries it.
-        for (path, _) in &delta.skipped {
+        for gap in delta.skipped.iter().filter(|gap| drops_entries(gap)) {
+            let path = &gap.path;
             if !self.files.contains_key(path) {
                 continue;
             }
@@ -701,6 +770,7 @@ impl FileIndex {
             delta.topology_changed = true;
             delta.removed.push(path);
         }
+        self.publish_gaps(&delta.skipped);
         Ok(delta)
     }
 
@@ -710,6 +780,20 @@ impl FileIndex {
     /// if it hasn't changed since.
     pub fn add_file(&self, path: PathBuf, content: String) {
         self.add_file_with_meta(path, content, None);
+    }
+
+    /// Like [`Self::add_file`] for text [`read_source`] read from `path`.
+    pub fn add_source(&self, path: PathBuf, source: SourceText) {
+        self.add_source_with_meta(path, source, None);
+    }
+
+    fn add_source_with_meta(&self, path: PathBuf, source: SourceText, meta: Option<FileMetadata>) {
+        if source.utf16 {
+            self.utf16.insert(path.clone());
+        } else {
+            self.utf16.remove(&path);
+        }
+        self.add_file_with_meta(path, source.text, meta);
     }
 
     /// Like [`add_file`] but accepts pre-read metadata to avoid a redundant
@@ -747,6 +831,7 @@ impl FileIndex {
     /// window in which a request on another daemon connection found the
     /// file's objects missing while a refresh re-indexed it.
     fn replace_file_entries(&self, path: PathBuf, content: String, tree: &tree_sitter::Tree) {
+        self.file_gaps.remove(&path);
         let old_objects = self
             .path_to_object
             .get(&path)
@@ -795,7 +880,7 @@ impl FileIndex {
                         (
                             info.kind.to_ascii_lowercase(),
                             info.id,
-                            info.name.to_lowercase(),
+                            info.name.identifier_key(),
                         )
                     })
                     .collect()
@@ -843,7 +928,7 @@ impl FileIndex {
                 if info.name.is_empty() {
                     continue;
                 }
-                let obj_name = info.name.to_lowercase();
+                let obj_name = info.name.identifier_key();
                 let entry = ObjectEntry {
                     kind: info.kind.clone(),
                     path: path.clone(),
@@ -886,7 +971,7 @@ impl FileIndex {
                             | al_syntax::types::SyntaxSymbolKind::Event
                     );
                     if is_proc {
-                        let proc_key = child.name.to_lowercase();
+                        let proc_key = child.name.identifier_key();
                         let info = CachedProcedureInfo {
                             file: path.clone(),
                             selection_range: child.selection_range,
@@ -920,6 +1005,8 @@ impl FileIndex {
     }
 
     pub fn remove_file(&self, path: &Path) {
+        self.file_gaps.remove(path);
+        self.utf16.remove(path);
         self.files.remove(path);
         self.file_metadata.remove(path);
         self.racy.remove(path);
@@ -955,7 +1042,7 @@ impl FileIndex {
     /// [`object_path_of_kind`]: Self::object_path_of_kind
     pub fn object_path(&self, name: &str) -> Option<PathBuf> {
         self.objects
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .and_then(|owners| owners.first().map(|e| e.path.clone()))
     }
 
@@ -963,7 +1050,7 @@ impl FileIndex {
     /// e.g. resolving `Enum Foo` passes `["enum", "enumextension"]` so a
     /// same-named table can never win.
     pub fn object_path_of_kind(&self, name: &str, kinds: &[&str]) -> Option<PathBuf> {
-        self.objects.get(&name.to_lowercase()).and_then(|owners| {
+        self.objects.get(&name.identifier_key()).and_then(|owners| {
             owners
                 .iter()
                 .find(|e| kinds.iter().any(|k| e.kind.eq_ignore_ascii_case(k)))
@@ -992,7 +1079,7 @@ impl FileIndex {
         kind: Option<&str>,
     ) -> Option<CachedObjectInfo> {
         self.object_infos_in(path).into_iter().find(|info| {
-            info.name.eq_ignore_ascii_case(name)
+            info.name.is_identifier(name)
                 && kind.is_none_or(|expected| info.kind.eq_ignore_ascii_case(expected))
         })
     }
@@ -1081,7 +1168,7 @@ impl FileIndex {
         kind_matches: impl Fn(&str) -> bool,
     ) -> Option<PathBuf> {
         let from_app = from.and_then(|from| self.app_root_for(from));
-        let owners = self.objects.get(&name.to_lowercase())?;
+        let owners = self.objects.get(&name.identifier_key())?;
         owners
             .iter()
             .filter(|e| kind_matches(&e.kind))
@@ -1092,7 +1179,7 @@ impl FileIndex {
     /// Every file that declares an object named `name` (all kinds).
     pub fn object_paths(&self, name: &str) -> Vec<PathBuf> {
         self.objects
-            .get(&name.to_lowercase())
+            .get(&name.identifier_key())
             .map(|owners| owners.iter().map(|e| e.path.clone()).collect())
             .unwrap_or_default()
     }
@@ -1167,13 +1254,28 @@ pub fn collect_object_declarations(
         .collect()
 }
 
-/// Read one on-disk AL source with the same size, UTF-8, file-type, and
-/// concurrent-modification guarantees as a workspace scan.
+/// Read one on-disk AL source that an edit is going to write back, with the
+/// same size, file-type, and concurrent-modification guarantees as a workspace
+/// scan.
 ///
 /// `Ok(None)` means the path no longer exists. This distinction is used when
 /// an editor closes a buffer: a real project file must be restored from disk,
 /// while a never-saved transient buffer must be removed from every index.
+///
+/// A UTF-16 file is refused with [`ScanError::Utf16`]: the edit paths write
+/// UTF-8, and would change the file's encoding. [`read_source`] reads it.
 pub fn read_source_file(path: &Path) -> Result<Option<String>, ScanError> {
+    match read_source(path)? {
+        Some(source) if source.utf16 => Err(ScanError::Utf16 {
+            path: path.to_path_buf(),
+        }),
+        source => Ok(source.map(|source| source.text)),
+    }
+}
+
+/// [`read_source_file`] for a caller that only reads, such as the index. It
+/// also decodes UTF-16 with a byte order mark.
+pub fn read_source(path: &Path) -> Result<Option<SourceText>, ScanError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1205,7 +1307,7 @@ pub fn read_source_file(path: &Path) -> Result<Option<String>, ScanError> {
             limit: MAX_AL_FILE_BYTES,
         });
     }
-    read_stable_file(path, &expected).map(Some)
+    read_settled(path, &expected, read_stable_file).map(|(source, _)| Some(source))
 }
 
 impl Default for FileIndex {
@@ -1365,7 +1467,7 @@ fn strict_file_metadata(path: &Path) -> Result<FileMetadata, ScanError> {
 /// total over [`MAX_WORKSPACE_SOURCE_BYTES`], fails the scan.
 fn strict_metadata_for_paths(
     paths: &[PathBuf],
-    skipped: &mut Vec<(PathBuf, String)>,
+    skipped: &mut Vec<IndexGap>,
 ) -> Result<Vec<(PathBuf, FileMetadata)>, ScanError> {
     let mut total = 0u64;
     let mut result = Vec::with_capacity(paths.len());
@@ -1373,7 +1475,13 @@ fn strict_metadata_for_paths(
         let metadata = match strict_file_metadata(path) {
             Ok(metadata) => metadata,
             Err(err @ ScanError::FileTooLarge { .. }) => {
-                skipped.push((path.clone(), err.to_string()));
+                skipped.push(IndexGap::new(path, &err));
+                continue;
+            }
+            // Deleted since the walk. The next scan drops its entries.
+            Err(ScanError::InspectPath { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
                 continue;
             }
             Err(err) => return Err(err),
@@ -1427,8 +1535,30 @@ fn walk_to_app_root(
     (None, visited)
 }
 
-fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, ScanError> {
-    read_stable_file_with(path, expected, |path: &Path| std::fs::read_to_string(path))
+/// How often a file that changes while it is read is read again before it is
+/// reported as unsettled.
+const READ_ATTEMPTS: usize = 3;
+
+/// Read `path`, again when it changed while it was read, so a save that
+/// overlaps the read does not leave a gap. Returns the metadata the text was
+/// read at.
+fn read_settled(
+    path: &Path,
+    expected: &FileMetadata,
+    read: impl Fn(&Path, &FileMetadata) -> Result<SourceText, ScanError>,
+) -> Result<(SourceText, FileMetadata), ScanError> {
+    let mut expected = expected.clone();
+    for _ in 1..READ_ATTEMPTS {
+        match read(path, &expected) {
+            Err(ScanError::ChangedDuringScan { .. }) => expected = metadata_after_read(path)?,
+            result => return result.map(|source| (source, expected)),
+        }
+    }
+    read(path, &expected).map(|source| (source, expected))
+}
+
+fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<SourceText, ScanError> {
+    read_stable_file_with(path, expected, |path: &Path| std::fs::read(path))
 }
 
 /// [`read_stable_file`] with the read itself supplied, so a test can change
@@ -1436,19 +1566,21 @@ fn read_stable_file(path: &Path, expected: &FileMetadata) -> Result<String, Scan
 fn read_stable_file_with(
     path: &Path,
     expected: &FileMetadata,
-    read: impl Fn(&Path) -> std::io::Result<String>,
-) -> Result<String, ScanError> {
-    let content = read(path).map_err(|source| ScanError::ReadFile {
+    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<SourceText, ScanError> {
+    let bytes = read(path).map_err(|source| ScanError::ReadFile {
         path: path.to_path_buf(),
         source,
     })?;
     let after = metadata_after_read(path)?;
-    if &after != expected || content.len() as u64 != expected.size {
+    if &after != expected || bytes.len() as u64 != expected.size {
         return Err(ScanError::ChangedDuringScan {
             path: path.to_path_buf(),
         });
     }
-    Ok(content)
+    SourceText::decode(bytes).ok_or_else(|| ScanError::NotText {
+        path: path.to_path_buf(),
+    })
 }
 
 /// The metadata of a file that was just read. A file removed since the read
@@ -1468,8 +1600,8 @@ fn metadata_after_read(path: &Path) -> Result<FileMetadata, ScanError> {
 
 /// The files a full scan read, and the ones it set aside.
 struct Staged {
-    files: Vec<(PathBuf, String, FileMetadata)>,
-    skipped: Vec<(PathBuf, String)>,
+    files: Vec<(PathBuf, SourceText, FileMetadata)>,
+    skipped: Vec<IndexGap>,
 }
 
 fn stage_files(paths: &[PathBuf], racy: &dashmap::DashSet<PathBuf>) -> Result<Staged, ScanError> {
@@ -1478,32 +1610,51 @@ fn stage_files(paths: &[PathBuf], racy: &dashmap::DashSet<PathBuf>) -> Result<St
         skipped: Vec::new(),
     };
     for (path, metadata) in strict_metadata_for_paths(paths, &mut staged.skipped)? {
-        match read_stable_file(&path, &metadata) {
-            Ok(content) => staged.files.push((path, content, metadata)),
+        match read_settled(&path, &metadata, read_stable_file) {
+            Ok((source, metadata)) => staged.files.push((path, source, metadata)),
             Err(err) => set_aside(err, &mut staged.skipped, racy)?,
         }
     }
     Ok(staged)
 }
 
-/// Routes a failed read. An unreadable, non-UTF-8, or over-cap file is skipped
-/// and reported. A file that changed while it was read is marked racy, so the
-/// next scan compares its content. Any other error fails the scan.
+/// Routes a failed read. An unreadable, non-text, or over-cap file is skipped
+/// and reported. A file that kept changing while it was read is also marked
+/// racy, so the next scan compares its content. One that is gone by then is
+/// marked racy and not reported. Any other error fails the scan.
 fn set_aside(
     err: ScanError,
-    skipped: &mut Vec<(PathBuf, String)>,
+    skipped: &mut Vec<IndexGap>,
     racy: &dashmap::DashSet<PathBuf>,
 ) -> Result<(), ScanError> {
     match err {
-        ScanError::ChangedDuringScan { path } => {
-            racy.insert(path);
+        ScanError::ChangedDuringScan { ref path } => {
+            racy.insert(path.clone());
+            if std::fs::symlink_metadata(path).is_ok() {
+                skipped.push(IndexGap::new(path, &err));
+            }
         }
-        ScanError::ReadFile { ref path, .. } | ScanError::FileTooLarge { ref path, .. } => {
-            skipped.push((path.clone(), err.to_string()));
+        ScanError::ReadFile {
+            ref path,
+            ref source,
+        } if source.kind() == std::io::ErrorKind::NotFound => {
+            racy.insert(path.clone());
+        }
+        ScanError::ReadFile { ref path, .. }
+        | ScanError::NotText { ref path }
+        | ScanError::FileTooLarge { ref path, .. } => {
+            skipped.push(IndexGap::new(path, &err));
         }
         other => return Err(other),
     }
     Ok(())
+}
+
+/// Whether a file set aside for this reason loses the entries of an earlier
+/// scan. The text of a file that is being written is about to be replaced, so
+/// its last settled text stays until the next scan.
+fn drops_entries(gap: &IndexGap) -> bool {
+    gap.reason != GapReason::ChangedWhileRead
 }
 
 /// Production `ProcedureSource` for the AL interpreter (al-runtime).
@@ -1523,6 +1674,12 @@ impl al_types::ProcedureSource for FileIndex {
     }
     fn get_cached_parse(&self, p: &std::path::Path) -> Option<(String, tree_sitter::Tree)> {
         FileIndex::get_cached_parse(self, p)
+    }
+    fn cached_parse_entry(
+        &self,
+        p: &std::path::Path,
+    ) -> Option<std::sync::Arc<(String, tree_sitter::Tree)>> {
+        FileIndex::cached_parse_entry(self, p)
     }
     fn object_name(&self, p: &std::path::Path) -> Option<String> {
         self.object_info.get(p).map(|i| i.name.clone())

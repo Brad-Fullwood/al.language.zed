@@ -34,6 +34,7 @@
 //! - Hints on a procedure's signature line, not body line
 
 use al_syntax::IdentifierText;
+use al_types::profile_timing::TimingSource;
 use url::Url;
 
 use crate::queries::code_lens::CodeLensEntry;
@@ -56,8 +57,10 @@ pub enum ProfilerHintError {
     ProfileNotUtf8(#[from] std::string::FromUtf8Error),
     #[error("profile JSON parse error: {0}")]
     ProfileJson(#[from] serde_json::Error),
-    #[error("no 'nodes' array in profile")]
-    ProfileWithoutNodes,
+    #[error("this is not a readable CPU profile: {0}")]
+    NotAProfile(String),
+    #[error("{0}")]
+    EmptyProfile(&'static str),
 }
 
 // The profiler data model lives in the T0 `al-types` crate; the parsing
@@ -74,10 +77,13 @@ pub use al_types::{ProfilerHint, ProfilerSession};
 pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHintError> {
     let json: serde_json::Value = serde_json::from_str(profile_json)?;
 
+    let reading =
+        al_types::profile_timing::read_profile(&json).map_err(ProfilerHintError::NotAProfile)?;
     let nodes = json
         .get("nodes")
         .and_then(|v| v.as_array())
-        .ok_or(ProfilerHintError::ProfileWithoutNodes)?;
+        .ok_or_else(|| ProfilerHintError::EmptyProfile(reading.message()))?;
+    let estimated = reading.timing == Some(TimingSource::HitCount);
 
     let times = al_types::profile_timing::node_times(&json, nodes);
 
@@ -124,6 +130,7 @@ pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHi
             self_time_ms,
             total_time_ms: time.map_or(self_time_ms, |t| t.total_ms),
             hit_count,
+            estimated,
             file: None,
             line: None,
         });
@@ -202,6 +209,7 @@ pub fn profiler_hints(
             self_time_ms: optional_f64(hotspot, index, "selfTimeMs")?,
             total_time_ms: optional_f64(hotspot, index, "totalTimeMs")?,
             hit_count: optional_u64(hotspot, index, "hitCount")?,
+            estimated: false,
             file: None,
             line: None,
         });
@@ -261,7 +269,7 @@ fn resolve_source_locations(
             else {
                 continue;
             };
-            let object_name = source.object_at_byte(start_byte).info.name.to_lowercase();
+            let object_name = source.object_at_byte(start_byte).info.name.identifier_key();
             collect_proc_location(
                 node,
                 bytes,
@@ -275,8 +283,8 @@ fn resolve_source_locations(
     }
 
     for hint in hints.iter_mut() {
-        let proc_lc = hint.procedure.to_lowercase();
-        let obj_lc = hint.object.to_lowercase();
+        let proc_lc = hint.procedure.identifier_key();
+        let obj_lc = hint.object.identifier_key();
 
         // `callFrame.url` is the file URI of the source (CpuProfileGenerator.cs:
         // 316-352), so the file plus the procedure name picks the right object
@@ -339,7 +347,7 @@ fn collect_proc_location(
         as u32
         + 1;
     let loc = (file_path.to_string(), line);
-    let name_key = name.to_lowercase();
+    let name_key = name.identifier_key();
     if !object_name.is_empty() {
         qualified.insert((object_name.to_string(), name_key.clone()), loc.clone());
     }
@@ -387,7 +395,9 @@ pub fn profiler_code_lenses(
     for hint in active_hints {
         if let Some(ref hint_file) = hint.file {
             if hint_file == &file_path {
-                by_proc.entry(hint.procedure.to_lowercase()).or_insert(hint);
+                by_proc
+                    .entry(hint.procedure.identifier_key())
+                    .or_insert(hint);
             }
         }
     }
@@ -416,7 +426,7 @@ fn collect_profiler_lenses(
             if let Some(name_node) = node.child_by_field_name("name") {
                 if let Ok(name_text) = name_node.utf8_text(source) {
                     let name_clean = name_text.unquote_identifier();
-                    let name_lc = name_clean.to_lowercase();
+                    let name_lc = name_clean.identifier_key();
                     if let Some(hint) = by_proc.get(&name_lc) {
                         let start_row = name_node.start_position().row as u32;
                         let row_text = lines.line(name_node.start_position().row);
@@ -469,7 +479,8 @@ fn profiler_lens_title(hint: &ProfilerHint) -> String {
     let ms = hint.self_time_ms.round() as u64;
     let samples = hint.hit_count;
     let sample_word = if samples == 1 { "sample" } else { "samples" };
-    format!("⏱ {ms}ms · {samples} {sample_word}")
+    let about = if hint.estimated { "~" } else { "" };
+    format!("⏱ {about}{ms}ms · {samples} {sample_word}")
 }
 
 /// Load profiler hints from a `.alcpuprofile` file on disk and activate them
@@ -936,6 +947,7 @@ mod tests {
                 self_time_ms: 10.0,
                 total_time_ms: 10.0,
                 hit_count: 10,
+                estimated: false,
                 file: None,
                 line: None,
             }],
@@ -954,6 +966,7 @@ mod tests {
             self_time_ms: ms,
             total_time_ms: ms,
             hit_count: hits,
+            estimated: false,
             file: Some(file.to_string()),
             line: None,
         }
@@ -1038,6 +1051,25 @@ mod tests {
     fn profiler_lens_title_rounds_ms() {
         let hint = make_hint_with_file("P", "/f", 3.7, 2);
         assert_eq!(profiler_lens_title(&hint), "⏱ 4ms · 2 samples");
+    }
+
+    #[test]
+    fn a_lens_marks_a_time_estimated_from_hits() {
+        let profile = r#"{"nodes":[{"id":1,"callFrame":{"functionName":"P"},"hitCount":5}]}"#;
+        let hints = parse_profile(profile).unwrap();
+        assert_eq!(profiler_lens_title(&hints[0]), "⏱ ~5ms · 5 samples");
+    }
+
+    #[test]
+    fn an_empty_profile_and_other_json_have_their_own_errors() {
+        assert!(matches!(
+            parse_profile(r#"{"kind":1}"#),
+            Err(ProfilerHintError::EmptyProfile(_))
+        ));
+        assert!(matches!(
+            parse_profile(r#"{"nodes":42}"#),
+            Err(ProfilerHintError::NotAProfile(_))
+        ));
     }
 
     #[test]

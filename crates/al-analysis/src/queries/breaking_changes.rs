@@ -78,14 +78,10 @@ pub fn analyze_breaking_changes(
                 .filter(|candidate| {
                     !candidate.synthetic
                         && candidate.kind == old_entry.kind
-                        && candidate.name.eq_ignore_ascii_case(&old_entry.name)
+                        && candidate.name.is_identifier(&old_entry.name)
                 })
                 .collect();
-            if same_name.len() == 1
-                && !same_name[0]
-                    .namespace
-                    .eq_ignore_ascii_case(&old_entry.namespace)
-            {
+            if same_name.len() == 1 && !same_name[0].namespace.is_identifier(&old_entry.namespace) {
                 changes.push(BreakingChange {
                     kind: BreakingChangeKind::NamespaceChanged,
                     object: old_entry.name.clone(),
@@ -119,8 +115,8 @@ pub fn analyze_breaking_changes(
 
     changes.sort_by(|left, right| {
         left.object
-            .to_ascii_lowercase()
-            .cmp(&right.object.to_ascii_lowercase())
+            .identifier_key()
+            .cmp(&right.object.identifier_key())
             .then_with(|| left.member.cmp(&right.member))
             .then_with(|| left.description.cmp(&right.description))
     });
@@ -144,8 +140,8 @@ fn validate_unique_surface(label: &str, entries: &[SymbolEntry]) -> Result<(), S
     for entry in entries.iter().filter(|entry| !entry.synthetic) {
         let key = (
             entry.kind.to_string().to_ascii_lowercase(),
-            entry.namespace.to_ascii_lowercase(),
-            entry.name.to_ascii_lowercase(),
+            entry.namespace.identifier_key(),
+            entry.name.identifier_key(),
         );
         if !seen.insert(key) {
             return Err(format!(
@@ -171,7 +167,7 @@ fn validate_entry_surface(label: &str, entry: &SymbolEntry) -> Result<(), String
     let mut field_names = BTreeSet::new();
     let mut field_ids = BTreeSet::new();
     for field in &entry.fields {
-        if !field_names.insert(field.name.to_ascii_lowercase()) {
+        if !field_names.insert(field.name.identifier_key()) {
             return Err(format!(
                 "{label} {object} contains duplicate field name '{}'",
                 field.name
@@ -188,7 +184,7 @@ fn validate_entry_surface(label: &str, entry: &SymbolEntry) -> Result<(), String
     let mut methods = BTreeSet::new();
     for method in entry.methods.iter().filter(|method| !method.is_local) {
         let signature = (
-            method.name.to_ascii_lowercase(),
+            method.name.identifier_key(),
             method
                 .parameters
                 .iter()
@@ -206,7 +202,7 @@ fn validate_entry_surface(label: &str, entry: &SymbolEntry) -> Result<(), String
     let mut enum_names = BTreeSet::new();
     let mut enum_ordinals = BTreeSet::new();
     for value in &entry.enum_values {
-        if !enum_names.insert(value.name.to_ascii_lowercase()) {
+        if !enum_names.insert(value.name.identifier_key()) {
             return Err(format!(
                 "{label} {object} contains duplicate enum value name '{}'",
                 value.name
@@ -256,8 +252,8 @@ fn build_map(entries: &[SymbolEntry]) -> BTreeMap<(String, String, String), &Sym
             (
                 (
                     entry.kind.to_string().to_ascii_lowercase(),
-                    entry.namespace.to_ascii_lowercase(),
-                    entry.name.to_ascii_lowercase(),
+                    entry.namespace.identifier_key(),
+                    entry.name.identifier_key(),
                 ),
                 entry,
             )
@@ -344,7 +340,7 @@ fn diff_object(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingC
         let same_name: Vec<_> = current_public
             .iter()
             .copied()
-            .filter(|method| method.name.eq_ignore_ascii_case(&old_method.name))
+            .filter(|method| method.name.is_identifier(&old_method.name))
             .collect();
         let exact = same_name
             .iter()
@@ -386,12 +382,12 @@ fn diff_object(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingC
     let old_fields: BTreeMap<String, _> = old
         .fields
         .iter()
-        .map(|f| (f.name.to_lowercase(), f))
+        .map(|f| (f.name.identifier_key(), f))
         .collect();
     let new_fields: BTreeMap<String, _> = new
         .fields
         .iter()
-        .map(|f| (f.name.to_lowercase(), f))
+        .map(|f| (f.name.identifier_key(), f))
         .collect();
 
     for (name_lower, old_field) in &old_fields {
@@ -467,7 +463,7 @@ fn diff_object(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingC
         let current_value = new
             .enum_values
             .iter()
-            .find(|value| value.name.eq_ignore_ascii_case(&old_val.name));
+            .find(|value| value.name.is_identifier(&old_val.name));
         let Some(current_value) = current_value else {
             changes.push(BreakingChange {
                 kind: BreakingChangeKind::EnumValueRemoved,
@@ -539,7 +535,7 @@ fn diff_keys(old: &SymbolEntry, new: &SymbolEntry, changes: &mut Vec<BreakingCha
         let Some(new_key) = new
             .keys
             .iter()
-            .find(|key| key.name.eq_ignore_ascii_case(&old_key.name))
+            .find(|key| key.name.is_identifier(&old_key.name))
         else {
             changes.push(BreakingChange {
                 kind: BreakingChangeKind::KeyRemoved,
@@ -718,7 +714,7 @@ fn check_matching_signature(
     for (index, (old_parameter, new_parameter)) in
         old.parameters.iter().zip(&new.parameters).enumerate()
     {
-        if !old_parameter.name.eq_ignore_ascii_case(&new_parameter.name) {
+        if !old_parameter.name.is_identifier(&new_parameter.name) {
             // Not breaking: AL has no named arguments, so a call site names
             // nothing but the procedure. Reporting this as an error failed the
             // breaking-change gate on any release that tidied up a parameter
@@ -770,7 +766,7 @@ fn method_label(method: &MethodSymbol) -> String {
 }
 
 fn normalize_name(value: &str) -> String {
-    value.unquote_identifier().to_ascii_lowercase()
+    value.unquote_identifier().identifier_key()
 }
 
 fn normalize_optional_name(value: Option<&str>) -> Option<String> {

@@ -32,7 +32,7 @@ Templates:
 | `appsource` | starter codeunit, `AppSourceCop.json` (schema properties only) and the `TranslationFile` + `GenerateCaptions` features |
 | `library` | a library codeunit |
 | `test` | a test codeunit with `[Test]` procedures |
-| `copilot` | a Copilot capability enum extension, a participant codeunit that calls the Azure OpenAI codeunit (endpoint and key left empty) and a prompt helper codeunit. No `capabilities` entry in app.json (deprecated from runtime 4.0) |
+| `copilot` | a Copilot capability enum extension, a participant codeunit that sends the prompt to the Azure OpenAI codeunit as a chat message and returns the last chat message (endpoint and key left empty) and a prompt helper codeunit. No `capabilities` entry in app.json (deprecated from runtime 4.0) |
 | `agent` | two plain codeunits, an entry point and a job handler that echoes its input. It uses no Agent API and does not call a model |
 | `api` | a REST API page |
 
@@ -56,6 +56,18 @@ outside those ranges prints a warning.
   (skips FlowFields and system fields like `SystemId`/`SystemCreatedAt`).
 - `generate_report`: a report with a dataset dataitem + columns from a table's fields.
 - `generate_test`: a test codeunit with `[Test]` stubs for each public method of a subject symbol.
+
+The daemon method `generate` takes `kind` (`page`, `report` or `test`), `name`, `table`, `pageType`
+(`List`, `Card` or `Document`) and `subject`. Only an absent key gets a default: `page`, `NewPage`,
+`NewReport` or `NewTests`, and `List`. A value that is blank, `null`, no string or not in the list is an
+invalid params error that names the key, also for a key that the kind does not use. `al-explorer generate`
+and the MCP tool `al_call` pass the values on and report the same error.
+
+Each control and column is named after its field. The names of the fields, of the `Group` repeater or
+`General` group, and of the report data item share one list that ignores letter case, so a name that is
+taken gets a number (`Group2`). A name that AL reserves is in quotes (`field("begin"; Rec."Begin")`). The
+field reference keeps the name in the table. A page for a table with a field named `Rec` does not compile
+in a project without the `NoImplicitWith` feature, because `Rec` then means the field.
 
 All generated identifiers are escaped via `permissions::al_escape_name()` (`"` → `""`), shared with
 scaffolding and permission generation for consistency.
@@ -109,9 +121,12 @@ al-explorer new <dir> --name <Name> --publisher <Pub> --runtime <major.minor> \
     --template default|pte|appsource|library|test|copilot|agent|api
 al-explorer permissions --format al|xml --name <Name> --id <N> [--role-id <Id>]
 al-explorer generate <kind> [--id <N>] --name <Name> [--table <T>] [--page-type <T>] [--subject <S>]
-al-explorer sort-members [file] [--all] [--dry-run]
+al-explorer sort-members <file> | --all [--dry-run]
 al-explorer organize-files [--dry-run]
 ```
+
+`sort-members` leaves a file as it is when the sorted text could differ in more than member order,
+and prints `Not sorted: <file>: <reason>`. `--all` sorts the other files and exits with 1.
 
 Test generation requires `--subject` so each emitted `[Test]` procedure targets a named codeunit method.
 

@@ -1,20 +1,21 @@
 //! Interpreter backend — runs AL test procedures through the pure-Rust
 //! tree-walking interpreter.
 //!
-//! `InterpMode` implements `TestSession`. For each `TestId` it:
-//!  1. Discovers the test procedure in the workspace via
-//!     `queries::tests::discover_tests`.
+//! `InterpMode` implements `TestSession`. For each method of the
+//! [`TestSelection`] it:
+//!  1. Takes the codeunit's declaration from the selection.
 //!  2. Finds the procedure body node in the cached parse tree.
 //!  3. Builds a `CallFrame` and runs `eval_stmt` over the body.
 //!  4. Maps the resulting `Eval` to a `TestMethodResult`.
 //!  5. Streams events through the caller-provided `mpsc::Sender<TestEvent>`.
 //!
-//! The backend mirrors the LiveBcMode pattern: parallel JoinSet dispatch,
-//! per-test timeout, and channel-closed detection.
+//! Codeunits run on blocking threads, at most as many at once as the run's
+//! [`ActiveUnits`] allow. Each test has a timeout, and the run ends when the
+//! receiver of the events is gone.
 
 use al_syntax::IdentifierText;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
@@ -26,8 +27,9 @@ use tree_sitter::Node;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestFailureKind, TestMethodResult, TestStatus};
-use crate::session::{method_name_matches, RunOptions, TestEvent, TestId, TestSession};
-use al_analysis::queries::tests::{discover_tests, TestCodeunit};
+use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
+use crate::session::{ActiveUnits, RunOptions, TestEvent, TestSession};
+use al_analysis::queries::tests::TestCodeunit;
 use al_runtime::interpreter::coverage::{Coverage, DynamicCoverageReport};
 use al_runtime::interpreter::dispatch::{DispatchCtx, DispatchMode, TestHandlers};
 use al_runtime::interpreter::eval_stmt::eval_stmt;
@@ -61,6 +63,9 @@ pub struct InterpMode {
     /// Aggregated dynamic coverage across every test in the run. Shared with
     /// the per-codeunit worker tasks (which may run on blocking threads).
     coverage: Arc<Mutex<Coverage>>,
+    /// The ceiling this session shares with others. `None` gives each run one
+    /// of its own from its options.
+    units: Option<ActiveUnits>,
 }
 
 impl InterpMode {
@@ -72,6 +77,7 @@ impl InterpMode {
             dispatch_mode: DispatchMode::PureLogic,
             collect_coverage: false,
             coverage: Arc::new(Mutex::new(Coverage::new())),
+            units: None,
         }
     }
 
@@ -84,6 +90,7 @@ impl InterpMode {
             dispatch_mode: DispatchMode::WithRecords,
             collect_coverage: false,
             coverage: Arc::new(Mutex::new(Coverage::new())),
+            units: None,
         }
     }
 
@@ -96,6 +103,7 @@ impl InterpMode {
             dispatch_mode: DispatchMode::PureLogic,
             collect_coverage: true,
             coverage: Arc::new(Mutex::new(Coverage::new())),
+            units: None,
         }
     }
 
@@ -106,7 +114,15 @@ impl InterpMode {
             dispatch_mode: DispatchMode::WithRecords,
             collect_coverage: true,
             coverage: Arc::new(Mutex::new(Coverage::new())),
+            units: None,
         }
+    }
+
+    /// Count this session's codeunits against `units`, which other sessions of
+    /// the same request hold too.
+    pub fn sharing(mut self, units: &ActiveUnits) -> Self {
+        self.units = Some(units.clone());
+        self
     }
 
     /// Capability boundary enforced by this session.
@@ -137,7 +153,7 @@ impl InterpMode {
 impl TestSession for InterpMode {
     async fn run(
         &self,
-        tests: Vec<TestId>,
+        tests: TestSelection,
         opts: RunOptions,
         tx: mpsc::Sender<TestEvent>,
     ) -> Result<(), TestRunnerError> {
@@ -157,134 +173,40 @@ impl TestSession for InterpMode {
 
         let timeout_dur = Duration::from_millis(opts.timeout_ms.unwrap_or(30_000));
 
-        // Discover all test codeunits once (async workspace reads are not needed —
-        // `discover_tests` is sync and reads from the cached file_index).
-        let ws_for_discover = Arc::clone(&self.workspace);
-        let codeunits = tokio::task::spawn_blocking(move || discover_tests(&ws_for_discover))
-            .await
-            .map_err(worker_join_error)??;
-
-        // Group TestIds by codeunit_id, deduplicating identical
-        // (codeunit_id, method_name) targets. A malformed RPC call can repeat
-        // the same TestId; without this guard the interpreter would run the
-        // procedure once per duplicate and `from_methods` would count each
-        // duplicate, inflating the SuiteComplete/SessionComplete tallies.
-        let mut seen: HashSet<(i32, Option<String>)> = HashSet::new();
-        let mut grouped: HashMap<i32, Vec<Option<String>>> = HashMap::new();
-        for test_id in &tests {
-            let methods = match (&test_id.method_name, opts.filter.as_deref()) {
-                (Some(method), Some(pattern)) if !method_name_matches(method, pattern) => {
-                    Vec::new()
-                }
-                (Some(method), _) => vec![Some(method.clone())],
-                (None, Some(pattern)) => codeunits
-                    .iter()
-                    .find(|codeunit| codeunit.id == test_id.codeunit_id)
-                    .into_iter()
-                    .flat_map(|codeunit| &codeunit.tests)
-                    .filter(|test| method_name_matches(&test.name, pattern))
-                    .map(|test| Some(test.name.clone()))
-                    .collect(),
-                (None, None) => vec![None],
-            };
-            for method in methods {
-                if !seen.insert((test_id.codeunit_id, method.clone())) {
-                    continue;
-                }
-                grouped.entry(test_id.codeunit_id).or_default().push(method);
-            }
-        }
-
-        // A filter that selects nothing is a typo in the pattern far more often
-        // than it is an empty suite, so it must not print a green summary over
-        // zero tests.
-        if let Some(pattern) = opts.filter.as_deref() {
-            if !tests.is_empty() && grouped.is_empty() {
-                return Err(TestRunnerError::FilterMatchedNothing {
-                    pattern: pattern.to_string(),
-                    requested: tests.len(),
-                });
-            }
-        }
-
+        let units = self
+            .units
+            .clone()
+            .unwrap_or_else(|| ActiveUnits::new(&opts));
+        let tests = Arc::new(tests);
         let mut all_summaries: Vec<TestCodeunitResult> = Vec::new();
+        let mut running: JoinSet<Result<TestCodeunitResult, TestRunnerError>> = JoinSet::new();
 
-        let work: Vec<(i32, String, Vec<Option<String>>)> = grouped
-            .into_iter()
-            .map(|(codeunit_id, methods)| {
-                let name = tests
-                    .iter()
-                    .find(|t| t.codeunit_id == codeunit_id)
-                    .map(|t| t.codeunit_name.clone())
-                    .unwrap_or_else(|| format!("codeunit_{codeunit_id}"));
-                (codeunit_id, name, methods)
-            })
-            .collect();
-
-        if opts.parallel {
-            let mut join_set: JoinSet<Result<Vec<TestEvent>, TestRunnerError>> = JoinSet::new();
-
-            for (codeunit_id, codeunit_name, methods) in work {
-                let ws = Arc::clone(&self.workspace);
-                let codeunits_clone = codeunits.clone();
-                let collect_coverage = self.collect_coverage;
-                let dispatch_mode = self.dispatch_mode;
-                let coverage = Arc::clone(&self.coverage);
-                join_set.spawn_blocking(move || {
-                    run_codeunit_interp(
-                        &ws,
-                        &codeunits_clone,
-                        codeunit_id,
-                        &codeunit_name,
-                        &methods,
-                        timeout_dur,
-                        dispatch_mode,
-                        collect_coverage,
-                        &coverage,
-                    )
-                });
+        for index in 0..tests.codeunits().len() {
+            let unit = units.enter().await?;
+            while let Some(finished) = running.try_join_next() {
+                all_summaries.push(finished.map_err(worker_join_error)??);
             }
-
-            while let Some(join_result) = join_set.join_next().await {
-                let events = join_result.map_err(worker_join_error)??;
-                for event in events {
-                    if let TestEvent::SuiteComplete { ref summary, .. } = event {
-                        all_summaries.push(summary.clone());
-                    }
-                    send_event(&tx, event).await?;
-                }
-            }
-        } else {
-            for (codeunit_id, codeunit_name, methods) in work {
-                let ws = Arc::clone(&self.workspace);
-                let codeunits_clone = codeunits.clone();
-                let name_clone = codeunit_name.clone();
-                let collect_coverage = self.collect_coverage;
-                let dispatch_mode = self.dispatch_mode;
-                let coverage = Arc::clone(&self.coverage);
-                let events = tokio::task::spawn_blocking(move || {
-                    run_codeunit_interp(
-                        &ws,
-                        &codeunits_clone,
-                        codeunit_id,
-                        &name_clone,
-                        &methods,
-                        timeout_dur,
-                        dispatch_mode,
-                        collect_coverage,
-                        &coverage,
-                    )
-                })
-                .await
-                .map_err(worker_join_error)??;
-
-                for event in events {
-                    if let TestEvent::SuiteComplete { ref summary, .. } = event {
-                        all_summaries.push(summary.clone());
-                    }
-                    send_event(&tx, event).await?;
-                }
-            }
+            let tests = Arc::clone(&tests);
+            let workspace = Arc::clone(&self.workspace);
+            let coverage = Arc::clone(&self.coverage);
+            let collect_coverage = self.collect_coverage;
+            let dispatch_mode = self.dispatch_mode;
+            let tx = tx.clone();
+            running.spawn_blocking(move || {
+                let _unit = unit;
+                run_codeunit_interp(
+                    &workspace,
+                    &tests.codeunits()[index],
+                    timeout_dur,
+                    dispatch_mode,
+                    collect_coverage,
+                    &coverage,
+                    &tx,
+                )
+            });
+        }
+        while let Some(finished) = running.join_next().await {
+            all_summaries.push(finished.map_err(worker_join_error)??);
         }
 
         let total: usize = all_summaries.iter().map(|s| s.total).sum();
@@ -316,60 +238,34 @@ fn worker_join_error(error: tokio::task::JoinError) -> TestRunnerError {
     })
 }
 
-// Workspace, codeunit list and codeunit identity come from the caller loop;
-// timeout, dispatch mode, coverage flag and coverage sink are run options the
-// caller already unpacked from RunOptions. Regrouping them here would put the
-// options back together only to take them apart again.
-#[allow(clippy::too_many_arguments)]
+/// Run one codeunit and send each event as it happens. A closed channel ends
+/// the run, also in the middle of a test.
 fn run_codeunit_interp(
     workspace: &Arc<Workspace>,
-    codeunits: &[TestCodeunit],
-    codeunit_id: i32,
-    codeunit_name: &str,
-    methods: &[Option<String>],
+    codeunit: &SelectedCodeunit,
     timeout_dur: Duration,
     dispatch_mode: DispatchMode,
     collect_coverage: bool,
     coverage: &Arc<Mutex<Coverage>>,
-) -> Result<Vec<TestEvent>, TestRunnerError> {
-    let mut events = Vec::new();
+    tx: &mpsc::Sender<TestEvent>,
+) -> Result<TestCodeunitResult, TestRunnerError> {
+    let send = |event| tx.blocking_send(event).map_err(channel_closed);
     let mut method_results: Vec<TestMethodResult> = Vec::new();
+    let codeunit_id = codeunit.codeunit_id;
+    // The interpreter uses this name as the current object of the call frame,
+    // so an unqualified call to a sibling procedure resolves only under the
+    // declared name, which the selection carries.
+    let codeunit_name = codeunit.codeunit_name.as_str();
 
-    let cu = codeunits.iter().find(|c| c.id == codeunit_id);
-
-    // `tests/run` substitutes the ID as a string when the caller named only an
-    // ID, and the interpreter uses this name as the current object of the call
-    // frame, so an unqualified call to a sibling procedure would look up an
-    // object called "50144". The discovered codeunit carries the real name.
-    let codeunit_name = cu.map_or(codeunit_name, |c| c.name.as_str());
-
-    let proc_list: Vec<String> = if methods.iter().any(|m| m.is_some()) {
-        methods.iter().filter_map(|m| m.clone()).collect()
-    } else if let Some(cu) = cu {
-        cu.tests.iter().map(|t| t.name.clone()).collect()
-    } else {
-        vec![]
-    };
-
-    if proc_list.is_empty() {
-        events.push(TestEvent::SuiteComplete {
-            codeunit_id,
-            summary: TestCodeunitResult::from_methods(
-                codeunit_name.to_string(),
-                codeunit_id,
-                vec![],
-            ),
-        });
-        return Ok(events);
-    }
-
-    for proc_name in &proc_list {
-        let id = TestId {
-            codeunit_id,
-            codeunit_name: codeunit_name.to_string(),
-            method_name: Some(proc_name.clone()),
-        };
-        events.push(TestEvent::CaseStarted { id: id.clone() });
+    for id in codeunit.targets() {
+        // A codeunit the workspace does not declare has no method list, and
+        // its one failure carries the codeunit's name.
+        let proc_name = id
+            .method_name
+            .as_deref()
+            .unwrap_or(codeunit_name)
+            .to_string();
+        send(TestEvent::CaseStarted { id: id.clone() })?;
 
         // Do not leak stateful test-library stubs between test methods.
         al_runtime::stubs::reset_thread_local_state();
@@ -377,13 +273,13 @@ fn run_codeunit_interp(
         let start = Instant::now();
         let body = {
             let workspace = Arc::clone(workspace);
-            let cu = cu.cloned();
+            let cu = codeunit.discovered.clone();
             let codeunit_name = codeunit_name.to_string();
             let proc_name = proc_name.clone();
             move |cancel| {
                 run_procedure_interp(
                     &workspace,
-                    cu.as_ref(),
+                    cu.as_deref(),
                     &codeunit_name,
                     &proc_name,
                     Limits {
@@ -395,36 +291,38 @@ fn run_codeunit_interp(
                 )
             }
         };
-        let (result, test_coverage) = match run_watched(timeout_dur + DEADLINE_GRACE, body)? {
-            Watched::Finished(outcome) => outcome,
-            // A panic fails this test and the run goes on with the next one,
-            // so the results of the tests before it are kept.
-            Watched::Panicked(panic) => (
-                Eval::Error(al_runtime::interpreter::value::ErrorInfo {
-                    message: format!(
+        let (result, test_coverage) =
+            match run_watched(timeout_dur + DEADLINE_GRACE, || tx.is_closed(), body)? {
+                Watched::Abandoned => return Err(channel_closed(())),
+                Watched::Finished(outcome) => outcome,
+                // A panic fails this test and the run goes on with the next one,
+                // so the results of the tests before it are kept.
+                Watched::Panicked(panic) => (
+                    Eval::Error(al_runtime::interpreter::value::ErrorInfo {
+                        message: format!(
                         "the interpreter panicked running '{codeunit_name}.{proc_name}': {panic}"
                     ),
-                    error_type: None,
-                    source: None,
-                    code: None,
-                }),
-                None,
-            ),
-            Watched::Overran => (
-                Eval::Error(al_runtime::interpreter::value::ErrorInfo {
-                    message: format!(
-                        "the test was still running {} ms after its {} ms deadline, so the \
+                        error_type: None,
+                        source: None,
+                        code: None,
+                    }),
+                    None,
+                ),
+                Watched::Overran => (
+                    Eval::Error(al_runtime::interpreter::value::ErrorInfo {
+                        message: format!(
+                            "the test was still running {} ms after its {} ms deadline, so the \
                          runner stopped waiting for it",
-                        DEADLINE_GRACE.as_millis(),
-                        timeout_dur.as_millis()
-                    ),
-                    error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
-                    source: None,
-                    code: None,
-                }),
-                None,
-            ),
-        };
+                            DEADLINE_GRACE.as_millis(),
+                            timeout_dur.as_millis()
+                        ),
+                        error_type: Some(ERROR_TYPE_TIMEOUT.to_string()),
+                        source: None,
+                        code: None,
+                    }),
+                    None,
+                ),
+            };
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // Merge this test's dynamic coverage into the run-wide aggregate (gap
@@ -470,20 +368,20 @@ fn run_codeunit_interp(
             },
         };
         method_results.push(method_result.clone());
-        events.push(TestEvent::CaseResult {
+        send(TestEvent::CaseResult {
             id,
             result: method_result,
-        });
+        })?;
     }
 
     let summary =
         TestCodeunitResult::from_methods(codeunit_name.to_string(), codeunit_id, method_results);
-    events.push(TestEvent::SuiteComplete {
+    send(TestEvent::SuiteComplete {
         codeunit_id,
-        summary,
-    });
+        summary: summary.clone(),
+    })?;
 
-    Ok(events)
+    Ok(summary)
 }
 
 /// How long past its deadline a test may run before the runner stops waiting
@@ -499,15 +397,20 @@ enum Watched<T> {
     Panicked(String),
     /// Still running when [`run_watched`] stopped waiting.
     Overran,
+    /// Still running when nobody was left to read the result.
+    Abandoned,
 }
 
+/// How often [`run_watched`] asks whether the result is still wanted.
+const ABANDONED_POLL: Duration = Duration::from_millis(100);
+
 /// Run `body` on a thread with the interpreter's stack and wait up to `limit`
-/// for it to end.
+/// for it to end, or until `abandoned` says that nobody reads the result.
 ///
 /// tokio's blocking threads have 2 MiB stacks, which held the interpreter's
 /// call depth to 48 frames, so the AL body gets a thread whose stack the
 /// depth caps are sized against. `body` gets a cancel flag, which is raised
-/// when `limit` passes. The interpreter reads it at each loop iteration and
+/// when the wait ends before it. The interpreter reads it at each loop iteration and
 /// at each element a comparison or a list search visits, so a test stuck in
 /// one long statement ends soon after. Rust has no way to stop a thread, so
 /// a thread still running is left running and is never joined, and a test
@@ -515,6 +418,7 @@ enum Watched<T> {
 /// ends or the process exits.
 fn run_watched<T: Send + 'static>(
     limit: Duration,
+    abandoned: impl Fn() -> bool,
     body: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 ) -> Result<Watched<T>, TestRunnerError> {
     let (done, finished) = std::sync::mpsc::channel();
@@ -530,20 +434,32 @@ fn run_watched<T: Send + 'static>(
                 "could not start the interpreter thread: {error}"
             ))
         })?;
-    match finished.recv_timeout(limit) {
+    let started = Instant::now();
+    let outcome = loop {
+        let left = limit.saturating_sub(started.elapsed());
+        match finished.recv_timeout(left.min(ABANDONED_POLL)) {
+            Err(RecvTimeoutError::Timeout) if abandoned() => {
+                cancel.store(true, Ordering::Relaxed);
+                return Ok(Watched::Abandoned);
+            }
+            Err(RecvTimeoutError::Timeout) if started.elapsed() < limit => {}
+            outcome => break outcome,
+        }
+    };
+    match outcome {
         Ok(outcome) => {
             let _ = thread.join();
             Ok(Watched::Finished(outcome))
         }
         // The body panicked, which dropped the sender without a value.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+        Err(RecvTimeoutError::Disconnected) => {
             let message = match thread.join() {
                 Err(payload) => panic_message(payload.as_ref()),
                 Ok(()) => "the thread ended without a result".to_string(),
             };
             Ok(Watched::Panicked(message))
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        Err(RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::Relaxed);
             Ok(Watched::Overran)
         }
@@ -734,13 +650,13 @@ fn unexecuted_handlers(
     let Some(test) = cu
         .tests
         .iter()
-        .find(|test| test.name.eq_ignore_ascii_case(proc_name))
+        .find(|test| test.name.is_identifier(proc_name))
     else {
         return Vec::new();
     };
     test.handler_functions
         .iter()
-        .filter(|name| !called.contains(&name.to_ascii_lowercase()))
+        .filter(|name| !called.contains(&name.identifier_key()))
         .cloned()
         .collect()
 }
@@ -756,11 +672,9 @@ fn configured_handlers(
     let Some(test) = cu
         .tests
         .iter()
-        .find(|test| test.name.eq_ignore_ascii_case(proc_name))
+        .find(|test| test.name.is_identifier(proc_name))
     else {
-        return Err(format!(
-            "test procedure '{proc_name}' is absent from discovered codeunit '{codeunit_name}'"
-        ));
+        return Err(undeclared_method(proc_name, codeunit_name));
     };
     for handler_name in &test.handler_functions {
         let Some(handler) = find_procedure_node(root, source, handler_name) else {
@@ -823,7 +737,7 @@ fn procedure_has_attribute(node: Node<'_>, source: &[u8], wanted: &str) -> bool 
                 .next()
                 .unwrap_or("")
                 .trim();
-            name.eq_ignore_ascii_case(wanted)
+            name.is_identifier(wanted)
         })
     };
     let mut cursor = node.walk();
@@ -893,7 +807,7 @@ fn find_procedure_node<'a>(root: Node<'a>, source: &[u8], proc_name: &str) -> Op
                     .utf8_text(source)
                     .unwrap_or("")
                     .unquote_identifier();
-                if name.eq_ignore_ascii_case(proc_name) {
+                if name.is_identifier(proc_name) {
                     return Some(current);
                 }
             }
@@ -901,7 +815,7 @@ fn find_procedure_node<'a>(root: Node<'a>, source: &[u8], proc_name: &str) -> Op
             for child in current.named_children(&mut cursor) {
                 if matches!(child.kind(), "identifier" | "quoted_identifier") {
                     let name = child.utf8_text(source).unwrap_or("").unquote_identifier();
-                    if name.eq_ignore_ascii_case(proc_name) {
+                    if name.is_identifier(proc_name) {
                         return Some(current);
                     }
                 }
@@ -933,25 +847,46 @@ fn procedure_body<'a>(proc_node: Node<'a>) -> Option<Node<'a>> {
 }
 
 async fn send_event(tx: &mpsc::Sender<TestEvent>, event: TestEvent) -> Result<(), TestRunnerError> {
-    tx.send(event).await.map_err(|_| {
-        warn!("interpreter test event channel closed; aborting run");
-        TestRunnerError::ChannelClosed
-    })
+    tx.send(event).await.map_err(channel_closed)
+}
+
+fn channel_closed<T>(_: T) -> TestRunnerError {
+    warn!("interpreter test event channel closed; aborting run");
+    TestRunnerError::ChannelClosed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::RunOptions;
+    use crate::session::TestId;
     use tokio::sync::mpsc;
 
     fn make_session() -> InterpMode {
         InterpMode::new(Arc::new(Workspace::new()))
     }
 
+    /// What the dispatcher does with a request: match it with the workspace.
+    fn select(session: &InterpMode, tests: &[TestId], filter: Option<&str>) -> TestSelection {
+        let discovered: Vec<_> = al_analysis::queries::tests::discover_tests(&session.workspace)
+            .expect("discovery")
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        TestSelection::resolve(tests, &discovered, filter).expect("selection")
+    }
+
     async fn collect_events(
         session: &InterpMode,
         tests: Vec<TestId>,
+        opts: RunOptions,
+    ) -> Vec<TestEvent> {
+        collect_selected_events(session, select(session, &tests, None), opts).await
+    }
+
+    async fn collect_selected_events(
+        session: &InterpMode,
+        tests: TestSelection,
         opts: RunOptions,
     ) -> Vec<TestEvent> {
         let (tx, mut rx) = mpsc::channel(256);
@@ -1405,17 +1340,16 @@ mod tests {
             std::path::PathBuf::from("/tmp/FilteredTests.Codeunit.al"),
             source.to_string(),
         );
-        let events = collect_events(
-            &InterpMode::new(Arc::new(workspace)),
-            vec![TestId {
-                codeunit_id: 50111,
-                codeunit_name: "Filtered Tests".to_string(),
-                method_name: None,
-            }],
-            RunOptions {
-                filter: Some("Keep*".to_string()),
-                ..Default::default()
-            },
+        let session = InterpMode::new(Arc::new(workspace));
+        let whole = [TestId {
+            codeunit_id: 50111,
+            codeunit_name: "Filtered Tests".to_string(),
+            method_name: None,
+        }];
+        let events = collect_selected_events(
+            &session,
+            select(&session, &whole, Some("Keep*")),
+            RunOptions::default(),
         )
         .await;
         assert!(events.iter().any(|event| {
@@ -1501,7 +1435,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(256);
         session
-            .run(tests, RunOptions::default(), tx)
+            .run(select(&session, &tests, None), RunOptions::default(), tx)
             .await
             .expect("run must succeed");
 
@@ -1571,14 +1505,229 @@ mod tests {
         }
     }
 
+    /// `count` codeunits from 50200 on, each with the tests First and Second,
+    /// which run `body`.
+    fn codeunits(count: i32, body: &str) -> (Arc<Workspace>, Vec<TestId>) {
+        let workspace = Workspace::new();
+        let mut tests = Vec::new();
+        for codeunit_id in 50200..50200 + count {
+            let codeunit_name = format!("Unit {codeunit_id}");
+            let method = |name: &str| {
+                format!(
+                    "    [Test]\n    procedure {name}()\n    var\n        I: Integer;\n    \
+                     begin\n        {body}\n    end;\n"
+                )
+            };
+            workspace.file_index.add_file(
+                std::path::PathBuf::from(format!("/tmp/Unit{codeunit_id}.Codeunit.al")),
+                format!(
+                    "codeunit {codeunit_id} \"{codeunit_name}\"\n{{\n    Subtype = Test;\n\n{}\n{}}}\n",
+                    method("First"),
+                    method("Second")
+                ),
+            );
+            tests.push(TestId {
+                codeunit_id,
+                codeunit_name,
+                method_name: None,
+            });
+        }
+        (Arc::new(workspace), tests)
+    }
+
+    /// Long enough that the runs of all permitted codeunits overlap.
+    const BUSY: &str = "while I < 3000 do I += 1;";
+
+    #[tokio::test]
+    async fn a_parallel_run_keeps_to_its_ceiling_and_reports_the_same() {
+        let (workspace, tests) = codeunits(10, BUSY);
+        let mut reports = Vec::new();
+        for (parallel, max_parallel, expected) in [
+            (false, None, 1),
+            (false, Some(3), 1),
+            (true, Some(0), 1),
+            (true, Some(1), 1),
+            (true, Some(2), 2),
+            (true, None, crate::session::DEFAULT_MAX_PARALLEL),
+        ] {
+            let opts = RunOptions {
+                parallel,
+                max_parallel,
+                ..RunOptions::default()
+            };
+            let units = ActiveUnits::new(&opts);
+            let session = InterpMode::with_coverage(Arc::clone(&workspace)).sharing(&units);
+            let events = collect_events(&session, tests.clone(), opts).await;
+            assert_eq!(
+                units.peak(),
+                expected,
+                "parallel {parallel}, max {max_parallel:?}"
+            );
+            // Codeunits overlap, and the events of one keep their order.
+            for test in &tests {
+                let of_unit: Vec<String> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        TestEvent::CaseStarted { id } if id.codeunit_id == test.codeunit_id => {
+                            Some(format!("start {}", id.method_name.as_deref().unwrap()))
+                        }
+                        TestEvent::CaseResult { id, result }
+                            if id.codeunit_id == test.codeunit_id =>
+                        {
+                            Some(format!("{:?} {}", result.status, result.name))
+                        }
+                        TestEvent::SuiteComplete {
+                            codeunit_id,
+                            summary,
+                        } if *codeunit_id == test.codeunit_id => {
+                            Some(format!("complete {}", summary.passed))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    of_unit,
+                    [
+                        "start First",
+                        "Pass First",
+                        "start Second",
+                        "Pass Second",
+                        "complete 2"
+                    ]
+                );
+            }
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(TestEvent::SessionComplete {
+                        total: 20,
+                        passed: 20,
+                        failed: 0,
+                        skipped: 0
+                    })
+                ),
+                "{:?}",
+                events.last()
+            );
+            reports.push(format!("{:?}", session.coverage_report().unwrap()));
+        }
+        assert!(reports[0].contains("Unit50200"), "{}", reports[0]);
+        assert!(reports.iter().all(|report| *report == reports[0]));
+    }
+
+    #[tokio::test]
+    async fn two_sessions_of_one_request_share_the_ceiling() {
+        let (workspace, tests) = codeunits(8, BUSY);
+        let (logic_tests, record_tests) = tests.split_at(4);
+        for (max_parallel, expected) in [(1, 1), (3, 3)] {
+            let opts = RunOptions {
+                parallel: true,
+                max_parallel: Some(max_parallel),
+                ..RunOptions::default()
+            };
+            let units = ActiveUnits::new(&opts);
+            let logic = InterpMode::new(Arc::clone(&workspace)).sharing(&units);
+            let records = InterpMode::with_records(Arc::clone(&workspace)).sharing(&units);
+            tokio::join!(
+                collect_events(&logic, logic_tests.to_vec(), opts.clone()),
+                collect_events(&records, record_tests.to_vec(), opts.clone()),
+            );
+            assert_eq!(units.peak(), expected);
+        }
+    }
+
+    /// Codeunit after codeunit of endless tests with a deadline of a minute
+    /// each, and a reader that leaves at the first event.
+    #[tokio::test]
+    async fn a_run_nobody_reads_ends_in_the_middle_of_its_tests() {
+        let (workspace, tests) = codeunits(6, "while true do I := 1;");
+        let opts = RunOptions {
+            parallel: true,
+            max_parallel: Some(2),
+            timeout_ms: Some(60_000),
+            ..RunOptions::default()
+        };
+        let units = ActiveUnits::new(&opts);
+        let session = InterpMode::new(workspace).sharing(&units);
+        let (tx, mut rx) = mpsc::channel(1);
+        let selection = select(&session, &tests, None);
+        let start = Instant::now();
+        let (ended, ()) = tokio::join!(session.run(selection, opts, tx), async move {
+            let first = rx.recv().await;
+            assert!(matches!(first, Some(TestEvent::CaseStarted { .. })));
+        });
+        assert!(
+            matches!(ended, Err(TestRunnerError::ChannelClosed)),
+            "{ended:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_test_past_its_deadline_frees_its_place_for_the_next_codeunit() {
+        let (workspace, mut tests) = codeunits(3, "if true then exit;");
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Endless.Codeunit.al"),
+            "codeunit 50190 Endless\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Never()\n    \
+             begin\n        while true do;\n    end;\n}\n"
+                .to_string(),
+        );
+        tests.insert(
+            0,
+            TestId {
+                codeunit_id: 50190,
+                codeunit_name: "Endless".to_string(),
+                method_name: None,
+            },
+        );
+        let opts = RunOptions {
+            parallel: true,
+            max_parallel: Some(1),
+            timeout_ms: Some(200),
+            ..RunOptions::default()
+        };
+        let events = collect_events(&InterpMode::new(workspace), tests, opts).await;
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TestEvent::CaseResult { result, .. } if result.status == TestStatus::Fail => {
+                    Some((result.name.as_str(), result.failure_kind))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures, [("Never", Some(TestFailureKind::Timeout))]);
+        assert!(
+            matches!(
+                events.last(),
+                Some(TestEvent::SessionComplete {
+                    total: 7,
+                    passed: 6,
+                    failed: 1,
+                    skipped: 0
+                })
+            ),
+            "{:?}",
+            events.last()
+        );
+    }
+
     /// A body stuck in one step, here parked for good, is reported once the
     /// limit passes, and its thread is left behind.
     #[test]
     fn run_watched_stops_waiting_for_a_stuck_body() {
         let start = Instant::now();
-        let watched = run_watched(Duration::from_millis(100), |_| loop {
-            std::thread::park();
-        })
+        let watched = run_watched(
+            Duration::from_millis(100),
+            || false,
+            |_| loop {
+                std::thread::park();
+            },
+        )
         .expect("start the thread");
         assert!(matches!(watched, Watched::Overran));
         assert!(
@@ -1594,12 +1743,16 @@ mod tests {
     #[test]
     fn run_watched_raises_the_cancel_flag_when_it_stops_waiting() {
         let (stopped, seen) = std::sync::mpsc::channel();
-        let watched = run_watched(Duration::from_millis(100), move |cancel| {
-            while !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let _ = stopped.send(());
-        })
+        let watched = run_watched(
+            Duration::from_millis(100),
+            || false,
+            move |cancel| {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = stopped.send(());
+            },
+        )
         .expect("start the thread");
         assert!(matches!(watched, Watched::Overran));
         seen.recv_timeout(Duration::from_secs(10))
@@ -1608,10 +1761,15 @@ mod tests {
 
     #[test]
     fn run_watched_returns_what_the_body_returns_or_that_it_panicked() {
-        let watched = run_watched(Duration::from_secs(60), |_| 7).expect("start the thread");
+        let watched =
+            run_watched(Duration::from_secs(60), || false, |_| 7).expect("start the thread");
         assert!(matches!(watched, Watched::Finished(7)));
-        let watched = run_watched(Duration::from_secs(60), |_| -> u8 { panic!("body panics") })
-            .expect("start the thread");
+        let watched = run_watched(
+            Duration::from_secs(60),
+            || false,
+            |_| -> u8 { panic!("body panics") },
+        )
+        .expect("start the thread");
         assert!(matches!(&watched, Watched::Panicked(message) if message == "body panics"));
     }
 
@@ -1768,7 +1926,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(256);
         session
-            .run(tests, RunOptions::default(), tx)
+            .run(select(&session, &tests, None), RunOptions::default(), tx)
             .await
             .expect("run must succeed");
 

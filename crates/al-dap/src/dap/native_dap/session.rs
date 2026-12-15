@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::dap::bc_debug::{get_web_endpoint, publish_app, BcDebugConfig, BcDebugSession};
+use crate::dap::request_mode::{request_mode, RequestMode};
 use crate::dap::DapError;
 use crate::dap::Result;
 
@@ -24,7 +25,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> std::result::Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
@@ -112,35 +113,23 @@ where
         command: &str,
         arguments: &serde_json::Value,
     ) -> Result<()> {
-        if let Some(mode) = arguments
-            .get("snapshot")
-            .and_then(serde_json::Value::as_str)
-        {
-            if command == "attach" && mode == "capture" {
+        match request_mode(command, arguments) {
+            Err(message) => return self.reply_failure(out, request_seq, command, message).await,
+            Ok(RequestMode::Capture) => {
                 return self
                     .handle_capture_attach(out, request_seq, command, arguments)
                     .await;
             }
-            let message = if mode == "capture" {
-                "snapshot capture is an attach request, not a launch".to_string()
-            } else {
-                format!("snapshot must be \"capture\", got `{mode}`")
-            };
-            return self.reply_failure(out, request_seq, command, message).await;
-        }
-        // A replay reads a local zip and sends no credential, so
-        // `authorize_target` does not apply. Microsoft's adapter also replays
-        // without a sign-in. The package folders the replay reads come from
-        // al-lsp's resolver, which applies the project trust gate.
-        if command == "launch"
-            && arguments
-                .get("snapshotFileName")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|f| !f.is_empty())
-        {
-            return self
-                .handle_replay_launch(out, request_seq, command, arguments)
-                .await;
+            // A replay reads a local zip and sends no credential, so
+            // `authorize_target` does not apply. Microsoft's adapter also replays
+            // without a sign-in. The package folders the replay reads come from
+            // al-lsp's resolver, which applies the project trust gate.
+            Ok(RequestMode::Replay) => {
+                return self
+                    .handle_replay_launch(out, request_seq, command, arguments)
+                    .await;
+            }
+            Ok(RequestMode::Launch | RequestMode::Attach) => {}
         }
         let config = BcDebugConfig::from_dap_args(arguments);
         if let Err(error) = config.validate_native() {
@@ -164,7 +153,11 @@ where
             // found, else the native emitter, which needs neither `alc` nor a
             // Microsoft toolchain), so launch must never skip compilation merely
             // because those optional components are absent.
-            let compile_outcome = (self.compile)(PathBuf::from(&self.project_root)).await;
+            let compile_outcome = (self.compile)(
+                PathBuf::from(&self.project_root),
+                config.allow_unverified_native,
+            )
+            .await;
             match compile_outcome {
                 Ok(output) => {
                     if !output.is_empty() {
@@ -1065,7 +1058,7 @@ mod tests {
                 None
             },
             package_source: std::sync::Arc::new(|_, _| None),
-            compile: move |_: PathBuf| {
+            compile: move |_: PathBuf, _: bool| {
                 compiled_by_hook.store(true, Ordering::SeqCst);
                 std::future::ready(Ok(String::new()))
             },
@@ -1159,7 +1152,7 @@ mod tests {
                 None
             },
             package_source: std::sync::Arc::new(|_, _| None),
-            compile: move |_: PathBuf| {
+            compile: move |_: PathBuf, _: bool| {
                 compiled_by_hook.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::ready(Ok("shared build completed".to_string()))
             },

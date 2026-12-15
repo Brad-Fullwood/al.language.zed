@@ -1,6 +1,7 @@
 //! Shared data types for the AL (Business Central) toolchain.
 
 pub mod app;
+pub mod app_json;
 pub mod bc;
 pub mod browser;
 pub mod cache_root;

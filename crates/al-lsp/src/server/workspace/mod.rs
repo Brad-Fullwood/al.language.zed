@@ -23,6 +23,8 @@ pub(crate) struct InitControls {
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
     /// Held by each blocking source scan or package load, so at most one runs per server.
     pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+    /// The gaps [`warn_incomplete_index`] last told the user about.
+    shown_gaps: std::sync::Mutex<Vec<al_source::file_index::IndexGap>>,
     /// Tests hold the source scan here: two waits, one when it starts and
     /// one before it scans.
     #[cfg(test)]
@@ -76,6 +78,35 @@ fn publish_ready(state: &Option<tokio::sync::watch::Sender<WorkspaceInitState>>)
     }
 }
 
+/// Tell the user which source files the index is missing, once for each change
+/// of that set. The results of references, rename and search have no field
+/// for a warning in the editor protocol.
+pub(crate) async fn warn_incomplete_index(
+    workspace: &Workspace,
+    client: &Client,
+    controls: &InitControls,
+) {
+    let gaps = workspace.file_index.gaps();
+    {
+        let mut shown = controls
+            .shown_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *shown == gaps {
+            return;
+        }
+        shown.clone_from(&gaps);
+    }
+    if let Some(warning) = al_source::file_index::incomplete_index_warning(&gaps) {
+        client
+            .show_message(
+                MessageType::WARNING,
+                format!("{warning} References, rename and search leave these files out."),
+            )
+            .await;
+    }
+}
+
 fn session_cancelled(session: &Option<LspSessionState>) -> bool {
     session.as_ref().is_some_and(LspSessionState::is_cancelled)
 }
@@ -124,7 +155,7 @@ pub(crate) async fn initialize_workspace(
     match toolchain_result {
         Ok(tc) => {
             info!(version = %tc.version, "Found AL toolchain");
-            *workspace.toolchain.write().await = Some(tc.clone());
+            al_workspace::set_toolchain(&workspace, tc.clone()).await;
 
             // Load builtins + error codes from disk cache (no bridge needed, <1ms)
             load_caches_from_disk(&workspace, &tc.version).await?;
@@ -293,9 +324,11 @@ pub(crate) async fn initialize_workspace(
                 &staged_symbols,
                 Some(project.clone()),
                 &loaded_packages,
+                failures,
             )
             .await;
             publish_ready(&init_state);
+            warn_incomplete_index(&workspace, &client, controls).await;
 
             let deps = missing_dependencies(&project.all_dependencies(), &loaded_packages);
             if !deps.is_empty() {
@@ -418,11 +451,20 @@ pub(crate) async fn initialize_workspace(
 
             let staged_symbols = al_symbols::SymbolIndex::new();
             staged_symbols.load_runtime_enums();
-            publish_complete_generation(&workspace, staged_files, &staged_symbols, None, &[]).await;
+            publish_complete_generation(
+                &workspace,
+                staged_files,
+                &staged_symbols,
+                None,
+                &[],
+                Vec::new(),
+            )
+            .await;
 
             // Signal readiness even without a project so request handlers
             // don't block forever waiting for initialization.
             publish_ready(&init_state);
+            warn_incomplete_index(&workspace, &client, controls).await;
         }
         Err(error) => {
             tracing::error!(%error, "AL project discovery failed");
@@ -578,9 +620,7 @@ async fn load_caches_from_disk(
         if let Some(cached) = crate::semantic::cache::read_error_codes(version) {
             info!(count = cached.len(), "Loaded error codes from disk cache");
             for ec in cached {
-                workspace
-                    .error_codes
-                    .insert(ec.code.clone(), ec.message.clone());
+                workspace.error_codes.insert(ec.code.clone(), ec);
             }
         }
     }
@@ -593,6 +633,7 @@ async fn publish_complete_generation(
     staged_symbols: &al_symbols::SymbolIndex,
     project: Option<al_project::project::AlProject>,
     packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
 ) {
     // didOpen/didChange take a generation read guard. Once this write guard is
     // acquired, the document store and its corresponding file-index overlays
@@ -617,7 +658,7 @@ async fn publish_complete_generation(
     workspace.file_index.replace_with(staged_files);
     workspace.symbols.replace_with(staged_symbols);
     *published_project = project;
-    set_package_info(workspace, packages);
+    set_package_info(workspace, packages, failures);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace
@@ -701,7 +742,7 @@ pub(crate) async fn refresh_current_symbol_generation(
         keep_published_project_files(&mut project, published_project.as_ref());
         workspace.symbols.replace_with(&symbols);
         *published_project = Some(project);
-        set_package_info(workspace, &loaded);
+        set_package_info(workspace, &loaded, failures.clone());
         workspace.invalidate_insight_graph();
         workspace.mark_package_generation_changed();
         workspace
@@ -909,12 +950,16 @@ fn missing_dependencies(
         .collect()
 }
 
-fn set_package_info(workspace: &Workspace, packages: &[al_symbols::model::SymbolPackage]) {
+fn set_package_info(
+    workspace: &Workspace,
+    packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
+) {
     let info = packages
         .iter()
         .map(al_workspace::PackageInfo::from)
         .collect();
-    workspace.replace_package_info(info);
+    workspace.replace_package_info(info, failures);
 }
 
 fn missing_dependencies_in_paths(

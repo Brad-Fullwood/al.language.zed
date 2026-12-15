@@ -102,11 +102,13 @@ never fires.
 
 ```bash
 "${CLAUDE_PLUGIN_ROOT}/scripts/al-bin.sh" al-explorer --json dead-code \
-  | jq -c '[.[] | select(.k == "subscriber") | {n, obj, f, l, reason}]'
+  | jq -c '[.[] | select(.k == "subscriber") | {n, obj, f, l, reason, note}]'
 ```
 
 `reason` says why: `publisherRemoved` when the publishing object is gone,
 `eventRemoved` when the object is there and the event is not.
+`publisherUnknown` means a dependency is not loaded, so the subscriber may be
+fine: load the dependencies named in `note` and run the command again.
 
 Confirm each one by name:
 

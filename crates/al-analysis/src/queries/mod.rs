@@ -308,6 +308,7 @@ pub(crate) fn scope_label(scope: &al_syntax::type_resolver::VariableScope) -> &'
     match scope {
         al_syntax::type_resolver::VariableScope::Local => "local variable",
         al_syntax::type_resolver::VariableScope::Parameter => "parameter",
+        al_syntax::type_resolver::VariableScope::ReturnValue => "return value",
         al_syntax::type_resolver::VariableScope::Global => "global variable",
         al_syntax::type_resolver::VariableScope::SelfImplicit => "self",
         al_syntax::type_resolver::VariableScope::TriggerImplicit => "trigger variable",

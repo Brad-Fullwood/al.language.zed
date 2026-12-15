@@ -88,7 +88,7 @@ impl RelationIndex {
             match relation_target(&relation) {
                 Some((target, target_field)) => self
                     .plain
-                    .entry(target.to_ascii_lowercase())
+                    .entry(target.identifier_key())
                     .or_default()
                     .push(PlainRelation {
                         table: table.clone(),
@@ -117,7 +117,7 @@ impl RelationIndex {
         source: &dyn al_types::ProcedureSource,
         table: &str,
     ) -> Result<Vec<RenameCascade>, String> {
-        let key = table.unquote_identifier().to_ascii_lowercase();
+        let key = table.unquote_identifier().identifier_key();
         if let Some(reason) = self.unfollowed.get(&key) {
             return Err(reason.clone());
         }
@@ -140,7 +140,7 @@ impl RelationIndex {
             let key_field = match &relation.target_field {
                 Some(name) => key_fields
                     .iter()
-                    .find(|field| field.eq_ignore_ascii_case(name))
+                    .find(|field| field.is_identifier(name))
                     .cloned(),
                 None => key_fields.first().cloned(),
             };
@@ -173,11 +173,11 @@ fn mentioned_names(relation: &str) -> Vec<String> {
     let mut names = Vec::new();
     for (at, part) in relation.split('"').enumerate() {
         if at % 2 == 1 {
-            names.push(part.to_ascii_lowercase());
+            names.push(part.identifier_key());
             continue;
         }
         names.extend(
-            part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            part.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .filter(|word| !word.is_empty())
                 .map(str::to_ascii_lowercase),
         );

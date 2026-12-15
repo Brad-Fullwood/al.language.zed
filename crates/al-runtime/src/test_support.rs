@@ -10,7 +10,7 @@
 
 use al_syntax::IdentifierText;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use al_types::ProcedureSource;
 
@@ -20,15 +20,18 @@ struct DeclaredObject {
     name: String,
 }
 
+type Parse = Arc<(String, tree_sitter::Tree)>;
+
 #[derive(Default)]
 pub struct MockFileIndex {
-    /// (path, source text, every object the file declares)
-    entries: Mutex<Vec<(PathBuf, String, Vec<DeclaredObject>)>>,
+    /// (path, source text and tree, every object the file declares)
+    entries: Mutex<Vec<(PathBuf, Parse, Vec<DeclaredObject>)>>,
 }
 
 impl MockFileIndex {
     /// Mirrors `FileIndex::add_file(&self, PathBuf, String)`: stores the source
-    /// and every object it declares, as the file index does.
+    /// and every object it declares, in place of what `path` held, as the file
+    /// index does.
     pub fn add_file(&self, path: PathBuf, content: String) {
         let mut objects = declared_objects(&content);
         if objects.is_empty() {
@@ -37,7 +40,10 @@ impl MockFileIndex {
                 name: scrape_object_name(&content),
             });
         }
-        self.entries.lock().unwrap().push((path, content, objects));
+        let tree = al_syntax::AlParser::parse_quick(&content).tree;
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|(held, _, _)| *held != path);
+        entries.push((path, Arc::new((content, tree)), objects));
     }
 
     /// The first file declaring an object named `name` that `accept` takes.
@@ -89,10 +95,13 @@ impl ProcedureSource for MockSource {
     }
 
     fn get_cached_parse(&self, p: &Path) -> Option<(String, tree_sitter::Tree)> {
+        self.cached_parse_entry(p).map(|parse| (*parse).clone())
+    }
+
+    fn cached_parse_entry(&self, p: &Path) -> Option<Parse> {
         let entries = self.file_index.entries.lock().unwrap();
-        let (_, src, _) = entries.iter().find(|(path, _, _)| path == p)?;
-        let parsed = al_syntax::AlParser::parse_quick(src);
-        Some((src.clone(), parsed.tree))
+        let (_, parse, _) = entries.iter().find(|(path, _, _)| path == p)?;
+        Some(Arc::clone(parse))
     }
 
     fn object_name(&self, p: &Path) -> Option<String> {

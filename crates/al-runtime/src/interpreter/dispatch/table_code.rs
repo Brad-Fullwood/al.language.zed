@@ -5,6 +5,7 @@
 //! bare record method (`Modify()`, `TestField(Name)`) acts on it, as in BC.
 
 use al_syntax::IdentifierText;
+use std::sync::Arc;
 
 use crate::interpreter::records::{
     find_table_object, object_name_of, parse_field_def, record_binding, section_body,
@@ -13,7 +14,7 @@ use crate::interpreter::records::{
 use crate::interpreter::scope::{CallFrame, Eval, ScopeStack};
 use crate::interpreter::value::Value;
 
-use super::frames::{bind_object_globals, collect_params, collect_return};
+use super::frames::{bind_object_globals, Signature};
 use super::workspace_procedure::{
     choose_overload, object_has_global_declarations, run_declaration, Declaration, DeclarationSite,
 };
@@ -35,9 +36,10 @@ pub(crate) fn declares(ctx: &DispatchCtx, table_name: &str, code: TableCode<'_>)
     let Some(path) = ctx.source.find_object_of_kind(table_name, &["table"]) else {
         return false;
     };
-    let Some((text, tree)) = ctx.source.get_cached_parse(&path) else {
+    let Some(parse) = ctx.source.cached_parse_entry(&path) else {
         return false;
     };
+    let (text, tree) = &*parse;
     let source = text.as_bytes();
     find_table_object(tree.root_node(), source, table_name)
         .and_then(|object| find_code(object, source, code))
@@ -64,19 +66,26 @@ pub(crate) fn run_table_code(
     let (text, tree) = ctx.source.get_cached_parse(&path)?;
     let source = text.as_bytes();
     let object = find_table_object(tree.root_node(), source, &record.table_name)?;
-    let node = match code {
+    let (node, signature) = match code {
         TableCode::Procedure(name) => {
             let body = object.child_by_field_name("body")?;
             let candidates = named_child_declarations(body, "procedure_declaration", name, source);
             if candidates.is_empty() {
                 return None;
             }
-            match choose_overload(&candidates, source, name, &args) {
-                Ok(node) => node,
+            let signatures: Vec<_> = candidates
+                .iter()
+                .map(|node| Arc::new(Signature::of(*node, source)))
+                .collect();
+            match choose_overload(&signatures, name, &args) {
+                Ok(index) => (candidates[index], Arc::clone(&signatures[index])),
                 Err(error) => return Some(error),
             }
         }
-        _ => find_code(object, source, code)?,
+        _ => {
+            let node = find_code(object, source, code)?;
+            (node, Arc::new(Signature::of(node, source)))
+        }
     };
     if ctx.recursion_depth >= MAX_RECURSION_DEPTH {
         return Some(crate::interpreter::unsupported_error(format!(
@@ -93,8 +102,7 @@ pub(crate) fn run_table_code(
     let declaration = Declaration {
         node,
         name,
-        params: collect_params(node, source),
-        return_decl: collect_return(node, source),
+        signature,
     };
     let handle = record.handle;
     let site = |globals_root| DeclarationSite {
@@ -367,8 +375,7 @@ fn field_section<'t>(
     sections_with_keyword(fields, "field", source)
         .into_iter()
         .find(|section| {
-            parse_field_def(*section, source)
-                .is_ok_and(|(_, name, _, _)| name.eq_ignore_ascii_case(field))
+            parse_field_def(*section, source).is_ok_and(|(_, name, _, _)| name.is_identifier(field))
         })
 }
 
@@ -421,7 +428,7 @@ fn named_child_declarations<'t>(
                 && child
                     .child_by_field_name("name")
                     .and_then(|node| node.utf8_text(source).ok())
-                    .is_some_and(|text| text.unquote_identifier().eq_ignore_ascii_case(name))
+                    .is_some_and(|text| text.unquote_identifier().is_identifier(name))
         })
         .collect();
     found

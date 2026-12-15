@@ -2,6 +2,7 @@
 //! the calls it makes.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn classify_procedure_ast(
@@ -502,7 +503,7 @@ fn record_method_route(
     method: &str,
 ) -> (RoutingDecision, String) {
     let table_procedure = table.is_some_and(|table| {
-        catalog.contains_key(&(table.to_ascii_lowercase(), method.to_ascii_lowercase()))
+        catalog.contains_key(&(table.identifier_key(), method.identifier_key()))
             && workspace
                 .file_index
                 .object_path_of_kind(table, &["table"])
@@ -527,12 +528,12 @@ fn record_method_route(
 }
 
 /// A member written without parentheses (`R.Insert;`, `if R.FindFirst then`,
-/// `R.LockTable;`, `Lib.Restore;`). On a record variable the runtime reads it
-/// as a field when the table declares one of that name and runs it as a call
-/// otherwise, so the router asks the same question: a field adds no reason,
-/// and a call takes the rule `R.Insert()` takes. On a codeunit or interface
-/// variable the runtime always runs it as a call, so it takes the rule the
-/// call with parentheses takes.
+/// `R.LockTable;`, `Lib.Restore;`). On a record variable the runtime calls a
+/// procedure of the table, then reads a field, then calls a record method, so
+/// the router asks the same questions: a field adds no reason, and a call
+/// takes the rule `R.Insert()` takes. On a codeunit or interface variable the
+/// runtime always runs it as a call, so it takes the rule the call with
+/// parentheses takes.
 #[allow(clippy::too_many_arguments)]
 fn classify_bare_member(
     workspace: &Workspace,
@@ -589,7 +590,13 @@ fn classify_bare_member(
     {
         return;
     }
-    if al_runtime::interpreter::records::declares_field_in(&*workspace.file_index, table, &member) {
+    if !catalog.contains_key(&(table.identifier_key(), member.identifier_key()))
+        && al_runtime::interpreter::records::declares_field_in(
+            &*workspace.file_index,
+            table,
+            &member,
+        )
+    {
         return;
     }
     let (floor, message) = record_method_route(workspace, catalog, Some(table), receiver, &member);
@@ -646,13 +653,46 @@ pub(super) fn classify_call(
             .is_some()
     };
 
+    // A procedure of the object comes before a builtin, a record method and a
+    // field of the same name. The call graph reaches its body.
+    let is_own_procedure =
+        || catalog.contains_key(&(object.identifier_key(), receiver.identifier_key()));
+    if children.len() == 1 {
+        if declared() || is_own_procedure() {
+            return;
+        }
+        // A bare method in table code acts on the implicit record, unless it
+        // names a field.
+        if al_runtime::interpreter::records::supports_record_method(&receiver)
+            && workspace
+                .file_index
+                .object_path_of_kind(object, &["table"])
+                .is_some()
+            && !al_runtime::interpreter::records::declares_field_in(
+                &*workspace.file_index,
+                object,
+                &receiver,
+            )
+        {
+            promote(
+                decision,
+                reasons,
+                RoutingDecision::InterpRecord,
+                &format!("calls supported Record.{receiver}"),
+                file,
+                primary,
+                reachable,
+            );
+            return;
+        }
+    }
+
     // AL permits parameterless built-ins as statements without parentheses
     // (`Commit;`). In that shape the postfix expression has no call suffix.
     if children.len() == 1
         && PLATFORM_GLOBALS
             .iter()
             .any(|global| receiver.eq_ignore_ascii_case(global))
-        && !declared()
     {
         promote(
             decision,
@@ -708,6 +748,9 @@ pub(super) fn classify_call(
     }
 
     if suffix.kind() == "call_suffix" {
+        if is_own_procedure() {
+            return;
+        }
         if matches!(
             receiver.to_ascii_lowercase().as_str(),
             "message" | "confirm" | "strmenu" | "hyperlink"
@@ -742,8 +785,7 @@ pub(super) fn classify_call(
         }
         // A bare global call is interpreter-safe only when the interpreter
         // actually implements it: a builtin from the shared catalog
-        // (`supports_global_builtin` is the single source of truth) or a
-        // procedure of the same object (followed through the call graph).
+        // (`supports_global_builtin` is the single source of truth).
         // The runtime asks a stub catalog only about a call on its own
         // codeunit. Everything else has no local implementation and must
         // route to LiveBc.
@@ -784,10 +826,7 @@ pub(super) fn classify_call(
             );
             return;
         }
-        let is_builtin = al_runtime::interpreter::dispatch::supports_global_builtin(&receiver);
-        let is_same_object_procedure =
-            catalog.contains_key(&(object.to_ascii_lowercase(), receiver.to_ascii_lowercase()));
-        if !is_builtin && !is_same_object_procedure {
+        if !al_runtime::interpreter::dispatch::supports_global_builtin(&receiver) {
             promote(
                 decision,
                 reasons,
@@ -829,6 +868,23 @@ pub(super) fn classify_call(
                 reachable,
             );
         }
+        return;
+    }
+
+    // `GetText[1]` and `GetCustomer.Name` read the value a procedure returns.
+    if matches!(suffix.kind(), "member_suffix" | "index_suffix")
+        && !declared()
+        && is_own_procedure()
+    {
+        promote(
+            decision,
+            reasons,
+            RoutingDecision::LiveBc,
+            &format!("cannot resolve receiver '{receiver}'; routing conservatively"),
+            file,
+            primary,
+            reachable,
+        );
         return;
     }
 
@@ -1200,7 +1256,7 @@ pub(super) fn find_callable_node<'a>(
             if node
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(source).ok())
-                .is_some_and(|n| n.unquote_identifier().eq_ignore_ascii_case(name))
+                .is_some_and(|n| n.unquote_identifier().is_identifier(name))
             {
                 return Some(node);
             }

@@ -17,6 +17,7 @@
 pub mod attr_names {
     pub const INTEGRATION_EVENT: &str = "IntegrationEvent";
     pub const BUSINESS_EVENT: &str = "BusinessEvent";
+    pub const INTERNAL_EVENT: &str = "InternalEvent";
     pub const EVENT_SUBSCRIBER: &str = "EventSubscriber";
 }
 

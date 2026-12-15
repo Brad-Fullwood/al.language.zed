@@ -24,6 +24,8 @@ fn external_subtype_emits_module_id_and_id() {
         (ObjectKind::Table, "customer".to_string()),
         ObjectRef {
             id: 18,
+            name: String::new(),
+            namespace: String::new(),
             module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".to_string()),
         },
     );
@@ -167,6 +169,8 @@ fn external_resolver_is_kind_aware_and_project_shadows_same_kind_only() {
             (kind, "customer".to_string()),
             ObjectRef {
                 id,
+                name: String::new(),
+                namespace: String::new(),
                 module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".to_string()),
             },
         );
@@ -283,6 +287,8 @@ fn external_base_table_field_type_resolves_in_page_extension() {
         (ObjectKind::Page, "customer card".to_string()),
         ObjectRef {
             id: 21,
+            name: String::new(),
+            namespace: String::new(),
             module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".to_string()),
         },
     );
@@ -364,6 +370,8 @@ fn external_report_dataitem_uses_module_qualified_related_table() {
         (ObjectKind::Table, "customer".to_string()),
         ObjectRef {
             id: 18,
+            name: String::new(),
+            namespace: String::new(),
             module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".to_string()),
         },
     );
@@ -480,6 +488,8 @@ fn object_globals_are_emitted_as_variables() {
         (ObjectKind::Table, "widget".to_string()),
         ObjectRef {
             id: 50200,
+            name: String::new(),
+            namespace: String::new(),
             module_id: None,
         },
     );
@@ -545,6 +555,8 @@ fn profile_extension_of_dependency_profile_is_module_qualified() {
         (ObjectKind::Profile, "business manager".to_string()),
         ObjectRef {
             id: 0,
+            name: String::new(),
+            namespace: String::new(),
             module_id: Some("437dbf0e-84ff-417a-965d-ed2bb9650972".to_string()),
         },
     );
@@ -555,11 +567,7 @@ fn profile_extension_of_dependency_profile_is_module_qualified() {
     let main = build_symbol_reference(&objects, &min_app_meta(), &external);
     assert_eq!(main["ProfileExtensions"][0]["TargetObject"], expected);
 
-    let per_profile = super::symbol_reference::build_profile_symbol_references(
-        &objects,
-        &min_app_meta(),
-        &external,
-    );
+    let per_profile = super::symbol_reference::build_profile_symbol_references(&main);
     let (_, bytes) = &per_profile[0];
     let doc: Value = serde_json::from_slice(&bytes[3..]).unwrap();
     assert_eq!(doc["ProfileExtensions"][0]["TargetObject"], expected);
@@ -595,16 +603,16 @@ fn internals_visible_to_matches_alc() {
     let alc: Value = serde_json::from_str(alc_json).unwrap();
     let meta = SymbolRefMeta {
         runtime_version: "16.0".to_string(),
-        app_id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        publisher: manifest.publisher.clone(),
-        version: manifest.version.clone(),
+        app_id: manifest.app.id.clone(),
+        name: manifest.app.name.clone(),
+        publisher: manifest.app.publisher.clone(),
+        version: manifest.app.version.clone(),
     };
     let ours = build_symbol_reference_with_internals(
         &[],
         &meta,
         &ExternalSymbols::default(),
-        &manifest.internals_visible_to,
+        &manifest.app.internals_visible_to,
     );
     assert_eq!(
         ours["InternalsVisibleToModules"],
@@ -621,6 +629,8 @@ fn qualified_reference_resolves_the_dependency_object_of_the_same_name() {
     let mut external = ExternalSymbols::default();
     let library = ObjectRef {
         id: 50150,
+        name: String::new(),
+        namespace: String::new(),
         module_id: Some("0c1a0001-0000-4000-8000-000000000018".to_string()),
     };
     external.resolver.insert(

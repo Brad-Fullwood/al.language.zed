@@ -15,6 +15,7 @@
 //! the procedure declarations and the tables as they were, and the rules
 //! read their stored results.
 
+use al_syntax::IdentifierText;
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -304,7 +305,7 @@ fn entry_facts(path: &Path, entry: ParseEntry, cache: &FactsCache) -> Arc<FileFa
         .filter_map(|info| {
             let kind = info.kind.parse::<ObjectKind>().ok()?;
             (!kind.is_extension())
-                .then(|| (kind.al_keyword().to_string(), info.name.to_lowercase()))
+                .then(|| (kind.al_keyword().to_string(), info.name.identifier_key()))
         })
         .collect();
     let procedure_names = super::obsolete_usage::declared_procedure_names(tree, text);
@@ -318,7 +319,13 @@ fn entry_facts(path: &Path, entry: ParseEntry, cache: &FactsCache) -> Arc<FileFa
             .collect();
     let object_methods: Vec<ObjectMethods> = entries
         .iter()
-        .map(|entry| (entry.kind, entry.name.to_lowercase(), entry.methods.clone()))
+        .map(|entry| {
+            (
+                entry.kind,
+                entry.name.identifier_key(),
+                entry.methods.clone(),
+            )
+        })
         .collect();
     let methods_json = serde_json::to_string(&object_methods).unwrap_or_default();
     #[cfg(test)]

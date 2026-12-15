@@ -5,12 +5,14 @@
 //! execution path). Supports filtering results to events that expose a
 //! specific table as a `var` parameter.
 
+use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use al_symbols::{ObjectKind, SymbolEntry, SymbolIndex};
 use serde::{Deserialize, Serialize};
 
+use al_insight::analysis::record_table;
 use al_insight::graph::{EventNodeType, InsightGraph, InsightNode, NodeKey};
 use al_insight::index::{CallGraph, EdgeResolutionState, NodeId};
 use al_symbols::ParameterSymbol;
@@ -22,6 +24,11 @@ pub enum SuggestEventError {
     Graph(#[from] al_workspace::CallGraphBuildError),
     #[error("invalid AL object kind '{kind}': {reason}")]
     InvalidObjectKind { kind: String, reason: String },
+    #[error(
+        "a table source starts from a table, so objectKind '{kind}' does not apply; \
+         leave it out or use a procedure or event source"
+    )]
+    NotATableKind { kind: String },
     #[error("AL object '{name}' was not found{kind_suffix}")]
     ObjectNotFound { name: String, kind_suffix: String },
     #[error("AL object name '{name}' is ambiguous across kinds {kinds}; supply objectKind/--kind")]
@@ -35,20 +42,20 @@ pub enum SuggestEventError {
     },
 }
 
+fn parse_object_kind(kind: &str) -> Result<ObjectKind, SuggestEventError> {
+    kind.parse::<ObjectKind>()
+        .map_err(|reason| SuggestEventError::InvalidObjectKind {
+            kind: kind.to_string(),
+            reason: reason.to_string(),
+        })
+}
+
 fn resolve_object_kind(
     workspace: &Workspace,
     object_name: &str,
     requested_kind: Option<&str>,
 ) -> Result<ObjectKind, SuggestEventError> {
-    let requested_kind = requested_kind
-        .map(|kind| {
-            kind.parse::<ObjectKind>()
-                .map_err(|reason| SuggestEventError::InvalidObjectKind {
-                    kind: kind.to_string(),
-                    reason: reason.to_string(),
-                })
-        })
-        .transpose()?;
+    let requested_kind = requested_kind.map(parse_object_kind).transpose()?;
     let mut kinds = workspace
         .symbols
         .get_by_name(object_name)
@@ -62,7 +69,7 @@ fn resolve_object_kind(
             .file_index
             .object_infos_in(&path)
             .into_iter()
-            .filter(|info| info.name.eq_ignore_ascii_case(object_name))
+            .filter(|info| info.name.is_identifier(object_name))
         {
             let kind = info.kind.parse::<ObjectKind>().map_err(|reason| {
                 SuggestEventError::InvalidObjectKind {
@@ -120,8 +127,11 @@ pub struct EventQuery {
     /// Optional AL object kind used to disambiguate same-named objects.
     #[serde(default)]
     pub object_kind: Option<String>,
+    /// Keep events with a `var` record parameter of this table.
     #[serde(default)]
     pub filter_table: Option<String>,
+    /// Keep events with a `var` record parameter whose table has this field.
+    /// With `filter_table`, or with a table source, that table must have it.
     #[serde(default)]
     pub filter_field: Option<String>,
 }
@@ -135,7 +145,7 @@ pub enum QuerySource {
         #[serde(default)]
         procedure: Option<String>,
     },
-    /// Start from a table — find all events where this table is a var param.
+    /// The events a table publishes and the events with a `var` record of it.
     Table { table: String },
     /// Start from a specific event publisher.
     Event { object: String, event: String },
@@ -207,6 +217,9 @@ pub const MAX_TRACE_DEPTH: usize = 10;
 pub struct IntegrationPoint {
     pub event: String,
     pub object: String,
+    /// AL keyword of the publisher's kind. A table and a codeunit of one name
+    /// can publish an event of one name.
+    pub object_kind: String,
     /// "integration" | "business" | "trigger"
     pub event_type: String,
     pub params: Vec<ParamInfo>,
@@ -247,7 +260,17 @@ pub fn suggest_event(
             query.filter_field.as_deref(),
         ),
         QuerySource::Table { table } => {
-            query_table(workspace, table, query.filter_field.as_deref())
+            if let Some(kind) = &query.object_kind {
+                if parse_object_kind(kind)? != ObjectKind::Table {
+                    return Err(SuggestEventError::NotATableKind { kind: kind.clone() });
+                }
+            }
+            query_table(
+                workspace,
+                table,
+                query.filter_table.as_deref(),
+                query.filter_field.as_deref(),
+            )
         }
         QuerySource::Event { object, event } => query_event(
             workspace,
@@ -280,8 +303,8 @@ fn query_procedure(
     if let Some(proc_name) = procedure_name {
         let proc_key = NodeKey::Procedure(
             object_kind,
-            object_name.to_lowercase(),
-            proc_name.to_lowercase(),
+            object_name.identifier_key(),
+            proc_name.identifier_key(),
         );
         if let Some(node_id) = cg_opt.and_then(|_cg| CallGraph::node_id_for(&insight, &proc_key)) {
             let hop = TraceHop {
@@ -312,7 +335,7 @@ fn query_procedure(
             });
         }
     } else {
-        let obj_lower = object_name.to_lowercase();
+        let obj_lower = object_name.identifier_key();
         // `insight.index` is a HashMap, so iterating its keys directly made
         // which procedures were traced first depend on key hashes — and with a
         // shared `visited` set that changed which events came back.
@@ -369,9 +392,12 @@ fn query_procedure(
     Ok(result_from(points, gaps))
 }
 
+/// The events a table publishes itself and the events that take a record of it
+/// as a `var` parameter. Either filter keeps only events with a `var` record.
 fn query_table(
     workspace: &Workspace,
     table_name: &str,
+    filter_table: Option<&str>,
     filter_field: Option<&str>,
 ) -> Result<SuggestEventResult, SuggestEventError> {
     let (insight, _cg_guard) = workspace.get_or_build_call_graph()?;
@@ -386,7 +412,7 @@ fn query_table(
         &mut points,
     );
 
-    let table_lower = table_name.to_lowercase();
+    let table_lower = table_name.identifier_key();
     // Scan ALL event publishers for those with a `var Record "TableName"` parameter.
     let all_events = al_symbols::get_events(&workspace.symbols, "");
     for pub_event in &all_events.publishers {
@@ -394,7 +420,7 @@ fn query_table(
             .method
             .parameters
             .iter()
-            .any(|p| p.is_var && is_record_of_table(&p.type_name, &table_lower));
+            .any(|p| p.is_var && names_table(&p.type_name, &table_lower));
 
         if !has_table_var {
             continue;
@@ -419,6 +445,7 @@ fn query_table(
         points.push(IntegrationPoint {
             event: pub_event.method.name.clone(),
             object: obj.name.clone(),
+            object_kind: obj.kind.al_keyword().to_string(),
             event_type: event_type_str,
             params,
             path: Vec::new(),
@@ -427,7 +454,9 @@ fn query_table(
     }
 
     points = dedup_points(points);
-    points = apply_filters(&workspace.symbols, points, None, filter_field);
+    // Without a table filter the field is one of the table asked about.
+    let field_table = filter_table.or(filter_field.map(|_| table_name));
+    points = apply_filters(&workspace.symbols, points, field_table, filter_field);
     Ok(result_from(points, TraceGaps::default()))
 }
 
@@ -450,8 +479,8 @@ fn query_event(
 
     let event_key = NodeKey::Event(
         object_kind,
-        object_name.to_lowercase(),
-        event_name.to_lowercase(),
+        object_name.identifier_key(),
+        event_name.identifier_key(),
     );
 
     if let Some(event_node_id) = CallGraph::node_id_for(&insight, &event_key) {
@@ -462,6 +491,7 @@ fn query_event(
         points.push(IntegrationPoint {
             event: event_name.to_string(),
             object: object_name.to_string(),
+            object_kind: object_kind.al_keyword().to_string(),
             event_type: event_type_str,
             params,
             path: Vec::new(),
@@ -579,12 +609,13 @@ fn trace_from_node(
             .to_string();
 
             let params =
-                lookup_event_params(symbols, *object_kind, &object_name.to_lowercase(), name);
+                lookup_event_params(symbols, *object_kind, &object_name.identifier_key(), name);
             let example = format_example(symbols, *object_kind, object_name, name);
 
             points.push(IntegrationPoint {
                 event: name.clone(),
                 object: object_name.clone(),
+                object_kind: object_kind.al_keyword().to_string(),
                 event_type: event_type_str,
                 params,
                 path: path.clone(),
@@ -670,7 +701,7 @@ fn collect_published_events(
     object_name: &str,
     points: &mut Vec<IntegrationPoint>,
 ) {
-    let obj_lower = object_name.to_lowercase();
+    let obj_lower = object_name.identifier_key();
     for key in sorted_index_keys(insight) {
         if let NodeKey::Event(kind, obj, _event_lower) = &key {
             if *kind == object_kind && obj == &obj_lower {
@@ -687,6 +718,7 @@ fn collect_published_events(
                 points.push(IntegrationPoint {
                     event: event_name,
                     object: object_name.to_string(),
+                    object_kind: object_kind.al_keyword().to_string(),
                     event_type: event_type_str,
                     params,
                     path: Vec::new(),
@@ -730,13 +762,13 @@ fn lookup_event_params(
     obj_lower: &str,
     event_name: &str,
 ) -> Vec<ParamInfo> {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
     for entry in symbols.get_by_name(obj_lower) {
         if entry.kind != object_kind {
             continue;
         }
         for method in &entry.methods {
-            if method.name.to_lowercase() == event_lower {
+            if method.name.identifier_key() == event_lower {
                 return map_parameters_to_param_info(&method.parameters);
             }
         }
@@ -817,7 +849,9 @@ fn sorted_index_keys(insight: &InsightGraph) -> Vec<NodeKey> {
     keys
 }
 
-/// Order integration points and drop duplicates of the same `(object, event)`.
+/// Order integration points and drop duplicates of the same event of the same
+/// object. The kind is part of the object: a table and a codeunit can share
+/// both names.
 ///
 /// Sorting before the dedup decides which duplicate's `path` breadcrumb the
 /// user is shown: the shortest trace wins, and ties break on the rendered
@@ -826,21 +860,29 @@ fn sorted_index_keys(insight: &InsightGraph) -> Vec<NodeKey> {
 fn dedup_points(mut points: Vec<IntegrationPoint>) -> Vec<IntegrationPoint> {
     points.sort_by(|left, right| {
         (
-            left.object.to_lowercase(),
-            left.event.to_lowercase(),
+            left.object.identifier_key(),
+            left.event.identifier_key(),
+            left.object_kind.as_str(),
             left.path.len(),
         )
             .cmp(&(
-                right.object.to_lowercase(),
-                right.event.to_lowercase(),
+                right.object.identifier_key(),
+                right.event.identifier_key(),
+                right.object_kind.as_str(),
                 right.path.len(),
             ))
             .then_with(|| path_key(&left.path).cmp(&path_key(&right.path)))
     });
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
     points
         .into_iter()
-        .filter(|p| seen.insert((p.object.to_lowercase(), p.event.to_lowercase())))
+        .filter(|p| {
+            seen.insert((
+                p.object_kind.clone(),
+                p.object.identifier_key(),
+                p.event.identifier_key(),
+            ))
+        })
         .collect()
 }
 
@@ -848,77 +890,58 @@ fn path_key(path: &[TraceHop]) -> Vec<(String, String, String)> {
     path.iter()
         .map(|hop| {
             (
-                hop.object.to_lowercase(),
-                hop.procedure.to_lowercase(),
+                hop.object.identifier_key(),
+                hop.procedure.identifier_key(),
                 hop.edge_kind.clone(),
             )
         })
         .collect()
 }
 
-/// Keep only the points matching the caller's table and field filters.
-///
-/// `filter_field` names a *table field*, as the MCP tool and `al-explorer
-/// --field` both document. It used to be matched against the parameter's own
-/// name and type text, with no `is_var` check and no notion of a field at all,
-/// so `--field Amount` against
-/// `OnAfterPostSalesDoc(var SalesHeader: Record "Sales Header")` returned
-/// nothing although the table has an `Amount` field, while `--field Record`
-/// returned every event with a record parameter. The field is now resolved
-/// through the symbol index, against the base table and any tableextension of
-/// it.
+/// Keep the points that have one `var` record parameter matching every filter
+/// given: its table is `filter_table`, and its table, or a tableextension of
+/// it, declares `filter_field`. An event with a Foo and a Bar parameter does
+/// not match table Foo with a field only Bar has.
 fn apply_filters(
     symbols: &SymbolIndex,
     points: Vec<IntegrationPoint>,
     filter_table: Option<&str>,
     filter_field: Option<&str>,
 ) -> Vec<IntegrationPoint> {
-    let table_lower = filter_table.map(|t| t.to_lowercase());
-    let field_lower = filter_field.map(|f| f.to_lowercase());
+    if filter_table.is_none() && filter_field.is_none() {
+        return points;
+    }
+    let table_lower = filter_table.map(str::to_lowercase);
+    let field_lower = filter_field.map(str::to_lowercase);
 
     points
         .into_iter()
-        .filter(|p| {
-            if let Some(ref tbl) = table_lower {
-                let has_table_var = p
-                    .params
-                    .iter()
-                    .any(|param| param.is_var && is_record_of_table(&param.type_name, tbl));
-                if !has_table_var {
+        .filter(|point| {
+            point.params.iter().any(|param| {
+                let Some(table) = record_table(&param.type_name).filter(|_| param.is_var) else {
                     return false;
-                }
-            }
-            if let Some(ref fld) = field_lower {
-                let has_field = p
-                    .params
-                    .iter()
-                    .any(|param| param_exposes_field(symbols, param, fld));
-                if !has_field {
-                    return false;
-                }
-            }
-            true
+                };
+                let table = table.identifier_key();
+                table_lower.as_ref().is_none_or(|wanted| *wanted == table)
+                    && field_lower
+                        .as_ref()
+                        .is_none_or(|field| table_has_field(symbols, &table, field))
+            })
         })
         .collect()
 }
 
-/// True when `param` is a `var Record "T"` whose table declares a field named
-/// `field_lower`.
-fn param_exposes_field(symbols: &SymbolIndex, param: &ParamInfo, field_lower: &str) -> bool {
-    if !param.is_var {
-        return false;
-    }
-    let Some(table) = record_table_name(&param.type_name) else {
-        return false;
-    };
+/// True when the table or a tableextension of it declares the field. Both names
+/// are lowercase.
+fn table_has_field(symbols: &SymbolIndex, table: &str, field_lower: &str) -> bool {
     let declares_field = |entry: &SymbolEntry| {
         entry
             .fields
             .iter()
-            .any(|field| field.name.to_lowercase() == field_lower)
+            .any(|field| field.name.identifier_key() == field_lower)
     };
     let base_has_field = symbols
-        .get_by_name(&table)
+        .get_by_name(table)
         .into_iter()
         .any(|entry| entry.kind == ObjectKind::Table && declares_field(&entry));
     if base_has_field {
@@ -932,33 +955,14 @@ fn param_exposes_field(symbols: &SymbolIndex, param: &ParamInfo, field_lower: &s
             entry
                 .extends
                 .as_deref()
-                .is_some_and(|extends| extends.to_lowercase() == table)
+                .is_some_and(|extends| extends.identifier_key() == table)
                 && declares_field(&entry)
         })
 }
 
-/// The table named by a `Record "T"` / `Record T` type reference, lowercased.
-fn record_table_name(type_name: &str) -> Option<String> {
-    let rest = type_name.to_lowercase();
-    let rest = rest.strip_prefix("record")?.trim();
-    let clean = rest.trim_matches('"').trim_matches('\'').trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
-    }
-}
-
-/// Check whether `type_name` is a `Record "TableName"` or `Record TableName` reference.
-fn is_record_of_table(type_name: &str, table_lower: &str) -> bool {
-    let tn = type_name.to_lowercase();
-    let rest = if let Some(r) = tn.strip_prefix("record") {
-        r.trim()
-    } else {
-        return false;
-    };
-    let clean = rest.trim_matches('"').trim_matches('\'').trim();
-    clean == table_lower
+/// Whether `type_name` is a record of the table, given in lowercase.
+fn names_table(type_name: &str, table_lower: &str) -> bool {
+    record_table(type_name).is_some_and(|name| name.identifier_key() == table_lower)
 }
 
 #[cfg(test)]
@@ -1272,22 +1276,6 @@ mod tests {
     }
 
     #[test]
-    fn is_record_of_table_matches_various_formats() {
-        assert!(is_record_of_table(
-            "Record \"Sales Header\"",
-            "sales header"
-        ));
-        assert!(is_record_of_table("Record Customer", "customer"));
-        assert!(is_record_of_table(
-            "record \"Sales Header\"",
-            "sales header"
-        ));
-        assert!(!is_record_of_table("Record \"Sales Header\"", "sales line"));
-        assert!(!is_record_of_table("Boolean", "sales header"));
-        assert!(!is_record_of_table("", "sales header"));
-    }
-
-    #[test]
     fn event_query_returns_event_itself() {
         let ws = workspace_with_event();
         let _ = ws.get_or_build_call_graph().unwrap();
@@ -1308,6 +1296,141 @@ mod tests {
             "Should find the event itself"
         );
         assert_eq!(result.integration_points[0].event, "OnBeforePostSalesDoc");
+    }
+
+    /// Table Foo with an event of its own, codeunit Foo with an event of the
+    /// same name, and a publisher whose events take Foo, Bar or both.
+    fn events_around_two_tables() -> Workspace {
+        const EVENT: &str = "[IntegrationEvent(false, false)]\n    procedure";
+        let ws = Workspace::new();
+        for (file, text) in [
+            (
+                "Tables.al",
+                format!(
+                    "table 50100 Foo\n{{\n    fields {{ field(1; Id; Integer) {{ }} }}\n    \
+                     {EVENT} OnPingFoo(S: Text) begin end;\n    \
+                     {EVENT} OnSame(S: Text) begin end;\n}}\n\
+                     table 50101 Bar\n{{\n    fields {{ field(1; BarField; Integer) {{ }} }}\n}}\n\
+                     tableextension 50102 FooExt extends Foo\n{{\n    \
+                     fields {{ field(50100; ExtField; Integer) {{ }} }}\n}}\n"
+                ),
+            ),
+            (
+                "Foo.Codeunit.al",
+                format!(
+                    "codeunit 50103 Foo\n{{\n    {EVENT} OnSame(var R: Record Foo) begin end;\n}}\n"
+                ),
+            ),
+            (
+                "Runner.Codeunit.al",
+                format!(
+                    "codeunit 50104 Runner\n{{\n    procedure Run()\n    var\n        \
+                     R: Record Foo;\n        Q: Record Bar;\n    begin\n        OnFoo(R);\n        \
+                     OnBoth(R, Q);\n        OnTemp(R);\n        OnValue(R);\n    end;\n    \
+                     {EVENT} OnFoo(var R: Record Foo) begin end;\n    \
+                     {EVENT} OnBoth(var R: Record Foo; var Q: Record Bar) begin end;\n    \
+                     {EVENT} OnTemp(var R: Record \"Foo\" temporary) begin end;\n    \
+                     {EVENT} OnValue(R: Record Foo) begin end;\n}}\n"
+                ),
+            ),
+        ] {
+            ws.file_index
+                .add_file(std::path::PathBuf::from("/proj").join(file), text);
+        }
+        ws.complete_workspace_call_edges().unwrap();
+        ws
+    }
+
+    fn events_for(ws: &Workspace, query: serde_json::Value) -> Vec<String> {
+        let query: EventQuery = serde_json::from_value(query).unwrap();
+        suggest_event(ws, &query)
+            .unwrap()
+            .integration_points
+            .iter()
+            .map(|point| format!("{} {}.{}", point.object_kind, point.object, point.event))
+            .collect()
+    }
+
+    #[test]
+    fn every_source_applies_the_table_and_field_filters() {
+        let ws = events_around_two_tables();
+        let table = serde_json::json!({"type": "table", "table": "Foo"});
+        let procedure =
+            serde_json::json!({"type": "procedure", "object": "Runner", "procedure": "Run"});
+        let event = serde_json::json!({"type": "event", "object": "Runner", "event": "OnBoth"});
+
+        assert_eq!(
+            events_for(&ws, serde_json::json!({"source": table})),
+            [
+                "table Foo.OnPingFoo",
+                "codeunit Foo.OnSame",
+                "table Foo.OnSame",
+                "codeunit Runner.OnBoth",
+                "codeunit Runner.OnFoo",
+                "codeunit Runner.OnTemp",
+            ]
+        );
+
+        const FOO: &[&str] = &["OnBoth", "OnFoo", "OnTemp"];
+        const BOTH: &[&str] = &["OnBoth"];
+        for (filter_table, filter_field, from_table, from_procedure, from_event) in [
+            (Some("MissingTable"), None, &[][..], &[][..], &[][..]),
+            (Some("foo"), None, FOO, FOO, BOTH),
+            (Some("Bar"), None, BOTH, BOTH, BOTH),
+            // A table source without filterTable looks for the field on Foo,
+            // the other two on the table of any var record.
+            (None, Some("BarField"), &[][..], BOTH, BOTH),
+            (None, Some("extfield"), FOO, FOO, BOTH),
+            (None, Some("MissingField"), &[][..], &[][..], &[][..]),
+            (Some("Foo"), Some("BarField"), &[][..], &[][..], &[][..]),
+            (Some("Bar"), Some("BarField"), BOTH, BOTH, BOTH),
+        ] {
+            for (source, expected) in [
+                (&table, from_table),
+                (&procedure, from_procedure),
+                (&event, from_event),
+            ] {
+                let query = serde_json::json!({
+                    "source": source, "filterTable": filter_table, "filterField": filter_field
+                });
+                let events: Vec<_> = events_for(&ws, query.clone())
+                    .into_iter()
+                    .filter(|event| event != "codeunit Foo.OnSame")
+                    .collect();
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|event| format!("codeunit Runner.{event}"))
+                    .collect();
+                assert_eq!(events, expected, "{query}");
+            }
+        }
+    }
+
+    /// Table Foo and codeunit Foo both publish `OnSame`, and only the
+    /// codeunit's takes a record.
+    #[test]
+    fn events_of_two_objects_with_one_name_are_filtered_apart() {
+        let ws = events_around_two_tables();
+        let source = serde_json::json!({"type": "table", "table": "Foo"});
+        let events = events_for(
+            &ws,
+            serde_json::json!({"source": source, "filterTable": "Foo"}),
+        );
+        assert!(events.contains(&"codeunit Foo.OnSame".to_string()));
+        assert!(!events.contains(&"table Foo.OnSame".to_string()));
+
+        assert_eq!(
+            events_for(
+                &ws,
+                serde_json::json!({"source": source, "objectKind": "table"})
+            ),
+            events_for(&ws, serde_json::json!({"source": source}))
+        );
+        let query: EventQuery =
+            serde_json::from_value(serde_json::json!({"source": source, "objectKind": "codeunit"}))
+                .unwrap();
+        let error = suggest_event(&ws, &query).unwrap_err().to_string();
+        assert!(error.contains("objectKind 'codeunit'"), "{error}");
     }
 
     /// The attribute must parse as AL and spell the object reference the way
@@ -1406,6 +1529,7 @@ mod tests {
         let dup = IntegrationPoint {
             event: "OnPost".to_string(),
             object: "Sales-Post".to_string(),
+            object_kind: "codeunit".to_string(),
             event_type: "integration".to_string(),
             params: Vec::new(),
             path: Vec::new(),
@@ -1421,6 +1545,7 @@ mod tests {
         IntegrationPoint {
             event: event.to_string(),
             object: object.to_string(),
+            object_kind: "codeunit".to_string(),
             event_type: "integration".to_string(),
             params: Vec::new(),
             path: (0..path_len)

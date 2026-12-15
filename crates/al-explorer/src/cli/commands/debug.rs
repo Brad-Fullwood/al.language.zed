@@ -284,6 +284,37 @@ fn hotspots_text(spots: &[Value]) -> String {
     out
 }
 
+/// Whether the analyzed profile gave measured or estimated times. An empty or
+/// invalid one fails `profile analyze`.
+fn profile_has_times(result: &Value) -> bool {
+    matches!(
+        result.get("state").and_then(Value::as_str),
+        Some("measured" | "estimated")
+    )
+}
+
+/// What `profile analyze` prints.
+fn profile_analysis_text(result: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", text_field(result, "message", "No message."));
+    if !profile_has_times(result) {
+        return out;
+    }
+    let duration = result
+        .get("durationMs")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let _ = writeln!(out, "Profile duration: {duration:.1}ms\n");
+    match result.get("hotspots").and_then(Value::as_array) {
+        Some(spots) if !spots.is_empty() => {
+            out.push_str(&hotspots_text(spots));
+            let _ = writeln!(out, "\n{} hotspot(s) shown", spots.len());
+        }
+        _ => out.push_str("No hotspots found in profile.\n"),
+    }
+    out
+}
+
 /// Whether a `debug stop` response's `status` field means a session was
 /// actually stopped, versus e.g. "no active debug session" — a request the
 /// daemon reports as `Ok` (not a JSON-RPC error) even though there was
@@ -506,6 +537,8 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
         SnapshotCommands::Finish {
             context,
             out,
+            wait_started,
+            after,
             allow_production,
         } => {
             let out_dir = match out {
@@ -517,6 +550,14 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
                 vec![
                     ("context", context.as_ref().map(|c| serde_json::json!(c))),
                     ("outputDir", out_dir),
+                    (
+                        "waitStartedSeconds",
+                        wait_started.map(|seconds| serde_json::json!(seconds)),
+                    ),
+                    (
+                        "finishAfterSeconds",
+                        after.map(|seconds| serde_json::json!(seconds)),
+                    ),
                     (
                         "allowProduction",
                         allow_production.then(|| serde_json::json!(true)),
@@ -552,9 +593,18 @@ const BC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6
 /// default. `--timeout-ms` still overrides it.
 fn snapshot_timeout(subcmd: &SnapshotCommands) -> Option<std::time::Duration> {
     match subcmd {
-        SnapshotCommands::Start { .. }
-        | SnapshotCommands::Status { .. }
-        | SnapshotCommands::Finish { .. } => Some(BC_REQUEST_TIMEOUT),
+        SnapshotCommands::Start { .. } | SnapshotCommands::Status { .. } => {
+            Some(BC_REQUEST_TIMEOUT)
+        }
+        // The wait for the session comes on top of the calls to the server.
+        SnapshotCommands::Finish {
+            wait_started,
+            after,
+            ..
+        } => Some(
+            BC_REQUEST_TIMEOUT
+                + std::time::Duration::from_secs(wait_started.unwrap_or(0) + after.unwrap_or(0)),
+        ),
         _ => None,
     }
 }
@@ -656,7 +706,7 @@ fn text_field_raw(result: &Value, key: &str) -> String {
 /// What `profile stop` prints.
 fn profile_stop_text(result: &Value) -> String {
     let mut out = String::new();
-    if result.get("empty").and_then(Value::as_bool) == Some(true) {
+    if result.get("zipPath").and_then(Value::as_str).is_none() {
         let _ = writeln!(out, "{}", text_field(result, "message", "No profile."));
         return out;
     }
@@ -669,7 +719,10 @@ fn profile_stop_text(result: &Value) -> String {
         Some(path) => {
             let path = terminal_text(path);
             let _ = writeln!(out, "Profile: {path}");
-            let _ = writeln!(out, "Analyze with: al-explorer profile analyze {path}");
+            let _ = writeln!(out, "{}", text_field(result, "message", ""));
+            if profile_has_times(result) {
+                let _ = writeln!(out, "Analyze with: al-explorer profile analyze {path}");
+            }
         }
         None => {
             let _ = writeln!(
@@ -839,23 +892,13 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
                     if json {
                         print_json(&result);
                     } else {
-                        let duration = result
-                            .get("durationMs")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0);
-                        println!("Profile duration: {duration:.1}ms");
-                        println!();
-                        let hotspots = result.get("hotspots").and_then(|v| v.as_array());
-                        if let Some(spots) = hotspots {
-                            if spots.is_empty() {
-                                eprintln!("No hotspots found in profile.");
-                            } else {
-                                print!("{}", hotspots_text(spots));
-                                eprintln!("\n{} hotspot(s) shown", spots.len());
-                            }
-                        }
+                        print!("{}", profile_analysis_text(&result));
                     }
-                    ExitCode::SUCCESS
+                    if profile_has_times(&result) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
                 }
                 Err(e) => report_error(&e, json),
             }

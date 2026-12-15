@@ -252,7 +252,8 @@ fn summary_keeps_every_object_of_a_multi_object_file_and_its_effects() {
             "Fixture Shipper",
             "Fixture Truck",
             "Fixture Dispatcher",
-            "Fixture Entry"
+            "Fixture Entry",
+            "Fixture Entries"
         ]
     );
     // Each object keeps the effects of its own declaration, which is what

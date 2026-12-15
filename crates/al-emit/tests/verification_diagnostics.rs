@@ -23,6 +23,17 @@ const APP_JSON: &str = r#"{
 }
 "#;
 
+/// A manifest that asks for no package, so every object of the project is known.
+const APP_JSON_ALONE: &str = r#"{
+  "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "name": "VerifyApp",
+  "publisher": "Pub",
+  "version": "1.0.0.0",
+  "runtime": "15.0",
+  "idRanges": [ { "from": 50100, "to": 50199 } ]
+}
+"#;
+
 /// Write a one-file project and return every diagnostic code the verifier reports.
 fn codes_for(sources: &[(&str, &str)]) -> Vec<String> {
     codes_for_with_manifest(APP_JSON, sources)
@@ -124,12 +135,43 @@ fn aln2405_field_property_typo() {
 }
 
 #[test]
-fn aln2401_unknown_record_subtype() {
-    let codes = codes_for(&[(
+fn al0185_unknown_record_is_an_error_when_every_package_is_loaded() {
+    let sources = [(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    var\n        Missing: Record \"No Such Table\";\n    begin\n        Missing.Reset();\n    end;\n}\n",
-    )]);
-    assert_reports(&codes, "ALN2401");
+    )];
+    let build = |manifest: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), manifest, &sources);
+        build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z").unwrap()
+    };
+
+    let proven = build(APP_JSON_ALONE);
+    assert!(proven.app.is_none());
+    let error = proven
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "AL0185")
+        .unwrap_or_else(|| panic!("{:?}", proven.diagnostics));
+    assert_eq!(error.message, "Table 'No Such Table' is missing");
+    assert_eq!(error.line, 5);
+
+    // This manifest asks for the platform and the base application, and the
+    // project has neither package.
+    let undecided = build(APP_JSON);
+    assert!(undecided.app.is_some(), "{:?}", undecided.diagnostics);
+    let [info] = undecided.diagnostics.as_slice() else {
+        panic!("{:?}", undecided.diagnostics);
+    };
+    assert_eq!(
+        (info.code, info.severity),
+        ("ALN2005", al_emit::VerificationSeverity::Info)
+    );
+    assert!(
+        info.message.contains("Base Application"),
+        "{}",
+        info.message
+    );
 }
 
 #[test]
@@ -142,7 +184,7 @@ fn al0118_undeclared_identifier_on_the_left_of_an_assignment() {
 }
 
 #[test]
-fn aln2403_assigning_a_record_to_an_integer() {
+fn al0122_assigning_a_record_to_an_integer() {
     let codes = codes_for(&[
         CUSTOMER_TABLE,
         (
@@ -159,12 +201,33 @@ fn aln2403_assigning_a_record_to_an_integer() {
              }\n",
         ),
     ]);
-    assert_reports(&codes, "ALN2403");
+    assert_reports(&codes, "AL0122");
 }
 
 #[test]
 fn al0132_unknown_field_on_a_known_record() {
-    let codes = codes_for(&[
+    let codes = codes_for_with_manifest(
+        APP_JSON_ALONE,
+        &[
+            CUSTOMER_TABLE,
+            (
+                "C.Codeunit.al",
+                "codeunit 50101 C\n\
+             {\n\
+             \x20   procedure P()\n\
+             \x20   var\n\
+             \x20       Customer: Record \"Prop Customer\";\n\
+             \x20   begin\n\
+             \x20       Customer.\"Not A Field\" := '';\n\
+             \x20   end;\n\
+             }\n",
+            ),
+        ],
+    );
+    assert_reports(&codes, "AL0132");
+    // A package the manifest asks for and that is not loaded can extend the
+    // table, so the same field is then undecided.
+    let undecided = codes_for(&[
         CUSTOMER_TABLE,
         (
             "C.Codeunit.al",
@@ -179,7 +242,7 @@ fn al0132_unknown_field_on_a_known_record() {
              }\n",
         ),
     ]);
-    assert_reports(&codes, "AL0132");
+    assert_eq!(undecided, ["ALN2005"]);
     // The field that does exist must not be reported.
     let clean = codes_for(&[
         CUSTOMER_TABLE,
@@ -233,12 +296,14 @@ fn al0132_accepts_a_field_added_by_a_table_extension() {
 }
 
 #[test]
-fn aln2209_unknown_method_on_a_record_and_unknown_local_call() {
-    let on_record = codes_for(&[
-        CUSTOMER_TABLE,
-        (
-            "C.Codeunit.al",
-            "codeunit 50101 C\n\
+fn unknown_method_on_a_record_and_unknown_local_call() {
+    let on_record = codes_for_with_manifest(
+        APP_JSON_ALONE,
+        &[
+            CUSTOMER_TABLE,
+            (
+                "C.Codeunit.al",
+                "codeunit 50101 C\n\
              {\n\
              \x20   procedure P()\n\
              \x20   var\n\
@@ -247,22 +312,23 @@ fn aln2209_unknown_method_on_a_record_and_unknown_local_call() {
              \x20       Customer.NotARecordMethod();\n\
              \x20   end;\n\
              }\n",
-        ),
-    ]);
-    assert_reports(&on_record, "ALN2209");
+            ),
+        ],
+    );
+    assert_reports(&on_record, "AL0132");
 
     let unqualified = codes_for(&[(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    begin\n        NoSuchLocalProcedure();\n    end;\n}\n",
     )]);
-    assert_reports(&unqualified, "ALN2209");
+    assert_reports(&unqualified, "AL0118");
 }
 
 /// A table's own procedures, and those its extensions add, are methods of a
 /// Record of that table: `Cust.SelectCustomer(Cust);` was refused as
 /// unknown, so no extension calling a table procedure could be built.
 #[test]
-fn aln2209_accepts_procedures_the_table_and_its_extensions_declare() {
+fn procedures_the_table_and_its_extensions_declare_are_known() {
     let codes = codes_for(&[
         (
             "T.Table.al",
@@ -298,7 +364,7 @@ fn aln2209_accepts_procedures_the_table_and_its_extensions_declare() {
              }\n",
         ),
     ]);
-    assert_silent(&codes, "ALN2209");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 #[test]
@@ -319,11 +385,11 @@ fn commented_call_is_not_a_call_site() {
 }
 "#;
     let codes = codes_for(&[("C.Codeunit.al", source)]);
-    assert_silent(&codes, "ALN2201");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 #[test]
-fn real_arity_mismatch_still_reported() {
+fn al0126_a_call_with_too_many_arguments() {
     let source = r#"codeunit 50100 C
 {
     local procedure Init()
@@ -339,7 +405,7 @@ fn real_arity_mismatch_still_reported() {
 }
 "#;
     let codes = codes_for(&[("C.Codeunit.al", source)]);
-    assert_reports(&codes, "ALN2201");
+    assert_reports(&codes, "AL0126");
 }
 
 #[test]
@@ -358,34 +424,34 @@ fn aln2203_and_aln2204_missing_and_valueless_exit_in_a_returning_procedure() {
 }
 
 #[test]
-fn aln2206_exit_with_a_value_from_a_procedure_that_returns_nothing() {
+fn al0139_exit_with_a_value_from_a_procedure_that_returns_nothing() {
     let codes = codes_for(&[(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    begin\n        exit(1);\n    end;\n}\n",
     )]);
-    assert_reports(&codes, "ALN2206");
+    assert_reports(&codes, "AL0139");
 }
 
 #[test]
-fn aln2207_and_aln2208_break_and_continue_outside_a_loop() {
+fn break_and_continue_outside_a_loop() {
     let brk = codes_for(&[(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    begin\n        break;\n    end;\n}\n",
     )]);
-    assert_reports(&brk, "ALN2207");
+    assert_reports(&brk, "AL0137");
 
     let cont = codes_for(&[(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    begin\n        continue;\n    end;\n}\n",
     )]);
-    assert_reports(&cont, "ALN2208");
+    assert_reports(&cont, "AL0118");
 
     // Inside a loop, both are fine.
     let in_loop = codes_for(&[(
         "C.Codeunit.al",
         "codeunit 50100 C\n{\n    procedure P()\n    var\n        I: Integer;\n    begin\n        for I := 1 to 10 do begin\n            break;\n        end;\n    end;\n}\n",
     )]);
-    assert_silent(&in_loop, "ALN2207");
+    assert_silent(&in_loop, "AL0137");
 }
 
 #[test]
@@ -553,7 +619,7 @@ fn a_temporary_record_of_a_known_table_is_known() {
             "codeunit 50100 C\n{\n    procedure P()\n    var\n        TempCust: Record \"Prop Customer\" temporary;\n    begin\n        TempCust.Init();\n    end;\n}\n",
         ),
     ]);
-    assert_silent(&codes, "ALN2401");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 /// Every object of a multi-object file is bound, so an error in each object
@@ -742,9 +808,11 @@ fn a_record_parameter_named_rec_resolves_to_its_own_table() {
 
 #[test]
 fn continue_inside_a_loop_or_text_is_accepted() {
-    assert_no_errors(&[(
-        "Loop.Codeunit.al",
-        "codeunit 50109 \"Prop Loop\"\n{\n\
+    let codes = codes_for_with_manifest(
+        APP_JSON_ALONE,
+        &[(
+            "Loop.Codeunit.al",
+            "codeunit 50109 \"Prop Loop\"\n{\n\
          \x20   procedure Run(): Boolean\n\
          \x20   var\n\
          \x20       i: Integer;\n\
@@ -755,7 +823,87 @@ fn continue_inside_a_loop_or_text_is_accepted() {
          \x20       end;\n\
          \x20       exit(Confirm('Do you wish to continue?', false));\n\
          \x20   end;\n}\n",
-    )]);
+        )],
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+/// Forms that `alc` compiles without an error: a codeunit's `TableNo` fields,
+/// `is` with an interface, a loop over a field, assigning to a procedure with
+/// one parameter, an enum before `.`, and platform functions.
+const COMPILED_FORMS: &str = r#"table 50100 "Prop Level Table"
+{
+    fields
+    {
+        field(1; Level; Integer) { }
+        field(2; Name; Text[30]) { }
+    }
+}
+
+enum 50100 "Prop Level" { value(0; Low) { } }
+
+interface "Prop Shape" { procedure Size(): Integer; }
+
+codeunit 50100 "Prop On Table"
+{
+    TableNo = "Prop Level Table";
+
+    trigger OnRun()
+    begin
+        Name := 'x';
+    end;
+}
+
+codeunit 50101 "Prop Forms"
+{
+    procedure Probe(Shape: Interface "Prop Shape")
+    var
+        Levels: Record "Prop Level Table";
+        Names: List of [Text];
+        Text: SecretText;
+    begin
+        if Shape is "Prop Shape" then;
+        for Levels.Level := 1 to 3 do;
+        SetFlag := true;
+        Names := "Prop Level".Names();
+        Text := SecretStrSubstNo('%1', Text);
+        if Exists('a.txt') then;
+        if LockTimeout then;
+    end;
+
+    procedure SetFlag(Value: Boolean)
+    begin
+    end;
+}
+"#;
+
+#[test]
+fn forms_that_alc_compiles_give_no_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write_project(dir.path(), APP_JSON_ALONE, &[("Forms.al", COMPILED_FORMS)]);
+    let built = build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z")
+        .expect("verification must run");
+    assert!(built.diagnostics.is_empty(), "{:?}", built.diagnostics);
+}
+
+/// `alc` reports the name before `.` as AL0118 when no object has it.
+const UNKNOWN_RECEIVER: &str = r#"codeunit 50101 "Prop Forms"
+{
+    procedure Probe()
+    var
+        Names: List of [Text];
+    begin
+        Names := "Prop Level".Names();
+    end;
+}
+"#;
+
+#[test]
+fn an_unknown_name_before_a_member_is_undecided_while_a_package_is_missing() {
+    let alone = codes_for_with_manifest(APP_JSON_ALONE, &[("C.Codeunit.al", UNKNOWN_RECEIVER)]);
+    assert_eq!(alone, ["AL0118"]);
+    let missing = codes_for(&[("C.Codeunit.al", UNKNOWN_RECEIVER)]);
+    assert_eq!(missing, ["ALN2005"]);
 }
 
 #[test]
@@ -819,7 +967,7 @@ fn a_logo_outside_res_and_a_dot_slash_layout_path_package_like_alc() {
 }
 
 // ---------------------------------------------------------------------------
-// Heuristic checks that only warn (ALN2204 to ALN2210 are in HEURISTIC_CODES).
+// Advice on valid code, which warns and leaves the package written.
 // ---------------------------------------------------------------------------
 
 /// Build a project and return each diagnostic as (code, severity), and whether the .app was written.
@@ -867,7 +1015,7 @@ fn implicit_false_return_only_warns() {
 }
 
 #[test]
-fn variable_redeclared_with_another_type_only_warns() {
+fn a_variable_has_the_type_its_own_procedure_declares() {
     // variable_types keeps one map per object, so procedure B's Record declaration
     // of Cust reaches procedure A, where Cust is an Integer.
     let (diagnostics, written) = build_summary(&[
@@ -903,24 +1051,12 @@ fn variable_redeclared_with_another_type_only_warns() {
 "#,
         ),
     ]);
-    assert!(
-        diagnostics.contains(&(
-            "ALN2403".to_string(),
-            al_emit::VerificationSeverity::Warning
-        )),
-        "expected ALN2403 as a warning: {diagnostics:?}"
-    );
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|(_, severity)| *severity == al_emit::VerificationSeverity::Error),
-        "{diagnostics:?}"
-    );
-    assert!(written, "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(written);
 }
 
 #[test]
-fn curr_report_break_only_warns() {
+fn curr_report_break_is_not_the_break_statement() {
     let (diagnostics, written) = build_summary(&[(
         "Break.Report.al",
         r#"report 50100 "Prop Break"
@@ -943,19 +1079,8 @@ fn curr_report_break_only_warns() {
 }
 "#,
     )]);
-    assert!(
-        diagnostics.contains(&(
-            "ALN2207".to_string(),
-            al_emit::VerificationSeverity::Warning
-        )),
-        "expected ALN2207 as a warning: {diagnostics:?}"
-    );
-    assert!(
-        !diagnostics.iter().any(|(code, severity)| code == "ALN2207"
-            && *severity == al_emit::VerificationSeverity::Error),
-        "{diagnostics:?}"
-    );
-    assert!(written, "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(written);
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,7 +1392,7 @@ codeunit 50101 User
 }
 "#,
     )]);
-    assert_silent(&codes, "ALN2401");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 /// A quoted table name may hold a dot. The dot does not split the name.
@@ -1297,14 +1422,16 @@ codeunit 50103 User
 }
 "#,
     )]);
-    assert_silent(&codes, "ALN2401");
+    assert!(codes.is_empty(), "{codes:?}");
 }
 
 #[test]
 fn unknown_qualified_record_is_still_reported() {
-    let codes = codes_for(&[(
-        "Missing.al",
-        r#"namespace Sales.Tools;
+    let codes = codes_for_with_manifest(
+        APP_JSON_ALONE,
+        &[(
+            "Missing.al",
+            r#"namespace Sales.Tools;
 
 codeunit 50100 User
 {
@@ -1315,27 +1442,7 @@ codeunit 50100 User
     end;
 }
 "#,
-    )]);
-    assert_reports(&codes, "ALN2401");
-}
-
-#[test]
-fn aln2401_points_at_the_declaration() {
-    let dir = tempfile::tempdir().unwrap();
-    write_project(
-        dir.path(),
-        APP_JSON,
-        &[(
-            "Finder.al",
-            "codeunit 50100 Finder\n{\n    procedure Run()\n    var\n        c: Record Missing;\n    begin\n    end;\n}\n",
         )],
     );
-    let built = build_verified_app_from_project(dir.path(), "13.0.0.0", "2026-01-01T00:00:00Z")
-        .expect("verification runs");
-    let unknown = built
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "ALN2401")
-        .unwrap_or_else(|| panic!("{:?}", built.diagnostics));
-    assert_eq!(unknown.line, 5, "{:?}", built.diagnostics);
+    assert_reports(&codes, "AL0185");
 }

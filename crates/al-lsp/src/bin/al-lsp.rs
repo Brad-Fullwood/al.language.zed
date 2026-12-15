@@ -516,47 +516,7 @@ async fn run() {
                     al_lsp::server::dap_mode::native_dap_object_source(&fi2, object_type, object_id)
                 },
                 al_lsp::server::dap_mode::package_source::resolver(&snap_root),
-                |project_root: PathBuf| async move {
-                    // Native DAP is a separate process, so it cannot borrow the
-                    // LSP workspace lock.  Load the persisted project policy here
-                    // and still delegate artifact choice, timeout/cancellation,
-                    // diagnostics, and handoff to `al_compile::build`.
-                    let (config, project) =
-                        al_lsp::server::dap_mode::package_source::load_dap_project(&project_root)?;
-                    let found = al_lsp::toolchain::find_toolchain();
-                    let backend = al_compile::BuildBackend::from_use_official_compiler(
-                        config.use_official_compiler,
-                        found.is_ok(),
-                    );
-                    if al_compile::BuildBackend::is_auto_fallback(
-                        config.use_official_compiler,
-                        found.is_ok(),
-                    ) {
-                        tracing::info!("{}", al_compile::BuildBackend::NATIVE_FALLBACK_NOTE);
-                    }
-                    let toolchain = if backend == al_compile::BuildBackend::Alc {
-                        Some(found.map_err(|error| error.to_string())?)
-                    } else {
-                        None
-                    };
-                    let analyzers = config.effective_code_analyzers(&project_root);
-                    let result = al_compile::build(al_compile::BuildRequest {
-                        project_root: &project_root,
-                        backend,
-                        toolchain: toolchain.as_ref(),
-                        dependency_packages: Some(project.packages.as_slice()),
-                        package_cache: Some(project.packages_dir.as_path()),
-                        analyzers: Some(analyzers.as_slice()),
-                        config: al_compile::CompilationConfigOptions::from(&config),
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    if result.success {
-                        Ok(result.output)
-                    } else {
-                        Err(result.output)
-                    }
-                },
+                al_lsp::server::dap_mode::launch_build::build_for_launch,
                 |project_root: &std::path::Path| {
                     al_compile::find_app_file(project_root).map_err(|error| error.to_string())
                 },

@@ -27,6 +27,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use al_source::file_index::incomplete_index_warning;
 use al_symbols::ObjectKind;
 use al_workspace::Workspace;
 
@@ -52,14 +53,20 @@ impl IdRange {
     }
 }
 
-/// Per-range occupancy, the compact form of "what is left".
+/// One declared range. `used` and `free` count the numbers of one object kind,
+/// or of one table or enum. The summary covers several kinds, which may each
+/// use the same number, so its own ranges carry the capacity alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RangeUsage {
     pub from: i64,
     pub to: i64,
-    pub used: i64,
-    pub free: i64,
+    /// Numbers the range holds. Every object kind can use each of them once.
+    pub capacity: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<i64>,
 }
 
 /// The first `count` unused numbers inside `ranges`, in ascending order.
@@ -100,8 +107,9 @@ pub fn range_usage(ranges: &[IdRange], used: &BTreeSet<i64>) -> Vec<RangeUsage> 
             RangeUsage {
                 from: range.from,
                 to: range.to,
-                used: used_here.min(capacity),
-                free: (capacity - used_here).max(0),
+                capacity,
+                used: Some(used_here.min(capacity)),
+                free: Some((capacity - used_here).max(0)),
             }
         })
         .collect()
@@ -243,6 +251,13 @@ pub enum FreeIdsError {
     UnsupportedObjectKind { object: String, kind: ObjectKind },
     #[error("{0}")]
     Exhausted(String),
+    /// A source file of the project is missing from the index, and it may
+    /// declare any ID. Carries the warning that names the files.
+    #[error(
+        "{0} A missing file may use any ID, so no free ID is given. \
+         Fix or move the named files and ask again"
+    )]
+    IncompleteIndex(String),
 }
 
 /// Which numbering domain the answer is about.
@@ -259,15 +274,20 @@ pub enum FreeIdsMode {
     Value,
 }
 
-/// Per-kind row of the summary answer.
+/// Per-kind row of the summary answer, with the numbers a query for that kind
+/// gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KindUsage {
     pub kind: String,
+    /// Numbers this kind uses inside the declared ranges, an overlap counted once.
     pub used: i64,
+    /// Numbers inside the declared ranges this kind can still use.
     pub free: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_free: Option<i64>,
+    /// This kind's use of each declared range, in the order `app.json` gives.
+    pub ranges: Vec<RangeUsage>,
 }
 
 /// The answer. Every optional field is omitted when empty, so a typical
@@ -284,7 +304,8 @@ pub struct FreeIdsReport {
     /// Member modes on an extension: the base object whose numbering is shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_object: Option<String>,
-    /// The declared `app.json` ranges with their occupancy. Omitted in the
+    /// The declared `app.json` ranges, with their use in every mode but the
+    /// summary, where it is in `kinds`. Omitted in the
     /// modes that are not constrained by `idRanges` (a base table's own fields,
     /// a base enum's own ordinals).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -296,7 +317,12 @@ pub struct FreeIdsReport {
     pub next_free: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub free: Vec<i64>,
+    /// Object mode: numbers the kind uses inside the ranges. Member modes:
+    /// numbers the table or enum uses. Summary: the `used` counts of `kinds`
+    /// added up, so a number used by a table and by a page counts twice.
     pub used_count: i64,
+    /// Numbers inside the ranges that are still free, in the modes that
+    /// allocate from them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_count: Option<i64>,
     /// Objects whose numbers were counted as used. Names the other extensions
@@ -442,6 +468,7 @@ fn summarize(objects: &[ObjectRecord], ranges: &[IdRange], warnings: Vec<String>
             used: in_range,
             free: (capacity - in_range).max(0),
             next_free: free_in_ranges(ranges, used, 1).first().copied(),
+            ranges: range_usage(ranges, used),
         });
     }
     FreeIdsReport {
@@ -454,8 +481,9 @@ fn summarize(objects: &[ObjectRecord], ranges: &[IdRange], warnings: Vec<String>
             .map(|range| RangeUsage {
                 from: range.from,
                 to: range.to,
-                used: 0,
-                free: range.capacity(),
+                capacity: range.capacity(),
+                used: None,
+                free: None,
             })
             .collect(),
         kinds,
@@ -529,12 +557,12 @@ fn allocate_members(
     let mut contributors: Vec<&ObjectRecord> = objects
         .iter()
         .filter(|object| {
-            (object.kind == base_kind && object.name.eq_ignore_ascii_case(&base_name))
+            (object.kind == base_kind && object.name.is_identifier(&base_name))
                 || (object.kind == extension_kind
                     && object
                         .extends
                         .as_deref()
-                        .is_some_and(|target| target.eq_ignore_ascii_case(&base_name)))
+                        .is_some_and(|target| target.is_identifier(&base_name)))
         })
         .collect();
     contributors.sort_by_key(|object| object.source_label());
@@ -574,7 +602,7 @@ fn allocate_members(
         (free, Vec::new(), None)
     };
 
-    if constrained && !base_name.eq_ignore_ascii_case(&target.name) && contributors.len() == 1 {
+    if constrained && !base_name.is_identifier(&target.name) && contributors.len() == 1 {
         warnings.push(format!(
             "base {} '{base_name}' is not visible in the workspace or any loaded package, \
              so its own numbers could not be checked",
@@ -616,7 +644,7 @@ fn resolve_object<'a>(
 ) -> Result<&'a ObjectRecord, FreeIdsError> {
     let matches: Vec<&ObjectRecord> = objects
         .iter()
-        .filter(|object| object.name.eq_ignore_ascii_case(name))
+        .filter(|object| object.name.is_identifier(name))
         .filter(|object| kind.is_none_or(|kind| object.kind == kind))
         .collect();
     match matches.as_slice() {
@@ -646,7 +674,7 @@ fn resolve_object<'a>(
     }
 }
 
-/// Read `idRanges` out of `<root>/app.json`.
+/// Read `idRanges`, or the older single `idRange`, out of `<root>/app.json`.
 pub fn id_ranges(root: &Path) -> Result<Vec<IdRange>, FreeIdsError> {
     crate::queries::native_check::id_ranges_from_app_json(root)
         .map(|ranges| {
@@ -666,6 +694,9 @@ pub fn free_ids(
 ) -> Result<FreeIdsReport, FreeIdsError> {
     let root = project_root.ok_or(FreeIdsError::NoProject)?;
     let ranges = valid_ranges(&id_ranges(root)?);
+    if let Some(warning) = incomplete_index_warning(&workspace.file_index.gaps()) {
+        return Err(FreeIdsError::IncompleteIndex(warning));
+    }
     let objects = collect_objects(workspace, &ranges);
     allocate(&objects, &ranges, query)
 }
@@ -1009,8 +1040,9 @@ mod tests {
             vec![RangeUsage {
                 from: 50100,
                 to: 50109,
-                used: 0,
-                free: 10
+                capacity: 10,
+                used: Some(0),
+                free: Some(10)
             }]
         );
     }
@@ -1027,14 +1059,16 @@ mod tests {
                 RangeUsage {
                     from: 50000,
                     to: 50009,
-                    used: 2,
-                    free: 8
+                    capacity: 10,
+                    used: Some(2),
+                    free: Some(8)
                 },
                 RangeUsage {
                     from: 60000,
                     to: 60004,
-                    used: 1,
-                    free: 4
+                    capacity: 5,
+                    used: Some(1),
+                    free: Some(4)
                 },
             ]
         );
@@ -1158,6 +1192,57 @@ mod tests {
         assert_eq!(table.used, 2);
         assert_eq!(table.next_free, Some(50002));
         assert_eq!(report.used_count, 3);
+    }
+
+    /// The summary carries per kind what a query for that kind answers, and no
+    /// used count for a range as a whole: table 50000 and page 50000 are two
+    /// objects on one number.
+    #[test]
+    fn the_summary_agrees_with_the_query_for_each_kind() {
+        let mut objects = vec![
+            object(ObjectKind::Table, 50000, "Shared Table"),
+            object(ObjectKind::Page, 50000, "Shared Page"),
+            object(ObjectKind::Page, 50002, "Page After A Hole"),
+            object(ObjectKind::Page, 60001, "Page In The Second Range"),
+            object(ObjectKind::Page, 70000, "Page Outside"),
+        ];
+        for id in (50000..=50003).chain(60000..=60001) {
+            objects.push(object(ObjectKind::Codeunit, id, &format!("C{id}")));
+        }
+        let ranges = ranges(&[(60000, 60001), (50000, 50003)]);
+        let summary = allocate(&objects, &ranges, &query(None, 1)).unwrap();
+
+        let declared: Vec<_> = summary
+            .ranges
+            .iter()
+            .map(|range| (range.from, range.to, range.capacity, range.used, range.free))
+            .collect();
+        assert_eq!(
+            declared,
+            vec![(60000, 60001, 2, None, None), (50000, 50003, 4, None, None)]
+        );
+        assert_eq!(summary.used_count, 1 + 3 + 6);
+
+        for kind in [ObjectKind::Table, ObjectKind::Page] {
+            let row = summary
+                .kinds
+                .iter()
+                .find(|row| row.kind == kind.al_keyword())
+                .unwrap();
+            let own = allocate(&objects, &ranges, &query(Some(kind), 1)).unwrap();
+            assert_eq!(row.ranges, own.ranges, "{kind}");
+            assert_eq!(row.used, own.used_count, "{kind}");
+            assert_eq!(Some(row.free), own.free_count, "{kind}");
+            assert_eq!(row.next_free, own.next_free, "{kind}");
+        }
+        let full = summary
+            .kinds
+            .iter()
+            .find(|row| row.kind == "codeunit")
+            .unwrap();
+        assert_eq!((full.used, full.free, full.next_free), (6, 0, None));
+        assert!(full.ranges.iter().all(|range| range.free == Some(0)));
+        assert!(allocate(&objects, &ranges, &query(Some(ObjectKind::Codeunit), 1)).is_err());
     }
 
     #[test]
@@ -1533,6 +1618,47 @@ codeunit 50102 "Third Object"
         )
         .unwrap();
         assert_eq!(fields.next_free, Some(3));
+    }
+
+    /// A file the index could not read may hold the ID, the field number or
+    /// the object the caller asks about.
+    #[test]
+    fn no_id_is_named_while_a_source_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+                "version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("One.al"), "table 50100 One { }").unwrap();
+        let bad = dir.path().join("Two.al");
+        std::fs::write(&bad, b"table 50101 Two { } // \xff").unwrap();
+        let workspace = Workspace::new();
+        workspace.file_index.scan(dir.path()).unwrap();
+
+        let member = FreeIdsQuery {
+            object: Some("One".to_string()),
+            count: 1,
+            ..Default::default()
+        };
+        let queries = [
+            query(Some(ObjectKind::Table), 1),
+            member,
+            FreeIdsQuery::default(),
+        ];
+        for query in &queries {
+            let error = free_ids(&workspace, Some(dir.path()), query).expect_err("must refuse");
+            assert!(
+                matches!(&error, FreeIdsError::IncompleteIndex(text) if text.contains("Two.al")),
+                "{query:?}: {error}"
+            );
+        }
+
+        std::fs::write(&bad, "table 50101 Two { }").unwrap();
+        workspace.file_index.scan(dir.path()).unwrap();
+        let report = free_ids(&workspace, Some(dir.path()), &queries[0]).unwrap();
+        assert_eq!(report.next_free, Some(50102));
     }
 
     /// Field numbers and the `extends` target must survive the trip through the

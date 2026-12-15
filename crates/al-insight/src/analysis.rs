@@ -107,7 +107,7 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
 
         if entry.kind == ObjectKind::TableExtension {
             if let Some(ref ext_target) = entry.extends {
-                if ext_target.eq_ignore_ascii_case(table_name) {
+                if ext_target.is_identifier(table_name) {
                     impacts.push(TableImpact {
                         operation: TableOperationKind::Extends,
                         location_hint: Some(format!("extends {}", ext_target)),
@@ -130,10 +130,7 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
         ) {
             for prop in &entry.properties {
                 if prop.name.eq_ignore_ascii_case("SourceTable")
-                    && prop
-                        .value
-                        .unquote_identifier()
-                        .eq_ignore_ascii_case(table_name)
+                    && prop.value.unquote_identifier().is_identifier(table_name)
                 {
                     impacts.push(TableImpact {
                         operation: TableOperationKind::SourceTable,
@@ -148,7 +145,7 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
                 for prop in &field.properties {
                     if prop.name.eq_ignore_ascii_case("CalcFormula") {
                         if let Some(formula) = parse_calc_formula(&prop.value) {
-                            if formula.table.eq_ignore_ascii_case(table_name) {
+                            if formula.table.is_identifier(table_name) {
                                 impacts.push(TableImpact {
                                     operation: TableOperationKind::CalcFormula,
                                     location_hint: Some(formula.hint(&field.name)),
@@ -161,7 +158,7 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
                         // every branch is a relation to that table.
                         if extract_table_relation_tables(&prop.value)
                             .iter()
-                            .any(|table_part| table_part.eq_ignore_ascii_case(table_name))
+                            .any(|table_part| table_part.is_identifier(table_name))
                         {
                             impacts.push(TableImpact {
                                 operation: TableOperationKind::Relation,
@@ -301,8 +298,7 @@ pub fn add_workspace_local_record_variables(
                 .map(|kind| kind.to_string())
                 .unwrap_or_else(|_| object.kind.clone());
             let index = match result.objects.iter().position(|existing| {
-                existing.object_kind == kind
-                    && existing.object_name.eq_ignore_ascii_case(&object.name)
+                existing.object_kind == kind && existing.object_name.is_identifier(&object.name)
             }) {
                 Some(index) => index,
                 None => {
@@ -497,7 +493,7 @@ pub fn extract_table_relation_tables(value: &str) -> Vec<&str> {
     // primary relation and callers taking the first element rely on it. Sorting
     // here used to make that the alphabetically first branch instead.
     let mut seen = std::collections::HashSet::new();
-    tables.retain(|table| seen.insert(table.to_ascii_lowercase()));
+    tables.retain(|table| seen.insert(table.identifier_key()));
     tables
 }
 
@@ -662,16 +658,19 @@ fn take_table_name(text: &str) -> (Option<&str>, &str) {
     )
 }
 
-/// Returns true if `type_name` is a Record reference to `table_lower`.
+/// Returns true if `type_name` is a Record reference to `table_name`.
+pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
+    record_table(type_name).is_some_and(|name| name.is_identifier(table_name))
+}
+
+/// The table a Record type names, for the type itself, a temporary record and
+/// an array of records.
 ///
 /// AL type strings from SymbolReference.json look like:
 /// - `Record "Customer"`
 /// - `Record Customer`
 /// - `Record "Sales Header"`
-pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
-    if table_name.is_empty() {
-        return false;
-    }
+pub fn record_table(type_name: &str) -> Option<&str> {
     let mut t = type_name.trim();
     // `array[5] of Record Customer` holds Customer records too.
     if t.len() > 5 && t[..5].eq_ignore_ascii_case("array") {
@@ -692,13 +691,10 @@ pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
     }
     let rest = match t.split_once(|c: char| c.is_whitespace()) {
         Some((prefix, rest)) if prefix.eq_ignore_ascii_case("Record") => rest.trim(),
-        _ => return false,
+        _ => return None,
     };
     let name = rest.trim_matches('"').trim_matches('\'');
-    if name.is_empty() {
-        return false;
-    }
-    name.eq_ignore_ascii_case(table_name)
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]

@@ -92,7 +92,7 @@ pub fn resolve_lint_targets(file: &[String]) -> Vec<String> {
         1 => vec![file[0].clone()],
         _ => {
             let joined = file.join(" ");
-            if std::path::Path::new(&joined).is_file() {
+            if std::path::Path::new(&joined).exists() {
                 vec![joined]
             } else {
                 file.to_vec()
@@ -195,10 +195,25 @@ pub fn command_timeout(default: std::time::Duration) -> std::time::Duration {
     effective_timeout(REQUEST_TIMEOUT_OVERRIDE.get().copied(), default)
 }
 
+/// Write a daemon warning to stderr the first time this process sees it. A
+/// command that sends many requests gets the same one with each answer.
+fn print_warning_once(warning: &str) {
+    static PRINTED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = PRINTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(warning.to_string());
+    if first {
+        eprintln!("warning: {}", terminal_text(warning));
+    }
+}
+
 pub fn connect(project_dir: Option<&str>) -> Result<DaemonClient, String> {
     let root = project_root(project_dir)?;
     DaemonClient::connect(&root)
         .map(|mut client| {
+            client.set_warning_handler(print_warning_once);
             if let Some(timeout) = REQUEST_TIMEOUT_OVERRIDE.get() {
                 client.set_request_timeout(*timeout);
             }

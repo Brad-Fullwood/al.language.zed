@@ -6,6 +6,7 @@
 //! semicolons and the type is everything after the second one.
 
 use crate::queries::{Position, Range};
+use al_syntax::IdentifierText;
 
 use super::type_text::parse_type_expr;
 use super::ResolvedType;
@@ -127,7 +128,7 @@ pub(crate) fn find_field_under(
         let Some((name_part, ty, start, end)) = parse_field_node(node, content) else {
             continue;
         };
-        if !al_syntax::clean_identifier(name_part).eq_ignore_ascii_case(field_name) {
+        if !al_syntax::clean_identifier(name_part).is_identifier(field_name) {
             continue;
         }
         let range = Range {

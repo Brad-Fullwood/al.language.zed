@@ -264,3 +264,65 @@ fn describe_publish(diagnostics: &[serde_json::Value]) -> String {
         .collect();
     format!("[{}]", described.join("; "))
 }
+
+/// Making a procedure local is offered only while no other object calls it,
+/// counting the text of open documents that are not saved.
+///
+/// The requests are at the start of the `begin` lines, which the procedure spans.
+#[tokio::test]
+async fn make_procedure_local_follows_unsaved_callers() {
+    async fn offered(client: &mut LspClient, line: u32) -> bool {
+        client
+            .code_actions("src/make_local_target.al", line, line)
+            .await
+            .iter()
+            .any(|action| action["title"] == "Make procedure local")
+    }
+    let target = r#"codeunit 50100 "Make Local Target"
+{
+    procedure UniquelyNamedActNow()
+    begin
+    end;
+
+    [MessageHandler]
+    procedure UniquelyNamedMessageHandler(Msg: Text[1024])
+    begin
+    end;
+}
+"#;
+    let caller = |body: &str, name: &str| {
+        format!(
+            "codeunit 50101 \"{name}\"\n{{\n    trigger OnRun()\n    var\n        \
+             Target: Codeunit \"Make Local Target\";\n    begin\n{body}    end;\n}}\n"
+        )
+    };
+    let call = "        Target.UniquelyNamedActNow();\n";
+
+    let mut client = LspClient::spawn(test_project_dir()).await.unwrap();
+    client.open_file("src/make_local_target.al", target).await;
+    assert!(offered(&mut client, 3).await, "no caller");
+    assert!(!offered(&mut client, 8).await, "handler method");
+
+    client
+        .open_file("src/make_local_caller.al", &caller("", "Caller"))
+        .await;
+    assert!(offered(&mut client, 3).await, "another file without a call");
+    client
+        .change_file("src/make_local_caller.al", &caller(call, "Caller"))
+        .await;
+    assert!(!offered(&mut client, 3).await, "unsaved call added");
+    client
+        .change_file("src/make_local_caller.al", &caller("", "Caller"))
+        .await;
+    assert!(offered(&mut client, 3).await, "unsaved call removed");
+
+    client
+        .change_file(
+            "src/make_local_target.al",
+            &format!("{target}{}", caller(call, "Same File Caller")),
+        )
+        .await;
+    assert!(!offered(&mut client, 3).await, "caller in the same file");
+
+    client.shutdown().await;
+}

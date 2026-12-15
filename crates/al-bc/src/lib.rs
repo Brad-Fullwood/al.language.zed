@@ -16,6 +16,7 @@ pub mod bc_client;
 pub mod http_auth;
 pub mod launch;
 pub mod output_file;
+pub mod output_set;
 pub mod profiling;
 pub mod regular_file;
 pub mod snapshot;

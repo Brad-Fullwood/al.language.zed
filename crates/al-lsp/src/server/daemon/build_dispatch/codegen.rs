@@ -1,8 +1,10 @@
 //! Code-generation dispatchers — permissions, new-project, generate, error-codes, types.
 
-use super::super::{extract_i32, invalid_params, rpc_error};
+use super::super::{extract_i32, invalid_params, optional_non_empty_string, rpc_error};
 use super::serialized_response;
+use al_analysis::queries::free_ids::{free_ids, FreeIdsError, FreeIdsQuery};
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
 pub(in crate::server::daemon) fn dispatch_permissions(
@@ -257,13 +259,21 @@ pub(in crate::server::daemon) async fn dispatch_error_codes(
 ) -> Response {
     // Load the semantic catalog before reading the shared error-code index.
     crate::semantic::ensure_error_codes_loaded(workspace).await;
-    let value: Vec<serde_json::Value> = workspace
+    // Sorted by code, so a page of `limit` and `offset` is the same in every
+    // process.
+    let mut codes: Vec<al_semantic::ErrorCodeInfo> = workspace
         .error_codes
         .iter()
-        .map(|entry| {
+        .map(|entry| entry.value().clone())
+        .collect();
+    codes.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    let value: Vec<serde_json::Value> = codes
+        .into_iter()
+        .map(|code| {
             serde_json::json!({
-                "code": entry.key().clone(),
-                "description": entry.value().clone(),
+                "code": code.code,
+                "description": code.message,
+                "severity": code.severity,
             })
         })
         .collect();
@@ -333,23 +343,24 @@ const MICROSOFT_ID_RANGE_END: i32 = 49_999;
 
 /// The ID to generate with when the caller gave none: the first one free in
 /// the project's `idRanges` for this kind. 50100 when the project has no
-/// ranges or the kind has no object ID space, with a warning saying why.
+/// ranges or the kind has no object ID space, with a warning saying why. An
+/// error while the source index is incomplete, as any ID could be in use.
 fn default_object_id(
     workspace: &Workspace,
     project_root: Option<&std::path::Path>,
     kind: Option<al_symbols::ObjectKind>,
     warnings: &mut Vec<String>,
-) -> i32 {
+) -> Result<i32, FreeIdsError> {
     const FALLBACK: i32 = 50100;
     let (Some(root), Some(kind)) = (project_root, kind) else {
-        return FALLBACK;
+        return Ok(FALLBACK);
     };
-    let query = al_analysis::queries::free_ids::FreeIdsQuery {
+    let query = FreeIdsQuery {
         kind: Some(kind),
         count: 1,
         ..Default::default()
     };
-    match al_analysis::queries::free_ids::free_ids(workspace, Some(root), &query) {
+    Ok(match free_ids(workspace, Some(root), &query) {
         Ok(report) => match report.next_free.or_else(|| report.free.first().copied()) {
             Some(free) => i32::try_from(free).unwrap_or(FALLBACK),
             None => {
@@ -357,11 +368,12 @@ fn default_object_id(
                 FALLBACK
             }
         },
+        Err(error @ FreeIdsError::IncompleteIndex(_)) => return Err(error),
         Err(error) => {
             warnings.push(format!("used ID {FALLBACK}: {error}"));
             FALLBACK
         }
-    }
+    })
 }
 
 /// A warning when `object_id` lies outside the `idRanges` app.json declares:
@@ -390,15 +402,54 @@ fn with_warnings(mut result: serde_json::Value, warnings: &[String]) -> serde_js
     result
 }
 
+/// The text parameters of `generate`. A key that is present has to hold a
+/// value that the generators can use. Only an absent key gets the default.
+struct GenerateParams<'a> {
+    kind: &'a str,
+    name: Option<&'a str>,
+    table: &'a str,
+    page_type: al_analysis::generators::PageType,
+    subject: Option<&'a str>,
+}
+
+impl<'a> GenerateParams<'a> {
+    fn read(params: &'a serde_json::Value) -> Result<Self, String> {
+        let text = |key| optional_non_empty_string(params, key);
+        let kind = text("kind")?.unwrap_or("page");
+        if !matches!(kind, "page" | "report" | "test") {
+            return Err(format!(
+                "Unknown generate kind: {kind}. Use page, report, or test"
+            ));
+        }
+        let name = text("name")?;
+        if name.is_some_and(|name| name.contains(char::is_control)) {
+            return Err("'name' must not contain a line break or control character".to_string());
+        }
+        Ok(Self {
+            kind,
+            name,
+            table: text("table")?.unwrap_or(""),
+            page_type: text("pageType")?.unwrap_or("List").parse()?,
+            subject: text("subject")?,
+        })
+    }
+}
+
 pub(in crate::server::daemon) fn dispatch_generate(
     workspace: &Workspace,
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
-    let kind = params
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("page");
+    let GenerateParams {
+        kind,
+        name,
+        table: table_name,
+        page_type,
+        subject,
+    } = match GenerateParams::read(params) {
+        Ok(read) => read,
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
     // Validate the object ID without silent truncation. `as i32` would wrap an
     // out-of-range wire value (e.g. i32::MAX + 1 → i32::MIN), which would then
     // bypass the object-ID conflict check below against a different ID than the
@@ -414,12 +465,21 @@ pub(in crate::server::daemon) fn dispatch_generate(
         .flatten();
     let mut warnings = Vec::new();
     let object_id = match params.get("id") {
-        None => default_object_id(
+        None => match default_object_id(
             workspace,
             project_root.as_deref(),
             target_kind,
             &mut warnings,
-        ),
+        ) {
+            Ok(free) => free,
+            Err(error) => {
+                return rpc_error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    &format!("{error}, or pass an `id`"),
+                )
+            }
+        },
         Some(_) => match extract_i32(params, "id") {
             Some(n) => n,
             None => return invalid_params(id),
@@ -450,8 +510,6 @@ pub(in crate::server::daemon) fn dispatch_generate(
     {
         warnings.push(warning);
     }
-    let table_name = params.get("table").and_then(|v| v.as_str()).unwrap_or("");
-
     // Object-ID conflict check. The default of 50100 makes it
     // very easy for users to generate code that collides with an existing
     // object in the workspace. Refuse with a clear error so the offending
@@ -487,30 +545,14 @@ pub(in crate::server::daemon) fn dispatch_generate(
             .symbols
             .search(table_name, 10)
             .into_iter()
-            .find(|e| {
-                e.kind == al_symbols::ObjectKind::Table && e.name.eq_ignore_ascii_case(table_name)
-            })
+            .find(|e| e.kind == al_symbols::ObjectKind::Table && e.name.is_identifier(table_name))
     } else {
         None
     };
 
     match kind {
         "page" => {
-            let page_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("NewPage")
-                .to_string();
-            let page_type_str = params
-                .get("pageType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("List");
-            // `--page-type Bogus` used to give a List without a word.
-            let page_type = match page_type_str.parse::<al_analysis::generators::PageType>() {
-                Ok(page_type) => page_type,
-                Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error),
-            };
-
+            let page_name = name.unwrap_or("NewPage").to_string();
             let Some(source) = table_entry else {
                 return rpc_error(
                     id,
@@ -536,11 +578,7 @@ pub(in crate::server::daemon) fn dispatch_generate(
             }
         }
         "report" => {
-            let report_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("NewReport")
-                .to_string();
+            let report_name = name.unwrap_or("NewReport").to_string();
             let Some(source) = table_entry else {
                 return rpc_error(
                     id,
@@ -565,16 +603,8 @@ pub(in crate::server::daemon) fn dispatch_generate(
             }
         }
         "test" => {
-            let test_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("NewTests")
-                .to_string();
-            let Some(subject_name) = params
-                .get("subject")
-                .and_then(|v| v.as_str())
-                .filter(|name| !name.is_empty())
-            else {
+            let test_name = name.unwrap_or("NewTests").to_string();
+            let Some(subject_name) = subject else {
                 return rpc_error(
                     id,
                     error_codes::INVALID_PARAMS,
@@ -595,7 +625,7 @@ pub(in crate::server::daemon) fn dispatch_generate(
                     .into_iter()
                     .find(|entry| {
                         entry.kind == al_symbols::ObjectKind::Codeunit
-                            && entry.name.eq_ignore_ascii_case(subject_name)
+                            && entry.name.is_identifier(subject_name)
                     })
             else {
                 return rpc_error(
@@ -1163,6 +1193,93 @@ mod tests {
         let err = resp.error.expect("err");
         assert_eq!(err.code, error_codes::INVALID_PARAMS);
         assert!(err.message.contains("Unknown generate kind"));
+    }
+
+    /// A setting that is present and cannot be used is an error, so a client
+    /// does not get another object than it asked for.
+    #[test]
+    fn generate_rejects_unusable_settings() {
+        let ws = workspace_with_thing();
+        let request = |key: &str, value: serde_json::Value| {
+            let mut params = serde_json::json!({ "id": 50109, "table": "Thing" });
+            params[key] = value;
+            dispatch_generate(&ws, 1, &params)
+        };
+        for key in ["kind", "name", "table", "pageType", "subject"] {
+            for (value, problem) in [
+                (serde_json::json!(null), "must be a string"),
+                (serde_json::json!(3), "must be a string"),
+                (serde_json::json!(false), "must be a string"),
+                (serde_json::json!([]), "must be a string"),
+                (serde_json::json!({}), "must be a string"),
+                (serde_json::json!(""), "must not be empty"),
+                (serde_json::json!("  "), "must not be empty"),
+            ] {
+                let response = request(key, value.clone());
+                let error = response
+                    .error
+                    .unwrap_or_else(|| panic!("{key} = {value}: {:?}", response.result));
+                assert_eq!(error.code, error_codes::INVALID_PARAMS, "{key} = {value}");
+                assert!(
+                    error.message.contains(&format!("'{key}' {problem}")),
+                    "{key} = {value}: {}",
+                    error.message
+                );
+            }
+        }
+        for (key, value, message) in [
+            ("kind", "pages", "Unknown generate kind: pages"),
+            ("pageType", "Bogus", "Unknown page type"),
+            ("table", "Nothing", "'Nothing' not found"),
+            ("name", "A\nB", "line break"),
+        ] {
+            let error = request(key, serde_json::json!(value)).error.expect(key);
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{key}");
+            assert!(error.message.contains(message), "{key}: {}", error.message);
+        }
+        // The page type of a report has no effect, and a wrong one still shows.
+        let error = dispatch_generate(
+            &ws,
+            1,
+            &serde_json::json!({ "kind": "report", "table": "Thing", "pageType": 7 }),
+        )
+        .error
+        .expect("wrong type");
+        assert!(error.message.contains("'pageType'"), "{}", error.message);
+    }
+
+    #[test]
+    fn generate_defaults_apply_to_absent_settings() {
+        let ws = workspace_with_thing();
+        for (params, expected) in [
+            (
+                serde_json::json!({ "id": 50109, "table": "Thing" }),
+                ["page 50109 \"NewPage\"", "PageType = List;"],
+            ),
+            (
+                serde_json::json!({ "id": 50109, "table": "Thing", "kind": "page", "name": "My Card", "pageType": "Card" }),
+                ["page 50109 \"My Card\"", "PageType = Card;"],
+            ),
+            (
+                serde_json::json!({ "id": 50109, "table": "Thing", "kind": "report" }),
+                ["report 50109 \"NewReport\"", "\"Thing\")"],
+            ),
+        ] {
+            let result = dispatch_generate(&ws, 1, &params).result.expect("code");
+            let code = result["code"].as_str().unwrap();
+            for text in expected {
+                assert!(code.contains(text), "{params}: {code}");
+            }
+        }
+    }
+
+    fn workspace_with_thing() -> Workspace {
+        let ws = empty_ws();
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/proj/src/Thing.Table.al"),
+            "table 50100 Thing\n{\n    fields { field(1; ID; Integer) { } }\n}\n".to_string(),
+        );
+        ws
     }
 
     #[test]

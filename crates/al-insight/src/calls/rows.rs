@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::index::CallEdge;
+use al_syntax::IdentifierText;
 
 /// One callable member of an object, as its object's walk meets it.
 #[derive(Debug)]
@@ -126,6 +127,7 @@ pub fn object_call_rows(
         Err(_) => ObjectBody::UnknownKind(info.kind.clone()),
         Ok(kind) => {
             let declarations = procedures_by_name(node, source.as_bytes());
+            let scope = ObjectScope::new(node, source);
             let mut resolved = std::collections::HashSet::new();
             let procedures = collect_procedure_names_from_tree(node, source.as_bytes())
                 .into_iter()
@@ -144,9 +146,9 @@ pub fn object_call_rows(
                             edges: sink.0.capture_edges(|graph| {
                                 populate_call_edges_from_nodes(
                                     declarations
-                                        .get(&name.to_lowercase())
+                                        .get(&name.identifier_key())
                                         .map_or(&[], Vec::as_slice),
-                                    source,
+                                    &scope,
                                     kind,
                                     &info.name,
                                     &name,
@@ -161,7 +163,7 @@ pub fn object_call_rows(
                 .collect();
             let heads = sink.0.capture_edges(|graph| {
                 resolve_object_head_calls(
-                    &ProcedureCalls::from_object_heads(node, source),
+                    &ProcedureCalls::from_object_heads(&scope),
                     kind,
                     &info.name,
                     symbols,

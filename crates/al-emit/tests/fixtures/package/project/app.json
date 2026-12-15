@@ -1,0 +1,18 @@
+{
+  "id": "10000000-aaaa-2222-3333-123456789abc",
+  "name": "Test App",
+  "publisher": "Test & Co",
+  "version": "1.0.0.0",
+  "runtime": "15.0",
+  "target": "Cloud",
+  "idRanges": [
+    {
+      "from": 50100,
+      "to": 50199
+    }
+  ],
+  "dependencies": [],
+  "features": [
+    "TranslationFile"
+  ]
+}

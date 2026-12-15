@@ -268,6 +268,77 @@ async fn tools_call_freeids_returns_the_next_free_id_for_a_kind() {
     );
 }
 
+/// A result computed while a source file is missing says so in a diagnostic
+/// and in a second text block. The first block stays the JSON of the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_call_names_the_files_missing_from_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Good.al"), "codeunit 50100 Good { }").unwrap();
+    std::fs::write(dir.path().join("Bad.al"), b"codeunit 50101 Bad { } // \xff").unwrap();
+    let workspace = ws();
+    al_workspace::initialize_core_workspace(&workspace, dir.path())
+        .await
+        .unwrap();
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let workspace = Arc::clone(&workspace);
+        async move {
+            handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }),
+            )
+            .await
+            .expect("response")["result"]
+                .clone()
+        }
+    };
+
+    for (name, arguments) in [
+        ("al_symbolsearch", serde_json::json!({"query": "Good"})),
+        (
+            "al_call",
+            serde_json::json!({"method": "search", "params": {"query": "Good"}}),
+        ),
+    ] {
+        let result = call(name, arguments.clone()).await;
+        let structured = &result["structuredContent"];
+        validate_schema_value(structured, &output_schema(name), "output").unwrap();
+        let diagnostic = &structured["diagnostics"][0];
+        assert_eq!(diagnostic["code"], INCOMPLETE_INDEX_CODE, "{result}");
+        assert!(
+            diagnostic["reason"].as_str().unwrap().contains("Bad.al"),
+            "{result}"
+        );
+        let json = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(json).unwrap(),
+            structured["result"]
+        );
+        let warning = result["content"][1]["text"].as_str().unwrap();
+        assert!(
+            warning.starts_with("Warning: ") && warning.contains("Bad.al"),
+            "{warning}"
+        );
+
+        std::fs::write(dir.path().join("Bad.al"), "codeunit 50101 Bad { }").unwrap();
+        let repaired = call(name, arguments).await;
+        assert_eq!(repaired["content"].as_array().unwrap().len(), 1);
+        assert!(
+            repaired["structuredContent"].get("diagnostics").is_none(),
+            "{repaired}"
+        );
+        std::fs::write(dir.path().join("Bad.al"), b"codeunit 50101 Bad { } // \xff").unwrap();
+    }
+}
+
 /// `structured_content_matches_output_schema` checks hand-written payloads. This
 /// checks what the dispatcher returns for a real call.
 #[tokio::test(flavor = "multi_thread")]
@@ -442,6 +513,121 @@ end;
     assert!(routing[0]["reasons"]
         .as_array()
         .is_some_and(|reasons| !reasons.is_empty()));
+}
+
+/// A build with errors and a red test run answer with a result, and the call
+/// is marked as an error. The named tool and `al_call` answer alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_operation_is_an_error_for_the_named_tool_and_al_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+        "version":"1.0.0.0","platform":"26.0.0.0","application":"26.0.0.0","runtime":"15.0",
+        "idRanges":[{"from":50100,"to":50199}]}"#;
+    std::fs::write(dir.path().join("app.json"), manifest).unwrap();
+    let tests = dir.path().join("Tests.Codeunit.al");
+    let codeunit = |body: &str| format!("codeunit 50100 Tests {{ {body} }}");
+    let passing = "Subtype = Test; [Test] procedure Good() begin end;";
+    let failing = "[Test] procedure Bad() begin Error('expected one'); end;";
+
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let root = dir.path().to_path_buf();
+        async move {
+            let workspace = ws();
+            al_workspace::initialize_core_workspace(&workspace, &root)
+                .await
+                .unwrap();
+            let result = handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }),
+            )
+            .await
+            .expect("response")["result"]
+                .clone();
+            validate_schema_value(&result["structuredContent"], &output_schema(name), "output")
+                .unwrap_or_else(|error| panic!("{error}: {result}"));
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                result["structuredContent"]["result"],
+                "the first block is the result"
+            );
+            result
+        }
+    };
+    let check = |result: &serde_json::Value, error: bool, success: bool, outcome: &str| {
+        let structured = &result["structuredContent"];
+        assert_eq!(result["isError"], error, "{result}");
+        assert_eq!(structured["success"], success, "{result}");
+        assert_eq!(structured["outcome"], outcome, "{result}");
+        match structured["outcomeDetail"].as_str() {
+            Some(detail) => assert_eq!(
+                result["content"][1]["text"],
+                format!("Outcome: {outcome}. {detail}")
+            ),
+            None => assert_eq!(outcome, "succeeded", "{result}"),
+        }
+    };
+
+    for (name, arguments) in [
+        ("al_runtests", serde_json::json!({})),
+        ("al_call", serde_json::json!({"method": "tests.run_auto"})),
+    ] {
+        for (body, error, success, outcome) in [
+            (format!("{passing} {failing}"), true, true, "failed"),
+            (passing.to_string(), false, true, "succeeded"),
+            (String::new(), false, false, "empty"),
+        ] {
+            std::fs::write(&tests, codeunit(&body)).unwrap();
+            let result = call(name, arguments.clone()).await;
+            check(&result, error, success, outcome);
+            let no_test_ran = &result["structuredContent"]["noTestRan"];
+            assert_eq!(no_test_ran.as_bool(), (!success).then_some(true));
+        }
+    }
+    // Neither `alc` nor the native compiler builds an undeclared name.
+    std::fs::write(
+        &tests,
+        codeunit("procedure Broken() begin Undeclared := 1; end;"),
+    )
+    .unwrap();
+    for (name, arguments) in [
+        ("al_build", serde_json::json!({})),
+        ("al_call", serde_json::json!({"method": "compile"})),
+    ] {
+        let result = call(name, arguments).await;
+        check(&result, true, true, "failed");
+        let detail = result["structuredContent"]["outcomeDetail"].as_str();
+        assert!(
+            ["AL0118", "AL1022"]
+                .iter()
+                .any(|code| detail.unwrap().contains(code)),
+            "{result}"
+        );
+    }
+}
+
+/// A call that could not index the project answers in the advertised shape.
+#[test]
+fn an_index_error_matches_the_output_schema() {
+    for (params, method) in [
+        (serde_json::json!({"name": "al_build"}), "compile"),
+        (
+            serde_json::json!({"name": "al_call", "arguments": {"method": "deps"}}),
+            "deps",
+        ),
+    ] {
+        let call = serde_json::json!({"id": 4, "method": "tools/call", "params": params});
+        let response = call_not_run_result(&call, "no app.json");
+        let structured = &response["result"]["structuredContent"];
+        validate_schema_value(structured, &output_schema("al_build"), "output").unwrap();
+        assert_eq!(response["id"], 4);
+        assert_eq!(structured["method"], method);
+        assert_eq!(structured["outcome"], "failed");
+    }
 }
 
 #[tokio::test]
@@ -695,6 +881,16 @@ async fn al_snapshot_routes_to_the_daemon_method() {
     let text = status["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("snapshot start"), "{text}");
 
+    // The daemon checks the two wait parameters, so its answer shows that
+    // they arrive.
+    let alone = call(serde_json::json!({"action": "finish", "finishAfterSeconds": 5})).await;
+    let text = alone["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("waitStartedSeconds"), "{text}");
+    let waiting =
+        serde_json::json!({"action": "finish", "waitStartedSeconds": 60, "finishAfterSeconds": 5});
+    let text = call(waiting).await["result"]["content"][0]["text"].to_string();
+    assert!(text.contains("no remembered snapshot session"), "{text}");
+
     let bad = call(serde_json::json!({"action": "download"})).await;
     assert_eq!(bad["error"]["code"], -32602, "resp: {bad}");
 }
@@ -825,6 +1021,178 @@ fn every_document_tool_accepts_the_document_arguments_its_method_takes() {
         validate_tool_arguments(tool, &serde_json::json!({"uri": "file:///tmp/X.al"}))
             .unwrap_or_else(|error| panic!("{}: `uri` was rejected: {error}", tool.name));
     }
+}
+
+fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+}
+
+/// The call every document method gets through `al_call`, and the error text it
+/// answers with.
+async fn document_call_error(
+    workspace: &Arc<Workspace>,
+    method: &str,
+    params: serde_json::Value,
+) -> String {
+    let response = handle_mcp_message(
+        workspace,
+        &Notify::new(),
+        tool_call(
+            "al_call",
+            serde_json::json!({"method": method, "params": params}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["result"]["isError"], true, "{method}: {response}");
+    response["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{method}: no error text in {response}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn every_document_method_names_the_locator_a_call_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = ws();
+    install_project(&workspace, dir.path(), None).await;
+    let (open, other) = (dir.path().join("Open.al"), dir.path().join("Other.al"));
+    for path in [&open, &other] {
+        std::fs::write(path, "codeunit 50100 X\n{\n}\n").unwrap();
+    }
+    let open_uri = url::Url::from_file_path(&open).unwrap();
+    workspace
+        .documents
+        .open(open_uri.clone(), "codeunit 50100 X\n{\n}\n".to_string())
+        .unwrap();
+
+    for method in al_protocol::methods::TEXT_CAPABLE_METHODS {
+        let error = document_call_error(&workspace, method, serde_json::json!({})).await;
+        assert!(
+            error.contains(method) && error.contains("'file'") && error.contains("'uri'"),
+            "{method}: {error}"
+        );
+        assert_eq!(
+            error.contains("'all': true"),
+            matches!(*method, "lint" | "metrics"),
+            "{method}: {error}"
+        );
+        for key in ["file", "uri"] {
+            for blank in ["", "  "] {
+                let error =
+                    document_call_error(&workspace, method, serde_json::json!({key: blank})).await;
+                assert!(
+                    error.contains(&format!("'{key}' must not be empty")),
+                    "{method}: {error}"
+                );
+            }
+        }
+        let error = document_call_error(&workspace, method, serde_json::json!({"text": "x"})).await;
+        assert!(
+            error.contains("'text' needs the 'uri' or 'file'"),
+            "{method}: {error}"
+        );
+        // The document is open, which must not let one locator win silently.
+        let error = document_call_error(
+            &workspace,
+            method,
+            serde_json::json!({"uri": open_uri, "file": other}),
+        )
+        .await;
+        assert!(error.contains("mutually exclusive"), "{method}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn the_whole_project_default_of_lint_and_metrics_needs_no_locator() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = ws();
+    install_project(&workspace, dir.path(), None).await;
+    for method in ["lint", "metrics"] {
+        for params in [
+            serde_json::json!({"all": true}),
+            serde_json::json!({"all": true, "file": "Absent.al"}),
+        ] {
+            let response = handle_mcp_message(
+                &workspace,
+                &Notify::new(),
+                tool_call(
+                    "al_call",
+                    serde_json::json!({"method": method, "params": params}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{method}: {response}");
+        }
+    }
+}
+
+/// What the generated schema lets through without a locator, the handler
+/// refuses by name, and the listed description says so before the call.
+#[tokio::test]
+async fn every_document_tool_describes_and_reports_a_missing_locator() {
+    let workspace = ws();
+    let listed = handle_mcp_message(
+        &workspace,
+        &Notify::new(),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await
+    .unwrap();
+    let mut checked = 0;
+    for tool in tools()
+        .iter()
+        .filter(|tool| crate::server::daemon::reads_document(tool.method))
+    {
+        checked += 1;
+        let entry = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == tool.name)
+            .unwrap();
+        let description = entry["description"].as_str().unwrap();
+        assert!(
+            description.contains("Needs 'file' or 'uri'"),
+            "{}: {description}",
+            tool.name
+        );
+        // Some clients refuse a tool whose input schema has a combinator at
+        // the top level.
+        for combinator in ["anyOf", "oneOf", "allOf", "not"] {
+            assert!(
+                entry["inputSchema"].get(combinator).is_none(),
+                "{}",
+                tool.name
+            );
+        }
+        for (arguments, expected) in [
+            (serde_json::json!({}), "needs the document"),
+            (serde_json::json!({"file": ""}), "'file' must not be empty"),
+            (serde_json::json!({"uri": " "}), "'uri' must not be empty"),
+            (serde_json::json!({"text": "x"}), "'text' needs"),
+            (
+                serde_json::json!({"file": "/p/X.al", "uri": "file:///p/X.al"}),
+                "mutually exclusive",
+            ),
+        ] {
+            validate_schema_value(&arguments, &entry["inputSchema"], "arguments").unwrap();
+            let response =
+                handle_mcp_message(&workspace, &Notify::new(), tool_call(tool.name, arguments))
+                    .await
+                    .unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            let error = response["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap();
+            assert!(error.contains(expected), "{}: {error}", tool.name);
+        }
+    }
+    assert!(checked > 0, "no named tool reads a document");
 }
 
 #[test]
@@ -958,8 +1326,14 @@ fn cancellation_keys_distinguish_string_and_numeric_ids() {
 
 #[tokio::test]
 async fn a_running_call_id_is_refused() {
-    let mut in_flight: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    in_flight.insert("7".to_string(), tokio::spawn(std::future::pending::<()>()));
+    let mut in_flight = HashMap::new();
+    in_flight.insert(
+        "7".to_string(),
+        InFlightCall {
+            task: tokio::spawn(std::future::pending::<()>()),
+            request_bytes: 1,
+        },
+    );
 
     let refusal = duplicate_call_error(&in_flight, "7", &serde_json::json!(7))
         .expect("a second call with a running id must be refused");
@@ -971,8 +1345,8 @@ async fn a_running_call_id_is_refused() {
     );
     assert!(duplicate_call_error(&in_flight, "8", &serde_json::json!(8)).is_none());
 
-    if let Some(handle) = in_flight.remove("7") {
-        handle.abort();
+    if let Some(call) = in_flight.remove("7") {
+        call.task.abort();
     }
 }
 
@@ -1218,6 +1592,7 @@ fn every_business_central_tool_accepts_cli_tenant_and_purpose() {
 fn structured_content_matches_output_schema() {
     let diagnostics = serde_json::json!({
         "success": true,
+        "outcome": "succeeded",
         "tool": "al_getdiagnostics",
         "method": "lint",
         "result": [{"message": "Field has no DataClassification", "line": 3}],
@@ -1235,6 +1610,7 @@ fn structured_content_matches_output_schema() {
     ] {
         let build = serde_json::json!({
             "success": true,
+            "outcome": "succeeded",
             "tool": "al_build",
             "method": "compile",
             "result": {
@@ -1304,8 +1680,26 @@ fn start_server_with(
     call_permits: Arc<tokio::sync::Semaphore>,
     index: McpIndex,
 ) -> McpPipe {
+    start_limited_server(
+        workspace,
+        call_permits,
+        index,
+        1 << 20,
+        SessionLimits::default(),
+    )
+}
+
+/// `unread` is how many bytes of output the client's pipe takes before the
+/// server's writes wait.
+fn start_limited_server(
+    workspace: Arc<Workspace>,
+    call_permits: Arc<tokio::sync::Semaphore>,
+    index: McpIndex,
+    unread: usize,
+    limits: SessionLimits,
+) -> McpPipe {
     let (input, server_input) = tokio::io::duplex(1 << 20);
-    let (server_output, output) = tokio::io::duplex(1 << 20);
+    let (server_output, output) = tokio::io::duplex(unread);
     let server = tokio::spawn(serve_mcp(
         workspace,
         Arc::new(Notify::new()),
@@ -1313,6 +1707,7 @@ fn start_server_with(
         server_output,
         call_permits,
         Arc::new(index),
+        limits,
     ));
     McpPipe {
         input,
@@ -1527,6 +1922,315 @@ async fn a_call_without_a_permit_does_not_start() {
     );
 }
 
+/// An index that counts the calls that start and answers each with an error.
+/// A failed build is not kept, so every started call asks for one. The build
+/// waits for a permit of `release`.
+fn counting_index(
+    started: &Arc<std::sync::atomic::AtomicUsize>,
+    release: &Arc<tokio::sync::Semaphore>,
+) -> McpIndex {
+    let (started, release) = (Arc::clone(started), Arc::clone(release));
+    McpIndex::new(move || {
+        let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+        Box::pin(async move {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            release.acquire().await.unwrap().forget();
+            Err("no index in this test".to_string())
+        })
+    })
+}
+
+async fn wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reached() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn ended(server: tokio::task::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), server)
+        .await
+        .expect("the server did not end within 30 seconds")
+        .expect("serve task joins")
+}
+
+/// The client closes its reading end and keeps the input open.
+#[tokio::test]
+async fn a_closed_reader_ends_the_server_and_starts_no_waiting_call() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    for id in 2..6 {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    let McpPipe {
+        input,
+        output,
+        server,
+    } = pipe;
+    drop(output);
+    release.add_permits(10);
+
+    let error = ended(server).await.expect_err("the output is closed");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a waiting call started after the write failed"
+    );
+    drop(input);
+}
+
+/// A failed `ping` answer stops the calls that run, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reply_cancels_the_running_calls() {
+    let workspace = ws();
+    let call_permits = permits(1);
+    let pause = crate::server::cancel::test_pause::pause_work_of(&call_permits);
+    let mut pipe = start_server(Arc::clone(&workspace), Arc::clone(&call_permits));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, object_call(2)).await;
+    wait_until("call 2 never ran", || pause.arrived() == 1).await;
+    let McpPipe {
+        mut input,
+        output,
+        server,
+    } = pipe;
+    drop(output);
+    send(&mut input, ping(99)).await;
+    wait_until("the write failure was not signalled", || {
+        call_permits.is_closed()
+    })
+    .await;
+    assert!(
+        !server.is_finished(),
+        "the server left while blocking work still ran"
+    );
+    drop(pause);
+    ended(server).await.expect_err("the output is closed");
+    assert_eq!(call_permits.available_permits(), 1);
+}
+
+/// The client reads nothing for a while. Its unread answers hold their slots,
+/// no further call starts, and a cancel of a waiting call still works.
+#[tokio::test]
+async fn a_slow_reader_holds_the_slots_and_loses_no_answer() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(100));
+    let call_permits = permits(2);
+    let mut pipe = start_limited_server(
+        ws(),
+        Arc::clone(&call_permits),
+        counting_index(&started, &release),
+        64,
+        SessionLimits::default(),
+    );
+    handshake(&mut pipe).await;
+    for id in 2..7 {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    send(&mut pipe.input, cancelled(5)).await;
+    send(&mut pipe.input, ping(99)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The first two calls can share one build.
+    assert!(
+        started.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+        "a call started while two answers were unread"
+    );
+    assert_eq!(call_permits.available_permits(), 0);
+
+    let mut ids = Vec::new();
+    while ids.len() < 5 {
+        let frame = next_frame(&mut pipe.output).await.expect("an answer");
+        ids.push(frame["id"].as_u64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3, 4, 6, 99]);
+    assert!(finish(pipe).await.is_empty());
+}
+
+/// Call 2 is cancelled while its frame is half written, call 3 while it waits
+/// for room in the queue. The first frame arrives whole, the second never.
+#[tokio::test]
+async fn a_cancel_while_writing_leaves_whole_frames() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let call_permits = permits(2);
+    let mut pipe = start_limited_server(
+        ws(),
+        Arc::clone(&call_permits),
+        counting_index(&started, &release),
+        64,
+        SessionLimits {
+            answer_bytes: 1,
+            ..SessionLimits::default()
+        },
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    release.add_permits(1);
+    // One byte of the answer shows that its write has begun.
+    let first = pipe.output.fill_buf().await.unwrap().to_vec();
+    assert!(!first.is_empty() && !first.contains(&b'\n'));
+    send(&mut pipe.input, cancelled(2)).await;
+
+    send(&mut pipe.input, status_call(3)).await;
+    release.add_permits(1);
+    wait_until("call 3 never ended its work", || {
+        started.load(std::sync::atomic::Ordering::SeqCst) == 2 && release.available_permits() == 0
+    })
+    .await;
+    assert_eq!(call_permits.available_permits(), 0);
+    send(&mut pipe.input, cancelled(3)).await;
+    wait_until("the cancelled call 3 kept its slot", || {
+        call_permits.available_permits() == 1
+    })
+    .await;
+
+    send(&mut pipe.input, ping(99)).await;
+    let frames = [
+        next_frame(&mut pipe.output).await.unwrap(),
+        next_frame(&mut pipe.output).await.unwrap(),
+    ];
+    assert_eq!(frames[0]["id"], 2);
+    assert_eq!(frames[1]["id"], 99);
+    assert!(finish(pipe).await.is_empty());
+}
+
+/// An ID is in use while its call runs or waits, and free once it answered or
+/// was cancelled.
+#[tokio::test]
+async fn an_id_is_refused_while_its_call_waits_and_free_afterwards() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    for id in [2, 3, 3] {
+        send(&mut pipe.input, status_call(id)).await;
+    }
+    let refused = next_frame(&mut pipe.output).await.unwrap();
+    assert_eq!(
+        (&refused["id"], &refused["error"]["code"]),
+        (&3.into(), &(-32600).into())
+    );
+
+    send(&mut pipe.input, cancelled(3)).await;
+    send(&mut pipe.input, status_call(3)).await;
+    release.add_permits(10);
+    for id in [2, 3] {
+        let answer = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(answer["id"], id);
+        assert!(answer["result"].is_object(), "{answer}");
+    }
+    send(&mut pipe.input, status_call(2)).await;
+    assert_eq!(next_frame(&mut pipe.output).await.unwrap()["id"], 2);
+    assert!(finish(pipe).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_call_over_the_admission_limits_is_refused_at_once() {
+    let line = status_call(2).to_string().len() + 1;
+    for (limits, expected) in [
+        (
+            SessionLimits {
+                calls: 2,
+                ..SessionLimits::default()
+            },
+            "2 tool calls",
+        ),
+        (
+            SessionLimits {
+                request_bytes: line * 2,
+                ..SessionLimits::default()
+            },
+            "bytes of tool calls",
+        ),
+    ] {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut pipe = start_limited_server(
+            ws(),
+            permits(1),
+            counting_index(&started, &release),
+            1 << 20,
+            limits,
+        );
+        handshake(&mut pipe).await;
+        for id in [2, 3, 4] {
+            send(&mut pipe.input, status_call(id)).await;
+        }
+        let refused = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(refused["id"], 4);
+        assert_eq!(refused["result"]["isError"], true);
+        let content = &refused["result"]["structuredContent"];
+        assert_eq!(content["outcome"], "failed");
+        assert!(
+            content["error"].as_str().unwrap().contains(expected),
+            "{refused}"
+        );
+        // Both admitted calls answer, and the refused one can be sent again.
+        release.add_permits(10);
+        for id in [2, 3] {
+            assert_eq!(next_frame(&mut pipe.output).await.unwrap()["id"], id);
+        }
+        send(&mut pipe.input, status_call(4)).await;
+        let answer = next_frame(&mut pipe.output).await.unwrap();
+        assert_eq!(answer["id"], 4);
+        assert!(!answer.to_string().contains("busy"), "{answer}");
+        finish(pipe).await;
+    }
+}
+
+/// EOF lets the running call answer and starts no waiting one.
+#[tokio::test]
+async fn a_clean_shutdown_answers_the_running_call() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_server_with(ws(), permits(1), counting_index(&started, &release));
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    send(&mut pipe.input, status_call(3)).await;
+    send(&mut pipe.input, ping(99)).await;
+    answer_to(&mut pipe.output, 99).await;
+    let McpPipe {
+        input,
+        mut output,
+        server,
+    } = pipe;
+    drop(input);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    release.add_permits(10);
+    let frames = drain(&mut output).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["id"], 2);
+    ended(server).await.expect("EOF is a clean end");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_a_call_that_does_not_end() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pipe = start_limited_server(
+        ws(),
+        permits(1),
+        counting_index(&started, &release),
+        1 << 20,
+        SessionLimits {
+            grace: std::time::Duration::from_millis(50),
+            ..SessionLimits::default()
+        },
+    );
+    handshake(&mut pipe).await;
+    send(&mut pipe.input, status_call(2)).await;
+    assert!(finish(pipe).await.is_empty());
+}
+
 fn tools_list(id: u64) -> serde_json::Value {
     serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
 }
@@ -1547,6 +2251,8 @@ fn counted_index(builds: &Arc<std::sync::atomic::AtomicUsize>, release: &Arc<Not
     let builds = Arc::clone(builds);
     let release = Arc::clone(release);
     McpIndex::new(move || {
+        let builds = Arc::clone(&builds);
+        let release = Arc::clone(&release);
         Box::pin(async move {
             builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             release.notified().await;
@@ -1609,6 +2315,162 @@ async fn two_first_calls_build_the_index_once() {
         );
     }
     assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Callers that wait for a build share its failure. The next call starts one
+/// new build, and a success is kept.
+#[tokio::test]
+async fn a_failed_build_is_shared_and_then_tried_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let builds = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let index = Arc::new(McpIndex::new({
+        let (builds, release) = (Arc::clone(&builds), Arc::clone(&release));
+        move || {
+            let run = builds.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                release.acquire().await.unwrap().forget();
+                match run {
+                    0 => Err("broken manifest".to_string()),
+                    1 => panic!("the build task stops"),
+                    _ => Ok(()),
+                }
+            })
+        }
+    }));
+    let call = || {
+        let index = Arc::clone(&index);
+        tokio::spawn(async move { index.ensure().await })
+    };
+    let callers = |count: usize| (0..count).map(|_| call()).collect::<Vec<_>>();
+
+    for (run, expected) in [
+        (1, Some("broken manifest")),
+        (2, Some("stopped before it finished")),
+        (3, None),
+    ] {
+        let waiting = callers(5);
+        // One caller gives up. The build goes on for the others.
+        let cancelled = call();
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        release.add_permits(1);
+        for caller in waiting {
+            let outcome = caller.await.unwrap();
+            match expected {
+                Some(text) => assert!(
+                    outcome.as_ref().is_err_and(|error| error.contains(text)),
+                    "{outcome:?}"
+                ),
+                None => assert_eq!(outcome, Ok(())),
+            }
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), run);
+    }
+    assert_eq!(call().await.unwrap(), Ok(()));
+    assert_eq!(builds.load(Ordering::SeqCst), 3, "a success is kept");
+}
+
+/// Zed starts the server in its working folder, where the project can be
+/// created or repaired later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_created_or_repaired_after_the_first_call_is_indexed() {
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000003","name":"Later",
+        "publisher":"Test","version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#;
+    for explicit in [false, true] {
+        let folder = tempfile::TempDir::new().unwrap();
+        let app_json = folder.path().join("app.json");
+        std::fs::write(folder.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+        let workspace = ws();
+        let index = McpIndex::for_project(
+            Arc::clone(&workspace),
+            folder.path().to_path_buf(),
+            explicit,
+        );
+        // Without `--project` a folder with no manifest is refused. With it,
+        // its files are indexed and there is no project to allocate from.
+        assert_eq!(index.ensure().await.is_ok(), explicit);
+
+        std::fs::write(&app_json, r#"{"name":"#).unwrap();
+        let broken = index.ensure().await.expect_err("a manifest cut short");
+        assert!(broken.contains("could not be indexed"), "{broken}");
+
+        std::fs::write(&app_json, manifest).unwrap();
+        index.ensure().await.expect("the repaired manifest is read");
+        let answer = handle_mcp_message(
+            &workspace,
+            &Notify::new(),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params": {"name": "al_freeids", "arguments": {"kind": "codeunit"}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer["result"]["structuredContent"]["result"]["nextFree"], 50101,
+            "{answer}"
+        );
+    }
+}
+
+/// A project over the file limit answers with the reason, at the first call and
+/// after an index was built, and answers again when the files are back under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_back_under_the_file_limit_is_indexed_without_a_restart() {
+    let folder = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        folder.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000003","name":"Many",
+            "publisher":"Test","version":"1.0.0.0","idRanges":[{"from":50100,"to":50199}]}"#,
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("A.al"), "codeunit 50100 A { }").unwrap();
+    for file in 1..al_source::file_index::MAX_WORKSPACE_FILES {
+        std::fs::write(folder.path().join(format!("{file}.al")), "").unwrap();
+    }
+    let extra = folder.path().join("Extra.al");
+    std::fs::write(&extra, "codeunit 50101 Extra { }").unwrap();
+
+    let workspace = ws();
+    let index = McpIndex::for_project(Arc::clone(&workspace), folder.path().to_path_buf(), true);
+    let mut pipe = start_server_with(workspace, permits(MAX_MCP_CALLS_IN_FLIGHT), index);
+    handshake(&mut pipe).await;
+    let mut id = 10;
+    for (step, over) in [
+        ("cold", true),
+        ("repaired", false),
+        ("warm", true),
+        ("back", false),
+    ] {
+        if over {
+            std::fs::write(&extra, "codeunit 50101 Extra { }").unwrap();
+        } else {
+            std::fs::remove_file(&extra).unwrap();
+        }
+        id += 1;
+        send(
+            &mut pipe.input,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "al_freeids", "arguments": {"kind": "codeunit"}}
+            }),
+        )
+        .await;
+        let answer = answer_to(&mut pipe.output, id).await;
+        let content = &answer["result"]["structuredContent"];
+        if over {
+            let error = content["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("more than 10000 .al files"),
+                "{step}: {answer}"
+            );
+        } else {
+            assert_eq!(content["result"]["nextFree"], 50101, "{step}: {answer}");
+        }
+    }
+    finish(pipe).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

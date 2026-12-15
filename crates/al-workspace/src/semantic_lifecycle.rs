@@ -82,11 +82,15 @@ pub async fn ensure_error_codes_loaded(workspace: &Workspace) {
         if let Some(bridge) = guard.as_ref() {
             match bridge.error_codes().await {
                 Ok(codes) => {
+                    // Held while the catalog is stored, so a toolchain change
+                    // clears it afterwards.
+                    let selected = workspace.toolchain.read().await;
+                    if !serves(bridge, selected.as_ref()) {
+                        return;
+                    }
                     tracing::info!(count = codes.len(), "Loaded error codes via bridge");
                     for ec in codes {
-                        workspace
-                            .error_codes
-                            .insert(ec.code.clone(), ec.message.clone());
+                        workspace.error_codes.insert(ec.code.clone(), ec);
                     }
                 }
                 Err(error) => tracing::warn!(%error, "Failed to load error codes via bridge"),
@@ -105,18 +109,10 @@ pub async fn ensure_builtins_loaded(workspace: &Workspace) -> Result<(), Workspa
         Ok(_) => None,
         Err(_) => Some(WorkspaceStateError::poisoned("builtins")),
     };
-    if let Some(guard) = get_or_init_bridge(workspace).await {
-        if let Some(bridge) = guard.as_ref() {
-            match bridge.builtin_types().await {
-                Ok(types) => {
-                    tracing::info!(count = types.len(), "Loaded built-in types via bridge");
-                    let version = bridge.version().to_string();
-                    set_builtins(workspace, types, &version);
-                    return Ok(());
-                }
-                Err(error) => tracing::warn!(%error, "Failed to load built-in types via bridge"),
-            }
-        }
+    match fetch_builtins(workspace).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "Failed to load built-in types via bridge"),
     }
     if let Some(error) = poisoned {
         return Err(error);
@@ -124,13 +120,79 @@ pub async fn ensure_builtins_loaded(workspace: &Workspace) -> Result<(), Workspa
     Ok(())
 }
 
+/// Read the built-in types from the bridge into the workspace. False when no
+/// bridge is available. The bridge read guard ends with this call, so a caller
+/// can notify the user about an error without holding up a restart.
+pub async fn fetch_builtins(workspace: &Workspace) -> Result<bool, al_semantic::SemanticError> {
+    let Some(guard) = get_or_init_bridge(workspace).await else {
+        return Ok(false);
+    };
+    let Some(bridge) = guard.as_ref() else {
+        return Ok(false);
+    };
+    let types = bridge.builtin_types().await?;
+    // Held while the catalog is stored, so a toolchain change clears it
+    // afterwards.
+    let selected = workspace.toolchain.read().await;
+    if serves(bridge, selected.as_ref()) {
+        tracing::info!(count = types.len(), "Loaded built-in types via bridge");
+        set_builtins(workspace, types, bridge.version());
+    }
+    Ok(true)
+}
+
 pub const MAX_RESTARTS: u32 = 3;
+
+/// Select the AL toolchain of the workspace. When it differs from the one in
+/// use, the catalogs read from the old one are dropped and a bridge that could
+/// not start may be tried again. The bridge itself is replaced by the next
+/// [`get_or_init_bridge`], so this does not wait for a running analysis.
+pub async fn set_toolchain(workspace: &Workspace, toolchain: al_project::toolchain::AlToolchain) {
+    let mut current = workspace.toolchain.write().await;
+    let changed = current.as_ref().is_some_and(|old| {
+        old.code_analysis != toolchain.code_analysis || old.version != toolchain.version
+    });
+    if changed {
+        tracing::info!(version = %toolchain.version, "AL toolchain changed");
+        workspace.error_codes.clear();
+        {
+            let mut builtins = write_replaceable_state(&workspace.builtins, "builtins").0;
+            let mut cache = write_replaceable_state(&workspace.semantic_cache, "semantic_cache").0;
+            *builtins = std::sync::Arc::default();
+            *cache = SemanticCache::default();
+        }
+        workspace.bridge_restart_count.store(0, Ordering::Relaxed);
+        workspace
+            .semantic_init_failure_reported
+            .store(false, Ordering::Relaxed);
+    }
+    *current = Some(toolchain);
+}
+
+/// Whether `bridge` analyzes with the `selected` toolchain. With none selected
+/// the bridge in use stays.
+fn serves(bridge: &SemanticBridge, selected: Option<&al_project::toolchain::AlToolchain>) -> bool {
+    selected.is_none_or(|tc| bridge.serves(&tc.code_analysis, &tc.version))
+}
+
+/// The installed bridge when it analyzes with the selected toolchain.
+async fn current_bridge(
+    workspace: &Workspace,
+) -> Option<RwLockReadGuard<'_, Option<SemanticBridge>>> {
+    let guard = workspace.semantic.read().await;
+    let current = match guard.as_ref() {
+        Some(bridge) => serves(bridge, workspace.toolchain.read().await.as_ref()),
+        None => false,
+    };
+    current.then_some(guard)
+}
 
 /// Whether a new bridge value can cure `error`. The runtime is loaded once per
 /// process, so a new value calls the same runtime: a call that passed its
 /// limit keeps running in it, and a restart after a timeout would only count
 /// as a success and hide a runtime that never answers. A poisoned host lock or
 /// a host that failed to start belongs to one value and a new one replaces it.
+/// A runtime that can not serve a bridge any more needs a new process.
 pub fn restart_can_help(error: &al_semantic::SemanticError) -> bool {
     matches!(
         error,
@@ -155,7 +217,7 @@ async fn init_bridge_inner(
 
     #[cfg(test)]
     let bridge_result = match workspace.bridge_factory.get() {
-        Some(factory) => Ok(factory()),
+        Some(factory) => Ok(factory().map(|bridge| bridge.with_code_analysis(&ca_path))),
         None => tokio::task::spawn_blocking(move || SemanticBridge::new(&ca_path, &version)).await,
     };
     #[cfg(not(test))]
@@ -202,11 +264,8 @@ pub async fn get_or_init_bridge(
         return None;
     }
 
-    {
-        let guard = workspace.semantic.read().await;
-        if guard.is_some() {
-            return Some(guard);
-        }
+    if let Some(guard) = current_bridge(workspace).await {
+        return Some(guard);
     }
 
     // Held across the CLR init below, so concurrent callers start one bridge.
@@ -214,11 +273,8 @@ pub async fn get_or_init_bridge(
 
     // Another caller may have initialized while this task waited for the
     // lifecycle lock.
-    {
-        let guard = workspace.semantic.read().await;
-        if guard.is_some() {
-            return Some(guard);
-        }
+    if let Some(guard) = current_bridge(workspace).await {
+        return Some(guard);
     }
 
     if workspace.bridge_restart_count.load(Ordering::Relaxed) >= MAX_RESTARTS {
@@ -230,15 +286,9 @@ pub async fn get_or_init_bridge(
     }
 
     let toolchain = workspace.toolchain.read().await.clone()?;
-    let write_guard = workspace.semantic.write().await;
-
-    // Double-check after acquiring write lock (another task may have init'd)
-    if write_guard.is_some() {
-        return Some(write_guard.downgrade());
-    }
-
-    // Release write lock before the shared init helper takes over
-    drop(write_guard);
+    // A bridge for another toolchain goes first. Installing one takes the
+    // lifecycle lock held here, so no other task can have installed this one.
+    drop(workspace.semantic.write().await.take());
 
     match init_bridge_inner(workspace, toolchain).await {
         Ok(()) => {
@@ -262,6 +312,14 @@ pub async fn get_or_init_bridge(
                 if let Some(sink) = workspace.notify_sink.get() {
                     sink(&format!(
                         "AL semantic bridge failed to initialize (attempt {attempts}/{MAX_RESTARTS}): {e}"
+                    ));
+                }
+            } else if attempts == MAX_RESTARTS {
+                if let Some(sink) = workspace.notify_sink.get() {
+                    sink(&format!(
+                        "AL semantic bridge failed to initialize {MAX_RESTARTS} times: {e}. \
+                         Semantic analysis is off until you restart the language server or \
+                         select another AL toolchain."
                     ));
                 }
             }
@@ -319,10 +377,8 @@ async fn restart_bridge_inner(
         if old.as_ref().is_some_and(SemanticBridge::answered) {
             workspace.bridge_restart_count.store(0, Ordering::Relaxed);
         }
-        // `drop()` is explicit (over `let _ =`) because the taken
-        // `Option<SemanticBridge>`'s Drop chain runs the CLR teardown via
-        // `DotNetHost::_context: HostfxrContext` — the value MUST be dropped
-        // here, not held in `_`.
+        // Releases the old analysis state. The runtime keeps running, and a
+        // call the old value left in it does not hold the release up.
         drop(old);
     }
 
@@ -379,12 +435,8 @@ async fn restart_bridge_inner(
     }
 }
 
-/// Shut down the bridge, releasing the .NET CLR.
-///
-/// The taken `Option<SemanticBridge>` is dropped explicitly so the CLR
-/// teardown (via `DotNetHost::_context: HostfxrContext`) actually runs;
-/// `let _ = …take()` would have the same runtime effect but trips
-/// `clippy::let_underscore_drop` and obscures the intent.
+/// Shut down the bridge, releasing its analysis state. The .NET runtime
+/// stays loaded until the process ends.
 pub async fn shutdown_bridge(workspace: &Workspace) {
     let _lifecycle_guard = workspace.semantic_lifecycle_lock.lock().await;
     drop(workspace.semantic.write().await.take());
@@ -883,12 +935,11 @@ mod tests {
             }
         }
 
-        async fn workspace_with(answers: bool) -> Workspace {
-            let ws = Workspace::new();
-            *ws.toolchain.write().await = Some(al_project::toolchain::AlToolchain {
+        fn toolchain(code_analysis: &str) -> al_project::toolchain::AlToolchain {
+            al_project::toolchain::AlToolchain {
                 alc: "/dev/null".into(),
                 aldoc: None,
-                code_analysis: "/dev/null".into(),
+                code_analysis: code_analysis.into(),
                 analyzers: al_project::toolchain::AnalyzerPaths {
                     code_cop: "/dev/null".into(),
                     app_source_cop: "/dev/null".into(),
@@ -899,7 +950,17 @@ mod tests {
                 },
                 dotnet_root: "/dev/null".into(),
                 version: "99.0.0".to_string(),
-            });
+            }
+        }
+
+        async fn generation(ws: &Workspace) -> u64 {
+            let guard = get_or_init_bridge(ws).await.expect("a bridge starts");
+            guard.as_ref().expect("a bridge is installed").generation()
+        }
+
+        async fn workspace_with(answers: bool) -> Workspace {
+            let ws = Workspace::new();
+            set_toolchain(&ws, toolchain("/dev/null")).await;
             let _ = ws.bridge_factory.set(Box::new(move || {
                 let host: Box<dyn BridgeHost> = if answers {
                     Box::new(AnsweringHost)
@@ -962,6 +1023,82 @@ mod tests {
             assert_eq!(ws.bridge_restart_count.load(Ordering::Relaxed), 1);
         }
 
+        #[tokio::test]
+        async fn concurrent_callers_share_one_bridge() {
+            let ws = std::sync::Arc::new(workspace_with(true).await);
+            shutdown_bridge(&ws).await;
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    let ws = ws.clone();
+                    tokio::spawn(async move { generation(&ws).await })
+                })
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for caller in callers {
+                seen.insert(caller.await.unwrap());
+            }
+            assert_eq!(seen.len(), 1, "{seen:?}");
+        }
+
+        #[tokio::test]
+        async fn a_late_failure_keeps_the_newer_bridge() {
+            let ws = workspace_with(true).await;
+            let old = generation(&ws).await;
+            restart_bridge_if_current(&ws, old).await.unwrap();
+            let new = generation(&ws).await;
+            assert_ne!(old, new);
+            restart_bridge_if_current(&ws, old).await.unwrap();
+            assert_eq!(generation(&ws).await, new);
+            assert_eq!(ws.bridge_restart_count.load(Ordering::Relaxed), 1);
+        }
+
+        #[tokio::test]
+        async fn another_toolchain_replaces_the_bridge_and_its_catalogs() {
+            let ws = workspace_with(true).await;
+            let old = generation(&ws).await;
+            ws.error_codes.insert(
+                "AL0001".into(),
+                al_semantic::ErrorCodeInfo {
+                    code: "AL0001".into(),
+                    message: "old text".into(),
+                    severity: "error".into(),
+                },
+            );
+            ws.bridge_restart_count
+                .store(MAX_RESTARTS, Ordering::Relaxed);
+
+            set_toolchain(&ws, toolchain("/dev/null")).await;
+            assert_eq!(generation(&ws).await, old, "the same toolchain is kept");
+            assert_eq!(ws.error_codes.len(), 1);
+
+            set_toolchain(&ws, toolchain("/dev/zero")).await;
+            assert!(ws.error_codes.is_empty());
+            let new = generation(&ws).await;
+            assert_ne!(old, new, "the other toolchain gets its own bridge");
+            assert_eq!(generation(&ws).await, new);
+        }
+
+        /// The user reads that it stays off, once, and how to get it back.
+        #[tokio::test]
+        async fn a_bridge_that_does_not_start_says_what_to_do() {
+            let ws = Workspace::new();
+            set_toolchain(&ws, toolchain("/dev/null")).await;
+            let _ = ws.bridge_factory.set(Box::new(|| {
+                Err(SemanticError::HostInit("no runtime".to_string()))
+            }));
+            let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = messages.clone();
+            let _ = ws.notify_sink.set(std::sync::Arc::new(move |text: &str| {
+                sink.lock().unwrap().push(text.to_string());
+            }));
+            for _ in 0..MAX_RESTARTS + 2 {
+                assert!(get_or_init_bridge(&ws).await.is_none());
+            }
+            let messages = messages.lock().unwrap();
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            assert!(messages[1].contains("restart the language server"));
+        }
+
         /// A timeout leaves the call running in the runtime, which a new
         /// bridge value calls too, so it does not restart.
         #[test]
@@ -971,6 +1108,9 @@ mod tests {
             )));
             assert!(restart_can_help(&SemanticError::Poisoned));
             assert!(restart_can_help(&SemanticError::HostInit(String::new())));
+            assert!(!restart_can_help(&SemanticError::NeedsNewProcess(
+                String::new()
+            )));
         }
     }
 }

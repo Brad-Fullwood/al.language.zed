@@ -231,6 +231,124 @@ async fn sort_members_edit_carries_the_buffer_version() {
     assert_eq!(edits[0].text_document.version, Some(7));
 }
 
+/// The editor formats a document on every save. After the first save of a table
+/// with a conditional `TableRelation` the next one has nothing to change.
+#[tokio::test]
+async fn a_second_save_of_a_formatted_document_has_no_edits() {
+    let (service, _socket) = LspService::new(AlLsp::new);
+    let server = service.inner();
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let uri = Url::parse("file:///tmp/review_a2_format/Probe.al").unwrap();
+    let source = "table 50100 Probe
+{
+  fields
+  {
+    field(1; Choice; Boolean) { }
+    field(2; LinkCode; Code[20])
+    {
+      TableRelation = if (Choice = const(true)) Customer
+      else
+      if (Choice = const(false)) Vendor;
+    }
+    /// <summary>Example
+#if not CLEAN27
+#pragma warning disable AS0086
+#endif
+    field(3; Tracking; Text[50]) { }
+  }
+}
+";
+    let mut edits = Vec::new();
+    for text in [source.to_string(), String::new()] {
+        let text = match edits.pop() {
+            Some(TextEdit { new_text, .. }) => new_text,
+            None => text,
+        };
+        server.workspace.documents.open(uri.clone(), text).unwrap();
+        edits = server
+            .formatting(DocumentFormattingParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                options: FormattingOptions {
+                    tab_size: 4,
+                    insert_spaces: true,
+                    ..Default::default()
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap_or_default();
+    }
+    assert_eq!(edits, Vec::new());
+    let text = server.workspace.documents.get_text(&uri).unwrap();
+    assert!(text.contains("\n        /// <summary>Example\n#if not CLEAN27\n"));
+    assert!(text.contains("\n            if (Choice = const(false)) Vendor;\n        }\n"));
+}
+
+/// When the members cannot be sorted, the action carries a command that shows
+/// the reason. The project's symbols decide which branch is sorted.
+#[tokio::test]
+async fn sort_members_shows_why_a_file_cannot_be_sorted() {
+    use futures::StreamExt;
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    let server = service.inner();
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let uri = Url::parse("file:///tmp/review_a2_refusal/Sort.al").unwrap();
+    let sort_action = |text: &str| {
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), text.to_string(), 1)
+            .unwrap();
+        crate::server::handlers::handle_code_action(
+            server,
+            &uri,
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            &[],
+            None,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|action| match action {
+            CodeActionOrCommand::CodeAction(action) if action.title == "AL: Sort Members" => {
+                Some(action)
+            }
+            _ => None,
+        })
+    };
+
+    let broken =
+        "codeunit 50100 T\n{\n    procedure Z( begin end;\n    procedure A() begin end;\n}\n";
+    assert!(sort_action(broken).is_none());
+
+    let shared =
+        "codeunit 50100 T\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
+    let action = sort_action(shared).expect("the action is offered");
+    assert!(action.edit.is_none());
+    let command = action.command.expect("the action has a command");
+    let (result, message) = tokio::join!(
+        server.execute_command(ExecuteCommandParams {
+            command: command.command,
+            arguments: command.arguments.unwrap_or_default(),
+            work_done_progress_params: Default::default(),
+        }),
+        socket.next(),
+    );
+    result.expect("the command succeeds");
+    let message = message.expect("a message for the client");
+    assert_eq!(message.method(), "window/showMessage");
+    assert!(
+        message.params().expect("params")["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("line 4 holds a member together with other code")),
+        "{message:?}"
+    );
+}
+
 /// `al.enableCodeActions` off removes every action,
 /// including the object actions on a declaration line.
 #[tokio::test]

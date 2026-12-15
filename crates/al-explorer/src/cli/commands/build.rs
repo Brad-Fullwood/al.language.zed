@@ -123,13 +123,21 @@ const PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200
 /// The daemon's `publish` method is the only publish path: it calls
 /// `al_publish::publish`, which resolves the launch configuration, compiles,
 /// and uploads (or RAD-deploys with `--incremental`).
-pub fn cmd_publish(config: Option<&str>, incremental: bool, json: bool) -> ExitCode {
+pub fn cmd_publish(
+    config: Option<&str>,
+    incremental: bool,
+    allow_unverified_native: bool,
+    json: bool,
+) -> ExitCode {
     let mut client = match connect(None) {
         Ok(client) => client,
         Err(error) => return report_error(&error, json),
     };
     set_command_timeout(&mut client, PUBLISH_TIMEOUT);
-    let mut params = serde_json::json!({ "incremental": incremental });
+    let mut params = serde_json::json!({
+        "incremental": incremental,
+        "allowUnverifiedNative": allow_unverified_native,
+    });
     if let Some(config) = config {
         params["config"] = serde_json::json!(config);
     }
@@ -160,7 +168,8 @@ fn publish_steps_text(result: &Value) -> String {
     let mut out = String::new();
     let server = text_field(result, "server", "?");
     let method = text_field(result, "method", "?");
-    let _ = writeln!(out, "Publish to {server} ({method}):");
+    let compiler = text_field(result, "compiler", "?");
+    let _ = writeln!(out, "Publish to {server} ({method}, compiler {compiler}):");
     for step in result
         .get("steps")
         .and_then(|value| value.as_array())
@@ -309,17 +318,23 @@ pub fn cmd_pack_native(
     // Only start Microsoft's heavier compiler after the native gate passes.
     // This keeps syntax/project failures fast and makes `--validate` an
     // explicit compatibility oracle rather than the primary verifier.
-    if validate {
-        if let Some(code) = validate_with_alc(
+    let comparison = if validate {
+        match validate_with_alc(
             &dir,
             &settings,
             analyzers,
             dependency_packages.as_slice(),
             json,
         ) {
-            return code;
+            Ok(microsoft) => Some(microsoft.and_then(|microsoft| {
+                al_symbols::app_compare::compare_apps(&built.bytes, &microsoft)
+                    .map_err(|error| error.to_string())
+            })),
+            Err(code) => return code,
         }
-    }
+    } else {
+        None
+    };
 
     let out_path = match out {
         Some(o) => std::path::PathBuf::from(o),
@@ -354,23 +369,102 @@ pub fn cmd_pack_native(
             "backend": "native",
             "validated": true,
             "verificationLevel": "native-syntax-project-binding",
-            "microsoftCompatibilityValidated": validate,
+            "microsoftSourceCompiled": validate,
+            "microsoftPackageComparison": comparison.as_ref().map(comparison_json),
             "diagnostics": diagnostic_values,
             "timings": timings,
         }));
     } else {
-        let compatibility = if validate {
-            " + Microsoft compatibility check"
-        } else {
-            ""
-        };
         println!(
-            "Verified native package{compatibility} written: {} ({} bytes)",
+            "Verified native package written: {} ({} bytes)",
             terminal_text(&out_path.display().to_string()),
             built.bytes.len()
         );
+        // Warnings give advice, and information names checks that could not
+        // decide because a package is missing. Neither stops the build.
+        for diagnostic in &verified.diagnostics {
+            eprintln!(
+                "{}",
+                diagnostic_line(
+                    &diagnostic.file,
+                    diagnostic.line,
+                    diagnostic.column,
+                    &format!("{:?}", diagnostic.severity),
+                    diagnostic.code,
+                    &diagnostic.message,
+                )
+            );
+        }
+        if let Some(comparison) = &comparison {
+            print_comparison(comparison);
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// The differences between the native package (left) and Microsoft's, or why
+/// the packages were not compared.
+type Comparison = Result<Vec<al_symbols::app_compare::PackageDifference>, String>;
+
+fn comparison_json(comparison: &Comparison) -> serde_json::Value {
+    match comparison {
+        Ok(differences) => serde_json::json!({
+            "compared": ["entries", "manifest", "symbols", "files"],
+            "equal": differences.is_empty(),
+            "differences": differences
+                .iter()
+                .map(|difference| serde_json::json!({
+                    "part": difference.part,
+                    "path": difference.path,
+                    "native": difference.left,
+                    "microsoft": difference.right,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Err(reason) => serde_json::json!({ "compared": [], "equal": null, "error": reason }),
+    }
+}
+
+/// The text output lists this many differences. `--json` lists them all.
+const MAX_PRINTED_DIFFERENCES: usize = 20;
+
+fn print_comparison(comparison: &Comparison) {
+    let differences = match comparison {
+        Ok(differences) if differences.is_empty() => {
+            println!(
+                "The entry names, manifest, symbol file and packed files equal Microsoft's package."
+            );
+            return;
+        }
+        Ok(differences) => differences,
+        Err(reason) => {
+            eprintln!(
+                "The package was not compared with Microsoft's: {}",
+                terminal_text(reason)
+            );
+            return;
+        }
+    };
+    eprintln!(
+        "The package differs from Microsoft's in {} place(s):",
+        differences.len()
+    );
+    for difference in differences.iter().take(MAX_PRINTED_DIFFERENCES) {
+        let side = |value: &Option<String>| match value {
+            Some(value) => terminal_text(value),
+            None => "(none)".to_string(),
+        };
+        eprintln!(
+            "  {} {}: native {}, Microsoft {}",
+            terminal_text(&format!("{:?}", difference.part)),
+            terminal_text(&difference.path),
+            side(&difference.left),
+            side(&difference.right)
+        );
+    }
+    if differences.len() > MAX_PRINTED_DIFFERENCES {
+        eprintln!("  --json lists the other differences.");
+    }
 }
 
 /// The package folder when no `--out` is given: `dir/output`, which must stay
@@ -500,6 +594,67 @@ fn create_validation_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+/// Names files of the copy `--validate` compiles as files of the project. The
+/// copy is gone when the user reads a diagnostic.
+struct CopiedProject {
+    /// The spellings of the copy's root, the one without links first.
+    roots: Vec<std::path::PathBuf>,
+    project: std::path::PathBuf,
+}
+
+impl CopiedProject {
+    fn new(project: &std::path::Path, copy: &std::path::Path) -> Self {
+        Self {
+            roots: copy
+                .canonicalize()
+                .into_iter()
+                .chain([copy.to_path_buf()])
+                .collect(),
+            project: std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf()),
+        }
+    }
+
+    /// The file of the project for `file`, which alc names by its path in the
+    /// copy or relative to it. A path outside the copy stays as it is.
+    fn file(&self, file: &str) -> String {
+        let path = std::path::Path::new(file);
+        let relative = match path.is_absolute() {
+            true => self
+                .roots
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok()),
+            false => Some(path),
+        };
+        match relative {
+            Some(relative) => self.project.join(relative).display().to_string(),
+            None => file.to_string(),
+        }
+    }
+
+    /// `text` with the root of the copy replaced wherever a path names it.
+    fn text(&self, text: &str) -> String {
+        let project = self.project.display().to_string();
+        let mut text = text.to_string();
+        for root in &self.roots {
+            let root = root.display().to_string();
+            let mut replaced = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(&root) {
+                let (before, after) = (&rest[..at], &rest[at + root.len()..]);
+                replaced.push_str(before);
+                // A longer name that starts with the root is another folder.
+                let is_whole =
+                    !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'));
+                replaced.push_str(if is_whole { &project } else { &root });
+                rest = after;
+            }
+            replaced.push_str(rest);
+            text = replaced;
+        }
+        text
+    }
+}
+
 /// The analyzers `--validate` asks alc to run: the `--analyzers` list when one
 /// was given (empty entries dropped, so an empty value means none), otherwise
 /// the project's `al.codeAnalyzers` as the trust gate left it.
@@ -547,8 +702,8 @@ fn validation_analyzer_entries(
 
 /// Compile `dir` with the Microsoft AL compiler (alc) and, if it reports
 /// errors (or no toolchain is available), return an exit code so the caller
-/// refuses to emit. Returns `None` when validation passes and the native emit
-/// should proceed. Runs in a temp copy of the project so alc's output never
+/// refuses to emit. When validation passes, returns the bytes of the package
+/// alc wrote, or why they could not be read. Runs in a temp copy of the project so alc's output never
 /// pollutes the user's tree.
 ///
 /// alc runs with the project's own analyzers and compilation settings, from
@@ -565,7 +720,7 @@ fn validate_with_alc(
     analyzers: Option<&str>,
     dependency_packages: &[std::path::PathBuf],
     json: bool,
-) -> Option<ExitCode> {
+) -> Result<Result<Vec<u8>, String>, ExitCode> {
     // The copy has its own root, so alc would judge an `AL_DOTNET_PATH` that
     // names a file in `dir` as an ordinary host. Decide it against `dir`, then
     // drop the variable so the copy's build falls back to `dotnet`.
@@ -581,12 +736,12 @@ fn validate_with_alc(
     // path shares. It runs here on the real folder, before the copy.
     let analyzers = match validation_analyzer_entries(dir, analyzers, &settings.config) {
         Ok(analyzers) => analyzers,
-        Err(error) => return Some(report_error(&error, json)),
+        Err(error) => return Err(report_error(&error, json)),
     };
     let toolchain = match al_project::toolchain::find_toolchain() {
         Ok(t) => t,
         Err(e) => {
-            return Some(report_error(
+            return Err(report_error(
                 &format!(
                     "--validate requires the Microsoft AL toolchain (alc), which was not found: {e}. \
                      Set AL_TOOL_PATH to an extension's bin/<platform> dir or install ALTool."
@@ -599,13 +754,14 @@ fn validate_with_alc(
     let tmp = match create_validation_tempdir() {
         Ok(t) => t,
         Err(e) => {
-            return Some(report_error(
+            return Err(report_error(
                 &format!("creating validation temp dir: {e}"),
                 json,
             ));
         }
     };
     let tmp_path = tmp.path();
+    let copied = CopiedProject::new(dir, tmp_path);
     // Copy app.json + every source/.alpackages dir alc needs.
     if let Err(e) = (|| -> std::io::Result<()> {
         let mut ancestors = vec![std::fs::canonicalize(dir)?];
@@ -623,7 +779,7 @@ fn validate_with_alc(
         }
         Ok(())
     })() {
-        return Some(report_error(
+        return Err(report_error(
             &format!("preparing validation copy: {e}"),
             json,
         ));
@@ -635,7 +791,7 @@ fn validate_with_alc(
     {
         Ok(r) => r,
         Err(e) => {
-            return Some(report_error(&format!("starting async runtime: {e}"), json));
+            return Err(report_error(&format!("starting async runtime: {e}"), json));
         }
     };
     let result = runtime.block_on(al_compile::build(al_compile::BuildRequest {
@@ -650,15 +806,20 @@ fn validate_with_alc(
     // `tmp` (the `TempDir` guard) is dropped — and the directory removed —
     // when this function returns, on every path below.
 
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => {
-            return Some(report_error(
-                &format!("alc validation failed to run: {e}"),
+            return Err(report_error(
+                &copied.text(&format!("alc validation failed to run: {e}")),
                 json,
             ));
         }
     };
+
+    for diagnostic in &mut result.diagnostics {
+        diagnostic.file = copied.file(&diagnostic.file);
+        diagnostic.message = copied.text(&diagnostic.message);
+    }
 
     let errors = result
         .diagnostics
@@ -669,13 +830,9 @@ fn validate_with_alc(
     if !json {
         for d in &result.diagnostics {
             let sev = format!("{:?}", d.severity).to_lowercase();
-            let file = std::path::Path::new(&d.file)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| d.file.clone());
             eprintln!(
                 "{}",
-                diagnostic_line(&file, d.line, d.column, &sev, &d.code, &d.message)
+                diagnostic_line(&d.file, d.line, d.column, &sev, &d.code, &d.message)
             );
         }
     }
@@ -687,7 +844,12 @@ fn validate_with_alc(
                 terminal_text(&toolchain.version)
             );
         }
-        None
+        Ok(match &result.app_path {
+            Some(path) => std::fs::read(path).map_err(|error| {
+                format!("reading the package Microsoft's compiler wrote: {error}")
+            }),
+            None => Err("Microsoft's compiler reported no package".to_string()),
+        })
     } else {
         if json {
             let diagnostics: Vec<_> = result
@@ -708,13 +870,14 @@ fn validate_with_alc(
                 "validated": true,
                 "validationBackend": "alc",
                 "success": false,
+                "microsoftSourceCompiled": false,
                 "errorCount": errors,
                 "diagnostics": diagnostics,
             }));
         } else {
             eprintln!("Validation failed: {errors} error(s) — .app not written.");
         }
-        Some(ExitCode::FAILURE)
+        Err(ExitCode::FAILURE)
     }
 }
 
@@ -929,6 +1092,65 @@ mod tests {
     fn an_empty_value_runs_no_analyzer() {
         assert!(validation_analyzers(Some(""), &project_setting()).is_empty());
         assert!(validation_analyzers(Some(" , "), &project_setting()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod copied_project_tests {
+    use super::CopiedProject;
+    use std::path::Path;
+
+    fn copied() -> (tempfile::TempDir, CopiedProject, String) {
+        let copy = tempfile::tempdir().unwrap();
+        let project = Path::new(std::path::MAIN_SEPARATOR_STR).join("My App");
+        let copied = CopiedProject::new(&project, copy.path());
+        let project = copied.project.display().to_string();
+        (copy, copied, project)
+    }
+
+    #[test]
+    fn only_files_of_the_copy_get_the_path_of_the_project() {
+        let (copy, copied, project) = copied();
+        let file = |path: &Path| copied.file(&path.display().to_string());
+        let real = |name: &str| Path::new(&project).join(name).display().to_string();
+        assert_eq!(
+            file(&copy.path().join("sub folder/A.al")),
+            real("sub folder/A.al")
+        );
+        assert_eq!(file(&copy.path().join("app.json")), real("app.json"));
+        assert_eq!(file(Path::new("src/A.al")), real("src/A.al"));
+        let beside = format!("{}2/A.al", copy.path().display());
+        assert_eq!(copied.file(&beside), beside);
+        let outside = Path::new(&project).with_file_name("packages");
+        assert_eq!(file(&outside), outside.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_below_a_link_is_found_in_both_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("copy")).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copied = CopiedProject::new(Path::new("/app"), &link.join("copy"));
+        for spelling in [real.join("copy/A.al"), link.join("copy/A.al")] {
+            let spelling = spelling.display().to_string();
+            assert_eq!(copied.file(&spelling), "/app/A.al");
+            assert_eq!(copied.text(&format!("in '{spelling}'")), "in '/app/A.al'");
+        }
+    }
+
+    #[test]
+    fn a_message_names_the_project_and_keeps_other_folders() {
+        let (copy, copied, project) = copied();
+        let root = copy.path().display();
+        assert_eq!(
+            copied.text(&format!(
+                "searched {root}, {root}/.alpackages and {root}-2/x."
+            )),
+            format!("searched {project}, {project}/.alpackages and {root}-2/x.")
+        );
     }
 }
 

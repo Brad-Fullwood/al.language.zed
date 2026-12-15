@@ -854,6 +854,157 @@ async fn malformed_project_is_returned_as_failed_initialization_state() {
     assert!(server.workspace.project.read().await.is_none());
 }
 
+/// The editor protocol has no warning field on a result, so the user is told
+/// in a message, once for each change of the missing files.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_missing_from_the_index_are_named_once_to_the_user() {
+    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::LanguageServer;
+
+    let directory = tempfile::tempdir().expect("temporary workspace");
+    // The temporary folder of macOS is a symbolic link. An editor names the
+    // folder and its files by one spelling.
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Gaps","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    let bad = root.join("Bad.al");
+    std::fs::write(&bad, b"codeunit 50101 Bad { } // \xff").unwrap();
+
+    let (service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    let messages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&messages);
+    let socket_task = tokio::spawn(async move {
+        while let Some(request) = futures::StreamExt::next(&mut socket).await {
+            if request.method() == "window/showMessage" {
+                let text = request.params().unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                if text.contains("source index is incomplete") {
+                    seen.lock().unwrap().push(text);
+                }
+            }
+        }
+    });
+    let server = service.inner();
+    *server.root_uri.write().await = Some(Url::from_directory_path(&root).unwrap());
+    initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(Url::from_directory_path(&root).unwrap()),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    )
+    .await
+    .unwrap();
+    let changed = || async {
+        server
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent::new(
+                    Url::from_file_path(&bad).unwrap(),
+                    FileChangeType::CHANGED,
+                )],
+            })
+            .await;
+    };
+    let shown = |count: usize| {
+        let messages = Arc::clone(&messages);
+        async move {
+            for _ in 0..250 {
+                if messages.lock().unwrap().len() >= count {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            messages.lock().unwrap().clone()
+        }
+    };
+
+    let first = shown(1).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("Bad.al"), "{first:?}");
+
+    // The same gap again says nothing. The repair clears it, so the next
+    // break is told again.
+    changed().await;
+    std::fs::write(&bad, "codeunit 50101 Bad { }").unwrap();
+    changed().await;
+    assert!(server.workspace.file_index.is_complete());
+    assert!(server
+        .workspace
+        .file_index
+        .find_by_object_name("Bad")
+        .is_some());
+    std::fs::write(&bad, b"codeunit 50101 Bad { } // \xff").unwrap();
+    changed().await;
+    assert!(!server.workspace.file_index.is_complete());
+    assert!(server
+        .workspace
+        .file_index
+        .find_by_object_name("Bad")
+        .is_none());
+    let second = shown(2).await;
+    assert_eq!(second.len(), 2, "{second:?}");
+    socket_task.abort();
+}
+
+/// A watched change after a failed start builds the index again, so the repair
+/// of the cause needs no restart of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_change_repairs_a_failed_start() {
+    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::LanguageServer;
+
+    let root = tempfile::tempdir().expect("temporary workspace");
+    let manifest = root.path().canonicalize().unwrap().join("app.json");
+    std::fs::write(&manifest, "{not json").unwrap();
+    std::fs::write(root.path().join("Found.al"), "codeunit 50100 Found { }").unwrap();
+    let (service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    *server.root_uri.write().await = Some(Url::from_directory_path(root.path()).unwrap());
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Failed("app.json is broken".to_string()));
+
+    std::fs::write(
+        &manifest,
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Fixed","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent::new(
+                Url::from_file_path(&manifest).unwrap(),
+                FileChangeType::CHANGED,
+            )],
+        })
+        .await;
+
+    for _ in 0..500 {
+        if matches!(
+            *server.workspace_init_state.borrow(),
+            WorkspaceInitState::Ready
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(matches!(
+        *server.workspace_init_state.borrow(),
+        WorkspaceInitState::Ready
+    ));
+    assert!(server
+        .workspace
+        .file_index
+        .find_by_object_name("Found")
+        .is_some());
+}
+
 /// One unreadable `.app` is skipped and the rest loads.
 #[tokio::test]
 async fn unreadable_package_is_skipped_and_initialization_succeeds() {
@@ -1371,6 +1522,7 @@ async fn an_aborted_publication_never_leaves_a_half_swapped_generation() {
                 &staged_symbols,
                 Some(project),
                 &[],
+                Vec::new(),
             )
             .await;
         }

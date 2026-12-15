@@ -9,15 +9,16 @@ use super::manifest::AppManifest;
 use super::package::{random_package_guid, EmitError};
 use super::symbol_extract::{extract_objects_from_tree, EmitObject};
 use super::symbol_reference::{
-    build_symbol_reference_with_internals, qualified_key, version_key, ExternalSymbols, ObjectRef,
-    SymbolRefMeta,
+    build_symbol_reference_with_internals, field_type_text, id_key, qualified_key, version_key,
+    ExternalSymbols, ObjectRef, SymbolRefMeta,
 };
 use super::verification::{
-    verify_artifact, verify_manifest, verify_project_objects, VerificationDiagnostic,
+    manifest_diagnostics, verify_artifact, verify_project_objects, VerificationDiagnostic,
     VerificationSeverity,
 };
 use al_symbols::model::ObjectKind;
 use al_syntax::AlParser;
+use al_types::app_json::{AppJson, ProblemKind};
 
 /// Parsed dependency symbols keyed by package path, modification time, and size.
 static EXTERNAL_CACHE: std::sync::LazyLock<
@@ -250,8 +251,15 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
             if declares_name {
                 let reference = ObjectRef {
                     id: obj.id,
+                    name: obj.name.clone(),
+                    namespace: obj.namespace.clone(),
                     module_id: Some(pkg.app_id.clone()),
                 };
+                if obj.id != 0 {
+                    ext.resolver
+                        .entry((obj.kind, id_key(obj.id)))
+                        .or_insert_with(|| reference.clone());
+                }
                 if let Some(key) = qualified_key(&obj.namespace, &obj.name) {
                     ext.resolver
                         .entry((obj.kind, key))
@@ -268,7 +276,10 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                 for f in &obj.fields {
                     ext.field_types
                         .entry((obj.name.to_lowercase(), f.name.to_lowercase()))
-                        .or_insert_with(|| f.type_name.clone());
+                        .or_insert_with(|| field_type_text(f));
+                    ext.field_ids
+                        .entry((obj.name.to_lowercase(), f.name.to_lowercase()))
+                        .or_insert(f.id);
                 }
                 for m in &obj.methods {
                     ext.table_methods
@@ -282,7 +293,10 @@ fn parse_external_symbols(package_paths: &[PathBuf]) -> Result<ExternalSymbols, 
                     for f in &obj.fields {
                         ext.field_types
                             .entry((extended.to_lowercase(), f.name.to_lowercase()))
-                            .or_insert_with(|| f.type_name.clone());
+                            .or_insert_with(|| field_type_text(f));
+                        ext.field_ids
+                            .entry((extended.to_lowercase(), f.name.to_lowercase()))
+                            .or_insert(f.id);
                     }
                     for m in &obj.methods {
                         ext.table_methods
@@ -462,39 +476,18 @@ pub fn build_verified_app_from_project_with_packages(
     timings.input_parse_ns = elapsed_ns(input_started);
 
     let verification_started = std::time::Instant::now();
-    let manifest_diagnostics = verify_manifest(&app_json);
+    let (app, problems) = AppJson::read(&app_json);
+    let refused = problems.iter().any(|p| p.kind == ProblemKind::Error);
+    let mut diagnostics = manifest_diagnostics(problems);
     timings.semantic_verification_ns = elapsed_ns(verification_started);
-    if !manifest_diagnostics.is_empty() {
+    if refused {
         timings.total_ns = elapsed_ns(total_started);
         return Ok(VerifiedBuild {
             app: None,
-            diagnostics: manifest_diagnostics,
+            diagnostics,
             timings,
         });
     }
-
-    let optional_string = |k: &str| {
-        app_json
-            .get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let required_string = |k: &str| {
-        app_json
-            .get(k)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                EmitError::Project(format!("app.json field `{k}` must be a non-empty string"))
-            })
-    };
-    // Safe after verify_manifest rejected absent, non-string, and empty fields.
-    let app_id = required_string("id")?;
-    let app_name = required_string("name")?;
-    let publisher = required_string("publisher")?;
-    let version = required_string("version")?;
 
     // Collect + sort .al files for deterministic ordering. Like `alc`, scan the
     // ENTIRE project root — AL has no fixed source folder, so objects live under
@@ -507,7 +500,6 @@ pub fn build_verified_app_from_project_with_packages(
 
     let mut objects: Vec<EmitObject> = Vec::new();
     let mut sources: Vec<SourceFile> = Vec::new();
-    let mut diagnostics: Vec<VerificationDiagnostic> = Vec::new();
     for f in &files {
         let rel = f
             .strip_prefix(project_dir)
@@ -543,7 +535,10 @@ pub fn build_verified_app_from_project_with_packages(
                 continue;
             }
         };
-        let parsed = AlParser::parse_quick(&content);
+        // The package gets the file as it is.
+        let packed = content.clone();
+        let content = al_syntax::lone_cr_to_lf(content);
+        let parsed = AlParser::parse_quick_with_symbols(&content, &app.preprocessor_symbols);
         for error in &parsed.errors {
             let range = al_syntax::ts_range_to_syntax(&error.range, content.as_bytes());
             diagnostics.push(VerificationDiagnostic {
@@ -558,10 +553,26 @@ pub fn build_verified_app_from_project_with_packages(
                 message: error.message.clone(),
             });
         }
+        for (range, reason) in al_syntax::preprocessor::ambiguous_directives(
+            &parsed.tree,
+            &content,
+            &app.preprocessor_symbols,
+        ) {
+            diagnostics.push(VerificationDiagnostic {
+                file: rel.clone(),
+                line: range.start.line.saturating_add(1),
+                column: range.start.character.saturating_add(1),
+                end_line: range.end.line.saturating_add(1),
+                end_column: range.end.character.saturating_add(1),
+                severity: VerificationSeverity::Error,
+                code: "ALN0003",
+                message: reason,
+            });
+        }
         // `ReferenceSourceFileName` is the project-relative path; the in-archive
         // path is `src/<rel>` (alc's `src/` prefix).
         objects.extend(extract_objects_from_tree(&content, &rel, &parsed.tree));
-        sources.push(SourceFile::from_project_path(&rel, content));
+        sources.push(SourceFile::from_project_path(&rel, packed));
     }
     timings.input_parse_ns = timings
         .input_parse_ns
@@ -574,12 +585,14 @@ pub fn build_verified_app_from_project_with_packages(
     }?;
     timings.dependency_index_ns = elapsed_ns(dependency_started);
     let verification_started = std::time::Instant::now();
-    diagnostics.extend(verify_project_objects(
-        &app_json,
-        &objects,
-        external.as_ref(),
-    ));
+    diagnostics.extend(verify_project_objects(&app, &objects, external.as_ref()));
     super::verification::verify_layout_files(project_dir, &objects, &mut diagnostics);
+    diagnostics.extend(manifest_diagnostics(
+        super::resources::declared_files(&app, project_dir).1,
+    ));
+    diagnostics.extend(manifest_diagnostics(super::manifest::unsupported_features(
+        &app,
+    )));
     timings.semantic_verification_ns = timings
         .semantic_verification_ns
         .saturating_add(elapsed_ns(verification_started));
@@ -597,19 +610,22 @@ pub fn build_verified_app_from_project_with_packages(
 
     let emission_started = std::time::Instant::now();
     let meta = SymbolRefMeta {
-        runtime_version: optional_string("runtime"),
-        app_id,
-        name: app_name.clone(),
-        publisher: publisher.clone(),
-        version: version.clone(),
+        runtime_version: app.runtime.clone(),
+        app_id: app.id.clone(),
+        name: app.name.clone(),
+        publisher: app.publisher.clone(),
+        version: app.version.clone(),
     };
-    let manifest = AppManifest::from_app_json(&app_json, compiler_version, build_timestamp);
-    let symbol_reference = build_symbol_reference_with_internals(
+    let manifest = AppManifest::new(app, compiler_version, build_timestamp);
+    let mut symbol_reference = build_symbol_reference_with_internals(
         &objects,
         &meta,
         external.as_ref(),
-        &manifest.internals_visible_to,
+        &manifest.app.internals_visible_to,
     );
+    if !manifest.app.alternate_ids.is_empty() {
+        symbol_reference["AlternateIds"] = serde_json::json!(manifest.app.alternate_ids);
+    }
     let symbol_json = serde_json::to_vec(&symbol_reference)
         .map_err(|e| EmitError::Project(format!("serializing SymbolReference.json: {e}")))?;
 
@@ -643,7 +659,7 @@ pub fn build_verified_app_from_project_with_packages(
     // where the native emit would otherwise fail with a raw IO error. The
     // archive *contents* already round-trip such names exactly; only the
     // on-disk artifact name needs sanitizing.
-    let file_name = al_types::app_package_filename(&publisher, &app_name, &version);
+    let file_name = al_types::app_package_filename(&meta.publisher, &meta.name, &meta.version);
     timings.total_ns = elapsed_ns(total_started);
     Ok(VerifiedBuild {
         app: Some(BuiltApp { bytes, file_name }),
@@ -807,6 +823,40 @@ mod tests {
         assert!(!contents.has_compiled_code());
     }
 
+    /// Every error of such a file used to be on line 1.
+    #[test]
+    fn a_source_with_lone_carriage_returns_is_checked_by_line_and_packed_as_it_is() {
+        const SOURCE: &str =
+            "codeunit 50100 Demo\r{\r    // note\r    procedure Greet()\r    begin\r    end;\r}\r";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{ "id":"aaaaaaaa-1111-2222-3333-444444444444", "name":"Min App",
+                 "publisher":"Spike", "version":"1.0.0.0", "platform":"26.0.0.0",
+                 "application":"26.5.0.0", "runtime":"14.0", "target":"Cloud",
+                 "idRanges":[{"from":50100,"to":50149}] }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Demo.al"), SOURCE).unwrap();
+
+        let built =
+            build_app_from_project(dir.path(), "17.0.34.45391", "2026-06-16T00:00:00Z").unwrap();
+
+        let entry = |name: &str| {
+            let bytes = al_symbols::app_inspect::read_app_entry(&built.bytes, name).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(entry("SymbolReference.json").contains("Greet"));
+        assert_eq!(entry("src/Demo.al").trim_start_matches('\u{feff}'), SOURCE);
+
+        let broken = SOURCE.replace("Greet()", "Greet(");
+        std::fs::write(dir.path().join("Demo.al"), broken).unwrap();
+        let result =
+            build_verified_app_from_project(dir.path(), "17.0.34.45391", "2026-06-16T00:00:00Z")
+                .unwrap();
+        assert_eq!(result.diagnostics[0].line, 4, "{:?}", result.diagnostics);
+    }
+
     #[test]
     fn missing_required_manifest_field_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -929,7 +979,7 @@ mod tests {
             &mut media,
         )
         .unwrap();
-        assert!(media.contains("LogoFileName=\"logo/logo.png\""));
+        assert!(media.contains("LogoFileName=\"logo.png\""));
         for (entry, expected) in [
             ("layout/layout/Customer.rdl", b"<Report />".as_slice()),
             ("logo/logo.png", b"PNG".as_slice()),
@@ -1098,7 +1148,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("Bodies.al"),
-            "codeunit 50100 Bodies { procedure NeedsText(): Text begin exit(7); end; procedure TakesOne(Value: Integer) begin end; procedure Caller() begin TakesOne(); end; }",
+            "codeunit 50100 Bodies { procedure NeedsText(): Text begin exit('7'); end; procedure TakesOne(Value: Integer) begin end; procedure Caller() begin TakesOne(1); end; }",
         )
         .unwrap();
 
@@ -1448,7 +1498,7 @@ pagecustomization "Local Card Custom" customizes "Local Card"
     }
 
     #[test]
-    fn verified_build_warns_on_invalid_local_call_and_return_contracts() {
+    fn verified_build_refuses_invalid_local_calls_and_returns() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("app.json"),
@@ -1465,8 +1515,8 @@ pagecustomization "Local Card Custom" customizes "Local Card"
 
         let result =
             build_verified_app_from_project(dir.path(), "test", "2026-01-01T00:00:00Z").unwrap();
-        assert!(result.app.is_some());
-        for code in ["ALN2201", "ALN2205"] {
+        assert!(result.app.is_none());
+        for code in ["AL0122", "AL0135"] {
             assert!(
                 result
                     .diagnostics

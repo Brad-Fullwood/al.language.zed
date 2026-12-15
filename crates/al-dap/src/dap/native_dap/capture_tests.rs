@@ -64,7 +64,7 @@ fn build_state(
         impl Fn(String) -> TokenFut + Send + Sync + 'static,
         impl Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
         impl Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-        impl Fn(PathBuf) -> super::test_support::CompileFut + Send + Sync + 'static,
+        impl Fn(PathBuf, bool) -> super::test_support::CompileFut + Send + Sync + 'static,
         impl Fn(&Path) -> Result<Option<PathBuf>, String> + Send + Sync + 'static,
     >,
     tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -159,7 +159,7 @@ where
     Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     R: Fn(&str, i64) -> Option<ResolvedObject> + Send + Sync + 'static,
     P: Fn(i32, i32) -> Option<crate::dap::native_dap::ResolvedSource> + Send + Sync + 'static,
-    C: Fn(PathBuf) -> CompileFut + Send + Sync + 'static,
+    C: Fn(PathBuf, bool) -> CompileFut + Send + Sync + 'static,
     CompileFut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     A: Fn(&Path) -> Result<Option<PathBuf>, String> + Send + Sync + 'static,
 {
@@ -763,6 +763,67 @@ async fn failed_finish_after_server_finish_gives_no_retry_advice() {
         "{text}"
     );
     assert!(!text.contains("retry"), "{text}");
+}
+
+#[tokio::test]
+async fn a_capture_whose_request_ended_first_is_retired_without_retry_advice() {
+    let rig = rig().await;
+    let reads = rig.token_reads.clone();
+    let (state, mut events) = build_state(
+        rig.project.path(),
+        &rig.store,
+        &reads,
+        super::test_support::allow_every_target(),
+        Duration::from_millis(5),
+    );
+    mock_op(
+        &rig,
+        "attach",
+        ResponseTemplate::new(200).set_body_string("NextSessionOnTenant"),
+    )
+    .await;
+    Mock::given(path("/BC/snapshotdebugger/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Started"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    for operation in ["status", "finish"] {
+        mock_op(&rig, operation, ResponseTemplate::new(404)).await;
+    }
+
+    send(&state, "initialize", json!({})).await;
+    let (_, frames) = send(&state, "attach", attach_args(&rig, json!({}))).await;
+    assert_eq!(response(&frames)["success"], true, "{frames:?}");
+    let (_, frames) = send(&state, "configurationDone", json!({})).await;
+    assert_eq!(response(&frames)["success"], true, "{frames:?}");
+
+    let reported = async {
+        while let Some(body) = events.recv().await {
+            if String::from_utf8_lossy(&body).contains("request ended first") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reported)
+        .await
+        .expect("the poll reports that the request ended");
+    let (terminate, frames) = send(&state, "disconnect", json!({})).await;
+    assert!(terminate);
+    let text = output_text(&frames);
+    assert!(text.contains("request ended first"), "{text}");
+    assert!(!text.contains("can retry"), "{text}");
+    let record = saved_record(&rig.store);
+    assert!(record["finishedAt"].is_u64(), "{record}");
+
+    // The poll stopped at the first 404.
+    let sent = rig.server.received_requests().await.unwrap();
+    let count = |operation: &str| {
+        sent.iter()
+            .filter(|request| request.url.path().ends_with(operation))
+            .count()
+    };
+    assert_eq!((count("status"), count("finish")), (2, 1));
 }
 
 #[tokio::test]

@@ -669,6 +669,587 @@ async fn run_batch_without_coverage_is_unchanged_static() {
     );
 }
 
+/// A project with codeunit 50110, whose `Good` passes and `Bad` fails, and
+/// codeunit 50112, where `NeedsServer` keeps the whole codeunit on live BC.
+async fn ws_with_selection_codeunits(tmp: &tempfile::TempDir) -> std::sync::Arc<Workspace> {
+    let ws = std::sync::Arc::new(empty_ws());
+    install_empty_project(&ws, tmp.path()).await;
+    install_test_result_store(&ws, tmp).await;
+    for (file, source) in [
+        (
+            "Selection.Codeunit.al",
+            r#"codeunit 50110 "Tests For Selection"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure Good()
+    begin
+    end;
+
+    [Test]
+    procedure Bad()
+    begin
+        Error('Planted failure');
+    end;
+}
+"#,
+        ),
+        (
+            "Mixed.Codeunit.al",
+            r#"codeunit 50112 "Mixed Live Tests"
+{
+    Subtype = Test;
+
+    [Test]
+    procedure Local()
+    begin
+    end;
+
+    [Test]
+    procedure NeedsServer()
+    var
+        Client: HttpClient;
+        Response: HttpResponseMessage;
+    begin
+        Client.Get('https://example.invalid', Response);
+    end;
+}
+"#,
+        ),
+    ] {
+        let path = tmp.path().join(file);
+        std::fs::write(&path, source).unwrap();
+        ws.file_index.add_file(path, source.to_string());
+    }
+    ws
+}
+
+/// A codeunit of a symbol package: one helper procedure and, for a test
+/// codeunit, the test method `Packaged`.
+fn package_codeunit(id: i32, name: &str, test: bool) -> al_symbols::SymbolEntry {
+    use al_symbols::{AttributeSymbol, MethodSymbol, ObjectKind, PropertyValue, SymbolEntry};
+    let method = |name: &str, attributes: &[&str]| MethodSymbol {
+        name: name.to_string(),
+        attributes: attributes
+            .iter()
+            .map(|attribute| AttributeSymbol {
+                name: attribute.to_string(),
+                arguments: Vec::new(),
+            })
+            .collect(),
+        parameters: Vec::new(),
+        return_type: None,
+        is_local: false,
+    };
+    let mut methods = vec![method("Helper", &[])];
+    let mut properties = Vec::new();
+    if test {
+        methods.push(method("Packaged", &["Test"]));
+        properties.push(PropertyValue {
+            name: "Subtype".to_string(),
+            value: "Test".to_string(),
+        });
+    }
+    SymbolEntry {
+        kind: ObjectKind::Codeunit,
+        id,
+        name: name.to_string(),
+        package: "Dep Probe".to_string(),
+        methods,
+        properties,
+        ..Default::default()
+    }
+}
+
+/// `(codeunit name, method, status)` of every reported test, in answer order.
+fn reported_tests(result: &serde_json::Value) -> Vec<(String, String, String)> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    result["summaries"]
+        .as_array()
+        .expect("summaries array")
+        .iter()
+        .flat_map(|suite| {
+            suite["methods"]
+                .as_array()
+                .expect("methods array")
+                .iter()
+                .map(|method| {
+                    (
+                        text(&suite["name"]),
+                        text(&method["name"]),
+                        text(&method["status"]),
+                    )
+                })
+        })
+        .collect()
+}
+
+fn routed_methods(result: &serde_json::Value) -> Vec<String> {
+    result["routing"]
+        .as_array()
+        .expect("routing array")
+        .iter()
+        .map(|entry| entry["methodName"].as_str().unwrap_or("<none>").to_string())
+        .collect()
+}
+
+/// "Run selected" sends the codeunit node and a method under it. The method
+/// used to replace the codeunit, so the failing method was left out.
+#[tokio::test]
+async fn run_batch_runs_the_whole_codeunit_when_a_method_of_it_is_also_named() {
+    for methods in [
+        serde_json::json!([null, "Good"]),
+        serde_json::json!(["Good", null]),
+        serde_json::json!(["BAD", null]),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = ws_with_selection_codeunits(&tmp).await;
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({
+                "codeunitIds": [50110, 50110],
+                "methodNames": methods,
+                "junitOut": "junit.xml",
+                "coverage": true,
+            }),
+        )
+        .await;
+        let result = response.result.unwrap_or_else(|| {
+            panic!("{methods}: {:?}", response.error);
+        });
+
+        let suite = "Tests For Selection".to_string();
+        assert_eq!(
+            reported_tests(&result),
+            [
+                (suite.clone(), "Good".to_string(), "pass".to_string()),
+                (suite, "Bad".to_string(), "fail".to_string()),
+            ],
+            "{methods}"
+        );
+        assert_eq!(
+            result["totals"],
+            serde_json::json!({"total": 2, "passed": 1, "failed": 1, "skipped": 0}),
+            "{methods}"
+        );
+        assert_eq!(routed_methods(&result), ["Good", "Bad"], "{methods}");
+        assert_eq!(
+            result["coverage"]["files"][0]["executedLines"],
+            serde_json::json!([7, 12, 13]),
+            "{methods}: both methods count in the coverage"
+        );
+
+        let junit = std::fs::read_to_string(tmp.path().join("junit.xml")).unwrap();
+        assert_eq!(junit.matches("<testcase ").count(), 2, "{methods}: {junit}");
+        assert_eq!(junit.matches("<failure").count(), 1, "{methods}: {junit}");
+
+        let history = dispatch_tests_last_results(&ws, 2, &serde_json::json!({})).await;
+        let history = history.result.expect("history")["results"].clone();
+        let mut recorded: Vec<_> = history
+            .as_array()
+            .expect("results array")
+            .iter()
+            .map(|record| record["methodName"].as_str().unwrap().to_string())
+            .collect();
+        recorded.sort();
+        assert_eq!(recorded, ["Bad", "Good"], "{methods}");
+    }
+}
+
+/// AL names ignore case and may be written quoted. Both spellings name the
+/// declared method, and the answer uses the declared spelling.
+#[tokio::test]
+async fn run_batch_reports_the_declared_spelling_of_a_method() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    for name in ["good", "\"Good\""] {
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({"codeunitIds": [50110], "methodNames": [name]}),
+        )
+        .await;
+        let result = response.result.expect("result");
+        assert_eq!(
+            reported_tests(&result),
+            [(
+                "Tests For Selection".to_string(),
+                "Good".to_string(),
+                "pass".to_string()
+            )],
+            "{name}"
+        );
+        assert_eq!(routed_methods(&result), ["Good"], "{name}");
+    }
+    let duplicate = dispatch_tests_run_batch(
+        &ws,
+        1,
+        &serde_json::json!({
+            "codeunitIds": [50110, 50110],
+            "methodNames": ["Good", "\"GOOD\""],
+        }),
+    )
+    .await;
+    assert_invalid_params(duplicate, "duplicate test request at codeunitIds[1]");
+}
+
+#[tokio::test]
+async fn run_batch_applies_the_filter_to_a_codeunit_and_a_method_of_it() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    for methods in [
+        serde_json::json!([null, "Good"]),
+        serde_json::json!(["Good", null]),
+    ] {
+        let run = |filter: &str| {
+            let params = serde_json::json!({
+                "codeunitIds": [50110, 50110],
+                "methodNames": methods.clone(),
+                "filter": filter,
+            });
+            let ws = std::sync::Arc::clone(&ws);
+            async move { dispatch_tests_run_batch(&ws, 1, &params).await }
+        };
+        let result = run("b*").await.result.expect("result");
+        assert_eq!(routed_methods(&result), ["Bad"]);
+        assert_eq!(result["totals"]["failed"], 1);
+        assert_eq!(result["totals"]["total"], 1);
+        assert_invalid_params(run("Zz*").await, "matched no requested test methods");
+    }
+}
+
+/// Logic tests and record tests run in two sessions. Without `parallel` the
+/// second waits for the first, so the request lasts at least as long as both
+/// tests together.
+#[tokio::test]
+async fn run_batch_without_parallel_runs_logic_and_record_tests_one_after_the_other() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::sync::Arc::new(ws_with_project(&tmp).await);
+    for (file, source) in [
+        (
+            "Entry.Table.al",
+            "table 50140 \"Busy Entry\"\n{\n    fields\n    {\n        field(1; \"No.\"; Integer) { }\n    }\n    keys\n    {\n        key(PK; \"No.\") { }\n    }\n}\n",
+        ),
+        (
+            "Logic.Codeunit.al",
+            "codeunit 50141 \"Busy Logic\"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Logic()\n    var\n        I: Integer;\n    begin\n        while I < 40000 do I += 1;\n    end;\n}\n",
+        ),
+        (
+            "Records.Codeunit.al",
+            "codeunit 50142 \"Busy Records\"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Records()\n    var\n        Entry: Record \"Busy Entry\";\n        I: Integer;\n    begin\n        Entry.Init();\n        while I < 40000 do I += 1;\n    end;\n}\n",
+        ),
+    ] {
+        ws.file_index.add_file(tmp.path().join(file), source.to_string());
+    }
+    let start = std::time::Instant::now();
+    let response =
+        dispatch_tests_run_batch(&ws, 1, &serde_json::json!({"codeunitIds": [50141, 50142]})).await;
+    let elapsed = start.elapsed().as_millis() as u64;
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("{:?}", response.error));
+    assert_eq!(result["totals"]["passed"], 2, "{result}");
+    let decisions: Vec<_> = result["routing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| route["decision"].as_str().unwrap())
+        .collect();
+    assert_eq!(decisions, ["interp", "interpRecord"]);
+    let in_tests: u64 = result["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|summary| summary["methods"][0]["durationMs"].as_u64().unwrap())
+        .sum();
+    assert!(in_tests > 0);
+    assert!(
+        elapsed >= in_tests,
+        "the tests took {in_tests} ms and the request {elapsed} ms"
+    );
+}
+
+/// One live-only method keeps its whole codeunit on live BC. Every method of
+/// it is reported by name, and the other codeunit still runs here.
+#[tokio::test]
+async fn run_batch_keeps_local_results_beside_a_codeunit_with_a_live_only_method() {
+    for (ids, methods) in [
+        (
+            serde_json::json!([50110, 50112, 50112]),
+            serde_json::json!([null, "Local", null]),
+        ),
+        (
+            serde_json::json!([50112, 50110, 50112]),
+            serde_json::json!([null, null, "Local"]),
+        ),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = ws_with_selection_codeunits(&tmp).await;
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({"codeunitIds": ids, "methodNames": methods}),
+        )
+        .await;
+        let result = response.result.expect("result");
+        let mut reported = reported_tests(&result);
+        reported.sort();
+        let entry = |suite: &str, method: &str, status: &str| {
+            (suite.to_string(), method.to_string(), status.to_string())
+        };
+        assert_eq!(
+            reported,
+            [
+                entry("Mixed Live Tests", "Local", "skip"),
+                entry("Mixed Live Tests", "NeedsServer", "skip"),
+                entry("Tests For Selection", "Bad", "fail"),
+                entry("Tests For Selection", "Good", "pass"),
+            ],
+            "{ids}"
+        );
+        assert_eq!(routed_methods(&result).len(), 4, "{ids}");
+        assert_eq!(
+            result["summaries"][0]["id"], ids[0],
+            "codeunits are reported in the order they were requested"
+        );
+    }
+}
+
+/// A method the codeunit does not declare fails by name. Asking for the whole
+/// codeunit as well does not hide it, and a live route does not skip it.
+#[tokio::test]
+async fn run_batch_fails_an_undeclared_method_beside_the_whole_codeunit() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    for (codeunit, others) in [(50110, "fail"), (50112, "skip")] {
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({
+                "codeunitIds": [codeunit, codeunit],
+                "methodNames": ["Nope", null],
+            }),
+        )
+        .await;
+        let result = response.result.expect("result");
+        let reported = reported_tests(&result);
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert_eq!(reported[1].2, others, "{reported:?}");
+        assert_eq!(
+            (reported[2].1.as_str(), reported[2].2.as_str()),
+            ("Nope", "fail"),
+            "{reported:?}"
+        );
+        assert_eq!(routed_methods(&result).len(), 3);
+    }
+}
+
+/// Two reports to one file left only the coverage in it, and a folder at the
+/// second path failed the request after the first report was written. The
+/// paths are checked as a set before any test runs.
+#[tokio::test]
+async fn run_batch_refuses_report_paths_that_cannot_all_be_written() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("reports/folder.xml")).unwrap();
+    std::fs::write(root.join("reports/old.xml"), "earlier report").unwrap();
+    std::fs::hard_link(root.join("reports/old.xml"), root.join("reports/twin.xml")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("reports"), root.join("linked")).unwrap();
+
+    let absolute = root.join("reports/old.xml").display().to_string();
+    let same_file = "name the same file";
+    let mut cases = vec![
+        ("reports/new.xml", "reports/new.xml", same_file),
+        ("reports/old.xml", "./reports/../reports/old.xml", same_file),
+        ("reports/old.xml", absolute.as_str(), same_file),
+        ("reports/new", "reports/new/coverage.xml", "is a folder of"),
+        ("reports/new/junit.xml", "reports/new", "is a folder of"),
+        (
+            "reports/old.xml",
+            "reports/folder.xml",
+            "not a regular file",
+        ),
+        (
+            "reports/folder.xml",
+            "reports/new.xml",
+            "not a regular file",
+        ),
+        (
+            "reports/new.xml",
+            "reports/old.xml/deep/c.xml",
+            "not a folder",
+        ),
+    ];
+    if cfg!(unix) {
+        cases.push(("reports/old.xml", "reports/twin.xml", same_file));
+        cases.push(("reports/old.xml", "linked/old.xml", same_file));
+        cases.push(("linked/new.xml", "reports/new.xml", same_file));
+    }
+    for (junit, cobertura, expected) in cases {
+        let response = dispatch_tests_run_batch(
+            &ws,
+            1,
+            &serde_json::json!({
+                "codeunitIds": [50110],
+                "junitOut": junit,
+                "coberturaOut": cobertura,
+            }),
+        )
+        .await;
+        let case = format!("{junit} and {cobertura}");
+        let error = response.error.unwrap_or_else(|| panic!("{case}: accepted"));
+        assert_eq!(error.code, error_codes::INVALID_PARAMS, "{case}: {error}");
+        assert!(error.message.contains(expected), "{case}: {error}");
+    }
+
+    let mut left: Vec<_> = std::fs::read_dir(root.join("reports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["folder.xml", "old.xml", "twin.xml"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("reports/old.xml")).unwrap(),
+        "earlier report"
+    );
+    let history = dispatch_tests_last_results(&ws, 2, &serde_json::json!({})).await;
+    assert_eq!(
+        history.result.expect("history")["results"],
+        serde_json::json!([]),
+        "a refused request runs no test"
+    );
+}
+
+/// An ordinary codeunit and an ID nothing declares were both skipped with the
+/// text for a test that needs a live server, so a misspelled ID looked like a
+/// missing Business Central. Neither can run anywhere, and nothing runs.
+#[tokio::test]
+async fn run_batch_refuses_a_codeunit_without_tests_and_an_id_nothing_declares() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    let ordinary = tmp.path().join("Ordinary.Codeunit.al");
+    ws.file_index.add_file(
+        ordinary.clone(),
+        "codeunit 50100 Ordinary { procedure Foo() begin end; }".to_string(),
+    );
+    ws.symbols
+        .add_entries(&[package_codeunit(50301, "Pkg Ordinary", false)]);
+
+    for (id, expected) in [
+        (
+            50100,
+            format!(
+                "codeunit 50100 'Ordinary' is not a test codeunit: it has neither \
+                 'Subtype = Test' nor a [Test] procedure ({})",
+                ordinary.display()
+            ),
+        ),
+        (
+            50301,
+            "codeunit 50301 'Pkg Ordinary' is not a test codeunit: it has neither \
+             'Subtype = Test' nor a [Test] procedure (package 'Dep Probe')"
+                .to_string(),
+        ),
+        (
+            59999,
+            "no codeunit with ID 59999 in the workspace or its loaded symbol packages".to_string(),
+        ),
+    ] {
+        let alone = dispatch_tests_run(&ws, 1, &serde_json::json!({"codeunit": id})).await;
+        let beside_a_test = dispatch_tests_run_batch(
+            &ws,
+            2,
+            &serde_json::json!({"codeunitIds": [50110, id], "junitOut": "junit.xml"}),
+        )
+        .await;
+        for response in [alone, beside_a_test] {
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{id} was accepted"));
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{id}: {error}");
+            assert!(error.message.contains(&expected), "{id}: {error}");
+        }
+    }
+
+    assert!(!tmp.path().join("junit.xml").exists());
+    let history = dispatch_tests_last_results(&ws, 3, &serde_json::json!({})).await;
+    assert_eq!(
+        history.result.expect("history")["results"],
+        serde_json::json!([]),
+        "the valid codeunit of a refused request does not run"
+    );
+}
+
+/// A test that only a package declares may pass on a server, so it stays a
+/// skip. The answer names the package, where a test of the project that needs
+/// a server has only the plain reason.
+#[tokio::test]
+async fn run_batch_names_the_package_of_a_test_it_has_no_source_for() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = ws_with_selection_codeunits(&tmp).await;
+    ws.symbols
+        .add_entries(&[package_codeunit(50300, "Pkg Tests", true)]);
+
+    let response = dispatch_tests_run_batch(
+        &ws,
+        1,
+        &serde_json::json!({
+            "codeunitIds": [50300, 50112],
+            "methodNames": [null, "NeedsServer"],
+        }),
+    )
+    .await;
+    let result = response.result.expect("a package test is a skip");
+    assert_eq!(
+        reported_tests(&result),
+        [
+            ("Pkg Tests", "Packaged", "skip"),
+            ("Mixed Live Tests", "NeedsServer", "skip"),
+        ]
+        .map(|(codeunit, method, status)| (
+            codeunit.to_string(),
+            method.to_string(),
+            status.to_string()
+        ))
+    );
+    let reason = |suite: usize| {
+        result["summaries"][suite]["methods"][0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let message = al_test::test_runner::LIVE_BC_SKIP_MESSAGE;
+    assert_eq!(
+        reason(0),
+        format!(
+            "{message}. Codeunit 50300 'Pkg Tests' is in package 'Dep Probe', which \
+             has no source to run locally"
+        )
+    );
+    assert_eq!(reason(1), message);
+
+    let response = dispatch_tests_run_batch(
+        &ws,
+        2,
+        &serde_json::json!({"codeunitIds": [50300], "methodNames": ["Helper"]}),
+    )
+    .await;
+    let result = response.result.expect("a missing method is a test failure");
+    assert_eq!(
+        reported_tests(&result),
+        [(
+            "Pkg Tests".to_string(),
+            "Helper".to_string(),
+            "fail".to_string()
+        )],
+        "the package lists its test methods, and this is not one of them"
+    );
+}
+
 #[tokio::test]
 async fn run_batch_no_project_returns_error() {
     let ws = std::sync::Arc::new(empty_ws());
@@ -1221,6 +1802,7 @@ fn freeze_routing_decision_wire_format() {
 
 #[test]
 fn routing_details_report_actual_codeunit_backend_and_aggregation_reason() {
+    use al_analysis::queries::tests::{TestCodeunit, TestProcedure};
     use al_test::router::{ClassifyResult, RoutingDecision, RoutingReason};
     use al_test::session::TestId;
 
@@ -1244,13 +1826,27 @@ fn routing_details_report_actual_codeunit_backend_and_aggregation_reason() {
             }],
         },
     ];
-    let requested = vec![TestId {
+    let requested = [TestId {
         codeunit_id: 50100,
-        codeunit_name: "Mixed Tests".to_string(),
+        codeunit_name: "50100".to_string(),
         method_name: None,
     }];
+    let test = |name: &str, line| TestProcedure {
+        name: name.to_string(),
+        line,
+        handler_functions: Vec::new(),
+    };
+    let discovered = std::sync::Arc::new(TestCodeunit {
+        name: "Mixed Tests".to_string(),
+        id: 50100,
+        file: "Mixed.Codeunit.al".to_string(),
+        tests: vec![test("PureMethod", 5), test("HttpMethod", 10)],
+        test_initializers: Vec::new(),
+        test_cleanups: Vec::new(),
+    });
+    let selection = al_test::TestSelection::resolve(&requested, &[discovered], None).unwrap();
 
-    let routing = test_routing_details(&classifications, &requested);
+    let routing = test_routing_details(&classifications, &selection);
     assert_eq!(routing.len(), 2);
     assert_eq!(routing[0]["classifiedDecision"], "interp");
     assert_eq!(routing[0]["decision"], "liveBc");

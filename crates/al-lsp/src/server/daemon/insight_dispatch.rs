@@ -198,7 +198,7 @@ fn scoped_graph_nodes(
     scope: super::scope::Scope,
 ) -> std::collections::HashSet<usize> {
     let names = super::scope::workspace_object_names(workspace);
-    let own = |name: &str| names.contains(&name.to_lowercase());
+    let own = |name: &str| names.contains(&name.identifier_key());
     match scope {
         super::scope::Scope::All => al_insight::search::graph_slice(graph, |_| true, false),
         super::scope::Scope::Packages => {
@@ -432,7 +432,7 @@ fn resolve_impact_symbol(workspace: &Workspace, symbol: &str) -> SymbolResolutio
         entry
             .value()
             .iter()
-            .any(|info| info.name.eq_ignore_ascii_case(&object))
+            .any(|info| info.name.is_identifier(&object))
     });
     if entries.is_empty() && !in_workspace_files {
         let candidates = unknown_symbol_candidates(workspace, &object);

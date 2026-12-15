@@ -82,7 +82,9 @@ either feature until it can provide the full behavior itself.
 
 **Launch** (`native_dap/`):
 1. **Compile** through the shared build service: `alc` when the toolchain is found, else verified native.
-   `al.useOfficialCompiler` in persisted project settings forces either.
+   `al.useOfficialCompiler` in persisted project settings forces either. A native build needs
+   `allowUnverifiedNative: true` in the launch configuration. Without it the launch stops before the
+   compile and names the missing toolchain and the field, as `publish` does.
 2. **Authenticate** (OAuth callback / env token).
 3. **Publish** the `.app` to BC (`POST …/dev/apps`). A missing `.app` fails the launch with a clear
    error rather than silently debugging a stale build.
@@ -101,6 +103,11 @@ either feature until it can provide the full behavior itself.
    `HubConnected` once the browser session opens. The client then sends its breakpoints and
    `configurationDone`. BC answers `AddBreakpoint` with null before that point.
    `breakOnError` and `breakOnRecordWrite` travel in `DebugAdapterConfigurationDone`, not in an attach.
+
+**A web service attach after a publish:** call the app's API once before attaching. On BC 29.1 the first
+request to the API after a publish binds the debugger and detaches it about 20 ms later, without a
+stop, and still answers 200 (3 of 3 attempts). After one earlier call the attach stopped at the
+breakpoint (2 of 2).
 
 **Attach** skips compile/publish and connects to an existing session. It calls the hub's `Attach` with
 `breakOnNextClient`, `sessionId` and `userId`, then sends `breakOnError`/`breakOnRecordWrite` in
@@ -191,21 +198,32 @@ shapes with a warning. Not yet checked against a live service.
   snapshots. A sampling profile (`--kind sampling`, the default, interval 50, 100 or 150 ms) needs
   snapshot API version 3.0 and `stop` saves `<context>.alcpuprofile` from the zip. An instrumentation
   profile (`--kind instrumentation`) returns a snapshot zip that is saved but not converted to an
-  `.alcpuprofile`. `analyze` reads the file (Chrome DevTools format) as the AL extension does. A Sampling
+  `.alcpuprofile`, because the conversion needs the AL compilation. `snapshot show <zip>` reads it.
+  `stop` reports a `state` for what was captured (`measured`, `estimated`, `empty`, `invalid` or
+  `notConverted`) and keeps every file it received. `analyze` gives the same `state`, a `timingSource`
+  (`timeDeltas`, `sampleExecutionTimes` or `hitCount`) and a `message`, and exits with code 1 for
+  `empty` and `invalid`. The server's answer when no session ran, `{"kind":1}`, is `empty`. JSON that
+  is no CPU profile is `invalid`. `analyze` reads the file (Chrome DevTools format) as the AL extension does. A Sampling
   profile (`kind` 1) gives node `samples[t]` the self time `timeDeltas[t]`, and a total of self plus its
   children. Other profiles take the time of a node from `sampleExecutionTimes` (inclusive, self is
-  inclusive minus children), with hit counts as a fallback when timing data is absent. Times are
+  inclusive minus children), with 1 ms per hit as a fallback when timing data is absent, which gives the state `estimated`. Times are
   microseconds, confirmed by a Sampling capture on the CDX Sandbox (9010 bytes, 17 nodes, 4 samples).
   See also
   [analysis-and-insight](./analysis-and-insight.md) for mapping hotspots to source.
 - **Snapshots (`snapshot/`):** the snapshot debugger zip reader, the session store that remembers a
   started session between commands, and `save_finished_snapshot`. The REST calls (attach, status,
   finish) are in `al-dap` (`bc_debug/snapshot_debugger.rs`).
+  A `WebServiceClient` profile covers one request, and `profile stop` works after it has ended. On BC
+  29.1 a request of 0.2 s gave an empty profile at the 50 ms interval, one of 2 s gave 25 samples.
 - **Snapshot capture and replay:** an `attach` with `"snapshot": "capture"` records a snapshot
   instead of debugging, and a `launch` with `snapshotFileName` replays a zip. The CLI is
   `al-explorer snapshot start|status|finish|list|show` and the MCP tool is `al_snapshot`. See
   [snapshot-debugging](./snapshot-debugging.md). This is Business Central's snapshot debugger, not
   the `test-snapshot` feature in [native-test-runtime](./native-test-runtime.md).
+  `request_mode.rs` decides between launch, attach, capture and replay. The Zed extension compiles
+  the same file, and the schema states the same rules. A blank or non-string `snapshot`,
+  `snapshotFileName` or `request`, `snapshot` on a launch, `snapshotFileName` on an attach, and both
+  fields together are errors before any sign-in or compile.
 
 ## Zed integration
 
@@ -214,7 +232,7 @@ proxy via `al.useOfficialDap`. Debug configs are authored with the bundled snipp
 against `debug_adapter_schemas/al.json`, which exposes the native adapter's consumed launch fields
 (authentication, breakOnError/Next/RecordWrite, environmentType/Name, tenant,
 server/serverInstance/port, launchBrowser, startupObjectType/Id, schemaUpdateMode,
-dependencyPublishingOption, and validateServerCertificate) and the snapshot fields (`snapshot`,
+dependencyPublishingOption, allowUnverifiedNative, and validateServerCertificate) and the snapshot fields (`snapshot`,
 `userId`, `snapshotVerbosity`, `snapshotOutputPath`, `snapshotFileName`, `snapshotPort`,
 `allowProduction`, see [snapshot-debugging](./snapshot-debugging.md)). Zed consumes the schema's optional
 `build` field when a user explicitly supplies one. Generated launch scenarios leave it empty:
@@ -229,7 +247,7 @@ one continuous debugging session rather than isolated commands.
 
 | `cmd` | Relevant parameters | Result/effect |
 | --- | --- | --- |
-| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication. The session waits for the next Web client session, so `breakOnNext` and `sessionId` are refused. |
+| `start` | `config?`, `accessToken?`, or inline BC connection fields | Connect using the named project debug configuration (or the first AL configuration) and retain the session. Callers can instead supply `tenant`/`environmentName` for BC online or `server`/`serverInstance` for on-prem, plus authentication. The session waits for the next Web client session, so `breakOnNext` and `sessionId` are refused. A project configuration is refused when it has `request` `attach`, `snapshot`, `snapshotFileName`, a `sessionId` or a `breakOnNext` other than `WebClient`. The error names the request to send through the debug adapter, and the retained session stays. |
 | `breakpoint` | `file`, `line`, `condition?`, `objectType?`, `objectId?` | Replace the breakpoints for that file and return BC verification details. Object metadata is normally resolved from the workspace index. |
 | `state` | | Return running/paused status, current location, variables, session ID, and thread ID. Calling it also drains pending BC break events. `warnings` lists, once, each queued breakpoint Business Central did not arm when the session bound, with its reason. After a fatal debugger error from Business Central, this and every other command return that error until `stop`. |
 | `stack` | | Return the complete BC call-stack payload for the current stop, enriched with a zero-based `frameId` for follow-up inspection. `StatementSpan` lines are Business Central's zero-based lines inside the object. `fileLine` is the one-based line in the AL file that `state` shows. |
@@ -264,7 +282,7 @@ without waiting for `DebugAdapterConfigurationDone`, so the daemon checks for th
 after `start` instead of waiting for the next command.
 
 This is a structured MCP control plane, not a second wire-level DAP endpoint. Zed's `launch`
-request owns the compile-and-publish convenience flow. `al_debug start` attaches to the configured
+request owns the compile-and-publish convenience flow. `al_debug start` connects to the configured
 BC debug service. A client can call `al_build` to produce a fresh artifact, but publishing that
 artifact is not part of `al_debug start` today. The target app must already be published, and the BC
 runtime must be available and authenticated. Connection details can come from `.zed/debug.json`,
@@ -275,7 +293,7 @@ runtime must be available and authenticated. Connection details can come from `.
 | Aspect | This project | Microsoft AL debugger |
 | --- | --- | --- |
 | Transport | native Rust DAP over stdio | external C# `EditorServices.Host` |
-| Compile for launch | `alc` when the toolchain is found, else the native compiler | `alc` + C# bridge |
+| Compile for launch | `alc` when the toolchain is found, else the native compiler with `allowUnverifiedNative` | `alc` + C# bridge |
 | BC connection | direct SignalR + REST | EditorServices proxy |
 | Conditional breakpoints | ✅ | ✅ |
 | Pause-while-running | ❌ (BC limitation) | ❌ (BC limitation) |
@@ -291,11 +309,17 @@ protocol handling to enforce
 can't. AL still *executes* on the BC runtime. The adapter controls and inspects that runtime and does
 not reimplement it.
 
-The service-backed contract is `make live-bc-contracts`. Its step that starts the test needs the TestRunnerHub client that is not built yet. It drives the real
-DAP framing and BC service through launch compilation, publication, attach,
-breakpoint verification, stack/scopes/locals, evaluation, step, continue, and
-disconnect. The profile requires explicit AAD configuration, test identity,
-breakpoint, evaluation expression, BC version, and bearer token. The default
+The adapter sends `initialized` after `launch` or `attach`, not after `initialize`: a live session
+sends it when Business Central reports the debugger attached, a snapshot replay sends it after the
+launch response. A client sends `launch` or `attach` right after the `initialize` response.
+`crates/al-test-harness/tests/dap_sequencing.rs` checks that order against a replay and against
+scripted adapters, without Business Central.
+
+The service-backed contract is `make live-bc-contracts`. It publishes the fixture, then drives the real
+DAP framing and BC service through attach with `breakOnNext` set to `WebServiceClient`, breakpoint
+verification, stack/scopes/locals, evaluation, step, continue, and disconnect. The request that
+binds and stops is a GET on the fixture's API page. The profile requires explicit AAD
+configuration, test identity, BC version, and bearer token. The default
 repository fixture supplies the test/breakpoint details from tenant and
 environment inputs. Missing external inputs exit as `UNAVAILABLE`, never passed.
 

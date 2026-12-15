@@ -66,7 +66,7 @@ pub enum AnalyzerDiscoveryError {
 /// First and last object ID of the AppSource ranges: the RSP range
 /// (1,000,000 to 69,999,999) and the app object range (70,000,000 to
 /// 74,999,999) are adjacent.
-const APPSOURCE_RANGE: (u64, u64) = (1_000_000, 74_999_999);
+const APPSOURCE_RANGE: (i64, i64) = (1_000_000, 74_999_999);
 
 /// Whether the project at `project_root` targets AppSource rather than a
 /// single tenant.

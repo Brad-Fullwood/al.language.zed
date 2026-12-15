@@ -226,8 +226,9 @@ Examples:
         /// Output .app path (default: output/PUBLISHER_NAME_VERSION.app in the project)
         #[arg(short, long)]
         out: Option<String>,
-        /// Add an authoritative Microsoft AL compiler (alc) compatibility check
-        /// before the always-on native verification and emission.
+        /// After the native checks pass, compile the source with the Microsoft
+        /// AL compiler (alc) and name the differences between its package and
+        /// the native one. An alc error stops the build, a difference does not.
         /// Requires a discovered toolchain (AL_TOOL_PATH or an installed ALTool).
         #[arg(long)]
         validate: bool,
@@ -242,15 +243,20 @@ Examples:
     #[command(after_help = "\
 Examples:
   al-explorer lint src/Customer.al
+  al-explorer lint src
   al-explorer lint --all
   al-explorer lint src/Sales.al --json")]
     Lint {
-        /// File or directory to lint (default: current dir with --all).
+        /// File or directory to lint. A directory covers the .al files below it.
         /// Accepts multiple path parts joined with spaces (handles $ZED_FILE expansion
         /// in Zed tasks where paths with spaces get split across multiple arguments).
-        #[arg(num_args = 0..)]
+        #[arg(
+            num_args = 0..,
+            conflicts_with = "all",
+            required_unless_present_any = ["all", "analyzers"],
+        )]
         file: Vec<String>,
-        /// Lint all .al files in the project directory
+        /// Lint all .al files in the project
         #[arg(long)]
         all: bool,
         /// Refused: lint never ran Microsoft's analyzers. Kept so old scripts
@@ -258,10 +264,18 @@ Examples:
         #[arg(long, hide = true)]
         analyzers: Option<String>,
     },
-    /// Format AL code
+    /// Format one AL file, stdin or the whole project
+    #[command(after_help = "\
+Examples:
+  al-explorer format src/Customer.al
+  al-explorer format src/Customer.al --check
+  al-explorer format --all --check")]
     Format {
-        /// File to format (use --stdin to read from stdin instead)
-        #[arg(conflicts_with_all = ["stdin", "all"])]
+        /// File to format. Use --all for the project or --stdin for piped text
+        #[arg(
+            conflicts_with_all = ["stdin", "all"],
+            required_unless_present_any = ["stdin", "all"],
+        )]
         file: Option<String>,
         /// Check formatting without modifying (exit 1 if different)
         #[arg(long)]
@@ -377,8 +391,13 @@ Examples:
     /// Parse an AL file and show parse info
     Parse { file: String },
     /// Compute cyclomatic/cognitive complexity metrics for AL file(s)
+    #[command(after_help = "\
+Examples:
+  al-explorer metrics src/Customer.al
+  al-explorer metrics --all")]
     Metrics {
-        /// File to analyse (omit with --all for workspace-wide)
+        /// File to analyse. Use --all for the project
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
         file: Option<String>,
         /// Analyse all .al files in the project directory
         #[arg(long)]
@@ -407,9 +426,21 @@ Examples:
     /// common annotations are applied by the dedicated `add-application-area`,
     /// `add-tooltips` and `add-data-classification` commands; this command lists
     /// diagnostics and applies any fixes the native analyzers register.
+    #[command(after_help = "\
+Examples:
+  al-explorer fix src/Customer.al
+  al-explorer fix --dry-run
+  al-explorer fix --all")]
     Fix {
-        /// File to fix
+        /// File to fix. With --dry-run and no file, the whole project is previewed
+        #[arg(
+            conflicts_with = "all",
+            required_unless_present_any = ["all", "dry_run"],
+        )]
         file: Option<String>,
+        /// Fix every .al file in the project
+        #[arg(long)]
+        all: bool,
         /// Preview changes without applying
         #[arg(long)]
         dry_run: bool,
@@ -446,6 +477,10 @@ Examples:
         /// Deploy incrementally through the RAD API instead of a full upload
         #[arg(long)]
         incremental: bool,
+        /// Publish a package built by the native emitter, which Microsoft's
+        /// compiler has not checked
+        #[arg(long)]
+        allow_unverified_native: bool,
     },
     /// Create a new AL project
     New {
@@ -539,10 +574,12 @@ Examples:
         /// Procedure name within the object
         #[arg(long)]
         procedure: Option<String>,
-        /// Table name — find events exposing this table as var
+        /// Table name: the events it publishes and the events with a var record
+        /// of it. With --object, keep only events with a var record of it
         #[arg(long)]
         table: Option<String>,
-        /// Field name filter
+        /// Keep events with a var record whose table has this field. With
+        /// --table, that table must have it
         #[arg(long)]
         field: Option<String>,
         /// Event name to trace downstream (requires --object)
@@ -824,9 +861,17 @@ Examples:
         hotspots: Vec<String>,
     },
     /// Sort AL object members (var, triggers, procedures) in canonical order
-    #[command(name = "sort-members")]
+    #[command(
+        name = "sort-members",
+        after_help = "\
+Examples:
+  al-explorer sort-members src/Customer.al
+  al-explorer sort-members src/Customer.al --dry-run
+  al-explorer sort-members --all --dry-run"
+    )]
     SortMembers {
-        /// File to sort (omit to sort all .al files)
+        /// File to sort. Use --all for the project
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
         file: Option<String>,
         /// Sort all .al files in the workspace
         #[arg(long)]
@@ -835,7 +880,7 @@ Examples:
         #[arg(long)]
         dry_run: bool,
     },
-    /// Rename .al files to the TypeId.Name.al convention (Codeunit50100.MyCodeunit.al)
+    /// Rename every .al file of the project to the TypeId.Name.al convention (Codeunit50100.MyCodeunit.al)
     #[command(name = "organize-files")]
     OrganizeFiles {
         /// Preview renames without applying
@@ -1011,9 +1056,29 @@ mod clap_wiring_tests {
         ));
         let cli = parse(&["snapshot", "finish", "--out", "caps"]).unwrap();
         assert!(
-            matches!(cli.command, Commands::Snapshot { subcmd: S::Finish { context, out, allow_production } }
+            matches!(cli.command, Commands::Snapshot { subcmd: S::Finish { context, out, wait_started: None, after: None, allow_production } }
             if context.is_none() && out.as_deref() == Some("caps") && !allow_production)
         );
+        let wait = |args: &[&str]| parse(&[&["snapshot", "finish"], args].concat());
+        let cli = wait(&["--wait-started", "60", "--after", "8"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Snapshot {
+                subcmd: S::Finish {
+                    wait_started: Some(60),
+                    after: Some(8),
+                    ..
+                }
+            }
+        ));
+        for refused in [
+            &["--after", "8"][..],
+            &["--wait-started", "0"],
+            &["--wait-started", "1801"],
+            &["--wait-started", "60", "--after", "541"],
+        ] {
+            assert!(wait(refused).is_err(), "{refused:?}");
+        }
         let cli = parse(&["snapshot", "finish", "--allow-production"]).unwrap();
         assert!(matches!(
             cli.command,

@@ -1292,6 +1292,7 @@ mod code_lens_command_wiring_tests {
             self_time_ms: 42.0,
             total_time_ms: 42.0,
             hit_count: 3,
+            estimated: false,
             file: Some(file_path.clone()),
             line: None,
         };
