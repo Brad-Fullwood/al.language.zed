@@ -25,6 +25,7 @@ else applies as it always has.
 | `al.appLocalFolderPaths` outside the project | Same, for additional symbol folders |
 | `al.nugetFeeds` | Every symbol package, including Base Application, comes from these URLs |
 | `al.useOnlyCustomFeeds` | Removes Microsoft's feeds, leaving only the configured ones |
+| `al.runLiveTests` | Lets the Run Test code lens execute code on the server of the launch configuration |
 | `launch.json` / `debug.json` on-premises `server` | Receives the cached Business Central token and, with `acceptInvalidCerts`, decides whether TLS is verified |
 | A `launch.json` or `debug.json` the parser rejects | Zed can still offer its scenarios to the debug adapter, so its servers are unknown to the record |
 | `al.dotnetPath` | Names the `dotnet` host the toolchain spawns |

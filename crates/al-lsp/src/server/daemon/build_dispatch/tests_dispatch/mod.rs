@@ -415,6 +415,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
     if let Some(config_name) = config_name {
         batch_params["config"] = serde_json::Value::String(config_name.to_string());
     }
+    live::forward_params(params, &mut batch_params);
     let batch_response = dispatch_tests_run_batch(workspace, id, &batch_params).await;
     if batch_response.error.is_some() {
         return batch_response;
@@ -487,9 +488,14 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
 /// - `codeunitIds`: `[i32]` (required)
 /// - `codeunitNames`: `[str]` (parallel-indexed; falls back to ID-as-string)
 /// - `methodNames`: `[str|null]` (parallel-indexed; omitted/null runs all methods)
-/// - `config`: str (named live-BC launch config; defaults to first)
+/// - `live`: bool (default false, run the tests that need Business Central on
+///   its server in place of reporting them as skipped)
+/// - `config`: str (named launch config of a live run; defaults to first)
+/// - `allowProduction`: bool, `company`: str, `debugContext`: str (hub
+///   connection of the debugger), `liveTimeoutMs`: u64 (all live tests
+///   together, default 30 minutes). Each needs `live`
 /// - `parallel`: bool (default false)
-/// - `timeoutMs`: u64 (default 30_000)
+/// - `timeoutMs`: u64 for each test (default 30_000, live tests 120_000)
 /// - `junitOut`: str (path to write JUnit XML)
 /// - `coberturaOut`: str (path to write Cobertura XML)
 /// - `filter`: str (case-insensitive method glob; `*` wildcard)
@@ -554,11 +560,13 @@ pub(crate) async fn dispatch_tests_run_batch(
         Ok(timeout) => timeout,
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
-    // `config` is still validated, but nothing reads a launch config here:
-    // tests routed to live BC are reported as skipped.
     if let Err(message) = optional_non_empty_string(params, "config") {
         return rpc_error(id, error_codes::INVALID_PARAMS, &message);
     }
+    let live_options = match live::LiveOptions::parse(params) {
+        Ok(options) => options,
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
     let junit_out = match optional_non_empty_string(params, "junitOut") {
         Ok(path) => path,
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
@@ -755,6 +763,26 @@ pub(crate) async fn dispatch_tests_run_batch(
         selection.partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::LiveBc);
     let (record_tests, interp_tests) = local_tests
         .partition(|codeunit| route_of(&routes, codeunit) == RoutingDecision::InterpRecord);
+    // Before any test starts, so a refused target runs nothing at all.
+    let live_server = match live_options {
+        Some(options) if live_tests.is_empty() => {
+            if options.debugger.is_some() {
+                return rpc_error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "'debugContext' has no test to stop in: every selected test runs locally, \
+                     `al-explorer test-classify` shows the route of each test",
+                );
+            }
+            None
+        }
+        Some(options) => match options.server(workspace, params).await {
+            Ok(server) => Some(server),
+            Err((code, message)) => return rpc_error(id, code, &message),
+        },
+        None => None,
+    };
+    let runs_live = live_server.is_some();
 
     let (tx, mut rx) = mpsc::channel::<TestEvent>(256);
     let units = ActiveUnits::new(&opts);
@@ -804,9 +832,8 @@ pub(crate) async fn dispatch_tests_run_batch(
         .collect::<std::collections::BTreeSet<_>>();
     let live_codeunits = live_codeunit_ids.len();
     if !live_tests.is_empty() {
-        // Tests routed to live BC are reported as skipped. No launch config is
-        // needed because nothing connects to BC (see LiveBcMode).
-        let mode = LiveBcMode::new();
+        // Without a server these tests are reported as skipped.
+        let mode = live_server.map_or_else(LiveBcMode::new, LiveBcMode::on);
         let tx_live = tx.clone();
         let opts_for_run = opts.clone();
         run_handles.push(tokio::spawn(async move {
@@ -817,7 +844,19 @@ pub(crate) async fn dispatch_tests_run_batch(
 
     let mut events: Vec<TestEvent> = Vec::new();
     let mut summaries: Vec<al_test::result::TestCodeunitResult> = Vec::new();
-    while let Some(ev) = rx.recv().await {
+    loop {
+        // Dropping `rx` on the way out ends the run on the server.
+        let received = tokio::select! {
+            received = rx.recv() => received,
+            () = live::client_gone(), if runs_live => {
+                return rpc_error(
+                    id,
+                    error_codes::REQUEST_CANCELLED,
+                    "the client closed its connection, so the live test run was ended",
+                );
+            }
+        };
+        let Some(ev) = received else { break };
         if let TestEvent::SuiteComplete { ref summary, .. } = ev {
             summaries.push(summary.clone());
         }
@@ -1027,6 +1066,10 @@ pub(crate) async fn dispatch_tests_run_batch(
             "skipped": skipped,
         },
     });
+    let failure_kinds = failure_kinds(&summaries);
+    if !failure_kinds.is_empty() {
+        result_obj["totals"]["failureKinds"] = serde_json::json!(failure_kinds);
+    }
     // Surface the interpreter's per-file executed-line and branch coverage
     // when it was requested. Absent entirely when coverage was off (existing
     // clients see exactly the prior shape).
@@ -1042,6 +1085,21 @@ pub(crate) async fn dispatch_tests_run_batch(
         error: None,
         ..Default::default()
     }
+}
+
+/// How many tests failed for a reason other than an AL assertion, by
+/// `failureKind`.
+fn failure_kinds(
+    summaries: &[al_test::result::TestCodeunitResult],
+) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for method in summaries.iter().flat_map(|summary| &summary.methods) {
+        let kind = method.failure_kind.map(serde_json::to_value);
+        if let Some(Ok(serde_json::Value::String(kind))) = kind {
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 /// Merge coverage gathered by the pure and record-enabled interpreter
@@ -1623,8 +1681,12 @@ pub(in crate::server::daemon) async fn dispatch_tests_mutate(
     }
 }
 
+mod live;
+pub(in crate::server::daemon) use live::for_client;
 mod snapshot;
 pub(in crate::server::daemon) use snapshot::*;
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod tests;

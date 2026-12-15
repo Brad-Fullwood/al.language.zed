@@ -379,6 +379,7 @@ fn outside_the_project(requested: &Path, root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::scratch_config::ScratchConfig;
 
     fn project(root: &Path) -> Vec<PathBuf> {
         vec![root.to_path_buf()]
@@ -578,36 +579,6 @@ mod tests {
         let workspace = Workspace::new();
         let error = resolve_within_project(&workspace, Path::new("/etc/hosts")).unwrap_err();
         assert!(error.contains("No project is loaded"), "{error}");
-    }
-
-    /// `XDG_CONFIG_HOME` points at a scratch directory, so a test decides trust
-    /// without reading or writing the user's own trust store. The variable is
-    /// process-wide, and every al-lsp test that sets it runs under
-    /// `serial_test::serial`, so a test that uses this one does too.
-    struct ScratchConfig {
-        _dir: tempfile::TempDir,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl ScratchConfig {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("XDG_CONFIG_HOME");
-            std::env::set_var("XDG_CONFIG_HOME", dir.path());
-            Self {
-                _dir: dir,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for ScratchConfig {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
     }
 
     /// A project whose `.alpackages` is a symlink to `outside`, which is what a

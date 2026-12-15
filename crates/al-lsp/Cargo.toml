@@ -79,6 +79,9 @@ serial_test = "3"
 # `initialize` and the in-process client then sends notifications.
 tower-service = "0.3"
 wiremock = "0.6"
+# The mock test runner hub of al-test.
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 tokio = { workspace = true, features = ["full"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 

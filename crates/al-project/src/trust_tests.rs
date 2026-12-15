@@ -434,6 +434,7 @@ fn the_settings_reference_marks_every_gated_key() {
         "al.appLocalFolderPaths",
         "al.nugetFeeds",
         "al.useOnlyCustomFeeds",
+        "al.runLiveTests",
         "al.dotnetPath",
     ] {
         let row = reference
@@ -459,6 +460,17 @@ fn an_untrusted_project_cannot_redirect_the_package_feeds() {
 
     assert!(evaluated.config.nuget_feeds.is_empty());
     assert!(!evaluated.config.use_only_custom_feeds);
+}
+
+#[test]
+fn an_untrusted_project_cannot_turn_on_live_tests() {
+    let _config = ScratchConfig::new();
+    let project = project_with_settings(r#"{"al.runLiveTests": true}"#);
+
+    let evaluated = evaluate(project.path()).unwrap();
+
+    assert!(!evaluated.config.run_live_tests);
+    assert!(evaluated.decision.advisory().is_some());
 }
 
 #[test]

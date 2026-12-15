@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::error::TestRunnerError;
 use crate::result::TestCodeunitResult;
-use crate::test_runner::TestRunnerClient;
+use crate::test_runner::{CodeunitRun, LiveServer, TestRunnerClient};
 
 #[derive(Debug, Clone)]
 pub struct SnapshotBreakpoint {
@@ -165,22 +165,33 @@ trait SnapshotTestRunner {
     ) -> Result<TestCodeunitResult, TestRunnerError>;
 }
 
-impl SnapshotTestRunner for TestRunnerClient {
+impl SnapshotTestRunner for LiveServer {
     async fn run_codeunit(
         &self,
         codeunit_id: i32,
         codeunit_name: &str,
         method: Option<&str>,
     ) -> Result<TestCodeunitResult, TestRunnerError> {
-        TestRunnerClient::run_codeunit(self, codeunit_id, codeunit_name, method).await
+        let deadline = tokio::time::Instant::now() + self.run_limit();
+        let methods = method.map(|method| vec![method.to_string()]);
+        let run = CodeunitRun {
+            codeunit_id,
+            codeunit_name,
+            methods: methods.as_deref(),
+            test_timeout: None,
+            deadline,
+        };
+        TestRunnerClient::connect(self, deadline)
+            .await?
+            .run_codeunit(run, std::future::pending())
+            .await
     }
 }
 
-/// Capture a snapshot on live BC with a test runner the caller connected
-/// through [`TestRunnerClient::connect`].
+/// Capture a snapshot of one test that runs on `runner`.
 pub async fn capture_live_snapshot(
     request: LiveSnapshotRequest,
-    runner: TestRunnerClient,
+    runner: LiveServer,
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError> {
     capture(
         &request,
@@ -440,7 +451,10 @@ mod tests {
                 accept_invalid_certs: false,
                 debug_args: serde_json::json!({}),
             },
-            debug: BcDebugConfig::from_dap_args(&serde_json::json!({})),
+            debug: BcDebugConfig {
+                environment_type: "OnPrem".to_string(),
+                ..BcDebugConfig::default()
+            },
             access_token: String::new(),
             codeunit_id: 50100,
             codeunit_name: "Snapshot Tests".to_string(),
@@ -450,7 +464,9 @@ mod tests {
             breakpoints: Vec::new(),
             timeout: Duration::from_secs(1),
         };
-        let error = capture_live_snapshot(request, TestRunnerClient)
+        let server = LiveServer::new(request.debug.clone(), String::new(), false)
+            .expect("an on-premises server");
+        let error = capture_live_snapshot(request, server)
             .await
             .expect_err("empty breakpoints must fail");
         assert!(matches!(error, SnapshotCaptureError::MissingBreakpoints));
@@ -1279,9 +1295,7 @@ mod tests {
         assert!(connected.get(), "the runner connects first");
     }
 
-    /// A runner that fails to connect with `LiveBcNotImplemented`, the error
-    /// `TestRunnerClient::connect` returns today. The capture fails with that
-    /// `Test` error and never starts the debug session, so no BC debugger is
+    /// A runner that fails to connect. The capture fails with its `Test` error and never starts the debug session, so no BC debugger is
     /// attached for a test that cannot run.
     #[tokio::test]
     async fn a_runner_that_fails_to_connect_starts_no_debug_session() {
@@ -1292,14 +1306,14 @@ mod tests {
                 starts.set(starts.get() + 1);
                 Err::<FakeDebugger, _>(DapError::ConnectionFailed("unused".to_string()))
             },
-            TestRunnerClient::connect,
+            || Err::<LiveServer, _>(TestRunnerError::TransportUnavailable("down".to_string())),
         )
         .await;
         let error = result.expect_err("the runner did not connect");
         assert!(
             matches!(
                 error,
-                SnapshotCaptureError::Test(TestRunnerError::LiveBcNotImplemented)
+                SnapshotCaptureError::Test(TestRunnerError::TransportUnavailable(_))
             ),
             "got {error:?}"
         );
