@@ -189,6 +189,25 @@ pub(super) fn dispatch_signature_help(
     }
 }
 
+/// The digest of the text of each file in `edit`, by URI. The client writes
+/// the files, and the digest tells it that a file has changed since.
+fn source_digests(workspace: &Workspace, edit: &al_analysis::queries::WorkspaceEdit) -> serde_json::Value {
+    edit.changes
+        .iter()
+        .filter_map(|(uri, _)| {
+            let text = workspace.documents.get_text(uri).or_else(|| {
+                let (text, _) = workspace
+                    .file_index
+                    .get_cached_parse(&uri.to_file_path().ok()?)?;
+                Some(text.to_string())
+            })?;
+            let digest = al_protocol::source_digest(&text);
+            Some((uri.to_string(), serde_json::Value::String(digest)))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 pub(super) async fn dispatch_rename(
     workspace: &Arc<Workspace>,
     id: u64,
@@ -205,6 +224,9 @@ pub(super) async fn dispatch_rename(
         Ok(document) => document,
         Err(response) => return response,
     };
+    // Another request does not refresh the files from disk between the edit and
+    // the digests of their text.
+    let _generation = workspace.generation_lock.read().await;
     let ws = Arc::clone(workspace);
     // `_supplied` is still bound here, so the supplied document stays in the
     // store until the blocking pass returns.
@@ -213,7 +235,14 @@ pub(super) async fn dispatch_rename(
     offload(id, "rename", move || {
         let result = al_analysis::queries::rename::rename(&ws, &uri, position, &new_name);
         match result {
-            Ok(Some(we)) => serialized_response(id, &we, "textDocument/rename"),
+            Ok(Some(edit)) => {
+                let digests = source_digests(&ws, &edit);
+                let mut response = serialized_response(id, &edit, "textDocument/rename");
+                if let Some(result) = response.result.as_mut() {
+                    result["sourceDigests"] = digests;
+                }
+                response
+            }
             Ok(None) => Response::null(id),
             Err(error @ al_analysis::queries::rename::RenameError::State(_)) => rpc_error(
                 id,

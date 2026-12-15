@@ -148,6 +148,8 @@ focused submodules:
 - `lsp_dispatch.rs`: the LSP-style queries (hover, definition, references, implementations,
   completions, signatureHelp, rename, documentSymbols, foldingRanges, semanticTokens, inlayHints,
   codeActions, search, object, byId, events, subscribers, composed, packages, deps).
+  `rename` also answers `sourceDigests`, the SHA-256 of the text of each edited file by URI. A client
+  that writes the edit compares them with the files first.
 - `build_dispatch/`: build, analysis, codegen, fixes, ID allocation, symbol/auth, tests, and XLIFF
   (`mod.rs`, `build/`, `codegen.rs`, `fixes.rs`, `free_ids.rs`, `symbols_auth.rs`, `tests_dispatch/`,
   `xliff.rs`).

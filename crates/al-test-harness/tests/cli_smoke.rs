@@ -1032,6 +1032,21 @@ fn a_rename_writes_names_that_compile_and_refuses_the_others() {
     assert_eq!(text, SOURCE.replace("Total", "\"a×b\""));
 }
 
+/// The writer compares the file with the text the daemon read, so a byte order
+/// mark and the line ends have to survive that path.
+#[test]
+fn a_rename_keeps_the_byte_order_mark_and_the_line_ends() {
+    const SOURCE: &str = "\u{feff}codeunit 50104 Demo\r\n{\r\n    procedure First()\r\n    begin\r\n        First();\r\n    end;\r\n}\r\n";
+    for (line, column, old, new) in [
+        ("3", "15", "First", "Second"),
+        ("1", "18", "Demo", "Sample"),
+    ] {
+        let (results, text) = run_on_one_file(SOURCE, &[&["rename", "Test.al", line, column, new]]);
+        assert!(results[0].0, "{}", results[0].1);
+        assert_eq!(text, SOURCE.replace(old, new));
+    }
+}
+
 /// The rename used to leave the old name in the `[HandlerFunctions]` string,
 /// and the test was then skipped.
 #[test]

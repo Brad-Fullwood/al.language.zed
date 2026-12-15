@@ -1076,6 +1076,9 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
         return;
     };
     let _serialized = REFRESH.lock().await;
+    // A rename reads many files and answers with their digests, so it holds the
+    // read side.
+    let _generation = workspace.generation_lock.write().await;
     let scan_workspace = std::sync::Arc::clone(workspace);
     let failed_root = scan_root.clone();
     let scanned = tokio::task::spawn_blocking(move || {
