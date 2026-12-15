@@ -8,11 +8,40 @@ live in [ROADMAP.md](../ROADMAP.md).
 
 ## Compiler and semantic analysis
 
-- Native builds validate syntax, project configuration, dependencies, object and
-  member declarations, declared-symbol bindings, local procedure call arity,
-  literal return contracts, basic loop-control validity, local event subscriber
-  signatures, transaction rules, and package integrity. They do not reproduce
-  every Microsoft type-inference, path-sensitive control-flow, or analyzer rule.
+- Native builds (`pack-native`, and the daemon build with `al.useOfficialCompiler: false` or no
+  toolchain) check syntax, project configuration, dependencies, object and member declarations,
+  name binding, transaction rules and package integrity. One check of procedure and trigger bodies
+  in `crates/al-emit/src/type_check.rs` serves both paths and reports under `alc`'s codes:
+  - AL0121, AL0123 and AL0155: a local, return value or global name declared twice, in any case.
+  - AL0134 and AL0185: a type name that is not an AL type, and an object that no source or loaded
+    package declares.
+  - AL0122: a value assigned, returned with `exit`, or used as an `if`, `while` or `until`
+    condition whose type `alc` does not convert. The conversion table is the one `alc` 18.1 gave
+    for each pair of simple types (Integer, Decimal, BigInteger, Boolean, Text, Code, Char, Date,
+    Time, DateTime, Duration, Guid, Option, Enum, Record).
+  - AL0126, AL0135, AL0133 and AL0130: a call to a procedure of the project with too few
+    arguments, no overload for the argument count, an argument of the wrong type, or a `var`
+    argument that is not a variable.
+  - AL0137, AL0139, AL0173, and AL0118 or AL0873 for `continue`: `break` or `continue` outside a
+    loop, `exit` with a value in a procedure without a return type, `not` on a type that is not
+    Boolean or a number, and `continue` before runtime 15.
+- A native result is one of three. A proven error fails the build. Advice (ALN2203, ALN2204,
+  ALN2209, ALN2210) is a warning and the package is written. A name that a dependency not loaded at
+  the version `app.json` asks for could declare is the information ALN2005: the build is written
+  and the result says that the project's symbols are incomplete.
+- An expression whose type is not known gives no diagnostic: a field reached through a
+  `with` or a misread `for Rec.Field := ...` header, a member of a package object, a platform
+  function outside the list in `crates/al-emit/src/binding.rs`, and a value of a complex type such
+  as a JsonObject or a codeunit. Names inside a table extension are not checked, because the base
+  table's globals are in scope there. Overload resolution, implicit conversions of complex types,
+  path-sensitive control flow and analyzer rules are left to `alc`. A clean native build does not
+  prove that `alc` accepts the project.
+- The corpus test `crates/al-emit/tests/corpus_native_checks.rs` runs the body checks over the
+  BCApps and ALAppExtensions apps and fails on any of these codes. On 419 W1 apps (24505 files)
+  with the Microsoft 29.0 packages it finds none. Apps under a country folder build on that
+  country's Base Application, so they are left out unless `AL_CORPUS_COUNTRIES` is set. With them
+  (855 apps) 48 files give 160 AL0132 and AL0185 errors, all on country objects and fields that
+  the W1 packages do not declare.
 - Exact CodeCop, AppSourceCop, UICop, and PerTenantCop compatibility requires the
   optional Microsoft CodeAnalysis bridge or official compiler.
 - A dependency `.app` package that embeds no AL source exposes declarations but
@@ -147,9 +176,10 @@ live in [ROADMAP.md](../ROADMAP.md).
     `Directory.App.Props.json` fills in is not replaced.
 - The grammar reads one name per global label declaration. `T1, T2: Label 'text';` compiles with
   `alc` and is a syntax error here.
-- The native verifier's text checks for procedure calls, return values, overloads, `Exit`, `Break`,
-  `Continue` and record fields only warn (ALN2202 to ALN2210). A clean native build does not prove
-  that `alc` accepts the project.
+- `publish` refuses a package the native emitter would build unless the caller passes
+  `--allow-unverified-native` (daemon parameter `allowUnverifiedNative`). The first publish step
+  names the compiler and the native verification level, and the result carries `compiler` and
+  `verificationLevel`.
 - Snapshot sessions: commands on one debugging context take turns through a lock
   file `.<context>.lock` in the session store, which stays after the command.
   On Windows the output folder of `snapshot finish` is checked and written by

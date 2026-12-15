@@ -773,6 +773,29 @@ impl BuildBackend {
         }
     }
 
+    /// What a native build checks before it writes a package: syntax, project
+    /// rules, name binding and types against the dependency symbol graph.
+    /// Microsoft's compiler has not checked the result.
+    pub const NATIVE_VERIFICATION_LEVEL: &'static str =
+        "native-syntax-project-binding-symbol-graph";
+
+    /// The name a build or publish result reports for this backend.
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildBackend::Native => "native",
+            BuildBackend::Alc => "alc",
+        }
+    }
+
+    /// The verification level a result reports. `None` for `alc`, whose own
+    /// checks are the reference.
+    pub fn verification_level(self) -> Option<&'static str> {
+        match self {
+            BuildBackend::Native => Some(Self::NATIVE_VERIFICATION_LEVEL),
+            BuildBackend::Alc => None,
+        }
+    }
+
     /// True when the setting is unset and the missing toolchain chose native.
     pub fn is_auto_fallback(setting: Option<bool>, toolchain_found: bool) -> bool {
         setting.is_none() && !toolchain_found

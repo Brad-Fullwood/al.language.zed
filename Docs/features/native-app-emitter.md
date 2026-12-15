@@ -144,7 +144,7 @@ The shipped verifier performs:
 | Declarations | duplicate object IDs/names. Duplicate field IDs/names. Duplicate enum ordinals/names. Duplicate procedure signatures/parameter names. Unknown key/field-group fields | `ALN1xxx` diagnostics point at the complete object declaration range and block emission. |
 | Declared bindings and contracts | extension targets, implemented interfaces, declared object subtypes (`Record`, `Page`, `Codeunit`, `Report`, `XmlPort`, `Query`, `Enum`, `Interface`) and `SourceTable` references resolve against project plus dependency symbols. Locally declared interface methods must be implemented | `ALN2xxx` diagnostics block emission. |
 | Permissions | permission object kinds/flags are validated and permission targets resolve against project plus dependency symbols | `ALN21xx` diagnostics block emission. |
-| Local procedure/event semantics | local call overload arity and ambiguity. Value/no-value returns and scalar literal return types. `Break`/`Continue` without a loop. `ALN2301` blocks emission. `ALN2201` to `ALN2211` and `ALN2403` are warnings: they come from text scans that cannot bind every name. Publisher bodies/contracts absent from source-free dependency packages are an explicit Microsoft compatibility boundary. |
+| Body types and control flow | `crates/al-emit/src/type_check.rs`, on the syntax tree and the binding symbols. Duplicate names, unknown types and objects, conversions in assignments, `exit` values and conditions, call arity, argument types and `var` arguments for project procedures, `break`/`continue` outside a loop, `not` on a type that is not Boolean or a number. Each finding uses the code `alc` prints. Event subscriber parameters against a local publisher (`ALN2301`). Publisher bodies/contracts absent from source-free dependency packages are an explicit Microsoft compatibility boundary. | A proven fact is an error and blocks emission. `ALN2203`, `ALN2204`, `ALN2209` and `ALN2210` are advice on code `alc` accepts and do not block. A name a missing package could declare is the information `ALN2005`, and the build is written. |
 | Artifact integrity | reopen NAVX/ZIP. Reject duplicate/empty required entries. Compare the exact embedded AL source-path set with the verified snapshot. Parse the generated manifest and `SymbolReference.json`. Compare package id/name/publisher/version with `app.json` | `ALN3xxx` failures discard the staged artifact. |
 
 ### Native diagnostic codes
@@ -168,9 +168,11 @@ remain `null`. Native diagnostics preserve both endpoints.
 | `ALN1101`–`ALN1107` | Duplicate fields, enum values, procedures/parameters, or invalid key/field-group field references. |
 | `ALN2001`–`ALN2004` | Unresolved extension target, interface, declared object subtype, or `SourceTable`. |
 | `ALN2101`–`ALN2106` | Unsupported permission object type, invalid permission flags, unresolved permission target, a missing local interface member, forbidden page-customization ToolTip, or a duplicate locally added page control. |
-| `ALN2201`–`ALN2211` | Local procedure contracts: no overload or more than one for the argument count, a Record passed to an Integer parameter, `Exit` with or without a value against the declared return, an incompatible literal return, a conditional `Exit(value)` with no unconditional return, `Break`/`Continue` outside a loop, an unknown local or Record method. |
+| `ALN2005` | Information: a name or member that a dependency not loaded at the version `app.json` asks for could declare. The build is written. |
+| `ALN2203`, `ALN2204`, `ALN2209`, `ALN2210` | Warnings on code `alc` accepts: a procedure with a return type and no `exit(value)`, a bare `exit` in such a procedure, an unknown call in a page, and a conditional `exit(value)` with no unconditional return. |
+| `AL0121`, `AL0122`, `AL0123`, `AL0126`, `AL0130`, `AL0133`, `AL0134`, `AL0135`, `AL0137`, `AL0139`, `AL0155`, `AL0173`, `AL0185`, `AL0873` | Body checks with the code and message `alc` prints: duplicate return value, local or global names, conversions `alc` refuses, a missing argument, a `var` argument that is not a variable, an argument of the wrong type, an unknown type, no overload for the argument count, `break` outside a loop, `exit` with a value in a procedure without a return type, `not` on a wrong type, an unknown object, and `continue` before runtime 15. Errors. |
 | `ALN2301` | An `[EventSubscriber]` with a parameter that the locally declared publisher does not declare. Parameters match by name, so a subscriber may declare fewer. |
-| `ALN2401`, `ALN2403`, `ALN2405` | Body binding: unknown Record subtype, incompatible assignment, an unknown field property. |
+| `ALN2405` | An unknown field property. |
 | `AL0118`, `AL0132` | Tree-based name and member binding (`crates/al-emit/src/binding.rs`), with the code and message text `alc` prints. `AL0118`: a bare name or bare call that no local, parameter, global, procedure, implicit variable, builtin or table field resolves. `AL0132`: a member of a `Record` variable (or `Rec`/`xRec`) that the table and its table extensions do not declare, quoted or not. Both are errors: the build fails and no `.app` is written. The editor publishes the same pass as native diagnostics without the bridge. |
 | `ALN2501` | A report layout whose `LayoutFile` is not found in the project. |
 | `ALN3001`–`ALN3006` | Unreadable/corrupt artifact, missing/empty or duplicate entries, source-snapshot mismatch, generated metadata parse failure, or package identity mismatch. |
@@ -186,7 +188,9 @@ native lint enabled (the default), its `AL-NC*` object/project checks and resolv
 transaction rules are shared with editor diagnostics. Error-severity findings block the build and
 warnings are returned with the successful result. The daemon reports
 `verificationLevel: native-syntax-project-binding-symbol-graph`. Direct `pack-native` reports the
-lower, always-on `native-syntax-project-binding` gate.
+lower, always-on `native-syntax-project-binding` gate. Both run the same body checks. `publish`
+refuses a package the native emitter would build unless `--allow-unverified-native` is passed, and
+its first step names the compiler and this level.
 
 ### Build profiles
 
@@ -271,11 +275,14 @@ package-semantic-equivalence check.
 > `Docs/current-limitations.md`. `pack-native --validate` names the differences for a project. Builds
 > use `alc` by default when it is installed.
 >
-> **The verifier warns, it does not prove.** The text checks for local procedure calls, return
-> values, overloads, `Exit`, `Break`, `Continue` and identifiers in field triggers (ALN2201 to
-> ALN2211, and the assignment check ALN2403) cannot be exact without a binder. They are reported as warnings and do not stop the
-> build. A clean native build does
-> not mean `alc` would accept the project.
+> **Errors are proven, the rest is advice or undecided.** The body checks report an error only for
+> what the declarations prove, under the code `alc` uses. An expression whose type is not known
+> here gives no diagnostic, so a clean native build does not mean `alc` would accept the project.
+> `crates/al-test-harness/tests/native_checks.rs` builds each case of a table of invalid programs
+> and valid controls through `pack-native` and the daemon, and its ignored tests compare the table
+> and every conversion pair with `alc`. `crates/al-emit/tests/corpus_native_checks.rs` runs the
+> checks over the BCApps and ALAppExtensions apps: on 419 W1 apps it reports no error `alc` does
+> not.
 >
 > **What the binding pass checks (`AL0118`, `AL0132`).** It runs on the syntax tree of codeunits,
 > tables, table extensions and pages whose source table is known, and reports only what the
@@ -286,7 +293,7 @@ package-semantic-equivalence check.
 > global function (a list taken from an `alc` probe) or, in a table, a Record method. Calls in
 > pages, table extensions and the other kinds are not checked, because the base object's procedures
 > are not loaded. `AL0132` needs the table in the workspace or a loaded package. Type mismatches,
-> overload resolution and everything else still need `alc` or the bridge. On the reference project `alc` reports 0 errors and the native pass 0.
+> overload resolution and other type rules outside `type_check.rs` still need `alc` or the bridge. On the reference project `alc` reports 0 errors and the native pass 0.
 > Findings: `journey-02-pack-native-accepts-unquoted-missing-field`,
 > `journey-03-lsp-undeclared-identifier-no-diagnostic`.
 
@@ -297,7 +304,7 @@ package-semantic-equivalence check.
 | Implementation | pure Rust | .NET application |
 | Work performed | parse → native verify → emit → package integrity check | parse → bind → type-check → emit |
 | Comparative performance | Native phase telemetry plus total wall time | Total wall time (no comparable phase telemetry exposed) |
-| Build-time validation | partial: native syntax/project/declaration/declared-binding checks block the build, heuristic body checks only warn | **yes**: authoritative Microsoft semantics |
+| Build-time validation | partial: native syntax, project, declaration, binding and body type checks block the build on what they prove | **yes**: authoritative Microsoft semantics |
 | Optional parity | `pack-native --validate` runs native first, then `alc` | reference |
 | Output fidelity | Archive/manifest/symbol parity is measured on the self-contained, dependency, small-through-XL, and focused Base Application fixtures only. Byte-identical XLIFF on translatable fixtures. Known differences are in `Docs/current-limitations.md` | reference |
 | Availability | fallback when `alc` is absent. Runs anywhere | default when found, or `al.useOfficialCompiler: true` |

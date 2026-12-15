@@ -54,6 +54,7 @@ pub(super) fn validate(method: &str, params: Option<&Value>, result: &Value) -> 
                 ("success", Kind::Boolean),
                 ("server", Kind::String),
                 ("method", Kind::String),
+                ("compiler", Kind::String),
                 ("diagnostics", Kind::Array),
                 ("steps", Kind::Array),
             ],

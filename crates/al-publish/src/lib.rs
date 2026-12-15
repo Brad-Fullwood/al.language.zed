@@ -26,6 +26,9 @@ pub struct PublishConfig {
     pub config_name: Option<String>,
     /// Use the RAD API for incremental (delta) deploy instead of full upload.
     pub incremental: bool,
+    /// Upload a package built by the native emitter. Microsoft's compiler has
+    /// not checked such a package, so publish refuses it unless this is set.
+    pub allow_unverified_native: bool,
 }
 
 impl PublishConfig {
@@ -34,6 +37,7 @@ impl PublishConfig {
             project_root: project_root.into(),
             config_name: None,
             incremental: false,
+            allow_unverified_native: false,
         }
     }
 }
@@ -41,6 +45,8 @@ impl PublishConfig {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PublishPhase {
+    /// The compiler that builds the package and how far its output is checked.
+    Verification,
     Compile,
     Upload,
     Rad,
@@ -62,6 +68,11 @@ pub struct PublishResult {
     pub server: String,
     /// Method used: "standard" or "rad".
     pub method: String,
+    /// Backend that built the package: "alc" or "native".
+    pub compiler: String,
+    /// What the native emitter checked. `None` when `alc` built the package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_path: Option<String>,
     /// App ID assigned by BC server (if returned).
@@ -97,6 +108,12 @@ pub enum PublishError {
     InvalidManifest(String),
     #[error("{0}")]
     Unauthorized(String),
+    #[error(
+        "The package would be built by the native emitter ({level}), which Microsoft's compiler \
+         has not checked. Install the AL toolchain or set al.useOfficialCompiler to true to \
+         build with alc, or pass --allow-unverified-native (allowUnverifiedNative) to publish it."
+    )]
+    UnverifiedNative { level: &'static str },
 }
 
 /// Run the publish pipeline for the project.
@@ -126,7 +143,20 @@ pub async fn publish(
     };
     let mut steps: Vec<PublishStep> = Vec::new();
 
-    let compile_result = run_compile(workspace, &config.project_root).await?;
+    let backend = publish_backend(workspace).await;
+    let verification_level = backend.verification_level();
+    if let Some(level) = verification_level {
+        if !config.allow_unverified_native {
+            return Err(PublishError::UnverifiedNative { level });
+        }
+    }
+    steps.push(PublishStep {
+        phase: PublishPhase::Verification,
+        success: true,
+        message: Some(verification_message(backend)),
+    });
+
+    let compile_result = run_compile(workspace, &config.project_root, backend).await?;
     let compile_success = compile_result.success;
     let app_path = compile_result.app_path.clone();
     let diagnostics = compile_result.diagnostics.clone();
@@ -152,6 +182,8 @@ pub async fn publish(
             success: false,
             server: server_display,
             method: method.to_string(),
+            compiler: backend.name().to_string(),
+            verification_level: verification_level.map(str::to_string),
             app_path: None,
             app_id: None,
             app_version: None,
@@ -187,6 +219,8 @@ pub async fn publish(
         success: overall_success,
         server: server_display,
         method: method.to_string(),
+        compiler: backend.name().to_string(),
+        verification_level: verification_level.map(str::to_string),
         app_path: Some(app_path.display().to_string()),
         app_id,
         app_version,
@@ -250,6 +284,24 @@ fn record_upload(
     success
 }
 
+/// Backend for a publish: `al.useOfficialCompiler`, and when it is unset,
+/// `alc` if the toolchain is found and native otherwise.
+async fn publish_backend(workspace: &Workspace) -> al_compile::BuildBackend {
+    let setting = workspace.config.read().await.use_official_compiler;
+    let found = workspace.toolchain.read().await.is_some();
+    al_compile::BuildBackend::from_use_official_compiler(setting, found)
+}
+
+/// The line shown before the upload naming the compiler and what it checked.
+fn verification_message(backend: al_compile::BuildBackend) -> String {
+    match backend.verification_level() {
+        None => "Compiler: Microsoft alc".to_string(),
+        Some(level) => format!(
+            "Compiler: native emitter, verification: {level}. Microsoft's compiler has not checked this package."
+        ),
+    }
+}
+
 /// Compile the project, using the workspace's toolchain.
 ///
 /// The default is Microsoft's `dotnet alc` when the toolchain is found and the
@@ -259,13 +311,10 @@ fn record_upload(
 async fn run_compile(
     workspace: &Workspace,
     project_root: &Path,
+    backend: al_compile::BuildBackend,
 ) -> Result<CompileResult, PublishError> {
     let config = workspace.config.read().await.clone();
     let found_toolchain = workspace.toolchain.read().await.clone();
-    let backend = al_compile::BuildBackend::from_use_official_compiler(
-        config.use_official_compiler,
-        found_toolchain.is_some(),
-    );
     if al_compile::BuildBackend::is_auto_fallback(
         config.use_official_compiler,
         found_toolchain.is_some(),
@@ -400,6 +449,8 @@ mod tests {
             success: true,
             server: "localhost/BC".to_string(),
             method: "standard".to_string(),
+            compiler: "alc".to_string(),
+            verification_level: None,
             app_path: Some("/tmp/MyPub_MyApp_1.0.0.0.app".to_string()),
             app_id: Some("guid-123".to_string()),
             app_version: Some("1.0.0.0".to_string()),
@@ -700,6 +751,8 @@ mod tests {
             success: false,
             server: "BC Cloud (Sandbox)".to_string(),
             method: "rad".to_string(),
+            compiler: "alc".to_string(),
+            verification_level: None,
             app_path: None,
             app_id: None,
             app_version: None,
@@ -713,6 +766,7 @@ mod tests {
         assert!(!json.contains("appPath"));
         assert!(!json.contains("appId"));
         assert!(!json.contains("appVersion"));
+        assert!(!json.contains("verificationLevel"));
         assert!(json.contains("\"diagnostics\":[]"));
         assert!(json.contains("\"steps\":[]"));
     }
@@ -874,6 +928,121 @@ mod tests {
         assert!(!do_rad_publish(&client, &app, &mut steps).await);
         assert_eq!(steps[0].phase, PublishPhase::Rad);
         assert!(!steps[0].success);
+    }
+
+    /// A project the native emitter builds, with a launch file that points
+    /// at `server` and a trust record for it.
+    fn native_project(server: &str) -> (tempfile::TempDir, ScratchTrustStore) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.json"),
+            r#"{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "name": "Svc", "publisher": "T", "version": "1.0.0.0", "runtime": "14.0", "idRanges": [{"from":50100,"to":50149}], "dependencies": [] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("C.Codeunit.al"),
+            "codeunit 50100 C { procedure F(): Integer begin exit(1); end; }",
+        )
+        .unwrap();
+        write_zed_debug(
+            dir.path(),
+            &format!(
+                r#"[{{"label":"Local","adapter":"al","environmentType":"OnPrem",
+                     "server":"{server}","serverInstance":"BC","authentication":"Windows"}}]"#
+            ),
+        );
+        let store = trust_for_test(dir.path());
+        (dir, store)
+    }
+
+    async fn native_workspace() -> Workspace {
+        let workspace = Workspace::new();
+        workspace.config.write().await.use_official_compiler = Some(false);
+        workspace
+    }
+
+    #[tokio::test]
+    async fn publish_refuses_a_native_package_without_the_explicit_choice() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (dir, _store) = native_project(&server.uri());
+
+        let workspace = native_workspace().await;
+        let result = publish(&workspace, &PublishConfig::new(dir.path())).await;
+        match result {
+            Err(PublishError::UnverifiedNative { level }) => {
+                assert_eq!(level, al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL);
+            }
+            other => panic!("expected UnverifiedNative, got {other:?}"),
+        }
+        let built = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "app"));
+        assert!(!built, "nothing is compiled before the refusal");
+    }
+
+    #[tokio::test]
+    async fn publish_names_the_compiler_and_verification_before_the_upload() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/BC/dev/apps"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (dir, _store) = native_project(&server.uri());
+
+        let workspace = native_workspace().await;
+        let mut config = PublishConfig::new(dir.path());
+        config.allow_unverified_native = true;
+        let result = publish(&workspace, &config).await.unwrap();
+
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.compiler, "native");
+        assert_eq!(
+            result.verification_level.as_deref(),
+            Some(al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL)
+        );
+        let phases: Vec<_> = result.steps.iter().map(|step| step.phase.clone()).collect();
+        assert_eq!(
+            phases,
+            [
+                PublishPhase::Verification,
+                PublishPhase::Compile,
+                PublishPhase::Upload
+            ]
+        );
+        let shown = result.steps[0].message.as_deref().unwrap();
+        assert!(shown.contains("native emitter"), "{shown}");
+        assert!(
+            shown.contains(al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL),
+            "{shown}"
+        );
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["compiler"], "native");
+        assert_eq!(
+            json["verificationLevel"],
+            al_compile::BuildBackend::NATIVE_VERIFICATION_LEVEL
+        );
+    }
+
+    #[test]
+    fn an_alc_build_is_shown_without_a_native_level() {
+        assert_eq!(
+            verification_message(al_compile::BuildBackend::Alc),
+            "Compiler: Microsoft alc"
+        );
     }
 
     #[test]

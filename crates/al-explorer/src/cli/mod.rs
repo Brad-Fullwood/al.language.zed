@@ -244,7 +244,13 @@ pub fn run(cli: Cli) -> ExitCode {
         Commands::Publish {
             config,
             incremental,
-        } => build::cmd_publish(config.as_deref(), incremental, cli.json),
+            allow_unverified_native,
+        } => build::cmd_publish(
+            config.as_deref(),
+            incremental,
+            allow_unverified_native,
+            cli.json,
+        ),
         Commands::New {
             dir,
             name,
