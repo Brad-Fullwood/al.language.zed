@@ -141,12 +141,9 @@ async fn a_missing_al_explorer_is_announced_once_for_all_worktrees() {
     second.shutdown().await;
 }
 
+/// The server reads `XDG_DATA_HOME` on every system.
 fn al_data_folder(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/al-lsp")
-    } else {
-        home.join("data/al-lsp")
-    }
+    home.join("data/al-lsp")
 }
 
 /// The button of the notice opens the report. Zed keeps a message that has one
