@@ -1219,22 +1219,23 @@ fn generate_copilot_codeunit(config: &ScaffoldConfig) -> String {
     format!(
         r#"codeunit 50100 "{name} Copilot Participant"
 {{
-    // Call this from your PromptDialog page. `GenerateTextCompletion` takes
-    // the prompt and an "AOAI Operation Response" that carries the outcome;
-    // the generated text is the return value.
-    // learn.microsoft.com/dynamics365/business-central/application/system-application/codeunit/system.ai.azure-openai
-    procedure Generate(Prompt: SecretText): Text
+    // Call this from your PromptDialog page. The prompt is a user message in
+    // "AOAI Chat Messages". `GenerateChatCompletion` adds the model's answer to
+    // those messages and reports the outcome in "AOAI Operation Response".
+    // learn.microsoft.com/dynamics365/business-central/dev-itpro/developer/ai-build-capability-in-al
+    procedure Generate(Prompt: Text): Text
     var
         AzureOpenAI: Codeunit "Azure OpenAI";
+        AOAIChatMessages: Codeunit "AOAI Chat Messages";
         AOAIOperationResponse: Codeunit "AOAI Operation Response";
-        Completion: Text;
     begin
-        AzureOpenAI.SetAuthorization(Enum::"AOAI Model Type"::"Text Completions", GetEndpoint(), GetDeployment(), GetApiKey());
+        AzureOpenAI.SetAuthorization(Enum::"AOAI Model Type"::"Chat Completions", GetEndpoint(), GetDeployment(), GetApiKey());
         AzureOpenAI.SetCopilotCapability(Enum::"Copilot Capability"::"{name} Capability");
-        Completion := AzureOpenAI.GenerateTextCompletion(Prompt, AOAIOperationResponse);
+        AOAIChatMessages.AddUserMessage(Prompt);
+        AzureOpenAI.GenerateChatCompletion(AOAIChatMessages, AOAIOperationResponse);
         if not AOAIOperationResponse.IsSuccess() then
             Error(AOAIOperationResponse.GetError());
-        exit(Completion);
+        exit(AOAIChatMessages.GetLastMessage());
     end;
 
     local procedure GetEndpoint(): Text
@@ -1970,14 +1971,29 @@ mod tests {
             .any(|f| f.contains("AzureOpenAI")));
         let participant =
             std::fs::read_to_string(dir.path().join("src/CopilotParticipant.Codeunit.al")).unwrap();
-        // The template used to subscribe to `Codeunit::"Copilot Chat"` with an
-        // `OnGenerateCompletion` event and call a two-argument
-        // `GenerateTextCompletion(Prompt, Completion)`. Neither exists: chat
-        // with Copilot is not extensible, and every `GenerateTextCompletion`
-        // overload takes an "AOAI Operation Response" and returns the text.
+        // Chat with Copilot is not extensible, so the participant does not
+        // subscribe to `Codeunit::"Copilot Chat"`. Text completion is marked
+        // for removal in 29.0 (AL0432), so the participant calls the chat
+        // completion API: the prompt goes into "AOAI Chat Messages", the
+        // outcome comes back in "AOAI Operation Response" and the answer is
+        // the last chat message.
         assert!(
             !participant.contains("Copilot Chat") && !participant.contains("EventSubscriber"),
             "the participant must not subscribe to Microsoft's chat:\n{participant}"
+        );
+        assert!(
+            !participant.contains("GenerateTextCompletion")
+                && !participant.contains("\"Text Completions\""),
+            "text completion is marked for removal:\n{participant}"
+        );
+        assert!(
+            participant.contains(r#"Enum::"AOAI Model Type"::"Chat Completions""#),
+            "the authorization names the chat model type:\n{participant}"
+        );
+        assert!(
+            participant.contains(r#"AOAIChatMessages: Codeunit "AOAI Chat Messages""#)
+                && participant.contains("AOAIChatMessages.AddUserMessage(Prompt);"),
+            "the prompt is a user chat message:\n{participant}"
         );
         assert!(
             participant.contains(r#"AOAIOperationResponse: Codeunit "AOAI Operation Response""#),
@@ -1985,9 +2001,9 @@ mod tests {
         );
         assert!(
             participant.contains(
-                "Completion := AzureOpenAI.GenerateTextCompletion(Prompt, AOAIOperationResponse);"
-            ),
-            "the generated text is the return value:\n{participant}"
+                "AzureOpenAI.GenerateChatCompletion(AOAIChatMessages, AOAIOperationResponse);"
+            ) && participant.contains("exit(AOAIChatMessages.GetLastMessage());"),
+            "the answer is the last chat message:\n{participant}"
         );
         assert!(
             participant.contains("AOAIOperationResponse.IsSuccess()"),

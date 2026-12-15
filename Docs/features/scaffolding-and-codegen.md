@@ -32,7 +32,7 @@ Templates:
 | `appsource` | starter codeunit, `AppSourceCop.json` (schema properties only) and the `TranslationFile` + `GenerateCaptions` features |
 | `library` | a library codeunit |
 | `test` | a test codeunit with `[Test]` procedures |
-| `copilot` | a Copilot capability enum extension, a participant codeunit that calls the Azure OpenAI codeunit (endpoint and key left empty) and a prompt helper codeunit. No `capabilities` entry in app.json (deprecated from runtime 4.0) |
+| `copilot` | a Copilot capability enum extension, a participant codeunit that sends the prompt to the Azure OpenAI codeunit as a chat message and returns the last chat message (endpoint and key left empty) and a prompt helper codeunit. No `capabilities` entry in app.json (deprecated from runtime 4.0) |
 | `agent` | two plain codeunits, an entry point and a job handler that echoes its input. It uses no Agent API and does not call a model |
 | `api` | a REST API page |
 
