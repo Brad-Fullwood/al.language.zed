@@ -155,11 +155,15 @@ VS Code extension's `ms-dynamics-smb.al-<version>/bin/<platform>`, or the
 provenance is read from the extension's `package.json` or the tool's `.nuspec`
 respectively.
 
-The profile builds the semantic-feature LSP, runs the live CodeAnalysis and CLI
-catalog contracts, the `pack-native --validate` cases, all native-versus-`alc`
+The profile builds the semantic-feature LSP and `al-explorer`, runs the live
+CodeAnalysis and CLI catalog contracts, the bridge restarts in one process
+(`al-lsp/tests/semantic_restart.rs`), the `pack-native --validate` cases, all native-versus-`alc`
 emitter differentials (including the Base Application/resource fixture), and
 receiver-sensitive Zed built-in hover cases. It cannot silently omit the
-package-backed arm.
+package-backed arm. It passes with the default test threads and with
+`RUST_TEST_THREADS=1`. The live bridge tests of one file run one after another
+(`#[serial]`), because the bridge of a process answers one call at a time and
+hover and completion wait at most 2 seconds for their turn.
 
 When the pinned Microsoft AL extension changes, regenerate the shared `Record`
 method catalog from its `TableClass` metadata:

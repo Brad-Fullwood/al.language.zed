@@ -16,4 +16,15 @@
     <RollForward>LatestMajor</RollForward>
     <RollForwardToPreReleaseVersions>true</RollForwardToPreReleaseVersions>
   </PropertyGroup>
+  <!--
+    The native host library that the Rust build links (crates/al-semantic/build.rs),
+    pinned to one version. build.rs passes AlNethostRid, and checks the package
+    against the hashes it records for this version.
+  -->
+  <PropertyGroup>
+    <AlNethostVersion Condition="'$(AlNethostVersion)' == ''">8.0.33</AlNethostVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AlNethostRid)' != ''">
+    <PackageDownload Include="Microsoft.NETCore.App.Host.$(AlNethostRid)" Version="[$(AlNethostVersion)]" />
+  </ItemGroup>
 </Project>

@@ -21,13 +21,13 @@ use tracing::info;
 use super::SemanticError;
 
 #[cfg(feature = "semantic")]
-type InitFn = unsafe extern "system" fn(*const u8, c_int) -> c_int;
+type InitFn = unsafe extern "system" fn(*const u8, c_int, *mut *mut u8, *mut c_int) -> i64;
 #[cfg(feature = "semantic")]
-type HandleRequestFn = unsafe extern "system" fn(*const u8, c_int, *mut c_int) -> *mut u8;
+type ReleaseFn = unsafe extern "system" fn(i64);
+#[cfg(feature = "semantic")]
+type HandleRequestFn = unsafe extern "system" fn(i64, *const u8, c_int, *mut c_int) -> *mut u8;
 #[cfg(feature = "semantic")]
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
-#[cfg(feature = "semantic")]
-type GetLastErrorFn = unsafe extern "system" fn(*mut c_int) -> *mut u8;
 
 /// Defensive upper bound on a single bridge response, in bytes. A buggy or
 /// misbehaving bridge could report a `response_len` larger than the buffer it
@@ -43,31 +43,144 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(feature = "semantic")]
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
-/// In-process .NET host wrapping the bridge DLL.
+/// The .NET runtime of this process. hostfxr refuses a second initialization
+/// in one process, so the context is made once, kept in a static and not
+/// closed. Every [`DotNetHost`] takes its entry points from it.
+#[cfg(feature = "semantic")]
+static RUNTIME: std::sync::Mutex<Option<HostfxrContext<InitializedForRuntimeConfig>>> =
+    std::sync::Mutex::new(None);
+
+/// The entry points of one bridge assembly. The assembly is not unloaded, so
+/// they are valid until the process ends.
+#[cfg(feature = "semantic")]
+#[derive(Clone, Copy)]
+struct BridgeFunctions {
+    init: InitFn,
+    release: ReleaseFn,
+    handle_request: HandleRequestFn,
+    free_buffer: FreeBufferFn,
+}
+
+#[cfg(feature = "semantic")]
+impl BridgeFunctions {
+    /// The entry points of `bridge_dll`. The first call starts the runtime
+    /// with `runtime_config`, and later calls use the running one.
+    fn load(bridge_dll: &Path, runtime_config: &Path) -> Result<Self, SemanticError> {
+        // A panic while the lock was held leaves the slot empty or complete.
+        let mut slot = RUNTIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let context = match &mut *slot {
+            Some(context) => context,
+            empty => {
+                info!(bridge = %bridge_dll.display(), config = %runtime_config.display(), "Loading .NET runtime");
+                empty.insert(start_runtime(runtime_config)?)
+            }
+        };
+
+        // Every step below runs in the started runtime. A failure stays until
+        // a new process, because the runtime keeps the assembly it loaded.
+        let needs_new_process = |step: &str, e: &dyn std::fmt::Display| {
+            SemanticError::NeedsNewProcess(format!("{step} {}: {e}", bridge_dll.display()))
+        };
+        let loader = context
+            .get_delegate_loader_for_assembly(path_to_pdcstring(bridge_dll)?)
+            .map_err(|e| needs_new_process("the .NET runtime could not load", &e))?;
+        let type_name = pdcstr!("AlBridge.Bridge, AlBridge");
+        macro_rules! entry_point {
+            ($signature:ty, $name:literal) => {
+                *loader
+                    .get_function_with_unmanaged_callers_only::<$signature>(
+                        type_name,
+                        pdcstr!($name),
+                    )
+                    .map_err(|e| {
+                        needs_new_process(concat!("the entry point ", $name, " is missing in"), &e)
+                    })?
+            };
+        }
+        Ok(Self {
+            init: entry_point!(InitFn, "Init"),
+            release: entry_point!(ReleaseFn, "Release"),
+            handle_request: entry_point!(HandleRequestFn, "HandleRequest"),
+            free_buffer: entry_point!(FreeBufferFn, "FreeBuffer"),
+        })
+    }
+}
+
+#[cfg(feature = "semantic")]
+fn start_runtime(
+    runtime_config: &Path,
+) -> Result<HostfxrContext<InitializedForRuntimeConfig>, SemanticError> {
+    let hostfxr = hostfxr_path().map_err(SemanticError::HostInit)?;
+    netcorehost::hostfxr::Hostfxr::load_from_path(&hostfxr)
+        .map_err(|e| SemanticError::HostInit(format!("Failed to load hostfxr: {e}")))?
+        .initialize_for_runtime_config(path_to_pdcstring(runtime_config)?)
+        .map_err(|e| SemanticError::HostInit(format!("Failed to initialize runtime: {e}")))
+}
+
+// The `libnethost` that build.rs links from the pinned host package.
+#[cfg(feature = "semantic")]
+unsafe extern "system" {
+    fn get_hostfxr_path(
+        buffer: *mut netcorehost::pdcstring::PdUChar,
+        buffer_size: *mut usize,
+        parameters: *const std::ffi::c_void,
+    ) -> c_int;
+}
+
+/// The hostfxr library of the installed .NET runtime, found by `libnethost`
+/// through DOTNET_ROOT, the global install location and PATH.
+#[cfg(feature = "semantic")]
+fn hostfxr_path() -> Result<PathBuf, String> {
+    let mut size = 0usize;
+    // With no buffer the call reports the size the path needs.
+    // SAFETY: a null buffer with a size of zero is the documented size query.
+    unsafe { get_hostfxr_path(std::ptr::null_mut(), &mut size, std::ptr::null()) };
+    if size == 0 {
+        return Err(
+            "No .NET runtime found. Install the .NET 8 runtime or set DOTNET_ROOT.".to_string(),
+        );
+    }
+    let mut buffer = vec![0; size];
+    // SAFETY: the buffer holds `size` characters, as the size query asked.
+    let status = unsafe { get_hostfxr_path(buffer.as_mut_ptr(), &mut size, std::ptr::null()) };
+    if status != 0 {
+        return Err(format!(
+            "No .NET runtime found (get_hostfxr_path returned {status:#x}). Install the .NET 8 \
+             runtime or set DOTNET_ROOT."
+        ));
+    }
+    let path =
+        netcorehost::pdcstring::PdCStr::from_slice_with_nul(&buffer[..size.min(buffer.len())])
+            .map_err(|e| format!("get_hostfxr_path returned an invalid path: {e}"))?;
+    Ok(PathBuf::from(path.to_os_string()))
+}
+
+/// One analysis state in the .NET runtime of this process.
 ///
-/// Thread-safe: the .NET runtime is initialized once and function pointers
-/// are safe to call from any thread (CLR handles its own thread safety).
+/// The runtime is shared. The state (the CodeAnalysis assemblies, project
+/// compilations and editor buffers) belongs to this value alone, and dropping
+/// the value releases it. So a restart, a second workspace and another
+/// toolchain each get a state of their own.
 #[cfg(feature = "semantic")]
 pub(crate) struct DotNetHost {
-    _context: HostfxrContext<InitializedForRuntimeConfig>,
-    _init_fn: InitFn,
-    handle_request_fn: HandleRequestFn,
-    free_buffer_fn: FreeBufferFn,
+    functions: BridgeFunctions,
+    handle: i64,
 }
 
 /// Disabled-feature implementation of the host.
 #[cfg(not(feature = "semantic"))]
 pub(crate) struct DotNetHost;
 
-// SAFETY: DotNetHost wraps CLR function pointers obtained from netcorehost.
-// The pointers are valid for the lifetime of `_context` (declared first, dropped last).
-// Concurrent calls are serialized by std::sync::Mutex in SemanticBridge::call().
 #[cfg(feature = "semantic")]
-unsafe impl Send for DotNetHost {}
-// SAFETY: as for `Send`. The bridge keeps the host in a `std::sync::Mutex`,
-// so no two threads call through a shared reference at once.
-#[cfg(feature = "semantic")]
-unsafe impl Sync for DotNetHost {}
+impl Drop for DotNetHost {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `init` of the same assembly and is
+        // released once. `Release` takes no lock and does not throw.
+        unsafe { (self.functions.release)(self.handle) };
+    }
+}
 
 #[cfg(feature = "semantic")]
 impl DotNetHost {
@@ -76,47 +189,7 @@ impl DotNetHost {
         runtime_config: &Path,
         code_analysis_path: &Path,
     ) -> Result<Self, SemanticError> {
-        info!(bridge = %bridge_dll.display(), config = %runtime_config.display(), "Loading .NET runtime");
-
-        let hostfxr = netcorehost::nethost::load_hostfxr()
-            .map_err(|e| SemanticError::HostInit(format!("Failed to load hostfxr: {e}")))?;
-
-        let config_path = path_to_pdcstring(runtime_config)?;
-        let context = hostfxr
-            .initialize_for_runtime_config(config_path)
-            .map_err(|e| SemanticError::HostInit(format!("Failed to initialize runtime: {e}")))?;
-
-        let dll_path = path_to_pdcstring(bridge_dll)?;
-        let fn_loader = context
-            .get_delegate_loader_for_assembly(dll_path)
-            .map_err(|e| SemanticError::HostInit(format!("Failed to load bridge assembly: {e}")))?;
-
-        let type_name = pdcstr!("AlBridge.Bridge, AlBridge");
-
-        let init_fn: InitFn = *fn_loader
-            .get_function_with_unmanaged_callers_only::<InitFn>(type_name, pdcstr!("Init"))
-            .map_err(|e| SemanticError::HostInit(format!("Failed to get Init: {e}")))?;
-
-        let handle_request_fn: HandleRequestFn = *fn_loader
-            .get_function_with_unmanaged_callers_only::<HandleRequestFn>(
-                type_name,
-                pdcstr!("HandleRequest"),
-            )
-            .map_err(|e| SemanticError::HostInit(format!("Failed to get HandleRequest: {e}")))?;
-
-        let free_buffer_fn: FreeBufferFn = *fn_loader
-            .get_function_with_unmanaged_callers_only::<FreeBufferFn>(
-                type_name,
-                pdcstr!("FreeBuffer"),
-            )
-            .map_err(|e| SemanticError::HostInit(format!("Failed to get FreeBuffer: {e}")))?;
-
-        let get_last_error_fn: GetLastErrorFn = *fn_loader
-            .get_function_with_unmanaged_callers_only::<GetLastErrorFn>(
-                type_name,
-                pdcstr!("GetLastError"),
-            )
-            .map_err(|e| SemanticError::HostInit(format!("Failed to get GetLastError: {e}")))?;
+        let functions = BridgeFunctions::load(bridge_dll, runtime_config)?;
 
         let ca_path = code_analysis_path.to_str().ok_or_else(|| {
             SemanticError::HostInit(format!(
@@ -132,46 +205,35 @@ impl DotNetHost {
                 c_int::MAX
             ))
         })?;
-        // SAFETY: ca_bytes is live for the duration of the call (owned by ca_path,
-        // which is kept on the stack until init_fn returns). ca_len is computed
-        // from ca_bytes.len() above, so the (ptr, len) pair is valid. init_fn is
-        // a C ABI function pointer obtained from the CLR via get_function_pointer.
-        let result = unsafe { init_fn(ca_bytes.as_ptr(), ca_len) };
+        let mut error_ptr: *mut u8 = std::ptr::null_mut();
+        let mut error_len: c_int = 0;
+        // SAFETY: ca_bytes is live for the duration of the call and ca_len is
+        // its length. error_ptr and error_len are valid out pointers.
+        let handle =
+            unsafe { (functions.init)(ca_bytes.as_ptr(), ca_len, &mut error_ptr, &mut error_len) };
 
-        if result != 0 {
-            let mut error_len: c_int = 0;
-            // SAFETY: the delegate comes from the same loaded bridge assembly;
-            // error_len is a valid out pointer. The returned allocation is
-            // released with that assembly's FreeBuffer delegate below.
-            let error_ptr = unsafe { get_last_error_fn(&mut error_len) };
+        if handle == 0 {
             let detail = if !error_ptr.is_null() && (1..=1024 * 1024).contains(&error_len) {
-                // SAFETY: GetLastError reports the exact allocation length and
-                // keeps the buffer alive until FreeBuffer is called.
+                // SAFETY: Init reports the exact allocation length and the
+                // buffer stays valid until FreeBuffer is called below.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(error_ptr, error_len as usize).to_vec() };
-                String::from_utf8(bytes)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                String::from_utf8_lossy(&bytes).into_owned()
             } else {
                 "bridge did not return initialization details".to_string()
             };
             if !error_ptr.is_null() {
-                // SAFETY: error_ptr was allocated by GetLastError in this bridge.
-                unsafe { free_buffer_fn(error_ptr) };
+                // SAFETY: error_ptr was allocated by Init of this assembly.
+                unsafe { (functions.free_buffer)(error_ptr) };
             }
             return Err(SemanticError::HostInit(format!(
-                "Bridge Init failed with code {result}: {detail} (CodeAnalysis path: {})",
+                "Bridge Init failed: {detail} (CodeAnalysis path: {})",
                 code_analysis_path.display(),
             )));
         }
 
-        info!("Bridge initialized successfully");
-
-        Ok(Self {
-            _context: context,
-            _init_fn: init_fn,
-            handle_request_fn,
-            free_buffer_fn,
-        })
+        info!(handle, code_analysis = %code_analysis_path.display(), "Bridge initialized");
+        Ok(Self { functions, handle })
     }
 
     /// Call a bridge method with JSON params, returning the JSON result.
@@ -210,10 +272,15 @@ impl DotNetHost {
         let mut response_len: c_int = 0;
         // SAFETY: request_bytes is live for the duration of the call (owned by
         // the local Vec). request_len matches request_bytes.len(). response_len
-        // is a unique mutable reference to a stack value. handle_request_fn is a
+        // is a unique mutable reference to a stack value. handle_request is a
         // C ABI function pointer obtained from the CLR via get_function_pointer.
         let response_ptr = unsafe {
-            (self.handle_request_fn)(request_bytes.as_ptr(), request_len, &mut response_len)
+            (self.functions.handle_request)(
+                self.handle,
+                request_bytes.as_ptr(),
+                request_len,
+                &mut response_len,
+            )
         };
 
         if response_ptr.is_null() {
@@ -223,10 +290,10 @@ impl DotNetHost {
         }
 
         if response_len < 0 {
-            // SAFETY: response_ptr is non-null (checked above). free_buffer_fn was
-            // obtained from the same CLR load as handle_request_fn and frees the
+            // SAFETY: response_ptr is non-null (checked above). free_buffer was
+            // obtained from the same CLR load as handle_request and frees the
             // same allocator's buffer.
-            unsafe { (self.free_buffer_fn)(response_ptr) };
+            unsafe { (self.functions.free_buffer)(response_ptr) };
             return Err(SemanticError::HostInit(format!(
                 "HandleRequest returned negative response length: {response_len}"
             )));
@@ -240,9 +307,9 @@ impl DotNetHost {
         // response approaches it) and free + error out otherwise. Mirrors the
         // request-side `c_int::try_from` bound above.
         if response_len as usize > MAX_RESPONSE_BYTES {
-            // SAFETY: response_ptr is non-null (checked above); free_buffer_fn
+            // SAFETY: response_ptr is non-null (checked above); free_buffer
             // frees the buffer this CLR allocated.
-            unsafe { (self.free_buffer_fn)(response_ptr) };
+            unsafe { (self.functions.free_buffer)(response_ptr) };
             return Err(SemanticError::HostInit(format!(
                 "HandleRequest returned implausible response length: {response_len} bytes (max {MAX_RESPONSE_BYTES})"
             )));
@@ -257,7 +324,7 @@ impl DotNetHost {
         impl Drop for ClrBuf {
             fn drop(&mut self) {
                 if !self.ptr.is_null() {
-                    // SAFETY: self.ptr was returned by handle_request_fn from the
+                    // SAFETY: self.ptr was returned by handle_request from the
                     // same CLR module that exported self.free; valid until freed.
                     unsafe { (self.free)(self.ptr) };
                     self.ptr = std::ptr::null_mut();
@@ -266,7 +333,7 @@ impl DotNetHost {
         }
         let _buf = ClrBuf {
             ptr: response_ptr,
-            free: self.free_buffer_fn,
+            free: self.functions.free_buffer,
         };
         // SAFETY: response_ptr is non-null (checked above), response_len is
         // non-negative (checked), and the buffer is valid for response_len bytes
@@ -502,6 +569,49 @@ mod tests {
                 || error.contains("assembly"),
             "managed exception detail should be preserved: {error}"
         );
+
+        // The failed start leaves the runtime usable: the next one reaches
+        // Init again and fails on its own file.
+        let missing = dir.path().join("missing.dll");
+        let error = match DotNetHost::new(&bridge_dll, &runtime_config, &missing) {
+            Ok(_) => panic!("a missing CodeAnalysis assembly must not initialize"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("FileNotFound") && error.contains("missing.dll"),
+            "{error}"
+        );
+    }
+
+    /// The runtime keeps running, so a bridge assembly it can not load is
+    /// reported as a case for a new process, and does not stop another one.
+    #[cfg(feature = "semantic")]
+    #[test]
+    #[serial]
+    fn a_bridge_assembly_that_does_not_load_asks_for_a_new_process() {
+        let (bridge_dll, runtime_config) = find_bridge_dll().expect("test bridge should be built");
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("AlBridge.dll");
+        std::fs::write(&broken, b"not a managed assembly").unwrap();
+
+        let error = match DotNetHost::new(&broken, &runtime_config, &broken) {
+            Ok(_) => panic!("a broken bridge assembly must not load"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SemanticError::NeedsNewProcess(_)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("Restart the language server"),
+            "{error}"
+        );
+
+        let error = match DotNetHost::new(&bridge_dll, &runtime_config, &broken) {
+            Ok(_) => panic!("invalid CodeAnalysis assembly must not initialize"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Bridge Init failed"), "{error}");
     }
 
     #[test]

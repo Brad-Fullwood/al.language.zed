@@ -2430,6 +2430,40 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  unicode-segmentation 1.13.3  https://github.com/unicode-rs/unicode-segmentation
+  unicode-xid 0.2.6  https://github.com/unicode-rs/unicode-xid
+--------------------------------------------------------------------------------
+Copyright (c) 2015 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Used by:
   schannel 0.1.29  https://github.com/steffengy/schannel-rs
 --------------------------------------------------------------------------------
 Copyright (c) 2015 steffengy
@@ -5087,6 +5121,34 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  convert_case 0.10.0  https://github.com/rutrum/convert-case
+--------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2025 rutrum
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+MIT License (MIT)
+
+Used by:
   tree-sitter-al-bc 0.1.0  https://github.com/Brad-Fullwood/AL-Tree-Sitter
 --------------------------------------------------------------------------------
 MIT License
@@ -5137,7 +5199,7 @@ Used by:
   al-workspace 0.1.0  https://github.com/Brad-Fullwood/al.language.zed
   destruct-drop-derive 0.2.0  https://github.com/OpenByteDev/destruct-drop-derive
   destruct-drop 0.2.0  https://github.com/OpenByteDev/destruct-drop
-  dlopen2 0.6.1  https://github.com/OpenByteDev/dlopen2
+  dlopen2 0.8.2  https://github.com/OpenByteDev/dlopen2
   dlopen2_derive 0.4.3  https://github.com/OpenByteDev/dlopen2
   tower-lsp-macros 0.9.0  https://github.com/ebkalderon/tower-lsp
   tree-sitter 0.25.10  https://github.com/tree-sitter/tree-sitter
@@ -5196,6 +5258,7 @@ MIT License (MIT)
 
 Used by:
   coreclr-hosting-shared 0.1.4  https://github.com/OpenByteDev/coreclr-hosting-shared
+  netcorehost 0.18.0  https://github.com/OpenByteDev/netcorehost
 --------------------------------------------------------------------------------
 MIT License
 
@@ -5299,9 +5362,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  hostfxr-sys 0.10.0  https://github.com/OpenByteDev/hostfxr-sys
-  netcorehost 0.17.0  https://github.com/OpenByteDev/netcorehost
-  nethost-sys 0.8.0  https://github.com/OpenByteDev/nethost-sys
+  hostfxr-sys 0.12.0  https://github.com/OpenByteDev/hostfxr-sys
 --------------------------------------------------------------------------------
 MIT License
 
@@ -5389,9 +5450,7 @@ Used by:
   serde_json 1.0.157  https://github.com/serde-rs/json
   serde_repr 0.1.20  https://github.com/dtolnay/serde-repr
   syn 2.0.117  https://github.com/dtolnay/syn
-  thiserror-impl 1.0.69  https://github.com/dtolnay/thiserror
   thiserror-impl 2.0.18  https://github.com/dtolnay/thiserror
-  thiserror 1.0.69  https://github.com/dtolnay/thiserror
   thiserror 2.0.18  https://github.com/dtolnay/thiserror
   typed-path 0.12.3  https://github.com/chipsenkbeil/typed-path
   unicode-ident 1.0.24  https://github.com/dtolnay/unicode-ident
@@ -5664,7 +5723,8 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  derive_more 0.99.20  https://github.com/JelteF/derive_more
+  derive_more-impl 2.1.1  https://github.com/JelteF/derive_more
+  derive_more 2.1.1  https://github.com/JelteF/derive_more
 --------------------------------------------------------------------------------
 The MIT License (MIT)
 

@@ -155,7 +155,7 @@ pub(crate) async fn initialize_workspace(
     match toolchain_result {
         Ok(tc) => {
             info!(version = %tc.version, "Found AL toolchain");
-            *workspace.toolchain.write().await = Some(tc.clone());
+            al_workspace::set_toolchain(&workspace, tc.clone()).await;
 
             // Load builtins + error codes from disk cache (no bridge needed, <1ms)
             load_caches_from_disk(&workspace, &tc.version).await?;
@@ -611,9 +611,7 @@ async fn load_caches_from_disk(
         if let Some(cached) = crate::semantic::cache::read_error_codes(version) {
             info!(count = cached.len(), "Loaded error codes from disk cache");
             for ec in cached {
-                workspace
-                    .error_codes
-                    .insert(ec.code.clone(), ec.message.clone());
+                workspace.error_codes.insert(ec.code.clone(), ec);
             }
         }
     }

@@ -68,7 +68,9 @@ pub enum AlError {
     #[error("document not open: {0}")]
     DocumentNotOpen(String),
 
-    #[error("bridge restart limit exceeded ({attempts} attempts, max {max})")]
+    #[error(
+        "bridge restart limit exceeded ({attempts} attempts, max {max}). Restart the language server to try again"
+    )]
     BridgeRestartLimitExceeded { attempts: u32, max: u32 },
 
     #[error("no toolchain available")]
@@ -137,7 +139,7 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "bridge restart limit exceeded (4 attempts, max 3)"
+            "bridge restart limit exceeded (4 attempts, max 3). Restart the language server to try again"
         );
     }
 

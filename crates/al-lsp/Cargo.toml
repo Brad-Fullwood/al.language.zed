@@ -65,7 +65,8 @@ nuget = ["al-symbols/nuget"]
 # but library consumers can opt out with default-features = false to drop the
 # tracing-subscriber tree.
 bin = ["dep:tracing-subscriber"]
-# Enable in-process .NET hosting (requires libnethost from the .NET SDK).
+# Enable in-process .NET hosting. Needs the .NET SDK and links libnethost from a
+# pinned NuGet package (see crates/al-semantic/build.rs).
 # Off by default so workspace commands work in environments without .NET.
 # Passthrough to al-semantic, which owns the netcorehost dependency.
 semantic = ["al-semantic/semantic"]

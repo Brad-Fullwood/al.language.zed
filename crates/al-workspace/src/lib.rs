@@ -23,8 +23,9 @@ pub use dependency_sources::{
 };
 pub use doctor::{doctor, DoctorReport, ProjectInfo, ToolchainInfo};
 pub use semantic_lifecycle::{
-    ensure_builtins_loaded, ensure_error_codes_loaded, get_or_init_bridge, restart_bridge,
-    restart_bridge_if_current, restart_can_help, set_builtins, shutdown_bridge,
+    ensure_builtins_loaded, ensure_error_codes_loaded, fetch_builtins, get_or_init_bridge,
+    restart_bridge, restart_bridge_if_current, restart_can_help, set_builtins, set_toolchain,
+    shutdown_bridge, MAX_RESTARTS,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
 pub use sent_diagnostics::SentDiagnostics;
@@ -481,8 +482,8 @@ pub struct Workspace {
     pub config: RwLock<AlConfig>,
     /// Builtins loaded once at init, read-only afterward.
     pub builtins: std::sync::RwLock<Arc<Vec<BuiltinType>>>,
-    /// Compiler error codes -- code -> description mapping for diagnostic enrichment.
-    pub error_codes: DashMap<String, String>,
+    /// The compiler's error codes by code, for the `errorCodes` method.
+    pub error_codes: DashMap<String, al_semantic::ErrorCodeInfo>,
     /// Number of times the semantic bridge has been restarted (capped at MAX_RESTARTS).
     pub bridge_restart_count: std::sync::atomic::AtomicU32,
     /// Builds the bridge value in tests instead of loading the runtime.
@@ -1708,7 +1709,7 @@ pub async fn initialize_core_workspace(
     let has_toolchain = match al_project::toolchain::find_toolchain_for(Some(project_root)) {
         Ok(tc) => {
             tracing::info!(version = %tc.version, "workspace: toolchain found");
-            *workspace.toolchain.write().await = Some(tc);
+            set_toolchain(workspace, tc).await;
             true
         }
         Err(e) => {

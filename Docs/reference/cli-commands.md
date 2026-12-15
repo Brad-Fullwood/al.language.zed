@@ -77,7 +77,7 @@ and writes paths only inside the project it has loaded. See
 | `event-source` | `--file <p> --line <n>` | Resolve publisher behind an `[EventSubscriber]` |
 | `builtins` | | Built-in types + method counts. Needs the semantic bridge (`AlBridge.dll`, next to al-lsp or in `AL_BRIDGE_DIR`) and ALTool, and exits 1 with a message when no catalog loads |
 | `rules` | | Registered native file, project-semantic, and transaction-stack lint rules |
-| `error-codes` | | AL compiler error codes. Same need as `builtins`, and exits 1 when no catalog loads |
+| `error-codes` | | AL compiler error codes with severity and message format, sorted by code. Same need as `builtins`, and exits 1 when no catalog loads |
 | `generate-completions <shell>` | | Generate shell completions for bash, zsh, fish, elvish, or PowerShell. `--json` returns `{ shell, script }` |
 
 ## LSP-style queries
