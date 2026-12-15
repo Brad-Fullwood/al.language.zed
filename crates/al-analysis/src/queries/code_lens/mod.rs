@@ -107,12 +107,12 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
         if let Some(children) = &sym.children {
             for child in children {
                 if super::is_procedure_symbol(child.kind.into()) {
-                    proc_names.push(child.name.unquote_identifier().to_lowercase());
+                    proc_names.push(child.name.unquote_identifier().identifier_key());
                 }
             }
         }
         if super::is_procedure_symbol(sym.kind.into()) {
-            proc_names.push(sym.name.unquote_identifier().to_lowercase());
+            proc_names.push(sym.name.unquote_identifier().identifier_key());
         }
     }
 
@@ -222,7 +222,7 @@ fn event_lenses(
                 let subscribers = subscribers
                     .get_or_insert_with(|| super::events::workspace_subscribers(workspace));
                 let count = subscribers
-                    .get(&(object.to_lowercase(), event.to_lowercase()))
+                    .get(&(object.identifier_key(), event.identifier_key()))
                     .map_or(0, Vec::len);
                 let title = if count == 1 {
                     "1 subscriber".to_string()
@@ -281,7 +281,7 @@ struct TestLensContext {
 
 impl TestLensContext {
     fn status_for(&self, proc_name: &str) -> Option<TestLensStatus> {
-        let lower = proc_name.to_lowercase();
+        let lower = proc_name.identifier_key();
         if !self.test_proc_names_lower.contains(&lower) {
             return None;
         }
@@ -289,7 +289,7 @@ impl TestLensContext {
             None => TestLensStatus::NotRun,
             Some(records) => {
                 let matching = records.iter().filter(|r| {
-                    r.codeunit_id == self.codeunit_id && r.method_name.to_lowercase() == lower
+                    r.codeunit_id == self.codeunit_id && r.method_name.identifier_key() == lower
                 });
                 match matching.max_by_key(|r| r.timestamp) {
                     None => TestLensStatus::NotRun,
@@ -339,7 +339,7 @@ fn build_test_lens_context(
 
     let test_procs = crate::queries::tests::collect_test_procedures(root, source);
     let test_proc_names_lower: std::collections::HashSet<String> =
-        test_procs.iter().map(|p| p.name.to_lowercase()).collect();
+        test_procs.iter().map(|p| p.name.identifier_key()).collect();
 
     if test_proc_names_lower.is_empty() {
         return Ok(None);

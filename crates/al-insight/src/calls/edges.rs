@@ -1,6 +1,7 @@
 //! Resolving call sites to call-graph edges.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 /// Populate call graph edges for a single procedure.
 ///
@@ -59,7 +60,7 @@ pub fn populate_call_edges_in_object(
         &find_procedures_in_node(
             object_node,
             source.as_bytes(),
-            &procedure_name.to_lowercase(),
+            &procedure_name.identifier_key(),
         ),
         source,
         object_kind,
@@ -87,7 +88,7 @@ pub(super) fn procedures_by_name<'a>(
                 .and_then(|name| name.utf8_text(source).ok())
             {
                 found
-                    .entry(name.unquote_identifier().to_lowercase())
+                    .entry(name.unquote_identifier().identifier_key())
                     .or_default()
                     .push(node);
             }
@@ -244,7 +245,7 @@ fn declared_object_kinds(
                 };
                 let (keyword, _) = parse_type_reference_for_record(type_node, source);
                 if let Ok(kind) = keyword.parse::<ObjectKind>() {
-                    kinds.insert(name.unquote_identifier().to_lowercase(), kind);
+                    kinds.insert(name.unquote_identifier().identifier_key(), kind);
                 }
             }
             _ => {}
@@ -304,7 +305,7 @@ pub fn resolve_object_head_calls(
     if calls.call_sites.is_empty() {
         return;
     }
-    let key = NodeKey::Object(object_kind, object_name.to_lowercase());
+    let key = NodeKey::Object(object_kind, object_name.identifier_key());
     let Some(caller_id) = CallGraph::node_id_for(insight, &key) else {
         return;
     };
@@ -340,8 +341,8 @@ fn resolve_calls_from(
     for site in &calls.call_sites {
         match site {
             CallSite::BareCall { name } => {
-                let name_lower = name.as_str().to_lowercase();
-                let obj_lower = object_name.to_lowercase();
+                let name_lower = name.as_str().identifier_key();
+                let obj_lower = object_name.identifier_key();
                 let callee_key =
                     NodeKey::Procedure(object_kind, obj_lower.clone(), name_lower.clone());
                 if let Some(callee_id) = CallGraph::node_id_for(insight, &callee_key) {
@@ -370,15 +371,15 @@ fn resolve_calls_from(
                 let targets =
                     self_targets(object, object_kind, object_name, symbols).or_else(|| {
                         var_types
-                            .get(&object.as_str().to_lowercase())
+                            .get(&object.as_str().identifier_key())
                             .map(|table| record_targets(table, symbols))
                     });
                 if let Some(targets) = targets {
-                    let method_lower = method.as_str().to_lowercase();
+                    let method_lower = method.as_str().identifier_key();
                     for (kind, name) in targets {
                         let callee = NodeKey::Procedure(
                             kind,
-                            name.as_str().to_lowercase(),
+                            name.as_str().identifier_key(),
                             method_lower.clone(),
                         );
                         if let Some(callee_id) = CallGraph::node_id_for(insight, &callee) {
@@ -386,7 +387,7 @@ fn resolve_calls_from(
                         }
                         let event = NodeKey::Event(
                             kind,
-                            name.as_str().to_lowercase(),
+                            name.as_str().identifier_key(),
                             method_lower.clone(),
                         );
                         if let Some(event_id) = CallGraph::node_id_for(insight, &event) {
@@ -403,11 +404,13 @@ fn resolve_calls_from(
                 // for the (common) case where the call's left side is itself
                 // an object reference like `Customer.Get()`.
                 let resolved_object = object_var_types
-                    .get(&object.as_str().to_lowercase())
+                    .get(&object.as_str().identifier_key())
                     .map(CompactString::as_str)
                     .unwrap_or(object.as_str());
-                let declared_kind = calls.object_var_kinds.get(&object.as_str().to_lowercase());
-                let method_lower = method.as_str().to_lowercase();
+                let declared_kind = calls
+                    .object_var_kinds
+                    .get(&object.as_str().identifier_key());
+                let method_lower = method.as_str().identifier_key();
                 let entries = symbols.get_by_name(resolved_object);
                 let mut saw_interface = false;
                 for entry in entries
@@ -419,7 +422,7 @@ fn resolve_calls_from(
                     }
                     let callee_key = NodeKey::Procedure(
                         entry.kind,
-                        entry.name.as_str().to_lowercase(),
+                        entry.name.as_str().identifier_key(),
                         method_lower.clone(),
                     );
                     if let Some(callee_id) = CallGraph::node_id_for(insight, &callee_key) {
@@ -430,7 +433,7 @@ fn resolve_calls_from(
                     // Firing it reaches the event node and every subscriber.
                     let event_key = NodeKey::Event(
                         entry.kind,
-                        entry.name.as_str().to_lowercase(),
+                        entry.name.as_str().identifier_key(),
                         method_lower.clone(),
                     );
                     if let Some(event_id) = CallGraph::node_id_for(insight, &event_key) {
@@ -445,7 +448,7 @@ fn resolve_calls_from(
                     for impl_entry in find_interface_implementors(symbols, resolved_object) {
                         let impl_key = NodeKey::Procedure(
                             impl_entry.kind,
-                            impl_entry.name.as_str().to_lowercase(),
+                            impl_entry.name.as_str().identifier_key(),
                             method_lower.clone(),
                         );
                         if let Some(impl_id) = CallGraph::node_id_for(insight, &impl_key) {
@@ -464,7 +467,7 @@ fn resolve_calls_from(
                 op,
                 run_trigger,
             } => {
-                let table_name = match var_types.get(&variable.to_lowercase()) {
+                let table_name = match var_types.get(&variable.identifier_key()) {
                     Some(table) => table.as_str(),
                     None => match own_table {
                         Some(table)
@@ -485,7 +488,7 @@ fn resolve_calls_from(
                 // `Codeunit.Run(Codeunit::"X")` dispatches to X.OnRun.
                 let onrun_key = NodeKey::Procedure(
                     ObjectKind::Codeunit,
-                    target.as_str().to_lowercase(),
+                    target.as_str().identifier_key(),
                     "onrun".to_string(),
                 );
                 if let Some(onrun_id) = CallGraph::node_id_for(insight, &onrun_key) {
@@ -582,8 +585,8 @@ fn link_record_op_events(
     for event_name in &[before_event, after_event] {
         let event_key = NodeKey::Event(
             ObjectKind::Table,
-            table.to_lowercase(),
-            event_name.to_lowercase(),
+            table.identifier_key(),
+            event_name.identifier_key(),
         );
         if let Some(event_id) = CallGraph::node_id_for(insight, &event_key) {
             call_graph.add_trigger(caller_id, event_id);
@@ -615,7 +618,7 @@ fn link_record_trigger(
     };
     let key = NodeKey::Procedure(
         ObjectKind::Table,
-        table.unquote_identifier().to_lowercase(),
+        table.unquote_identifier().identifier_key(),
         trigger.to_string(),
     );
     if let Some(trigger_id) = CallGraph::node_id_for(insight, &key) {
@@ -634,8 +637,8 @@ pub(super) fn callable_node_id(
     object_name: &str,
     procedure_name: &str,
 ) -> Option<NodeId> {
-    let object = object_name.to_lowercase();
-    let member = procedure_name.to_lowercase();
+    let object = object_name.identifier_key();
+    let member = procedure_name.identifier_key();
     [
         NodeKey::Subscriber(object_kind, object.clone(), member.clone()),
         NodeKey::Event(object_kind, object.clone(), member.clone()),
@@ -682,7 +685,7 @@ pub(super) fn find_interface_implementors(
             entry
                 .implements
                 .iter()
-                .any(|iface| iface.unquote_identifier().eq_ignore_ascii_case(&target))
+                .any(|iface| iface.unquote_identifier().is_identifier(&target))
         })
         .collect()
 }
@@ -702,13 +705,13 @@ pub fn link_interface_implementers(
             let interface = interface.unquote_identifier();
             let Some(from) = CallGraph::node_id_for(
                 insight,
-                &NodeKey::Object(ObjectKind::Interface, interface.to_lowercase()),
+                &NodeKey::Object(ObjectKind::Interface, interface.identifier_key()),
             ) else {
                 continue;
             };
             for method in symbols.interface_method_names([interface.as_ref()]) {
                 let key =
-                    NodeKey::Procedure(ObjectKind::Codeunit, entry.name.to_lowercase(), method);
+                    NodeKey::Procedure(ObjectKind::Codeunit, entry.name.identifier_key(), method);
                 if let Some(to) = CallGraph::node_id_for(insight, &key) {
                     call_graph.add_indirect_call(from, to);
                 }
@@ -854,7 +857,7 @@ pub fn populate_workspace_call_edges(
 
                 populate_call_edges_from_nodes(
                     declarations
-                        .get(&proc_name.to_lowercase())
+                        .get(&proc_name.identifier_key())
                         .map_or(&[], Vec::as_slice),
                     source,
                     ok,
@@ -926,7 +929,7 @@ pub fn resolve_all_workspace_call_edges(
             if call_graph.resolution_state(proc_id) != EdgeResolutionState::Resolved {
                 populate_call_edges_from_nodes(
                     declarations
-                        .get(&proc_name.to_lowercase())
+                        .get(&proc_name.identifier_key())
                         .map_or(&[], Vec::as_slice),
                     source,
                     ok,

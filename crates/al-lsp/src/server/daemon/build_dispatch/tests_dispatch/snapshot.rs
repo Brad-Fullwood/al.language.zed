@@ -1,6 +1,7 @@
 //! `tests.snapshot*`: capture, validate, replay and diff test snapshots.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 pub(in crate::server::daemon) async fn dispatch_tests_snapshot_validate(
     workspace: &Workspace,
@@ -315,7 +316,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
             );
         }
     };
-    if !codeunit.name.eq_ignore_ascii_case(&codeunit_name) {
+    if !codeunit.name.is_identifier(&codeunit_name) {
         return rpc_error(
             id,
             error_codes::INVALID_PARAMS,
@@ -328,7 +329,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
     if !codeunit
         .tests
         .iter()
-        .any(|test| test.name.eq_ignore_ascii_case(&method_name))
+        .any(|test| test.name.is_identifier(&method_name))
     {
         return rpc_error(
             id,
@@ -667,7 +668,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_replay(
                 && codeunit
                     .tests
                     .iter()
-                    .any(|test| test.name.eq_ignore_ascii_case(&baseline.method_name))
+                    .any(|test| test.name.is_identifier(&baseline.method_name))
         })
         .collect::<Vec<_>>();
     let codeunit = match matching_tests.as_slice() {

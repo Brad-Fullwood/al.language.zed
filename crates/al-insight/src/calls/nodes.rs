@@ -2,6 +2,7 @@
 //! insight-graph nodes.
 
 use super::*;
+use al_syntax::IdentifierText;
 
 /// One workspace object as the call graph build reads it from its file: the
 /// symbol entry written to the [`SymbolIndex`] and the procedure and trigger
@@ -107,7 +108,7 @@ pub fn add_workspace_object_nodes(objects: &[WorkspaceObject], insight: &mut Ins
     for object in objects {
         let entry = &object.entry;
         let obj_idx = insight.ensure_node(
-            NodeKey::Object(entry.kind, entry.name.to_lowercase()),
+            NodeKey::Object(entry.kind, entry.name.identifier_key()),
             InsightNode::Object {
                 kind: entry.kind,
                 id: entry.id,
@@ -172,7 +173,7 @@ pub fn register_dependency_source_nodes(
     for (path, info) in indexed_objects(file_index) {
         let object_kind = indexed_object_kind(&path, &info)?;
         let object_id = indexed_object_id(&path, &info, object_kind)?;
-        let object_key = NodeKey::Object(object_kind, info.name.to_lowercase());
+        let object_key = NodeKey::Object(object_kind, info.name.identifier_key());
         let object = insight.ensure_node(
             object_key,
             InsightNode::Object {
@@ -356,8 +357,8 @@ pub(super) fn register_procedure_decl(
         };
         let key = NodeKey::Event(
             object_kind,
-            object_name.to_lowercase(),
-            proc_name.to_lowercase(),
+            object_name.identifier_key(),
+            proc_name.identifier_key(),
         );
         let evt_idx = insight.ensure_node(
             key,
@@ -374,8 +375,8 @@ pub(super) fn register_procedure_decl(
         let target_kind = subscriber_target_kind(attributes);
         let key = NodeKey::Subscriber(
             object_kind,
-            object_name.to_lowercase(),
-            proc_name.to_lowercase(),
+            object_name.identifier_key(),
+            proc_name.identifier_key(),
         );
         let sub_idx = insight.ensure_node(
             key,
@@ -392,8 +393,8 @@ pub(super) fn register_procedure_decl(
     } else {
         let key = NodeKey::Procedure(
             object_kind,
-            object_name.to_lowercase(),
-            proc_name.to_lowercase(),
+            object_name.identifier_key(),
+            proc_name.identifier_key(),
         );
         let proc_idx = insight.ensure_node(
             key,

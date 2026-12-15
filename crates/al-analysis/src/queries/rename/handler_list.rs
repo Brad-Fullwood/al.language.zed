@@ -1,6 +1,7 @@
 //! The uses of a procedure in the `[HandlerFunctions('A,B')]` lists of its
 //! codeunit. `references` and `rename` read them here.
 
+use al_syntax::IdentifierText;
 use tree_sitter::{Node, Tree};
 use url::Url;
 
@@ -33,7 +34,7 @@ pub(crate) fn handler_list_uses(
         }
         let entries = al_syntax::handler_list_entries(node, source)
             .into_iter()
-            .filter(|entry| entry.name.eq_ignore_ascii_case(name))
+            .filter(|entry| entry.name.is_identifier(name))
             .collect::<Vec<_>>();
         if entries.is_empty() {
             return;
@@ -70,7 +71,7 @@ fn handlers_named<'a>(object: Node<'a>, source: &[u8], name: &str) -> Vec<Node<'
                 continue;
             };
             if al_syntax::node_text_clean(name_node, source)
-                .is_some_and(|text| text.eq_ignore_ascii_case(name))
+                .is_some_and(|text| text.is_identifier(name))
             {
                 let is_handler = procedure_attributes(node).iter().any(|attribute| {
                     attribute

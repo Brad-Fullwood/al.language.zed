@@ -4,6 +4,7 @@ use super::super::{extract_i32, invalid_params, rpc_error};
 use super::serialized_response;
 use al_analysis::queries::free_ids::{free_ids, FreeIdsError, FreeIdsQuery};
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
 pub(in crate::server::daemon) fn dispatch_permissions(
@@ -499,9 +500,7 @@ pub(in crate::server::daemon) fn dispatch_generate(
             .symbols
             .search(table_name, 10)
             .into_iter()
-            .find(|e| {
-                e.kind == al_symbols::ObjectKind::Table && e.name.eq_ignore_ascii_case(table_name)
-            })
+            .find(|e| e.kind == al_symbols::ObjectKind::Table && e.name.is_identifier(table_name))
     } else {
         None
     };
@@ -607,7 +606,7 @@ pub(in crate::server::daemon) fn dispatch_generate(
                     .into_iter()
                     .find(|entry| {
                         entry.kind == al_symbols::ObjectKind::Codeunit
-                            && entry.name.eq_ignore_ascii_case(subject_name)
+                            && entry.name.is_identifier(subject_name)
                     })
             else {
                 return rpc_error(

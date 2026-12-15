@@ -333,7 +333,7 @@ impl BindingSymbols {
     /// through here, the build feeds workspace objects through here.
     pub fn add_entry(&mut self, entry: &SymbolEntry) {
         self.objects
-            .insert(entry.name.unquote_identifier().to_ascii_lowercase());
+            .insert(entry.name.unquote_identifier().identifier_key());
         let (name, declared) = match entry.kind {
             ObjectKind::Table => (entry.name.as_str(), true),
             ObjectKind::TableExtension => match entry.extends.as_deref() {
@@ -344,17 +344,17 @@ impl BindingSymbols {
         };
         let facts = self
             .tables
-            .entry(name.unquote_identifier().to_ascii_lowercase())
+            .entry(name.unquote_identifier().identifier_key())
             .or_default();
         if declared {
             facts.declared = true;
             facts.display = Some(entry.name.unquote_identifier().into_owned());
         }
         for field in &entry.fields {
-            facts.fields.insert(field.name.to_ascii_lowercase());
+            facts.fields.insert(field.name.identifier_key());
         }
         for method in &entry.methods {
-            facts.members.insert(method.name.to_ascii_lowercase());
+            facts.members.insert(method.name.identifier_key());
         }
     }
 
@@ -498,7 +498,7 @@ impl ObjectScope {
         let (table, check_names) = match kind.as_str() {
             "codeunit" => match table_property(object, src, "TableNo") {
                 Some(table) => {
-                    let key = table.to_ascii_lowercase();
+                    let key = table.identifier_key();
                     let known = symbols.table(&key).is_some();
                     (Some(key), known)
                 }
@@ -506,7 +506,7 @@ impl ObjectScope {
             },
             "table" => {
                 let name = al_syntax::extract_object_name(object, src)?;
-                let key = name.to_ascii_lowercase();
+                let key = name.identifier_key();
                 let known = symbols.table(&key).is_some();
                 (Some(key), known)
             }
@@ -514,11 +514,11 @@ impl ObjectScope {
             // and this pass does not load them.
             "tableextension" => {
                 let target = al_syntax::object_extends_target(object, src)?;
-                (Some(target.to_ascii_lowercase()), false)
+                (Some(target.identifier_key()), false)
             }
             "page" => match table_property(object, src, "SourceTable") {
                 Some(source) => {
-                    let key = source.to_ascii_lowercase();
+                    let key = source.identifier_key();
                     let known = symbols.table(&key).is_some();
                     (Some(key), known)
                 }
@@ -541,7 +541,7 @@ impl ObjectScope {
                             .child_by_field_name("name")
                             .and_then(|n| al_syntax::node_text_clean(n, src))
                         {
-                            procedures.insert(name.to_ascii_lowercase());
+                            procedures.insert(name.identifier_key());
                         }
                     }
                     "object_section" => collect_section_names(child, src, &mut section_names),
@@ -624,7 +624,7 @@ fn collect_section_names(section: Node, src: &[u8], names: &mut HashSet<String>)
         }
         if matches!(node.kind(), "identifier" | "quoted_identifier") {
             if let Ok(text) = node.utf8_text(src) {
-                names.insert(text.unquote_identifier().to_ascii_lowercase());
+                names.insert(text.unquote_identifier().identifier_key());
             }
         }
         let mut cursor = node.walk();
@@ -646,7 +646,7 @@ fn collect_declarations(section: Node, src: &[u8], scope: &mut Scope) {
             .and_then(|t| record_var(t, src));
         for name in names {
             if let Some(text) = al_syntax::node_text_clean(name, src) {
-                scope.insert(text.to_ascii_lowercase(), record.clone());
+                scope.insert(text.identifier_key(), record.clone());
             }
         }
     });
@@ -737,7 +737,7 @@ impl<'a> Checker<'a> {
         if has_ancestor_between(postfix, body, "with_statement") {
             return;
         }
-        let key = text.to_ascii_lowercase();
+        let key = text.identifier_key();
         let scope = self.scope_of(procedure).clone();
         let resolved = scope
             .get(&key)
@@ -784,11 +784,11 @@ impl<'a> Checker<'a> {
         let Some(text) = al_syntax::node_text_clean(member, self.src) else {
             return;
         };
-        let table_key = record.table.to_ascii_lowercase();
+        let table_key = record.table.identifier_key();
         let Some(facts) = self.symbols.table(&table_key) else {
             return;
         };
-        let key = text.to_ascii_lowercase();
+        let key = text.identifier_key();
         if facts.has_field(&key)
             || facts.has_member(&key)
             || SYSTEM_FIELDS.contains(&key.as_str())
@@ -834,7 +834,7 @@ impl<'a> Checker<'a> {
             || al_syntax::language_data::system_object_id(text).is_some()
             || al_syntax::language_data::implicit_variables()
                 .iter()
-                .any(|v| v.name.eq_ignore_ascii_case(text))
+                .any(|v| v.name.is_identifier(text))
         {
             return;
         }
@@ -896,7 +896,7 @@ impl<'a> Checker<'a> {
                     let record = procedure
                         .child_by_field_name("return_type")
                         .and_then(|t| record_var(t, src));
-                    scope.insert(ret.to_ascii_lowercase(), record);
+                    scope.insert(ret.identifier_key(), record);
                 }
                 scope
             })
@@ -1255,6 +1255,19 @@ mod tests {
         assert_eq!(codes(&[("t.al", TABLE), ("c.al", &source)]), vec![]);
         let table = "table 50102 T2\n{\n    fields\n    {\n        field(1; Code; Code[20]) { }\n    }\n    procedure Mine()\n    begin\n    end;\n    trigger OnInsert()\n    begin\n        Mine();\n        Insert();\n        Message('x');\n    end;\n}\n";
         assert_eq!(codes(&[("t2.al", table)]), vec![]);
+    }
+
+    /// Compiled with `alc`: the second name alone is undeclared.
+    #[test]
+    fn a_name_in_another_letter_case_outside_ascii_is_declared() {
+        let source = "codeunit 50100 C\n{\n    trigger OnRun()\n    begin\n        ÜMSATZ := 1;\n        Umsatz := 1;\n        \"über\"();\n    end;\n\n    local procedure Über()\n    begin\n    end;\n\n    var\n        \"Ümsatz\": Integer;\n}\n";
+        assert_eq!(
+            codes(&[("c.al", source)]),
+            vec![(
+                "AL0118",
+                "The name 'Umsatz' does not exist in the current context.".to_string()
+            )]
+        );
     }
 
     #[test]

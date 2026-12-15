@@ -9,6 +9,7 @@
 //! `[Obsolete]` *attribute*. See "Obsolete objects, methods, and symbols in AL"
 //! on Microsoft Learn.
 
+use al_syntax::IdentifierText;
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -144,7 +145,7 @@ pub(crate) fn obsolete_procedures_in_file(
     results
         .into_iter()
         .filter(|entry| entry.kind == "procedure")
-        .map(|entry| (entry.symbol.to_ascii_lowercase(), entry.reason, entry.tag))
+        .map(|entry| (entry.symbol.identifier_key(), entry.reason, entry.tag))
         .collect()
 }
 
@@ -161,7 +162,7 @@ fn call_site_counts(sources: &[crate::workspace_sources::WorkspaceSource]) -> Ha
 
 fn caller_count(counts: Option<&HashMap<String, u32>>, name: &str) -> u32 {
     counts
-        .and_then(|counts| counts.get(&name.to_ascii_lowercase()))
+        .and_then(|counts| counts.get(&name.identifier_key()))
         .copied()
         .unwrap_or(0)
 }

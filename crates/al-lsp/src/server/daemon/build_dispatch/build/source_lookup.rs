@@ -2,6 +2,7 @@
 //! resolve an object name (or file+line) to a concrete source location.
 
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
 use crate::server::daemon::{invalid_params, rpc_error};
@@ -82,7 +83,7 @@ pub(in crate::server::daemon) fn dispatch_location(
                     .object_infos_in(&path)
                     .into_iter()
                     .filter(|info| {
-                        info.name.eq_ignore_ascii_case(name)
+                        info.name.is_identifier(name)
                             && kind_filter.is_none_or(|kind| {
                                 info.kind.eq_ignore_ascii_case(&kind.to_string())
                             })

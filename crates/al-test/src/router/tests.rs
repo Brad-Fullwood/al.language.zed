@@ -2799,3 +2799,22 @@ end;
         result.reasons
     );
 }
+
+/// The compiler reads `"über"` as a call of `"Über"`, so the test runs locally
+/// and the work of the called procedure counts.
+#[test]
+fn a_call_in_another_letter_case_outside_ascii_reaches_the_procedure() {
+    let route = |body: &str| {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Test.Codeunit.al"),
+            format!(
+                "codeunit 50150 T\n{{\nSubtype = Test;\n[Test]\nprocedure First()\nbegin\n    \
+                 \"über\"();\nend;\n\nlocal procedure \"Über\"()\nbegin\n    {body}\nend;\n}}\n"
+            ),
+        );
+        classify_all(&workspace).unwrap().remove(0).decision
+    };
+    assert_eq!(route("Error('x');"), RoutingDecision::Interp);
+    assert_eq!(route("Commit();"), RoutingDecision::LiveBc);
+}

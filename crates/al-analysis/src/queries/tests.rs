@@ -3,6 +3,7 @@
 //! Uses tree-sitter static analysis to find `[Test]` codeunits and `[Test]` procedures
 //! in AL source files. No runtime connection to BC required.
 
+use al_syntax::IdentifierText;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -292,9 +293,9 @@ pub fn files_reachable_from_tests(
         // Tests live only in codeunits; the file's first object may be a
         // table the codeunit sits after.
         let kind = ObjectKind::Codeunit;
-        let object = codeunit.name.to_lowercase();
+        let object = codeunit.name.identifier_key();
         for procedure in &codeunit.tests {
-            let key = NodeKey::Procedure(kind, object.clone(), procedure.name.to_lowercase());
+            let key = NodeKey::Procedure(kind, object.clone(), procedure.name.identifier_key());
             let node = CallGraph::node_id_for(&insight, &key).ok_or_else(|| {
                 TestQueryError::MissingTestGraphNode {
                     object: codeunit.name.clone(),
@@ -407,7 +408,7 @@ fn affected_via_call_graph(
     for (kind, object, procedure) in
         al_insight::analysis::workspace_procedures_using_tables(&workspace.file_index, &tables)
     {
-        let (object, procedure) = (object.to_lowercase(), procedure.to_lowercase());
+        let (object, procedure) = (object.identifier_key(), procedure.identifier_key());
         // A subscriber or an event publisher has its own node kind.
         seeds.extend(
             [
@@ -431,9 +432,9 @@ fn affected_via_call_graph(
     let mut affected = Vec::new();
     for cu in discover_tests(workspace)? {
         let kind = ObjectKind::Codeunit;
-        let obj_lower = cu.name.to_lowercase();
+        let obj_lower = cu.name.identifier_key();
         for proc in &cu.tests {
-            let key = NodeKey::Procedure(kind, obj_lower.clone(), proc.name.to_lowercase());
+            let key = NodeKey::Procedure(kind, obj_lower.clone(), proc.name.identifier_key());
             let node_id = CallGraph::node_id_for(&insight, &key).ok_or_else(|| {
                 TestQueryError::MissingTestGraphNode {
                     object: cu.name.clone(),
@@ -470,8 +471,8 @@ fn changed_tables(workspace: &Workspace, objects: &HashSet<(ObjectKind, String)>
             _ => None,
         })
         .collect();
-    tables.sort_by_key(|table| table.to_lowercase());
-    tables.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    tables.sort_by_key(|table| table.identifier_key());
+    tables.dedup_by(|a, b| a.is_identifier(b));
     tables
 }
 
@@ -494,7 +495,7 @@ fn object_identities_for_path(
                     path: path.to_path_buf(),
                     kind: info.kind.clone(),
                 })?;
-        Ok((kind, info.name.to_lowercase()))
+        Ok((kind, info.name.identifier_key()))
     };
 
     let p = std::path::Path::new(path);
@@ -635,7 +636,7 @@ fn has_exact_attribute(proc_node: tree_sitter::Node, source: &[u8], wanted: &str
         node.utf8_text(source).ok().is_some_and(|text| {
             let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
             let name = inner.split(['(', ';']).next().unwrap_or("").trim();
-            name.eq_ignore_ascii_case(wanted)
+            name.is_identifier(wanted)
         })
     };
     let mut cursor = proc_node.walk();

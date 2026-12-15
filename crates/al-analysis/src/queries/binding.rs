@@ -8,6 +8,7 @@
 //! declaration-name cursor as its own canonical site and only deferring to
 //! go-to-definition for genuine usages.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::Position;
@@ -92,7 +93,7 @@ impl DeclLocCache {
             qualifier_before(text, reference.start_byte),
             text.get(reference.start_byte..reference.end_byte)
                 .unwrap_or_default()
-                .to_lowercase(),
+                .identifier_key(),
         );
         if let Some(cached) = self.entries.get(&key) {
             return Ok(cached.clone());
@@ -156,7 +157,7 @@ fn qualifier_before(text: &str, byte: usize) -> String {
     let before = before.trim_end();
     if let Some(stripped) = before.strip_suffix('"') {
         return match stripped.rfind('"') {
-            Some(open) => stripped[open + 1..].to_lowercase(),
+            Some(open) => stripped[open + 1..].identifier_key(),
             None => String::new(),
         };
     }
@@ -165,7 +166,7 @@ fn qualifier_before(text: &str, byte: usize) -> String {
         .rev()
         .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
         .map_or(0, |(index, c)| index + c.len_utf8());
-    before[start..].to_lowercase()
+    before[start..].identifier_key()
 }
 
 /// The name token in an `object_section`'s parenthesized header.

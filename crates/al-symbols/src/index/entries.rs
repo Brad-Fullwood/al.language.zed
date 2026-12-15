@@ -3,6 +3,7 @@
 use super::{fold_name, IndexedEntry, SymbolIndex};
 use super::{package_identity_key, read_derived_cache, write_derived_cache};
 use crate::model::SymbolEntry;
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 impl SymbolIndex {
@@ -45,7 +46,7 @@ impl SymbolIndex {
             .push(Arc::clone(&arc));
         if let Some(ref extends) = arc.extends {
             self.by_extends
-                .entry(extends.to_lowercase())
+                .entry(extends.identifier_key())
                 .or_default()
                 .push(Arc::clone(&arc));
         }
@@ -105,7 +106,7 @@ impl SymbolIndex {
         };
         let names = Arc::make_mut(names);
         for entry in entries {
-            let name = entry.name.to_lowercase();
+            let name = entry.name.identifier_key();
             if let Err(position) = names.binary_search(&name) {
                 names.insert(position, name);
             }

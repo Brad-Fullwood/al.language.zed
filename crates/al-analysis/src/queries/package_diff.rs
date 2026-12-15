@@ -7,6 +7,7 @@
 //! surfaces with the breaking-change comparison and keeps the changes the
 //! workspace uses.
 
+use al_syntax::IdentifierText;
 use serde::Serialize;
 
 use al_symbols::model::SymbolPackage;
@@ -192,23 +193,24 @@ fn surface(package: &SymbolPackage) -> Vec<SymbolEntry> {
         })
         .collect();
     for (base, fields, methods) in additions {
-        let Some(table) = objects.iter_mut().find(|entry| {
-            entry.kind == ObjectKind::Table && entry.name.eq_ignore_ascii_case(&base)
-        }) else {
+        let Some(table) = objects
+            .iter_mut()
+            .find(|entry| entry.kind == ObjectKind::Table && entry.name.is_identifier(&base))
+        else {
             continue;
         };
         for field in fields {
             if !table
                 .fields
                 .iter()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&field.name))
+                .any(|existing| existing.name.is_identifier(&field.name))
             {
                 table.fields.push(field);
             }
         }
         for method in methods {
             let same = |existing: &al_symbols::MethodSymbol| {
-                existing.name.eq_ignore_ascii_case(&method.name)
+                existing.name.is_identifier(&method.name)
                     && existing.parameters.len() == method.parameters.len()
                     && existing
                         .parameters
@@ -231,7 +233,7 @@ fn surface(package: &SymbolPackage) -> Vec<SymbolEntry> {
     for (base, values) in value_additions {
         let Some(target) = objects
             .iter_mut()
-            .find(|entry| entry.kind == ObjectKind::Enum && entry.name.eq_ignore_ascii_case(&base))
+            .find(|entry| entry.kind == ObjectKind::Enum && entry.name.is_identifier(&base))
         else {
             continue;
         };
@@ -239,7 +241,7 @@ fn surface(package: &SymbolPackage) -> Vec<SymbolEntry> {
             if !target
                 .enum_values
                 .iter()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&value.name))
+                .any(|existing| existing.name.is_identifier(&value.name))
             {
                 target.enum_values.push(value);
             }
@@ -259,9 +261,10 @@ fn already_removed(old: &[SymbolEntry], change: &BreakingChange) -> bool {
                 && property.value.eq_ignore_ascii_case("Removed")
         })
     };
-    let Some(object) = old.iter().find(|entry| {
-        entry.kind == change.object_kind && entry.name.eq_ignore_ascii_case(&change.object)
-    }) else {
+    let Some(object) = old
+        .iter()
+        .find(|entry| entry.kind == change.object_kind && entry.name.is_identifier(&change.object))
+    else {
         return false;
     };
     match (&change.kind, change.member.as_deref()) {
@@ -269,7 +272,7 @@ fn already_removed(old: &[SymbolEntry], change: &BreakingChange) -> bool {
         (BreakingChangeKind::FieldRemoved, Some(member)) => object
             .fields
             .iter()
-            .find(|field| field.name.eq_ignore_ascii_case(member))
+            .find(|field| field.name.is_identifier(member))
             .is_some_and(|field| removed(&field.properties) || removed(&object.properties)),
         _ => false,
     }

@@ -4,6 +4,7 @@
 //! These back the event code lenses, so a developer reaches the other side of
 //! an event from the line they are on.
 
+use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 use url::Url;
 
@@ -134,7 +135,7 @@ pub fn workspace_subscribers(
                 {
                     if let Some(name) = node.child_by_field_name("name") {
                         subscribers
-                            .entry((object.to_lowercase(), event.to_lowercase()))
+                            .entry((object.identifier_key(), event.identifier_key()))
                             .or_default()
                             .push(Location {
                                 uri: uri.clone(),
@@ -155,7 +156,7 @@ pub fn workspace_subscribers(
 /// name of its procedure.
 pub fn subscriber_locations(workspace: &Workspace, object: &str, event: &str) -> Vec<Location> {
     workspace_subscribers(workspace)
-        .remove(&(object.to_lowercase(), event.to_lowercase()))
+        .remove(&(object.identifier_key(), event.identifier_key()))
         .unwrap_or_default()
 }
 

@@ -17,7 +17,7 @@ use crate::session::{method_name_matches, TestId};
 
 /// The key two spellings of one AL name share: no quotes, case folded.
 pub fn al_name_key(name: &str) -> String {
-    name.unquote_identifier().to_lowercase()
+    name.unquote_identifier().identifier_key()
 }
 
 /// What a run reports for a method its codeunit does not declare.

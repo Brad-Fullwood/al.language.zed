@@ -1030,6 +1030,52 @@ fn a_renamed_handler_still_serves_its_test() {
     assert!(results[1].1.contains("\"passed\":1"), "{}", results[1].1);
 }
 
+/// A call that spells an accented name in the other letter case was missed by
+/// rename and dead code, and its test was skipped as one for live Business
+/// Central.
+#[test]
+fn an_accented_call_in_the_other_letter_case_is_the_same_procedure() {
+    const SOURCE: &str = r#"codeunit 50104 Demo
+{
+    Subtype = Test;
+
+    [Test]
+    procedure First()
+    var
+        "Größe": Integer;
+    begin
+        "über"("GRÖßE");
+        if "größe" <> 7 then
+            Error('%1', "Größe");
+    end;
+
+    local procedure "Über"(var "Ärger": Integer)
+    begin
+        "ärger" := 7;
+    end;
+}
+"#;
+    let (results, text) = run_on_one_file(
+        SOURCE,
+        &[
+            &["--compact", "test-run", "50104"],
+            &["--compact", "dead-code"],
+            &["--compact", "rename", "Test.al", "15", "21", "Grow"],
+            &["--compact", "test-run", "50104"],
+        ],
+    );
+    assert!(results[0].1.contains("\"passed\":1"), "{}", results[0].1);
+    assert!(!results[1].1.contains("Über"), "{}", results[1].1);
+    assert!(results[2].0, "{}", results[2].1);
+    assert_eq!(
+        text,
+        SOURCE
+            .replace("\"über\"", "\"Grow\"")
+            .replace("\"Über\"", "\"Grow\"")
+    );
+    assert!(results[3].1.contains("\"passed\":1"), "{}", results[3].1);
+}
+
 /// The daemon builds natively when the official compiler is off. An edit of
 /// `preprocessorSymbols` takes effect on the next build of the same daemon.
 #[test]

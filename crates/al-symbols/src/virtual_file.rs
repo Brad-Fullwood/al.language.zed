@@ -1,3 +1,4 @@
+use al_syntax::IdentifierText;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -927,7 +928,7 @@ fn find_member_range_in_text(
     member_name: &str,
     kind: MemberKind,
 ) -> Option<MemberRange> {
-    let needle = member_name.to_lowercase();
+    let needle = member_name.identifier_key();
 
     for (line_idx, line) in content.lines().enumerate() {
         let range = match kind {
@@ -978,7 +979,7 @@ fn find_procedure_range(line: &str, needle: &str) -> Option<(usize, usize)> {
                     j += 1;
                 }
                 if let Some((name, col_start, col_end)) = parse_name_token(line, bytes, j) {
-                    if name.to_lowercase() == needle {
+                    if name.identifier_key() == needle {
                         return Some((col_start, col_end));
                     }
                 }
@@ -1018,7 +1019,7 @@ fn find_call_range(
                     if let Some((name, col_start, col_end)) =
                         parse_call_arg(line, bytes, j + 1, arg_index)
                     {
-                        if name.to_lowercase() == needle {
+                        if name.identifier_key() == needle {
                             return Some((col_start, col_end));
                         }
                     }

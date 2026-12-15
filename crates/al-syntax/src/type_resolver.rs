@@ -4,6 +4,7 @@
 //! by walking the tree-sitter AST. Handles local variables, global variables,
 //! parameters, and trigger-implicit variables (Rec, xRec, etc.).
 use super::types::SyntaxPosition as Position;
+use crate::IdentifierText;
 use tracing::{debug, trace};
 use tree_sitter::{Node, Tree};
 
@@ -109,10 +110,7 @@ impl<'a> TypeResolver<'a> {
     /// trigger-implicit variables.
     pub fn resolve_type(&self, name: &str, position: Position) -> Option<VariableDecl> {
         let vars = self.scoped_variables(position);
-        let result = vars
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name))
-            .cloned();
+        let result = vars.iter().find(|v| v.name.is_identifier(name)).cloned();
         match &result {
             Some(decl) => debug!(
                 name,
@@ -565,7 +563,7 @@ impl<'a> TypeResolver<'a> {
                 "identifier" | "quoted_identifier" | "name" | "name_or_keyword"
             ) && self
                 .node_text_clean(node)
-                .is_some_and(|text| text.eq_ignore_ascii_case(name))
+                .is_some_and(|text| text.is_identifier(name))
             {
                 matches.push(node.range());
             }

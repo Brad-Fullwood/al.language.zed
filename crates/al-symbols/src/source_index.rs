@@ -3,6 +3,7 @@
 //! Builds a fast map from (ObjectKind, Id, Name) to the internal ZIP path
 //! by scanning object headers once per package. Subsequent lookups are instant.
 
+use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -193,7 +194,7 @@ impl AppSourceIndex {
             for (kind, id, obj_name) in headers {
                 by_kind_id.entry((kind, id)).or_insert_with(|| name.clone());
                 by_kind_name
-                    .entry((kind, obj_name.to_lowercase()))
+                    .entry((kind, obj_name.identifier_key()))
                     .or_insert_with(|| name.clone());
             }
         }
@@ -277,7 +278,7 @@ impl AppSourceIndex {
             }
         }
         self.by_kind_name
-            .get(&(entry.kind, entry.name.to_lowercase()))
+            .get(&(entry.kind, entry.name.identifier_key()))
             .map(|s| s.as_str())
     }
 

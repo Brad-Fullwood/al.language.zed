@@ -1,5 +1,6 @@
 //! Signature help query.
 
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 use url::Url;
@@ -223,7 +224,7 @@ fn signature_help_inner(
         let mut sigs: Vec<SignatureInfo> = Vec::new();
         for entry in &symbols {
             for method in &entry.methods {
-                if method.name.eq_ignore_ascii_case(func_name) {
+                if method.name.is_identifier(func_name) {
                     sigs.push(build_signature_info_from_method(method, active_param));
                 }
             }
@@ -243,7 +244,7 @@ fn signature_help_inner(
     let mut signatures = Vec::new();
     for bt in builtins.iter() {
         for method in &bt.methods {
-            if method.name.eq_ignore_ascii_case(func_name) {
+            if method.name.is_identifier(func_name) {
                 signatures.push(builtin_signature_info(&bt.name, method, active_param));
             }
         }
@@ -287,8 +288,7 @@ fn same_file_signature(
     for sym in doc_symbols {
         let children = sym.children.as_ref()?;
         for child in children {
-            if child.name.eq_ignore_ascii_case(func_name) && super::is_procedure_symbol(child.kind)
-            {
+            if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
                 let detail = child.detail.as_deref().unwrap_or("()");
                 return Some(SignatureHelpResult {
                     signatures: vec![SignatureInfo {
@@ -327,7 +327,7 @@ fn implicit_rec_signature(
     let signatures: Vec<SignatureInfo> = record
         .methods
         .iter()
-        .filter(|method| method.name.eq_ignore_ascii_case(func_name))
+        .filter(|method| method.name.is_identifier(func_name))
         .map(|method| builtin_signature_info(&record.name, method, active_param))
         .collect();
     if signatures.is_empty() {
@@ -437,9 +437,7 @@ fn resolve_receiver_signature(
     for sym in &doc_symbols {
         if let Some(children) = &sym.children {
             for child in children {
-                if child.name.eq_ignore_ascii_case(func_name)
-                    && super::is_procedure_symbol(child.kind)
-                {
+                if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
                     let detail = child.detail.as_deref().unwrap_or("()");
                     let parameters = parse_parameters_from_detail(detail);
                     return Some(SignatureHelpResult {
@@ -462,7 +460,7 @@ fn resolve_receiver_signature(
     let mut sigs: Vec<SignatureInfo> = Vec::new();
     for entry in &pkg_symbols {
         for method in &entry.methods {
-            if method.name.eq_ignore_ascii_case(func_name) {
+            if method.name.is_identifier(func_name) {
                 sigs.push(build_signature_info_from_method(method, active_param));
             }
         }

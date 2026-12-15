@@ -1,6 +1,7 @@
 //! Go-to-definition query.
 
 use al_symbols::SymbolEntry;
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
@@ -349,7 +350,7 @@ pub(super) fn find_same_file_procedure_decl(
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(name_text) = name_node.utf8_text(source) {
-                        if al_syntax::clean_identifier(name_text).eq_ignore_ascii_case(target) {
+                        if al_syntax::clean_identifier(name_text).is_identifier(target) {
                             return Some(name_node.range());
                         }
                     }

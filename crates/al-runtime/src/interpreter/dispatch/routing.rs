@@ -10,6 +10,7 @@ use crate::interpreter::eval_error;
 use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::Value;
 use crate::stubs;
+use al_syntax::IdentifierText;
 
 use super::datetime::{
     builtin_calcdate, builtin_createdatetime, builtin_date2dmy, builtin_date2dwy, builtin_dmy2date,
@@ -115,7 +116,7 @@ pub(crate) fn dispatch_call_scoped(
                         Ok(message) => message,
                         Err(error) => return eval_error(error),
                     };
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -142,7 +143,7 @@ pub(crate) fn dispatch_call_scoped(
                         Some(Value::Boolean(reply)) => *reply,
                         _ => false,
                     };
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -183,7 +184,7 @@ pub(crate) fn dispatch_call_scoped(
                 if let Some((object, handler)) = ctx.test_handlers.str_menu.clone() {
                     let options = args.first().map(render_value).unwrap_or_default();
                     let instruction = args.get(2).map(render_value).unwrap_or_default();
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,
@@ -220,7 +221,7 @@ pub(crate) fn dispatch_call_scoped(
                         return eval_error("Hyperlink requires a link argument");
                     }
                     let link = args.first().map(render_value).unwrap_or_default();
-                    ctx.handlers_called.insert(handler.to_ascii_lowercase());
+                    ctx.handlers_called.insert(handler.identifier_key());
                     let result = dispatch_workspace_procedure(
                         Some(&object),
                         &handler,

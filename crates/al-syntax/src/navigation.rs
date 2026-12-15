@@ -2,6 +2,7 @@
 
 use super::traversal::walk_tree;
 pub use super::types::SyntaxPosition as Position;
+use crate::IdentifierText;
 use tree_sitter::{Node, Tree};
 
 /// Find the most specific node at a given LSP position.
@@ -289,7 +290,7 @@ pub fn count_identifier_occurrences(
         if !seen.insert((range.start_byte, range.end_byte)) {
             return;
         }
-        *counts.entry(clean.to_lowercase()).or_default() += 1;
+        *counts.entry(clean.identifier_key()).or_default() += 1;
     });
     counts
 }
@@ -314,7 +315,7 @@ pub fn find_event_subscriber_references(
     find_event_subscriber_attributes(tree, text)
         .into_iter()
         .filter_map(|attribute| attribute.event)
-        .filter(|event| event.name.eq_ignore_ascii_case(event_name))
+        .filter(|event| event.name.is_identifier(event_name))
         .map(|event| event.range)
         .collect()
 }
@@ -503,7 +504,7 @@ fn find_refs_iterative(
         if matches!(node.kind(), "identifier" | "quoted_identifier" | "name") {
             if let Ok(text) = node.utf8_text(source) {
                 let text_clean = crate::clean_identifier(text);
-                if text_clean.eq_ignore_ascii_case(target_name) {
+                if text_clean.is_identifier(target_name) {
                     refs.push(node.range());
                 }
             }
@@ -560,7 +561,7 @@ pub fn collect_call_site_names_in(
         if matches!(node.kind(), "identifier" | "quoted_identifier") {
             if let Ok(t) = node.utf8_text(source) {
                 if is_call_reference(node, source) {
-                    names.insert(crate::clean_identifier(t).to_ascii_lowercase());
+                    names.insert(crate::clean_identifier(t).identifier_key());
                 }
             }
         }
@@ -582,10 +583,7 @@ pub fn collect_call_sites(tree: &Tree, text: &str) -> Vec<(String, tree_sitter::
             && is_call_reference(node, source)
         {
             if let Ok(name) = node.utf8_text(source) {
-                calls.push((
-                    crate::clean_identifier(name).to_ascii_lowercase(),
-                    node.range(),
-                ));
+                calls.push((crate::clean_identifier(name).identifier_key(), node.range()));
             }
         }
     });
@@ -598,7 +596,7 @@ fn count_call_refs_iterative(root: Node, source: &[u8], target_name: &str, count
         if matches!(node.kind(), "identifier" | "quoted_identifier") {
             if let Ok(text) = node.utf8_text(source) {
                 let text_clean = crate::clean_identifier(text);
-                if text_clean.eq_ignore_ascii_case(target_name) && is_call_reference(node, source) {
+                if text_clean.is_identifier(target_name) && is_call_reference(node, source) {
                     *count += 1;
                 }
             }
@@ -778,7 +776,7 @@ pub fn collect_member_access_names(tree: &Tree, source: &str) -> std::collection
         if node.kind() == "member_suffix" {
             if let Some(member) = node.child_by_field_name("member") {
                 if let Some(name) = super::node_text_clean(member, bytes) {
-                    names.insert(name.to_ascii_lowercase());
+                    names.insert(name.identifier_key());
                 }
             }
             continue;
@@ -804,7 +802,7 @@ pub fn collect_member_access_names(tree: &Tree, source: &str) -> std::collection
                         | "keyword"
                 ) {
                     if let Some(name) = super::node_text_clean(member, bytes) {
-                        names.insert(name.to_ascii_lowercase());
+                        names.insert(name.identifier_key());
                     }
                 }
             }
@@ -860,7 +858,7 @@ pub(crate) fn collect_primary_expression_names_into(
                         | "keyword"
                 ) {
                     if let Some(name) = super::node_text_clean(child, source) {
-                        names.insert(name.to_ascii_lowercase());
+                        names.insert(name.identifier_key());
                     }
                     continue;
                 }
@@ -872,7 +870,7 @@ pub(crate) fn collect_primary_expression_names_into(
         if matches!(node.kind(), "for_statement" | "foreach_statement") {
             if let Some(iterator) = node.child_by_field_name("iterator") {
                 if let Some(name) = super::node_text_clean(iterator, source) {
-                    names.insert(name.to_ascii_lowercase());
+                    names.insert(name.identifier_key());
                 }
             }
         }

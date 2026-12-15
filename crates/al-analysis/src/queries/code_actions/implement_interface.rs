@@ -72,11 +72,7 @@ pub(super) fn source_action_implement_interface_in(
 
         let missing: Vec<_> = methods
             .iter()
-            .filter(|m| {
-                !existing_procs
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&m.name))
-            })
+            .filter(|m| !existing_procs.iter().any(|p| p.is_identifier(&m.name)))
             .collect();
 
         if missing.is_empty() {
@@ -174,15 +170,15 @@ fn collect_interface_methods(
     for _ in 0..MAX_INTERFACE_INHERITANCE_DEPTH {
         let mut next = Vec::new();
         for name in pending.drain(..) {
-            let lower = name.to_lowercase();
+            let lower = name.identifier_key();
             if !seen_interfaces.insert(lower.clone()) {
                 continue;
             }
-            let Some(entry) = interfaces.iter().find(|e| e.name.to_lowercase() == lower) else {
+            let Some(entry) = interfaces.iter().find(|e| e.name.identifier_key() == lower) else {
                 continue;
             };
             for method in &entry.methods {
-                if seen_methods.insert(method.name.to_lowercase()) {
+                if seen_methods.insert(method.name.identifier_key()) {
                     methods.push(method.clone());
                 }
             }

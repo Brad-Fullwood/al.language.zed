@@ -6,6 +6,7 @@
 //! Variable lookup walks up from the innermost frame through enclosing
 //! procedure / object scopes.
 
+use al_syntax::IdentifierText;
 use std::collections::HashMap;
 
 use crate::interpreter::value::{
@@ -90,14 +91,14 @@ impl CallFrame {
         let bytes = owned_bytes(&value);
         add_held_bytes(bytes);
         self.held = self.held.saturating_add(bytes);
-        if let Some(old) = self.locals.insert(name.to_ascii_lowercase(), value) {
+        if let Some(old) = self.locals.insert(name.identifier_key(), value) {
             release_frame_bytes(&mut self.held, owned_bytes(&old));
         }
     }
 
     /// Remove the variable `name` and give back the bytes it held.
     pub fn unbind(&mut self, name: &str) -> Option<Value> {
-        let old = self.locals.remove(&name.to_ascii_lowercase())?;
+        let old = self.locals.remove(&name.identifier_key())?;
         release_frame_bytes(&mut self.held, owned_bytes(&old));
         Some(old)
     }
@@ -113,11 +114,11 @@ impl CallFrame {
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.locals.get(&name.to_ascii_lowercase())
+        self.locals.get(&name.identifier_key())
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
-        self.locals.get_mut(&name.to_ascii_lowercase())
+        self.locals.get_mut(&name.identifier_key())
     }
 
     pub fn is_object_globals(&self) -> bool {
@@ -126,7 +127,7 @@ impl CallFrame {
 
     pub fn bind_declared_text_length(&mut self, name: &str, length: usize) {
         self.declared_text_lengths
-            .insert(name.to_ascii_lowercase(), length);
+            .insert(name.identifier_key(), length);
     }
 }
 
@@ -254,7 +255,7 @@ impl ScopeStack {
     pub fn has_object_globals(&self, object: &str) -> bool {
         self.frames
             .iter()
-            .any(|frame| frame.is_object_globals() && frame.object.eq_ignore_ascii_case(object))
+            .any(|frame| frame.is_object_globals() && frame.object.is_identifier(object))
     }
 
     /// The instance of `object` whose globals the running code reads: that
@@ -263,16 +264,16 @@ impl ScopeStack {
         self.frames
             .iter()
             .rev()
-            .find(|frame| frame.is_object_globals() && frame.object.eq_ignore_ascii_case(object))
+            .find(|frame| frame.is_object_globals() && frame.object.is_identifier(object))
             .and_then(|frame| frame.instance)
     }
 
     pub fn lookup(&self, name: &str) -> Option<&Value> {
-        let key = name.to_ascii_lowercase();
+        let key = name.identifier_key();
         let current = self.frames.last()?;
         current.locals.get(&key).or_else(|| {
             self.frames.iter().rev().skip(1).find_map(|frame| {
-                (frame.is_object_globals() && frame.object.eq_ignore_ascii_case(&current.object))
+                (frame.is_object_globals() && frame.object.is_identifier(&current.object))
                     .then(|| frame.locals.get(&key))
                     .flatten()
             })
@@ -289,7 +290,7 @@ impl ScopeStack {
     /// The variable `name` and the count of the frame it lives in: the
     /// running procedure's frame, or its object's globals.
     pub fn lookup_slot_mut(&mut self, name: &str) -> Option<Slot<'_>> {
-        let key = name.to_ascii_lowercase();
+        let key = name.identifier_key();
         let top_index = self.frames.len().checked_sub(1)?;
         let index = if self.frames[top_index].locals.contains_key(&key) {
             top_index
@@ -298,7 +299,7 @@ impl ScopeStack {
             (0..top_index).rev().find(|index| {
                 let frame = &self.frames[*index];
                 frame.is_object_globals()
-                    && frame.object.eq_ignore_ascii_case(object)
+                    && frame.object.is_identifier(object)
                     && frame.locals.contains_key(&key)
             })?
         };
@@ -310,7 +311,7 @@ impl ScopeStack {
     }
 
     pub fn declared_text_length(&self, name: &str) -> Option<usize> {
-        let key = name.to_ascii_lowercase();
+        let key = name.identifier_key();
         let current = self.frames.last()?;
         current
             .declared_text_lengths
@@ -318,10 +319,9 @@ impl ScopeStack {
             .copied()
             .or_else(|| {
                 self.frames.iter().rev().skip(1).find_map(|frame| {
-                    (frame.is_object_globals()
-                        && frame.object.eq_ignore_ascii_case(&current.object))
-                    .then(|| frame.declared_text_lengths.get(&key).copied())
-                    .flatten()
+                    (frame.is_object_globals() && frame.object.is_identifier(&current.object))
+                        .then(|| frame.declared_text_lengths.get(&key).copied())
+                        .flatten()
                 })
             })
     }

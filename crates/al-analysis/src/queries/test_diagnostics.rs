@@ -7,6 +7,7 @@
 //!
 //! No network I/O here — callers supply the run results and the workspace.
 
+use al_syntax::IdentifierText;
 use serde::{Deserialize, Serialize};
 
 use crate::queries::tests::TestCodeunit;
@@ -102,7 +103,7 @@ fn results_to_diagnostics_inner(
                 let proc_line = cu
                     .tests
                     .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&method.name))
+                    .find(|p| p.name.is_identifier(&method.name))
                     .map(|p| p.line);
                 (cu.file.clone(), proc_line)
             } else {

@@ -4,6 +4,7 @@ pub mod complexity;
 pub mod context;
 pub mod folding;
 pub mod formatting;
+mod identifier;
 pub mod language_data;
 mod lexical;
 pub mod lint;
@@ -26,6 +27,7 @@ pub use folding::extract_folding_ranges;
 pub use formatting::{
     format_al, format_range, BlankLinesBetweenProcedures, BraceStyle, FormatOptions, KeywordCasing,
 };
+pub use identifier::{contains_identifier, identifier_key, same_identifier};
 pub use lint::{lint, lint_rules, LintDiagnostic, LintRuleInfo, LintSeverity};
 pub use navigation::{
     collect_call_site_names, collect_call_site_names_in, collect_call_sites,
@@ -150,7 +152,7 @@ pub fn clean_identifier(text: &str) -> String {
     clean_identifier_text(text).unwrap_or_default()
 }
 
-/// Identifier cleanup for text that did not come straight from a syntax node.
+/// Identifier cleanup and comparison.
 pub trait IdentifierText {
     /// Trim whitespace, drop one leading and one trailing `"`, and unescape
     /// `""` to `"`.
@@ -162,6 +164,12 @@ pub trait IdentifierText {
     /// the user types (`"Sales Hea`) still loses its opening quote. Borrows
     /// when there is nothing to unescape.
     fn unquote_identifier(&self) -> std::borrow::Cow<'_, str>;
+
+    /// [`same_identifier`] as a method.
+    fn is_identifier(&self, other: &str) -> bool;
+
+    /// [`identifier_key`] as a method.
+    fn identifier_key(&self) -> String;
 }
 
 impl IdentifierText for str {
@@ -174,6 +182,14 @@ impl IdentifierText for str {
         } else {
             std::borrow::Cow::Borrowed(text)
         }
+    }
+
+    fn is_identifier(&self, other: &str) -> bool {
+        same_identifier(self, other)
+    }
+
+    fn identifier_key(&self) -> String {
+        identifier_key(self)
     }
 }
 

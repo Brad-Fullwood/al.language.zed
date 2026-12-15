@@ -18,6 +18,7 @@
 //! interpreter converts values when they are assigned and does not refuse a
 //! type. [`accepts`] is the table `alc` 18.1 gave for each pair of types.
 
+use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
 
 use al_symbols::model::ObjectKind;
@@ -74,14 +75,14 @@ impl<'a> Project<'a> {
         names.extend(
             objects
                 .iter()
-                .map(|object| (object.entry.kind, object.entry.name.to_lowercase())),
+                .map(|object| (object.entry.kind, object.entry.name.identifier_key())),
         );
         let extended_tables = objects
             .iter()
             .filter(|object| object.entry.kind == ObjectKind::TableExtension)
             .filter_map(|object| object.entry.extends.as_deref())
             .filter_map(al_syntax::clean_identifier_text)
-            .map(|name| name.to_lowercase())
+            .map(|name| name.identifier_key())
             .collect();
         Self {
             symbols,
@@ -478,7 +479,7 @@ impl ObjectFacts {
             .to_ascii_lowercase();
         let name = al_syntax::extract_object_name(object, src).unwrap_or_default();
         let table = |name: &str| {
-            let key = name.to_ascii_lowercase();
+            let key = name.identifier_key();
             project.symbols.table(&key).map(|_| key)
         };
         let scope = match kind.as_str() {
@@ -496,7 +497,7 @@ impl ObjectFacts {
         };
         let mut facts = Self {
             open_procedures: kind == "tableextension"
-                || project.extended_tables.contains(&name.to_lowercase()) && kind == "table",
+                || project.extended_tables.contains(&name.identifier_key()) && kind == "table",
             kind,
             name,
             globals: HashMap::new(),
@@ -510,7 +511,7 @@ impl ObjectFacts {
                 "object_var_section" => {
                     for (name, variable) in variables(child, src) {
                         if let Some(text) = node_text_clean(name, src) {
-                            facts.globals.insert(text.to_lowercase(), variable);
+                            facts.globals.insert(text.identifier_key(), variable);
                         }
                     }
                 }
@@ -521,7 +522,7 @@ impl ObjectFacts {
                     };
                     facts
                         .procedures
-                        .entry(signature.name.to_lowercase())
+                        .entry(signature.name.identifier_key())
                         .or_default()
                         .push(signature);
                 }
@@ -747,7 +748,7 @@ impl Checker<'_, '_, '_> {
             }
             for (name, _) in variables(section, self.src) {
                 let text = self.text(name);
-                if !declared.insert(text.to_lowercase()) {
+                if !declared.insert(text.identifier_key()) {
                     let message = format!(
                         "A member of type GlobalVariable with name '{text}' is already defined in {} '{}'.",
                         self.facts.kind, self.facts.name
@@ -786,7 +787,7 @@ impl Checker<'_, '_, '_> {
         while let Some(shape) = shapes.pop() {
             let name = shape.subject.as_ref().and_then(TypeSubject::object_name);
             if let (Some(kind), Some(name)) = (type_keyword_kind(shape.keyword()), name) {
-                let key = (kind, name.to_lowercase());
+                let key = (kind, name.identifier_key());
                 if !self.project.objects.contains(&key) {
                     self.missing_object(declaration, key, name);
                 }
@@ -828,7 +829,7 @@ impl Checker<'_, '_, '_> {
             };
             // Two parameters of one name are `verification`'s ALN1106.
             locals.insert(
-                self.text(name).to_lowercase(),
+                self.text(name).identifier_key(),
                 Variable::declared(ty, self.src),
             );
         }
@@ -836,7 +837,7 @@ impl Checker<'_, '_, '_> {
         let return_name = procedure.child_by_field_name("return_var");
         if let Some(name) = return_name {
             let text = self.text(name);
-            let key = text.to_lowercase();
+            let key = text.identifier_key();
             let variable =
                 return_type.map_or_else(Variable::unknown, |ty| Variable::declared(ty, self.src));
             if locals.insert(key.clone(), variable).is_some() {
@@ -852,7 +853,7 @@ impl Checker<'_, '_, '_> {
                 "var_section" => {
                     for (name, variable) in variables(child, self.src) {
                         let text = self.text(name);
-                        let key = text.to_lowercase();
+                        let key = text.identifier_key();
                         if locals.insert(key.clone(), variable).is_some() {
                             // Which of the two a use means is not known.
                             locals.insert(key, Variable::unknown());
@@ -1137,7 +1138,7 @@ impl Checker<'_, '_, '_> {
         if body.has_with {
             return None;
         }
-        let key = name.to_lowercase();
+        let key = name.identifier_key();
         if let Some(variable) = body.locals.get(&key) {
             return Some(variable.clone());
         }
@@ -1307,7 +1308,7 @@ impl Checker<'_, '_, '_> {
         {
             return Some(Type::Boolean);
         }
-        let key = self.text(name).to_lowercase();
+        let key = self.text(name).identifier_key();
         if body.has_with {
             return None;
         }
@@ -1360,7 +1361,7 @@ impl Checker<'_, '_, '_> {
         {
             return;
         }
-        let key = self.text(name).to_lowercase();
+        let key = self.text(name).identifier_key();
         if body.locals.contains_key(&key) {
             return;
         }

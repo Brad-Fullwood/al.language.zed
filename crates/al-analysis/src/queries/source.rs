@@ -8,6 +8,7 @@
 
 use al_symbols::source_availability::is_workspace_package;
 use al_symbols::{MethodSymbol, ObjectKind, SourceAvailability, SymbolEntry};
+use al_syntax::IdentifierText;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -264,10 +265,7 @@ fn source_candidates(
             // carries the requested *name*, not the file's first one.
             let infos = workspace.file_index.object_infos_in(&path);
             let mut matched = false;
-            for info in infos
-                .iter()
-                .filter(|info| info.name.eq_ignore_ascii_case(name))
-            {
+            for info in infos.iter().filter(|info| info.name.is_identifier(name)) {
                 let kind = info.kind.parse::<ObjectKind>().map_err(|reason| {
                     SourceLookupError::InvalidWorkspaceDeclaration {
                         path: path.clone(),
@@ -357,11 +355,11 @@ fn try_workspace_source(
     let declarations = al_syntax::find_object_declarations(&tree, &text);
     let obj_info = declarations
         .iter()
-        .find(|info| info.name.eq_ignore_ascii_case(name) && kind_matches(&info.kind, kind))
+        .find(|info| info.name.is_identifier(name) && kind_matches(&info.kind, kind))
         .or_else(|| {
             declarations
                 .iter()
-                .find(|info| info.name.eq_ignore_ascii_case(name))
+                .find(|info| info.name.is_identifier(name))
         })
         .ok_or_else(|| SourceLookupError::ObjectNotFound {
             name: name.to_string(),
@@ -576,7 +574,7 @@ fn try_package_source(
         let method = entry
             .methods
             .iter()
-            .find(|method| method.name.eq_ignore_ascii_case(member.name))
+            .find(|method| method.name.is_identifier(member.name))
             .ok_or_else(|| SourceLookupError::MemberNotFound {
                 object: entry.name.clone(),
                 member: member.name.to_string(),
@@ -652,7 +650,7 @@ fn find_member_node<'a>(
             if let Some(name_node) = node.child_by_field_name("name") {
                 let node_name = name_node.utf8_text(source.as_bytes()).unwrap_or("");
                 let clean = al_syntax::clean_identifier(node_name);
-                if clean.eq_ignore_ascii_case(member.name) {
+                if clean.is_identifier(member.name) {
                     return Some((node, member_signature(node, source)));
                 }
             }
@@ -1064,7 +1062,7 @@ pub fn event_source(
         let has_event = e
             .methods
             .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&target_event));
+            .any(|m| m.name.is_identifier(&target_event));
         if has_event {
             0
         } else {
@@ -1086,7 +1084,7 @@ pub fn event_source(
                 let signature = entry
                     .methods
                     .iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(&target_event))
+                    .find(|m| m.name.is_identifier(&target_event))
                     .map(render_method_signature);
                 return Ok(EventSourceResult {
                     target_kind,
@@ -1152,7 +1150,7 @@ fn find_procedure_decl_line(
                 if let Some(name_node) = child.child_by_field_name("name") {
                     if let Ok(text) = name_node.utf8_text(source.as_bytes()) {
                         let clean = al_syntax::clean_identifier(text);
-                        if clean.eq_ignore_ascii_case(name) {
+                        if clean.is_identifier(name) {
                             let row = name_node.start_position().row;
                             let sig = source
                                 .lines()

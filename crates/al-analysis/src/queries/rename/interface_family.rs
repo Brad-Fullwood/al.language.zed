@@ -9,6 +9,7 @@
 //! that method: the interface methods (also through `extends`) and the
 //! matching procedure of each workspace object that implements one of them.
 
+use al_syntax::IdentifierText;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,7 +56,7 @@ impl Object {
     fn matching(&self, name: &str, parameters: &[Parameter]) -> Option<&Procedure> {
         self.procedures.iter().find(|procedure| {
             !procedure.private
-                && procedure.name.eq_ignore_ascii_case(name)
+                && procedure.name.is_identifier(name)
                 && procedure.parameters == parameters
         })
     }
@@ -92,7 +93,7 @@ pub(super) fn interface_family(
     }
     let Some(own) = objects
         .iter()
-        .find(|object| (object.path.clone(), object.name.to_lowercase()) == target.object_key)
+        .find(|object| (object.path.clone(), object.name.identifier_key()) == target.object_key)
     else {
         return Ok(keys);
     };
@@ -100,7 +101,7 @@ pub(super) fn interface_family(
     // The interfaces whose method this procedure declares or implements.
     let mut interfaces: BTreeSet<String> = BTreeSet::new();
     if own.is_interface() {
-        interfaces.insert(own.name.to_lowercase());
+        interfaces.insert(own.name.identifier_key());
     }
     let mut implementers: HashSet<(PathBuf, String)> = HashSet::new();
     if !own.is_interface() {
@@ -109,7 +110,7 @@ pub(super) fn interface_family(
     loop {
         let before = (interfaces.len(), implementers.len());
         for object in objects.iter().filter(|object| {
-            implementers.contains(&(object.path.clone(), object.name.to_lowercase()))
+            implementers.contains(&(object.path.clone(), object.name.identifier_key()))
         }) {
             for interface in ancestors(&objects, &object.implements) {
                 if let Some(refusal) = package_interface_method(
@@ -122,7 +123,7 @@ pub(super) fn interface_family(
                 }
                 let declares = objects.iter().any(|candidate| {
                     candidate.is_interface()
-                        && candidate.name.eq_ignore_ascii_case(&interface)
+                        && candidate.name.is_identifier(&interface)
                         && candidate
                             .matching(&target.name, &target.parameters)
                             .is_some()
@@ -135,7 +136,7 @@ pub(super) fn interface_family(
         for object in objects.iter().filter(|object| !object.is_interface()) {
             let implemented = ancestors(&objects, &object.implements);
             if implemented.iter().any(|name| interfaces.contains(name)) {
-                implementers.insert((object.path.clone(), object.name.to_lowercase()));
+                implementers.insert((object.path.clone(), object.name.identifier_key()));
             }
         }
         if (interfaces.len(), implementers.len()) == before {
@@ -148,9 +149,9 @@ pub(super) fn interface_family(
 
     for object in &objects {
         let member = if object.is_interface() {
-            interfaces.contains(&object.name.to_lowercase())
+            interfaces.contains(&object.name.identifier_key())
         } else {
-            implementers.contains(&(object.path.clone(), object.name.to_lowercase()))
+            implementers.contains(&(object.path.clone(), object.name.identifier_key()))
         };
         if !member {
             continue;
@@ -184,7 +185,7 @@ pub(super) fn check_collisions(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), RenameError> {
-    if new_name.eq_ignore_ascii_case(old_name) {
+    if new_name.is_identifier(old_name) {
         return Ok(());
     }
     let objects = workspace_objects(workspace, decl);
@@ -197,7 +198,7 @@ pub(super) fn check_collisions(
             continue;
         };
         if object.procedures.iter().any(|other| {
-            other.name.eq_ignore_ascii_case(new_name) && other.parameters == renamed.parameters
+            other.name.is_identifier(new_name) && other.parameters == renamed.parameters
         }) {
             return Err(RenameError::Collision {
                 old_name: old_name.to_string(),
@@ -230,7 +231,7 @@ fn package_interface_method(
         })
         .find(|entry| {
             entry.methods.iter().any(|method| {
-                method.name.eq_ignore_ascii_case(name)
+                method.name.is_identifier(name)
                     && method
                         .parameters
                         .iter()
@@ -274,15 +275,14 @@ pub(in crate::queries) fn may_implement_interface_method(
         }
         let short = interface.rsplit('.').next().unwrap_or(&interface);
         let is_it = |candidate: &str| {
-            let candidate = candidate.to_lowercase();
+            let candidate = candidate.identifier_key();
             candidate == interface || candidate == short
         };
         let mut found = false;
         for declared in sources.iter().filter(|declared| is_it(&declared.name)) {
             found = true;
             let required = declared.procedures.iter().any(|procedure| {
-                procedure.name.eq_ignore_ascii_case(name)
-                    && procedure.parameters.len() == parameters
+                procedure.name.is_identifier(name) && procedure.parameters.len() == parameters
             });
             if declared.has_error || required {
                 return true;
@@ -301,7 +301,7 @@ pub(in crate::queries) fn may_implement_interface_method(
         {
             found = true;
             if declared.methods.iter().any(|method| {
-                method.name.eq_ignore_ascii_case(name) && method.parameters.len() == parameters
+                method.name.is_identifier(name) && method.parameters.len() == parameters
             }) {
                 return true;
             }
@@ -310,7 +310,7 @@ pub(in crate::queries) fn may_implement_interface_method(
                     .extends
                     .iter()
                     .chain(&declared.implements)
-                    .map(|base| base.to_lowercase()),
+                    .map(|base| base.identifier_key()),
             );
         }
         if !found {
@@ -380,7 +380,7 @@ fn ancestors(objects: &[Object], names: &[String]) -> Vec<String> {
         }
         for object in objects
             .iter()
-            .filter(|object| object.is_interface() && object.name.eq_ignore_ascii_case(&name))
+            .filter(|object| object.is_interface() && object.name.is_identifier(&name))
         {
             pending.extend(object.implements.iter().cloned());
         }
@@ -399,7 +399,7 @@ fn target_at(objects: &[Object], decl: &BindKey) -> Option<Target> {
                 name: procedure.name.clone(),
                 parameters: procedure.parameters.clone(),
                 private: procedure.private,
-                object_key: (object.path.clone(), object.name.to_lowercase()),
+                object_key: (object.path.clone(), object.name.identifier_key()),
             })
     })
 }
@@ -520,7 +520,7 @@ fn clause_names(object: tree_sitter::Node, source: &[u8], keywords: &[&str]) -> 
             _ => in_list = false,
         }
     }
-    names.iter().map(|name| name.to_lowercase()).collect()
+    names.iter().map(|name| name.identifier_key()).collect()
 }
 
 fn procedures_of(object: tree_sitter::Node, url: &Url, text: &str) -> Vec<Procedure> {

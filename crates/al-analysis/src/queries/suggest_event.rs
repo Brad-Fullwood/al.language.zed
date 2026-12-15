@@ -5,6 +5,7 @@
 //! execution path). Supports filtering results to events that expose a
 //! specific table as a `var` parameter.
 
+use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ fn resolve_object_kind(
             .file_index
             .object_infos_in(&path)
             .into_iter()
-            .filter(|info| info.name.eq_ignore_ascii_case(object_name))
+            .filter(|info| info.name.is_identifier(object_name))
         {
             let kind = info.kind.parse::<ObjectKind>().map_err(|reason| {
                 SuggestEventError::InvalidObjectKind {
@@ -302,8 +303,8 @@ fn query_procedure(
     if let Some(proc_name) = procedure_name {
         let proc_key = NodeKey::Procedure(
             object_kind,
-            object_name.to_lowercase(),
-            proc_name.to_lowercase(),
+            object_name.identifier_key(),
+            proc_name.identifier_key(),
         );
         if let Some(node_id) = cg_opt.and_then(|_cg| CallGraph::node_id_for(&insight, &proc_key)) {
             let hop = TraceHop {
@@ -334,7 +335,7 @@ fn query_procedure(
             });
         }
     } else {
-        let obj_lower = object_name.to_lowercase();
+        let obj_lower = object_name.identifier_key();
         // `insight.index` is a HashMap, so iterating its keys directly made
         // which procedures were traced first depend on key hashes — and with a
         // shared `visited` set that changed which events came back.
@@ -411,7 +412,7 @@ fn query_table(
         &mut points,
     );
 
-    let table_lower = table_name.to_lowercase();
+    let table_lower = table_name.identifier_key();
     // Scan ALL event publishers for those with a `var Record "TableName"` parameter.
     let all_events = al_symbols::get_events(&workspace.symbols, "");
     for pub_event in &all_events.publishers {
@@ -478,8 +479,8 @@ fn query_event(
 
     let event_key = NodeKey::Event(
         object_kind,
-        object_name.to_lowercase(),
-        event_name.to_lowercase(),
+        object_name.identifier_key(),
+        event_name.identifier_key(),
     );
 
     if let Some(event_node_id) = CallGraph::node_id_for(&insight, &event_key) {
@@ -608,7 +609,7 @@ fn trace_from_node(
             .to_string();
 
             let params =
-                lookup_event_params(symbols, *object_kind, &object_name.to_lowercase(), name);
+                lookup_event_params(symbols, *object_kind, &object_name.identifier_key(), name);
             let example = format_example(symbols, *object_kind, object_name, name);
 
             points.push(IntegrationPoint {
@@ -700,7 +701,7 @@ fn collect_published_events(
     object_name: &str,
     points: &mut Vec<IntegrationPoint>,
 ) {
-    let obj_lower = object_name.to_lowercase();
+    let obj_lower = object_name.identifier_key();
     for key in sorted_index_keys(insight) {
         if let NodeKey::Event(kind, obj, _event_lower) = &key {
             if *kind == object_kind && obj == &obj_lower {
@@ -761,13 +762,13 @@ fn lookup_event_params(
     obj_lower: &str,
     event_name: &str,
 ) -> Vec<ParamInfo> {
-    let event_lower = event_name.to_lowercase();
+    let event_lower = event_name.identifier_key();
     for entry in symbols.get_by_name(obj_lower) {
         if entry.kind != object_kind {
             continue;
         }
         for method in &entry.methods {
-            if method.name.to_lowercase() == event_lower {
+            if method.name.identifier_key() == event_lower {
                 return map_parameters_to_param_info(&method.parameters);
             }
         }
@@ -859,14 +860,14 @@ fn sorted_index_keys(insight: &InsightGraph) -> Vec<NodeKey> {
 fn dedup_points(mut points: Vec<IntegrationPoint>) -> Vec<IntegrationPoint> {
     points.sort_by(|left, right| {
         (
-            left.object.to_lowercase(),
-            left.event.to_lowercase(),
+            left.object.identifier_key(),
+            left.event.identifier_key(),
             left.object_kind.as_str(),
             left.path.len(),
         )
             .cmp(&(
-                right.object.to_lowercase(),
-                right.event.to_lowercase(),
+                right.object.identifier_key(),
+                right.event.identifier_key(),
                 right.object_kind.as_str(),
                 right.path.len(),
             ))
@@ -878,8 +879,8 @@ fn dedup_points(mut points: Vec<IntegrationPoint>) -> Vec<IntegrationPoint> {
         .filter(|p| {
             seen.insert((
                 p.object_kind.clone(),
-                p.object.to_lowercase(),
-                p.event.to_lowercase(),
+                p.object.identifier_key(),
+                p.event.identifier_key(),
             ))
         })
         .collect()
@@ -889,8 +890,8 @@ fn path_key(path: &[TraceHop]) -> Vec<(String, String, String)> {
     path.iter()
         .map(|hop| {
             (
-                hop.object.to_lowercase(),
-                hop.procedure.to_lowercase(),
+                hop.object.identifier_key(),
+                hop.procedure.identifier_key(),
                 hop.edge_kind.clone(),
             )
         })
@@ -920,7 +921,7 @@ fn apply_filters(
                 let Some(table) = record_table(&param.type_name).filter(|_| param.is_var) else {
                     return false;
                 };
-                let table = table.to_lowercase();
+                let table = table.identifier_key();
                 table_lower.as_ref().is_none_or(|wanted| *wanted == table)
                     && field_lower
                         .as_ref()
@@ -937,7 +938,7 @@ fn table_has_field(symbols: &SymbolIndex, table: &str, field_lower: &str) -> boo
         entry
             .fields
             .iter()
-            .any(|field| field.name.to_lowercase() == field_lower)
+            .any(|field| field.name.identifier_key() == field_lower)
     };
     let base_has_field = symbols
         .get_by_name(table)
@@ -954,14 +955,14 @@ fn table_has_field(symbols: &SymbolIndex, table: &str, field_lower: &str) -> boo
             entry
                 .extends
                 .as_deref()
-                .is_some_and(|extends| extends.to_lowercase() == table)
+                .is_some_and(|extends| extends.identifier_key() == table)
                 && declares_field(&entry)
         })
 }
 
 /// Whether `type_name` is a record of the table, given in lowercase.
 fn names_table(type_name: &str, table_lower: &str) -> bool {
-    record_table(type_name).is_some_and(|name| name.to_lowercase() == table_lower)
+    record_table(type_name).is_some_and(|name| name.identifier_key() == table_lower)
 }
 
 #[cfg(test)]

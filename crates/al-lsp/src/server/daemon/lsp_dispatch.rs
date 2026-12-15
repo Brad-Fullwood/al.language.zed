@@ -1,5 +1,6 @@
 //! LSP method dispatchers — hover, definition, references, completions, etc.
 
+use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
@@ -567,7 +568,7 @@ fn resolve_unique_kind_by_name(
         .map(|e| e.kind)
         .collect();
     for info in workspace_file_objects(workspace) {
-        if !info.name.eq_ignore_ascii_case(name) {
+        if !info.name.is_identifier(name) {
             continue;
         }
         match workspace_object_identity(&info) {
@@ -692,13 +693,11 @@ pub(super) fn dispatch_object(
             None => return invalid_params(id),
         },
     };
-    let name_lower = name.to_lowercase();
+    let name_lower = name.identifier_key();
     let kind_lower = kind.to_string().to_lowercase();
     let mut workspace_objects = Vec::new();
     for info in workspace_file_objects(workspace) {
-        if info.name.eq_ignore_ascii_case(&name_lower)
-            && info.kind.eq_ignore_ascii_case(&kind_lower)
-        {
+        if info.name.is_identifier(&name_lower) && info.kind.eq_ignore_ascii_case(&kind_lower) {
             match workspace_object_to_json(&info) {
                 Ok(object) => workspace_objects.push(object),
                 Err(error) => {
@@ -801,7 +800,7 @@ fn member_signatures(object: &mut serde_json::Value) {
             .get("properties")?
             .as_array()?
             .iter()
-            .find(|p| text(p, "name").eq_ignore_ascii_case(name))
+            .find(|p| text(p, "name").is_identifier(name))
             .map(|p| text(p, "value"))
     }
     let Some(object) = object.as_object_mut() else {
@@ -1217,7 +1216,7 @@ pub(super) fn dispatch_subscribers(
 fn package_of_object(workspace: &Workspace, object_name: &str) -> String {
     if workspace_file_objects(workspace)
         .iter()
-        .any(|info| info.name.eq_ignore_ascii_case(object_name))
+        .any(|info| info.name.is_identifier(object_name))
     {
         return WORKSPACE_PACKAGE.to_string();
     }

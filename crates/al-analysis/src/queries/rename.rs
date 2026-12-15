@@ -1,5 +1,6 @@
 //! Rename symbol query.
 
+use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Position, Range, TextEdit, WorkspaceEdit};
@@ -190,7 +191,7 @@ fn rename_edits(
         let is_local_binding = proc
             .parameters
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(clean_name))
+            .any(|p| p.name.is_identifier(clean_name))
             || {
                 let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
                 resolver
@@ -209,13 +210,13 @@ fn rename_edits(
             // `Tier` renamed to `Cust` beside `var Cust: Record Customer`
             // produced a procedure declaring `Cust` twice.
             let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
-            if !new_name.clean.eq_ignore_ascii_case(clean_name) {
+            if !new_name.clean.is_identifier(clean_name) {
                 if let Some(existing) =
                     resolver
                         .variables_at(position.into())
                         .into_iter()
                         .find(|decl| {
-                            decl.name.eq_ignore_ascii_case(&new_name.clean)
+                            decl.name.is_identifier(&new_name.clean)
                                 && matches!(
                                     decl.scope,
                                     al_syntax::type_resolver::VariableScope::Local
@@ -414,6 +415,8 @@ use super::binding::{self, decl_loc, BindKey};
 mod capture;
 mod handler_list;
 #[cfg(test)]
+mod letter_case_tests;
+#[cfg(test)]
 mod test_support;
 pub(crate) use handler_list::handler_list_uses;
 
@@ -499,7 +502,7 @@ fn subscriber_target_at(
             // subscriber argument names it for the field-level table events.
             "object_section" => {
                 let name = al_syntax::node_text_clean(section_header_name(ancestor)?, source)?;
-                if !name.eq_ignore_ascii_case(clean_name) {
+                if !name.is_identifier(clean_name) {
                     return None;
                 }
                 let (object_keyword, object_name, object_id) = enclosing_object(ancestor, source)?;
@@ -673,7 +676,7 @@ pub(crate) fn subscriber_matches_publisher(
     let id_matches = target
         .object_id
         .is_some_and(|id| object.name.parse::<i64>().ok() == Some(id));
-    object.name.eq_ignore_ascii_case(&target.object_name) || id_matches
+    object.name.is_identifier(&target.object_name) || id_matches
 }
 
 /// The publisher of the event declared at `decl`, a `decl_loc` key, as the
@@ -836,7 +839,7 @@ fn subscriber_edits(
         {
             continue;
         }
-        if !argument.name.eq_ignore_ascii_case(&target.current_name) {
+        if !argument.name.is_identifier(&target.current_name) {
             continue;
         }
         let new_text = match replacement {

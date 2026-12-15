@@ -557,12 +557,12 @@ fn allocate_members(
     let mut contributors: Vec<&ObjectRecord> = objects
         .iter()
         .filter(|object| {
-            (object.kind == base_kind && object.name.eq_ignore_ascii_case(&base_name))
+            (object.kind == base_kind && object.name.is_identifier(&base_name))
                 || (object.kind == extension_kind
                     && object
                         .extends
                         .as_deref()
-                        .is_some_and(|target| target.eq_ignore_ascii_case(&base_name)))
+                        .is_some_and(|target| target.is_identifier(&base_name)))
         })
         .collect();
     contributors.sort_by_key(|object| object.source_label());
@@ -602,7 +602,7 @@ fn allocate_members(
         (free, Vec::new(), None)
     };
 
-    if constrained && !base_name.eq_ignore_ascii_case(&target.name) && contributors.len() == 1 {
+    if constrained && !base_name.is_identifier(&target.name) && contributors.len() == 1 {
         warnings.push(format!(
             "base {} '{base_name}' is not visible in the workspace or any loaded package, \
              so its own numbers could not be checked",
@@ -644,7 +644,7 @@ fn resolve_object<'a>(
 ) -> Result<&'a ObjectRecord, FreeIdsError> {
     let matches: Vec<&ObjectRecord> = objects
         .iter()
-        .filter(|object| object.name.eq_ignore_ascii_case(name))
+        .filter(|object| object.name.is_identifier(name))
         .filter(|object| kind.is_none_or(|kind| object.kind == kind))
         .collect();
     match matches.as_slice() {

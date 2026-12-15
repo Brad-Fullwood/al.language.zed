@@ -109,9 +109,9 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                 let mut procs = Vec::new();
                 collect_procedures(node, source.text.as_bytes(), &mut procs);
                 interface_methods
-                    .entry(object.info.name.to_ascii_lowercase())
+                    .entry(object.info.name.identifier_key())
                     .or_default()
-                    .extend(procs.into_iter().map(|p| p.0.to_ascii_lowercase()));
+                    .extend(procs.into_iter().map(|p| p.0.identifier_key()));
             }
         }
     }
@@ -160,7 +160,7 @@ pub fn dead_code(workspace: &Workspace) -> Result<Vec<UnusedSymbol>, super::Work
                         node,
                         &obj_info.name,
                         &all_member_access_names,
-                        reflective_tables.contains(&obj_info.name.to_ascii_lowercase()),
+                        reflective_tables.contains(&obj_info.name.identifier_key()),
                         &mut local,
                     );
                 }
@@ -325,7 +325,7 @@ fn declaration_name(declaration: tree_sitter::Node<'_>, source: &[u8]) -> Option
         .child_by_field_name("name")?
         .utf8_text(source)
         .ok()?;
-    Some(al_syntax::clean_identifier(name).to_ascii_lowercase())
+    Some(al_syntax::clean_identifier(name).identifier_key())
 }
 
 /// Lowercase names declared by more than one procedure of `object`.
@@ -338,7 +338,7 @@ fn overloaded_names(
     let mut seen = std::collections::HashSet::new();
     procs
         .into_iter()
-        .map(|p| p.0.to_ascii_lowercase())
+        .map(|p| p.0.identifier_key())
         .filter(|name| !seen.insert(name.clone()))
         .collect()
 }
@@ -380,7 +380,7 @@ fn call_receiver(node: tree_sitter::Node<'_>, source: &[u8]) -> Receiver {
     if !is_simple || text.is_empty() {
         return Receiver::Unknown;
     }
-    let lower = al_syntax::clean_identifier(text).to_ascii_lowercase();
+    let lower = al_syntax::clean_identifier(text).identifier_key();
     if SELF_RECEIVERS.contains(&lower.as_str()) {
         Receiver::Own
     } else {
@@ -411,8 +411,8 @@ fn variable_types(
     vars.into_iter()
         .map(|(name, target)| {
             (
-                name.to_lowercase(),
-                al_syntax::clean_identifier(&target).to_ascii_lowercase(),
+                name.identifier_key(),
+                al_syntax::clean_identifier(&target).identifier_key(),
             )
         })
         .collect()
@@ -431,7 +431,7 @@ pub(crate) fn extends_target(object: tree_sitter::Node<'_>, text: &str) -> Optio
         .child_by_field_name("name")
         .or_else(|| clause.named_child(1))?;
     let name = name.utf8_text(text.as_bytes()).ok()?;
-    Some(al_syntax::clean_identifier(name).to_ascii_lowercase())
+    Some(al_syntax::clean_identifier(name).identifier_key())
 }
 
 fn find_unused_procedures(
@@ -448,7 +448,7 @@ fn find_unused_procedures(
 
     collect_procedures(object, source, &mut procs);
     let key = object_key(std::path::Path::new(file_path), object);
-    let mut targets = vec![object_name.to_ascii_lowercase()];
+    let mut targets = vec![object_name.identifier_key()];
     targets.extend(extends_target(object, file_text));
 
     for (proc_name, is_event, line, is_local) in &procs {
@@ -457,7 +457,7 @@ fn find_unused_procedures(
             continue;
         }
 
-        let lname = proc_name.to_ascii_lowercase();
+        let lname = proc_name.identifier_key();
         // An interface implementation is called through the interface.
         if implemented.contains(&lname) {
             continue;
@@ -524,7 +524,7 @@ fn implemented_methods(
         al_syntax::walk_tree(*clause, &mut |n| {
             if n.kind() == "name" {
                 if let Ok(t) = n.utf8_text(text.as_bytes()) {
-                    names.push(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                    names.push(al_syntax::clean_identifier(t).identifier_key());
                 }
             }
         });
@@ -535,7 +535,7 @@ fn implemented_methods(
                 "comma" | "," => {}
                 "identifier" | "quoted_identifier" | "name" => {
                     if let Ok(t) = sibling.utf8_text(text.as_bytes()) {
-                        names.push(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                        names.push(al_syntax::clean_identifier(t).identifier_key());
                     }
                 }
                 _ => break,
@@ -680,7 +680,7 @@ fn find_unused_fields(
     let key_fields = key_field_names(object, file_text);
 
     for (field_name, line) in &fields {
-        let field_key = field_name.to_ascii_lowercase();
+        let field_key = field_name.identifier_key();
         // A field in a `key(...)` is used by the table's sorting and filtering.
         let referenced = all_member_access_names.contains(&field_key)
             || local_primary_names.contains(&field_key)
@@ -751,7 +751,7 @@ fn reflective_table_names(
             {
                 continue;
             }
-            let name = object.info.name.to_ascii_lowercase();
+            let name = object.info.name.identifier_key();
             if let Some(id) = object.info.id {
                 by_id.insert(id, name.clone());
             }
@@ -845,7 +845,7 @@ fn table_of_argument(
         ("type_keyword", Some(scope)) if primary_text.eq_ignore_ascii_case("database") => {
             let member = scope.child_by_field_name("member")?;
             let name = al_syntax::clean_identifier(member.utf8_text(text.as_bytes()).ok()?)
-                .to_ascii_lowercase();
+                .identifier_key();
             table_names.contains(&name).then_some(name)
         }
         // Open(50100)
@@ -868,7 +868,7 @@ fn table_of_argument(
             match subtype.trim().parse::<i64>() {
                 Ok(id) => by_id.get(&id).cloned(),
                 Err(_) => {
-                    let name = subtype.to_ascii_lowercase();
+                    let name = subtype.identifier_key();
                     table_names.contains(&name).then_some(name)
                 }
             }
@@ -890,7 +890,7 @@ fn key_field_names(object: tree_sitter::Node<'_>, text: &str) -> std::collection
                 continue;
             }
             if let Ok(t) = part.utf8_text(text.as_bytes()) {
-                names.insert(al_syntax::clean_identifier(t).to_ascii_lowercase());
+                names.insert(al_syntax::clean_identifier(t).identifier_key());
             }
         }
     });
@@ -956,7 +956,7 @@ fn find_orphaned_subscribers(
         let kind = target_kind
             .as_deref()
             .and_then(|kind| kind.parse::<al_symbols::ObjectKind>().ok());
-        let target_lower = target_object.to_lowercase();
+        let target_lower = target_object.identifier_key();
         let symbol = symbol_publisher(workspace, kind, &target_lower);
         let workspace_object = workspace_publisher(workspace, kind, &target_lower);
         let exists_in_symbols = symbol.is_some();
@@ -989,7 +989,7 @@ fn find_orphaned_subscribers(
             // stay silent rather than emit a false positive.
             continue;
         };
-        if !published.contains(&target_event.to_lowercase()) {
+        if !published.contains(&target_event.identifier_key()) {
             results.push(UnusedSymbol {
                 kind: UnusedKind::Subscriber,
                 name: proc_name.clone(),
@@ -1035,7 +1035,7 @@ fn publisher_event_names(
                                 .eq_ignore_ascii_case(al_insight::attr_names::BUSINESS_EVENT)
                     })
                 })
-                .map(|method| method.name.to_lowercase())
+                .map(|method| method.name.identifier_key())
                 .collect(),
         );
     }
@@ -1076,7 +1076,7 @@ fn workspace_publisher(
         infos.value().iter().find_map(|info| {
             let kind_matches = kind
                 .is_none_or(|kind| info.kind.parse::<al_symbols::ObjectKind>().ok() == Some(kind));
-            (kind_matches && info.name.eq_ignore_ascii_case(object_lower))
+            (kind_matches && info.name.is_identifier(object_lower))
                 .then(|| (infos.key().clone(), info.clone()))
         })
     })
@@ -1103,7 +1103,7 @@ fn collect_declared_event_names(
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
                 {
-                    names.insert(name.unquote_identifier().to_lowercase());
+                    names.insert(name.unquote_identifier().identifier_key());
                 }
             }
             continue;
@@ -1483,6 +1483,38 @@ codeunit 50101 "Ship Helper"
                 .any(|u| u.name == "NeverCalled" && u.confidence == Confidence::High),
             "{unused:?}"
         );
+    }
+
+    #[test]
+    fn a_call_in_another_letter_case_outside_ascii_counts() {
+        let ws = workspace_with_files(vec![(
+            "/src/Lib.al",
+            r#"codeunit 50100 "Lib"
+{
+    trigger OnRun()
+    begin
+        "über"();
+        ÉTÉ();
+        "wi"();
+    end;
+
+    local procedure "Über"()
+    begin
+    end;
+
+    local procedure Été()
+    begin
+    end;
+
+    local procedure "Wİ"()
+    begin
+    end;
+}"#,
+        )]);
+        let unused = dead_code(&ws).unwrap();
+        assert!(!flagged(&unused, "Über") && !flagged(&unused, "Été"));
+        // `İ` is not `i`, so nothing calls this one.
+        assert!(flagged(&unused, "Wİ"), "{unused:?}");
     }
 
     #[test]
