@@ -206,6 +206,10 @@ shapes with a warning. Not yet checked against a live service.
   `al-explorer snapshot start|status|finish|list|show` and the MCP tool is `al_snapshot`. See
   [snapshot-debugging](./snapshot-debugging.md). This is Business Central's snapshot debugger, not
   the `test-snapshot` feature in [native-test-runtime](./native-test-runtime.md).
+  `request_mode.rs` decides between launch, attach, capture and replay. The Zed extension compiles
+  the same file, and the schema states the same rules. A blank or non-string `snapshot`,
+  `snapshotFileName` or `request`, `snapshot` on a launch, `snapshotFileName` on an attach, and both
+  fields together are errors before any sign-in or compile.
 
 ## Zed integration
 

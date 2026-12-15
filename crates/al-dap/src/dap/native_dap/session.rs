@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::dap::bc_debug::{get_web_endpoint, publish_app, BcDebugConfig, BcDebugSession};
+use crate::dap::request_mode::{request_mode, RequestMode};
 use crate::dap::DapError;
 use crate::dap::Result;
 
@@ -112,35 +113,23 @@ where
         command: &str,
         arguments: &serde_json::Value,
     ) -> Result<()> {
-        if let Some(mode) = arguments
-            .get("snapshot")
-            .and_then(serde_json::Value::as_str)
-        {
-            if command == "attach" && mode == "capture" {
+        match request_mode(command, arguments) {
+            Err(message) => return self.reply_failure(out, request_seq, command, message).await,
+            Ok(RequestMode::Capture) => {
                 return self
                     .handle_capture_attach(out, request_seq, command, arguments)
                     .await;
             }
-            let message = if mode == "capture" {
-                "snapshot capture is an attach request, not a launch".to_string()
-            } else {
-                format!("snapshot must be \"capture\", got `{mode}`")
-            };
-            return self.reply_failure(out, request_seq, command, message).await;
-        }
-        // A replay reads a local zip and sends no credential, so
-        // `authorize_target` does not apply. Microsoft's adapter also replays
-        // without a sign-in. The package folders the replay reads come from
-        // al-lsp's resolver, which applies the project trust gate.
-        if command == "launch"
-            && arguments
-                .get("snapshotFileName")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|f| !f.is_empty())
-        {
-            return self
-                .handle_replay_launch(out, request_seq, command, arguments)
-                .await;
+            // A replay reads a local zip and sends no credential, so
+            // `authorize_target` does not apply. Microsoft's adapter also replays
+            // without a sign-in. The package folders the replay reads come from
+            // al-lsp's resolver, which applies the project trust gate.
+            Ok(RequestMode::Replay) => {
+                return self
+                    .handle_replay_launch(out, request_seq, command, arguments)
+                    .await;
+            }
+            Ok(RequestMode::Launch | RequestMode::Attach) => {}
         }
         let config = BcDebugConfig::from_dap_args(arguments);
         if let Err(error) = config.validate_native() {

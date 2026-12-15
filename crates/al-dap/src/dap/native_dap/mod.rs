@@ -686,6 +686,100 @@ mod tests {
         );
     }
 
+    thread_local! {
+        static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static AUTHORIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Run one launch or attach on an adapter whose hooks count their calls,
+    /// and return the frames with (authorizations, compiles, tokens).
+    async fn counted_request(
+        command: &str,
+        arguments: serde_json::Value,
+    ) -> (Vec<serde_json::Value>, (usize, usize, usize)) {
+        use super::test_support::{run_request_on, test_state};
+        AUTHORIZATIONS.set(0);
+        COMPILES.set(0);
+        TOKENS.set(0);
+        let mut state = test_state();
+        state.authorize_target = Arc::new(|_| {
+            AUTHORIZATIONS.set(AUTHORIZATIONS.get() + 1);
+            Ok(())
+        });
+        state.compile = |_| {
+            COMPILES.set(COMPILES.get() + 1);
+            std::future::ready(Ok(String::new()))
+        };
+        state.acquire_token = Arc::new(|_| {
+            TOKENS.set(TOKENS.get() + 1);
+            std::future::ready(Err("no token in this test".to_string()))
+        });
+        let (_, frames) = run_request_on(&state, command, arguments).await;
+        (frames, (AUTHORIZATIONS.get(), COMPILES.get(), TOKENS.get()))
+    }
+
+    /// The target is valid, so each malformed field below would otherwise reach
+    /// the compiler or the token.
+    fn valid_target(extra: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "environmentType": "Sandbox",
+            "environmentName": "Dev",
+            "tenant": "11111111-1111-1111-1111-111111111111",
+            "breakOnNext": "WebClient",
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            config[key] = value.clone();
+        }
+        config
+    }
+
+    #[tokio::test]
+    async fn a_malformed_session_kind_stops_before_every_hook() {
+        use serde_json::json;
+        for (command, extra) in [
+            ("launch", json!({ "snapshotFileName": false })),
+            ("launch", json!({ "snapshotFileName": null })),
+            ("launch", json!({ "snapshotFileName": "" })),
+            ("launch", json!({ "snapshotFileName": "  " })),
+            ("attach", json!({ "snapshotFileName": "a.zip" })),
+            ("attach", json!({ "snapshot": false })),
+            ("attach", json!({ "snapshot": "" })),
+            ("attach", json!({ "snapshot": "record" })),
+            ("launch", json!({ "snapshot": false })),
+            ("launch", json!({ "snapshot": "capture" })),
+            (
+                "attach",
+                json!({ "snapshot": "capture", "snapshotFileName": "a.zip" }),
+            ),
+            ("launch", json!({ "request": false })),
+            ("launch", json!({ "request": "attach" })),
+        ] {
+            let (frames, calls) = counted_request(command, valid_target(extra.clone())).await;
+            assert_eq!(calls, (0, 0, 0), "{command} {extra}: {frames:?}");
+            assert_eq!(frames.len(), 1, "{command} {extra}: {frames:?}");
+            assert_eq!(frames[0]["success"], false, "{command} {extra}: {frames:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_calls_no_hook_and_a_live_launch_calls_each_once() {
+        use serde_json::json;
+        // The zip is absent, so the replay ends with its own error.
+        let (frames, calls) =
+            counted_request("launch", json!({ "snapshotFileName": "absent.zip" })).await;
+        assert_eq!(calls, (0, 0, 0), "{frames:?}");
+        assert!(
+            frames.last().unwrap().to_string().contains("absent.zip"),
+            "{frames:?}"
+        );
+
+        let (frames, calls) = counted_request("launch", valid_target(json!({}))).await;
+        assert_eq!(calls, (1, 1, 1), "{frames:?}");
+        let (frames, calls) = counted_request("attach", valid_target(json!({}))).await;
+        assert_eq!(calls, (1, 0, 1), "{frames:?}");
+    }
+
     #[tokio::test]
     async fn disconnect_reports_a_failed_stop_on_stderr() {
         use super::test_support::{run_request_on, test_state};

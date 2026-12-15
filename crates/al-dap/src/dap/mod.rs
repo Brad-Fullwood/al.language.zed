@@ -9,6 +9,7 @@ pub mod config;
 pub mod framing;
 pub mod native_dap;
 pub mod protocol;
+pub mod request_mode;
 pub mod types;
 
 use std::time::Duration;

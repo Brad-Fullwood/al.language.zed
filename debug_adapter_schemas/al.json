@@ -254,6 +254,7 @@
     },
     "snapshotFileName": {
       "type": "string",
+      "pattern": "\\S",
       "description": "Launch only: replay this snapshot zip instead of publishing and debugging. A relative path is relative to the project root. Nothing is compiled or published and no token is read."
     },
     "snapshotPort": {
@@ -267,5 +268,39 @@
       "default": false,
       "description": "With snapshot `capture`: allow a capture on a Production environment. Without it a Production target is refused before any sign-in."
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "request": {
+            "const": "attach"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "snapshotFileName"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "request": {
+            "const": "launch"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "snapshot"
+          ]
+        }
+      }
+    }
+  ]
 }
