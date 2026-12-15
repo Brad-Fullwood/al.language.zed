@@ -54,7 +54,7 @@ pub(crate) fn decl_loc(
 /// candidate occurrence in every workspace file, which makes them
 /// O(occurrences × definition-query) on a common identifier. Within one file,
 /// two occurrences that share (enclosing declaration, syntactic role,
-/// qualifier, spelling) necessarily bind to the same declaration — AL has no
+/// qualifier or type keyword, spelling) necessarily bind to the same declaration — AL has no
 /// shadowing inside a procedure body — so the binder only has to run once per
 /// distinct group.
 ///
@@ -90,7 +90,13 @@ impl DeclLocCache {
             uri.to_string(),
             enclosing_declaration_start(tree, reference.start_byte),
             occurrence_role(tree, reference.start_byte, reference.end_byte),
-            qualifier_before(text, reference.start_byte),
+            tree.root_node()
+                .descendant_for_byte_range(reference.start_byte, reference.end_byte)
+                .and_then(|node| {
+                    super::definition::type_reference_subtype_keyword(node, text.as_bytes())
+                })
+                .map(|keyword| keyword.to_ascii_lowercase())
+                .unwrap_or_else(|| qualifier_before(text, reference.start_byte)),
             text.get(reference.start_byte..reference.end_byte)
                 .unwrap_or_default()
                 .identifier_key(),
@@ -104,14 +110,17 @@ impl DeclLocCache {
     }
 }
 
-/// Start byte of the procedure/trigger that contains `byte`, or `usize::MAX`
+/// Start byte of the procedure/trigger that contains `byte`, or of the object
 /// for object-level positions.
 fn enclosing_declaration_start(tree: &tree_sitter::Tree, byte: usize) -> usize {
     let mut node = tree.root_node().descendant_for_byte_range(byte, byte);
     while let Some(current) = node {
         if matches!(
             current.kind(),
-            "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
+            "procedure_declaration"
+                | "trigger_declaration"
+                | "event_procedure_declaration"
+                | "object_declaration"
         ) {
             return current.start_byte();
         }
@@ -144,14 +153,17 @@ fn occurrence_role(tree: &tree_sitter::Tree, start: usize, end: usize) -> String
     format!("{}/{}/{}", parent.kind(), field, node.kind())
 }
 
-/// Lower-cased receiver of a `Receiver.Member` occurrence starting at `byte`,
-/// or the empty string when the occurrence is unqualified.
-fn qualifier_before(text: &str, byte: usize) -> String {
+/// Lower-cased receiver of a `Receiver.Member` or `Receiver::Member`
+/// occurrence starting at `byte`, or the empty string when the occurrence is unqualified.
+pub(super) fn qualifier_before(text: &str, byte: usize) -> String {
     let Some(before) = text.get(..byte) else {
         return String::new();
     };
     let before = before.trim_end();
-    let Some(before) = before.strip_suffix('.') else {
+    let Some(before) = before
+        .strip_suffix('.')
+        .or_else(|| before.strip_suffix("::"))
+    else {
         return String::new();
     };
     let before = before.trim_end();
@@ -195,7 +207,9 @@ fn section_header_name(section: tree_sitter::Node<'_>) -> Option<tree_sitter::No
 }
 
 /// If `pos` falls on the *name* of a declaration (procedure, trigger, field, or
-/// variable), return that name's location as a `BindKey`. Returns `None` when
+/// variable), return that name's location as a `BindKey`. The name of an object
+/// gives the start of the object, which is where go-to-definition places an
+/// object. Returns `None` when
 /// `pos` is inside a declaration but not on its name (i.e. a usage in the body),
 /// so the caller falls back to go-to-definition.
 pub(crate) fn enclosing_declaration_name(
@@ -265,6 +279,17 @@ pub(crate) fn enclosing_declaration_name(
                     }
                 }
                 return None;
+            }
+            // Go-to-definition finds a bare object name by the type keyword
+            // before it, and a declaration has none.
+            "object_declaration" => {
+                let name = n.child_by_field_name("name")?;
+                if node.start_byte() < name.start_byte() || node.end_byte() > name.end_byte() {
+                    return None;
+                }
+                let range: Range =
+                    al_syntax::ts_range_to_syntax(&n.range(), text.as_bytes()).into();
+                return Some((uri.to_string(), range.start.line, range.start.character));
             }
             _ => {}
         }

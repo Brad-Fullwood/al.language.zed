@@ -2365,6 +2365,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unquoted_object_name_is_renamed_in_its_declaration_and_its_uses() {
+        let worker = r#"codeunit 50100 Worker
+{
+    procedure Calculate()
+    var
+        Helper: Codeunit Worker;
+    begin
+        Codeunit.Run(Codeunit::Worker);
+        Page.Run(Page::Worker);
+        Helper.Calculate();
+    end;
+}
+
+// The same name for an object of another type is another object.
+page 50100 Worker
+{
+}
+"#;
+        let caller = r#"codeunit 50101 Caller
+{
+    var
+        Helper: Codeunit Worker;
+        View: Page Worker;
+}
+"#;
+        let renamed = [
+            worker
+                .replace("codeunit 50100 Worker", "codeunit 50100 Helper")
+                .replace("Codeunit Worker", "Codeunit Helper")
+                .replace("Codeunit::Worker", "Codeunit::Helper"),
+            caller.replace("Codeunit Worker", "Codeunit Helper"),
+        ];
+        let project = test_support::Project::new(&[worker, caller]);
+        for needle in ["Worker", "Worker;", "Worker)"] {
+            let texts = project.rename(needle, "Helper").unwrap().unwrap();
+            assert_eq!(texts, renamed, "renamed at {needle}");
+        }
+    }
+
     /// Renaming the publisher object has to rewrite the subscriber's
     /// `Codeunit::"…"` argument, and exactly once.
     #[test]
