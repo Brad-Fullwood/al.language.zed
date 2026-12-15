@@ -5,24 +5,7 @@ use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_syntax::IdentifierText;
 use al_workspace::Workspace;
 
-use crate::server::daemon::{invalid_params, rpc_error};
-
-fn optional_non_empty_string<'a>(
-    params: &'a serde_json::Value,
-    key: &str,
-) -> Result<Option<&'a str>, String> {
-    let Some(value) = params.get(key) else {
-        return Ok(None);
-    };
-    let Some(value) = value.as_str() else {
-        return Err(format!("'{key}' must be a non-empty string"));
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("'{key}' must be a non-empty string"));
-    }
-    Ok(Some(value))
-}
+use crate::server::daemon::{invalid_params, optional_non_empty_string, rpc_error};
 
 /// Return the absolute file path and the 1-based declaration line of a
 /// workspace object by name.
@@ -522,15 +505,24 @@ mod tests {
     #[test]
     fn source_rejects_malformed_or_empty_optional_selectors() {
         let ws = empty_ws();
-        for params in [
-            serde_json::json!({ "name": "Customer", "package": 42 }),
-            serde_json::json!({ "name": "Customer", "proc": "" }),
-            serde_json::json!({ "name": "Customer", "trigger": false }),
+        for (params, problem) in [
+            (
+                serde_json::json!({ "name": "Customer", "package": 42 }),
+                "'package' must be a string",
+            ),
+            (
+                serde_json::json!({ "name": "Customer", "proc": "" }),
+                "'proc' must not be empty",
+            ),
+            (
+                serde_json::json!({ "name": "Customer", "trigger": false }),
+                "'trigger' must be a string",
+            ),
         ] {
             let response = dispatch_source(&ws, 5, &params);
             let error = response.error.expect("malformed selector must be rejected");
             assert_eq!(error.code, error_codes::INVALID_PARAMS);
-            assert!(error.message.contains("must be a non-empty string"));
+            assert!(error.message.contains(problem), "{}", error.message);
         }
     }
 

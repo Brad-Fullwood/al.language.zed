@@ -2098,6 +2098,28 @@ pub(crate) fn optional_bool_param(
     }
 }
 
+/// The trimmed text of `key`, or `None` when the key is absent. A blank text
+/// and a value that is no string, `null` included, are errors.
+pub(crate) fn optional_non_empty_string<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("'{key}' must be a string when supplied"))?
+                .trim();
+            if value.is_empty() {
+                Err(format!("'{key}' must not be empty"))
+            } else {
+                Ok(Some(value))
+            }
+        }
+    }
+}
+
 pub(crate) fn optional_bounded_usize_param(
     params: &serde_json::Value,
     key: &str,
