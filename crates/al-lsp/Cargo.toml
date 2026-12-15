@@ -79,7 +79,6 @@ serial_test = "3"
 tower-service = "0.3"
 wiremock = "0.6"
 tokio = { workspace = true, features = ["full"] }
-proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 
 # Deterministic symbol/insight perf benchmarks (cold/warm load, lookup,
