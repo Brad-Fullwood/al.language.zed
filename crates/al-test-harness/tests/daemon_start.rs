@@ -290,3 +290,39 @@ fn a_hangup_of_the_terminal_leaves_the_daemon_running() {
         "a process of the command's group was still there to be hung up"
     );
 }
+
+/// Starting a debug session needs the deepest stack of all daemon requests. It
+/// overflowed the 2 MiB thread stack of an unoptimised build, which ended the
+/// daemon before it opened a connection.
+#[test]
+fn a_debug_start_that_cannot_connect_leaves_the_daemon_running() {
+    let install = Install::new("debug", "exec \"$REAL\" \"$@\"");
+    let config = install.project().join(".vscode");
+    std::fs::create_dir_all(&config).expect("create .vscode");
+    std::fs::write(
+        config.join("launch.json"),
+        r#"{"version":"0.2.0","configurations":[{"name":"Local","type":"al","request":"launch",
+            "environmentType":"OnPrem","server":"http://127.0.0.1","port":9,"serverInstance":"BC",
+            "authentication":"MicrosoftEntraID","launchBrowser":false}]}"#,
+    )
+    .expect("write launch.json");
+
+    let (output, _) = install.run(&["trust", "--show", "--json"], &[]);
+    let shown: serde_json::Value = serde_json::from_slice(&output.stdout).expect("trust JSON");
+    let digest = shown["digest"].as_str().expect("the digest");
+    let root = install.project().display().to_string();
+    let (output, _) = install.run(
+        &["trust", "--yes", "--root", &root, "--digest", digest],
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let (output, _) = install.run(&["debug", "start"], &[("BC_ACCESS_TOKEN", "not-a-token")]);
+    let error = stderr(&output);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("metadata"), "{error}");
+
+    let (output, _) = install.run(&["diag"], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(install.started_pids().len(), 1, "the daemon ended");
+}
