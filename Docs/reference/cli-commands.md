@@ -29,7 +29,8 @@ report findings, such as `metrics`, `dead-code`, `sql-scan`, `duplicates`, `arch
 `upgrade`, `audit-data`, and `permission-audit`, print their findings and exit non-zero.
 `dead-code` exits 1 only when a finding has medium or high confidence. Low confidence findings
 (symbols reached through reflection or other channels static analysis cannot see) are printed
-and exit 0.
+and exit 0. A command line that does not parse, with a missing or a conflicting argument, exits 2
+before the daemon is asked.
 
 Daemon-backed commands use the same dispatcher as MCP and checkout-local contributor tasks. From
 MCP, call the corresponding daemon method through `al_call` with the same parameter object.
@@ -111,14 +112,14 @@ and writes paths only inside the project it has loaded. See
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `format [file]` | `--check --stdin --all` | Format (check exits non-zero if changes needed) |
-| `lint [file]` | `--all` | Lint with the native rules (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
-| `fix [file]` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the loaded project. Report unfixable findings separately |
+| `format <file>`, `format --all` or `format --stdin` | `--check` | Format (check exits non-zero if changes needed). One of the three is required, and they cannot be combined |
+| `lint <file or directory>` or `lint --all` | | Lint with the native rules. A directory covers the `.al` files below it, and one without AL source is an error (daemon method `lint` with `directory`) (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
+| `fix <file>` or `fix --all` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the project. `fix --dry-run` with no file previews the project. Report unfixable findings separately |
 | `permissions` | `--format al\|xml --name <n> --id <N> --role-id <id>` | Generate permission set |
 | `new <dir>` | `--name --publisher --template <t> --runtime <major.minor>` | New project from a built-in or configured user template. Application minimum derives from runtime |
 | `generate <kind>` | `--id --name --table --page-type --subject` | Generate page/report/test (`test` requires `--subject`). Without `--id` the object takes the first free ID of its kind in the app.json `idRanges`. An `--id` outside them prints a warning |
-| `sort-members [file]` | `--all --dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
-| `organize-files` | `--dry-run` | Rename `.al` files to `<Type><Id>.<Name>.al` |
+| `sort-members <file>` or `sort-members --all` | `--dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
+| `organize-files` | `--dry-run` | Rename every `.al` files to `<Type><Id>.<Name>.al` |
 | `add-application-area` | `--value <v> --dry-run` | Add `ApplicationArea` workspace-wide |
 | `add-tooltips` | `--from-table <t> --dry-run` | Add tooltips from base-app field data |
 | `add-data-classification` | `--value <v> --dry-run` | Add `DataClassification` to table fields |
@@ -134,7 +135,7 @@ and writes paths only inside the project it has loaded. See
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
-| `metrics <file>` or `metrics --all` | `--all --threshold-cyclomatic N --threshold-cognitive N` | Complexity. Needs a file or `--all`, otherwise the daemon answers that it needs a `uri`/`file` parameter or `all: true` |
+| `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
 | `sql-scan` | | SQL anti-patterns |
 | `duplicates` | `--min-tokens N --min-similarity R` | Duplicate code blocks |

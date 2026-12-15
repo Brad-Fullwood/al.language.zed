@@ -222,7 +222,8 @@ A read-only single-file method (`parse`, `lint`, `metrics`, `hover`, `definition
 `implementations`, `completions`, `signatureHelp`, `rename`, `documentSymbols`, `foldingRanges`,
 `semanticTokens`, `inlayHints`, `codeActions`) needs `file` or `uri`, and its error names them when
 both are missing. A blank one, and both together, are refused. `lint` and `metrics` take `all: true`
-in their place for the whole project, and then do not read a locator. Each of these methods also
+in their place for the whole project, and then do not read a locator. `lint` also takes `directory`
+in their place, a directory inside the project, and answers with one row per file below it. Each of these methods also
 accepts `text` beside the path. The daemon then
 analyses that text and never opens the path, and the document it holds for the request is dropped
 when the request is answered. `rename` belongs here because it returns a `WorkspaceEdit` for the

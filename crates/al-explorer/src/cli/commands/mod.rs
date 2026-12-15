@@ -92,7 +92,7 @@ pub fn resolve_lint_targets(file: &[String]) -> Vec<String> {
         1 => vec![file[0].clone()],
         _ => {
             let joined = file.join(" ");
-            if std::path::Path::new(&joined).is_file() {
+            if std::path::Path::new(&joined).exists() {
                 vec![joined]
             } else {
                 file.to_vec()
