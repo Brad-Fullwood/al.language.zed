@@ -426,6 +426,51 @@ fn the_prune_removes_old_staging_and_keeps_an_install_in_progress() {
 }
 
 #[test]
+fn an_interrupted_repair_can_restart_with_two_writers() {
+    let root = scratch_dir("repair-restart");
+    let version = format!("{root}/al-lsp-v0.5.2");
+    fs::create_dir_all(&version).unwrap();
+    fs::write(format!("{version}/al-lsp"), "incomplete").unwrap();
+    let marker = format!("{version}.partial-repair");
+    fs::create_dir(&marker).unwrap();
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for writer in ["one", "two"] {
+            let version = &version;
+            let ready = &ready;
+            scope.spawn(move || {
+                install_release(
+                    version,
+                    |stage| {
+                        stage_as(writer)(stage)?;
+                        ready.wait();
+                        Ok(())
+                    },
+                    complete,
+                    |_, winner| {
+                        assert!(complete(winner));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        fs::read_to_string(format!("{marker}/0/al-lsp")).unwrap(),
+        "incomplete"
+    );
+    assert_eq!(fs::read_dir(&marker).unwrap().count(), 1);
+    let winner = fs::read_to_string(format!("{version}/al-lsp")).unwrap();
+    assert!(matches!(winner.as_str(), "one" | "two"));
+    assert_eq!(
+        fs::read_to_string(format!("{version}/al-explorer")).unwrap(),
+        winner
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn commit_release_dir_replaces_an_old_directory() {
     let root = scratch_dir("commit-replaces");
     let staging = format!("{root}/al-lsp-v0.5.0.partial");

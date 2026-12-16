@@ -413,24 +413,38 @@ fn commit_release_dir(
     if complete(final_dir) {
         return Ok(false);
     }
-    // Only an incomplete old install needs removal. Recheck under an
-    // exclusive repair marker so two repairs cannot remove a new winner.
-    let marker = format!("{final_dir}.partial-repair");
-    fs::create_dir(&marker).map_err(|error| format!("Cannot repair {final_dir}: {error}"))?;
-    let repair = || {
-        if !complete(final_dir) {
-            remove_dir_if_present(final_dir)?;
-            return match publish() {
-                Ok(()) => Ok(true),
-                Err(_) if complete(final_dir) => Ok(false),
-                Err(error) => Err(error),
-            };
+    // WASI has no portable process lock. Move the incomplete directory
+    // aside in one rename instead of holding a marker across a removal.
+    // A restart can reuse an empty repair folder, or publish directly if
+    // the previous attempt already moved the incomplete release.
+    let repairs = format!("{final_dir}.partial-repair");
+    match fs::create_dir(&repairs) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&repairs).is_ok_and(|meta| meta.is_dir()) => {}
+        Err(error) => return Err(format!("Cannot repair {final_dir}: {error}")),
+    }
+    // Pick the slot BEFORE checking the target. Two writers observing the
+    // same incomplete release will use the same slot. The first move fills
+    // it, so a late rename cannot move the new winner over it. Keep these
+    // folders until stale staging is pruned.
+    let slot = fs::read_dir(&repairs)
+        .map_err(|error| format!("Cannot inspect {repairs}: {error}"))?
+        .count();
+    let displaced = format!("{repairs}/{slot}");
+    if std::path::Path::new(final_dir).is_dir() && !complete(final_dir) {
+        if let Err(error) = fs::rename(final_dir, &displaced) {
+            if !std::path::Path::new(&displaced).is_dir() && !complete(final_dir) {
+                return Err(format!("Cannot move incomplete {final_dir} aside: {error}"));
+            }
         }
-        Ok(false)
-    };
-    let result = repair();
-    let _ = fs::remove_dir(&marker);
-    result
+    }
+    match publish() {
+        Ok(()) => Ok(true),
+        Err(_) if complete(final_dir) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Remove every release directory in `dir` other than `keep`, and every
