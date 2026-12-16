@@ -633,7 +633,7 @@ fn run_procedure_interp(
             result = lifecycle;
         }
     }
-    (result, ctx.coverage)
+    (ctx.finish_test(result), ctx.coverage)
 }
 
 fn eval_succeeded(result: &Eval) -> bool {
@@ -2017,6 +2017,46 @@ mod tests {
         let xml = String::from_utf8(xml).expect("JUnit output is UTF-8");
         assert!(xml.contains("<error"), "{xml}");
         assert!(xml.contains(r#"type="Timeout""#), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn unflushed_duplicate_fails_the_test_at_completion() {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Buffered.Table.al"),
+            r#"table 50140 Buffered {
+                fields { field(1; Id; Integer) { } }
+                keys { key(PK; Id) { } }
+            }"#
+            .to_string(),
+        );
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/BufferedTests.Codeunit.al"),
+            r#"codeunit 50141 "Buffered Tests" {
+                Subtype = Test;
+                [Test]
+                procedure Duplicate()
+                var R: Record Buffered;
+                begin
+                    R.Id := 1;
+                    R.Insert();
+                    R.Insert();
+                end;
+            }"#
+            .to_string(),
+        );
+        let events = collect_events(
+            &InterpMode::with_records(Arc::new(workspace)),
+            vec![TestId {
+                codeunit_id: 50141,
+                codeunit_name: "Buffered Tests".into(),
+                method_name: Some("Duplicate".into()),
+            }],
+            RunOptions::default(),
+        )
+        .await;
+        assert!(events.iter().any(|event| matches!(event, TestEvent::CaseResult { result, .. }
+            if result.status == TestStatus::Fail && result.error.as_deref().is_some_and(|e| e.contains("already exists")))), "{events:?}");
     }
 
     #[tokio::test]

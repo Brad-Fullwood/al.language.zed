@@ -106,6 +106,10 @@ live in [ROADMAP.md](../ROADMAP.md).
   not support, a call to an object or procedure the workspace does not declare, and an enum no
   workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
   catchable error.
+- A duplicate plain Insert statement on a persistent table with no insert
+  subscribers raises on the next database call on that table, at the end of
+  an enclosing asserterror or at test completion. Insert with a Boolean
+  result still returns false immediately. No SQL transaction is simulated.
 - Record errors of Get, Insert, Modify, Delete, Rename, the Find methods, TestField, FieldError
   and the TableRelation check of Validate give the server text, with the table and field
   captions and the key values. Each error a server row pins carries the code `GetLastErrorCode`

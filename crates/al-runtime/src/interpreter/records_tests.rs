@@ -54,7 +54,8 @@ fn run(files: &[(&str, &str)], object: &str, proc: &str, args: Vec<Value>) -> Ev
             .add_file(std::path::PathBuf::from(path), src.to_string());
     }
     let mut ctx = DispatchCtx::new_with_records(ws, Default::default());
-    dispatch_call(Some(object), proc, args, &mut ctx)
+    let result = dispatch_call(Some(object), proc, args, &mut ctx);
+    ctx.finish_test(result)
 }
 
 fn ok(eval: Eval) -> Value {

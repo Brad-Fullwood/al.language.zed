@@ -30,7 +30,6 @@ no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
 
-differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
 
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
 gap	try.codeunit.run	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares

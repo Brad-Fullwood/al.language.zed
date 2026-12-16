@@ -121,6 +121,20 @@ pub(crate) fn dispatch_record_method(
         "modifyall",
         "calcsums",
     ];
+    // Server rows rec.insert.dup.*: the next database call on this
+    // table observes the buffered failure. Buffer and filter edits do not.
+    if !ctx.deferred_inserts.is_empty()
+        && (READS_FILTERS.contains(&lower.as_str())
+            || matches!(
+                lower.as_str(),
+                "get" | "modify" | "delete" | "rename" | "calcfields" | "insert"
+            ))
+    {
+        let key = table.key();
+        if let Some(index) = ctx.deferred_inserts.iter().position(|(t, _)| *t == key) {
+            return Eval::Error(ctx.deferred_inserts.remove(index).1);
+        }
+    }
     // A Next that walks the snapshot of the last Find or Next reads no filter.
     if READS_FILTERS.contains(&lower.as_str())
         && !(lower == "next" && next_walks_snapshot(ctx, table, handle))
@@ -311,7 +325,21 @@ pub(crate) fn dispatch_record_method(
     };
     match write {
         Some(write) => {
-            write_with_table_code(table, handle, (write, run_trigger), stack, ctx, operate)
+            let result =
+                write_with_table_code(table, handle, (write, run_trigger), stack, ctx, operate);
+            if let Eval::Error(error) = &result {
+                if stmt_position
+                    && matches!(write, RecordWrite::Insert)
+                    && !run_trigger
+                    && table.temp_owner.is_none()
+                    && error.code.as_deref() == Some("DB:RecordExists")
+                    && !write.observed(table, ctx)
+                {
+                    ctx.deferred_inserts.push((table.key(), error.clone()));
+                    return Eval::Normal(Value::Empty);
+                }
+            }
+            result
         }
         // Reset also clears the AL variables the table declares.
         None if lower == "reset" => {

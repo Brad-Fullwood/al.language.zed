@@ -131,6 +131,10 @@ pub struct DispatchCtx {
     /// Commit runs on LiveBc, so locally the rollback point is always the test
     /// start and this map stays empty.
     pub committed_records: HashMap<String, MockRecord>,
+    /// Duplicate errors from buffered Insert statements in issue order,
+    /// keyed by the physical table so a different variable can flush them.
+    #[doc(hidden)]
+    pub deferred_inserts: Vec<(String, ErrorInfo)>,
     pub mode: DispatchMode,
     /// Current call depth — incremented on each workspace-procedure call and
     /// decremented on return. Capped at `MAX_RECURSION_DEPTH`.
@@ -271,6 +275,7 @@ impl DispatchCtx {
             source,
             records: HashMap::new(),
             committed_records: HashMap::new(),
+            deferred_inserts: Vec::new(),
             mode: DispatchMode::PureLogic,
             recursion_depth: 0,
             ast_depth: 0,
@@ -314,9 +319,25 @@ impl DispatchCtx {
         }
     }
 
+    /// A procedure may return with an unflushed insert (rec.insert.dup.deferred).
+    /// A test must never pass with a pending database failure.
+    pub fn finish_test(
+        &mut self,
+        result: crate::interpreter::scope::Eval,
+    ) -> crate::interpreter::scope::Eval {
+        use crate::interpreter::scope::Eval;
+        if matches!(result, Eval::Normal(_) | Eval::Exit(_)) {
+            if let Some((_, error)) = self.deferred_inserts.drain(..).next() {
+                return Eval::Error(error);
+            }
+        }
+        result
+    }
+
     /// Restore each non-temporary record table to the rollback point (the test
     /// start, see `committed_records`). A table with no saved rows is cleared.
     pub fn rollback_records(&mut self) {
+        self.deferred_inserts.clear();
         for (key, store) in self.records.iter_mut() {
             if key.contains(" temporary#") {
                 continue;

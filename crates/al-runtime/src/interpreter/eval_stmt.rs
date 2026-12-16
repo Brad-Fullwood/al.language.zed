@@ -685,7 +685,13 @@ fn eval_asserterror(
         None => return Eval::Error(error_info("asserterror: missing body statement")),
     };
 
-    let result = eval_stmt(body_node, source, stack, ctx);
+    // The assertion boundary observes writes made by its body. Do not
+    // accidentally catch a pending error from an earlier statement.
+    let before = ctx.deferred_inserts.len();
+    let mut result = eval_stmt(body_node, source, stack, ctx);
+    if matches!(result, Eval::Normal(_)) && ctx.deferred_inserts.len() > before {
+        result = Eval::Error(ctx.deferred_inserts.remove(before).1);
+    }
 
     match result {
         // Deadline, cancel and local runtime gap errors are not AL errors, so
