@@ -9,7 +9,12 @@
 #   An archive that lacks a file the listing names under the archive's name
 #   is refused.
 #   With no listing digest pinned, or a listing whose digest differs from the
-#   pin, nothing is downloaded past the listing.
+#   pin, nothing is downloaded past the listing. The shipped digest applies
+#   to the shipped tag only.
+#   An interrupted earlier install is replaced and its stale folders
+#   removed. A complete earlier install is kept and nothing is fetched.
+#   Two runs at once leave one verified install. A held install lock stops
+#   a run, and a lock older than ten minutes does not.
 #   A missing or mismatched al-lsp skips an eval case by name, with the
 #   reason al-explorer gave.
 #   al-bin.sh --resolve prints the default data directory when
@@ -281,18 +286,19 @@ scenario_missing_listed_file() {
 }
 
 # ── with no pinned listing digest nothing is downloaded ─────────────
-# The shipped pin is a placeholder until a release publishes
-# binary-checksums.txt, and the script refuses before any request.
+# AL_PIN_CHECKSUMS_SHA256=unset is what a tag without a shipped pin gets, and
+# the script refuses before any request.
 scenario_unpinned_listing() {
 	local data="$work/data-unpinned" out rc before
 	rm -rf "$data"
 	serve_release "$work/stage-unpinned" unpinned
 	before="$(archive_requests)"
 
-	out="$(env -u AL_PIN_CHECKSUMS_SHA256 PATH="$test_path" \
+	out="$(env PATH="$test_path" \
 		CLAUDE_PLUGIN_DATA="$data" \
 		AL_RELEASE_BASE_URL="$base_url" \
 		AL_ALLOW_INSECURE_RELEASE_URL=1 \
+		AL_PIN_CHECKSUMS_SHA256=unset \
 		bash "$fetch_script" 2>&1)" && rc=0 || rc=$?
 	[ "$rc" -eq 0 ] || fail "unpinned listing: al-fetch-release.sh exited $rc, its contract is always 0. Output: $out"
 	printf '%s\n' "$out" | grep -qF "automatic download is off in this plugin version" ||
@@ -304,6 +310,113 @@ scenario_unpinned_listing() {
 	[ ! -d "$data/bin" ] ||
 		fail "unpinned listing: something was installed into $data/bin"
 	pass "with no pinned listing digest nothing is downloaded or installed"
+}
+
+# ── the shipped pin applies to the shipped tag only ─────────────────
+# With no digest in the environment the script uses the digest it ships for
+# AL_RELEASE_TAG, so a listing other than that release's is refused before
+# the archive is fetched. Another tag without a digest turns download off.
+scenario_shipped_pin() {
+	local data="$work/data-shipped" out rc before shipped_tag shipped_pin
+	rm -rf "$data"
+	shipped_tag="$(sed -n 's/^AL_SHIPPED_PIN_TAG="\(.*\)"$/\1/p' "$fetch_script")"
+	shipped_pin="$(sed -n 's/^AL_SHIPPED_PIN_SHA256="\(.*\)"$/\1/p' "$fetch_script")"
+	[ "${#shipped_pin}" -eq 64 ] || fail "shipped pin: no 64 character digest in $fetch_script"
+	[ -n "$shipped_tag" ] || fail "shipped pin: no AL_SHIPPED_PIN_TAG in $fetch_script"
+	serve_release "$work/stage-shipped" shipped
+	before="$(archive_requests)"
+
+	out="$(env -u AL_PIN_CHECKSUMS_SHA256 PATH="$test_path" CLAUDE_PLUGIN_DATA="$data" \
+		AL_RELEASE_BASE_URL="$base_url" AL_ALLOW_INSECURE_RELEASE_URL=1 \
+		AL_PIN_RELEASE_TAG="$shipped_tag" bash "$fetch_script" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "shipped pin: al-fetch-release.sh exited $rc. Output: $out"
+	printf '%s\n' "$out" | grep -qF "pins $shipped_pin" ||
+		fail "shipped pin: expected the refusal to name the shipped digest $shipped_pin. Output: $out"
+	[ "$(archive_requests)" = "$before" ] ||
+		fail "shipped pin: the archive was requested although the listing differs from the shipped pin"
+	[ ! -d "$data/bin" ] || fail "shipped pin: something was installed into $data/bin"
+
+	before="$(request_count)"
+	out="$(env -u AL_PIN_CHECKSUMS_SHA256 PATH="$test_path" CLAUDE_PLUGIN_DATA="$data" \
+		AL_RELEASE_BASE_URL="$base_url" AL_ALLOW_INSECURE_RELEASE_URL=1 \
+		AL_PIN_RELEASE_TAG=v99.0.0 bash "$fetch_script" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "other tag: al-fetch-release.sh exited $rc. Output: $out"
+	printf '%s\n' "$out" | grep -qF "no binary-checksums.txt digest is pinned for release v99.0.0" ||
+		fail "other tag: expected download to be off for a tag without a pin. Output: $out"
+	[ "$(request_count)" = "$before" ] || fail "other tag: a request was made for a tag without a pin"
+	pass "the shipped digest pins the shipped tag, and another tag without a digest downloads nothing"
+}
+
+# ── an interrupted earlier install is replaced, a working one is kept ─
+# A run stopped part way leaves an incomplete bin and stale bin.new and
+# bin.old. The next run installs over them and removes the stale folders. A
+# complete pair already in bin is found by al-bin.sh, and nothing is fetched.
+scenario_interrupted_install() {
+	local data="$work/data-interrupted" out rc before
+	rm -rf "$data"
+	mkdir -p "$data/bin" "$data/bin.new" "$data/bin.old"
+	printf '#!/bin/sh\necho "lsp half"\n' >"$data/bin/al-lsp"
+	chmod +x "$data/bin/al-lsp"
+	printf 'partial\n' >"$data/bin.new/al-explorer"
+	printf 'partial\n' >"$data/bin.old/al-explorer"
+	serve_release "$work/stage-interrupted" recovered
+
+	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "interrupted install: al-fetch-release.sh exited $rc. Output: $out"
+	[ "$("$data/bin/al-lsp")" = "lsp recovered" ] ||
+		fail "interrupted install: the verified al-lsp did not replace the incomplete one. Output: $out"
+	[ "$("$data/bin/al-explorer")" = "explorer recovered" ] ||
+		fail "interrupted install: the verified al-explorer was not installed. Output: $out"
+	[ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
+		fail "interrupted install: a stale bin.new or bin.old is left in $data"
+
+	serve_release "$work/stage-interrupted-2" newer
+	before="$(request_count)"
+	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "kept install: al-fetch-release.sh exited $rc. Output: $out"
+	[ "$(request_count)" = "$before" ] || fail "kept install: a request was made although bin holds a complete pair"
+	[ "$("$data/bin/al-lsp")" = "lsp recovered" ] || fail "kept install: the working install was replaced"
+	pass "an interrupted install is replaced and cleaned up, and a working install is kept"
+}
+
+# ── two sessions that start together leave one verified install ─────
+# Each run downloads, and the install lock lets one of them move folders. A
+# fresh lock held by a run still going stops the other one, and a lock older
+# than ten minutes is taken over.
+scenario_concurrent_installs() {
+	local data="$work/data-concurrent" out rc pid1 pid2 rc1 rc2
+	rm -rf "$data"
+	serve_release "$work/stage-concurrent" together
+	run_fetch "$data" >"$work/concurrent-1.out" 2>&1 &
+	pid1=$!
+	run_fetch "$data" >"$work/concurrent-2.out" 2>&1 &
+	pid2=$!
+	wait "$pid1" && rc1=0 || rc1=$?
+	wait "$pid2" && rc2=0 || rc2=$?
+	[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail "concurrent installs: exit codes $rc1 and $rc2"
+	[ "$("$data/bin/al-lsp")" = "lsp together" ] && [ "$("$data/bin/al-explorer")" = "explorer together" ] ||
+		fail "concurrent installs: no complete install. Output: $(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
+	if grep -qF "could not" "$work/concurrent-1.out" "$work/concurrent-2.out"; then
+		fail "concurrent installs: a run failed a step. Output: $(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
+	fi
+	[ ! -e "$data/bin.lock" ] && [ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
+		fail "concurrent installs: the lock or a staging folder is left in $data"
+
+	rm -rf "$data"
+	mkdir -p "$data/bin.lock"
+	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "held lock: al-fetch-release.sh exited $rc. Output: $out"
+	printf '%s\n' "$out" | grep -qF "another session is installing" ||
+		fail "held lock: expected the run to name the other session. Output: $out"
+	[ ! -e "$data/bin" ] || fail "held lock: a run installed while another held the lock"
+	[ -d "$data/bin.lock" ] || fail "held lock: the other session's lock was removed"
+
+	touch -t "$(date -d '-20 minutes' +%Y%m%d%H%M 2>/dev/null || date -v-20M +%Y%m%d%H%M)" "$data/bin.lock"
+	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ "$("$data/bin/al-lsp")" = "lsp together" ] ||
+		fail "stale lock: a lock older than ten minutes stopped the install. Output: $out"
+	[ ! -e "$data/bin.lock" ] || fail "stale lock: the lock is left after the install"
+	pass "two runs at once leave one verified install, a held lock stops a run and a stale one does not"
 }
 
 # ── a second release under the pinned tag is refused ────────────────
@@ -582,6 +695,9 @@ scenario_directory_member
 scenario_failed_install_step
 scenario_missing_listed_file
 scenario_unpinned_listing
+scenario_shipped_pin
+scenario_interrupted_install
+scenario_concurrent_installs
 scenario_replaced_release
 scenario_missing_al_lsp_eval
 scenario_mismatched_al_lsp_eval

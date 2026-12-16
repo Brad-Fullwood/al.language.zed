@@ -185,15 +185,14 @@ If none of those has both binaries, the `SessionStart` hook
 before `al-bin.sh` has to print installation instructions. That script first
 runs `al-bin.sh --resolve`, which checks the same places as above, with
 `~/.claude/plugins/data/al-bc/bin` when `CLAUDE_PLUGIN_DATA` is unset. When it
-finds both binaries, the script stops and downloads nothing. Otherwise it needs a SHA-256 digest of the release's
-`binary-checksums.txt` in `AL_PIN_CHECKSUMS_SHA256`. That default is `unset`, so
-automatic download is off for v0.5.1 and the script reports that nothing was
-downloaded. Once a digest is pinned, the script downloads the release's
-`binary-checksums.txt` and checks it against the pin, downloads the release
-archive for the current platform, checks every file in it against that listing,
-and only on a match extracts it into `$CLAUDE_PLUGIN_DATA/bin`. It fetches over
-https only, makes nothing executable before its digest matches, and makes no
-network request once both binaries are found. See `plugin/TESTING.md` for
+finds both binaries, the script stops and downloads nothing. Otherwise it
+checks the release's `binary-checksums.txt` against the SHA-256 the script
+pins for that release (v0.5.1, checked against its GitHub attestation),
+downloads the release archive for the current platform, checks every file in
+it against that listing, and only on a match moves it into
+`$CLAUDE_PLUGIN_DATA/bin`. A release without a pinned digest downloads
+nothing. It fetches over https only, makes nothing executable before its
+digest matches, and makes no network request once both binaries are found. See `plugin/TESTING.md` for
 what it does on a refusal and how it was tested.
 
 To try it without installing:
@@ -479,13 +478,39 @@ Release-critical invariants:
 
 ## Installation
 
-Install from source. The extension is not listed in Zed's extension gallery yet.
+The extension is not listed in Zed's extension gallery yet. Zed installs it from a clone as a dev
+extension and builds it from that clone, so every platform needs Rust from rustup and `git`. On
+Windows, rustup's default MSVC toolchain needs the Visual Studio C++ Build Tools, which rustup's
+installer offers.
 
-Install Rust with rustup first, on every platform: Zed builds the extension from the clone. On Linux and macOS, `make install` also needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the .NET 8 SDK. `git`, GNU `make` and a C compiler and linker (gcc or clang on Linux, the Xcode Command Line Tools on macOS) are needed too. On Windows, rustup's default MSVC toolchain needs the Visual Studio C++ Build Tools, which rustup's installer offers.
+### A released version
+
+These steps name v0.5.1, the version this README describes. If the
+[releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list it yet, use
+the newest tag it lists.
+
+1. Run `git clone --recurse-submodules --branch v0.5.1 https://github.com/Brad-Fullwood/al.language.zed`.
+2. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
+   When the first AL file opens, the extension downloads `al-lsp` for the platform from the release
+   of the cloned tag and checks every file against the release's `binary-checksums.txt` before it
+   runs it.
+3. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. Download the archive
+   for the platform and `checksums.txt` from the release, run
+   `sha256sum -c --ignore-missing checksums.txt` (`shasum -a 256 -c` on macOS), and copy
+   `al-explorer` (`al-explorer.exe` on Windows) from the archive to a folder on `PATH`.
+   `gh attestation verify <archive> --repo Brad-Fullwood/al.language.zed` checks that the archive
+   came from the release workflow.
+
+### Ahead of a release (Linux and macOS)
+
+The default branch can carry a version that has no release yet. The extension then finds no
+`al-lsp` to download, and `make install` builds both programs from the clone. It needs the
+`wasm32-wasip2` target (`rustup target add wasm32-wasip2`), the .NET 8 SDK, GNU `make` and a C
+compiler and linker (gcc or clang on Linux, the Xcode Command Line Tools on macOS).
 
 1. Run `git clone --recurse-submodules https://github.com/Brad-Fullwood/al.language.zed`.
 2. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
-3. In the clone, run `make install` (Linux and macOS), then restart the AL language server in Zed (`editor: restart language server`) if an AL project is already open. `make install` copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
+3. In the clone, run `make install`, then restart the AL language server in Zed (`editor: restart language server`) if an AL project is already open. `make install` copies `al-lsp` and `al-explorer` to `~/.local/bin` and into `dev/` in the extension's work directory.
 
 After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (or run `zed: install dev extension` first) and then run `make install`. Uninstalling the extension in Zed removes its work directory (`extensions/work/al/`), including `dev/al-lsp`; if you uninstall and reinstall the dev extension, run `make install` (or `make install-files` if already built) afterward.
 
@@ -510,8 +535,6 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
 4. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. `make install` puts it
    in `~/.local/bin`. When a task would not find it, the server says so once, with the install step
    for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
-
-`make install` supports Linux and macOS. On Windows, clone a published release in step 1 with `git clone --recurse-submodules --branch v0.5.1 https://github.com/Brad-Fullwood/al.language.zed` and skip step 3. `zed: install dev extension` on that clone downloads `al-lsp` from the same release. If the [releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list v0.5.1 yet, use the newest tag it lists. A clone of the default branch can carry a version that has no release yet, and then the extension finds no `al-lsp` to download, so on Linux and macOS that clone needs `make install`.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.
 

@@ -50,16 +50,13 @@ Left for the next agent:
       Those were measured against a real workspace with Base Application
       loaded, which is not something this public repository can bundle, so
       they need a different fixture strategy than `plugin/evals/`.
-- [ ] No tagged release publishes `binary-checksums.txt` yet (see
-      `BINARY_CHECKSUMS_ASSET` in `src/lib.rs` and the "Collect per-binary
-      checksums" step in `.github/workflows/release.yml`; both were added
-      after `v0.2.2`). Until one does, `al-fetch-release.sh` correctly
-      refuses every real download rather than installing an unverified
-      binary; `plugin/TESTING.md` records that refusal as the honest result
-      of testing it against the real repository. Cut a release, then bump
-      `AL_PIN_RELEASE_TAG` in that script and fill `AL_PIN_CHECKSUMS_SHA256`
-      beside it with the SHA-256 of that release's `binary-checksums.txt`, as
-      the comment above the pin describes.
+- [x] The download is pinned to the v0.5.1 `binary-checksums.txt`, checked
+      against its attestation (see `plugin/TESTING.md`, Release v0.5.1).
+- [ ] After each release, pin its listing in a commit after the tag:
+      `AL_SHIPPED_PIN_TAG` and `AL_SHIPPED_PIN_SHA256` in
+      `plugin/scripts/al-fetch-release.sh`. Until then the download is off.
+- [ ] An install of an older pin stays in place after a plugin update.
+      Replacing it needs a version check of the installed pair.
 
 ## Workarounds removed
 

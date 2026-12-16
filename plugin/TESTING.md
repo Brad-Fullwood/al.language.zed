@@ -331,9 +331,12 @@ What it does, in order:
    moved and a release's assets uploaded again, so the tag alone pins no
    bytes. No such asset, an empty one, or a digest that differs from the pin
    refuses before the archive is ever requested. A digest that differs is
-   named in the refusal beside the pinned one. While the pin holds the
-   placeholder `unset` the script refuses before any request. The comment above the pin says how to fill it when
-   the tag is bumped.
+   named in the refusal beside the pinned one. The script ships the digest
+   of the v0.5.1 listing in `AL_SHIPPED_PIN_SHA256` beside
+   `AL_SHIPPED_PIN_TAG`. It applies only while `AL_PIN_RELEASE_TAG` is that
+   tag. Another tag with no digest in the environment refuses before any
+   request, so a version bump turns the download off until a later commit
+   pins the new release. The comment above the pin says how to fill it.
 4. Fetches the platform archive and extracts it into a private staging
    directory, not yet the plugin's cache directory.
 5. Hashes every extracted file and compares it against
@@ -344,7 +347,11 @@ What it does, in order:
    (`bridge/AlBridge.dll`, say) refuses the same way, as `check_bridge_files`
    in `src/lib.rs` does for the Zed extension.
 6. Only once every file matches does it `chmod +x` the two binaries and move
-   the staging directory into place.
+   the staging directory into place. It holds `$CLAUDE_PLUGIN_DATA/bin.lock`
+   (a directory made with `mkdir`) while it moves folders, so two sessions
+   that start together leave one install. A lock older than ten minutes was
+   left by a killed run and is taken over. An earlier `bin` is moved to
+   `bin.old` until the new one is in place, and back when that move fails.
 
 One line always goes to stderr. When there is something worth telling the
 session (installed, or refused for an actionable reason), the same line also
@@ -390,12 +397,38 @@ and the MCP server already find them in `$CLAUDE_PLUGIN_DATA/bin` through
   server without `AL_ALLOW_INSECURE_RELEASE_URL=1`. Refused before any
   request, citing the non-https URL.
 
-Not tested: a real download succeeding against this repository's own release
-process end to end. `v0.4.0` already publishes `binary-checksums.txt` with
-bridge entries, but the pin stays `unset` by choice until a commit after the
-v0.5.1 tag. When that commit fills `AL_PIN_CHECKSUMS_SHA256` from the release
-named in `AL_PIN_RELEASE_TAG`, repeat the "forced download path" run above
-against it without `AL_RELEASE_BASE_URL` or `AL_ALLOW_INSECURE_RELEASE_URL` set.
+### Release v0.5.1, 16 December 2026
+
+The pinned digest `ee33ddbf...0e04` was checked four ways before it went in
+the script: `sha256sum` of the downloaded file, the asset digest the GitHub
+release API reports, its line in `checksums.txt`, and `gh attestation verify`,
+which names `release.yml` at `refs/tags/v0.5.1` and commit `aec64770`. Every
+archive, `extension.wasm`, `extension.toml` and `binary-checksums.txt` has
+such an attestation. `checksums.txt` has none, as `release.yml` attests the
+names it lists. All five archives extracted, and the 30 files in them match
+`binary-checksums.txt`: `al-lsp`, `al-explorer`, both bridge files,
+`LICENSE` and `THIRD-PARTY-NOTICES.txt` per platform. The six Windows lines
+end in a carriage return, which `sha256sum -c` and `expected_sha256` in
+`src/lib.rs` accept.
+
+Each run below used a copy of `plugin/` outside the checkout, an empty
+`HOME`, `TMPDIR` and `CLAUDE_PLUGIN_DATA`, and a `PATH` without either binary.
+
+| Case | Result |
+| --- | --- |
+| Clean install from GitHub | Installed. `al-lsp`, `al-explorer` and the bridge files have the listed digests, and `al-explorer version` prints `al 0.5.1` |
+| Second start | "already available", no download, nothing on stdout |
+| Wrong pin in `AL_PIN_CHECKSUMS_SHA256` | Refused naming both digests, no data folder created |
+| `AL_PIN_RELEASE_TAG=v0.5.0` without a digest | "automatic download is off ... for release v0.5.0", no request |
+| Truncated archive from a local server with the real listing | "could not extract", nothing installed |
+| One byte changed in `al-lsp`, archive rebuilt | "checksum mismatch for al-lsp" with both digests, nothing installed |
+| `kill -9` during the archive download, three times | Nothing in the data folder. The next run installed the verified pair |
+| Three runs at once | One installed, two reported that another session had installed it |
+
+The plugin tests in `plugin/tests/al-fetch-release-test.sh` repeat the
+refusals, an interrupted install, a held and a stale lock, and two runs at
+once against a local server. Before the lock, two runs at once failed 4 of 6
+times, twice with no install left.
 
 ## Validation
 
@@ -419,6 +452,9 @@ agent carries a `name` and a `description`.
   Base Application `.app` is several megabytes of Microsoft's own binary. A
   repeatable fixture for `plugin/evals/` still needs a different strategy (see
   `plugin/ROADMAP.md`).
-- The pin stays `unset` by choice, so the download hook's success path has not
-  run against this repository's own release process end to end, even though
-  `v0.4.0` publishes `binary-checksums.txt`.
+- The download was run on Linux x86_64 only. The macOS and Linux aarch64
+  archives were checked against the listing and not installed on their own
+  platforms.
+- A complete earlier install is kept, so a plugin update to a newer pin does
+  not replace binaries already in `$CLAUDE_PLUGIN_DATA/bin`. Remove that
+  folder to download the pinned release again.
