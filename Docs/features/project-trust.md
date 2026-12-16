@@ -178,7 +178,11 @@ same way, with a message naming the file. A `dotnet` written outside the project
 path check.
 
 The record lives in `~/.config/al-lsp/trusted-projects.json` (or `$XDG_CONFIG_HOME/al-lsp/`),
-outside every repository, mode 0600, written through a temp file and a rename. On Windows, with
+outside every repository, mode 0600, written through a temp file and a rename. A grant or a
+revoke holds an exclusive lock of `trusted-projects.json.lock` beside it from the read to the
+rename, so two `trust` commands run at once both keep their change. A store that exists and
+cannot be read or parsed counts as trusting nothing, and `trust` and `trust --revoke` refuse to
+replace it and name the file, so the user can repair it. On Windows, with
 neither `XDG_CONFIG_HOME` nor `HOME` set, the record is under `%APPDATA%\al-lsp\`. Each entry
 holds the canonical project root and a SHA-256 of the privileged values. Change one of those
 values in the repository and the digest stops matching, so the settings are ignored again

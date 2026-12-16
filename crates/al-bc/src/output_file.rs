@@ -61,7 +61,7 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// to it keeps the old bytes. The rename replaces a link planted at `path`
 /// after the first check instead of following it. If the temp name is already
 /// taken, the call fails and leaves that entry alone.
-pub(crate) fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub fn write_no_follow_blocking(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let parent = path.parent().ok_or_else(|| {
