@@ -11,6 +11,7 @@ and Cursor. Results are written to `results/` and summarised in
 ```bash
 bash scripts/run_sweep.sh          # everything, serialised
 python3 scripts/emit_bench.py      # .app emit: pack-native vs alc
+python3 scripts/gen_accuracy_corpus.py  # stage six local package copies per project
 python3 scripts/accuracy_bench.py  # planted-defect detection rates
 python3 scripts/symbol_bench.py    # symbol index cold ingest vs warm recall
 python3 scripts/realworld_bench.py # private production corpus
@@ -37,6 +38,18 @@ export AL_BENCH_REAL_ROOT=/path/to/private/corpus
 export AL_BENCH_PROJECTS=ProjectA,ProjectB
 export AL_BENCH_CORPUS_NAME='private production corpus'
 ```
+
+For accuracy, run the two accuracy scripts from `benchmarks/`. Use the semantic
+release with its matching `bridge/` beside `al-lsp` and set `ALC_PATH` to
+`$AL_TOOL_PATH/alc.dll`. Set `AL_BENCH_ACCURACY_RESULT` to an absolute path
+outside the checkout. Generation replaces the accuracy projects. Keep the
+package source outside that tree. No trust change is needed.
+
+The schema 3 report records first and settled diagnostics. The client waits up
+to 90 seconds for compiler completion, a publication for each file and a quiet
+second. Optional analyzers are disabled to match the direct compiler call.
+An invalid control or incomplete execution exits 1. Unavailable inputs exit 2.
+Only a complete report with `valid: true` and a clean revision is publishable.
 
 ## What each script measures
 
