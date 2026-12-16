@@ -187,7 +187,7 @@ runs `al-bin.sh --resolve`, which checks the same places as above, with
 `~/.claude/plugins/data/al-bc/bin` when `CLAUDE_PLUGIN_DATA` is unset. When it
 finds both binaries, the script stops and downloads nothing. Otherwise it
 checks the release's `binary-checksums.txt` against the SHA-256 the script
-pins for that release (v0.5.1, checked against its GitHub attestation),
+pins for that release,
 downloads the release archive for the current platform, checks every file in
 it against that listing, and only on a match moves it into
 `$CLAUDE_PLUGIN_DATA/bin`. A release without a pinned digest downloads
@@ -226,7 +226,7 @@ zero on a named set of files.
 Two hooks. `SessionStart` emits a short routing note when the working
 directory holds an AL `app.json`, and nothing anywhere else. In that
 directory it also prints how to install `al-lsp` and `al-explorer` when neither
-is available, because automatic download is off for v0.5.1 (see above). `SessionEnd` runs `al-explorer daemon-shutdown` in
+is available and the plugin has no verified digest for the release. `SessionEnd` runs `al-explorer daemon-shutdown` in
 the same kind of directory, so the daemon and its dependency source index do
 not outlive the session.
 
@@ -484,10 +484,10 @@ installer offers.
 
 ### A released version
 
-Use the [v0.5.1 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.1)
+Use the [v0.5.2 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.2)
 for both the extension and the command-line tools.
 
-1. Run `git clone --recurse-submodules --branch v0.5.1 https://github.com/Brad-Fullwood/al.language.zed`.
+1. Run `git clone --recurse-submodules --branch v0.5.2 https://github.com/Brad-Fullwood/al.language.zed`.
 2. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
    When the first AL file opens, the extension downloads `al-lsp` for the platform from the release
    of the cloned tag and checks every file against the release's `binary-checksums.txt` before it
@@ -608,7 +608,7 @@ description, and [examples/zed-settings.jsonc](examples/zed-settings.jsonc) is a
 architecture rules (`AL-NL*`/`AL-NC*`) and the name and member binding errors `AL0118` and `AL0132`, which need no .NET bridge. Type checking and undeclared procedure calls still need `alc` or the bridge. For example, set `"AL-NL005": false` to disable the
 SetLoadFields rule. Microsoft's CodeAnalysis bridge is optional and adds to the native diagnostics.
 
-In v0.5.1 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
+In v0.5.2 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
 
 ### Settings that need project trust
 

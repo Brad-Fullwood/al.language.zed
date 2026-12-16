@@ -38,7 +38,7 @@ BINARY_CHECKSUMS_ASSET="binary-checksums.txt"
 # version this plugin ships with. scripts/check-release-hygiene.sh ties
 # AL_RELEASE_TAG to extension.toml. Set AL_PIN_RELEASE_TAG together with
 # AL_PIN_CHECKSUMS_SHA256 below to trust another release.
-AL_RELEASE_TAG="v0.5.1"
+AL_RELEASE_TAG="v0.5.2"
 AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 
 # The SHA-256 of the binary-checksums.txt that AL_PIN_RELEASE_TAG published.
