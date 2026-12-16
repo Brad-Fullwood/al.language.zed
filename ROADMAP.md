@@ -35,9 +35,12 @@ hide implementation or verification work this project can do.
   project/dependency integrity, declarations, declared bindings, permissions,
   local procedure/event/interface contracts, conservative body semantics, or
   final package integrity.
-- The isolated accuracy corpus measures native build at 14/14 planted defects
-  with zero clean-control false positives. Microsoft `alc` 17 measures 13/14
-  under the same source-line scoring method.
+- [Accuracy on 16 December](BENCHMARKS.md#accuracy-on-16-december-2026) used
+  `75a55f68` and release `aec64770`. Native build detected 14/14 by code and
+  location, including one warning-only hit. It rejected 13, as did Microsoft
+  `alc` 18. LSP detected 5/14 initially and 13/14 after the compiler pass.
+  All controls passed. A false positive invalidates the run and unavailable
+  packages prevent scoring.
 - Current self-contained, dependency, small-through-XL Base Application, and focused
   Base Application resource fixtures match the measured `alc` archive entries,
   normalized manifest, semantic `SymbolReference.json`, and applicable XLIFF.

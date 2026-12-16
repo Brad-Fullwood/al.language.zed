@@ -16,19 +16,42 @@ Accuracy, package emission, and symbol-index results identify clean commit
 
 ## Correctness gates
 
-The planted-defect corpus contains 14 isolated projects plus a clean control.
-Findings count only when they point to the intended file within ±2 lines.
+### Accuracy on 16 December 2026
 
-| Detector | Defects found | Clean-control false positive |
-|---|---:|---:|
-| Microsoft `alc` | 13/14 | 0 |
-| LSP `publishDiagnostics` | 4/14 | 0 |
-| Production native verifier | 14/14 | 0 |
-| Advisory `nativeCheck` | 2/14 | 0 |
+[Case results and package hashes](Docs/campaign/findings/accuracy-2026-12-16.json) use the clean scorer at `75a55f68`,
+the checksum-verified v0.5.1 Linux binaries and semantic bridge (`aec64770`),
+Microsoft AL compiler 18.0.43.1464 and six pinned BC 28.x packages.
+Each of 14 planted cases and the clean control has local package copies.
+No project trust grant was added. This run measures detection on those inputs.
+The July results above used a different compiler and a two-line tolerance.
 
-The production verifier result is a bounded corpus result, not a claim of
-general Microsoft compiler, analyzer, or path-sensitive control-flow
-equivalence.
+| Detector | Exact hits | Warning only | Builds rejected | Clean control |
+|---|---:|---:|---:|---|
+| Microsoft `alc` | 13/14 | 0 | 13 | Pass |
+| LSP first publication per file | 5/14 | 0 | n/a | Pass |
+| LSP settled | 13/14 | 0 | n/a | Pass |
+| Native build | 14/14 | 1 | 13 | Pass |
+| Native check | 2/14 | 1 | n/a | Pass |
+
+Only the specified code, file and line count for each engine. Object-level native
+checks without a line must match the specified file and code. An unrelated
+`ALN2401` on line 5 earns no credit for `AL0132` on line 7. The native build
+warned on `typ_missing_return` (`ALN2210`, exit 0). Microsoft accepted that case.
+A rejected build means exit 1, counted separately from a diagnostic hit.
+
+With optional analyzers disabled, median time from opening files to the first
+publication was 4.5 ms across 15 projects. Median last publication was
+10.970 s. Median settlement was 11.970 s, including one quiet second after
+the compiler finished and every file reported. These are single runs on a
+shared machine. A later publication replaces earlier diagnostics for that file.
+
+Missing or externally linked packages make inputs unavailable (exit 2).
+A clean control with a warning, error or rejected build invalidates the run
+(exit 1), as does an execution failure. A deliberate missing method in the
+control failed the Microsoft, settled LSP and native build checks. All four
+detectors accepted the restored control.
+
+### July 2026 package comparison
 
 All 60 measured native/`alc` package pairs were semantically equivalent: four
 project sizes, five measured rounds after one discarded warmup, and three build
