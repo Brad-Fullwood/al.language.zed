@@ -18,7 +18,7 @@ cleanup() {
 trap cleanup EXIT
 
 # The steps that live_bc_contract.rs reports, in any order.
-CONTRACT_STEPS="publish,dap attach,live test run,snapshot debugging,profiling,symbol download"
+CONTRACT_STEPS="publish,dap attach,live test run,dap from live test,live test snapshots,snapshot debugging,profiling,symbol download"
 
 # Passes the output of the contract test through and adds a count of its
 # summary table: steps passed, skipped and failed, and the skipped steps by

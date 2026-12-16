@@ -788,22 +788,24 @@ test_release_archive() {
 # run with skipped steps does not read as a pass for them. It refuses an output
 # that is not one complete run.
 test_live_contract_summary() {
-    local script="${REPO}/scripts/live-bc-contracts.sh" head publish dap run snapshot profile symbols tail
+    local script="${REPO}/scripts/live-bc-contracts.sh" head publish dap run debugged captures snapshot profile symbols tail
 
     head="$(printf '%s\n' "running 1 test" "--- step publish ---" "" "=== Live BC contract summary ===" \
         "$(printf '%-20s %-6s %-46s detail' step result 'BC API')")"
     publish="$(contract_row publish PASS 'POST /dev/apps' 'published')"
     dap="$(contract_row 'dap attach' SKIP 'debugger hub, dev/debug breakpoints' 'needs a test run')"
-    run="$(contract_row 'live test run' SKIP 'TestRunnerHub (no client)' 'no client')"
+    run="$(contract_row 'live test run' SKIP 'dev/TestRunnerHub' 'not available')"
+    debugged="$(contract_row 'dap from live test' PASS 'debugger hub, dev/TestRunnerHub' 'ok')"
+    captures="$(contract_row 'live test snapshots' PASS 'debugger hub, dev/TestRunnerHub' 'ok')"
     snapshot="$(contract_row 'snapshot debugging' PASS 'v2.0/{env}/snapshotdebugger/attach' 'ok')"
     profile="$(contract_row profiling PASS 'snapshotdebugger attach' 'ok')"
     symbols="$(contract_row 'symbol download' PASS 'GET /dev/packages (server route)' 'ok')"
     tail="$(printf '%s\n' "ok" "" "test result: ok. 1 passed; 0 failed")"
 
-    summarise_contract "${head}" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    summarise_contract "${head}" "${publish}" "${dap}" "${run}" "${debugged}" "${captures}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
     expect_exit 0 "live contract summary: a complete run with skips"
     expect_in stdout "publish              PASS" "live contract summary: the test output passes through"
-    expect_in stdout "Live BC contract steps: 4 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
+    expect_in stdout "Live BC contract steps: 6 passed, 2 skipped, 0 failed." "live contract summary: counts the rows"
     expect_in stdout "no evidence for them: dap attach, live test run." "live contract summary: names the skipped steps"
 
     summarise_contract "running 0 tests" "" "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out"
@@ -814,21 +816,21 @@ test_live_contract_summary() {
     expect_exit 1 "live contract summary: the table is missing"
     expect_in stdout "expected 1 summary table, found 0" "live contract summary: says that the table is missing"
 
-    summarise_contract "${head}" "${publish}" "${dap}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    summarise_contract "${head}" "${publish}" "${dap}" "${debugged}" "${captures}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
     expect_exit 1 "live contract summary: a step is missing"
     expect_in stdout "missing step: live test run" "live contract summary: names the missing step"
 
-    summarise_contract "${head}" "${publish}" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    summarise_contract "${head}" "${publish}" "${publish}" "${dap}" "${run}" "${debugged}" "${captures}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
     expect_exit 1 "live contract summary: a repeated step"
     expect_in stdout "repeated step: publish" "live contract summary: shows the repeated row"
 
-    summarise_contract "${head}" "publish PASS" "${publish}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    summarise_contract "${head}" "publish PASS" "${publish}" "${dap}" "${run}" "${debugged}" "${captures}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
     expect_exit 1 "live contract summary: a corrupted row"
     expect_in stdout "unknown step: publish PASS" "live contract summary: shows the corrupted row"
 
-    summarise_contract "${head}" "${publish/PASS/FAIL}" "${dap}" "${run}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
+    summarise_contract "${head}" "${publish/PASS/FAIL}" "${dap}" "${run}" "${debugged}" "${captures}" "${snapshot}" "${profile}" "${symbols}" "${tail}"
     expect_exit 1 "live contract summary: a failed step"
-    expect_in stdout "3 passed, 2 skipped, 1 failed." "live contract summary: counts the failed step"
+    expect_in stdout "5 passed, 2 skipped, 1 failed." "live contract summary: counts the failed step"
 }
 
 # contract_row <step> <result> <api> <detail>
