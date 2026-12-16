@@ -322,7 +322,15 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
                 "AL:DivideByZero",
             );
         }
-        return checked_decimal(a.checked_div(b));
+        // Server rows decimal.precision and op.decimal.divide: the quotient
+        // keeps 18 significant digits (1 / 3 * 3 is 0.999999999999999999).
+        return checked_decimal(a.checked_div(b).and_then(|q| {
+            if q.mantissa().unsigned_abs() < 1_000_000_000_000_000_000 {
+                Some(q)
+            } else {
+                q.round_sf(18)
+            }
+        }));
     }
     match (l, r) {
         (Num::Int { val: a, big: ab }, Num::Int { val: b, big: bb }) => {

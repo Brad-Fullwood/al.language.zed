@@ -42,6 +42,13 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
     let rendered = match args.get(2) {
         None | Some(Value::Integer(0)) => render_value(value),
         Some(Value::Integer(9)) => render_value_xml(value),
+        // Server rows format.int.3 and format.int.4.
+        Some(Value::Integer(n @ (3 | 4))) if matches!(value, Value::Integer(_)) => {
+            return crate::interpreter::coded_error(
+                format!("Standard format number {n} does not exist for the type 'Integer'."),
+                "InvalidStandardFormat",
+            )
+        }
         Some(Value::Integer(n)) => match render_standard_by_type(value, *n) {
             Some(text) => text,
             None => match super::picture::render_standard(value, *n) {

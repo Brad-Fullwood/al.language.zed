@@ -303,6 +303,11 @@ pub(crate) fn dispatch_call_scoped(
                 };
             }
             "evaluate" => {
+                if let Some(date) = super::datetime::relative_date(&args, ctx) {
+                    ctx.var_writebacks.clear();
+                    ctx.var_writebacks.push((0, Value::Date(date)));
+                    return Eval::Normal(Value::Boolean(true));
+                }
                 // A failed Evaluate as a statement is a runtime error in BC;
                 // in an expression (`if Evaluate(...)`) it is `false`.
                 return match builtin_evaluate(&args) {

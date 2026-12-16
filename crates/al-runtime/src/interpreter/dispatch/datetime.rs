@@ -185,6 +185,30 @@ pub(super) fn builtin_workdate(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
     }
 }
 
+/// The date `Evaluate` reads into a Date from `t` (today), `w` (the work
+/// date) or a day number of the work date's month, in either letter case
+/// (server rows evaluate.date.t, evaluate.date.w and evaluate.date.day).
+/// `None` for any other text, and with format number 9.
+pub(super) fn relative_date(args: &[Value], ctx: &DispatchCtx) -> Option<i64> {
+    let text = match args {
+        [Value::Date(_), Value::Text(text) | Value::Code(text)]
+        | [Value::Date(_), Value::Text(text) | Value::Code(text), Value::Integer(0)] => text.trim(),
+        _ => return None,
+    };
+    if text.eq_ignore_ascii_case("t") {
+        return Some(clock_today());
+    }
+    if text.eq_ignore_ascii_case("w") {
+        return Some(current_work_date(ctx));
+    }
+    if text.is_empty() || text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: i64 = text.parse().ok()?;
+    let (year, month, _) = crate::interpreter::value::ymd_from_al_days(current_work_date(ctx));
+    checked_al_date(year, month, day)
+}
+
 /// Signed milliseconds since the Unix epoch.
 fn unix_now_ms() -> i64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -275,6 +299,10 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
         return Eval::Normal(Value::Date(date));
     }
     match calc_date(formula, date) {
+        // Server row calcdate.pastmax: a result after 9999-12-31 is an error.
+        Ok(result) if result > crate::interpreter::value::al_days_from_ymd(9999, 12, 31) => {
+            crate::interpreter::coded_error("The date is not valid.", "DateInvalid")
+        }
         Ok(result) => Eval::Normal(Value::Date(result)),
         Err(error) => error,
     }

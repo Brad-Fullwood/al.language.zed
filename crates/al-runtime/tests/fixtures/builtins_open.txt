@@ -30,10 +30,6 @@ no-server-row	jsonarray.getcode	no case in the first slice
 no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
-differ	power.frac	Power returns all 28 digits of the Decimal where the server rounds to 14 significant digits
-differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.99999999999999999
-differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
-differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
 
 differ	filter.openupper	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.openlower	the server accepts this filter form, the local parser refuses it with a plain error
@@ -41,13 +37,6 @@ differ	filter.empty	the server accepts this filter form, the local parser refuse
 differ	filter.empty.text	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.unquoted.space	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.placeholder.space	the server accepts this filter form, the local parser refuses it with a plain error
-differ	json.asinteger.big	the server refuses a value beyond the Integer range with a Conversion error, the local text differs
-differ	calcdate.pastmax	the server raises "The date is not valid." past 9999, the local runtime returns a date in year 10000
-differ	evaluate.date.day	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
-differ	evaluate.date.t	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
-differ	evaluate.date.w	the server reads a day number, t (today) and w (work date) as dates, the local Evaluate refuses them
-differ	format.int.3	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
-differ	format.int.4	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
 differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
 
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
@@ -134,7 +123,5 @@ gap	rec.mark	Record.Mark is not implemented (not run locally: a call to object '
 gap	rec.getfilter.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
 gap	rec.getfilter.date	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
 gap	rec.getfilters.order	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-differ	stmt.for.empty	a for loop whose range is empty sets the counter to the start value on the server, the local runtime leaves it unchanged
 differ	op.text.compare.case	the server orders text by its collation ignoring case, so a < B, the local runtime compares code points
-differ	op.decimal.divide	Dec / 3 * 3 gives 18 decimal places on the server and 28 locally
 gap	op.char.int	not run locally: the binary operator `+` on (Text, Integer)

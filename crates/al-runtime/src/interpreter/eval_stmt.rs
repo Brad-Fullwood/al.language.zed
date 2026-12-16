@@ -358,18 +358,21 @@ fn eval_for(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Dis
         }
         let in_range = if is_downto { i >= end_i } else { i <= end_i };
         ctx.cov_record_decision(node, in_range);
+        // Even an empty range binds the start value (stmt.for.empty).
+        // A completed loop keeps its last in-range value (stmt.for.after).
+        if in_range || i == start_i {
+            if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
+                if let Err(message) =
+                    slot.store(&format!("The for variable '{var_name}'"), make_counter(i))
+                {
+                    return Eval::Error(error_info(message));
+                }
+            } else if let Some(frame) = stack.top_mut() {
+                frame.bind(&var_name, make_counter(i));
+            }
+        }
         if !in_range {
             break;
-        }
-
-        if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
-            if let Err(message) =
-                slot.store(&format!("The for variable '{var_name}'"), make_counter(i))
-            {
-                return Eval::Error(error_info(message));
-            }
-        } else if let Some(frame) = stack.top_mut() {
-            frame.bind(&var_name, make_counter(i));
         }
 
         if let Some(body) = body_node {
@@ -2062,12 +2065,12 @@ mod tests {
 
     #[test]
     fn for_empty_range_does_not_run_body() {
-        let (eval, stack) = run_stmt("for x := 5 to 1 do begin end;");
+        let (eval, stack) = run_stmt("for x := 5 to 1 do Error('unexpected iteration');");
         assert!(matches!(eval, Eval::Normal(_)));
         assert_eq!(
             stack.lookup("x"),
-            Some(&Value::Integer(0)),
-            "empty upward range must not bind the loop variable"
+            Some(&Value::Integer(5)),
+            "empty upward range binds its start value"
         );
     }
 

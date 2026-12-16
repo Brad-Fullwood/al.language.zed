@@ -263,7 +263,9 @@ impl JsonArena {
             }
             Node::Scalar(Scalar::Null) => out.push_str("null"),
             Node::Scalar(Scalar::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-            Node::Scalar(Scalar::Number(n)) => out.push_str(&n.normalize().to_string()),
+            // Server row json.decimal.writeto: a Decimal keeps its scale
+            // (`1.50`, `1000000.0`).
+            Node::Scalar(Scalar::Number(n)) => out.push_str(&n.to_string()),
             Node::Scalar(Scalar::Text(t)) => write_string(t, out),
         }
         Ok(())
@@ -1020,13 +1022,17 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
                 })?,
                 other => number(other)?,
             };
+            // Server row json.asinteger.big: a value past the Integer range
+            // gives the conversion error.
             let whole = n
                 .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven)
-                .to_i64()
+                .to_i32()
                 .ok_or_else(|| {
-                    JsonError::Invalid(format!("the JSON value {n} is not an Integer"))
+                    JsonError::Invalid(
+                        "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32.".to_string(),
+                    )
                 })?;
-            Value::Integer(whole)
+            Value::Integer(i64::from(whole))
         }
         "biginteger" => {
             let n = number(scalar)?;
@@ -1330,12 +1336,16 @@ fn run(
         }
         (JsonKind::Array, "indexof", Node::Array(items)) => {
             let wanted = match args.first() {
+                // Server rows json.array.indexof and json.array.indexof.token:
+                // a JSON argument is found when it is the element itself, and a
+                // JsonValue with an equal value is not.
                 Some(Value::Json(JsonRef {
                     handle: Some(handle),
                     kind,
                 })) => {
-                    let node = arena.target(*handle, *kind);
-                    arena.text_of(node)?
+                    let target = arena.target(*handle, *kind);
+                    let at = items.iter().position(|item| *item == target);
+                    return Ok(Value::Integer(at.map_or(-1, |at| at as i64)));
                 }
                 Some(other) => {
                     let probe = arena.child_for(node, other)?;

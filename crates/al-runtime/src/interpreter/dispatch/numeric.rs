@@ -106,7 +106,7 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
 
 /// `Power(base, exponent)` — returns `Decimal`, like BC's `Power`.
 pub(super) fn builtin_power(args: &[Value]) -> Eval {
-    use rust_decimal::MathematicalOps;
+    use rust_decimal::prelude::ToPrimitive;
     let (base, exponent) = match args {
         [a, b] => match (arg_decimal(a), arg_decimal(b)) {
             (Some(base), Some(exponent)) => (base, exponent),
@@ -120,7 +120,18 @@ pub(super) fn builtin_power(args: &[Value]) -> Eval {
         },
         _ => return eval_error("Power expects exactly 2 arguments"),
     };
-    match base.checked_powd(exponent) {
+    // Server rows power.*: the server raises in double precision and keeps
+    // 15 significant digits of the result, as a .NET conversion of a double
+    // to a Decimal does (Power(2, 0.5) is 1.4142135623731).
+    let result = match (base.to_f64(), exponent.to_f64()) {
+        (Some(base), Some(exponent)) => base.powf(exponent),
+        _ => f64::NAN,
+    };
+    let decimal = result
+        .is_finite()
+        .then(|| format!("{result:.14e}"))
+        .and_then(|text| rust_decimal::Decimal::from_scientific(&text).ok());
+    match decimal {
         Some(result) => Eval::Normal(Value::Decimal(result.normalize())),
         None => eval_error("Power: arithmetic overflow or undefined result"),
     }
