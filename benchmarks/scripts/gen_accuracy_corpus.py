@@ -7,9 +7,13 @@ ran, so alc scored 3/13 and looked far weaker than it is. A compiler that stops
 at parse errors is behaving correctly; the benchmark was wrong. Each case now
 gets its own project so every defect is reached.
 
-Each case records the line its defect sits on, so scoring can require the
-diagnostic to actually land on the defect rather than merely appear somewhere
-in the file.
+Each case names the diagnostics that report its defect: the accepted codes of
+each engine with the exact file and line. Any other diagnostic earns nothing,
+however close to the defect it is.
+
+Every case holds its own copy of the symbol packages. The native tools do not
+read packages through a link that leaves an untrusted project, so a shared
+folder behind a link would hide the symbols from them and not from alc.
 
 Cases must contain EXACTLY the planted defect and nothing else. An earlier
 revision named every codeunit method `Run`, which collides with the built-in
@@ -24,12 +28,46 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from package_staging import PACKAGE_NAMES
+from package_staging import stage_package_set
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
 SRC_PKGS = os.environ.get("AL_BENCH_PACKAGES", "")
 
+ENGINES = ("alc", "al_lsp", "native_build", "native_check")
+
+
+def at(code, line, file="Case.al"):
+    """One diagnostic that reports the planted defect: its code, file and line."""
+    return {"code": code, "line": line, "file": file}
+
+
+def both(code, line):
+    """A duplicate involves two declarations, and either one is the right place."""
+    return [at(code, line, "Second.al"), at(code, line, "First.al")]
+
+
+def sites(**by_engine):
+    """The accepted diagnostics per engine. An engine left out has no check."""
+    unknown = sorted(set(by_engine) - set(ENGINES))
+    if unknown:
+        raise ValueError(f"unknown engines: {unknown}")
+    return {engine: by_engine.get(engine, []) for engine in ENGINES}
+
+
+# How the accepted diagnostics in `expected` were established:
+#   alc           compiling each case with alc 17.0.34, 18.0.43 and 18.1.43.
+#                 All three give the same codes and lines.
+#   native_build  `al-explorer pack-native --json` at commit 35681a91.
+#   native_check  `al-explorer native-check --json` at commit 35681a91. Its
+#                 findings name an object and a file and have no line, so the
+#                 line is None.
+#   al_lsp        the native diagnostics al-lsp publishes at commit 35681a91,
+#                 and Microsoft's own diagnostics, which the semantic pass
+#                 passes on with the code and line alc gives them.
+# A parser reports a missing token where it expected it or at the next token,
+# so the engines differ on the line of the first two syntax cases. Each engine
+# is held to the exact line it uses.
 CASES = [
     # ---- syntactic: any parser should catch these ----
     dict(id="syn_missing_semicolon", cls="syntax", detects="missing ';'",
@@ -43,7 +81,10 @@ CASES = [
         X := 2;
     end;
 }
-'''}, defect_line=7),
+'''}, defect_line=7,
+         expected=sites(alc=[at("AL0111", 8)],
+                       al_lsp=[at("syntax", 7), at("AL0111", 8)],
+                       native_build=[at("ALN0001", 7)])),
 
     dict(id="syn_unclosed_brace", cls="syntax", detects="unbalanced braces / unexpected EOF",
          files={"Case.al": '''codeunit 50101 "Syn Unclosed"
@@ -52,7 +93,10 @@ CASES = [
     begin
         Message('hi');
     end;
-'''}, defect_line=6),
+'''}, defect_line=6,
+         expected=sites(alc=[at("AL0104", 7)],
+                       al_lsp=[at("syntax", 6), at("AL0104", 7)],
+                       native_build=[at("ALN0001", 6)])),
 
     dict(id="syn_bad_property", cls="syntax", detects="invalid property name",
          files={"Case.al": '''table 50102 "Syn Bad Property"
@@ -65,7 +109,10 @@ CASES = [
         }
     }
 }
-'''}, defect_line=7),
+'''}, defect_line=7,
+         expected=sites(alc=[at("AL0124", 7)],
+                       al_lsp=[at("AL0124", 7)],
+                       native_build=[at("ALN2405", 7)])),
 
     # ---- name resolution: needs a symbol table ----
     dict(id="sem_undeclared_var", cls="binding", detects="undeclared identifier",
@@ -79,7 +126,10 @@ CASES = [
         Unknown := Known + 1;
     end;
 }
-'''}, defect_line=8),
+'''}, defect_line=8,
+         expected=sites(alc=[at("AL0118", 8)],
+                       al_lsp=[at("AL0118", 8)],
+                       native_build=[at("AL0118", 8)])),
 
     dict(id="sem_unknown_object", cls="binding", detects="unknown object reference",
          files={"Case.al": '''codeunit 50111 "Sem Unknown Object"
@@ -91,7 +141,10 @@ CASES = [
         Rec.Init();
     end;
 }
-'''}, defect_line=5),
+'''}, defect_line=5,
+         expected=sites(alc=[at("AL0185", 5)],
+                       al_lsp=[at("AL0185", 5)],
+                       native_build=[at("AL0185", 5)])),
 
     dict(id="sem_unknown_field", cls="binding", detects="unknown field on a known record",
          files={"Case.al": '''codeunit 50112 "Sem Unknown Field"
@@ -104,7 +157,10 @@ CASES = [
         Cust."Totally Bogus Field" := 1;
     end;
 }
-'''}, defect_line=8),
+'''}, defect_line=8,
+         expected=sites(alc=[at("AL0132", 8)],
+                       al_lsp=[at("AL0132", 8)],
+                       native_build=[at("AL0132", 8)])),
 
     dict(id="sem_unknown_method", cls="binding", detects="unknown method on a known record",
          files={"Case.al": '''codeunit 50113 "Sem Unknown Method"
@@ -116,7 +172,10 @@ CASES = [
         Cust.NoSuchMethodHere();
     end;
 }
-'''}, defect_line=7),
+'''}, defect_line=7,
+         expected=sites(alc=[at("AL0132", 7)],
+                       al_lsp=[at("AL0132", 7)],
+                       native_build=[at("AL0132", 7)])),
 
     dict(id="sem_unknown_procedure", cls="binding", detects="call to undefined procedure",
          files={"Case.al": '''codeunit 50114 "Sem Unknown Procedure"
@@ -126,7 +185,10 @@ CASES = [
         ThisProcedureWasNeverDefined(42);
     end;
 }
-'''}, defect_line=5),
+'''}, defect_line=5,
+         expected=sites(alc=[at("AL0118", 5)],
+                       al_lsp=[at("AL0118", 5)],
+                       native_build=[at("AL0118", 5)])),
 
     # ---- type checking: needs expression types ----
     dict(id="typ_assign_mismatch", cls="typecheck", detects="type mismatch in assignment",
@@ -140,7 +202,10 @@ CASES = [
         N := R;
     end;
 }
-'''}, defect_line=8),
+'''}, defect_line=8,
+         expected=sites(alc=[at("AL0122", 8)],
+                       al_lsp=[at("AL0122", 8)],
+                       native_build=[at("AL0122", 8)])),
 
     dict(id="typ_arg_count", cls="typecheck", detects="wrong argument count",
          files={"Case.al": '''codeunit 50121 "Typ Arg Count"
@@ -155,7 +220,10 @@ CASES = [
         Message(Format(A));
     end;
 }
-'''}, defect_line=5),
+'''}, defect_line=5,
+         expected=sites(alc=[at("AL0126", 5)],
+                       al_lsp=[at("AL0126", 5)],
+                       native_build=[at("AL0126", 5)])),
 
     dict(id="typ_arg_type", cls="typecheck", detects="wrong argument type",
          files={"Case.al": '''codeunit 50122 "Typ Arg Type"
@@ -172,8 +240,14 @@ CASES = [
         Message(Format(A));
     end;
 }
-'''}, defect_line=7),
+'''}, defect_line=7,
+         expected=sites(alc=[at("AL0133", 7)],
+                       al_lsp=[at("AL0133", 7)],
+                       native_build=[at("AL0133", 7)])),
 
+    # Microsoft accepts this program: AL returns the default value on the path
+    # without `exit`. It is no fault that alc misses, and alc is not scored on
+    # it. The native build warns at the conditional `exit`.
     dict(id="typ_missing_return", cls="typecheck", detects="not all code paths return a value",
          files={"Case.al": '''codeunit 50123 "Typ Missing Return"
 {
@@ -183,7 +257,10 @@ CASES = [
             exit(X);
     end;
 }
-'''}, defect_line=3),
+'''}, defect_line=3,
+         expected=sites(alc=[], al_lsp=[],
+                       native_build=[at("ALN2210", 5)]),
+         microsoft_accepts=True),
 
     # ---- project rules: need whole-workspace knowledge ----
     dict(id="prj_id_out_of_range", cls="project", detects="object ID outside app.json idRanges",
@@ -194,7 +271,11 @@ CASES = [
         Message('id 90000 is outside the declared 50000-69999 range');
     end;
 }
-'''}, defect_line=1),
+'''}, defect_line=1,
+         expected=sites(alc=[at("AL0297", 1)],
+                       al_lsp=[at("AL0297", 1)],
+                       native_build=[at("ALN1003", 1)],
+                       native_check=[at("AL-NC002", None)])),
 
     dict(id="prj_duplicate_id", cls="project", detects="duplicate object ID across files",
          files={
@@ -214,7 +295,11 @@ CASES = [
     end;
 }
 ''',
-         }, defect_line=1, defect_file="Second.al"),
+         }, defect_line=1, defect_file="Second.al",
+         expected=sites(alc=both("AL0264", 1),
+                       al_lsp=both("AL-NC001", 1) + both("AL0264", 1),
+                       native_build=both("ALN1001", 1),
+                       native_check=both("AL-NC001", None))),
 
     # ---- control: reporting anything here is a false positive ----
     dict(id="ok_clean", cls="control", detects="NOTHING — must report zero errors",
@@ -233,7 +318,7 @@ CASES = [
         Message(Format(Total));
     end;
 }
-'''}, defect_line=None),
+'''}, defect_line=None, expected=sites()),
 ]
 
 
@@ -256,24 +341,14 @@ def main():
     if root.parent != projects_root or root == Path(root.anchor) or root == Path.home().resolve():
         raise RuntimeError(f"refusing unsafe accuracy corpus path: {root}")
 
-    package_root = Path(SRC_PKGS).expanduser()
-    missing = [name for name in PACKAGE_NAMES if not (package_root / name).is_file()]
-    if missing:
-        formatted = "\n  ".join(missing)
+    package_source = Path(SRC_PKGS).expanduser().resolve() if SRC_PKGS else None
+    if package_source is not None and package_source.is_relative_to(root):
         raise RuntimeError(
-            "AL_BENCH_PACKAGES must contain every required compiler package; missing:\n"
-            f"  {formatted}"
+            f"AL_BENCH_PACKAGES is inside {root}, which this script replaces"
         )
 
     projects_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".accuracy-stage-", dir=projects_root))
-
-    # One shared symbol set: 60 MB copied once, referenced by every case via
-    # /packagecachepath rather than duplicated 15 times.
-    shared = staging / "_packages"
-    shared.mkdir()
-    for n in PACKAGE_NAMES:
-        shutil.copy2(package_root / n, shared / n)
 
     manifest = []
     for i, c in enumerate(CASES):
@@ -284,8 +359,7 @@ def main():
         src.mkdir(parents=True)
         with open(proj / "app.json", "w") as fh:
             json.dump(app_json(i, c["id"]), fh, indent=2)
-        # Each case points at the shared package set.
-        os.symlink(root / "_packages", proj / ".alpackages")
+        stage_package_set(proj, package_source)
         for fn, body in c["files"].items():
             with open(src / fn, "w") as fh:
                 fh.write(body)
@@ -295,6 +369,8 @@ def main():
             "files": sorted(c["files"]),
             "defect_file": c.get("defect_file", sorted(c["files"])[0]),
             "defect_line": c["defect_line"],
+            "expected": c["expected"],
+            "microsoft_accepts": c.get("microsoft_accepts", False),
         })
 
     with open(staging / "manifest.json", "w") as fh:
