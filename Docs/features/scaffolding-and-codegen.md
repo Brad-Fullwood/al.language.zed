@@ -121,7 +121,7 @@ al-explorer new <dir> --name <Name> --publisher <Pub> --runtime <major.minor> \
     --template default|pte|appsource|library|test|copilot|agent|api
 al-explorer permissions --format al|xml --name <Name> --id <N> [--role-id <Id>]
 al-explorer generate <kind> [--id <N>] --name <Name> [--table <T>] [--page-type <T>] [--subject <S>]
-al-explorer sort-members [file] [--all] [--dry-run]
+al-explorer sort-members <file> | --all [--dry-run]
 al-explorer organize-files [--dry-run]
 ```
 

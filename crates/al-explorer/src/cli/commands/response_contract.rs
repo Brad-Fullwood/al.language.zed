@@ -1168,11 +1168,11 @@ fn validate_source(params: Option<&Value>, result: &Value) -> Result<(), String>
 }
 
 fn validate_lint(params: Option<&Value>, result: &Value) -> Result<(), String> {
-    let all = params
-        .and_then(|value| value.get("all"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if all {
+    let per_file = params.is_some_and(|params| {
+        params.get("all").and_then(Value::as_bool) == Some(true)
+            || params.get("directory").is_some()
+    });
+    if per_file {
         array_objects(
             result,
             "lint --all",

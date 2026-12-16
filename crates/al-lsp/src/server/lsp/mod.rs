@@ -80,6 +80,7 @@ pub(crate) const SUPPORTED_COMMANDS: &[&str] = &[
     "al.formatFile",
     "al.lintFile",
     "al.getStatus",
+    "al.doctor",
     "al.reindex",
     "al.compile",
     "al.applyRecommendedSettings",
@@ -2878,6 +2879,11 @@ impl LanguageServer for AlLsp {
             )),
             "al.showEventSource" => Ok(Some(
                 commands::show_event_source(self, &params.arguments)
+                    .await
+                    .map_err(internal_error)?,
+            )),
+            "al.doctor" => Ok(Some(
+                commands::doctor(self.workspace.clone(), &self.client)
                     .await
                     .map_err(internal_error)?,
             )),

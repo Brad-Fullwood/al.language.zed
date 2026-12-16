@@ -393,7 +393,7 @@ and the MCP server already find them in `$CLAUDE_PLUGIN_DATA/bin` through
 Not tested: a real download succeeding against this repository's own release
 process end to end. `v0.4.0` already publishes `binary-checksums.txt` with
 bridge entries, but the pin stays `unset` by choice until a commit after the
-v0.5.0 tag. When that commit fills `AL_PIN_CHECKSUMS_SHA256` from the release
+v0.5.1 tag. When that commit fills `AL_PIN_CHECKSUMS_SHA256` from the release
 named in `AL_PIN_RELEASE_TAG`, repeat the "forced download path" run above
 against it without `AL_RELEASE_BASE_URL` or `AL_ALLOW_INSECURE_RELEASE_URL` set.
 

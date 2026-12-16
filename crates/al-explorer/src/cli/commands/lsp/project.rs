@@ -313,7 +313,12 @@ fn inlay_hints_text(hints: &[serde_json::Value]) -> String {
     out
 }
 
+/// Without `file` the fix covers the project. The argument parser asks for
+/// `--all` or `--dry-run` there.
 pub fn cmd_fix(file: Option<&str>, dry_run: bool, rule: Option<&str>, json: bool) -> ExitCode {
+    if let Some(Err(error)) = file.map(|file| super::language::refuse_directory("fix", file)) {
+        return report_error(&error, json);
+    }
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
@@ -485,20 +490,21 @@ fn login_in_process(tenant: Option<&str>, json: bool, device_code: bool) -> Exit
 }
 
 /// The tenant `authenticate login` signs in to, checked by the tenant guard
-/// against the launch configuration. Refuses a missing tenant too.
+/// against the launch configuration. Refuses a project without one too.
 fn login_tenant(
     tenant: Option<&str>,
     purpose: Option<&str>,
     configs: &[al_bc::launch::BcServerConfig],
     registry: &al_bc::tenant_guard::Registry,
 ) -> Result<String, al_bc::tenant_guard::TenantRefused> {
-    let Some(typed) = tenant.map(str::trim).filter(|t| !t.is_empty()) else {
+    if configs.is_empty() {
         return Err(al_bc::tenant_guard::TenantRefused(format!(
             "{} {}",
             al_bc::tenant_guard::REFUSAL_PREFIX,
-            al_bc::tenant_guard::missing_tenant_message("authenticate login")
+            al_bc::launch::NO_LAUNCH_CONFIGURATION
         )));
-    };
+    }
+    let typed = tenant.map(str::trim).unwrap_or_default();
     // With no matching configuration, the first one's tenant is passed on so
     // the guard reports the mismatch.
     let config_tenant = configs

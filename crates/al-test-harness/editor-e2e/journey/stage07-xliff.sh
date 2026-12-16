@@ -34,10 +34,10 @@ stage_07() {
   rm -rf "$PROJ/Translations"
 
   # alc writes Translations/<Name>.g.xlf when TranslationFile is on.
-  local arc=0
-  journey_alc_build "$OUT/$s/alc.app" alc 07 || arc=$?
+  local arc=0 why=""
+  why=$(journey_no_alc) || journey_alc_build "$OUT/$s/alc.app" alc 07 || arc=$?
   local af; af=$(find "$PROJ/Translations" -name '*.g.xlf' 2>/dev/null | head -n 1)
-  if [[ "$arc" == 0 && -s "$af" ]]; then cp "$af" "$alc_x"; record "$s" alc-xlf PASS "alc wrote $(basename "$af")"; else record "$s" alc-xlf FAIL "alc exit $arc, g.xlf present: $([[ -s $af ]] && echo yes || echo no)"; fi
+  if [[ -n "$why" ]]; then record "$s" alc-xlf ABSENT "$why"; elif [[ "$arc" == 0 && -s "$af" ]]; then cp "$af" "$alc_x"; record "$s" alc-xlf PASS "alc wrote $(basename "$af")"; else record "$s" alc-xlf FAIL "alc exit $arc, g.xlf present: $([[ -s $af ]] && echo yes || echo no)"; fi
 
   if [[ -s "$nat_x" && -s "$alc_x" ]]; then
     if ! xmllint --noout "$nat_x" 2> /dev/null; then record "$s" native-xlf-wellformed FAIL "native g.xlf is not well formed"; fi
@@ -75,14 +75,14 @@ PY
     if grep -q '^permissionset 50145' "$PROJ/src/JourneyPermissions.PermissionSet.al"; then
       record "$s" permissions PASS "$(journey_body "$s" permissions | jq -r .objectCount) objects"
     else record "$s" permissions FAIL "no permissionset 50145 in output"; fi
-    local prc=0; journey_alc_build "$OUT/$s/alc-perm.app" alc-perm 07 || prc=$?
-    if [[ "$prc" == 0 ]]; then record "$s" permissions-compile PASS "alc builds the generated permission set"; else record "$s" permissions-compile FAIL "alc exit $prc: $(grep -m1 -E 'error' "$(step_log $s alc-perm)" | cut -c1-200)"; fi
+    local prc=0; [[ -n "$why" ]] || journey_alc_build "$OUT/$s/alc-perm.app" alc-perm 07 || prc=$?
+    if [[ -n "$why" ]]; then record "$s" permissions-compile ABSENT "$why"; elif [[ "$prc" == 0 ]]; then record "$s" permissions-compile PASS "alc builds the generated permission set"; else record "$s" permissions-compile FAIL "alc exit $prc: $(grep -m1 -E 'error' "$(step_log $s alc-perm)" | cut -c1-200)"; fi
   else record "$s" permissions FAIL "permissions exit $(cat "$OUT/$s/permissions.rc")"; fi
   # stdout alone must be the XML document, so stderr goes to its own file.
   if env -C "$PROJ" "$ALX" permissions --format xml --name AZJ > "$OUT/$s/permissions.xml" 2> "$OUT/$s/permissions-xml.stderr"; then
     if xmllint --noout "$OUT/$s/permissions.xml" 2> /dev/null; then record "$s" permissions-xml PASS "stdout is well formed XML"; else record "$s" permissions-xml FAIL "stdout is not well formed XML: $(xmllint --noout "$OUT/$s/permissions.xml" 2>&1 | head -n 1)"; fi
   else record "$s" permissions-xml FAIL "permissions --format xml exit $?"; fi
-  if [[ -n "$gfile" ]]; then
+  if [[ -n "$gfile" && -z "$why" ]]; then
     [[ "$(basename "$gfile")" == "$(basename "${af:-none}")" ]] || record "$s" xlf-filename NIGGLE "native writes $(basename "$gfile"), alc writes '$(basename "${af:-none}")'"
   fi
   sync

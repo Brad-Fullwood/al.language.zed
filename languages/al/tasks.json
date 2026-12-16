@@ -14,7 +14,7 @@
   {
     "label": "AL: Debug Start",
     "command": "al-explorer",
-    "args": ["debug", "start"],
+    "args": ["debug", "start", "--ask-tenant"],
     "tags": ["al-debug-start"]
   },
   {
@@ -26,7 +26,7 @@
   {
     "label": "AL: Download Symbols (Server)",
     "command": "al-explorer",
-    "args": ["download-symbols", "--source", "server"],
+    "args": ["download-symbols", "--source", "server", "--ask-tenant"],
     "tags": ["al-download-symbols-server"]
   },
   {
@@ -38,7 +38,7 @@
   {
     "label": "AL: Authenticate to Business Central",
     "command": "al-explorer",
-    "args": ["authenticate"],
+    "args": ["authenticate", "--ask-tenant"],
     "tags": ["al-authenticate"]
   },
   {
@@ -211,12 +211,6 @@
     "command": "al-explorer",
     "args": ["add-application-area"],
     "tags": ["al-add-application-area"]
-  },
-  {
-    "label": "AL: Add ToolTips (workspace fixup)",
-    "command": "al-explorer",
-    "args": ["add-tooltips"],
-    "tags": ["al-add-tooltips"]
   },
   {
     "label": "AL: Add DataClassification (workspace fixup)",

@@ -89,6 +89,12 @@ pub struct Cli {
     /// registry is refused without it. A demo tenant needs none.
     #[arg(long, global = true, value_name = "TEXT")]
     pub purpose: Option<String>,
+
+    /// Ask on the terminal for the tenant GUID, and for a customer tenant the
+    /// purpose, when they are not on the command line. The editor tasks use it.
+    /// Without a terminal the command refuses as it does without this flag.
+    #[arg(long, global = true)]
+    pub ask_tenant: bool,
 }
 
 #[derive(Subcommand)]
@@ -243,15 +249,20 @@ Examples:
     #[command(after_help = "\
 Examples:
   al-explorer lint src/Customer.al
+  al-explorer lint src
   al-explorer lint --all
   al-explorer lint src/Sales.al --json")]
     Lint {
-        /// File or directory to lint (default: current dir with --all).
+        /// File or directory to lint. A directory covers the .al files below it.
         /// Accepts multiple path parts joined with spaces (handles $ZED_FILE expansion
         /// in Zed tasks where paths with spaces get split across multiple arguments).
-        #[arg(num_args = 0..)]
+        #[arg(
+            num_args = 0..,
+            conflicts_with = "all",
+            required_unless_present_any = ["all", "analyzers"],
+        )]
         file: Vec<String>,
-        /// Lint all .al files in the project directory
+        /// Lint all .al files in the project
         #[arg(long)]
         all: bool,
         /// Refused: lint never ran Microsoft's analyzers. Kept so old scripts
@@ -259,10 +270,18 @@ Examples:
         #[arg(long, hide = true)]
         analyzers: Option<String>,
     },
-    /// Format AL code
+    /// Format one AL file, stdin or the whole project
+    #[command(after_help = "\
+Examples:
+  al-explorer format src/Customer.al
+  al-explorer format src/Customer.al --check
+  al-explorer format --all --check")]
     Format {
-        /// File to format (use --stdin to read from stdin instead)
-        #[arg(conflicts_with_all = ["stdin", "all"])]
+        /// File to format. Use --all for the project or --stdin for piped text
+        #[arg(
+            conflicts_with_all = ["stdin", "all"],
+            required_unless_present_any = ["stdin", "all"],
+        )]
         file: Option<String>,
         /// Check formatting without modifying (exit 1 if different)
         #[arg(long)]
@@ -378,8 +397,13 @@ Examples:
     /// Parse an AL file and show parse info
     Parse { file: String },
     /// Compute cyclomatic/cognitive complexity metrics for AL file(s)
+    #[command(after_help = "\
+Examples:
+  al-explorer metrics src/Customer.al
+  al-explorer metrics --all")]
     Metrics {
-        /// File to analyse (omit with --all for workspace-wide)
+        /// File to analyse. Use --all for the project
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
         file: Option<String>,
         /// Analyse all .al files in the project directory
         #[arg(long)]
@@ -408,9 +432,21 @@ Examples:
     /// common annotations are applied by the dedicated `add-application-area`,
     /// `add-tooltips` and `add-data-classification` commands; this command lists
     /// diagnostics and applies any fixes the native analyzers register.
+    #[command(after_help = "\
+Examples:
+  al-explorer fix src/Customer.al
+  al-explorer fix --dry-run
+  al-explorer fix --all")]
     Fix {
-        /// File to fix
+        /// File to fix. With --dry-run and no file, the whole project is previewed
+        #[arg(
+            conflicts_with = "all",
+            required_unless_present_any = ["all", "dry_run"],
+        )]
         file: Option<String>,
+        /// Fix every .al file in the project
+        #[arg(long)]
+        all: bool,
         /// Preview changes without applying
         #[arg(long)]
         dry_run: bool,
@@ -831,9 +867,17 @@ Examples:
         hotspots: Vec<String>,
     },
     /// Sort AL object members (var, triggers, procedures) in canonical order
-    #[command(name = "sort-members")]
+    #[command(
+        name = "sort-members",
+        after_help = "\
+Examples:
+  al-explorer sort-members src/Customer.al
+  al-explorer sort-members src/Customer.al --dry-run
+  al-explorer sort-members --all --dry-run"
+    )]
     SortMembers {
-        /// File to sort (omit to sort all .al files)
+        /// File to sort. Use --all for the project
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
         file: Option<String>,
         /// Sort all .al files in the workspace
         #[arg(long)]
@@ -842,7 +886,7 @@ Examples:
         #[arg(long)]
         dry_run: bool,
     },
-    /// Rename .al files to the TypeId.Name.al convention (Codeunit50100.MyCodeunit.al)
+    /// Rename every .al file of the project to the TypeId.Name.al convention (Codeunit50100.MyCodeunit.al)
     #[command(name = "organize-files")]
     OrganizeFiles {
         /// Preview renames without applying

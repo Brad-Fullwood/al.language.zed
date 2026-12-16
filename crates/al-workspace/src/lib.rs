@@ -2128,7 +2128,7 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     );
 }
 
-/// What [`FileIndex::read_source`] answered for one file.
+/// What [`al_source::file_index::read_source`] answered for one file.
 pub type DiskRead =
     Result<Option<al_source::file_index::SourceText>, al_source::file_index::ScanError>;
 

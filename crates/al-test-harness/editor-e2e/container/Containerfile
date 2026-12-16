@@ -46,10 +46,11 @@ RUN ( /opt/vscode/bin/code --no-sandbox --user-data-dir=/opt/vsdata-build \
       && rm -rf /opt/vsdata-build ) \
     || echo "WARN: AL extension install failed at build time; VS Code will still render (plain text)."
 
-# Bake the in-container driver scripts (no Python — index.json is generated on
-# the host by the gen-zed-index Rust bin and mounted in).
-COPY run-zed.sh run-vscode.sh compare.sh /opt/al/
-RUN chmod +x /opt/al/run-zed.sh /opt/al/run-vscode.sh /opt/al/compare.sh
+# Reads the text of a frame. A layer of its own keeps the editor downloads above cached.
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr \
+    && rm -rf /var/lib/apt/lists/*
+
+# The driver scripts are not in the image: drive.sh mounts this folder at /opt/al.
 
 # Run as the pre-existing uid-1000 `ubuntu` user (writable HOME). Zed, VS Code
 # and wlroots all dislike running as root. Rootless podman maps uid 1000 to the

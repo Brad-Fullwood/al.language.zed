@@ -113,11 +113,11 @@ impl SourceText {
                 });
             }
         };
-        let pairs = bytes[2..].chunks_exact(2);
-        if !pairs.remainder().is_empty() {
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        if !rest.is_empty() {
             return None;
         }
-        let units: Vec<u16> = pairs.map(|pair| unit([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
         // The UTF-32 byte order mark starts with the UTF-16 one.
         if units.first() == Some(&0) {
             return None;

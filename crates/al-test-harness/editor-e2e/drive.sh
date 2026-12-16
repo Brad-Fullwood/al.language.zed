@@ -20,6 +20,14 @@
 #   drive.sh --mount HOST:CONT            # extra read-only mount (e.g. a dotnet runtime), repeatable
 #   drive.sh --source-index DIR           # a prebuilt al-lsp source-index store (host dir) linked as the container's <data dir>/al-lsp/source-index
 #   drive.sh --no-settings-prompt         # pre-create al-lsp's .settings-prompt-shown file in the container
+#   drive.sh --symbols DIR                # symbol packages for a project that has none in .alpackages
+#   drive.sh --line TEXT                  # text that must be readable in the frame (default: one of the
+#                                         #   longest lines at the top of the file)
+#
+# Two verdicts are printed. PICTURE: the container succeeded and made the frame
+# in this run. BEHAVIOUR: the frame shows the file, and the servers and symbols
+# are right. Both must pass for exit code 0. A failed run leaves no picture at
+# --out, its frames and log are kept as NAME.failed.png and NAME.failed.log.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -35,6 +43,8 @@ KEYS_FILE=""     # script mounted at /out/keys.sh and run after trust
 PROJ_MODE="ro"   # --proj-rw sets rw
 EXTRA_ENV_FLAGS=() # extra podman -e arguments
 MOUNTS=()        # extra podman -v arguments
+SYMBOLS=""       # folder of .app packages for both editors
+LINE=""          # text the frame must show
 ZED_SETTINGS=""  # a settings.json for the Zed under test (theme, LSP settings)
 
 while [[ $# -gt 0 ]]; do
@@ -51,6 +61,8 @@ while [[ $# -gt 0 ]]; do
     --proj-rw)     PROJ_MODE="rw"; shift ;;
     --mount)       MOUNTS+=(-v "$2:ro"); shift 2 ;;
     --zed-settings) ZED_SETTINGS="$2"; shift 2 ;;
+    --symbols)     SYMBOLS="$(cd "$2" && pwd)" || exit 2; shift 2 ;;
+    --line)        LINE="$2"; shift 2 ;;
     --source-index) MOUNTS+=(-v "$2:/srcindex:ro"); EXTRA_ENV_FLAGS+=(-e AL_SOURCE_INDEX=/srcindex); shift 2 ;;
     --no-settings-prompt) EXTRA_ENV_FLAGS+=(-e AL_SETTINGS_SENTINEL=1); shift ;;
     *) echo "unknown arg: $1"; exit 2 ;;
@@ -61,6 +73,19 @@ case "$MODE" in
   vscode)  SCRIPT=/opt/al/run-vscode.sh;  RESULT=vscode.png;  : "${OUT:=$ROOT/target/vscode-screenshot.png}" ;;
   compare) SCRIPT=/opt/al/compare.sh;     RESULT=compare.png; : "${OUT:=$ROOT/target/al-editor-compare.png}" ;;
 esac
+if [[ -n "$SYMBOLS" ]]; then
+  compgen -G "$SYMBOLS/*.app" > /dev/null || { echo "no .app packages in $SYMBOLS"; exit 2; }
+  MOUNTS+=(-v "$SYMBOLS:/symbols:ro")
+fi
+
+# A picture of an earlier run must not pass for this one.
+OUT_DIR="$(dirname "$OUT")"
+case "$MODE" in
+  compare) FRAMES=(zed vscode); PICTURES=("$OUT" "$OUT_DIR/zed.png" "$OUT_DIR/vscode.png") ;;
+  *)       FRAMES=("$MODE");    PICTURES=("$OUT") ;;
+esac
+for f in "${PICTURES[@]}"; do rm -f "$f" "${f%.png}.failed.png"; done
+rm -f "${OUT%.png}.failed.log"
 
 # 0. Build fresh gitignored extension artifacts from the current source. Zed
 #    compiles Rust extensions for wasm32-wasip2; using a stale artifact (or a
@@ -117,8 +142,8 @@ if [[ "$MODE" != "vscode" ]]; then
 fi
 
 EXTRA_ENV=()
-# The image bakes run-zed.sh in at build time and the tag is shared, so mount the checked out copy over it.
-MOUNTS+=(-v "$HERE/container/run-zed.sh:/opt/al/run-zed.sh:ro")
+# The image tag is shared between checkouts, so the scripts come from this one.
+MOUNTS+=(-v "$HERE/container:/opt/al:ro")
 # `target` is often a symlink to a build cache outside the repo. Inside the
 # container that link dangles, so run-zed.sh could not copy target/debug/al-lsp
 # into the extension work dir. Mount the real
@@ -141,33 +166,88 @@ podman run --rm --userns=keep-id \
   -v "$ROOT":/repo:ro -v "$OUTDIR":/out:rw \
   -e OPEN_FILE="$OPEN_FILE" -e OUTD=/out "${INDEX_ENV[@]}" "${EXTRA_ENV[@]}" "${EXTRA_ENV_FLAGS[@]}" "${MOUNTS[@]}" ${KEYS:+-e KEYS="$KEYS"} ${PROJ:+-e PROJ_SUBDIR="$PROJ"} ${ZED_SHELL:+-e ZED_SHELL="$ZED_SHELL"} \
   "$IMG" "$SCRIPT" 2>&1 | tee "$LOG"
+container_rc=${PIPESTATUS[0]}
 
-# 3. Collect screenshot(s).
-mkdir -p "$(dirname "$OUT")"
-[[ -f "$OUTDIR/$RESULT" ]] && cp "$OUTDIR/$RESULT" "$OUT"
-[[ -f "$OUTDIR/zed.log" ]] && cp "$OUTDIR/zed.log" "$(dirname "$OUT")/zed-editor.log"
-[[ -f "$OUTDIR/zed-app.log" ]] && cp "$OUTDIR/zed-app.log" "$(dirname "$OUT")/zed-app.log"
-for f in "$OUTDIR"/shot-*.png "$OUTDIR"/artifact-*; do [[ -f "$f" ]] && cp "$f" "$(dirname "$OUT")/"; done   # artifact-*: files a --keys-file script copies to /out
-[[ -f "$OUTDIR/dap.log" ]] && cp "$OUTDIR/dap.log" "$(dirname "$OUT")/"
-if [[ "$MODE" == "compare" ]]; then
-  [[ -f "$OUTDIR/zed.png" ]]    && cp "$OUTDIR/zed.png"    "$(dirname "$OUT")/zed.png"
-  [[ -f "$OUTDIR/vscode.png" ]] && cp "$OUTDIR/vscode.png" "$(dirname "$OUT")/vscode.png"
+# 4. Judge the run before its files are collected.
+picture=PASS; behaviour=PASS
+bad_picture()   { echo "FAIL: $*"; picture=FAIL; }
+bad_behaviour() { echo "FAIL: $*"; behaviour=FAIL; }
+state() { sed -n "s/^$2=//p" "$OUTDIR/$1.state" 2>/dev/null; }
+count() { sed -n "s/^$1: \([0-9][0-9]*\) .*/\1/p" "$LOG" | tail -1; }
+letters() { tr -cd '[:alnum:]' | tr '[:upper:]' '[:lower:]'; }   # tesseract drops spaces and quotes
+
+# Lines below the object header, longest first. The header is in the breadcrumbs too.
+candidate_lines() {
+  if [[ -n "$LINE" ]]; then echo "$LINE"; return; fi
+  local project="$ROOT/${PROJ:-crates/al-test-harness/data/test_al_project}"
+  sed -n '2,15p' "${PROJ_DIR:-$project}/$OPEN_FILE" 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//' |
+    awk 'length >= 8 { print length "\t" $0 }' | sort -rn | head -5 | cut -f2- | cut -c1-30
+}
+
+# The first candidate line that every frame shows.
+visible_line() {
+  local line want f shown
+  while IFS= read -r line; do
+    want=$(letters <<< "$line"); [[ ${#want} -ge 6 ]] || continue
+    shown=1
+    for f in "${FRAMES[@]}"; do
+      [[ -f "$OUTDIR/$f.txt" && "$(letters < "$OUTDIR/$f.txt")" == *"$want"* ]] || shown=0
+    done
+    [[ $shown -eq 1 ]] && { echo "$line"; return 0; }
+  done < <(candidate_lines)
+  return 1
+}
+
+[[ $container_rc -eq 0 ]] || bad_picture "the container ended with exit code $container_rc"
+for f in "$RESULT" "${FRAMES[@]/%/.png}"; do
+  [[ -s "$OUTDIR/$f" ]] || bad_picture "no $f from this run"
+done
+
+if [[ "$MODE" != vscode ]]; then
+  procs=$(count AL_LSP_PROCS); dev=$(count AL_LSP_DEV)
+  [[ "$procs" == 1 ]] || bad_behaviour "${procs:-no} al-lsp servers run inside Zed, expected 1"
+  [[ "$dev" == 1 ]]   || bad_behaviour "${dev:-no} al-lsp servers are the managed dev/ copy, expected 1"
 fi
-rm -rf "$OUTDIR"
+# A key script may leave another file or a menu on the screen.
+if [[ -z "$KEYS" || "$MODE" == compare ]]; then
+  for f in "${FRAMES[@]}"; do
+    want="$OPEN_FILE"; [[ "$f" == zed ]] && want="$(basename "$OPEN_FILE")"   # Zed's title has the name only
+    active="$(state "$f" active_file)"
+    [[ "$active" == "$want" ]] || bad_behaviour "the active tab in $f is '$active', expected $want"
+    [[ -s "$OUTDIR/$f.txt" ]] ||
+      bad_behaviour "no text was read from the $f frame (an image without tesseract needs --build-image)"
+  done
+  if line=$(visible_line); then echo "VISIBLE_LINE: $line"
+  else bad_behaviour "no known line of $OPEN_FILE is readable in: ${FRAMES[*]} (--line names one)"; fi
+fi
+if [[ "$MODE" == compare ]]; then
+  for f in zed vscode; do
+    symbols="$(state "$f" symbols)"
+    [[ "$symbols" == loaded ]] || bad_behaviour "symbols in $f: ${symbols:-unknown} (--symbols DIR provides packages)"
+  done
+  [[ -n "$(state zed packages)" && "$(state zed packages)" == "$(state vscode packages)" ]] ||
+    bad_behaviour "the editors had different symbol packages: '$(state zed packages)' and '$(state vscode packages)'"
+fi
 
-# 4. Assert + report.
-ok=1
-[[ -f "$OUT" ]] || { echo "FAIL: screenshot not retrieved to $OUT"; ok=0; }
-case "$MODE" in
-  zed)     grep -q "AL_LSP_PROCS: 1" "$LOG" || { echo "FAIL: al-lsp did not start inside Zed"; ok=0; }
-           grep -q "AL_LSP_DEV: 1" "$LOG"   || { echo "FAIL: the running al-lsp is not the managed dev/ copy"; ok=0; } ;;
-  vscode)  grep -q "SHOT:" "$LOG"           || { echo "FAIL: VS Code did not render"; ok=0; } ;;
-  compare) grep -q "COMPARE:" "$LOG"        || { echo "FAIL: comparison image not produced"; ok=0; } ;;
-esac
-rm -f "$LOG"
+# 5. Collect the files. A failed run keeps its frames under another name.
+mkdir -p "$OUT_DIR"
+kept=""; [[ $picture$behaviour == PASSPASS ]] || kept=.failed
+[[ -f "$OUTDIR/$RESULT" ]] && cp "$OUTDIR/$RESULT" "${OUT%.png}$kept.png"
+[[ -n "$kept" ]] && cp "$LOG" "${OUT%.png}$kept.log"
+[[ -f "$OUTDIR/zed.log" ]] && cp "$OUTDIR/zed.log" "$OUT_DIR/zed-editor.log"
+[[ -f "$OUTDIR/zed-app.log" ]] && cp "$OUTDIR/zed-app.log" "$OUT_DIR/zed-app.log"
+for f in "$OUTDIR"/shot-*.png "$OUTDIR"/artifact-*; do [[ -f "$f" ]] && cp "$f" "$OUT_DIR/"; done   # artifact-*: files a --keys-file script copies to /out
+[[ -f "$OUTDIR/dap.log" ]] && cp "$OUTDIR/dap.log" "$OUT_DIR/"
+if [[ "$MODE" == "compare" ]]; then
+  for f in zed vscode; do [[ -f "$OUTDIR/$f.png" ]] && cp "$OUTDIR/$f.png" "$OUT_DIR/$f$kept.png"; done
+fi
+rm -rf "$OUTDIR" "$LOG"
+
 echo
-if [[ $ok -eq 1 ]]; then
-  echo "PASS ($MODE) — screenshot: $OUT"
+echo "PICTURE: $picture"
+echo "BEHAVIOUR: $behaviour"
+if [[ -z "$kept" ]]; then
+  echo "PASS ($MODE), screenshot: $OUT"
 else
-  echo "RESULT: FAIL"; exit 1
+  echo "RESULT: FAIL, kept for diagnosis: ${OUT%.png}.failed.log and the .failed.png frames beside it"; exit 1
 fi

@@ -122,10 +122,12 @@ fn run_app<B: Backend<Error = io::Error>>(
 ) -> io::Result<()> {
     loop {
         app.poll_init();
-        app.test_runner.poll_run();
+        app.poll_lookups();
         terminal.draw(|f| ui(f, &mut app))?;
 
-        if event::poll(std::time::Duration::from_millis(250))? {
+        // An answer does not wake `event::poll`, so wait less while one is due.
+        let tick = if app.lookup_in_flight() { 20 } else { 250 };
+        if event::poll(std::time::Duration::from_millis(tick))? {
             let evt = event::read()?;
             match evt {
                 Event::Key(key) => {
@@ -218,39 +220,59 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 }
 
+/// Alt+1..5 are equivalents for terminals where the host editor (e.g. Zed's
+/// debugger keymap) swallows the function keys, so every width names them.
 fn render_mode_bar(f: &mut Frame, area: Rect, mode: ViewMode) {
-    // Alt+1..5 are equivalents for terminals where the host editor (e.g.
-    // Zed's debugger keymap) swallows the function keys.
-    let tabs = [
-        (" F1|M-1: Objects ", ViewMode::ObjectBrowser),
-        (" F2|M-2: Events ", ViewMode::EventChain),
-        (" F3|M-3: CallGraph ", ViewMode::CallGraph),
-        (" F4|M-4: Profiler ", ViewMode::Profiler),
-        (" F5|M-5: Tests ", ViewMode::TestRunner),
+    const TABS: [(&str, ViewMode); 5] = [
+        ("Objects", ViewMode::ObjectBrowser),
+        ("Events", ViewMode::EventChain),
+        ("CallGraph", ViewMode::CallGraph),
+        ("Profiler", ViewMode::Profiler),
+        ("Tests", ViewMode::TestRunner),
     ];
-
-    let spans: Vec<Span> = tabs
-        .iter()
-        .map(|(label, tab_mode)| {
-            if *tab_mode == mode {
-                Span::styled(
-                    *label,
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )
+    let bar = |label: fn(usize, &str, bool) -> String, hint: &'static str| {
+        let spans = TABS.iter().enumerate().map(|(i, (name, tab_mode))| {
+            let active = *tab_mode == mode;
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Span::styled(*label, Style::default().fg(Color::DarkGray))
-            }
-        })
-        .collect();
+                Style::default().fg(Color::DarkGray)
+            };
+            Span::styled(label(i + 1, name, active), style)
+        });
+        let hint = Span::styled(hint, Style::default().fg(Color::DarkGray));
+        Line::from(spans.chain([hint]).collect::<Vec<_>>())
+    };
 
-    let quit_hint = Span::styled("  Ctrl+C: Quit", Style::default().fg(Color::DarkGray));
-    let mut all_spans = spans;
-    all_spans.push(quit_hint);
-
-    f.render_widget(Paragraph::new(Line::from(all_spans)), area);
+    let fits = |line: &Line| line.width() <= usize::from(area.width);
+    let full = bar(
+        |n, name, _| format!(" F{n}|M-{n}: {name} "),
+        "  Ctrl+C: Quit",
+    );
+    let short = bar(
+        |n, name, _| format!(" {n} {name} "),
+        " F/Alt+1-5 Ctrl+C: Quit",
+    );
+    let line = if fits(&full) {
+        full
+    } else if fits(&short) {
+        short
+    } else {
+        bar(
+            |n, name, active| {
+                if active {
+                    format!(" {n} {name} ")
+                } else {
+                    format!(" {n} ")
+                }
+            },
+            " Alt+n ^C Quit",
+        )
+    };
+    f.render_widget(Paragraph::new(line), area);
 }
 
 #[cfg(test)]
@@ -270,5 +292,145 @@ mod tests {
         queue_daemon_notice("second");
         assert_eq!(take_daemon_notice().as_deref(), Some("al-lsp: second"));
         assert_eq!(take_daemon_notice(), None);
+    }
+
+    /// The screen of the profiler with `names` loaded, as one string per line.
+    /// The self time of the first name is the highest.
+    fn profiler_with(names: &[&str]) -> App {
+        let nodes: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                serde_json::json!({
+                    "id": i + 1,
+                    "hitCount": (names.len() - i) * 1111,
+                    "callFrame": { "functionName": name, "url": format!("Codeunit {i}") },
+                })
+            })
+            .collect();
+        let file = tempfile::NamedTempFile::new().expect("profile file");
+        std::fs::write(
+            file.path(),
+            serde_json::json!({ "startTime": 0, "endTime": 1000, "nodes": nodes }).to_string(),
+        )
+        .expect("write the profile");
+        let mut app = App::for_test();
+        app.view_mode = ViewMode::Profiler;
+        app.profiler.file_path = file.path().to_string_lossy().into_owned();
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        handle_profiler_key(app, crossterm::event::KeyEvent::from(code));
+    }
+
+    fn screen(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        terminal.draw(|f| ui(f, app)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    const SIZES: [(u16, u16); 3] = [(120, 38), (80, 24), (40, 12)];
+
+    #[test]
+    fn the_profiler_selects_rows_and_not_its_header() {
+        let selected = |app: &mut App, size| -> String {
+            let lines = screen(app, size);
+            let marked: Vec<_> = lines.iter().filter(|line| line.contains(">>")).collect();
+            assert_eq!(
+                marked.len(),
+                1,
+                "one highlighted row at {size:?}: {lines:#?}"
+            );
+            marked[0].clone()
+        };
+        for size in SIZES {
+            let mut app = profiler_with(&["PostBatch", "PostLine", "SQL"]);
+            let header = screen(&mut app, size)
+                .into_iter()
+                .find(|line| line.contains("Procedure"))
+                .expect("a header");
+            assert!(!header.contains(">>"), "{header}");
+            assert!(header.contains("Self(ms)"), "{size:?}: {header}");
+            let first = selected(&mut app, size);
+            assert!(
+                first.contains("PostBatch") && first.contains("3333.0"),
+                "{first}"
+            );
+            press(&mut app, KeyCode::Char('k'));
+            let last = selected(&mut app, size);
+            assert!(last.contains("SQL") && last.contains("1111.0"), "{last}");
+            press(&mut app, KeyCode::Char('j'));
+            assert!(selected(&mut app, size).contains("PostBatch"));
+            press(&mut app, KeyCode::Char('j'));
+            assert!(selected(&mut app, size).contains("PostLine"));
+
+            let mut app = profiler_with(&["OnlyOne"]);
+            for key in [KeyCode::Down, KeyCode::Down, KeyCode::Up] {
+                press(&mut app, key);
+                let row = selected(&mut app, size);
+                assert!(row.contains("OnlyOne") && row.contains("1111.0"), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_profiler_drops_the_least_needed_columns_first() {
+        let long = "PostTheWholeSalesOrderIncludingEveryReservationAndItsTracking";
+        let mut app = profiler_with(&[long]);
+        for (size, shown) in SIZES.into_iter().zip([
+            &["Object", "Self(ms)", "Total(ms)", "Hits"][..],
+            &["Object", "Self(ms)", "Total(ms)", "Hits"],
+            &["Self(ms)"],
+        ]) {
+            let lines = screen(&mut app, size);
+            let header = lines.iter().find(|l| l.contains("Procedure")).unwrap();
+            let row = lines.iter().find(|l| l.contains(">>")).unwrap();
+            for column in ["Object", "Self(ms)", "Total(ms)", "Hits"] {
+                assert_eq!(
+                    header.contains(column),
+                    shown.contains(&column),
+                    "{column} at {size:?}: {header}"
+                );
+            }
+            assert!(row.contains("1111.0"), "{size:?}: {row}");
+            assert!(
+                row.contains(".."),
+                "a cut name is marked at {size:?}: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mode_bar_shows_every_view_and_how_to_quit() {
+        for mode in [
+            ViewMode::ObjectBrowser,
+            ViewMode::EventChain,
+            ViewMode::CallGraph,
+            ViewMode::Profiler,
+            ViewMode::TestRunner,
+        ] {
+            let mut app = App::for_test();
+            app.view_mode = mode;
+            for size in SIZES {
+                let bar = screen(&mut app, size).remove(0);
+                for digit in '1'..='5' {
+                    assert!(bar.contains(digit), "view {digit} at {size:?}: {bar}");
+                }
+                assert!(bar.trim_end().ends_with("Quit"), "{size:?}: {bar}");
+                assert!(
+                    bar.contains("Alt+") || bar.contains("M-1"),
+                    "{size:?}: {bar}"
+                );
+                if size.0 >= 80 {
+                    assert!(bar.contains("Profiler") && bar.contains("Tests"), "{bar}");
+                }
+            }
+        }
     }
 }

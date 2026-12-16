@@ -13,7 +13,9 @@ Other global flags, which work on every subcommand:
 | `--offset N` | Skip the first N rows, for reading past a truncated page |
 | `--fields a,b,c` | Keep only these fields on each row |
 | `--scope workspace\|packages\|all` | Which code `impact` (and `impact --table`), `entrypoints`, `intercept` and `graph` report on. The result reports `outOfScopeCount` |
-| `--timeout-ms N` | Per-request deadline, overriding `AL_REQUEST_TIMEOUT_MS`. A request that reaches it while the dependency source index is making progress or the call graph is building keeps waiting, up to 600 s from when it was sent |
+| `--timeout-ms N` | Per-request deadline, overriding `AL_REQUEST_TIMEOUT_MS`. It also bounds the connect before the request, a daemon start included. A request that reaches it while the dependency source index is making progress or the call graph is building keeps waiting, up to 600 s from when it was sent |
+| `--tenant GUID`, `--purpose TEXT` | The cloud tenant a command may connect to, and the customer issue for a customer tenant. See [project trust](../features/project-trust.md#tenant-registry-and---tenant) |
+| `--ask-tenant` | Ask for both on the terminal when they are not on the command line. The editor tasks use it. Without a terminal the command refuses with exit code 3 |
 
 The projection flags are the daemon's `limit`, `offset`, `fields` and `scope` parameters, described
 in the [daemon method reference](./daemon-methods.md). A command that sets one of them itself keeps
@@ -29,7 +31,8 @@ report findings, such as `metrics`, `dead-code`, `sql-scan`, `duplicates`, `arch
 `upgrade`, `audit-data`, and `permission-audit`, print their findings and exit non-zero.
 `dead-code` exits 1 only when a finding has medium or high confidence. Low confidence findings
 (symbols reached through reflection or other channels static analysis cannot see) are printed
-and exit 0.
+and exit 0. A command line that does not parse, with a missing or a conflicting argument, exits 2
+before the daemon is asked.
 
 Daemon-backed commands use the same dispatcher as MCP and checkout-local contributor tasks. From
 MCP, call the corresponding daemon method through `al_call` with the same parameter object.
@@ -105,20 +108,20 @@ and writes paths only inside the project it has loaded. See
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
 | `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
-| `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, exit code 3 on refusal) |
+| `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, or `--ask-tenant` to type both, exit code 3 on refusal) |
 
 ## Format, refactor, codegen
 
 | Command | Flags | Purpose |
 | --- | --- | --- |
-| `format [file]` | `--check --stdin --all` | Format (check exits non-zero if changes needed) |
-| `lint [file]` | `--all` | Lint with the native rules (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
-| `fix [file]` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the loaded project. Report unfixable findings separately |
+| `format <file>`, `format --all` or `format --stdin` | `--check` | Format (check exits non-zero if changes needed). One of the three is required, and they cannot be combined |
+| `lint <file or directory>` or `lint --all` | | Lint with the native rules. A directory covers the `.al` files below it, and one without AL source is an error (daemon method `lint` with `directory`) (Microsoft's cops run under alc: `pack-native --validate --analyzers`) |
+| `fix <file>` or `fix --all` | `--dry-run --rule <code>` | Apply registered safe diagnostic fixes to one file or the project. `fix --dry-run` with no file previews the project. Report unfixable findings separately |
 | `permissions` | `--format al\|xml --name <n> --id <N> --role-id <id>` | Generate permission set |
 | `new <dir>` | `--name --publisher --template <t> --runtime <major.minor>` | New project from a built-in or configured user template. Application minimum derives from runtime |
 | `generate <kind>` | `--id --name --table --page-type --subject` | Generate page/report/test (`test` requires `--subject`). Without `--id` the object takes the first free ID of its kind in the app.json `idRanges`. An `--id` outside them prints a warning |
-| `sort-members [file]` | `--all --dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
-| `organize-files` | `--dry-run` | Rename `.al` files to `<Type><Id>.<Name>.al` |
+| `sort-members <file>` or `sort-members --all` | `--dry-run` | Canonical member order. A file that cannot be sorted safely is named with the reason and left as it is, and the exit code is 1 |
+| `organize-files` | `--dry-run` | Rename every `.al` files to `<Type><Id>.<Name>.al` |
 | `add-application-area` | `--value <v> --dry-run` | Add `ApplicationArea` workspace-wide |
 | `add-tooltips` | `--from-table <t> --dry-run` | Add tooltips from base-app field data |
 | `add-data-classification` | `--value <v> --dry-run` | Add `DataClassification` to table fields |
@@ -134,7 +137,7 @@ and writes paths only inside the project it has loaded. See
 | `insight-stats` | | Node/edge counts |
 | `impact <symbol>` | `--table` | Who consumes this symbol/table |
 | `suggest-event` | `--object <x> [--kind <k>] [--procedure/--event <x>]`, or `--table <x> [--field <x>]` | Integration-point discovery. `--table` alone gives the events the table publishes and the events with a `var` record of it, and with `--object` it keeps only the events with such a record. `--field` keeps events with a `var` record whose table has the field: the `--table` when one is given (`--event` needs `--object`, `--kind` picks one object when the name exists in more than one kind) |
-| `metrics <file>` or `metrics --all` | `--all --threshold-cyclomatic N --threshold-cognitive N` | Complexity. Needs a file or `--all`, otherwise the daemon answers that it needs a `uri`/`file` parameter or `all: true` |
+| `metrics <file>` or `metrics --all` | `--threshold-cyclomatic N --threshold-cognitive N` | Complexity |
 | `dead-code` | | Unused procedures/fields/subscribers (with confidence). Exit 1 on a medium or high confidence finding, exit 0 when all findings are low |
 | `sql-scan` | | SQL anti-patterns |
 | `duplicates` | `--min-tokens N --min-similarity R` | Duplicate code blocks |

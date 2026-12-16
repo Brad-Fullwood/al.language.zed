@@ -12,7 +12,8 @@ use ratatui::{
 };
 
 use crate::cli::commands::{request_checked, set_command_timeout};
-use crate::{App, ViewMode, advance_list_selection, ensure_daemon_client};
+use crate::views::lookup::Lookup;
+use crate::{App, ViewMode, advance_list_selection};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MethodStatus {
@@ -35,11 +36,24 @@ pub(crate) enum TestRow {
     },
 }
 
+impl TestRow {
+    /// The codeunit ID, and the method name on a method row.
+    fn key(&self) -> (i32, Option<&str>) {
+        match self {
+            TestRow::Codeunit { id, .. } => (*id, None),
+            TestRow::Method {
+                codeunit_id, name, ..
+            } => (*codeunit_id, Some(name)),
+        }
+    }
+}
+
 pub(crate) struct TestRunnerView {
     rows: Vec<TestRow>,
     list_state: ListState,
     status: String,
-    client: Option<DaemonClient>,
+    /// Reads the test list and the last results.
+    pub(crate) lookup: Lookup,
     project_root: std::path::PathBuf,
     /// Result of a run started on a background thread, if one is in flight.
     run_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
@@ -59,8 +73,10 @@ impl TestRunnerView {
         Self {
             rows: Vec::new(),
             list_state: ListState::default(),
-            status: String::from("Press 'r' to run selected, 'R' to run all"),
-            client: None,
+            status: String::from(
+                "Press 'r' to run the codeunit of the selected row, 'R' to run all",
+            ),
+            lookup: Lookup::new(project_root.clone()),
             project_root,
             run_rx: None,
         }
@@ -79,10 +95,7 @@ impl TestRunnerView {
                         self.status = "Run complete. Refreshing…".to_string();
                         self.refresh_discovery();
                     }
-                    Err(error) => {
-                        self.client = None;
-                        self.status = error;
-                    }
+                    Err(error) => self.status = error,
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -118,50 +131,57 @@ impl TestRunnerView {
         });
     }
 
-    fn ensure_client(&mut self) {
-        ensure_daemon_client(&mut self.client, &self.project_root, &mut self.status);
+    /// Read the test list again. The rows on screen stay until the answer
+    /// arrives in [`Self::poll_discovery`].
+    pub(crate) fn refresh_discovery(&mut self) {
+        if self.rows.is_empty() && self.run_rx.is_none() {
+            self.status = "Looking for tests…".to_string();
+        }
+        self.lookup
+            .ask(vec![("tests.discover", None), ("tests.last_results", None)]);
     }
 
-    pub(crate) fn refresh_discovery(&mut self) {
-        self.rows.clear();
-        self.list_state.select(None);
-        self.ensure_client();
-        let Some(client) = self.client.as_mut() else {
+    /// Show a test list that has arrived. Called once per frame.
+    pub(crate) fn poll_discovery(&mut self) {
+        let Some(answer) = self.lookup.poll() else {
             return;
         };
-
-        let discovered = match request_checked(client, "tests.discover", None) {
-            Ok(v) => v,
-            Err(e) => {
-                self.client = None;
-                self.status = format!("Daemon error (discover): {e}");
-                return;
+        let parsed = answer.and_then(|results| {
+            parse_test_rows(&results[0], &results[1])
+                .map_err(|error| format!("Invalid daemon test response: {error}"))
+        });
+        let status = match parsed {
+            Ok(rows) => {
+                self.show_rows(rows);
+                match self.rows.len() {
+                    0 => "No test codeunits discovered".to_string(),
+                    count => format!("{count} row(s) loaded"),
+                }
             }
-        };
-
-        let last_results = match request_checked(client, "tests.last_results", None) {
-            Ok(value) => value,
             Err(error) => {
-                self.client = None;
-                self.status = format!("Daemon error (last results): {error}");
-                return;
+                self.show_rows(Vec::new());
+                error
             }
         };
-        self.rows = match parse_test_rows(&discovered, &last_results) {
-            Ok(rows) => rows,
-            Err(error) => {
-                self.client = None;
-                self.status = format!("Invalid daemon test response: {error}");
-                return;
-            }
-        };
-
-        if self.rows.is_empty() {
-            self.status = "No test codeunits discovered".to_string();
-        } else {
-            self.status = format!("{} row(s) loaded", self.rows.len());
-            self.list_state.select(Some(0));
+        // The status of a run in flight stays until that run ends.
+        if self.run_rx.is_none() {
+            self.status = status;
         }
+    }
+
+    /// Replace the rows and keep the highlight on the same test. A test that
+    /// is gone leaves it at the same height in the list.
+    fn show_rows(&mut self, rows: Vec<TestRow>) {
+        let before = self.list_state.selected();
+        let kept = before
+            .and_then(|row| self.rows.get(row))
+            .and_then(|old| rows.iter().position(|new| new.key() == old.key()));
+        self.list_state.select(
+            rows.len()
+                .checked_sub(1)
+                .map(|last| kept.or(before).unwrap_or(0).min(last)),
+        );
+        self.rows = rows;
     }
 
     fn run_selected(&mut self) {
@@ -360,7 +380,7 @@ pub(crate) fn render_test_runner(f: &mut Frame, area: Rect, view: &mut TestRunne
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Tests [r: run selected | R: run all | j/k: navigate | q: back] "),
+                .title(" Tests [r: run codeunit | R: run all | j/k: navigate | q: back] "),
         )
         .highlight_style(
             Style::default()
@@ -388,7 +408,7 @@ pub(crate) fn render_test_runner(f: &mut Frame, area: Rect, view: &mut TestRunne
 
 #[cfg(test)]
 mod tests {
-    use super::{MethodStatus, TestRow, parse_test_rows};
+    use super::{MethodStatus, TestRow, handle_test_runner_key, parse_test_rows};
 
     fn discovered() -> serde_json::Value {
         serde_json::json!([{
@@ -444,5 +464,73 @@ mod tests {
         let error = parse_test_rows(&discovered(), &serde_json::json!([]))
             .expect_err("malformed history must be visible");
         assert!(error.contains("tests.last_results.results"), "{error}");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_highlighted_test() {
+        use crate::views::lookup::tests::{SlowDaemon, until};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let codeunit = |id: i32, tests: &[&str]| {
+            serde_json::json!({
+                "name": format!("Tests {id}"),
+                "id": id,
+                "tests": tests.iter().map(|name| serde_json::json!({ "name": name })).collect::<Vec<_>>(),
+            })
+        };
+        // The second list has a new codeunit before the highlighted test. The
+        // third has lost that test.
+        let lists = [
+            serde_json::json!([codeunit(2, &["Good", "Bad"])]),
+            serde_json::json!([codeunit(1, &["New"]), codeunit(2, &["Good", "Bad"])]),
+            serde_json::json!([codeunit(2, &["Good"])]),
+        ];
+        let lists = std::sync::Mutex::new(lists.into_iter());
+        let (daemon, lookup) = SlowDaemon::new(move |method, _| match method {
+            "tests.discover" => lists.lock().unwrap().next().ok_or("no more lists".into()),
+            _ => Ok(serde_json::json!({ "results": [] })),
+        });
+        let mut app = crate::App::for_test();
+        app.test_runner.lookup = lookup;
+        let refresh = |app: &mut crate::App| {
+            app.test_runner.refresh_discovery();
+            daemon.answer_one();
+            daemon.answer_one();
+            until(|| {
+                app.test_runner.poll_discovery();
+                !app.lookup_in_flight()
+            });
+        };
+        let selected = |app: &crate::App| {
+            let view = &app.test_runner;
+            view.rows[view.list_state.selected().unwrap()]
+                .key()
+                .1
+                .map(str::to_string)
+        };
+
+        refresh(&mut app);
+        assert_eq!(selected(&app), None, "the codeunit row comes first");
+        for _ in 0..2 {
+            handle_test_runner_key(&mut app, KeyEvent::from(KeyCode::Down));
+        }
+        assert_eq!(selected(&app).as_deref(), Some("Bad"));
+        refresh(&mut app);
+        assert_eq!(selected(&app).as_deref(), Some("Bad"));
+        refresh(&mut app);
+        assert_eq!(selected(&app).as_deref(), Some("Good"), "the last row left");
+    }
+
+    #[test]
+    fn the_footer_says_that_r_runs_the_codeunit() {
+        let mut view = super::TestRunnerView::new(std::path::PathBuf::from("."));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 10)).unwrap();
+        terminal
+            .draw(|f| super::render_test_runner(f, f.area(), &mut view))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("r: run codeunit"), "{screen}");
+        assert!(!screen.contains("run selected"), "{screen}");
     }
 }

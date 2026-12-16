@@ -1,20 +1,34 @@
 # Stage 2: download symbols into .alpackages. Server route needs a token, NuGet route does not.
 # shellcheck shell=bash
 
+# journey_copy_symbols: fills .alpackages from the folder in JOURNEY_SYMBOLS, for a run with no connection.
+journey_copy_symbols() {
+  if [[ ! -f "$PROJ/app.json" ]]; then record 02 project SKIP "no project from stage 1"; return 0; fi
+  mkdir -p "$PROJ/.alpackages"
+  if compgen -G "$JOURNEY_SYMBOLS/*.app" > /dev/null && cp -- "$JOURNEY_SYMBOLS"/*.app "$PROJ/.alpackages/"; then
+    echo copied > "$OUT/02/route.txt"
+    record 02 symbols PASS "$(find "$PROJ/.alpackages" -name '*.app' | wc -l) packages copied from JOURNEY_SYMBOLS"
+  else
+    record 02 symbols FAIL "no .app file copied from JOURNEY_SYMBOLS=$JOURNEY_SYMBOLS"
+  fi
+}
+
 stage_02() {
   local s=02 route=
   mkdir -p "$OUT/$s"
   if [[ ! -f "$PROJ/app.json" ]]; then record "$s" project SKIP "no project from stage 1"; return 0; fi
   if ! out=$(check_cdx_launch "$PROJ/.vscode/launch.json"); then record "$s" cdx-launch FAIL "$out"; return 0; fi
   record "$s" cdx-launch PASS "tenant is CDX"
-  if cdx_token; then record "$s" token PASS "BC_ACCESS_TOKEN obtained (not logged)"; else record "$s" token FAIL "no CDX token"; fi
+  if cdx_token; then record "$s" token PASS "BC_ACCESS_TOKEN obtained (not logged)"; else record "$s" token ABSENT "no CDX token: set BC_ACCESS_TOKEN or JOURNEY_TOKEN_COMMAND"; fi
 
   # Server route first: it gives the symbols of the server being debugged (BaseApp 29 on CDX), NuGet gives 28.
   # It reads the server from launch.json and the token from BC_ACCESS_TOKEN.
   local help tflag=()
   help=$("$ALX" download-symbols --help 2>&1)
   if grep -q -- '--tenant' <<<"$help"; then tflag=(--tenant "$CDX_TENANT"); else record "$s" tenant-flag NIGGLE "download-symbols has no --tenant flag, the tenant comes from launch.json only"; fi
-  if run_step "$s" download-server 300 "$ALX" download-symbols --project "$PROJ" --source server "${tflag[@]}"; then
+  if [[ -z "${BC_ACCESS_TOKEN:-}" ]]; then
+    record "$s" download-server ABSENT "the server route needs the token"
+  elif run_step "$s" download-server 300 "$ALX" download-symbols --project "$PROJ" --source server "${tflag[@]}"; then
     record "$s" download-server PASS "server route exit 0"; route=server
   else
     record "$s" download-server FAIL "server route exit $(cat "$OUT/$s/download-server.rc"): $(tail -n 2 "$(step_log "$s" download-server)" | tr '\n' ' ' | cut -c1-200)"

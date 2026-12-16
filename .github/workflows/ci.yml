@@ -296,6 +296,25 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      # release.yml runs this check on the Windows archive. A tool missing from
+      # the runner fails here, before a tag is pushed.
+      - name: Check a packaged archive (Windows)
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "stage/bridge") -Force | Select-Object -ExpandProperty Parent
+          foreach ($name in 'al-lsp.exe', 'al-explorer.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'bridge/AlBridge.dll', 'bridge/AlBridge.runtimeconfig.json') {
+            Set-Content (Join-Path $stage $name) $name
+          }
+          $archive = Join-Path $env:RUNNER_TEMP 'al-windows-x86_64.zip'
+          $list = Join-Path $env:RUNNER_TEMP 'list'
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive
+          Get-ChildItem -Path $stage -Recurse -File | ForEach-Object {
+            $relative = [System.IO.Path]::GetRelativePath($stage.FullName, $_.FullName).Replace('\', '/')
+            "$((Get-FileHash $_.FullName).Hash.ToLower())  al-windows-x86_64.zip/$relative"
+          } | Set-Content -Encoding ascii $list
+          & 'C:\Program Files\Git\bin\bash.exe' scripts/check-release-archive.sh $archive.Replace('\', '/') $list.Replace('\', '/')
+          exit $LASTEXITCODE
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, 2026-09-03
         with:

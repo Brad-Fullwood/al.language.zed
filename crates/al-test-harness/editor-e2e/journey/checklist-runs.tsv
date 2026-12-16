@@ -19,9 +19,9 @@ cli.deps-graph	cli	deps-graph	cli-commands.md:71; analysis-and-insight.md:142; R
 cli.events	cli	events	cli-commands.md:72; cli-and-tui.md:21; symbol-and-package-engine.md:146-150; README.md:363	events OnAfterPostSalesDoc	rc=0,1	n
 cli.subscribers	cli	subscribers	cli-commands.md:73; analysis-and-insight.md:133; symbol-and-package-engine.md:146-150; README.md:363	subscribers OnAfterPostSalesDoc	rc=0,1	n
 cli.event-source	cli	event-source	cli-commands.md:74; cli-and-tui.md:21; README.md:363	event-source --file $F_CU --line $LN	rc=0,1	n
-cli.builtins	cli	builtins	cli-commands.md:75; cli-and-tui.md:21; README.md:362	builtins	hasre=[0-9]+ builtin types	n
+cli.builtins	cli	builtins	cli-commands.md:75; cli-and-tui.md:21; README.md:362	builtins	semantic;hasre=^[0-9]{3,} builtin types$;hasre=^RecordRefClass \([1-9][0-9]+ methods\)$	n
 cli.rules	cli	rules	cli-commands.md:76; cli-and-tui.md:21; README.md:362	rules	out	n
-cli.error-codes	cli	error-codes	cli-commands.md:77; cli-and-tui.md:21; README.md:362	error-codes	has=AL0;hasre=[0-9]+ error codes	n
+cli.error-codes	cli	error-codes	cli-commands.md:77; cli-and-tui.md:21; README.md:362	error-codes	semantic;hasre=^[0-9]{3,} error codes$;has=AL0132: '{0}' does not contain a definition for '{1}'	n
 cli.generate-completions	cli	generate-completions	cli-commands.md:78; cli-and-tui.md:22; scaffolding-and-codegen.md:58; README.md:362	generate-completions bash	has=al-explorer	n
 cli.hover	cli	hover	cli-commands.md:84; cli-and-tui.md:23; README.md:361	hover $F_CU $LN $COL	out	n
 cli.definition	cli	definition	cli-commands.md:85; cli-and-tui.md:23; README.md:361	definition $F_CU $LN $COL	out	n
@@ -196,7 +196,7 @@ daemon-method.package	daemon-method	package	daemon-methods.md:18; daemon-protoco
 daemon-method.publish	daemon-method	publish	daemon-methods.md:18, 26-28; native-app-emitter.md:189	publish {}	covered by stage 8	y
 daemon-method.newProject	daemon-method	newProject	daemon-methods.md:18, 196; scaffolding-and-codegen.md:95	newProject {}	covered by stage 1	n
 daemon-method.errorCodes	daemon-method	errorCodes	daemon-methods.md:18, 96	errorCodes {}	strict	n
-daemon-method.builtinTypes	daemon-method	builtinTypes	daemon-methods.md:18, 96	builtinTypes {}	strict	n
+daemon-method.builtinTypes	daemon-method	builtinTypes	daemon-methods.md:18, 96	builtinTypes {}	strict;semantic;jq=[.[] | select(.name == "RecordRefClass") | .methods[].name] | index("Open") != null	n
 daemon-method.setup	daemon-method	setup	daemon-methods.md:18	setup {}	loose	n
 daemon-method.clearCache	daemon-method	clearCache	daemon-methods.md:19	clearCache {}	strict	n
 daemon-method.authenticate	daemon-method	authenticate	daemon-methods.md:19	authenticate {"cmd":"status"}	loose	n

@@ -126,7 +126,7 @@ const ANALYZER_DLLS: [(&str, &str); 5] = [
 
 const DOTNET_TOOL_PACKAGE_PREFIX: &str = "microsoft.dynamics.businesscentral.development.tools";
 
-const INSTALL_CMD: &str =
+pub const INSTALL_CMD: &str =
     "dotnet tool install --global Microsoft.Dynamics.BusinessCentral.Development.Tools";
 
 /// Discover the AL toolchain (ALTool installation).

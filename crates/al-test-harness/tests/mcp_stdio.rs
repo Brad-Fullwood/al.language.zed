@@ -279,8 +279,9 @@ async fn mcp_al_call_refuses_an_unread_selection_key_and_a_missing_codeunit() {
 
 /// The server runs under a file size limit, which ends a write part way as a
 /// full disk does. The Cobertura report of this project passes the limit and
-/// the JUnit report does not.
-#[cfg(unix)]
+/// the JUnit report does not. Linux only: the macOS runner wrote the report
+/// past the limit, and `output_set` tests the restore on every system.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mcp_test_run_keeps_both_reports_when_the_second_does_not_fit_on_the_disk() {
     let project = tempfile::tempdir().unwrap();

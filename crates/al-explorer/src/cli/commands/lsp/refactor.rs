@@ -48,6 +48,11 @@ pub fn cmd_profiler_hints(hotspots: &[String], json: bool) -> ExitCode {
 }
 
 pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool) -> ExitCode {
+    if let Some(Err(error)) =
+        file.map(|file| super::language::refuse_directory("sort-members", file))
+    {
+        return report_error(&error, json);
+    }
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),

@@ -861,13 +861,16 @@ async fn files_missing_from_the_index_are_named_once_to_the_user() {
     use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
     use tower_lsp::LanguageServer;
 
-    let root = tempfile::tempdir().expect("temporary workspace");
+    let directory = tempfile::tempdir().expect("temporary workspace");
+    // The temporary folder of macOS is a symbolic link. An editor names the
+    // folder and its files by one spelling.
+    let root = directory.path().canonicalize().unwrap();
     std::fs::write(
-        root.path().join("app.json"),
+        root.join("app.json"),
         r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Gaps","publisher":"Test","version":"1.0.0.0"}"#,
     )
     .unwrap();
-    let bad = root.path().canonicalize().unwrap().join("Bad.al");
+    let bad = root.join("Bad.al");
     std::fs::write(&bad, b"codeunit 50101 Bad { } // \xff").unwrap();
 
     let (service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
@@ -887,11 +890,11 @@ async fn files_missing_from_the_index_are_named_once_to_the_user() {
         }
     });
     let server = service.inner();
-    *server.root_uri.write().await = Some(Url::from_directory_path(root.path()).unwrap());
+    *server.root_uri.write().await = Some(Url::from_directory_path(&root).unwrap());
     initialize_workspace(
         Arc::clone(&server.workspace),
         server.client.clone(),
-        Some(Url::from_directory_path(root.path()).unwrap()),
+        Some(Url::from_directory_path(&root).unwrap()),
         Some(server.workspace_init_state.clone()),
         None,
         &server.init_controls,

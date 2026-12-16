@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Builds checklist-runs.tsv from journey/CHECKLIST.md for stage 10.
+"""Builds checklist-runs.tsv for stage 10 from a CHECKLIST.md, the list of documented commands.
 
-CHECKLIST.md lives in the audit folder (default below). One output row per unique
+The list is kept outside this repository, so its path is an argument. One output row per unique
 item of kind cli, mcp-tool, lsp-command and daemon-method. Each row's invocation is the
 documented text with placeholders replaced by shell variables that stage10-checklist.sh
 sets ($PROJ, $F_CU, $F_TBL, $TBL, $CU, $LN, $COL, ...). Settings, editor actions and
 LSP features are out of scope and only counted.
 
-Usage: gen-checklist-runs.py [CHECKLIST.md] > checklist-runs.tsv
+Usage: gen-checklist-runs.py CHECKLIST.md > checklist-runs.tsv
 Counts and unmatched names go to stderr.
 
 Columns: id, kind, name, doc_refs, invocation, expect, connects.
@@ -23,8 +23,10 @@ import re
 import sys
 from collections import OrderedDict
 
-DEFAULT = "/home/bradf/Projects/Personal/al.language.zed-audit/journey/CHECKLIST.md"
-path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT
+if len(sys.argv) != 2:
+    print("Usage: gen-checklist-runs.py CHECKLIST.md > checklist-runs.tsv", file=sys.stderr)
+    sys.exit(2)
+path = sys.argv[1]
 
 CDX = "1b7a9471-d313-4aa4-99e8-7a6c762c8e7d"
 F = "$F_CU"          # a codeunit file in $PROJ
@@ -69,9 +71,9 @@ CLI = {
     "events": ("events OnAfterPostSalesDoc", "rc=0,1"),
     "subscribers": ("subscribers OnAfterPostSalesDoc", "rc=0,1"),
     "event-source": ("event-source --file $F_CU --line $LN", "rc=0,1"),
-    "builtins": ("builtins", "hasre=[0-9]+ builtin types"),
+    "builtins": ("builtins", r"semantic;hasre=^[0-9]{3,} builtin types$;hasre=^RecordRefClass \([1-9][0-9]+ methods\)$"),
     "rules": ("rules", "out"),
-    "error-codes": ("error-codes", "has=AL0;hasre=[0-9]+ error codes"),
+    "error-codes": ("error-codes", "semantic;hasre=^[0-9]{3,} error codes$;has=AL0132: '{0}' does not contain a definition for '{1}'"),
     "generate-completions": ("generate-completions bash", "has=al-explorer"),
     "hover": (f"hover {POS}", "out"),
     "definition": (f"definition {POS}", "out"),
@@ -276,7 +278,7 @@ D = {
     "publish": ("{}", "covered"),
     "newProject": ("{}", "covered"),
     "errorCodes": ("{}", "strict"),
-    "builtinTypes": ("{}", "strict"),
+    "builtinTypes": ("{}", 'strict;semantic;jq=[.[] | select(.name == "RecordRefClass") | .methods[].name] | index("Open") != null'),
     "setup": ("{}", "loose"),
     "clearCache": ("{}", "strict"),
     "authenticate": ('{"cmd":"status"}', "loose"),

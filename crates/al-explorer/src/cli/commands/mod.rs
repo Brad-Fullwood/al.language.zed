@@ -3,6 +3,8 @@ pub mod debug;
 pub mod insight;
 pub mod lsp;
 mod response_contract;
+pub mod tenant_prompt;
+mod terminal;
 pub mod trust;
 
 use std::path::PathBuf;
@@ -92,7 +94,7 @@ pub fn resolve_lint_targets(file: &[String]) -> Vec<String> {
         1 => vec![file[0].clone()],
         _ => {
             let joined = file.join(" ");
-            if std::path::Path::new(&joined).is_file() {
+            if std::path::Path::new(&joined).exists() {
                 vec![joined]
             } else {
                 file.to_vec()
@@ -211,7 +213,11 @@ fn print_warning_once(warning: &str) {
 
 pub fn connect(project_dir: Option<&str>) -> Result<DaemonClient, String> {
     let root = project_root(project_dir)?;
-    DaemonClient::connect(&root)
+    let connected = match REQUEST_TIMEOUT_OVERRIDE.get() {
+        Some(limit) => DaemonClient::connect_within(&root, Some(*limit)),
+        None => DaemonClient::connect(&root),
+    };
+    connected
         .map(|mut client| {
             client.set_warning_handler(print_warning_once);
             if let Some(timeout) = REQUEST_TIMEOUT_OVERRIDE.get() {
