@@ -33,37 +33,14 @@ no-server-row	jsontoken.asarray	no case in the first slice
 differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
 
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
-gap	session.globallanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
-gap	session.windowslanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: WindowsLanguage)
-gap	df.format.brackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.format.nobrackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.format.9	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.format.empty	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.format.neg	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.calcdate	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.calcdate.empty	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.evaluate.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.evaluate.if	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	df.evaluate.lower	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	calcdate.closing.plus	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
-gap	calcdate.closing.minus	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
-gap	calcdate.closing.cm	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
-gap	closingdate.format	not run locally: a call to a procedure the workspace does not declare (procedure not found: ClosingDate)
 gap	try.codeunit.run	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
 gap	try.iface	not run locally: assignment to unbound identifier 'ifc'
 gap	codeunit.run.used	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
-gap	enum.cap.language	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
+gap	enum.cap.language	Changing language is unsupported. Local formatting and captions use English (1033).
 gap	codeunit.run.used.nowrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
 gap	codeunit.run.used.afterwrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
-gap	maxstrlen.text	not run locally: MaxStrLen, as the declared text length is not kept
-gap	calcdate.datformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	format.dur.2	not run locally: Format: standard format 2 of a Duration
-gap	format.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	evaluate.dateformula	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	evaluate.dateformula.bad	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
-gap	json.value.asdate	not run locally: a call to object 'JV', which the workspace does not declare
 
 # Error rows whose text matches while the local error carries no code: none are open.
 
 # Rows of the third server batch that differ or are not run locally.
-gap	op.char.int	not run locally: the binary operator `+` on (Text, Integer)

@@ -114,7 +114,9 @@ live in [ROADMAP.md](../ROADMAP.md).
 - The builtin replay uses platform 29.1.57326.58624, language 1033 and UTC.
   [Open cases](../crates/al-runtime/tests/fixtures/builtins_open.txt) distinguish
   differing results, unsupported operations and methods without a direct server row.
-  These include Duration format 2 and unbounded Text lengths.
+  These include Duration format 2 and changing the session language.
+  DateFormula uses the same supported terms as CalcDate. JsonValue.AsDate
+  accepts XML dates. Other JSON date forms are reported as unsupported.
 - Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
   expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
   with a few nested blocks reaches after about 360 calls. Past either limit the test fails with

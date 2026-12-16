@@ -857,6 +857,7 @@ pub const JSON_VALUE_METHODS: &[&str] = &[
     "asinteger",
     "asbiginteger",
     "asdecimal",
+    "asdate",
     "asboolean",
     "isnull",
     "isundefined",
@@ -1045,6 +1046,18 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
                 })?;
             Value::BigInteger(whole)
         }
+        "date" => match scalar {
+            Scalar::Text(s) if !s.is_empty() => {
+                crate::interpreter::dispatch::evaluate::parse_date(s, true).ok_or_else(|| {
+                    JsonError::Unsupported("JsonValue.AsDate outside XML date format".into())
+                })?
+            }
+            _ => {
+                return Err(JsonError::Unsupported(
+                    "JsonValue.AsDate without a date string".into(),
+                ))
+            }
+        },
         "decimal" => Value::Decimal(number(scalar)?),
         "boolean" => match scalar {
             Scalar::Bool(b) => Value::Boolean(*b),

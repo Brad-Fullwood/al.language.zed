@@ -250,6 +250,23 @@ pub(crate) fn dispatch_call_scoped(
             "maxstrlen" => return builtin_maxstrlen(&args),
             "createdatetime" => return builtin_createdatetime(&args),
             "currentdatetime" => return Eval::Normal(Value::DateTime(clock_current_datetime())),
+            "globallanguage" | "windowslanguage" => {
+                return if args.is_empty() {
+                    Eval::Normal(Value::Integer(1033))
+                } else {
+                    crate::interpreter::unsupported_error("changing the session language (local formatting and captions use English, 1033)")
+                };
+            }
+            "closingdate" => {
+                return match args.as_slice() {
+                    [Value::Date(d) | Value::ClosingDate(d)] if *d != 0 => {
+                        Eval::Normal(Value::ClosingDate(*d))
+                    }
+                    _ => {
+                        crate::interpreter::unsupported_error("ClosingDate without a defined Date")
+                    }
+                }
+            }
             "today" => return Eval::Normal(Value::Date(clock_today())),
             "time" => return Eval::Normal(Value::Time(clock_time())),
             "abs" => return builtin_abs(&args),
@@ -329,6 +346,9 @@ pub(crate) fn dispatch_call_scoped(
                         "Evaluate",
                     ),
                     Ok(_) => Eval::Normal(Value::Boolean(false)),
+                    Err(Eval::Error(e)) if !statement && e.code.as_deref() == Some("Evaluate") => {
+                        Eval::Normal(Value::Boolean(false))
+                    }
                     Err(error) => error,
                 };
             }
@@ -419,7 +439,8 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
         Value::Text(_) => Value::Text(String::new()),
         Value::Code(_) => Value::Code(String::new()),
         Value::TextBuilder(_) => Value::text_builder(String::new()),
-        Value::Date(_) => Value::Date(0),
+        Value::Date(_) | Value::ClosingDate(_) => Value::Date(0),
+        Value::DateFormula(_) => Value::DateFormula(String::new()),
         Value::Time(_) | Value::UndefinedTime => Value::UndefinedTime,
         Value::DateTime(_) => Value::DateTime(0),
         Value::Duration(_) => Value::Duration(0),
@@ -509,6 +530,9 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
     "maxstrlen",
     "createdatetime",
     "currentdatetime",
+    "closingdate",
+    "globallanguage",
+    "windowslanguage",
     "today",
     "time",
     "abs",
@@ -676,6 +700,9 @@ mod tests {
             "MaxStrLen",
             "CreateDateTime",
             "CurrentDateTime",
+            "ClosingDate",
+            "GlobalLanguage",
+            "WindowsLanguage",
             "Today",
             "Time",
             "Abs",
@@ -724,7 +751,7 @@ mod tests {
             }
         }
         assert!(
-            !supports_global_builtin("GlobalLanguage"),
+            !supports_global_builtin("CompanyName"),
             "unimplemented globals must stay off the safe-list"
         );
         assert!(!supports_global_builtin("ApplicationPath"));

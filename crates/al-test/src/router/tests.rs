@@ -742,9 +742,7 @@ end;
 
 #[test]
 fn unimplemented_bare_global_routes_to_live_bc() {
-    // `GlobalLanguage` (and any other global the interpreter does not
-    // implement) has no local body: routing it to Interp would fail at
-    // runtime with "procedure not found" instead of falling back to BC.
+    // The interpreter reads the language but cannot change it.
     let workspace = Workspace::new();
     workspace.file_index.add_file(
         std::path::PathBuf::from("/tmp/GlobalRouting.Codeunit.al"),
@@ -789,6 +787,8 @@ var
     s: Text;
 begin
     n := Abs(-5);
+    n := GlobalLanguage();
+    n := WindowsLanguage();
     n := StrPos('abc', 'b');
     s := IncStr('INV-001');
     Helper();

@@ -9126,3 +9126,62 @@ fn calcfields_on_a_normal_field_raises_the_bc_error() {
         "a field argument written as Rec.Field"
     );
 }
+
+#[test]
+fn unsupported_session_and_conversion_calls_escape_asserterror() {
+    let cu = r#"codeunit 50101 "Unsupported Cases"
+{
+    procedure Language()
+    begin
+        asserterror GlobalLanguage(1030);
+    end;
+    procedure Formula()
+    var F: DateFormula;
+    begin
+        asserterror Evaluate(F, '<1WD>');
+    end;
+    procedure JsonDate()
+    var J: JsonValue; D: Date;
+    begin
+        J.SetValue('invalid');
+        asserterror D := J.AsDate();
+    end;
+    procedure SharedCopy()
+    var A: Record Item; B: Record Item;
+    begin
+        asserterror A.Copy(B, true);
+    end;
+    procedure OtherTable()
+    var A: Record Item; B: Record Num;
+    begin
+        asserterror A.TransferFields(B);
+    end;
+}"#;
+    for (proc, detail) in [
+        ("Language", "1033"),
+        ("Formula", "WD"),
+        ("JsonDate", "AsDate"),
+        ("SharedCopy", "Copy"),
+        ("OtherTable", "TransferFields"),
+    ] {
+        let result = run(
+            &[
+                ("/ws/Item.al", ITEM_TABLE),
+                ("/ws/Num.al", NUM_TABLE),
+                ("/ws/Cases.al", cu),
+            ],
+            "Unsupported Cases",
+            proc,
+            vec![],
+        );
+        let Eval::Error(error) = result else {
+            panic!("{proc}: {result:?}")
+        };
+        assert_eq!(
+            error.error_type.as_deref(),
+            Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED),
+            "{proc}: {error:?}"
+        );
+        assert!(error.message.contains(detail), "{proc}: {error:?}");
+    }
+}

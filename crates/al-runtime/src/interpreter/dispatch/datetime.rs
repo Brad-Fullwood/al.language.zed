@@ -280,8 +280,10 @@ pub(super) fn builtin_date2dwy(args: &[Value]) -> Eval {
 /// right (`<CM+1D>` is the first of next month). Without `date`, today.
 pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     let (formula, date) = match args {
-        [Value::Text(f) | Value::Code(f)] => (f.as_str(), clock_today()),
-        [Value::Text(f) | Value::Code(f), Value::Date(d)] => (f.as_str(), *d),
+        [Value::Text(f) | Value::Code(f) | Value::DateFormula(f)] => (f.as_str(), clock_today()),
+        [Value::Text(f) | Value::Code(f) | Value::DateFormula(f), Value::Date(d) | Value::ClosingDate(d)] => {
+            (f.as_str(), *d)
+        }
         _ => return eval_error("CalcDate expects (Text[, Date])"),
     };
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
@@ -308,6 +310,26 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     }
 }
 
+/// Reuse CalcDate's term parser. The reference day only drives the
+/// arithmetic, never the saved formula or its validity.
+pub(super) fn evaluate_formula(text: &str) -> Result<Value, Eval> {
+    let formula = text
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(text)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !formula.is_empty() {
+        calc_date(
+            &formula,
+            crate::interpreter::value::al_days_from_ymd(2000, 1, 1),
+        )?;
+    }
+    Ok(Value::DateFormula(formula))
+}
+
 /// The date `formula` gives from `date`. A formula Business Central refuses
 /// gives its catchable error. A formula it accepts that this parser does not
 /// follow, the unit `WD` or a number after the unit (`D10`, `W3`), is a local
@@ -327,11 +349,14 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
         ),
             "Evaluate",
         ),
-        DateFormulaError::NoUnit => eval_error(format!(
-            "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
-             D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
+        DateFormulaError::NoUnit => crate::interpreter::coded_error(
+            format!(
+                "The date formula '{shown}' should include a time unit.\r\n\r\nTime units can be: \
+             D,WD,W,M,Q, or Y.\r\nC, meaning current time unit based on date, can be specified \
              as a prefix to the time unit."
-        )),
+            ),
+            "Evaluate",
+        ),
         DateFormulaError::Unsupported(what) => {
             crate::interpreter::unsupported_error(format!("CalcDate with {what} in '{formula}'"))
         }
@@ -417,6 +442,9 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         }
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
+        }
+        if !current && !matches!(unit, 'D' | 'W' | 'M' | 'Q' | 'Y') {
+            return Err(DateFormulaError::NoUnit);
         }
         if missing_number {
             return Err(DateFormulaError::NoNumber);

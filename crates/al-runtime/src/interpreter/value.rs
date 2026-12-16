@@ -383,6 +383,10 @@ pub enum Value {
     Json(crate::interpreter::json::JsonRef),
     /// AL `Date` — days since AL epoch (0001-01-01).
     Date(AlDate),
+    /// An end-of-day posting date, distinct from its ordinary date.
+    ClosingDate(AlDate),
+    /// Validated, language 1033 formula without angle brackets.
+    DateFormula(String),
     /// AL `Time` — milliseconds since midnight.
     Time(AlTime),
     /// AL `DateTime` — milliseconds since AL epoch.
@@ -593,6 +597,8 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
             Range { .. } => 23,
             TextBuilder(_) => 24,
             Json(_) => 25,
+            DateFormula(_) => 26,
+            ClosingDate(_) => 8,
         }
     }
     /// The keys and values of a Dictionary's entries, entry by entry.
@@ -617,7 +623,12 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
         (Code(a), Code(b)) => a.cmp(b),
         (TextBuilder(a), TextBuilder(b)) if a.same(b) => Ordering::Equal,
         (TextBuilder(a), TextBuilder(b)) => a.snapshot().cmp(&b.snapshot()),
-        (Date(a), Date(b)) | (DateTime(a), DateTime(b)) => a.cmp(b),
+        (Date(a), Date(b)) | (ClosingDate(a), ClosingDate(b)) | (DateTime(a), DateTime(b)) => {
+            a.cmp(b)
+        }
+        (Date(a), ClosingDate(b)) => a.cmp(b).then(Ordering::Less),
+        (ClosingDate(a), Date(b)) => a.cmp(b).then(Ordering::Greater),
+        (DateFormula(a), DateFormula(b)) => a.cmp(b),
         // The undefined time sorts before midnight, the first defined time.
         (UndefinedTime, UndefinedTime) => Ordering::Equal,
         (UndefinedTime, Time(_)) => Ordering::Less,
@@ -1016,6 +1027,14 @@ impl Value {
                     ordinal: *n,
                 }
             }
+            (Value::Integer(_), Value::Char(c)) => Value::Integer(*c as i64),
+            (Value::Char(_), Value::Text(s) | Value::Code(s)) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Value::Char(c),
+                    _ => return Err("Char expects one character".into()),
+                }
+            }
             // Server row format.char: `Ch := 65` holds 'A'.
             (Value::Char(_), Value::Integer(n)) => {
                 match u32::try_from(*n).ok().and_then(char::from_u32) {
@@ -1038,6 +1057,7 @@ impl Value {
             "text" => Some(Value::Text(String::new())),
             "code" => Some(Value::Code(String::new())),
             "date" => Some(Value::Date(0)),
+            "dateformula" => Some(Value::DateFormula(String::new())),
             "time" => Some(Value::UndefinedTime),
             "datetime" => Some(Value::DateTime(0)),
             "duration" => Some(Value::Duration(0)),
@@ -1102,7 +1122,8 @@ impl Value {
                 crate::interpreter::json::JsonKind::Token => "JsonToken",
                 crate::interpreter::json::JsonKind::Value => "JsonValue",
             },
-            Value::Date(_) => "Date",
+            Value::Date(_) | Value::ClosingDate(_) => "Date",
+            Value::DateFormula(_) => "DateFormula",
             Value::Time(_) | Value::UndefinedTime => "Time",
             Value::DateTime(_) => "DateTime",
             Value::Duration(_) => "Duration",

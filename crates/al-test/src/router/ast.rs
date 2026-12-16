@@ -826,7 +826,14 @@ pub(super) fn classify_call(
             );
             return;
         }
-        if !al_runtime::interpreter::dispatch::supports_global_builtin(&receiver) {
+        // The local session exposes language 1033, but cannot switch languages.
+        let changes_language = matches!(
+            receiver.to_ascii_lowercase().as_str(),
+            "globallanguage" | "windowslanguage"
+        ) && argument_count(suffix) != Some(0);
+        if changes_language
+            || !al_runtime::interpreter::dispatch::supports_global_builtin(&receiver)
+        {
             promote(
                 decision,
                 reasons,

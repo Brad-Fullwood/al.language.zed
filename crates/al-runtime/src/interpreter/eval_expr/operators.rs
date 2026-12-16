@@ -494,7 +494,8 @@ fn value_ordering(a: &Value, b: &Value) -> Result<std::cmp::Ordering, ErrorInfo>
         (Code(x), Code(y)) | (Text(x), Code(y)) | (Code(x), Text(y)) => {
             x.to_ascii_uppercase().cmp(&y.to_ascii_uppercase())
         }
-        (Date(x), Date(y)) | (DateTime(x), DateTime(y)) => x.cmp(y),
+        (Date(_) | ClosingDate(_), Date(_) | ClosingDate(_)) => a.cmp(b),
+        (DateTime(x), DateTime(y)) => x.cmp(y),
         // The undefined time sorts before midnight. `Ord` holds that rule.
         (Time(_) | UndefinedTime, Time(_) | UndefinedTime) => a.cmp(b),
         (l, r) => {
