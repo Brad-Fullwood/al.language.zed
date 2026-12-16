@@ -580,12 +580,6 @@ fn a_resource_that_can_not_be_packed_stops_the_build() {
         ("ALN0108", folders(&["/usr"]), vec![], "/usr"),
         ("ALN0108", folders(&["a"]), vec!["a/x#1.txt"], "a/x#1.txt"),
         (
-            "ALN0108",
-            folders(&["a"]),
-            vec!["a/x.txt", "a/X.txt"],
-            "X.txt",
-        ),
-        (
             "AL1001",
             json!({ "screenshots": ["a/x.png"] }),
             vec![],
@@ -613,6 +607,19 @@ fn a_resource_that_can_not_be_packed_stops_the_build() {
             "a/x#.png",
         ),
     ];
+    // Two names that differ in case are one file on the default file systems of
+    // macOS and Windows.
+    #[cfg(target_os = "linux")]
+    let cases = [
+        cases,
+        vec![(
+            "ALN0108",
+            folders(&["a"]),
+            vec!["a/x.txt", "a/X.txt"],
+            "X.txt",
+        )],
+    ]
+    .concat();
     let mut wrong = Vec::new();
     for (code, fields, files, named) in cases {
         let project = Project::new(fields.clone(), &[("src/A.al", OK_CODEUNIT)]);

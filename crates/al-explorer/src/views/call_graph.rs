@@ -1,7 +1,6 @@
 //! Call graph view: callers and callees of the selected procedure, fetched
 //! from the daemon and navigated as a stack of visited nodes.
 
-use al_protocol::DaemonClient;
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
@@ -11,10 +10,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
-use crate::cli::commands::request_checked;
-use crate::{
-    App, MAX_INPUT_LEN, advance_list_selection, ensure_daemon_client, input_focused_style,
-};
+use crate::views::lookup::Lookup;
+use crate::{App, MAX_INPUT_LEN, advance_list_selection, input_focused_style};
 
 #[derive(Debug, Clone)]
 struct CallRow {
@@ -34,8 +31,7 @@ pub(crate) struct CallGraphView {
     rows: Vec<CallRow>,
     list_state: ListState,
     status: String,
-    client: Option<DaemonClient>,
-    project_root: std::path::PathBuf,
+    pub(crate) lookup: Lookup,
 }
 
 impl CallGraphView {
@@ -46,51 +42,52 @@ impl CallGraphView {
             rows: Vec::new(),
             list_state: ListState::default(),
             status: String::from("Type a symbol name and press Enter to query"),
-            client: None,
-            project_root,
+            lookup: Lookup::new(project_root),
         }
-    }
-
-    fn ensure_client(&mut self) {
-        ensure_daemon_client(&mut self.client, &self.project_root, &mut self.status);
     }
 
     fn run_query(&mut self) {
-        if self.query.trim().is_empty() {
+        let symbol = self.query.trim().to_string();
+        if symbol.is_empty() {
             self.status = "Enter a symbol name to search".to_string();
             return;
         }
-        self.ensure_client();
-        let Some(client) = self.client.as_mut() else {
-            return;
-        };
-        let params = serde_json::json!({ "symbol": self.query.trim() });
         self.rows.clear();
         self.list_state.select(None);
-        match request_checked(client, "impact", Some(params)) {
-            Ok(val) => {
-                let (symbol, rows) = match parse_impact_rows(&val) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        self.client = None;
-                        self.status = format!("Invalid daemon impact response: {error}");
-                        return;
-                    }
-                };
-                self.rows = rows;
-                self.status = format!(
-                    "Impact query complete for '{symbol}' — tip: use Object.Member \
-                     (e.g. Customer.OnBeforePost) to narrow",
-                );
-                if !self.rows.is_empty() {
-                    self.list_state.select(Some(0));
-                }
-            }
-            Err(e) => {
-                self.client = None;
-                self.status = format!("Daemon error: {e}");
-            }
+        self.status = format!("Looking up '{symbol}'…");
+        let params = serde_json::json!({ "symbol": symbol });
+        self.lookup.ask(vec![("impact", Some(params))]);
+    }
+
+    /// An edited query no longer wants the answer of the one before it.
+    fn query_edited(&mut self) {
+        if self.lookup.is_waiting() {
+            self.lookup.cancel();
+            self.status = "Press Enter to query".to_string();
         }
+    }
+
+    /// Show the answer to the newest query. Called once per frame.
+    pub(crate) fn poll(&mut self) {
+        let Some(answer) = self.lookup.poll() else {
+            return;
+        };
+        let parsed = answer.and_then(|results| {
+            parse_impact_rows(&results[0])
+                .map_err(|error| format!("Invalid daemon impact response: {error}"))
+        });
+        self.status = match parsed {
+            Ok((symbol, rows)) => {
+                self.rows = rows;
+                self.list_state.select(Some(0));
+                self.input_focused = false;
+                format!(
+                    "Impact query complete for '{symbol}'. Use Object.Member \
+                     (e.g. Customer.OnBeforePost) to narrow",
+                )
+            }
+            Err(error) => error,
+        };
     }
 
     fn next_row(&mut self) {
@@ -195,22 +192,20 @@ pub(crate) fn handle_call_graph_key(app: &mut App, key: crossterm::event::KeyEve
             KeyCode::Char(c) => {
                 if view.query.len() < MAX_INPUT_LEN {
                     view.query.push(c);
+                    view.query_edited();
                 }
             }
             KeyCode::Backspace => {
                 view.query.pop();
+                view.query_edited();
             }
             KeyCode::Esc => {
+                view.lookup.cancel();
                 view.query.clear();
                 view.rows.clear();
                 view.status = "Cleared".to_string();
             }
-            KeyCode::Enter => {
-                view.run_query();
-                if !view.rows.is_empty() {
-                    view.input_focused = false;
-                }
-            }
+            KeyCode::Enter => view.run_query(),
             KeyCode::Down | KeyCode::Tab => {
                 if !view.rows.is_empty() {
                     view.input_focused = false;
@@ -387,5 +382,35 @@ mod tests {
 
         press(&mut app, KeyCode::Esc);
         assert!(app.call_graph.input_focused);
+    }
+
+    #[test]
+    fn an_edited_query_drops_the_answer_of_the_one_before() {
+        use crate::views::lookup::tests::{SlowDaemon, until};
+        use crossterm::event::KeyEvent;
+
+        let (daemon, lookup) = SlowDaemon::new(|_, params| {
+            Ok(serde_json::json!({ "symbol": params["symbol"], "impacted": [] }))
+        });
+        let mut app = App::for_test();
+        app.call_graph.lookup = lookup;
+        let press = |app: &mut App, key| handle_call_graph_key(app, KeyEvent::from(key));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
+        daemon.wait_for(1);
+        press(&mut app, KeyCode::Char('b'));
+        assert!(!app.lookup_in_flight());
+        daemon.answer_one();
+        press(&mut app, KeyCode::Enter);
+        daemon.wait_for(2);
+        app.call_graph.poll();
+        assert!(app.call_graph.rows.is_empty() && app.call_graph.input_focused);
+        daemon.answer_one();
+        until(|| {
+            app.call_graph.poll();
+            !app.call_graph.rows.is_empty()
+        });
+        assert_eq!(app.call_graph.rows[0].label, "Impact analysis for: ab");
+        assert!(!app.call_graph.input_focused);
     }
 }

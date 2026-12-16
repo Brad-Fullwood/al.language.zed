@@ -14,6 +14,7 @@ pub mod daemon;
 pub mod dap_mode;
 pub mod definition;
 pub mod diagnostics;
+mod first_check;
 pub mod formatting;
 pub mod handlers;
 pub mod hover;

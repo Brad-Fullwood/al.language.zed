@@ -2125,6 +2125,28 @@ pub(crate) fn optional_bool_param(
     }
 }
 
+/// The trimmed text of `key`, or `None` when the key is absent. A blank text
+/// and a value that is no string, `null` included, are errors.
+pub(crate) fn optional_non_empty_string<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("'{key}' must be a string when supplied"))?
+                .trim();
+            if value.is_empty() {
+                Err(format!("'{key}' must not be empty"))
+            } else {
+                Ok(Some(value))
+            }
+        }
+    }
+}
+
 pub(crate) fn optional_bounded_usize_param(
     params: &serde_json::Value,
     key: &str,
@@ -2570,10 +2592,14 @@ fn has_whole_project_default(method: &str) -> bool {
 /// A dispatcher reads its position or range first and answers from an open
 /// document when `uri` names one, so a missing, blank or second locator would
 /// otherwise be reported as something else or not at all. `all: true` covers
-/// the project, and a locator beside it is not read.
+/// the project, and a locator beside it is not read. `lint` also takes a
+/// `directory`, which its dispatcher checks.
 fn require_document_locator(method: &str, params: &serde_json::Value) -> Result<(), PathRejection> {
     let whole_project = has_whole_project_default(method);
     if whole_project && params.get("all").is_some_and(|all| all != false) {
+        return Ok(());
+    }
+    if method == "lint" && params.get("directory").is_some() {
         return Ok(());
     }
     if path_from_params(params)?.is_some() {
@@ -2582,7 +2608,10 @@ fn require_document_locator(method: &str, params: &serde_json::Value) -> Result<
     if text_from_params(params)?.is_some() {
         return Err(PathRejection::invalid(TEXT_WITHOUT_LOCATOR));
     }
-    let all = if whole_project {
+    let all = if method == "lint" {
+        ". The method answers for the files below a 'directory', and for the whole project with \
+         'all': true"
+    } else if whole_project {
         ". The method answers for the whole project with 'all': true"
     } else {
         ""

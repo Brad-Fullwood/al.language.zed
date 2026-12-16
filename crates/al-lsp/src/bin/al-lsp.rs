@@ -67,10 +67,7 @@ impl tracing_subscriber::fmt::time::FormatTime for TimeAndPid {
 }
 
 fn log_dir() -> PathBuf {
-    let dir = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("al-lsp")
-        .join("logs");
+    let dir = al_types::log_path::log_dir();
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!(
             "al-lsp: failed to create log directory {}: {e}",
@@ -198,12 +195,18 @@ fn limit_malloc_arenas() {
     }
 }
 
+/// The stack of each Tokio thread. Daemon connections and query fallbacks run
+/// on them, and the future of a debug session start takes more than the 2 MiB
+/// default in an unoptimised build. Pages are used only when touched.
+const WORKER_STACK: usize = 8 * 1024 * 1024;
+
 #[cfg(not(windows))]
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     limit_malloc_arenas();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_STACK)
         .build()
         .unwrap_or_else(|error| {
             eprintln!("al-lsp: failed to create async runtime: {error}");
@@ -231,7 +234,7 @@ fn main() {
                 // Tokio-owned threads, not the explicitly sized main thread.
                 // Give those threads the same stack reserve or Windows can
                 // accept a pipe connection and then stall while dispatching.
-                .thread_stack_size(8 * 1024 * 1024)
+                .thread_stack_size(WORKER_STACK)
                 .build()
                 .unwrap_or_else(|error| {
                     eprintln!("al-lsp: failed to create async runtime: {error}");
@@ -264,7 +267,7 @@ async fn run() {
 
     let log_dir = log_dir();
 
-    let log_path = log_dir.join("al-lsp.log");
+    let log_path = al_types::log_path::log_path();
 
     // Bounded growth: al-lsp is a long-lived daemon, so an unrotated log would
     // grow without limit. The writer checks the size when the file opens and

@@ -16,7 +16,7 @@ set -euo pipefail
 REPO_URL="https://github.com/Brad-Fullwood/al.language.zed"
 # The release whose archive the manual install text names: the version this
 # plugin ships with. scripts/check-release-hygiene.sh ties it to extension.toml.
-AL_RELEASE_TAG="v0.5.0"
+AL_RELEASE_TAG="v0.5.1"
 
 log() {
 	printf '%s\n' "$*" >&2

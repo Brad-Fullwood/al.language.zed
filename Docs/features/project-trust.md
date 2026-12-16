@@ -445,9 +445,23 @@ al-explorer --tenant 1b7a9471-d313-4aa4-99e8-7a6c762c8e7d download-symbols --sou
 al-explorer --tenant <GUID> --purpose "ticket 1234" publish
 ```
 
-**Editor.** Inside Zed there is no command line to type a tenant on, so the launch
-configuration is the declaration. The first connection to each tenant in a process logs the tenant name, GUID
-and kind. A customer tenant is refused unless the configuration carries `tenantPurpose`. A
+`--ask-tenant` asks for what the command line leaves out. `al-explorer` reads the GUID from the
+terminal, and for a customer tenant the purpose, then runs the same checks. It suggests no
+tenant and shows no GUID from the launch configuration. It asks only when the project has a
+Sandbox or Production configuration. Without a terminal it asks nothing and the command is
+refused with exit code 3.
+
+Each refusal has its own text: no `--tenant`, no launch configuration in the project, a launch
+configuration without `tenant`, another tenant than the launch configuration's, a registry that
+cannot be read or does not list the tenant, and a customer tenant without a purpose.
+
+**Tasks.** A Zed task cannot ask for a value: it knows only the `$ZED_` variables. The tasks
+"AL: Debug Start", "AL: Download Symbols (Server)" and "AL: Authenticate to Business Central"
+therefore pass `--ask-tenant`, and the questions appear in the task's terminal.
+
+**Editor.** For a connection the language server or the debug adapter makes there is
+no command line to type a tenant on, so the launch configuration is the declaration. The first
+connection to each tenant in a process logs the tenant name, GUID and kind. A customer tenant is refused unless the configuration carries `tenantPurpose`. A
 tenant that is not in the registry is refused in the editor too.
 
 Profiling uses a launch configuration, OAuth and the snapshot debugger API, and cloud profiling passes the tenant guard.

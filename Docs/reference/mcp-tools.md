@@ -67,7 +67,8 @@ some MCP clients refuse a tool whose schema states the choice with `anyOf` or `o
 level. Its description names the rule, and a call without a locator answers
 `lint needs the document to read: 'file' (a path) or 'uri' (a file URI)`. A blank locator, `text`
 without a locator, and `file` together with `uri` are refused too. `lint` and `metrics` answer for
-the whole project with `all: true`, which needs no locator and does not read one. See
+the whole project with `all: true`, which needs no locator and does not read one. `lint` answers for
+the files below one directory with `directory`. See
 [paths and the project boundary](./daemon-methods.md#paths-and-the-project-boundary).
 
 ## Protocol surface

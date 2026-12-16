@@ -324,6 +324,7 @@ pub(crate) async fn initialize_workspace(
                 &staged_symbols,
                 Some(project.clone()),
                 &loaded_packages,
+                failures,
             )
             .await;
             publish_ready(&init_state);
@@ -450,7 +451,15 @@ pub(crate) async fn initialize_workspace(
 
             let staged_symbols = al_symbols::SymbolIndex::new();
             staged_symbols.load_runtime_enums();
-            publish_complete_generation(&workspace, staged_files, &staged_symbols, None, &[]).await;
+            publish_complete_generation(
+                &workspace,
+                staged_files,
+                &staged_symbols,
+                None,
+                &[],
+                Vec::new(),
+            )
+            .await;
 
             // Signal readiness even without a project so request handlers
             // don't block forever waiting for initialization.
@@ -474,8 +483,8 @@ pub(crate) async fn initialize_workspace(
         .log_message(MessageType::INFO, "AL workspace: ready")
         .await;
 
-    // The prompt is sent from its own task, so project diagnostics do not wait
-    // for the answer. `controls.settings_prompt_open` keeps one prompt open per server.
+    // Both are sent from their own task, so project diagnostics do not wait for
+    // the answer. `controls.settings_prompt_open` keeps one prompt open per server.
     let should_prompt = tokio::task::spawn_blocking(settings_prompt_needed)
         .await
         .unwrap_or_else(|e| {
@@ -485,74 +494,20 @@ pub(crate) async fn initialize_workspace(
     if session_cancelled(&session) {
         return Ok(());
     }
-    if should_prompt && !controls.settings_prompt_open.swap(true, Ordering::AcqRel) {
+    if !controls.settings_prompt_open.swap(true, Ordering::AcqRel) {
         // Built before the spawn. A task dropped before its first poll never
         // runs its body, but the captured guard still drops and clears the flag.
         let guard = SettingsPromptGuard(Arc::clone(&controls.settings_prompt_open));
         let client = client.clone();
         let session = session.clone();
+        let workspace = Arc::clone(&workspace);
         tokio::spawn(async move {
             let _guard = guard;
-            if session_cancelled(&session) {
-                return;
+            if should_prompt {
+                offer_settings(&client, &session).await;
             }
-            if let Ok(response) = client
-                .show_message_request(
-                    MessageType::INFO,
-                    "Apply recommended AL development settings? (Updates Zed settings.json)"
-                        .to_string(),
-                    Some(vec![
-                        MessageActionItem {
-                            title: "Yes".to_string(),
-                            properties: Default::default(),
-                        },
-                        MessageActionItem {
-                            title: "No".to_string(),
-                            properties: Default::default(),
-                        },
-                    ]),
-                )
-                .await
-            {
-                if response.is_some_and(|action| action.title == "Yes") {
-                    if session_cancelled(&session) {
-                        return;
-                    }
-                    match tokio::task::spawn_blocking(apply_recommended_settings).await {
-                        Ok(Ok(applied)) => {
-                            client
-                                .show_message(MessageType::INFO, applied_settings_message(&applied))
-                                .await;
-                        }
-                        Ok(Err(e)) => {
-                            client
-                                .show_message(
-                                    MessageType::WARNING,
-                                    format!("Failed to apply settings: {e}"),
-                                )
-                                .await;
-                        }
-                        Err(e) => {
-                            tracing::warn!("Settings task panicked: {e}");
-                        }
-                    }
-                }
-                // Mark as shown once the user answered Yes or No or dismissed the
-                // notification, which also declines it.
-                // Run the sentinel write on the blocking pool so the async
-                // executor thread is not stalled on disk I/O. Await the join
-                // handle so a runtime shutdown mid-write surfaces in the log
-                // instead of silently leaving the sentinel unwritten. The user
-                // would otherwise see the prompt again on next launch.
-                match tokio::task::spawn_blocking(record_settings_prompt_shown).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::warn!("settings prompt sentinel write task did not complete: {e}");
-                    }
-                }
-            }
-            // An Err means the request did not reach the user, so the prompt
-            // comes back next time.
+            // After the answer, so a new user sees one notice at a time.
+            offer_doctor(&workspace, &client, &session).await;
         });
     }
 
@@ -624,6 +579,7 @@ async fn publish_complete_generation(
     staged_symbols: &al_symbols::SymbolIndex,
     project: Option<al_project::project::AlProject>,
     packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
 ) {
     // didOpen/didChange take a generation read guard. Once this write guard is
     // acquired, the document store and its corresponding file-index overlays
@@ -648,7 +604,7 @@ async fn publish_complete_generation(
     workspace.file_index.replace_with(staged_files);
     workspace.symbols.replace_with(staged_symbols);
     *published_project = project;
-    set_package_info(workspace, packages);
+    set_package_info(workspace, packages, failures);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace
@@ -732,7 +688,7 @@ pub(crate) async fn refresh_current_symbol_generation(
         keep_published_project_files(&mut project, published_project.as_ref());
         workspace.symbols.replace_with(&symbols);
         *published_project = Some(project);
-        set_package_info(workspace, &loaded);
+        set_package_info(workspace, &loaded, failures.clone());
         workspace.invalidate_insight_graph();
         workspace.mark_package_generation_changed();
         workspace
@@ -940,12 +896,16 @@ fn missing_dependencies(
         .collect()
 }
 
-fn set_package_info(workspace: &Workspace, packages: &[al_symbols::model::SymbolPackage]) {
+fn set_package_info(
+    workspace: &Workspace,
+    packages: &[al_symbols::model::SymbolPackage],
+    failures: Vec<al_symbols::PackageLoadFailure>,
+) {
     let info = packages
         .iter()
         .map(al_workspace::PackageInfo::from)
         .collect();
-    workspace.replace_package_info(info);
+    workspace.replace_package_info(info, failures);
 }
 
 fn missing_dependencies_in_paths(
@@ -1575,6 +1535,107 @@ pub(crate) fn handle_workspace_symbol(
     } else {
         Some(results)
     }
+}
+
+/// Offer to write the recommended settings, and remember that it was offered.
+async fn offer_settings(client: &Client, session: &Option<LspSessionState>) {
+    if session_cancelled(session) {
+        return;
+    }
+    let response = client
+        .show_message_request(
+            MessageType::INFO,
+            "Apply recommended AL development settings? (Updates Zed settings.json)".to_string(),
+            Some(vec![
+                MessageActionItem {
+                    title: "Yes".to_string(),
+                    properties: Default::default(),
+                },
+                MessageActionItem {
+                    title: "No".to_string(),
+                    properties: Default::default(),
+                },
+            ]),
+        )
+        .await;
+    // The request did not reach the user, so the prompt comes back next time.
+    let Ok(response) = response else {
+        return;
+    };
+    if response.is_some_and(|action| action.title == "Yes") {
+        if session_cancelled(session) {
+            return;
+        }
+        match tokio::task::spawn_blocking(apply_recommended_settings).await {
+            Ok(Ok(applied)) => {
+                client
+                    .show_message(MessageType::INFO, applied_settings_message(&applied))
+                    .await;
+            }
+            Ok(Err(e)) => {
+                client
+                    .show_message(
+                        MessageType::WARNING,
+                        format!("Failed to apply settings: {e}"),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!("Settings task panicked: {e}");
+            }
+        }
+    }
+    // Mark as shown once the user answered Yes or No or dismissed the
+    // notification, which also declines it. The sentinel is written on the
+    // blocking pool and awaited, so a runtime shutdown mid-write is logged.
+    // The user would otherwise see the prompt again on next launch.
+    if let Err(e) = tokio::task::spawn_blocking(record_settings_prompt_shown).await {
+        tracing::warn!("settings prompt sentinel write task did not complete: {e}");
+    }
+}
+
+/// Say once per user that the tasks will not find `al-explorer`. The doctor
+/// report repeats the check at any time.
+async fn offer_doctor(
+    workspace: &Arc<Workspace>,
+    client: &Client,
+    session: &Option<LspSessionState>,
+) {
+    use crate::server::first_check;
+    let Some(marker) = explorer_notice_marker().filter(|marker| !marker.exists()) else {
+        return;
+    };
+    if first_check::find_explorer().await != first_check::ExplorerOnPath::Missing
+        || session_cancelled(session)
+        || !first_check::claim_notice(&marker)
+    {
+        return;
+    }
+    // A message with a button, because Zed takes one without after five seconds.
+    let answer = client
+        .show_message_request(
+            MessageType::INFO,
+            first_check::missing_explorer_notice(),
+            Some(vec![MessageActionItem {
+                title: first_check::DOCTOR.to_string(),
+                properties: Default::default(),
+            }]),
+        )
+        .await;
+    if matches!(answer, Ok(Some(_))) && !session_cancelled(session) {
+        if let Err(error) = crate::server::commands::doctor(Arc::clone(workspace), client).await {
+            client.show_message(MessageType::ERROR, error).await;
+        }
+    }
+}
+
+/// The file that records the notice. Unit tests have none, because what is on
+/// `PATH` depends on the machine.
+fn explorer_notice_marker() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(sentinel_path()?.with_file_name(".explorer-notice-shown"))
 }
 
 /// Check whether the settings prompt has already been shown (persistent sentinel).

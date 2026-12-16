@@ -219,6 +219,11 @@ struct VsCodeLaunchConfigJson {
     accept_invalid_certs: bool,
 }
 
+/// Why a command that needs a launch configuration stops when
+/// [`find_launch_config`] finds none.
+pub const NO_LAUNCH_CONFIGURATION: &str = "No debug configuration found in project \
+    (.zed/debug.json or .vscode/launch.json). Create one with `al-explorer init-debug`.";
+
 pub fn find_launch_config(
     project_root: &Path,
 ) -> Result<Option<DebugConfigFile>, LaunchConfigError> {

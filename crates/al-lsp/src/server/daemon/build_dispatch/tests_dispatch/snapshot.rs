@@ -473,7 +473,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
             return rpc_error(
                 id,
                 error_codes::INVALID_PARAMS,
-                "No debug configuration found in project (.zed/debug.json or .vscode/launch.json)",
+                al_bc::launch::NO_LAUNCH_CONFIGURATION,
             );
         }
         Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),

@@ -15,7 +15,11 @@
 #   AL_SETTINGS_SENTINEL  1 pre-creates al-lsp's .settings-prompt-shown file so the "Apply recommended AL
 #                development settings?" notification does not cover the shots
 #   ZED_SHELL    login shell Zed starts servers through, `fish` or `bash`
+# Writes next to OUT: zed.txt (the text in the frame) and zed.state (see frame.sh).
+# Exits non-zero when Zed did not start or the frame could not be taken.
 set -uo pipefail
+# shellcheck source=frame.sh disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/frame.sh"
 REPO=${REPO:-/repo}
 PROJ_SUBDIR=${PROJ_SUBDIR:-crates/al-test-harness/data/test_al_project}
 OPEN_FILE=${OPEN_FILE:-src/HelloWorld.al}
@@ -87,14 +91,14 @@ fi
 "$DEV/al-lsp" --help >/dev/null 2>&1 && echo "  al-lsp OK" || echo "  al-lsp NOT runnable"
 
 echo "=== writable copy of project under test ==="
-rm -rf /tmp/proj; cp -r "${EXT_PROJ:-$REPO/$PROJ_SUBDIR}" /tmp/proj
-[ -f "/tmp/proj/$OPEN_FILE" ] || { echo "OPEN_FILE not found: $OPEN_FILE"; exit 2; }
+copy_project
 
 echo "=== launch Zed under cage (headless wlroots) ==="
+# WAYLAND_DEBUG logs each window title, and the title names the active file.
 # Positional parameters are intentionally expanded by the isolated child shell.
 # shellcheck disable=SC2016
-cage -- bash -c 'zed-editor "$1" "$2"; sleep 600' \
-  _ /tmp/proj "/tmp/proj/$OPEN_FILE" > /tmp/zed.log 2>&1 &
+cage -- bash -c 'WAYLAND_DEBUG=client zed-editor "$1" "$2"; sleep 600' \
+  _ /tmp/proj "/tmp/proj/$OPEN_FILE" > /tmp/zed.raw.log 2>&1 &
 CAGE_PID=$!
 sock=""
 for _ in {1..25}; do
@@ -105,7 +109,7 @@ for _ in {1..25}; do
   done
   [ -n "$sock" ] && break; sleep 1
 done
-[ -z "$sock" ] && { echo "NO COMPOSITOR"; cat /tmp/zed.log; exit 1; }
+[ -z "$sock" ] && { echo "NO COMPOSITOR"; cat /tmp/zed.raw.log; exit 1; }
 WAYLAND_DISPLAY=$(basename "$sock")
 export WAYLAND_DISPLAY
 echo "  WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
@@ -122,10 +126,22 @@ for attempt in 1 2 3 4 5 6; do
     break
   fi
 done
+LSP_LOG="${XDG_DATA_HOME:-$HOME/.local/share}/al-lsp/logs/al-lsp.log"
+packages_loaded() { grep -o 'Staged symbol packages.* loaded=[0-9]*' "$LSP_LOG" 2>/dev/null | tail -1 | grep -o '[0-9]*$' || echo 0; }
+if compgen -G "/tmp/proj/.alpackages/*.app" > /dev/null; then
+  for _ in {1..60}; do [ "$(packages_loaded)" -gt 0 ] && break; sleep 1; done
+fi
 sleep "$POST"
 [ -n "${KEYS:-}" ] && { echo "  extra keys: $KEYS"; eval "$KEYS"; sleep 3; }
 
-grim "$OUT" 2>&1 && echo "SHOT: $OUT ($(stat -c%s "$OUT") bytes)" || echo "GRIM FAILED"
+take_frame "$OUT"; shot_rc=$?
+grep -av '^\[ *[0-9]*\.[0-9]*\] ' /tmp/zed.raw.log > /tmp/zed.log
+# The title is "proj", a dash and the name of the active file.
+title=$(grep -ao 'set_title(".*")' /tmp/zed.raw.log | tail -1 | sed 's/^set_title("//; s/")$//')
+case "$title" in "proj "*) active=${title#proj } active=${active#* } ;; *) active="" ;; esac
+symbols="$(packages_loaded) of $(package_count) packages loaded"
+[ "$(package_count)" -gt 0 ] && [ "$(packages_loaded)" -eq "$(package_count)" ] && symbols=loaded
+write_state "$OUT" "$active" "$symbols"
 lsp_count=$(pgrep -af 'al-lsp' | grep -c -- --stdio)
 echo "AL_LSP_PROCS: $lsp_count stdio server(s) running"
 # The server must be the managed copy, not a downloaded release.
@@ -153,5 +169,5 @@ if [ -n "${OUTD:-}" ]; then
     | sort | tail -1)
   [ -z "$app_log" ] || cp "$app_log" "$OUTD/zed-app.log"
 fi
-kill "$CAGE_PID" 2>/dev/null || true
-exit 0
+stop_cage "$CAGE_PID"
+exit "$shot_rc"

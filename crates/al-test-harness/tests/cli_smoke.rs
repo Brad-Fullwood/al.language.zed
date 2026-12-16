@@ -1405,6 +1405,187 @@ const FRENCH_HEADER: &str =
 const GENERATED_UNIT: &str =
     r#"<trans-unit id="T1" translate="yes"><source>Hello %1</source></trans-unit>"#;
 
+/// A project with an unsorted file and a path with spaces under `src`, and a
+/// file that does not parse in the sibling `examples`.
+fn project_with_a_broken_sibling() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::copy(test_project_dir().join("app.json"), root.join("app.json")).unwrap();
+    std::fs::create_dir_all(root.join("src/Sales Docs")).unwrap();
+    std::fs::create_dir_all(root.join("examples")).unwrap();
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("src/Customer.al"), UNSORTED_WRAPPED).unwrap();
+    std::fs::write(
+        root.join("src/Sales.al"),
+        "codeunit 50130 Sales\n{\n    procedure Run()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/Sales Docs/Sales Order.al"),
+        "codeunit 50131 \"Sales Order\"\n{\n    procedure Run()\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("examples/Bad.al"),
+        "codeunit 50132 Bad\n{\n    procedure Run(\n    begin\n}\n",
+    )
+    .unwrap();
+    project
+}
+
+#[test]
+fn conflicting_and_missing_selectors_are_usage_errors_without_a_daemon() {
+    let project = project_with_a_broken_sibling();
+    let runtime_root = project.path().join(".cli-runtime");
+    let before = std::fs::read_to_string(project.path().join("src/Customer.al")).unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["lint", "src/Customer.al", "--all"], "cannot be used with"),
+        (
+            &["sort-members", "src/Customer.al", "--all", "--dry-run"],
+            "cannot be used with",
+        ),
+        (
+            &["format", "src/Customer.al", "--all"],
+            "cannot be used with",
+        ),
+        (&["fix", "src/Customer.al", "--all"], "cannot be used with"),
+        (
+            &["metrics", "src/Customer.al", "--all"],
+            "cannot be used with",
+        ),
+        (&["lint"], "required arguments"),
+        (&["format"], "required arguments"),
+        (&["sort-members"], "required arguments"),
+        (&["sort-members", "--dry-run"], "required arguments"),
+        (&["fix"], "required arguments"),
+        (&["metrics"], "required arguments"),
+    ];
+    for (args, needle) in cases {
+        let output = run_al_in_with_runtime(project.path(), args, Some(&runtime_root));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+
+        let mut json_args = vec!["--compact"];
+        json_args.extend_from_slice(args);
+        let output = run_al_in_with_runtime(project.path(), &json_args, Some(&runtime_root));
+        assert_eq!(output.status.code(), Some(2), "{json_args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            value["error"].as_str().unwrap().contains(needle),
+            "{json_args:?}: {value}"
+        );
+    }
+    assert!(
+        !runtime_root.exists(),
+        "a usage error started the daemon or wrote state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("src/Customer.al")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn lint_of_a_directory_covers_its_subtree() {
+    let project = project_with_a_broken_sibling();
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output, text)
+    };
+    let files = |args: &[&str]| -> BTreeSet<String> {
+        let (output, text) = run(args);
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{args:?}: {text}"));
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("{args:?}: {value}"))
+            .iter()
+            .map(|row| {
+                let path = std::path::Path::new(row["file"].as_str().unwrap());
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect()
+    };
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+
+    let src = files(&["--json", "lint", "src"]);
+    let nested = files(&["--json", "lint", "src/Sales Docs"]);
+    // The editor splits a path with spaces over two arguments.
+    let split = files(&["--json", "lint", "src/Sales", "Docs"]);
+    let all = files(&["--json", "lint", "--all"]);
+    let (_, text) = run(&["lint", "src"]);
+    let (spaced, spaced_text) = run(&["lint", "src/Sales Docs/Sales Order.al"]);
+    let (broken, broken_text) = run(&["lint", "examples"]);
+    let (empty, empty_text) = run(&["lint", "empty"]);
+    let mut refused = Vec::new();
+    for command in ["format", "sort-members", "fix"] {
+        refused.push((command, run(&[command, "src"])));
+    }
+    let _ = run(&["daemon-shutdown"]);
+
+    let expected: BTreeSet<String> = names(&["Customer.al", "Sales.al", "Sales Order.al"]);
+    assert_eq!(src, expected);
+    assert_eq!(nested, names(&["Sales Order.al"]));
+    assert_eq!(split, nested);
+    assert!(all.contains("Bad.al"), "{all:?}");
+    assert!(text.contains("across 3 files"), "{text}");
+    assert!(!text.contains("Bad.al"), "{text}");
+    assert!(
+        !spaced_text.contains("cannot resolve"),
+        "{:?}: {spaced_text}",
+        spaced.status
+    );
+    assert!(!broken.status.success(), "{broken_text}");
+    assert!(broken_text.contains("Bad.al"), "{broken_text}");
+    assert!(!empty.status.success(), "{empty_text}");
+    assert!(empty_text.contains("no AL source file"), "{empty_text}");
+    for (command, (output, text)) in refused {
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(
+            text.contains("is a directory") && text.contains("--all"),
+            "{command}: {text}"
+        );
+    }
+}
+
+/// Every example the help of a file or project command prints is run as it
+/// stands.
+#[test]
+fn the_help_examples_of_the_file_commands_run() {
+    let project = project_with_a_broken_sibling();
+    std::fs::remove_dir_all(project.path().join("examples")).unwrap();
+    let mut ran = 0;
+    for command in ["lint", "format", "fix", "metrics", "sort-members"] {
+        let help = run_al_in(project.path(), &[command, "--help"]);
+        let help = String::from_utf8(help.stdout).unwrap();
+        let examples: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("  al-explorer "))
+            .collect();
+        assert!(!examples.is_empty(), "{command} has no examples: {help}");
+        for example in examples {
+            let args: Vec<&str> = example.split_whitespace().collect();
+            let output = run_al_in(project.path(), &args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // 1 is a finding, as in `lint` and `format --check`.
+            assert!(
+                matches!(output.status.code(), Some(0 | 1)) && !stderr.contains("rror:"),
+                "{example}: {:?} {stderr}",
+                output.status
+            );
+            ran += 1;
+        }
+    }
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert!(ran >= 15, "{ran} examples");
+}
+
 fn translation_file(header: &str, units: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n  <file datatype=\"xml\" {header}>\n    <body>\n      <group id=\"body\">{units}</group>\n    </body>\n  </file>\n</xliff>\n"

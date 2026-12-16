@@ -170,6 +170,13 @@ the code the project can change.
   minute. A daemon started by the client's own command gets the request deadline
   (`AL_REQUEST_TIMEOUT_MS`, 30 s by default) to answer its first `handshake`, a daemon that was
   already running gets 10 s.
+- A daemon that a client starts gets `AL_DAEMON_START_TIMEOUT_MS` (30 s by default) to open its
+  endpoint, and less when `AL_REQUEST_TIMEOUT_MS` or `--timeout-ms` is set to less. A daemon that
+  exits first fails the command at once with the last line it wrote to stderr. One that opens
+  nothing is stopped, and the error gives the endpoint, the time waited and the log path. Clients
+  that find another one starting the daemon wait for the same endpoint, and take over when that
+  client gives up. On Linux and macOS the daemon runs in its own session, so it outlives the
+  terminal that started it.
 - `status` reports `memory` and `diag` with `{"cmd":"summary"}` reports `process`, both
   `{residentBytes, peakResidentBytes}`. `residentBytes` is null off Linux. These are what the
   operating system sees, unlike the per-structure byte totals in `diag`, which count only
@@ -222,7 +229,8 @@ A read-only single-file method (`parse`, `lint`, `metrics`, `hover`, `definition
 `implementations`, `completions`, `signatureHelp`, `rename`, `documentSymbols`, `foldingRanges`,
 `semanticTokens`, `inlayHints`, `codeActions`) needs `file` or `uri`, and its error names them when
 both are missing. A blank one, and both together, are refused. `lint` and `metrics` take `all: true`
-in their place for the whole project, and then do not read a locator. Each of these methods also
+in their place for the whole project, and then do not read a locator. `lint` also takes `directory`
+in their place, a directory inside the project, and answers with one row per file below it. Each of these methods also
 accepts `text` beside the path. The daemon then
 analyses that text and never opens the path, and the document it holds for the request is dropped
 when the request is answered. `rename` belongs here because it returns a `WorkspaceEdit` for the

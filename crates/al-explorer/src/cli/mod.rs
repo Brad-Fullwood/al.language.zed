@@ -28,13 +28,20 @@ pub fn run(cli: Cli) -> ExitCode {
         commands::set_request_timeout_override(millis);
     }
     commands::set_compact_json(cli.compact);
-    commands::set_caller_tenant(cli.tenant.clone(), cli.purpose.clone());
+    let (tenant, purpose) = if cli.ask_tenant {
+        commands::tenant_prompt::fill_in(cli.tenant, cli.purpose)
+    } else {
+        (cli.tenant, cli.purpose)
+    };
+    commands::set_caller_tenant(tenant.clone(), purpose.clone());
     commands::set_projection_override(cli.limit, cli.offset, &cli.fields, cli.scope.as_deref());
     // `--compact` is about how JSON is rendered, so asking for it is asking
     // for JSON. `--fields` too: the text tables have a column for every field
     // and printed `?` in each one the projection had dropped.
     let cli = Cli {
         json: cli.json || cli.compact || !cli.fields.is_empty(),
+        tenant,
+        purpose,
         ..cli
     };
     match cli.command {
@@ -148,7 +155,7 @@ pub fn run(cli: Cli) -> ExitCode {
         ),
         Commands::Lint {
             file,
-            all,
+            all: _,
             analyzers,
         } => {
             if analyzers.is_some() {
@@ -162,14 +169,14 @@ pub fn run(cli: Cli) -> ExitCode {
             }
             let targets = commands::resolve_lint_targets(&file);
             match targets.as_slice() {
-                [] => lsp::cmd_lint(None, all, cli.json),
-                [only] => lsp::cmd_lint(Some(only), all, cli.json),
+                [] => lsp::cmd_lint(lsp::LintTarget::Project, cli.json),
+                [only] => lsp::cmd_lint(lsp::LintTarget::Path(only), cli.json),
                 many => {
                     // Multiple distinct files: lint each in turn and fail the
                     // whole invocation if any file reports findings or errors.
                     let mut overall = ExitCode::SUCCESS;
                     for target in many {
-                        let code = lsp::cmd_lint(Some(target), all, cli.json);
+                        let code = lsp::cmd_lint(lsp::LintTarget::Path(target), cli.json);
                         if code != ExitCode::SUCCESS {
                             overall = ExitCode::FAILURE;
                         }
@@ -231,6 +238,7 @@ pub fn run(cli: Cli) -> ExitCode {
         } => lsp::cmd_hints(&file, start_line, end_line, cli.json),
         Commands::Fix {
             file,
+            all: _,
             dry_run,
             rule,
         } => lsp::cmd_fix(file.as_deref(), dry_run, rule.as_deref(), cli.json),

@@ -765,18 +765,52 @@ pub(super) async fn show_report(
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     text.push_str(&String::from_utf8_lossy(&output.stderr));
 
+    open_report(&server.client, &report_file_name(report, object), &text).await
+}
+
+/// `al.doctor`: the setup checks, run in this process so they also work before
+/// `al-explorer` is on `PATH`.
+pub(super) async fn doctor(
+    workspace: Arc<al_workspace::Workspace>,
+    client: &tower_lsp::Client,
+) -> Result<serde_json::Value, String> {
+    let explorer = super::first_check::find_explorer().await;
+    let report = tokio::task::spawn_blocking(move || crate::toolchain::doctor(&workspace))
+        .await
+        .map_err(|error| format!("al.doctor worker failed: {error}"))?;
+    let executable = std::env::current_exe().unwrap_or_default();
+    let text = super::first_check::doctor_text(&report, &executable, &explorer);
+    // One file per project, so two open projects keep their own report.
+    let root = report.project.map(|project| project.root);
+    let name = report_file_name("doctor", &short_hash(root.as_deref().unwrap_or_default()));
+    open_report(client, &name, &text).await
+}
+
+fn short_hash(text: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Save a report under the cache folder and open it in the editor.
+async fn open_report(
+    client: &tower_lsp::Client,
+    file_name: &str,
+    text: &str,
+) -> Result<serde_json::Value, String> {
     let dir = al_types::cache_root()
         .unwrap_or_else(|| std::env::temp_dir().join("al-lsp"))
         .join("reports");
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    let path = dir.join(report_file_name(report, object));
+    let path = dir.join(file_name);
     std::fs::write(&path, text)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     let report_uri =
         Url::from_file_path(&path).map_err(|()| format!("cannot address {}", path.display()))?;
     show_location(
-        server,
+        client,
         &Location {
             uri: report_uri,
             range: Range::default(),
@@ -800,7 +834,7 @@ async fn go_to(server: &AlServer, noun: &str, locations: &[Location]) {
                 .show_message(MessageType::INFO, format!("No {noun}s found."))
                 .await;
         }
-        [only] => show_location(server, only).await,
+        [only] => show_location(&server.client, only).await,
         many => {
             let labels: Vec<String> = many
                 .iter()
@@ -828,7 +862,7 @@ async fn go_to(server: &AlServer, noun: &str, locations: &[Location]) {
                 .await;
             if let Ok(Some(choice)) = choice {
                 if let Some(index) = labels.iter().position(|label| *label == choice.title) {
-                    show_location(server, &many[index]).await;
+                    show_location(&server.client, &many[index]).await;
                 }
             }
         }
@@ -850,9 +884,8 @@ fn location_label(index: usize, location: &Location) -> String {
     format!("{}. {file}:{}", index + 1, location.range.start.line + 1)
 }
 
-async fn show_location(server: &AlServer, location: &Location) {
-    let shown = server
-        .client
+async fn show_location(client: &tower_lsp::Client, location: &Location) {
+    let shown = client
         .show_document(tower_lsp::lsp_types::ShowDocumentParams {
             uri: location.uri.clone(),
             external: Some(false),

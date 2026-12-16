@@ -3,7 +3,7 @@
 //! alc writes two kinds of file. `Translations/<app>.g.xlf` lists every label
 //! and label property for translators. `TextData/<app>.TextData.<culture>.xliff`
 //! holds the texts Business Central shows for tables, pages and reports. Both
-//! walk the same members, so [`extract`] records them once as a tree.
+//! walk the same members, so `extract` records them once as a tree.
 
 use std::collections::{BTreeMap, HashMap};
 

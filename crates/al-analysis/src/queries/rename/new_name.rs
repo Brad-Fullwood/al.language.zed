@@ -253,7 +253,7 @@ fn is_quoted(text: &str) -> bool {
 ///
 /// A word of the keyword table that `alc` would accept bare is quoted too:
 /// the quoted name is the same identifier.
-fn needs_quoting(name: &str) -> bool {
+pub(crate) fn needs_quoting(name: &str) -> bool {
     !BARE_NAME.is_match(name)
         // `alc` classifies UTF-16 units, so a character outside the Basic
         // Multilingual Plane is no letter to it.

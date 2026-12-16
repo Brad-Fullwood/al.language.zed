@@ -218,10 +218,7 @@ fn resolve_server_config(
 
     let debug_file = find_launch_config(&project_root)
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            "No debug configuration found in project (.zed/debug.json or .vscode/launch.json)"
-                .to_string()
-        })?;
+        .ok_or_else(|| al_bc::launch::NO_LAUNCH_CONFIGURATION.to_string())?;
 
     let config_name = optional_non_empty_string(params, "config")?;
     pick_named_config(&debug_file.configs, config_name).cloned()

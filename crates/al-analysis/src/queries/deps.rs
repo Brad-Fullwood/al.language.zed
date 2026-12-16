@@ -320,6 +320,143 @@ pub fn build_dependency_graph(
     }
 }
 
+/// Whether the objects of a dependency are in the symbol index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyState {
+    /// Loaded at the version the manifest asks for, or a later one.
+    Complete,
+    /// No package of it is in the package folders, or only one older than the
+    /// manifest asks for, whose version is given.
+    Absent { older: Option<String> },
+    /// The package is in the package folders and not loaded yet.
+    Indexing,
+    /// The package is in the package folders and cannot be read.
+    Unreadable,
+}
+
+/// A dependency of the project, or of one of its packages, and its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyStatus {
+    pub name: String,
+    pub version: String,
+    pub state: DependencyState,
+}
+
+impl std::fmt::Display for DependencyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} ", self.name, self.version)?;
+        match &self.state {
+            DependencyState::Complete => f.write_str("(loaded)"),
+            DependencyState::Absent { older: None } => f.write_str("(absent)"),
+            DependencyState::Absent {
+                older: Some(version),
+            } => write!(f, "(absent, {version} is loaded)"),
+            DependencyState::Indexing => f.write_str("(being indexed)"),
+            DependencyState::Unreadable => f.write_str("(unreadable)"),
+        }
+    }
+}
+
+/// The state of every app the project depends on, its own dependencies first
+/// and then those of its packages. `None` while no project is loaded, since
+/// the dependencies are not known then.
+///
+/// Reads the manifest of every package in the folders. The folders are listed
+/// again, so a package that arrived after the last load is seen.
+pub fn dependency_states(workspace: &al_workspace::Workspace) -> Option<Vec<DependencyStatus>> {
+    let guard = workspace.project.try_read().ok()?;
+    let project = guard.as_ref()?;
+    let paths = workspace
+        .config
+        .try_read()
+        .ok()
+        .and_then(|config| {
+            al_project::project::configured_symbol_packages(&project.root, &config).ok()
+        })
+        .map_or_else(|| project.packages.clone(), |selection| selection.packages);
+    let loaded = workspace
+        .package_info
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failures = workspace
+        .package_load_failures
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut manifests = Vec::new();
+    let mut unreadable = Vec::new();
+    for path in &paths {
+        let failed = failures.iter().any(|failure| failure.path == *path);
+        match al_symbols::app_reader::read_app_manifest_file(path) {
+            Ok(manifest) => manifests.push((manifest, failed)),
+            Err(_) => unreadable.push(path),
+        }
+    }
+
+    let mut wanted = VecDeque::from(project.all_dependencies());
+    let mut seen = HashSet::from([project.app_json.id.to_ascii_lowercase()]);
+    let mut states = Vec::new();
+    while let Some(dependency) = wanted.pop_front() {
+        if !seen.insert(dependency.id.to_ascii_lowercase()) {
+            continue;
+        }
+        let satisfies = |app_id: &str, version: &str| {
+            app_id.eq_ignore_ascii_case(&dependency.id)
+                && al_symbols::model::version_at_least(version, &dependency.version)
+        };
+        let found: Vec<_> = manifests
+            .iter()
+            .filter(|(manifest, _)| satisfies(&manifest.app_id, &manifest.version))
+            .collect();
+        for (manifest, _) in &found {
+            wanted.extend(manifest.dependencies.iter().map(|next| AppDependency {
+                id: next.app_id.clone(),
+                name: next.name.clone(),
+                publisher: next.publisher.clone(),
+                version: next.min_version.clone(),
+            }));
+        }
+        let state = if loaded
+            .iter()
+            .any(|package| satisfies(&package.app_id, &package.version))
+        {
+            DependencyState::Complete
+        } else if found.iter().any(|(_, failed)| !failed) {
+            DependencyState::Indexing
+        } else if !found.is_empty()
+            || unreadable
+                .iter()
+                .any(|path| is_package_file_of(path, &dependency.name))
+        {
+            DependencyState::Unreadable
+        } else {
+            DependencyState::Absent {
+                older: loaded
+                    .iter()
+                    .find(|package| package.app_id.eq_ignore_ascii_case(&dependency.id))
+                    .map(|package| package.version.clone()),
+            }
+        };
+        states.push(DependencyStatus {
+            name: dependency.name,
+            version: dependency.version,
+            state,
+        });
+    }
+    Some(states)
+}
+
+/// Whether the name of a package file, `<publisher>_<name>_<version>.app`,
+/// names the app `name`. Used for a file whose manifest cannot be read.
+fn is_package_file_of(path: &std::path::Path, name: &str) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.split('_')
+                .any(|part| part.trim().eq_ignore_ascii_case(name))
+        })
+}
+
 fn edge(source: (&str, &str, &str), dependency: &AppDependency) -> DepEdge {
     DepEdge {
         from_app_id: source.0.to_string(),

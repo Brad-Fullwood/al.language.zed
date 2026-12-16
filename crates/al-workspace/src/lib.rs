@@ -493,6 +493,8 @@ pub struct Workspace {
     /// One-shot guard for user-visible initialization failure notifications.
     pub semantic_init_failure_reported: std::sync::atomic::AtomicBool,
     pub package_info: std::sync::RwLock<Vec<PackageInfo>>,
+    /// The packages of the published generation that could not be read.
+    pub package_load_failures: std::sync::RwLock<Vec<al_symbols::PackageLoadFailure>>,
     /// In-memory cache of builtin types indexed by name for O(1) lookups.
     pub semantic_cache: std::sync::RwLock<SemanticCache>,
     /// The daemon's native debug session. Its methods take `&mut self`, so each
@@ -664,6 +666,7 @@ impl Workspace {
             bridge_factory: std::sync::OnceLock::new(),
             semantic_init_failure_reported: std::sync::atomic::AtomicBool::new(false),
             package_info: std::sync::RwLock::new(Vec::new()),
+            package_load_failures: std::sync::RwLock::new(Vec::new()),
             semantic_cache: std::sync::RwLock::new(SemanticCache::new()),
             debug_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             notify_sink: std::sync::OnceLock::new(),
@@ -725,12 +728,21 @@ impl Workspace {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// Replace the complete package inventory for a published generation.
+    /// Replace the complete package inventory for a published generation:
+    /// the loaded packages, and the ones that could not be read.
     ///
     /// The inventory is derived from the validated package batch. If an older
     /// writer panicked, the replacement payload is complete, so overwriting the
     /// inaccessible value and clearing the poison is safe.
-    pub fn replace_package_info(&self, packages: Vec<PackageInfo>) {
+    pub fn replace_package_info(
+        &self,
+        packages: Vec<PackageInfo>,
+        failures: Vec<al_symbols::PackageLoadFailure>,
+    ) {
+        *self
+            .package_load_failures
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = failures;
         match self.package_info.write() {
             Ok(mut guard) => *guard = packages,
             Err(poisoned) => {
@@ -1664,7 +1676,7 @@ pub async fn initialize_core_workspace(
                     "workspace: skipping unreadable symbol package"
                 );
             }
-            package_load_failures = failures;
+            package_load_failures.clone_from(&failures);
             total_symbols = loaded.iter().map(|p| p.object_count).sum();
             package_count = loaded.len();
             tracing::info!(
@@ -1679,7 +1691,7 @@ pub async fn initialize_core_workspace(
             workspace.invalidate_insight_graph();
 
             let pkg_info: Vec<PackageInfo> = loaded.iter().map(PackageInfo::from).collect();
-            workspace.replace_package_info(pkg_info);
+            workspace.replace_package_info(pkg_info, failures);
 
             // Scan workspace .al files. The helper runs the synchronous walk
             // in block_in_place because this still holds the &Workspace borrow.
@@ -2099,7 +2111,8 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     project.packages_dir = staged_project.packages_dir;
     project.packages = staged_project.packages;
     workspace.symbols.replace_with(&symbols);
-    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect());
+    let failed_packages = failures.len();
+    workspace.replace_package_info(loaded.iter().map(PackageInfo::from).collect(), failures);
     workspace.invalidate_insight_graph();
     workspace.mark_package_generation_changed();
     workspace.mark_generation_changed();
@@ -2109,13 +2122,13 @@ async fn refresh_package_folders(workspace: &Workspace, root: &Path, last: &mut 
     tracing::info!(
         root = %root.display(),
         packages = loaded.len(),
-        failed_packages = failures.len(),
+        failed_packages,
         symbols = workspace.symbols.len(),
         "workspace: the symbol package folders changed on disk and their packages were loaded again"
     );
 }
 
-/// What [`FileIndex::read_source`] answered for one file.
+/// What [`al_source::file_index::read_source`] answered for one file.
 pub type DiskRead =
     Result<Option<al_source::file_index::SourceText>, al_source::file_index::ScanError>;
 

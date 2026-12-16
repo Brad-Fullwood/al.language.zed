@@ -16,9 +16,7 @@ editor, not just in unit tests.
 Zed and VS Code are GPU GUI apps. The container gives them their own headless
 wlroots compositor (`cage`), software rendering (Mesa **lavapipe** for Zed,
 Electron's bundled **SwiftShader** for VS Code), `grim` for screenshots, and
-input injection (`wtype` for native-Wayland Zed, `xdotool` over XWayland for
-Electron VS Code). The host session is never touched — the painful lesson that
-motivated this harness was that driving the host's Zed (shared process) and a
+keyboard input for Zed (`wtype`). VS Code is driven through a small extension. The host session is never touched, because driving the host's Zed (shared process) and a
 stray `pkill` can take down the developer's real editor windows.
 
 ## Prerequisites
@@ -47,6 +45,9 @@ crates/al-test-harness/editor-e2e/drive.sh --build-image   # force-rebuild the i
 crates/al-test-harness/editor-e2e/drive.sh --zed-settings my.json  # theme and LSP settings for Zed
 crates/al-test-harness/editor-e2e/drive.sh --no-settings-prompt  # pre-create al-lsp's .settings-prompt-shown sentinel
 crates/al-test-harness/editor-e2e/drive.sh --source-index DIR  # copy a primed source-index store into the container
+crates/al-test-harness/editor-e2e/drive.sh --symbols DIR   # .app symbol packages for the project in both editors
+crates/al-test-harness/editor-e2e/drive.sh --line TEXT     # a line of the file that must be readable in the picture
+crates/al-test-harness/editor-e2e/gallery.sh --symbols DIR # one comparison per AL object kind
 ```
 
 Screenshots default to `target/` (`zed-extension-screenshot.png`,
@@ -54,12 +55,78 @@ Screenshots default to `target/` (`zed-extension-screenshot.png`,
 image (downloads Zed + VS Code + the AL extension — several minutes); later
 runs reuse it.
 
-`drive.sh` **asserts**, not just screenshots:
-- Zed mode → fails unless the AL language server (`al-lsp`) actually spawned
-  inside Zed from the work dir `dev/` copy (proves the extension activated, resolved the
-  managed binary and the file was recognized as AL).
-- VS Code mode → fails unless VS Code rendered with the AL extension present.
-- compare mode → fails unless the stitched image was produced.
+A run gives two verdicts and exits 0 when both are `PASS`:
+
+- `PICTURE`: the container ended with exit code 0 and wrote a new picture for each editor. Pictures
+  of an earlier run are deleted first.
+- `BEHAVIOUR`: what the picture proves.
+  - Zed: exactly one `al-lsp` runs inside Zed, from the `dev/` copy in the work dir. This shows that
+    the extension activated, resolved the managed binary and recognized the file as AL.
+  - Each editor: the active tab is the requested file, and a line of it is readable in the picture
+    (OCR with tesseract). `--line` names the line. Without it the script picks lines from the file.
+    This check is skipped when `--keys` is used, because the keys may open something else.
+  - `--compare`: both editors have the same symbol packages and report them as loaded.
+
+The fixture project has no symbol packages, so `--compare` and `gallery.sh` need `--symbols DIR` with
+the `.app` files of Application, System and their dependencies, for example the `.alpackages` folder
+of a project with the same `application` version. Without them the run fails `BEHAVIOUR` and names
+the missing packages.
+
+A failed run prints `RESULT: FAIL` and keeps its frames as `NAME.failed.png`, `zed.failed.png` and
+`vscode.failed.png`, and its log as `NAME.failed.log`, in the output folder.
+
+The text check needs tesseract in the image. Run `drive.sh --build-image` once when the image is
+older than that.
+
+## Developer journey
+
+`journey.sh` replays a project from scaffold to publish with the built `al-explorer` and `al-lsp`:
+scaffold, symbols, Zed, builds compared with Microsoft's compiler, tests, translations, publish, debug
+and every documented command. Stages 2, 8 and 9 connect to the demo tenant.
+
+```bash
+crates/al-test-harness/editor-e2e/journey.sh                        # all stages
+crates/al-test-harness/editor-e2e/journey.sh --offline --stages 1,5,6,7,10
+JOURNEY_SYMBOLS=~/symbols crates/al-test-harness/editor-e2e/journey.sh --offline  # packages from a folder
+```
+
+It finds the compiler the way `al-explorer` does and writes into folders it made:
+
+| Variable | Default | Use |
+|---|---|---|
+| `JOURNEY_ALC` | the `alc` of `al-explorer doctor` (`AL_TOOL_PATH`, then the dotnet tool) | Microsoft compiler to compare with |
+| `JOURNEY_SYMBOLS` | none | Folder of symbol packages for stage 2 with `--offline` |
+| `BC_ACCESS_TOKEN` | none | Token for the demo tenant |
+| `JOURNEY_TOKEN_COMMAND` | none | Shell command that prints that token for `$JOURNEY_TENANT` |
+| `JOURNEY_DATA_HOME` | `$XDG_CACHE_HOME/al-journey` or `~/.cache/al-journey` | Parent of the source index cache for stages 3 and 4 |
+| `JOURNEY_LOG` | `journey.log` in the output folder | Progress log |
+| `JOURNEY_TARGET_DIR` | `CARGO_TARGET_DIR`, then `target/` | Cargo output folder, as `--target-dir` |
+
+The run clears its output folder (`--out`) and one folder under `JOURNEY_DATA_HOME`, named after the user
+and the checkout. Both hold a file `.al-journey` that says who made them. A folder without that file, with
+another user's or checkout's, or behind a link is refused and left as it is. An empty `--out` folder is
+accepted.
+
+`SUMMARY.md` counts each result:
+
+| Status | Meaning |
+|---|---|
+| `PASS` | The output or the file was checked and holds what it must |
+| `ANSWERED` | The command ended as documented, nothing checked what it printed |
+| `REFUSED` | The command said no, as documented |
+| `FAIL` | Anything else |
+| `NIGGLE` | It worked and something is worth a look, such as a slow step |
+| `SKIP` | Not run on purpose: offline, or an earlier stage did not run |
+| `ABSENT` | Not run, this machine lacks a prerequisite. The `00.prereq` rows name it |
+| `SHOT` | A screenshot to judge by eye |
+
+Exit code 1 means a `FAIL` row, 3 means no failure and at least one `ABSENT` row. The type and error
+catalogue rows need the semantic bridge (the default build has it) and the compiler, and check known
+content: the methods of `RecordRefClass` and the text of `AL0132`.
+
+`journey/checklist-runs.tsv` is generated: `journey/gen-checklist-runs.py CHECKLIST.md`.
+
+`tests/editor_e2e_scripts.rs` runs these scripts with stub programs and an empty home folder.
 
 ## Files
 
@@ -67,10 +134,13 @@ runs reuse it.
 |---|---|---|
 | `drive.sh` | host | Entry point. Builds prerequisites, runs the container, collects + asserts. `--compare` stitches Zed vs VS Code. |
 | `gallery.sh` | host | Loops `drive.sh --compare` over one file per AL object kind → `target/al-comparison/REPORT.md` + per-kind PNGs. |
+| `journey.sh`, `journey/` | host | Developer journey, see above. |
 | `differentiators.sh` | host | Captures Zed-only `al-explorer` capabilities (analysis/insight/metrics) → `target/al-comparison/ZED-DIFFERENTIATORS.md`. |
 | `container/Containerfile` | build | Ubuntu + cage + Mesa + Zed + VS Code + `ms-dynamics-smb.al`. |
 | `container/run-zed.sh` | in-container | Installs the prebuilt extension, launches Zed, trusts the project (so the LSP activates), screenshots. |
-| `container/run-vscode.sh` | in-container | Launches VS Code (XWayland), dismisses the welcome walkthrough, opens the AL source, screenshots. |
+| `container/run-vscode.sh` | in-container | Launches VS Code (XWayland) with the probe extension, waits until the AL file is in front and checked, screenshots. |
+| `container/vscode-probe/` | in-container | VS Code extension that opens the AL file as the only tab and reports the active tab and the symbol state. |
+| `container/frame.sh` | in-container | Functions both editor runners share: project copy, screenshot and its text, state file. |
 | `container/compare.sh` | in-container | Runs both, stitches a labelled side-by-side with ImageMagick. |
 | `../src/bin/gen-zed-index.rs` | host (Rust) | Generates Zed's `extensions/index.json` from `extension.toml` so the prebuilt extension registers without a dev-compile. Run on the host by `drive.sh` and mounted in — the container ships no Python. |
 
@@ -87,10 +157,9 @@ runs reuse it.
   image); `ZED_HEADLESS=1` is the opposite of what you want — it forces non-GUI
   mode.
 - **Electron ignores the wlroots virtual keyboard** — `wtype` reaches Zed but
-  not VS Code. VS Code is therefore run as an X11/XWayland client and driven
-  with `xdotool`. Its Copilot **welcome is a walkthrough editor, not a modal**,
-  so Escape won't close it — you click its X (fixed 1280×720 output → stable
-  coordinates).
+  not VS Code. `vscode-probe` therefore opens the file through the extension API.
+- **A tab can be active while a dialog covers it.** VS Code's welcome and sign-in
+  dialog did this (`--skip-welcome` turns it off), so the picture itself is read too.
 - **rootless podman uid mapping**: run with `--userns=keep-id` so the container
   user can write the mounted output dir and screenshots stay owned by you.
 - The lavapipe ICD on Ubuntu 24.04 is `lvp_icd.json` (no `.x86_64` suffix).

@@ -113,7 +113,11 @@ every debug adapter message, variable values included, created readable by the o
 Daemon and client:
 
 - `AL_REQUEST_TIMEOUT_MS`: per-request deadline for `al-explorer` and other daemon clients
-  (default 30000). `--timeout-ms` overrides it for one command.
+  (default 30000). `--timeout-ms` overrides it for one command. Either one also bounds the whole
+  connect, a daemon start included.
+- `AL_DAEMON_START_TIMEOUT_MS`: how long a daemon that a client starts gets to open its endpoint
+  (default 30000). At the end of it the client stops the daemon, so the next command starts a
+  new one.
 - `AL_DAEMON_IDLE_SECS`: how long an idle daemon stays up (default 1800, `0` keeps it running).
 - `AL_ALLOW_MISMATCHED_DAEMON=1`: keep using a running daemon built from other code instead of
   replacing it.

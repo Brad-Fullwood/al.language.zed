@@ -197,6 +197,10 @@ pub struct InsightGraph {
     /// per insert — O(degree²) overall on hot Object nodes that accumulate
     /// thousands of `Contains` edges.
     pub(crate) edge_set: std::collections::HashSet<(NodeIndex, NodeIndex, InsightEdge)>,
+    /// Key of every procedure and event in `index`, without its object. Most
+    /// members that a body uses are fields, and a name that is not here needs
+    /// no further lookup.
+    member_names: std::collections::HashSet<String>,
 }
 
 /// Byte totals for allocations owned by an insight graph. Allocator/RSS
@@ -216,6 +220,7 @@ impl InsightGraph {
             graph: DiGraph::new(),
             index: HashMap::new(),
             edge_set: std::collections::HashSet::new(),
+            member_names: std::collections::HashSet::new(),
         }
     }
 
@@ -262,7 +267,12 @@ impl InsightGraph {
                     + key_bytes
                     + nodes.capacity() * std::mem::size_of::<NodeIndex>()
             })
-            .sum::<usize>();
+            .sum::<usize>()
+            + self
+                .member_names
+                .iter()
+                .map(|name| std::mem::size_of_val(name) + name.capacity())
+                .sum::<usize>();
         let edge_bytes = self.graph.edge_count() * std::mem::size_of::<InsightEdge>()
             + self.edge_set.len() * std::mem::size_of::<(NodeIndex, NodeIndex, InsightEdge)>();
         InsightGraphMemoryStats {
@@ -295,9 +305,19 @@ impl InsightGraph {
                 }
             }
         }
+        if let NodeKey::Procedure(_, _, name) | NodeKey::Event(_, _, name) = &key {
+            if !self.member_names.contains(name) {
+                self.member_names.insert(name.clone());
+            }
+        }
         let idx = self.graph.add_node(node);
         self.index.entry(key).or_default().push(idx);
         idx
+    }
+
+    /// Whether some object declares a procedure or event with this key.
+    pub(crate) fn has_member_named(&self, key: &str) -> bool {
+        self.member_names.contains(key)
     }
 
     /// The node for `key` declared by `package`, falling back to the first

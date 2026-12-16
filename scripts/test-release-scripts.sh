@@ -782,6 +782,30 @@ test_release_archive() {
     run_cmd bash "${check}" "${fx}/al-linux-x86_64.tar.gz" "${fx}/list"
     expect_nonzero "archive check: an archive with a link is refused"
     expect_in stderr "holds a link" "archive check: refusal names the link"
+
+    # The Windows archive, without unzip on PATH as on the Windows runner.
+    make_archive_stage "${fx}"
+    mv "${fx}/stage/al-lsp" "${fx}/stage/al-lsp.exe"
+    mv "${fx}/stage/al-explorer" "${fx}/stage/al-explorer.exe"
+    pack_archive_fixture "${fx}"
+    sed 's/al-linux-x86_64.tar.gz/al-windows-x86_64.zip/; s/$/\r/' "${fx}/list" > "${fx}/list-zip"
+    (cd "${fx}/stage" && python3 -m zipfile -c ../al-windows-x86_64.zip ./*)
+    mkdir -p "${fx}/bin"
+    printf '#!/bin/sh\nexit 127\n' > "${fx}/bin/unzip"
+    chmod +x "${fx}/bin/unzip"
+    run_cmd env PATH="${fx}/bin:${PATH}" bash "${check}" "${fx}/al-windows-x86_64.zip" "${fx}/list-zip"
+    expect_exit 0 "archive check: a complete zip passes without unzip"
+    expect_in stdout "holds 6 files" "archive check: counts the files of a zip"
+
+    python3 -c '
+import sys, zipfile
+link = zipfile.ZipInfo("al")
+link.create_system = 3
+link.external_attr = 0o120777 << 16
+zipfile.ZipFile(sys.argv[1], "a").writestr(link, "al-lsp.exe")' "${fx}/al-windows-x86_64.zip"
+    run_cmd bash "${check}" "${fx}/al-windows-x86_64.zip" "${fx}/list-zip"
+    expect_nonzero "archive check: a zip with a link is refused"
+    expect_in stderr "holds a link" "archive check: refusal names the link of a zip"
 }
 
 # The live contract wrapper counts the rows of the harness summary table, so a

@@ -383,21 +383,3 @@ pub(super) fn eval_datetime_literal(node: Node<'_>, source: &[u8]) -> Eval {
 fn is_leap_year(year: i64) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
-
-/// Resolve a niladic clock builtin used without parentheses (`Today`,
-/// `Time`, `CurrentDateTime`, `WorkDate`). Returns `None` for any other
-/// identifier.
-pub(super) fn niladic_clock_builtin(name: &str, ctx: &DispatchCtx) -> Option<Value> {
-    match name.to_ascii_lowercase().as_str() {
-        "today" => Some(Value::Date(crate::interpreter::dispatch::clock_today())),
-        "time" => Some(Value::Time(crate::interpreter::dispatch::clock_time())),
-        "currentdatetime" => Some(Value::DateTime(
-            crate::interpreter::dispatch::clock_current_datetime(),
-        )),
-        "workdate" => Some(Value::Date(
-            ctx.work_date
-                .unwrap_or_else(crate::interpreter::dispatch::clock_today),
-        )),
-        _ => None,
-    }
-}

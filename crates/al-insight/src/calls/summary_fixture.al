@@ -110,3 +110,37 @@ table 50302 "Fixture Entry"
     begin
     end;
 }
+
+page 50303 "Fixture Entries"
+{
+    SourceTable = "Fixture Entry";
+
+    layout
+    {
+        area(Content)
+        {
+            field(Shown; ShownName) { CaptionClass = Title(); }
+        }
+    }
+
+    trigger OnOpenPage()
+    var
+        Truck: Codeunit "Fixture Truck";
+        Entry: Record "Fixture Entry";
+    begin
+        Reset;
+        ShownName;
+        Entry.Insert;
+        Truck.OnAfterShip;
+        with Entry do
+            Name := City;
+    end;
+
+    local procedure ShownName(): Text
+    begin
+    end;
+
+    local procedure Title(): Text
+    begin
+    end;
+}

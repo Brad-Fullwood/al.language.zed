@@ -16,6 +16,12 @@ use crate::identity::{self, BuildIdentity};
 use crate::jsonrpc::{Request, Response};
 use crate::socket::{socket_path, spawn_lock_path};
 
+mod start;
+
+use start::{ConnectBudget, StartWait};
+
+const REQUEST_TIMEOUT_ENV: &str = "AL_REQUEST_TIMEOUT_MS";
+
 const INIT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Default total time to keep retrying "Workspace is initializing"
 /// responses. Cold daemon startup on a real project loads symbol
@@ -146,8 +152,18 @@ fn after_deadline(
     }
 }
 
+/// The error for a request that reached its deadline.
+fn no_response_message(timeout: Duration) -> String {
+    format!(
+        "Daemon did not respond within {}: the operation may still be running. Raise \
+         AL_REQUEST_TIMEOUT_MS or pass --timeout-ms, or check the daemon log at {}",
+        describe_timeout(timeout),
+        al_types::log_path::log_path().display()
+    )
+}
+
 /// Whether an error came from the response deadline rather than a broken
-/// connection. Matches the text [`DaemonClient::read_one_response`] produces.
+/// connection. Matches the text [`no_response_message`] produces.
 fn is_timeout_message(error: &str) -> bool {
     error.starts_with("Daemon did not respond within")
 }
@@ -155,12 +171,7 @@ fn is_timeout_message(error: &str) -> bool {
 /// The per-request deadline for this process: `AL_REQUEST_TIMEOUT_MS` when it
 /// parses as a positive integer, otherwise [`DEFAULT_REQUEST_TIMEOUT`].
 fn configured_request_timeout() -> Duration {
-    std::env::var("AL_REQUEST_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|millis| *millis > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_REQUEST_TIMEOUT)
+    start::millis_from_env(REQUEST_TIMEOUT_ENV).unwrap_or(DEFAULT_REQUEST_TIMEOUT)
 }
 /// Socket-level read timeout = polling granularity. A timed-out socket
 /// read is NOT a request failure — `read_bounded_line` keeps polling
@@ -527,21 +538,33 @@ impl DaemonClient {
     /// A daemon that was already running is asked which build it came from. A
     /// daemon from another build is stopped and replaced, because it answers
     /// with the response shapes of whatever code it was started from.
+    ///
+    /// `AL_REQUEST_TIMEOUT_MS` bounds the whole connect when it is set.
     pub fn connect(project_root: &Path) -> Result<Self, String> {
+        Self::connect_within(project_root, start::millis_from_env(REQUEST_TIMEOUT_ENV))
+    }
+
+    /// [`Self::connect`] with `limit` as the time the whole connect may take,
+    /// a daemon start included. Without one a daemon that is started gets
+    /// `AL_DAEMON_START_TIMEOUT_MS` to open its endpoint.
+    pub fn connect_within(project_root: &Path, limit: Option<Duration>) -> Result<Self, String> {
+        let budget = ConnectBudget::new(limit);
         let endpoint = socket_path(project_root)
             .ok_or_else(|| "Cannot determine a local daemon endpoint: no per-user runtime directory is available".to_string())?;
         let lock_path = spawn_lock_path(project_root)
             .ok_or_else(|| "Cannot determine a daemon startup lock path".to_string())?;
 
-        Self::connect_checked(
+        Self::connect_checked_within(
             project_root,
             &endpoint,
             &lock_path,
             expected_identity().as_ref(),
             &mut |project_root, endpoint| {
-                Self::start_daemon(project_root)
-                    .and_then(|mut child| Self::wait_for_daemon(endpoint, Some(&mut child)))
+                let mut child = Self::start_daemon(project_root)?;
+                Self::wait_for_daemon(endpoint, &mut child, &lock_path, budget.start_wait())
             },
+            HANDSHAKE_TIMEOUT,
+            budget,
         )
     }
 
@@ -552,6 +575,7 @@ impl DaemonClient {
     /// from the binary beside this executable and returns a connection to it.
     /// Both are parameters so the replace path can be tested against a fake
     /// daemon rather than two builds of al-lsp.
+    #[cfg(test)]
     fn connect_checked(
         project_root: &Path,
         endpoint: &Path,
@@ -566,11 +590,12 @@ impl DaemonClient {
             expected,
             spawn,
             HANDSHAKE_TIMEOUT,
+            ConnectBudget::new(None),
         )
     }
 
     /// [`Self::connect_checked`] with the handshake deadline as a parameter,
-    /// so a test can shorten it.
+    /// so a test can shorten it, and the time the connect may take.
     fn connect_checked_within(
         project_root: &Path,
         endpoint: &Path,
@@ -578,9 +603,10 @@ impl DaemonClient {
         expected: Option<&BuildIdentity>,
         spawn: &mut dyn FnMut(&Path, &Path) -> Result<Stream, String>,
         handshake_timeout: Duration,
+        budget: ConnectBudget,
     ) -> Result<Self, String> {
         let (mut client, starting) =
-            Self::connect_or_spawn(project_root, endpoint, lock_path, spawn)?;
+            Self::connect_or_spawn(project_root, endpoint, lock_path, spawn, budget)?;
 
         // Who is answering is settled before which build it is, and a failure
         // there is not a build difference: `AL_ALLOW_MISMATCHED_DAEMON` does
@@ -591,7 +617,7 @@ impl DaemonClient {
         } else {
             handshake_timeout
         };
-        let actual = client.authenticate(project_root, timeout)?;
+        let actual = client.authenticate(project_root, budget.cap(timeout))?;
         let Some(expected) = expected.cloned() else {
             return Ok(client);
         };
@@ -624,28 +650,30 @@ impl DaemonClient {
             "the running daemon was built from other code ({reported}, this client expects \
              {expected}); stopping it and starting a matching one"
         ));
-        client.request_daemon_shutdown();
+        client.request_daemon_shutdown(budget.cap(SHUTDOWN_REQUEST_TIMEOUT));
         drop(client);
-        if !wait_for_endpoint_closed(endpoint, ENDPOINT_CLOSE_WAIT) {
+        let close_wait = budget.cap(ENDPOINT_CLOSE_WAIT);
+        if !wait_for_endpoint_closed(endpoint, close_wait) {
             return Err(format!(
                 "The daemon for {} was built from other code ({reported}, this client expects \
-                 {expected}) and did not stop within {}s. Stop it by hand (`al-explorer \
+                 {expected}) and did not stop within {}. Stop it by hand (`al-explorer \
                  daemon-shutdown`, or kill the `al-lsp daemon` process for this project), or set \
                  {} to use it as it is.",
                 project_root.display(),
-                ENDPOINT_CLOSE_WAIT.as_secs(),
+                describe_timeout(close_wait),
                 identity::ALLOW_MISMATCH_ENV
             ));
         }
 
-        let stream = spawn(project_root, endpoint)?;
-        let mut client = Self::from_stream(stream)?.with_project_root(project_root);
+        // Through the lock again: another client can be replacing it as well.
+        let (mut client, _) =
+            Self::connect_or_spawn(project_root, endpoint, lock_path, spawn, budget)?;
         // One replacement, never a loop. A second build mismatch means the
         // binary beside this executable is not the one answering on this
         // endpoint, and restarting again would not change that. A replacement
         // started from this binary always carries the proof, so an answer
         // without one, or with a wrong one, is refused rather than used.
-        let timeout = client.startup_handshake_timeout(handshake_timeout);
+        let timeout = budget.cap(client.startup_handshake_timeout(handshake_timeout));
         match client.daemon_identity_within(timeout) {
             Ok(actual) if actual == expected => {}
             Ok(actual) => notify(&format!(
@@ -704,29 +732,47 @@ impl DaemonClient {
         endpoint: &Path,
         lock_path: &Path,
         spawn: &mut dyn FnMut(&Path, &Path) -> Result<Stream, String>,
+        budget: ConnectBudget,
     ) -> Result<(Self, bool), String> {
         if let Ok(stream) = connect_stream(endpoint) {
             return Self::from_stream(stream)
                 .map(|client| (client.with_project_root(project_root), false));
         }
 
-        let result = match try_acquire_spawn_lock(lock_path)
-            .map_err(|e| format!("Cannot acquire daemon spawn lock: {}", e))?
-        {
-            SpawnLockResult::Acquired(lock_path) => {
-                // Re-check inside the lock — a concurrent winner may have
-                // just finished spawning while we were acquiring.
-                let result = if let Ok(stream) = connect_stream(endpoint) {
-                    Self::from_stream(stream)
-                } else {
-                    spawn(project_root, endpoint).and_then(Self::from_stream)
-                };
-                let _ = std::fs::remove_file(&lock_path);
-                result
-            }
-            SpawnLockResult::Contended => {
-                let stream = Self::wait_for_daemon(endpoint, None)?;
-                Self::from_stream(stream)
+        let wait = budget.start_wait();
+        let result = loop {
+            // A caller that finds the lock taken keeps asking for it while it
+            // waits for the endpoint: the process that holds it can fail, and
+            // removes it then.
+            match try_acquire_spawn_lock(lock_path)
+                .map_err(|e| format!("Cannot acquire daemon spawn lock: {}", e))?
+            {
+                SpawnLockResult::Acquired(lock_path) => {
+                    // Re-check inside the lock: a concurrent winner may have
+                    // just finished spawning while we were acquiring.
+                    let result = if let Ok(stream) = connect_stream(endpoint) {
+                        Self::from_stream(stream)
+                    } else {
+                        spawn(project_root, endpoint).and_then(Self::from_stream)
+                    };
+                    let _ = std::fs::remove_file(&lock_path);
+                    break result;
+                }
+                SpawnLockResult::Contended => {
+                    if let Ok(stream) = connect_stream(endpoint) {
+                        break Self::from_stream(stream);
+                    }
+                    if wait.is_over() {
+                        return Err(wait.timed_out(
+                            endpoint,
+                            &format!(
+                                "Another process holds {} and is starting it.",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(ENDPOINT_POLL_INTERVAL);
+                }
             }
         };
         result.map(|client| (client.with_project_root(project_root), true))
@@ -802,8 +848,8 @@ impl DaemonClient {
 
     /// Best-effort stop, used before replacing a daemon. The wait for the
     /// endpoint to close is what decides whether it worked.
-    fn request_daemon_shutdown(&mut self) {
-        if let Err(error) = self.request_with_timeout("shutdown", None, SHUTDOWN_REQUEST_TIMEOUT) {
+    fn request_daemon_shutdown(&mut self, timeout: Duration) {
+        if let Err(error) = self.request_with_timeout("shutdown", None, timeout) {
             tracing::debug!(%error, "daemon did not acknowledge the shutdown request");
         }
     }
@@ -936,9 +982,18 @@ impl DaemonClient {
                     // deadline was the whole first-minute experience. Ask a
                     // second connection what the daemon is doing and keep
                     // waiting while it makes progress.
+                    //
+                    // `handshake` waits on none of that: a daemon answers it
+                    // from the moment it listens, and the second connection
+                    // would only wait for the same answer.
+                    let progress = if method == "handshake" {
+                        None
+                    } else {
+                        self.index_progress()
+                    };
                     match after_deadline(
                         method,
-                        self.index_progress().as_ref(),
+                        progress.as_ref(),
                         started.elapsed(),
                         &mut last_files_done,
                     ) {
@@ -1053,6 +1108,16 @@ impl DaemonClient {
         timeout: Duration,
         deadline: std::time::Instant,
     ) -> Result<Response, String> {
+        // A deadline shorter than the poll interval ends the read on time.
+        #[cfg(unix)]
+        self.reader
+            .get_ref()
+            .set_recv_timeout(Some(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .clamp(Duration::from_millis(1), READ_POLL_INTERVAL),
+            ))
+            .map_err(|e| format!("Failed to set read timeout: {}", e))?;
         #[cfg(not(windows))]
         let line = read_bounded_line(
             &mut self.reader,
@@ -1065,12 +1130,7 @@ impl DaemonClient {
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) {
-                format!(
-                    "Daemon did not respond within {} — the operation may still be \
-                         running. Raise AL_REQUEST_TIMEOUT_MS or pass --timeout-ms, or \
-                         check the daemon log at ~/.local/share/al-lsp/logs/al-lsp.log",
-                    describe_timeout(timeout)
-                )
+                no_response_message(timeout)
             } else {
                 format!("Failed to read response: {}", e)
             }
@@ -1087,12 +1147,7 @@ impl DaemonClient {
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) {
-                format!(
-                    "Daemon did not respond within {} — the operation may still be \
-                         running. Raise AL_REQUEST_TIMEOUT_MS or pass --timeout-ms, or \
-                         check the daemon log at ~/.local/share/al-lsp/logs/al-lsp.log",
-                    describe_timeout(timeout)
-                )
+                no_response_message(timeout)
             } else {
                 format!("Failed to read response: {}", e)
             }
@@ -1112,7 +1167,8 @@ impl DaemonClient {
         // later.
         #[cfg(windows)]
         let _std_handles = windows_std_handles::NotInherited::new();
-        std::process::Command::new(&al_lsp)
+        let mut command = std::process::Command::new(&al_lsp);
+        command
             .arg("daemon")
             .arg("--project")
             .arg(project_root)
@@ -1121,7 +1177,23 @@ impl DaemonClient {
             // Keep the startup error. Discarding it left the caller with an
             // exit status and an instruction to read a log file, which an agent
             // cannot act on.
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // The daemon serves every later command of this user. In the session
+        // of the terminal that started it, closing that terminal or pressing
+        // Ctrl+C there stopped it. `CommandExt::process_group` covers only the
+        // second.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setsid` is async-signal-safe and allocates nothing.
+            unsafe {
+                command.pre_exec(|| match libc::setsid() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+        }
+        command
             .spawn()
             .map_err(|e| format!("Failed to start al-lsp daemon: {}", e))
     }
@@ -1148,37 +1220,46 @@ impl DaemonClient {
             .map(startup_error_message)
     }
 
+    /// Wait for `child` to open `endpoint`. A child that has not done so by the
+    /// end of `wait` is stopped, so the next attempt starts the only one.
     fn wait_for_daemon(
         endpoint: &Path,
-        mut spawned: Option<&mut std::process::Child>,
+        child: &mut std::process::Child,
+        lock_path: &Path,
+        mut wait: StartWait,
     ) -> Result<Stream, String> {
-        for _ in 0..50 {
+        loop {
             if let Ok(stream) = connect_stream(endpoint) {
                 return Ok(stream);
             }
-            if let Some(child) = spawned.as_deref_mut() {
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| format!("Failed to inspect al-lsp daemon process: {error}"))?
-                {
-                    return Err(match Self::startup_stderr(child) {
-                        Some(reason) => format!(
-                            "al-lsp daemon exited before opening its endpoint ({status}): {reason}"
-                        ),
-                        None => format!(
-                            "al-lsp daemon exited before opening its endpoint ({status}); \
-                             inspect ~/.local/share/al-lsp/logs/al-lsp.log for the startup error"
-                        ),
-                    });
-                }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("Failed to inspect al-lsp daemon process: {error}"))?
+            {
+                return Err(match Self::startup_stderr(child) {
+                    Some(reason) => format!(
+                        "al-lsp daemon exited before opening its endpoint ({status}): {reason}"
+                    ),
+                    None => format!(
+                        "al-lsp daemon exited before opening its endpoint {} ({status}). Its log \
+                         is {}",
+                        endpoint.display(),
+                        al_types::log_path::log_path().display()
+                    ),
+                });
             }
-            std::thread::sleep(Duration::from_millis(100));
+            if wait.is_over() {
+                let outcome = match child.kill().and_then(|()| child.wait()) {
+                    Ok(_) => "It was stopped.".to_string(),
+                    Err(error) => {
+                        format!("Stopping it (pid {}) failed: {error}.", child.id())
+                    }
+                };
+                return Err(wait.timed_out(endpoint, &outcome));
+            }
+            wait.renew_lock(lock_path);
+            std::thread::sleep(ENDPOINT_POLL_INTERVAL);
         }
-        Err(format!(
-            "Daemon did not open {} within 5 seconds; inspect \
-             ~/.local/share/al-lsp/logs/al-lsp.log",
-            endpoint.display()
-        ))
     }
 }
 
@@ -2650,6 +2731,7 @@ mod startup_error_tests {
             Some(&expected_for_test()),
             &mut spawn,
             Duration::from_millis(300),
+            ConnectBudget::new(None),
         );
         let daemon = started
             .lock()
@@ -2671,6 +2753,81 @@ mod startup_error_tests {
         drop(client);
         drop(daemon);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// The handshake deadline was 10 s whatever the caller asked for, read in
+    /// steps of 2 s, and a second connection then waited as long again.
+    #[test]
+    fn a_silent_daemon_costs_no_more_than_the_limit_of_the_caller() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let sock = unique_sock();
+        let lock = sock.with_extension("lock");
+        let daemon =
+            FakeDaemon::start_answering_after(&sock, expected_for_test(), Duration::from_secs(3));
+        let mut spawn = |_root: &Path, _endpoint: &Path| Err("nothing to spawn".to_string());
+
+        let started = std::time::Instant::now();
+        let result = DaemonClient::connect_checked_within(
+            &std::env::temp_dir(),
+            &sock,
+            &lock,
+            Some(&expected_for_test()),
+            &mut spawn,
+            HANDSHAKE_TIMEOUT,
+            ConnectBudget::new(Some(Duration::from_millis(300))),
+        );
+        let elapsed = started.elapsed();
+        drop(daemon);
+        let _ = std::fs::remove_file(&sock);
+
+        let error = result.err().expect("the daemon was silent");
+        assert!(error.contains("did not answer the handshake"), "{error}");
+        assert!(elapsed < Duration::from_millis(1500), "waited {elapsed:?}");
+    }
+
+    /// A process that takes the lock and fails leaves the start to the next
+    /// client, which waited for the endpoint until its time was up.
+    #[test]
+    fn a_waiting_client_starts_the_daemon_when_the_lock_holder_gives_up() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let sock = unique_sock();
+        let lock = sock.with_extension("lock");
+        assert!(matches!(
+            try_acquire_spawn_lock(&lock),
+            Ok(SpawnLockResult::Acquired(_))
+        ));
+        let holder = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::remove_file(lock).expect("release the lock");
+            })
+        };
+
+        let mut daemon = None;
+        let mut spawn = |_root: &Path, endpoint: &Path| {
+            daemon = Some(FakeDaemon::start(endpoint, expected_for_test()));
+            let stream = UnixStream::connect(endpoint).map_err(|e| e.to_string())?;
+            Ok(test_stream(stream))
+        };
+        let started = std::time::Instant::now();
+        let result = DaemonClient::connect_checked(
+            &std::env::temp_dir(),
+            &sock,
+            &lock,
+            Some(&expected_for_test()),
+            &mut spawn,
+        );
+        let elapsed = started.elapsed();
+        holder.join().expect("the holder ran");
+        let connected = result.map(drop);
+        assert!(daemon.is_some(), "the waiting client started the daemon");
+        drop(daemon);
+        let _ = std::fs::remove_file(&sock);
+
+        connected.expect("connect");
+        assert!(elapsed < Duration::from_secs(3), "waited {elapsed:?}");
+        assert!(!lock.exists(), "the lock is released");
     }
 
     /// A daemon built before this check existed answers "Unknown method", and

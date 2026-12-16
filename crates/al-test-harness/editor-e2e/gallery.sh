@@ -6,6 +6,7 @@
 #
 #   gallery.sh                 # the curated default set (one per object kind)
 #   gallery.sh src/Foo.al ...  # an explicit file list
+#   gallery.sh --symbols DIR [FILE ...]  # symbol packages for the fixture, which has none
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -25,8 +26,9 @@ DEFAULT_FILES=(
   src/Interface50100.al
   src/PageExtension50100.al
   src/CodeunitWithEvents.al
-  src/ErrorCases.al
 )
+SYMBOLS=()
+if [[ "${1:-}" == --symbols ]]; then SYMBOLS=(--symbols "${2:?--symbols needs a folder}"); shift 2; fi
 FILES=("$@")
 [[ ${#FILES[@]} -eq 0 ]] && FILES=("${DEFAULT_FILES[@]}")
 
@@ -44,7 +46,7 @@ ok=0; fail=0
 for f in "${FILES[@]}"; do
   name="$(basename "$f" .al)"
   echo "=== compare: $f ==="
-  if bash "$HERE/drive.sh" --compare --file "$f" --out "$OUTDIR/$name-compare.png" >/dev/null 2>&1; then
+  if bash "$HERE/drive.sh" --compare "${SYMBOLS[@]}" --file "$f" --out "$OUTDIR/$name-compare.png" > "$OUTDIR/$name.log" 2>&1; then
     echo "  ok -> $name-compare.png"; ok=$((ok+1))
     {
       echo "## $name (\`$f\`)"
@@ -53,8 +55,8 @@ for f in "${FILES[@]}"; do
       echo
     } >> "$REPORT"
   else
-    echo "  FAILED: $f"; fail=$((fail+1))
-    echo "## $name (\`$f\`) — comparison FAILED" >> "$REPORT"
+    echo "  FAILED: $f"; grep '^FAIL:' "$OUTDIR/$name.log"; fail=$((fail+1))
+    echo "## $name (\`$f\`): comparison FAILED, see [$name.log](./$name.log)" >> "$REPORT"
     echo >> "$REPORT"
   fi
 done

@@ -412,9 +412,7 @@ fn sites_of<T>(
             }
             return;
         }
-        if matches!(node.kind(), "identifier" | "quoted_identifier")
-            && call_site::is_call_site(node)
-        {
+        if call_site::is_call_site(node) {
             call_sites.push(node.range());
         }
     });

@@ -4,7 +4,9 @@ use super::super::containment::{
     resolve_output_param_within_project, resolve_param_within_project, stage_outputs,
 };
 use super::super::PathRejection;
-use super::super::{optional_bool_param, optional_bounded_usize_param, rpc_error};
+use super::super::{
+    optional_bool_param, optional_bounded_usize_param, optional_non_empty_string, rpc_error,
+};
 use super::ERR_NO_PROJECT;
 use al_bc::output_set::{check_targets, OutputTarget};
 use al_protocol::jsonrpc::{error_codes, Response};
@@ -20,26 +22,6 @@ fn optional_timeout_ms(params: &serde_json::Value) -> Result<Option<u64>, String
     }
     optional_bounded_usize_param(params, "timeoutMs", 0, MAX_TIMEOUT_MS as usize)
         .map(|value| Some(value as u64))
-}
-
-fn optional_non_empty_string<'a>(
-    params: &'a serde_json::Value,
-    key: &str,
-) -> Result<Option<&'a str>, String> {
-    match params.get(key) {
-        None => Ok(None),
-        Some(value) => {
-            let value = value
-                .as_str()
-                .ok_or_else(|| format!("'{key}' must be a string when supplied"))?
-                .trim();
-            if value.is_empty() {
-                Err(format!("'{key}' must not be empty"))
-            } else {
-                Ok(Some(value))
-            }
-        }
-    }
 }
 
 fn optional_array<'a>(

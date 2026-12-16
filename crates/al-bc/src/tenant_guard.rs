@@ -174,12 +174,27 @@ fn lookup(
     })
 }
 
+/// The refusal when the launch configuration is there and names no tenant.
+#[must_use]
+pub fn no_configured_tenant() -> TenantRefused {
+    refuse(
+        "the launch configuration has no `tenant`. Set `tenant` to the tenant GUID of the \
+         environment. It is never defaulted.",
+    )
+}
+
+/// The refusal when the caller typed no tenant.
+#[must_use]
+pub fn no_typed_tenant() -> TenantRefused {
+    refuse(
+        "pass --tenant <GUID>, or --ask-tenant to be asked for it in a terminal. The tenant is \
+         never taken from launch.json, a saved login or an earlier run.",
+    )
+}
+
 fn config_guid(config_tenant: Option<&str>) -> Result<String, TenantRefused> {
     let Some(config) = config_tenant.map(str::trim).filter(|t| !t.is_empty()) else {
-        return Err(refuse(
-            "the launch configuration has no `tenant`. Set `tenant` to the tenant GUID of the \
-             environment. It is never defaulted.",
-        ));
+        return Err(no_configured_tenant());
     };
     if !is_guid(config) || config.eq_ignore_ascii_case("default") {
         return Err(refuse(format!(
@@ -199,10 +214,7 @@ pub fn require(
     registry: &Registry,
 ) -> Result<TenantInfo, TenantRefused> {
     let Some(typed) = cli_tenant.map(str::trim).filter(|t| !t.is_empty()) else {
-        return Err(refuse(
-            "pass --tenant <GUID>. The tenant is never taken from launch.json, a saved login or \
-             an earlier run.",
-        ));
+        return Err(no_typed_tenant());
     };
     if !is_guid(typed) {
         return Err(refuse(format!(
@@ -401,6 +413,17 @@ pub fn banner_for(tenant: &str, purpose: Option<&str>) -> Option<String> {
         }
         .banner(),
     )
+}
+
+/// Whether the registry lists `tenant` as one that needs a purpose.
+#[must_use]
+pub fn purpose_required(tenant: &str) -> bool {
+    current_registry().is_ok_and(|registry| {
+        registry
+            .entries
+            .get(&tenant.trim().to_ascii_lowercase())
+            .is_some_and(|entry| entry.kind.as_deref() != Some("demo"))
+    })
 }
 
 /// The refusal for a cloud configuration or request that names no tenant at

@@ -19,6 +19,8 @@ mod coverage_tests;
 #[cfg(test)]
 mod gap_tests;
 #[cfg(test)]
+mod implicit_call_tests;
+#[cfg(test)]
 mod optional_result_tests;
 #[cfg(test)]
 mod records_tests;

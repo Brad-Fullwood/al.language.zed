@@ -1,43 +1,26 @@
 //! Refuses a rename that would change what a name refers to.
 //!
-//! A bare name in AL code refers to the first of these that declares it:
-//!
-//! 1. a member of the record of an enclosing `with` statement
-//! 2. a local variable, parameter or named return value
-//! 3. a member of the implicit record of a page, report data item or
-//!    `TableNo` codeunit
-//! 4. a global variable or procedure of the object
-//! 5. a field of the table that holds the code
-//! 6. a system function or an object
-//!
-//! `Name(` is a call and skips variables and fields. The order was checked
-//! against the Microsoft compiler (18.0.43.1464): each step with two
-//! declarations of one name and types that only one of them accepts.
+//! `al_syntax::binding` states which declaration a bare name in AL code refers
+//! to.
 //!
 //! A rename changes a meaning in two ways. A use that the rename edits can
 //! meet a nearer declaration of the new name, and a use that the rename leaves
 //! alone can meet the renamed declaration. The code compiles in both cases
 //! when the types agree, so the rename is refused and names the use.
 
+use al_syntax::binding::{
+    ancestors, field_argument, implicit_records, in_code, is_bare_use, is_call, is_name_node,
+    is_table, object_property, outermost_name, table_name, with_records, Reach, RecordScope,
+};
 use al_syntax::IdentifierText;
 use url::Url;
 
-use super::{is_member_access, BindKey, RenameError};
+use super::{BindKey, RenameError};
 use crate::queries::{Position, Range};
 use crate::resolution::{self, ResolvedMemberKind, ResolvedType};
 use al_syntax::type_resolver::{TypeResolver, VariableScope};
 use al_workspace::{Workspace, WorkspaceStateError};
 use tree_sitter::{Node, Tree};
-
-/// Where a bare name finds its declaration, nearest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Reach {
-    With,
-    Local,
-    ImplicitRecord,
-    Object,
-    OwnField,
-}
 
 /// The nearest declaration of a name at one use.
 struct Binding {
@@ -384,60 +367,18 @@ impl<'a> File<'a> {
     /// variable, nearest first. Empty in a table, whose own fields come after
     /// its globals.
     fn implicit_tables(&self, node: Node<'a>) -> Vec<String> {
-        let mut tables = Vec::new();
-        let mut trigger = None;
-        for ancestor in ancestors(node) {
-            match ancestor.kind() {
-                "trigger_declaration" => {
-                    trigger = ancestor
-                        .child_by_field_name("name")
-                        .and_then(|name| self.clean(name));
-                }
-                "object_section" => tables.extend(self.dataitem_table(ancestor)),
-                "object_declaration" => {
-                    let kind = ancestor.child_by_field_name("kind").map(|kind| kind.kind());
-                    match kind {
-                        Some("kw_table" | "kw_tableextension") => return Vec::new(),
-                        Some("kw_codeunit") => {
-                            if trigger.as_deref().is_some_and(|t| same_name(t, "OnRun")) {
-                                tables.extend(object_property(ancestor, self.source(), "TableNo"));
-                            }
-                        }
-                        Some("kw_pageextension") => tables.extend(self.extended_table(ancestor)),
-                        _ => {
-                            tables.extend(object_property(ancestor, self.source(), "SourceTable"));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        tables
-    }
-
-    /// The table of a `dataitem(Name; Table)` section.
-    fn dataitem_table(&self, section: Node<'a>) -> Option<String> {
-        let keyword = section.child(0)?.utf8_text(self.source()).ok()?;
-        if !same_name(keyword, "dataitem") {
-            return None;
-        }
-        let mut cursor = section.walk();
-        let header = section
-            .children(&mut cursor)
-            .find(|child| child.kind() == "parenthesized_block")?;
-        let mut header_cursor = header.walk();
-        let table = header
-            .named_children(&mut header_cursor)
-            .skip_while(|child| child.kind() != "semicolon")
-            .filter(|child| child.kind() != "semicolon")
-            .last()?;
-        self.clean(table)
+        implicit_records(node, self.source())
+            .into_iter()
+            .filter_map(|record| match record {
+                RecordScope::Table(table) => Some(table),
+                RecordScope::SourceTableOf(page) => self.source_table(&page),
+                RecordScope::With(_) | RecordScope::Base(_) => None,
+            })
+            .collect()
     }
 
     /// The source table of the page that a page extension extends.
-    fn extended_table(&self, extension: Node<'a>) -> Option<String> {
-        let page = al_syntax::object_extends_target(extension, self.source())?;
-        let page = page.rsplit('.').next().unwrap_or(&page);
+    fn source_table(&self, page: &str) -> Option<String> {
         if let Some(path) = self.workspace.file_index.object_path(page) {
             let entry = self.workspace.file_index.cached_parse_entry(&path)?;
             let source = entry.0.as_bytes();
@@ -473,90 +414,28 @@ impl<'a> File<'a> {
     /// called record, as `Amount` in `Entry.SetRange(Amount, 0)`. AL looks it
     /// up in the record, past any variable of that name.
     fn is_field_argument(&self, node: Node<'a>) -> bool {
-        self.field_argument(node).unwrap_or(false)
-    }
-
-    fn field_argument(&self, node: Node<'a>) -> Option<bool> {
-        // name -> primary -> postfix -> unary -> expression -> expression_list
-        let mut argument = node;
-        while argument.kind() != "expression" {
-            argument = argument.parent()?;
-            if argument.byte_range() != node.byte_range() {
-                return Some(false);
-            }
-        }
-        let list = argument.parent()?;
-        let call = list.parent()?.parent()?;
-        if list.kind() != "expression_list" {
-            return Some(false);
-        }
-        let first = list.child(0)? == argument;
-        let postfix = call.parent()?;
-        let method = match call.kind() {
-            "member_call_suffix" => call.child_by_field_name("member")?,
-            "call_suffix" => call.prev_named_sibling()?,
-            _ => return Some(false),
+        let Some(argument) = field_argument(node, self.source()) else {
+            return false;
         };
-        let method_name = self.clean(method)?;
-        let takes_field = FIELD_ARGUMENTS
-            .iter()
-            .any(|(name, every)| same_name(name, &method_name) && (first || *every));
-        if !takes_field {
-            return Some(false);
-        }
-        if call.kind() == "call_suffix" {
+        let position = self.position(node);
+        let Some(receiver) = argument.receiver_text(self.source()) else {
             // `SetRange(Amount)` on the implicit record.
-            let implicit = self
-                .resolver
-                .resolve_type("Rec", self.position(node).into());
-            return Some(implicit.is_some() || !self.implicit_tables(node).is_empty());
-        }
-        let receiver = self
-            .text
-            .get(postfix.start_byte()..call.start_byte())
-            .unwrap_or_default();
-        let receiver = resolution::resolve_expression_type(
+            return self.resolver.resolve_type("Rec", position.into()).is_some()
+                || !self.implicit_tables(node).is_empty();
+        };
+        resolution::resolve_expression_type(
             self.workspace,
             self.uri,
             self.text,
             self.tree,
             receiver,
-            self.position(node),
+            position,
         )
         .ok()
-        .flatten();
-        Some(receiver.is_some_and(|receiver| same_name(&receiver.type_name, "Record")))
+        .flatten()
+        .is_some_and(|receiver| same_name(&receiver.type_name, "Record"))
     }
 }
-
-/// Record methods that take field names, and whether every argument is one.
-const FIELD_ARGUMENTS: &[(&str, bool)] = &[
-    ("AddLoadFields", true),
-    ("AreFieldsLoaded", true),
-    ("CalcFields", true),
-    ("CalcSums", true),
-    ("CopyFilter", false),
-    ("FieldActive", false),
-    ("FieldCaption", false),
-    ("FieldError", false),
-    ("FieldName", false),
-    ("FieldNo", false),
-    ("GetAscending", false),
-    ("GetFilter", false),
-    ("GetRangeMax", false),
-    ("GetRangeMin", false),
-    ("LoadFields", true),
-    ("ModifyAll", false),
-    ("Relation", false),
-    ("SetAscending", false),
-    ("SetAutoCalcFields", true),
-    ("SetCurrentKey", true),
-    ("SetFilter", false),
-    ("SetLoadFields", true),
-    ("SetRange", false),
-    ("TestField", false),
-    ("Validate", false),
-];
 
 /// What the rename changes: where the symbol is declared, whether a call can
 /// reach it, and the node in which a bare name finds it.
@@ -731,122 +610,6 @@ impl<'a> Declared<'a> {
                     .map(|name| (name, "procedure"))
             })
     }
-}
-
-fn ancestors<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    std::iter::successors(node.parent(), |n| n.parent())
-}
-
-/// The record expression of each `with` statement whose body holds `node`,
-/// innermost first.
-fn with_records<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    ancestors(node)
-        .filter(|n| n.kind() == "with_statement")
-        .filter_map(|with| with.child_by_field_name("value"))
-        .filter(move |value| value.end_byte() < node.end_byte())
-}
-
-fn is_table(object: Node) -> bool {
-    object
-        .child_by_field_name("kind")
-        .is_some_and(|kind| matches!(kind.kind(), "kw_table" | "kw_tableextension"))
-}
-
-/// The name of the table that `object` declares or extends.
-fn table_name(object: Node, source: &[u8]) -> Option<String> {
-    al_syntax::object_extends_target(object, source)
-        .or_else(|| al_syntax::node_text_clean(object.child_by_field_name("name")?, source))
-}
-
-/// A node that spells a name. `Report` and `Text` are keywords that can also
-/// name a variable.
-fn is_name_node(node: Node) -> bool {
-    matches!(
-        node.kind(),
-        "identifier"
-            | "quoted_identifier"
-            | "name"
-            | "name_or_keyword"
-            | "object_keyword"
-            | "type_keyword"
-            | "metadata_keyword"
-            | "property_keyword"
-            | "keyword"
-    )
-}
-
-/// The widest name node with the span of `node`.
-fn outermost_name(mut node: Node) -> Node {
-    while let Some(parent) = node.parent() {
-        if !is_name_node(parent) || parent.byte_range() != node.byte_range() {
-            break;
-        }
-        node = parent;
-    }
-    node
-}
-
-/// Whether `node` is in the statements of a procedure or trigger.
-fn in_code(node: Node) -> bool {
-    ancestors(node).any(|n| n.kind() == "begin_end_block")
-}
-
-/// Whether `node` is a use that AL looks up from the code around it, and
-/// not a declaration, a type or a member after `.` or `::`.
-fn is_bare_use(node: Node, source: &[u8]) -> bool {
-    if is_member_access(node) {
-        return false;
-    }
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "primary_expression" => true,
-        "for_statement" | "foreach_statement" => {
-            parent.child_by_field_name("iterator") == Some(node)
-        }
-        // An index or a property value is a flat list of tokens.
-        "bracketed_block" | "parenthesized_block" | "braced_block" | "property_assignment" => {
-            let after_access = node
-                .prev_sibling()
-                .and_then(|before| before.utf8_text(source).ok())
-                .is_some_and(|before| matches!(before, "." | "::"));
-            !after_access && parent.child_by_field_name("name") != Some(node)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `node` is followed by an argument list.
-fn is_call(node: Node) -> bool {
-    let callee = match node.parent() {
-        Some(parent) if parent.kind() == "primary_expression" => parent,
-        _ => node,
-    };
-    callee
-        .next_sibling()
-        .is_some_and(|next| matches!(next.kind(), "call_suffix" | "parenthesized_block"))
-}
-
-/// The object name in a property of `object`, as `Customer` in
-/// `SourceTable = Customer;`.
-fn object_property(object: Node, source: &[u8], property: &str) -> Option<String> {
-    let body = object.child_by_field_name("body")?;
-    let mut cursor = body.walk();
-    let value = body
-        .children(&mut cursor)
-        .filter(|child| child.kind() == "property_assignment")
-        .find(|child| {
-            child
-                .child_by_field_name("name")
-                .and_then(|name| name.utf8_text(source).ok())
-                .is_some_and(|name| same_name(name, property))
-        })?
-        .child_by_field_name("value")?
-        .utf8_text(source)
-        .ok()?;
-    let table = al_syntax::clean_identifier(value.trim());
-    (!table.is_empty()).then_some(table)
 }
 
 #[cfg(test)]

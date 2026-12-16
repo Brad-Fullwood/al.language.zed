@@ -19,13 +19,14 @@
 //! with no terminal is addressed to a script or an agent.
 
 use std::fmt::Write as _;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use al_project::trust;
 
-use super::{path_text, print_json, report_error, terminal_lines, terminal_text};
+use super::terminal::ask;
+use super::{path_text, print_json, report_error, terminal_text};
 
 /// What a person types to record the trust.
 const CONFIRMATION: &str = "yes";
@@ -215,52 +216,15 @@ fn confirmation_needed(
     Ok(false)
 }
 
-/// Ask the terminal, not stdin.
-///
-/// stdin can be a pipe while the process still has a controlling terminal, and
-/// a pipe is what a hook or an agent's shell hands over. Reading `/dev/tty`
-/// (`CONIN$` on Windows) reaches the keyboard or nothing.
 fn ask_the_terminal(prompt: &str) -> Result<bool, String> {
-    let mut terminal = open_terminal().map_err(|error| {
+    let answer = ask(prompt).map_err(|error| {
         format!(
-            "{} could not open this session's terminal to ask ({error}). Run it yourself in a \
+            "{} could not ask on this session's terminal ({error}). Run it yourself in a \
              terminal.",
             trust::TRUST_COMMAND
         )
     })?;
-    write!(terminal, "{}", terminal_lines(prompt))
-        .and_then(|()| terminal.flush())
-        .map_err(|error| format!("could not write the question to the terminal: {error}"))?;
-
-    let mut answer = String::new();
-    std::io::BufReader::new(terminal)
-        .read_line(&mut answer)
-        .map_err(|error| format!("could not read the answer from the terminal: {error}"))?;
-    Ok(answer.trim() == CONFIRMATION)
-}
-
-#[cfg(unix)]
-fn open_terminal() -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-}
-
-#[cfg(windows)]
-fn open_terminal() -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("CONIN$")
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_terminal() -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform has no terminal device to ask",
-    ))
+    Ok(answer == CONFIRMATION)
 }
 
 fn grant_trust(root: &Path, unattended: Unattended<'_>, json: bool) -> ExitCode {

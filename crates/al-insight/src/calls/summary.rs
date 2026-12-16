@@ -9,6 +9,7 @@
 //! path uses, so both paths give the same graph.
 
 use super::*;
+use al_syntax::binding::RecordScope;
 use al_syntax::IdentifierText;
 
 /// What the graph and transaction lint read from one parsed source file.
@@ -40,7 +41,8 @@ pub struct ObjectSummary {
     /// name, in document order: each field's `OnValidate`, each overload.
     pub calls: SortedMap<CompactString, Box<[ProcedureCalls]>>,
     /// The calls in the section heads of the object (page `field(...; Expr)`,
-    /// report `column(...; Expr)`). The object is their caller.
+    /// report `column(...; Expr)`) and in its expression properties. The
+    /// object is their caller.
     #[serde(default)]
     pub head_calls: ProcedureCalls,
     /// The effects of every procedure and trigger of this object, in the
@@ -65,6 +67,7 @@ impl SourceFileSummary {
                 count_call_suffixes(node, &mut call_suffixes);
                 let procedures = procedure_decls_in_node(node, bytes);
                 let mut calls = Vec::new();
+                let scope = ObjectScope::new(node, source);
                 let mut declarations = procedures_by_name(node, bytes);
                 for decl in &procedures {
                     let key = decl.name.as_str().identifier_key();
@@ -73,7 +76,7 @@ impl SourceFileSummary {
                     };
                     let declared: Box<[ProcedureCalls]> = nodes
                         .into_iter()
-                        .map(|proc_node| ProcedureCalls::from_node(proc_node, source))
+                        .map(|proc_node| ProcedureCalls::from_node(proc_node, &scope))
                         .collect();
                     calls.push((CompactString::from(key), declared));
                 }
@@ -85,7 +88,7 @@ impl SourceFileSummary {
                     call_suffixes,
                     procedures: procedures.into_boxed_slice(),
                     calls: calls.into_iter().collect(),
-                    head_calls: ProcedureCalls::from_object_heads(node, source),
+                    head_calls: ProcedureCalls::from_object_heads(&scope),
                     effects: node_effect_sites(node, tree, source).into_boxed_slice(),
                 }
             })
@@ -132,12 +135,35 @@ impl SourceFileSummary {
                 CallSite::CodeunitRun { target } => name(target),
             }
         }
+        fn bare(uses: &BareUses) -> usize {
+            vec(&uses.records)
+                + uses
+                    .records
+                    .iter()
+                    .map(|record| match record {
+                        RecordScope::With(text)
+                        | RecordScope::Table(text)
+                        | RecordScope::SourceTableOf(text)
+                        | RecordScope::Base(text) => text.capacity(),
+                    })
+                    .sum::<usize>()
+                + vec(&uses.names)
+                + uses.names.iter().map(|(used, _)| name(used)).sum::<usize>()
+        }
         fn calls(calls: &ProcedureCalls) -> usize {
             std::mem::size_of_val(&*calls.call_sites)
                 + calls.call_sites.iter().map(site).sum::<usize>()
                 + name_pairs(&calls.record_vars)
                 + name_pairs(&calls.object_vars)
                 + names(&calls.object_var_kinds)
+                + names(&calls.member_uses)
+                + calls
+                    .member_uses
+                    .iter()
+                    .map(|(_, members)| vec(members) + members.iter().map(name).sum::<usize>())
+                    .sum::<usize>()
+                + vec(&calls.bare_uses)
+                + calls.bare_uses.iter().map(bare).sum::<usize>()
         }
         fn effect(effect: &EffectSite) -> usize {
             effect.label.capacity()

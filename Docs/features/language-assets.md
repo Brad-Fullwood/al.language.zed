@@ -30,7 +30,7 @@ files, snippets, themes, and JSON schemas for project files.
 | `injections.scm` | language injection points |
 | `overrides.scm` | marks comments and strings as the `comment` and `string` scopes, which the `not_in` bracket rules in `config.toml` read |
 | `semantic_token_rules.json` | maps the LSP semantic token types (from `al-lsp`) to Zed theme classes, each the style Microsoft's AL extension gives the same construct (e.g. `builtinType→@type.builtin.al`, `tableField→@variable.other.member`, `excludedCode→@comment.unused`). The `.al` classes are defined by the BC themes and fall back to their generic prefix in other themes |
-| `tasks.json` | the AL task list Zed's task picker shows: compile, package, download symbols, authenticate, project-wide lint and format, dependency queries, project analysis reports, workspace fixups and test runs, all `al-explorer` subcommands. Work on the symbol or line under the cursor (subscribers of an event, the source of a subscriber, composed objects, impact, suggested events, sorting members) is a code lens or code action on that line instead, so it cannot run in the wrong place |
+| `tasks.json` | the AL task list Zed's task picker shows: compile, package, download symbols, authenticate, project-wide lint and format, dependency queries, project analysis reports, workspace fixups and test runs, all `al-explorer` subcommands. The tasks that connect to a cloud tenant ask for its GUID in their terminal (`--ask-tenant`). Work on the symbol or line under the cursor (subscribers of an event, the source of a subscriber, composed objects, impact, suggested events, sorting members) is a code lens or code action on that line instead, so it cannot run in the wrong place |
 | `runnables.scm` | one inline run button next to each procedure of a codeunit that has a `[Test]` attribute, with the attribute name in any case, tagged `al-test`. Other attributes on the same procedure, such as `[HandlerFunctions]` or `[TestPermissions]`, add no second button. The button runs the task `AL: Run Test <procedure name>` (`AL: Run Test $ZED_CUSTOM_method` in `tasks.json`), which passes the codeunit id and the procedure name (`$ZED_CUSTOM_codeunit`, `$ZED_CUSTOM_method`) to `al-explorer test-run --method`. The button appears only when the procedure name holds letters with their combining marks, digits, spaces, `_`, `-` and `.`, inside the double quotes of a quoted name, and does not start with `-`. A name with any other character gets no button. Zed runs the task as one command line through the user's shell, which reads the name, so the name rule keeps shell syntax out of that line, and a name that starts with `-` would read as an option of `al-explorer` |
 
 ### `al-explorer` must be on `PATH`
@@ -50,7 +50,16 @@ resolve only once `al-explorer` is on `PATH`. Run `make install`, which copies `
 it installs a release (`prune_release_dirs` in `src/lib.rs`).
 
 Until that is done the task entries appear in the picker and fail with "command not found". The
-same operations are also available without `PATH` through LSP commands (`al.downloadSymbols`,
+server looks for `al-explorer` when a project opens: on the `PATH` Zed gives it, and on Linux and
+macOS also through the login shell that runs the tasks. When neither has it, one message per user
+gives the install step for the platform and shell and a button that opens the
+report described below. The task **AL: Doctor** is an `al-explorer`
+command too, so a new install starts with the code action of the same name in an AL file
+(`al.doctor`). It opens a report about the server, the project, ALTool, the .NET SDK, the index and
+`al-explorer`, with the install step for what is missing. Remove `al-lsp/.explorer-notice-shown` in
+the user data folder to see the message again.
+
+The same operations are also available without `PATH` through LSP commands (`al.downloadSymbols`,
 `al.compile`, …) and the resolved **AL Tools** MCP server, neither of which needs the sidecar.
 
 ## Snippets
@@ -75,7 +84,7 @@ via `json.schemas`, see [`examples/zed-settings.jsonc`](../../examples/zed-setti
 | Schema | Validates | Highlights |
 | --- | --- | --- |
 | `app.json` | the app manifest | required id/name/publisher/version. Runtime, target, dependencies, features, idRanges, resourceExposurePolicy, launch, marketplace metadata |
-| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.5.0: the extension builds against Zed extension API 0.7 |
+| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.5.1: the extension builds against Zed extension API 0.7 |
 | `ruleset.json` | `*.ruleset.json` | per-code severity overrides (Error/Warning/Hidden/Info/None) |
 | `alarch.json` | `.alarch.json` | native architecture lint rules, object-kind scopes, and literal/regex matching |
 | `appsourcecop.json` | `AppSourceCop.json` | AppSourceCop severity + per-rule config |
