@@ -169,6 +169,16 @@ mod tests {
         let (seen_tx, seen) = std::sync::mpsc::channel();
         let task = tokio::spawn(cancellable(async move {
             spawn_blocking(move || {
+                let source = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(source.path(), b"too large").unwrap();
+                let refusal = al_types::regular_file::read_regular_capped(
+                    source.path(),
+                    4,
+                    "read breakpoint source",
+                )
+                .unwrap_err();
+                assert!(refusal.to_string().contains("read breakpoint source"));
+                assert!(!al_project::cancel::cancelled());
                 started_tx.send(()).ok();
                 let start = Instant::now();
                 while !al_project::cancel::cancelled() && start.elapsed() < Duration::from_secs(30)
