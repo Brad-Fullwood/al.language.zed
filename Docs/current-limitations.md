@@ -105,7 +105,9 @@ live in [ROADMAP.md](../ROADMAP.md).
   catchable error.
 - Record errors of Get, Insert, Modify, Delete, Rename, the Find methods, TestField, FieldError
   and the TableRelation check of Validate give the server text, with the table and field
-  captions and the key values, and carry the server error code.
+  captions and the key values. Each error a server row pins carries the code `GetLastErrorCode`
+  gives on the server. `GetLastErrorCode` after an error whose code no server row pins is not run
+  locally.
 - Some builtins give another result than a Business Central server. Each one is listed with its
   reason in `crates/al-runtime/tests/fixtures/builtins_open.txt`. Among them: `Power` and Decimal
   division keep 28 digits where the server rounds, `JsonObject.WriteTo` writes a Decimal without

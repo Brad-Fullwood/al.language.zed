@@ -932,9 +932,10 @@ pub(crate) fn eval_call_parts(
                             apply_var_writebacks(args_node, &elements, source, stack, ctx)
                                 .unwrap_or(Eval::Normal(Value::Boolean(true)))
                         }
-                        Ok(None) if statement => {
-                            crate::interpreter::eval_error(records::DICTIONARY_KEY_NOT_FOUND)
-                        }
+                        Ok(None) if statement => crate::interpreter::coded_error(
+                            records::DICTIONARY_KEY_NOT_FOUND,
+                            "KeyNotFound",
+                        ),
                         Ok(None) => Eval::Normal(Value::Boolean(false)),
                         Err(error) => crate::interpreter::unsupported_error(error),
                     };

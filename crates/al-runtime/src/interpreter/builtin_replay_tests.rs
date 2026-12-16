@@ -230,12 +230,24 @@ fn cases_codeunit(fixture: &Fixture) -> String {
             "    begin\n        {}\n    end;\n\n",
             row.statements
         ));
+        // The row's error as asserterror catches it, read back the way the
+        // server probe read it.
+        source.push_str(&format!(
+            "    procedure {}() Res: Text\n    begin\n        asserterror {}();\n        \
+             Res := GetLastErrorText() + '|' + GetLastErrorCode();\n    end;\n\n",
+            caught_procedure_name(index),
+            procedure_name(index)
+        ));
     }
     source.push_str("}\n");
     source
 }
 
-fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
+fn caught_procedure_name(index: usize) -> String {
+    format!("E{:03}", index + 1)
+}
+
+fn cases_workspace(fixture: &Fixture) -> Arc<Workspace> {
     let workspace = Arc::new(Workspace::new());
     workspace.file_index.add_file(
         std::path::PathBuf::from("/ws/ServerObjects.al"),
@@ -245,6 +257,11 @@ fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
         std::path::PathBuf::from("/ws/ChkBuiltinCases.al"),
         cases_codeunit(fixture),
     );
+    workspace
+}
+
+fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
+    let workspace = cases_workspace(fixture);
     (0..fixture.rows.len())
         .map(|index| {
             let mut ctx = DispatchCtx::new_with_records(workspace.clone(), Default::default());
@@ -266,6 +283,44 @@ fn local_outcomes(fixture: &Fixture) -> Vec<Outcome> {
             }
         })
         .collect()
+}
+
+/// Each error row whose local error matches the server's: `asserterror`
+/// catches it, and `GetLastErrorText` and `GetLastErrorCode` give the text
+/// and code the server probe read after the same error.
+#[test]
+fn every_matching_error_row_is_caught_by_asserterror_with_its_code() {
+    let fixture = fixture();
+    let workspace = cases_workspace(&fixture);
+    let mut checked = 0;
+    for (index, (row, local)) in fixture
+        .rows
+        .iter()
+        .zip(local_outcomes(&fixture))
+        .enumerate()
+    {
+        let Outcome::Error(text, Some(code)) = &row.server else {
+            continue;
+        };
+        if !row.server.matched_by(&local) {
+            continue;
+        }
+        let mut ctx = DispatchCtx::new_with_records(workspace.clone(), Default::default());
+        let caught = dispatch_call(
+            Some("Chk Builtin Cases"),
+            &caught_procedure_name(index),
+            vec![],
+            &mut ctx,
+        );
+        match caught {
+            Eval::Normal(Value::Text(result)) | Eval::Exit(Value::Text(result)) => {
+                assert_eq!(result, format!("{text}|{code}"), "row {}", row.id)
+            }
+            other => panic!("row {}: asserterror gave {other:?}", row.id),
+        }
+        checked += 1;
+    }
+    assert!(checked >= 100, "only {checked} error rows were checked");
 }
 
 #[test]

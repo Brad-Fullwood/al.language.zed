@@ -313,13 +313,16 @@ pub(crate) fn dispatch_call_scoped(
                     }
                     // Server rows evaluate.int.bad.stmt, evaluate.int.decimal,
                     // evaluate.bool.bad and evaluate.date.bad (builtins_server.txt).
-                    Ok(_) if statement => eval_error(super::evaluate::failure_text(
-                        &args[0],
-                        match &args[1] {
-                            Value::Text(t) | Value::Code(t) => t.as_str(),
-                            _ => "",
-                        },
-                    )),
+                    Ok(_) if statement => crate::interpreter::coded_error(
+                        super::evaluate::failure_text(
+                            &args[0],
+                            match &args[1] {
+                                Value::Text(t) | Value::Code(t) => t.as_str(),
+                                _ => "",
+                            },
+                        ),
+                        "Evaluate",
+                    ),
                     Ok(_) => Eval::Normal(Value::Boolean(false)),
                     Err(error) => error,
                 };
@@ -340,6 +343,22 @@ pub(crate) fn dispatch_call_scoped(
                     .map(|error| error.message.clone())
                     .unwrap_or_default();
                 return Eval::Normal(Value::Text(text));
+            }
+            "getlasterrorcode" => {
+                if !args.is_empty() {
+                    return eval_error("GetLastErrorCode expects no arguments");
+                }
+                return match &ctx.last_error {
+                    None => Eval::Normal(Value::Text(String::new())),
+                    Some(error) => match &error.code {
+                        Some(code) => Eval::Normal(Value::Text(code.clone())),
+                        None => crate::interpreter::unsupported_error(format!(
+                            "GetLastErrorCode of an error whose server code the local runtime \
+                             does not know: {}",
+                            error.message
+                        )),
+                    },
+                };
             }
             "clearlasterror" => {
                 if !args.is_empty() {
@@ -513,6 +532,7 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
     "random",
     "randomize",
     "getlasterrortext",
+    "getlasterrorcode",
     "clearlasterror",
     "clear",
 ];
@@ -679,6 +699,7 @@ mod tests {
             "Random",
             "Randomize",
             "GetLastErrorText",
+            "GetLastErrorCode",
             "ClearLastError",
             "Clear",
         ];

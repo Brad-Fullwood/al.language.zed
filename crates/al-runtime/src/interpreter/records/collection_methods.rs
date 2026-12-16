@@ -137,7 +137,7 @@ fn list_method_on(
             ))),
             // Server row list.getrange.out (builtins_server.txt).
             Err(_) if matches!(args.as_slice(), [Value::Integer(_), Value::Integer(_)]) => {
-                eval_error(LIST_INVALID_ARGUMENT)
+                crate::interpreter::coded_error(LIST_INVALID_ARGUMENT, "Argument")
             }
             Err(error) => eval_error(error),
         },
@@ -177,7 +177,7 @@ fn list_method_on(
             Ok(index) => Eval::Normal(items[index].clone()),
             // Server rows list.get.out and list.get.zero (builtins_server.txt).
             Err(_) if matches!(args.as_slice(), [Value::Integer(_)]) => {
-                eval_error(LIST_INVALID_ARGUMENT)
+                crate::interpreter::coded_error(LIST_INVALID_ARGUMENT, "ArgumentOutOfRange")
             }
             Err(error) => eval_error(error),
         },
@@ -588,9 +588,9 @@ pub(crate) fn dispatch_text_method(
             // Server row text.substring.zero: .NET receives the start minus one.
             if start < 1 {
                 let index = start.saturating_sub(1);
-                return eval_error(format!(
+                return crate::interpreter::coded_error(format!(
                     "startIndex ('{index}') must be a non-negative value. (Parameter 'startIndex')\r\nActual value was {index}."
-                ));
+                ), "ArgumentOutOfRange");
             }
             if (start as usize) > chars.len() + 1 {
                 return eval_error(format!(
@@ -662,8 +662,9 @@ pub(crate) fn dispatch_text_method(
             }
             // Server row text.remove.pastend (builtins_server.txt).
             if start as usize > chars.len() {
-                return eval_error(
+                return crate::interpreter::coded_error(
                     "startIndex cannot be larger than length of string. (Parameter 'startIndex')",
+                    "ArgumentOutOfRange",
                 );
             }
             let zero = start as usize - 1;
@@ -1047,7 +1048,10 @@ pub(crate) fn dispatch_dict_method(
                 Ok(key_text) => match entries.entry(key_text) {
                     indexmap::map::Entry::Occupied(_) => {
                         // Server row dict.add.dup (builtins_server.txt).
-                        eval_error("An item with the same key has already been added.")
+                        crate::interpreter::coded_error(
+                            "An item with the same key has already been added.",
+                            "Argument",
+                        )
                     }
                     indexmap::map::Entry::Vacant(slot) => {
                         let bytes = entry_bytes(slot.key(), key, value);
@@ -1095,7 +1099,9 @@ pub(crate) fn dispatch_dict_method(
             [key] => match dict_key(key) {
                 Ok(key_text) => match entries.get(&key_text) {
                     Some((_, value)) => Eval::Normal(value.clone()),
-                    None => eval_error(DICTIONARY_KEY_NOT_FOUND),
+                    None => {
+                        crate::interpreter::coded_error(DICTIONARY_KEY_NOT_FOUND, "KeyNotFound")
+                    }
                 },
                 Err(error) => crate::interpreter::unsupported_error(error),
             },

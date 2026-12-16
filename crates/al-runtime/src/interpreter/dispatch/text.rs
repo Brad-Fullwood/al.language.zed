@@ -32,9 +32,9 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
         Some(Value::Integer(n)) => {
             // Server row copystr.neglen (builtins_server.txt).
             if *n < 0 {
-                return eval_error(format!(
+                return crate::interpreter::coded_error(format!(
                     "The value of COPYSTR parameter 3 is outside of the permitted range. The current value is: {n}. The permitted range is: from 0 to 2,147,483,647."
-                ));
+                ), "OutsidePermittedRange");
             }
             *n as usize
         }
@@ -48,9 +48,9 @@ pub(super) fn builtin_copystr(args: &[Value]) -> Eval {
     };
     // Server rows copystr.zero, copystr.zero.var and copystr.zero.code (builtins_server.txt).
     if pos <= 0 {
-        return eval_error(format!(
+        return crate::interpreter::coded_error(format!(
             "The value of COPYSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2048."
-        ));
+        ), "OutsidePermittedRange");
     }
     let pos = pos as usize;
     let chars: Vec<char> = s.chars().collect();
@@ -166,7 +166,10 @@ pub(super) fn builtin_delchr(args: &[Value]) -> Eval {
         Some(v) => return eval_error(format!("DelChr: which must be Text, got {}", v.type_name())),
     };
     if where_.chars().any(|c| !matches!(c, '<' | '>' | '=')) {
-        return eval_error("Incorrect use of the where parameter.");
+        return crate::interpreter::coded_error(
+            "Incorrect use of the where parameter.",
+            "ALSystemString",
+        );
     }
     let in_set = |c: char| which.contains(&c);
     let mut result: &str = &s;
@@ -198,9 +201,9 @@ pub(super) fn builtin_convertstr(args: &[Value]) -> Eval {
     // Server row convertstr.badlen (builtins_server.txt). The check runs before
     // the shadowing below, which drops the strings the message names.
     if from.chars().count() != to.chars().count() {
-        return eval_error(format!(
+        return crate::interpreter::coded_error(format!(
             "ALConvertStr expects 2 strings in the conversion to be of equal length: Converting from {from} to {to}."
-        ));
+        ), "InvalidStringFormat");
     }
     let from: Vec<char> = from.chars().collect();
     let to: Vec<char> = to.chars().collect();
@@ -225,30 +228,39 @@ pub(super) fn builtin_padstr(args: &[Value]) -> Eval {
     if length < 0 {
         return eval_error("PadStr: length must be >= 0");
     }
-    let fill = match args.get(2) {
-        None => ' ',
-        Some(Value::Text(f) | Value::Code(f)) => {
-            let mut chars = f.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => c,
-                (None, _) => return eval_error("PadStr: fill character cannot be empty"),
-                // Row padstr.longfill.
-                (Some(_), Some(_)) => {
-                    return eval_error(format!(
+    let fill =
+        match args.get(2) {
+            None => ' ',
+            Some(Value::Text(f) | Value::Code(f)) => {
+                let mut chars = f.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => c,
+                    // Row padstr.emptyfill.
+                    (None, _) => return crate::interpreter::coded_error(
+                        "The value of PADSTR parameter 3 is outside of the permitted range. The \
+                         current value is: 0. The permitted range is: from 1 to 1.",
+                        "OutsidePermittedRange",
+                    ),
+                    // Row padstr.longfill.
+                    (Some(_), Some(_)) => {
+                        return crate::interpreter::coded_error(
+                            format!(
                         "The value of PADSTR parameter 3 is outside of the permitted range. The \
                          current value is: {}. The permitted range is: from 1 to 1.",
                         f.chars().count()
-                    ))
+                    ),
+                            "OutsidePermittedRange",
+                        )
+                    }
                 }
             }
-        }
-        Some(v) => {
-            return eval_error(format!(
-                "PadStr: fill character must be Text, got {}",
-                v.type_name()
-            ))
-        }
-    };
+            Some(v) => {
+                return eval_error(format!(
+                    "PadStr: fill character must be Text, got {}",
+                    v.type_name()
+                ))
+            }
+        };
     let length = usize::try_from(length).unwrap_or(usize::MAX);
     let missing = length.saturating_sub(s.chars().count());
     let size = missing
@@ -278,9 +290,12 @@ pub(super) fn builtin_selectstr(args: &[Value]) -> Eval {
         .and_then(|i| list.split(',').nth(i));
     match part {
         Some(part) => Eval::Normal(Value::Text(part.to_string())),
-        None => eval_error(format!(
-            "The SELECTSTR comma-string {list} does not contain a value for index {index}."
-        )),
+        None => crate::interpreter::coded_error(
+            format!(
+                "The SELECTSTR comma-string {list} does not contain a value for index {index}."
+            ),
+            "InvalidStringFormat",
+        ),
     }
 }
 
@@ -334,9 +349,9 @@ pub(super) fn builtin_delstr(args: &[Value]) -> Eval {
     };
     // Server row delstr.zero (builtins_server.txt).
     if pos < 1 {
-        return eval_error(format!(
+        return crate::interpreter::coded_error(format!(
             "The value of DELSTR parameter 2 is outside of the permitted range. The current value is: {pos}. The permitted range is: from 1 to 2,147,483,647."
-        ));
+        ), "OutsidePermittedRange");
     }
     let chars: Vec<char> = s.chars().collect();
     let start = usize::try_from(pos - 1)

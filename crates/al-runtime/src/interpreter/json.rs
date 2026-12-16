@@ -1067,12 +1067,38 @@ pub(crate) fn dispatch_json_method(
     match run(recv, method, &args, stack, ctx) {
         Ok(value) => Eval::Normal(value),
         Err(JsonError::Failed(_)) if !statement => Eval::Normal(Value::Boolean(false)),
-        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => eval_error(error),
+        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => match server_code(&error) {
+            Some(code) => crate::interpreter::coded_error(error, code),
+            None => eval_error(error),
+        },
         Err(JsonError::Prefixed(error)) => eval_error(format!("{method}: {error}")),
         Err(JsonError::Unsupported(error)) => {
             crate::interpreter::unsupported_error(format!("{method}: {error}"))
         }
     }
+}
+
+/// The code the server gives with each JSON error text the runtime copies
+/// from it (server rows json.object.*, json.array.get.out,
+/// json.readfrom.bad.stmt, json.token.asobject.wrong, json.asinteger.texthalf).
+fn server_code(message: &str) -> Option<&'static str> {
+    const CODES: [(&str, &str); 5] = [
+        (
+            "The JSON object already contains the key ",
+            "DuplicateJsonProperty",
+        ),
+        ("There is no property with the ", "JsonPropertyNotFound"),
+        ("Unable to convert from ", "Conversion"),
+        (
+            "The data does not represent a valid JSON token.",
+            "InvalidJsonData",
+        ),
+        ("Index out of bounds.", "IndexOutOfBounds"),
+    ];
+    CODES
+        .iter()
+        .find(|(start, _)| message.starts_with(start))
+        .map(|(_, code)| *code)
 }
 
 fn run(

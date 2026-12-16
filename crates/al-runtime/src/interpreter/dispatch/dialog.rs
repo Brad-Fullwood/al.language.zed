@@ -25,11 +25,17 @@ pub(super) fn builtin_error(args: &[Value]) -> Eval {
     } else {
         msg
     };
+    // Server rows error.plain, error.args, error.empty and error.int: an
+    // error raised from a text has the code Dialog.
+    let code = match args.first() {
+        Some(Value::Text(_) | Value::Code(_)) => Some("Dialog".to_string()),
+        _ => None,
+    };
     Eval::Error(ErrorInfo {
         message: formatted,
         error_type: None,
         source: None,
-        code: None,
+        code,
     })
 }
 

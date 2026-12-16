@@ -289,7 +289,10 @@ fn checked_int(result: Option<i64>, big: bool) -> Eval {
             Eval::Normal(Value::Integer(n))
         }
         // Server row int.overflow (builtins_server.txt).
-        _ => Eval::Error(error_info("Arithmetic operation resulted in an overflow.")),
+        _ => crate::interpreter::coded_error(
+            "Arithmetic operation resulted in an overflow.",
+            "AL:Overflow",
+        ),
     }
 }
 
@@ -314,7 +317,10 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
         let (a, b) = (l.to_decimal(), r.to_decimal());
         if b == Decimal::ZERO {
             // Server row div.zero (builtins_server.txt).
-            return Eval::Error(error_info("Attempted to divide by zero."));
+            return crate::interpreter::coded_error(
+                "Attempted to divide by zero.",
+                "AL:DivideByZero",
+            );
         }
         return checked_decimal(a.checked_div(b));
     }
@@ -328,7 +334,10 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
                 "div" => {
                     if b == 0 {
                         // Server row div.zero (builtins_server.txt).
-                        Eval::Error(error_info("Attempted to divide by zero."))
+                        crate::interpreter::coded_error(
+                            "Attempted to divide by zero.",
+                            "AL:DivideByZero",
+                        )
                     } else {
                         // i32::MIN / -1 (or i64::MIN / -1) overflows → error.
                         checked_int(a.checked_div(b), big)

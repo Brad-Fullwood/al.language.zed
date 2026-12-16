@@ -47,7 +47,7 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
     };
     // Server row date2dmy.zero (builtins_server.txt).
     if date == 0 {
-        return eval_error("The date is not valid.");
+        return crate::interpreter::coded_error("The date is not valid.", "DateInvalid");
     }
     let (year, month, day) = crate::interpreter::value::ymd_from_al_days(date);
     let part = match what {
@@ -56,9 +56,9 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
         3 => year,
         // Server row date2dmy.bad (builtins_server.txt).
         other => {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DATE2DMY parameter 2 is outside of the permitted range. The current value is: {other}. The permitted range is: from 1 to 3."
-            ))
+            ), "OutsidePermittedRange")
         }
     };
     Eval::Normal(Value::Integer(part))
@@ -103,15 +103,15 @@ pub(super) fn builtin_dmy2date(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
 fn dmy2date_error(year: i64, month: i64, day: i64) -> Eval {
     if (1..=9999).contains(&year) {
         if !(1..=12).contains(&month) {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DMY2Date parameter 2 is outside of the permitted range. The current value is: {month}. The permitted range is: from 1 to 12."
-            ));
+            ), "OutsidePermittedRange");
         }
         let max_day = days_in_month(year, month);
         if !(1..=max_day).contains(&day) {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: {day}. The permitted range is: from 1 to {max_day}."
-            ));
+            ), "OutsidePermittedRange");
         }
     }
     eval_error(format!(
@@ -263,10 +263,13 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
     // Server rows calcdate.undefined and calcdate.empty (builtins_server.txt).
     if date == 0 {
-        return eval_error(format!(
+        return crate::interpreter::coded_error(
+            format!(
             "You cannot base a date calculation on an undefined date.\r\n\r\nDate: 0D\r\nFormula: \
              {shown}."
-        ));
+        ),
+            "Argument",
+        );
     }
     if formula.trim().is_empty() {
         return Eval::Normal(Value::Date(date));
@@ -285,13 +288,17 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
     calc_date_terms(formula, date).map_err(|error| match error {
         DateFormulaError::Invalid(message) => eval_error(format!("CalcDate: {message}")),
-        DateFormulaError::NoNumber => eval_error(format!(
-            "The date formula '{shown}' should include a number."
-        )),
-        DateFormulaError::TooLarge => eval_error(format!(
+        DateFormulaError::NoNumber => crate::interpreter::coded_error(
+            format!("The date formula '{shown}' should include a number."),
+            "Evaluate",
+        ),
+        DateFormulaError::TooLarge => crate::interpreter::coded_error(
+            format!(
             "The date formula '{shown}' contains a number that is too large.\r\n\r\nThe number \
              must be in the range 0 - 9999."
-        )),
+        ),
+            "Evaluate",
+        ),
         DateFormulaError::NoUnit => eval_error(format!(
             "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
              D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
