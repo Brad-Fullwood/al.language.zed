@@ -237,6 +237,114 @@ mod dispatch_tests {
         let _ = server.await;
     }
 
+    /// A request the daemon cannot decode is answered to its client, and the
+    /// log line keeps the reason's class and position, the request id and
+    /// none of the request's text.
+    #[tokio::test]
+    async fn a_request_that_does_not_decode_logs_none_of_its_text() {
+        use super::handle_connection;
+        use interprocess::local_socket::tokio::prelude::*;
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+            type Writer = CapturedLog;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("daemon.sock");
+        let name = endpoint
+            .as_path()
+            .to_fs_name::<GenericFilePath>()
+            .expect("socket name");
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_tokio()
+            .expect("listener");
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let _ = handle_connection(
+                stream,
+                std::sync::Arc::new(al_workspace::Workspace::new()),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                std::sync::Arc::new(Notify::new()),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .await;
+        });
+
+        let name = endpoint
+            .as_path()
+            .to_fs_name::<GenericFilePath>()
+            .expect("socket name");
+        let client = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .expect("connect");
+        let (reader, mut writer) = client.split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        let batch = concat!(
+            r#"{"jsonrpc":"2.0","id":41,"method":7123456789}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":"QUERYMARK\q"}"#,
+            "\n",
+        );
+        writer.write_all(batch.as_bytes()).await.expect("write");
+        writer.flush().await.expect("flush");
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("each bad request is answered")
+            .expect("read");
+            answers.push(line);
+        }
+        drop(writer);
+        drop(reader);
+        let _ = server.await;
+        drop(guard);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        assert!(
+            answers[0].contains("7123456789"),
+            "the client sees its own error: {}",
+            answers[0]
+        );
+        assert!(text.contains("41"), "the request id is logged: {text}");
+        assert!(text.contains("line 1"), "the position is logged: {text}");
+        for marker in ["7123456789", "QUERYMARK"] {
+            assert!(!text.contains(marker), "{marker} in the log: {text}");
+        }
+    }
+
     /// An offloaded query runs on the blocking pool, so on a current thread
     /// runtime the connection still answers a `ping` while the query runs.
     /// Run inline, the query blocked the only runtime thread.

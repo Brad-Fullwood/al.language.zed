@@ -19,8 +19,9 @@ const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum NuGetError {
+    /// The URL in the error has no user information, query or fragment.
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("NuGet service index missing PackageBaseAddress resource")]
     NoBaseAddress,
     #[error("No versions found for package {0}")]
@@ -50,6 +51,17 @@ pub enum NuGetError {
     StatePoisoned(&'static str),
     #[error("No usable NuGet feed: every configured feed was refused ({0})")]
     NoAcceptableFeed(String),
+}
+
+impl From<reqwest::Error> for NuGetError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(al_bc::launch::reqwest_error_for_log(error))
+    }
+}
+
+/// A feed or package URL for a log line or an error message.
+fn shown(url: &str) -> String {
+    al_bc::launch::url_for_log(url)
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +245,7 @@ impl NuGetClient {
             .partition(|feed| is_acceptable_feed_url(&feed.index_url));
         if !refused.is_empty() {
             warn!(
-                feeds = ?refused.iter().map(|feed| feed.index_url.as_str()).collect::<Vec<_>>(),
+                feeds = ?refused.iter().map(|feed| shown(&feed.index_url)).collect::<Vec<_>>(),
                 "Refusing NuGet feeds that are neither https nor http to loopback"
             );
         }
@@ -243,7 +255,7 @@ impl NuGetClient {
             return Err(NuGetError::NoAcceptableFeed(
                 refused
                     .iter()
-                    .map(|feed| feed.index_url.clone())
+                    .map(|feed| shown(&feed.index_url))
                     .collect::<Vec<_>>()
                     .join(", "),
             ));
@@ -331,7 +343,7 @@ impl NuGetClient {
                     return Ok(path);
                 }
                 Err(e) => {
-                    tracing::debug!(feed = %feed.index_url, error = %e, "Feed failed, trying next");
+                    tracing::debug!(feed = %shown(&feed.index_url), error = %e, "Feed failed, trying next");
                     last_err = Some(e);
                 }
             }
@@ -388,7 +400,7 @@ async fn download(
         guard.get(&feed.index_url).cloned()
     };
     let base_url = if let Some(url) = cached {
-        debug!(feed = %feed.index_url, "Using cached PackageBaseAddress");
+        debug!(feed = %shown(&feed.index_url), "Using cached PackageBaseAddress");
         url
     } else {
         let url = get_package_base_address(client, &feed.index_url).await?;
@@ -402,7 +414,7 @@ async fn download(
     let id_lower = pkg.id.to_lowercase();
 
     let version_url = format!("{}{}/index.json", base_url, id_lower);
-    debug!(url = %version_url, "Fetching version index");
+    debug!(url = %shown(&version_url), "Fetching version index");
     let version_index: VersionIndex = fetch_metadata_json(client, &version_url).await?;
 
     if version_index.versions.is_empty() {
@@ -559,8 +571,9 @@ async fn fetch_metadata_json<T: serde::de::DeserializeOwned>(
         return Err(NuGetError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "Metadata response from {url} Content-Length exceeds \
-                 {MAX_METADATA_BYTES} byte limit"
+                "Metadata response from {} Content-Length exceeds \
+                 {MAX_METADATA_BYTES} byte limit",
+                shown(url)
             ),
         )));
     }
@@ -574,7 +587,10 @@ async fn fetch_metadata_json<T: serde::de::DeserializeOwned>(
         if bytes.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES as usize {
             return Err(NuGetError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("Metadata response from {url} exceeds {MAX_METADATA_BYTES} byte limit"),
+                format!(
+                    "Metadata response from {} exceeds {MAX_METADATA_BYTES} byte limit",
+                    shown(url)
+                ),
             )));
         }
         bytes.extend_from_slice(&chunk);
@@ -593,17 +609,22 @@ async fn get_with_retry(
                     && attempt < MAX_DOWNLOAD_ATTEMPTS =>
             {
                 let delay = crate::retry::retry_delay(response.headers(), attempt as u32 - 1);
-                warn!(url, status = %response.status(), attempt, ?delay, "Transient NuGet response; retrying");
+                warn!(url = %shown(url), status = %response.status(), attempt, ?delay, "Transient NuGet response; retrying");
                 drop(response);
                 tokio::time::sleep(delay).await;
             }
-            Ok(response) => return response.error_for_status(),
+            Ok(response) => {
+                return response
+                    .error_for_status()
+                    .map_err(al_bc::launch::reqwest_error_for_log)
+            }
             Err(error) if attempt < MAX_DOWNLOAD_ATTEMPTS => {
                 let delay = std::time::Duration::from_millis(200 * (1 << (attempt - 1)));
-                warn!(url, %error, attempt, ?delay, "Transient NuGet request failure; retrying");
+                let error = al_bc::launch::reqwest_error_for_log(error);
+                warn!(url = %shown(url), %error, attempt, ?delay, "Transient NuGet request failure; retrying");
                 tokio::time::sleep(delay).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(al_bc::launch::reqwest_error_for_log(error)),
         }
     }
     unreachable!("retry loop always returns on its final attempt")
@@ -637,7 +658,7 @@ async fn get_package_base_address(
     client: &reqwest::Client,
     index_url: &str,
 ) -> Result<String, NuGetError> {
-    debug!(url = %index_url, "Fetching NuGet service index");
+    debug!(url = %shown(index_url), "Fetching NuGet service index");
     let index: ServiceIndex = fetch_metadata_json(client, index_url).await?;
 
     let base = index
@@ -663,14 +684,15 @@ async fn get_package_base_address(
             return Err(NuGetError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "PackageBaseAddress {url} is not HTTPS or a loopback address. \
+                    "PackageBaseAddress {} is not HTTPS or a loopback address. \
                      Refusing to download over plain HTTP. Set \
-                     AL_LSP_ALLOW_HTTP_FEED=1 to allow it."
+                     AL_LSP_ALLOW_HTTP_FEED=1 to allow it.",
+                    shown(&url)
                 ),
             )));
         }
         warn!(
-            url = %url,
+            url = %shown(&url),
             "PackageBaseAddress is HTTP — explicitly allowed via AL_LSP_ALLOW_HTTP_FEED"
         );
     }
@@ -1417,6 +1439,85 @@ mod tests {
     #[derive(Debug, serde::Deserialize)]
     struct DummyJson {
         ok: bool,
+    }
+
+    /// Collects everything a `tracing_subscriber::fmt` subscriber writes.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A feed URL can carry a password or a signed query. Every log level and
+    /// every error names the feed by scheme, host and path only.
+    #[tokio::test]
+    async fn feed_logs_and_errors_hold_no_user_information_or_query() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+        let address = server.address().to_string();
+        let secret = |scheme: &str, host: &str| {
+            let mut url = url::Url::parse(&format!("{scheme}://{host}/v3/index.json")).unwrap();
+            url.set_username("feeduser").unwrap();
+            url.set_password(Some("PASSMARK")).unwrap();
+            url.set_query(Some("sig=QUERYMARK"));
+            url.set_fragment(Some("FRAGMARK"));
+            url.to_string()
+        };
+
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let client = reqwest::Client::new();
+        let mut errors = vec![
+            get_package_base_address(&client, &secret("http", &address))
+                .await
+                .unwrap_err()
+                .to_string(),
+            // A closed port, for the transport failure retry.
+            get_package_base_address(&client, &secret("http", "127.0.0.1:9"))
+                .await
+                .unwrap_err()
+                .to_string(),
+        ];
+        let refused = NuGetFeed {
+            index_url: secret("ftp", "feed.invalid"),
+        };
+        errors.push(NuGetClient::new(vec![refused]).err().unwrap().to_string());
+        drop(guard);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        assert!(text.contains("retrying"), "{text}");
+        assert!(text.contains(&address), "the host is kept: {text}");
+        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK"] {
+            assert!(!text.contains(marker), "{marker} in the log: {text}");
+            for error in &errors {
+                assert!(!error.contains(marker), "{marker} in an error: {error}");
+            }
+        }
     }
 
     #[tokio::test]

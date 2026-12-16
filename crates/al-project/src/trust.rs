@@ -2615,90 +2615,163 @@ pub enum TrustStoreError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "cannot read the trust store at '{}': {source}. It was not changed",
+        path.display()
+    )]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "the trust store at '{}' is not valid ({reason}). It was not changed: \
+         repair or remove it, then trust the project again",
+        path.display()
+    )]
+    Malformed { path: PathBuf, reason: String },
 }
 
 /// Record `root` as trusted for `digest`.
 pub fn trust_project(root: &Path, digest: &str) -> Result<PathBuf, TrustStoreError> {
-    let path = store_path().ok_or(TrustStoreError::NoConfigDir)?;
-    let mut store = load_store();
-    store.version = store_version();
-    store.projects.insert(
-        root.display().to_string(),
-        TrustRecord {
-            digest: digest.to_string(),
-            trusted_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .unwrap_or_default(),
-        },
-    );
-    write_store(&path, &store)?;
+    let record = TrustRecord {
+        digest: digest.to_string(),
+        trusted_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default(),
+    };
+    let (path, ()) = update_store(|store| {
+        store.projects.insert(root.display().to_string(), record);
+        ((), true)
+    })?;
     Ok(path)
 }
 
 /// Remove `root` from the store. `false` when it was not recorded.
 pub fn revoke_project(root: &Path) -> Result<bool, TrustStoreError> {
-    let path = store_path().ok_or(TrustStoreError::NoConfigDir)?;
-    let mut store = load_store();
-    let removed = store.projects.remove(&root.display().to_string()).is_some();
-    if removed {
-        write_store(&path, &store)?;
-    }
+    let (_, removed) = update_store(|store| {
+        let removed = store.projects.remove(&root.display().to_string()).is_some();
+        (removed, removed)
+    })?;
     Ok(removed)
 }
 
-/// Write the store 0600, through a temp file and a rename.
-fn write_store(path: &Path, store: &TrustStore) -> Result<(), TrustStoreError> {
+/// Apply `change` to the store and write the result when it reports a change.
+///
+/// An exclusive lock of `trusted-projects.json.lock` is held from the read to
+/// the rename, so a second process that changes the store at the same time
+/// reads this change instead of overwriting it. The lock file stays after the
+/// release: removing it would let a waiter that opened the old file and a new
+/// caller hold two different locks. The kernel releases the lock of a process
+/// that dies.
+///
+/// A store that cannot be read or parsed is an error here, while
+/// [`load_store`] reads it as empty: replacing it would lose records the user
+/// can still recover.
+fn update_store<R>(
+    change: impl FnOnce(&mut TrustStore) -> (R, bool),
+) -> Result<(PathBuf, R), TrustStoreError> {
+    let path = store_path().ok_or(TrustStoreError::NoConfigDir)?;
     let failed = |source: std::io::Error| TrustStoreError::Write {
-        path: path.to_path_buf(),
+        path: path.clone(),
         source,
     };
+    let parent = private_parent(&path).map_err(failed)?;
+    let _lock = lock_store(&path).map_err(failed)?;
+    let mut store = read_store_for_update(&path)?;
+    #[cfg(test)]
+    pause_after_read();
+    let (result, changed) = change(&mut store);
+    if changed {
+        store.version = store_version();
+        let json = serde_json::to_vec_pretty(&store)
+            .map_err(|error| failed(std::io::Error::other(error)))?;
+        al_bc::output_file::write_no_follow_blocking(&path, &json).map_err(failed)?;
+        sync_directory(&parent).map_err(failed)?;
+    }
+    Ok((path, result))
+}
+
+/// The store's folder, created owner only when missing.
+fn private_parent(path: &Path) -> std::io::Result<PathBuf> {
     let parent = path.parent().ok_or_else(|| {
-        failed(std::io::Error::new(
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "trust store path has no parent directory",
-        ))
+        )
     })?;
-    std::fs::create_dir_all(parent).map_err(failed)?;
+    std::fs::create_dir_all(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(parent.to_path_buf())
+}
 
-    let json = serde_json::to_string_pretty(store)
-        .map_err(|error| failed(std::io::Error::other(error)))?;
-    let temp = parent.join(format!(
-        ".trusted-projects.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.subsec_nanos())
-            .unwrap_or_default()
-    ));
-
+/// Wait for the exclusive lock of the store's sibling lock file. Standard
+/// route checked: `std::fs::File::lock`, as `al_bc::snapshot` locks a
+/// debugging context.
+fn lock_store(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    {
-        use std::io::Write;
-        let mut file = options.open(&temp).map_err(failed)?;
-        file.write_all(json.as_bytes()).map_err(failed)?;
-        file.sync_all().map_err(failed)?;
+    let file = options.open(path.with_file_name(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// The store for a change: empty when the file does not exist, an error when
+/// it exists and cannot be read or parsed.
+fn read_store_for_update(path: &Path) -> Result<TrustStore, TrustStoreError> {
+    match std::fs::read_to_string(path) {
+        Ok(data) => serde_json::from_str(&data).map_err(|error| TrustStoreError::Malformed {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TrustStore {
+            version: store_version(),
+            projects: BTreeMap::new(),
+        }),
+        Err(source) => Err(TrustStoreError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
+}
+
+/// Make the rename into `dir` durable.
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600)).map_err(failed)?;
+        std::fs::File::open(dir)?.sync_all()?;
     }
-    std::fs::rename(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        failed(error)
-    })
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// In a child process of the two-process store tests: say the store has been
+/// read, then wait for the parent's go-ahead, so a second writer can run in
+/// between.
+#[cfg(test)]
+fn pause_after_read() {
+    let Some(dir) = std::env::var_os("AL_TRUST_TEST_PAUSE_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::write(dir.join("read"), b"").expect("signal the read");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dir.join("go").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]

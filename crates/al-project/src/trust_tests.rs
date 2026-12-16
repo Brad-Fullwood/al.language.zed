@@ -583,6 +583,188 @@ fn the_store_is_written_owner_only() {
     assert_eq!(mode & 0o777, 0o600, "trust store mode {mode:o}");
 }
 
+/// One store change in a child process: `AL_TRUST_CHILD_OP` is
+/// `grant <root>` or `revoke <root>`. The two-process tests below start this
+/// test binary again with `--ignored --exact` on this name.
+#[test]
+#[ignore = "run as a child process by the two-process store tests"]
+fn store_child() {
+    let op = std::env::var("AL_TRUST_CHILD_OP").expect("AL_TRUST_CHILD_OP");
+    let (verb, root) = op.split_once(' ').expect("verb and root");
+    match verb {
+        "grant" => {
+            trust_project(Path::new(root), "sha256:child").expect("grant");
+        }
+        "revoke" => {
+            revoke_project(Path::new(root)).expect("revoke");
+        }
+        other => panic!("unknown operation {other}"),
+    }
+}
+
+#[cfg(unix)]
+mod two_processes {
+    use super::*;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    struct Store {
+        config: tempfile::TempDir,
+        pause: tempfile::TempDir,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            Self {
+                config: tempfile::tempdir().unwrap(),
+                pause: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.config.path().join("al-lsp/trusted-projects.json")
+        }
+
+        fn seed(&self, text: &str) {
+            std::fs::create_dir_all(self.path().parent().unwrap()).unwrap();
+            std::fs::write(self.path(), text).unwrap();
+        }
+
+        fn child(&self, op: &str, paused: bool) -> Child {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "trust::trust_tests::store_child",
+                    "--test-threads=1",
+                    "--quiet",
+                ])
+                .env("XDG_CONFIG_HOME", self.config.path())
+                .env("AL_TRUST_CHILD_OP", op)
+                .env_remove("AL_TRUST_TEST_PAUSE_DIR")
+                .stdout(std::process::Stdio::null());
+            if paused {
+                command.env("AL_TRUST_TEST_PAUSE_DIR", self.pause.path());
+            }
+            command.spawn().unwrap()
+        }
+
+        /// Starts `op` paused after its read and waits until it has read.
+        fn paused_after_read(&self, op: &str) -> Child {
+            let child = self.child(op, true);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.pause.path().join("read").exists() {
+                assert!(Instant::now() < deadline, "the paused writer never read");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child
+        }
+
+        fn release(&self) {
+            std::fs::write(self.pause.path().join("go"), b"").unwrap();
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.path()).unwrap();
+            let store: TrustStore = serde_json::from_str(&text).unwrap();
+            store.projects.into_keys().collect()
+        }
+
+        fn assert_private(&self) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc::getuid() };
+            let lock = self.path().with_file_name("trusted-projects.json.lock");
+            for path in [self.path(), lock] {
+                let meta = std::fs::metadata(&path).unwrap();
+                assert_eq!(meta.mode() & 0o777, 0o600, "{} mode", path.display());
+                assert_eq!(meta.uid(), uid, "{} owner", path.display());
+            }
+        }
+    }
+
+    /// Lets `second` run while the paused writer waits, then releases it.
+    /// `second` may finish first (no lock) or block until the release.
+    fn race(store: &Store, first: Child, mut second: Child) -> (bool, bool) {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while second.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        store.release();
+        let first = wait(first);
+        let second = second.wait().unwrap().success();
+        (first, second)
+    }
+
+    fn wait(mut child: Child) -> bool {
+        child.wait().unwrap().success()
+    }
+
+    const SEED_C: &str =
+        r#"{"version":1,"projects":{"/p/c":{"digest":"sha256:c","trusted_at":1}}}"#;
+
+    #[test]
+    fn two_grants_at_once_keep_both_records() {
+        let store = Store::new();
+        let first = store.paused_after_read("grant /p/a");
+        let second = store.child("grant /p/b", false);
+
+        assert_eq!(race(&store, first, second), (true, true));
+
+        assert_eq!(store.recorded(), ["/p/a", "/p/b"]);
+        store.assert_private();
+    }
+
+    #[test]
+    fn a_revoke_during_a_grant_is_not_undone() {
+        let store = Store::new();
+        store.seed(SEED_C);
+        let first = store.paused_after_read("grant /p/a");
+        let second = store.child("revoke /p/c", false);
+
+        assert_eq!(race(&store, first, second), (true, true));
+
+        assert_eq!(store.recorded(), ["/p/a"]);
+        store.assert_private();
+    }
+
+    #[test]
+    fn a_malformed_store_is_left_for_the_user_to_recover() {
+        let store = Store::new();
+        let malformed = r#"{"version":1,"projects":{"/p/c":{"digest":"sha256:c","#;
+        store.seed(malformed);
+
+        assert!(!wait(store.child("grant /p/a", false)));
+        assert!(!wait(store.child("revoke /p/c", false)));
+
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), malformed);
+    }
+
+    #[test]
+    fn a_writer_killed_holding_the_store_does_not_block_the_next() {
+        let store = Store::new();
+        store.seed(SEED_C);
+        let mut first = store.paused_after_read("grant /p/a");
+        first.kill().unwrap();
+        first.wait().unwrap();
+
+        let second = store.child("grant /p/b", false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut second = second;
+        let status = loop {
+            if let Some(status) = second.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the next writer stayed blocked");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(status.success());
+        assert_eq!(store.recorded(), ["/p/b", "/p/c"]);
+        store.assert_private();
+    }
+}
+
 #[test]
 fn a_zed_settings_file_is_gated_like_a_vscode_one() {
     let _config = ScratchConfig::new();

@@ -81,20 +81,34 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
-    let cmd = params
-        .get("cmd")
-        .and_then(|v| v.as_str())
-        .unwrap_or("login");
+    // Both selectors are checked before any sign-in state is read. A blank or
+    // mistyped `tenant` is refused instead of read as "every tenant", and a
+    // command other than the three documented ones is refused instead of
+    // starting a sign-in.
+    let cmd = match params.get("cmd") {
+        None => "login",
+        Some(serde_json::Value::String(cmd))
+            if matches!(cmd.as_str(), "login" | "status" | "clear") =>
+        {
+            cmd.as_str()
+        }
+        Some(_) => {
+            return rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "'cmd' must be login, status or clear when supplied",
+            )
+        }
+    };
+    let filter = match crate::server::daemon::optional_non_empty_string(params, "tenant") {
+        Ok(filter) => filter,
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
 
     match cmd {
         "status" => {
             // An optional `tenant` names one tenant. The match ignores case. A
             // tenant the project does not configure gets one unconfigured entry.
-            let filter = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
             let tenants = get_project_tenants(workspace);
             let selected: Vec<String> = match filter {
                 Some(wanted) => tenants
@@ -162,12 +176,9 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
             }
         }
         "clear" => {
+            // With no `tenant`, every tenant the project lists is cleared.
             let tenants = get_project_tenants(workspace);
-            let tenant_filter = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
+            let tenant_filter = filter;
             let mut cleared = 0;
             let mut matched = false;
             for tenant in &tenants {
@@ -196,13 +207,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
             }
         }
         _ => {
-            let requested = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-
-            let Some(requested) = requested else {
+            let Some(requested) = filter else {
                 return Response {
                     id,
                     result: None,
@@ -286,14 +291,8 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                 &client,
                 &tenant,
                 &settings,
-                al_symbols::oauth::SignInMode::Auto,
-                move |msg| {
-                    if let Ok(mut guard) = msgs_clone.lock() {
-                        guard.push(msg.to_string());
-                    }
-                    tracing::info!("{msg}");
-                    al_symbols::oauth::announce(msg);
-                },
+                daemon_sign_in_mode(),
+                sign_in_sink(msgs_clone),
             )
             .await
             {
@@ -329,7 +328,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                     result: None,
                     error: Some(RpcError {
                         code: error_codes::INTERNAL_ERROR,
-                        message: format!("Authentication failed: {e}"),
+                        message: sign_in_failure(&e),
                     }),
                     ..Default::default()
                 },
@@ -337,6 +336,40 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         }
     }
 }
+
+/// A daemon answers once, after sign-in. Only a terminal can show a code
+/// while it is still useful. The CLI closes its startup pipe before dispatch.
+fn daemon_sign_in_mode() -> al_symbols::oauth::SignInMode {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        al_symbols::oauth::SignInMode::Auto
+    } else {
+        al_symbols::oauth::SignInMode::CachedOnly
+    }
+}
+
+fn sign_in_failure(error: &al_symbols::oauth::OAuthError) -> String {
+    let reason = error.log_text();
+    if daemon_sign_in_mode() == al_symbols::oauth::SignInMode::CachedOnly {
+        format!("Authentication failed: {reason}. Run al-explorer authenticate login --ask-tenant in a terminal, then retry.")
+    } else {
+        format!("Authentication failed: {reason}")
+    }
+}
+
+/// Where a sign-in message goes: the response's `messages` and stderr, the
+/// interactive channels. The log notes only that one was sent, because the
+/// text can hold a device code or a sign-in URL.
+fn sign_in_sink(messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> impl Fn(&str) {
+    move |msg| {
+        if let Ok(mut guard) = messages.lock() {
+            guard.push(msg.to_string());
+        }
+        al_symbols::oauth::log_sign_in_message(msg);
+        al_symbols::oauth::announce(msg);
+    }
+}
+
 pub(in crate::server::daemon) fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
     let mut tenants = Vec::new();
     if let Ok(guard) = workspace.project.try_read() {
@@ -447,7 +480,10 @@ async fn download_dependency_wave(
         let client = match al_symbols::bc_server::BcServerClient::new(
             auth,
             cfg.tenant.clone(),
-            std::sync::Arc::new(|msg| tracing::info!("{msg}")),
+            std::sync::Arc::new(|msg: &str| {
+                al_symbols::oauth::log_sign_in_message(msg);
+                al_symbols::oauth::announce(msg);
+            }),
             effective_insecure_tls(cfg, &authorization),
         ) {
             Ok(c) => c,
@@ -460,7 +496,9 @@ async fn download_dependency_wave(
             .and_then(|guard| guard.as_ref().map(|p| p.root.clone()));
         let client =
             match al_symbols::oauth::AuthSettings::for_launch(root.as_deref(), &cfg.debug_args) {
-                Ok(settings) => client.with_auth_settings(settings),
+                Ok(settings) => client
+                    .with_auth_settings(settings)
+                    .with_sign_in_mode(daemon_sign_in_mode()),
                 Err(e) => return vec![server_failure(e.to_string())],
             };
         // A dependency with no dev-packages URL is a failure, not a skip:
@@ -499,7 +537,10 @@ async fn download_dependency_wave(
                     Err(e) => serde_json::json!({
                         "name": sym_dep.name,
                         "status": "error",
-                        "error": e.to_string(),
+                        "error": match e {
+                            al_symbols::bc_server::BcServerError::OAuth(error) => sign_in_failure(&error),
+                            other => other.to_string(),
+                        },
                     }),
                 },
             ))
@@ -1281,6 +1322,10 @@ mod tests {
 
     /// A workspace whose project has one launch configuration, for `tenant`.
     async fn workspace_with_tenant(root: &std::path::Path, tenant: &str) -> Workspace {
+        workspace_with_tenants(root, &[tenant]).await
+    }
+
+    async fn workspace_with_tenants(root: &std::path::Path, tenants: &[&str]) -> Workspace {
         let ws = empty_ws();
         let manifest = al_project::project::AppManifest {
             id: "root-id".to_string(),
@@ -1297,11 +1342,10 @@ mod tests {
             app_json: manifest,
             packages_dir: root.join(".alpackages"),
             packages: Vec::new(),
-            server_configs: vec![launch_config(
-                al_bc::launch::EnvironmentType::Sandbox,
-                tenant,
-                false,
-            )],
+            server_configs: tenants
+                .iter()
+                .map(|tenant| launch_config(al_bc::launch::EnvironmentType::Sandbox, tenant, false))
+                .collect(),
             launch_config_error: None,
         });
         ws
@@ -1407,6 +1451,130 @@ mod tests {
         .await;
         assert_eq!(resp.result.expect("result")["cleared"], 1);
         assert!(!file.exists());
+    }
+
+    /// Two tenants the project lists, each with a cached sign-in file. No
+    /// real account uses these tenants.
+    async fn two_signed_in_tenants(root: &std::path::Path) -> (Workspace, [std::path::PathBuf; 2]) {
+        const FIRST: &str = "a3a3a3a3-0000-4000-8000-00000000c1f1";
+        const SECOND: &str = "a3a3a3a3-0000-4000-8000-00000000c1f2";
+        let ws = workspace_with_tenants(root, &[FIRST, SECOND]).await;
+        let files = [FIRST, SECOND].map(al_symbols::oauth::token_cache_path);
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"{}").unwrap();
+        }
+        (ws, files)
+    }
+
+    /// A mock sign-in prompt with a made up code reaches the response's
+    /// messages, and the log notes only that a message was sent.
+    #[test]
+    fn a_sign_in_prompt_reaches_the_client_and_not_the_log() {
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+            type Writer = CapturedLog;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let sink = sign_in_sink(std::sync::Arc::clone(&messages));
+            sink("Open https://microsoft.com/devicelogin and enter code: USERMARK");
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        assert!(messages.lock().unwrap()[0].contains("USERMARK"));
+        assert!(text.contains("a sign-in message was sent"), "{text}");
+        assert!(!text.contains("USERMARK"), "{text}");
+        assert!(!text.contains("devicelogin"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tenant_selector_clears_no_sign_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        for tenant in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::Value::Null,
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::json!(["a3a3a3a3-0000-4000-8000-00000000c1f1"]),
+            serde_json::json!({}),
+        ] {
+            for cmd in ["clear", "status"] {
+                let params = serde_json::json!({ "cmd": cmd, "tenant": tenant });
+                let resp = dispatch_authenticate(&ws, 1, &params).await;
+                let error = resp
+                    .error
+                    .unwrap_or_else(|| panic!("{cmd} with tenant {tenant} must be refused"));
+                assert_eq!(error.code, error_codes::INVALID_PARAMS, "{cmd} {tenant}");
+                assert!(error.message.contains("'tenant'"), "{}", error.message);
+            }
+            for file in &files {
+                assert!(file.exists(), "tenant {tenant} removed {}", file.display());
+            }
+        }
+
+        // A well formed tenant the project does not list touches only its own entry.
+        let params = serde_json::json!({
+            "cmd": "clear",
+            "tenant": "a3a3a3a3-0000-4000-8000-00000000c1f3"
+        });
+        let resp = dispatch_authenticate(&ws, 2, &params).await;
+        assert_eq!(resp.result.expect("result")["cleared"], 0);
+        for file in &files {
+            assert!(file.exists(), "{}", file.display());
+        }
+
+        // With no tenant at all, clear signs out of every tenant the project lists.
+        let resp = dispatch_authenticate(&ws, 3, &serde_json::json!({ "cmd": "clear" })).await;
+        assert_eq!(resp.result.expect("result")["cleared"], 2);
+        for file in &files {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_authenticate_command_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        for cmd in [
+            serde_json::json!("logout"),
+            serde_json::json!("CLEAR"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let resp = dispatch_authenticate(&ws, 1, &serde_json::json!({ "cmd": cmd })).await;
+            let error = resp
+                .error
+                .unwrap_or_else(|| panic!("cmd {cmd} must be refused"));
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{cmd}");
+            assert!(error.message.contains("'cmd'"), "{}", error.message);
+        }
+        for file in &files {
+            assert!(file.exists(), "{}", file.display());
+        }
     }
 
     #[tokio::test]

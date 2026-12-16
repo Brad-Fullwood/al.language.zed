@@ -246,7 +246,8 @@ pub(super) async fn interactive_sign_in(
         Err(e) => {
             debug!(error = %e.log_text(), "Browser auth flow failed, trying device code");
             on_message(&format!(
-                "Browser sign-in failed ({e}), falling back to device code..."
+                "Browser sign-in failed ({}), falling back to device code...",
+                e.log_text()
             ));
         }
     }
@@ -570,6 +571,129 @@ async fn read_device_code_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects everything a `tracing_subscriber::fmt` subscriber writes.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        /// Every event at every level on this thread, until the guard drops.
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            guard
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// A mock sign-in: the device code reaches the prompt callback, which is
+    /// the interactive channel. The log line a caller writes for the failure
+    /// keeps the OAuth code and none of the sign-in text.
+    #[tokio::test]
+    async fn the_device_code_reaches_the_prompt_and_no_log_line() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/devicecode$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"device_code":"DEVICEMARK","user_code":"USERMARK",
+                    "verification_uri":"https://microsoft.com/devicelogin",
+                    "expires_in":900,"interval":1}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/token$"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":"invalid_grant","error_description":"DESCMARK for someone@example.invalid"}"#,
+            ))
+            .mount(&server)
+            .await;
+        let auth = AuthSettings {
+            endpoint: server.uri(),
+            ..Default::default()
+        };
+        let prompts = std::sync::Mutex::new(Vec::<String>::new());
+
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let error = device_code_flow(
+            &reqwest::Client::new(),
+            "00000000-0000-4000-8000-0000000000aa",
+            &auth,
+            false,
+            &|message: &str| prompts.lock().unwrap().push(message.to_string()),
+        )
+        .await
+        .unwrap_err();
+        tracing::warn!(error = %error.log_text(), "sign-in failed");
+        drop(guard);
+        let text = log.text();
+
+        let prompts = prompts.into_inner().unwrap();
+        assert!(
+            prompts.iter().any(|prompt| prompt.contains("USERMARK")),
+            "{prompts:?}"
+        );
+        assert!(text.contains("invalid_grant"), "{text}");
+        for marker in ["USERMARK", "DEVICEMARK", "DESCMARK", "someone@"] {
+            assert!(!text.contains(marker), "{marker} in the log: {text}");
+        }
+    }
+
+    /// A transport failure names the host and path. User information and the
+    /// query of the URL stay out of the log text.
+    #[tokio::test]
+    async fn the_log_text_of_a_transport_failure_holds_no_url_secret() {
+        let mut url = url::Url::parse("http://127.0.0.1:9/tenant/oauth2/v2.0/token").unwrap();
+        url.set_username("someone").unwrap();
+        url.set_password(Some("PASSMARK")).unwrap();
+        url.set_query(Some("code=QUERYMARK"));
+        url.set_fragment(Some("FRAGMARK"));
+        let error: OAuthError = reqwest::Client::new()
+            .post(url)
+            .send()
+            .await
+            .unwrap_err()
+            .into();
+        let text = error.log_text();
+        assert!(
+            text.contains("127.0.0.1:9/tenant/oauth2/v2.0/token"),
+            "{text}"
+        );
+        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK", "someone"] {
+            assert!(!text.contains(marker), "{marker} in {text}");
+        }
+    }
 
     /// A success answer past the cap is refused without being decoded.
     #[tokio::test]

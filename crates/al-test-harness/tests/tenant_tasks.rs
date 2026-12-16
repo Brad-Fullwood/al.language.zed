@@ -369,6 +369,145 @@ fn each_refusal_names_its_own_reason() {
 }
 
 /// An on-premises server has no Entra tenant, so there is nothing to ask.
+/// Sign-out through the CLI, the daemon and MCP with a tenant that is empty,
+/// of the wrong type or listed nowhere. Two made up sign-ins are cached and
+/// stay until a clear with no tenant, which signs out of both.
+#[test]
+fn a_malformed_tenant_signs_out_of_nothing() {
+    let sandbox = Sandbox::new(DEMO);
+    sandbox.write_configurations(&[&cloud("First", Some(DEMO)), &cloud("Second", Some(OTHER))]);
+    let oauth = sandbox.root.join("cache/al-lsp/oauth");
+    std::fs::create_dir_all(&oauth).unwrap();
+    let files = [DEMO, OTHER].map(|tenant| oauth.join(format!("{tenant}.json")));
+    for file in &files {
+        std::fs::write(file, "{}").unwrap();
+    }
+    let both_kept = |after: &str| {
+        for file in &files {
+            assert!(file.exists(), "{after} removed {}", file.display());
+        }
+    };
+    let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+
+    for cmd in ["clear", "status"] {
+        let output =
+            sandbox.without_terminal(&args(&["authenticate", cmd, "--tenant", "", "--json"]));
+        assert!(!output.status.success(), "{cmd} --tenant \"\" succeeded");
+        both_kept(cmd);
+    }
+    let output = sandbox.without_terminal(&args(&[
+        "authenticate",
+        "clear",
+        "--tenant",
+        FOREIGN_TENANT,
+        "--json",
+    ]));
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains(r#""cleared": 0"#), "{shown}");
+    both_kept("a tenant the project does not list");
+
+    let mut mcp = Command::new(al_test_harness::al_lsp_binary())
+        .args(["mcp", "--project"])
+        .arg(sandbox.root.join("project"))
+        .current_dir(sandbox.root.join("project"))
+        .envs(sandbox.environment())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start al-lsp mcp");
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut lines = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut ask = |id: Option<u64>, message: serde_json::Value| {
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+        let id = id?;
+        loop {
+            let line = lines.next().expect("an MCP answer").unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if answer["id"] == id {
+                return Some(answer);
+            }
+        }
+    };
+    ask(
+        Some(1),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                       "clientInfo": {"name": "harness", "version": "0"}}}),
+    );
+    ask(
+        None,
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    for (id, params) in [
+        (2, serde_json::json!({"cmd": "clear", "tenant": ""})),
+        (3, serde_json::json!({"cmd": "clear", "tenant": 7})),
+        (4, serde_json::json!({"cmd": "clear", "tenant": null})),
+        (5, serde_json::json!({"cmd": "logout", "tenant": DEMO})),
+        (6, serde_json::json!({"cmd": "status", "tenant": "  "})),
+    ] {
+        let answer = ask(
+            Some(id),
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "al_call",
+                           "arguments": {"method": "authenticate", "params": params}}}),
+        )
+        .unwrap();
+        assert_eq!(answer["result"]["isError"], true, "{params}: {answer}");
+        both_kept(&params.to_string());
+    }
+    let _ = mcp.kill();
+    let _ = mcp.wait();
+
+    let output = sandbox.without_terminal(&args(&["authenticate", "clear", "--json"]));
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains(r#""cleared": 2"#), "{shown}");
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+}
+
+/// The daemon has no terminal after startup. Ask the caller to sign in
+/// separately instead of sending a device code to the closed stderr pipe.
+#[test]
+fn a_detached_download_returns_the_sign_in_command() {
+    let sandbox = Sandbox::new(DEMO);
+    let output = Command::new(al_explorer_binary())
+        .args([
+            "download-symbols",
+            "--source",
+            "server",
+            "--tenant",
+            DEMO,
+            "--json",
+        ])
+        .current_dir(sandbox.root.join("project"))
+        .envs(sandbox.environment())
+        .env_remove("BC_ACCESS_TOKEN")
+        .env_remove("BC_TOKEN")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the download");
+    assert_eq!(output.status.code(), Some(1));
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = reply["results"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert!(
+            row["error"]
+                .as_str()
+                .unwrap()
+                .contains("al-explorer authenticate login --ask-tenant"),
+            "{row}"
+        );
+    }
+    let log = std::fs::read_to_string(sandbox.root.join("data/al-lsp/logs/al-lsp.log")).unwrap();
+    assert!(!log.contains("a sign-in message was sent"), "{log}");
+}
+
 #[test]
 fn an_on_premises_project_is_not_asked() {
     let sandbox = Sandbox::new(DEMO);

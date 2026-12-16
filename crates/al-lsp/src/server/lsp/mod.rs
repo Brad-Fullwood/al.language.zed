@@ -2792,6 +2792,26 @@ impl LanguageServer for AlLsp {
         params: ExecuteCommandParams,
     ) -> Result<Option<serde_json::Value>> {
         tracing::info!(command = %params.command, "execute_command");
+        // An optional `config` argument names the launch configuration to act
+        // on, following the convention `al_debug` already established. A
+        // blank one, or one that is no string, is refused before any work
+        // instead of falling back to the first configuration.
+        let requested_config = match params
+            .arguments
+            .first()
+            .and_then(|value| value.get("config"))
+        {
+            None => None,
+            Some(serde_json::Value::String(name)) if !name.trim().is_empty() => {
+                Some(name.trim().to_string())
+            }
+            Some(_) => {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                    "'config' must be the name of a launch configuration when supplied",
+                ))
+            }
+        };
+        let requested_config = requested_config.as_deref();
         // Wait for a usable workspace, then release the generation read guard
         // before running the command. `al.compile` spawns `dotnet alc` and
         // `al.runTest` drives a whole test run; holding the guard across either
@@ -2816,13 +2836,6 @@ impl LanguageServer for AlLsp {
             al_workspace::refresh_manifest_files(&self.workspace).await;
         }
 
-        // An optional `config` argument names the launch configuration to act
-        // on, following the convention `al_debug` already established.
-        let requested_config = params
-            .arguments
-            .first()
-            .and_then(|value| value.get("config"))
-            .and_then(|value| value.as_str());
         let start = std::time::Instant::now();
         let result = match params.command.as_str() {
             "al.downloadSymbols" | "al.downloadSymbolsNuget" => {

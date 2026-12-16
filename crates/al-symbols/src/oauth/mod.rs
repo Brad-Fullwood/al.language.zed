@@ -44,8 +44,9 @@ pub fn announce(message: &str) {
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
+    /// The URL in the error has no user information, query or fragment.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("Sign-in timed out — user did not complete authentication")]
     Expired,
     #[error("Authorization denied by user")]
@@ -64,11 +65,28 @@ pub enum OAuthError {
     SignInRequired,
 }
 
+impl From<reqwest::Error> for OAuthError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(al_bc::launch::reqwest_error_for_log(error))
+    }
+}
+
+/// Note in the log that a sign-in message went to the user, without its
+/// text. The message can hold a device code, a sign-in URL or the reason a
+/// browser sign-in failed, and belongs on the interactive channel only.
+pub fn log_sign_in_message(message: &str) {
+    tracing::info!(
+        bytes = message.len(),
+        "a sign-in message was sent to the user"
+    );
+}
+
 impl OAuthError {
     /// The error for a log line. `Protocol` gives only a known OAuth error
     /// code, and the length of any other, as its description can name the
     /// user and the server chooses the code. `Json` gives the parse error's
-    /// kind and position, as serde's text can quote a token.
+    /// kind and position, as serde's text can quote a token. `Http` has no
+    /// user information or query in its URL from the start.
     pub fn log_text(&self) -> String {
         match self {
             Self::Protocol { error, .. } => match known_oauth_code(error) {
@@ -109,7 +127,7 @@ fn known_oauth_code(code: &str) -> Option<&'static str> {
 }
 
 /// The kind and position of a JSON parse error, with no text of the input.
-pub(crate) fn json_error_position(error: &serde_json::Error) -> String {
+pub fn json_error_position(error: &serde_json::Error) -> String {
     format!(
         "{:?} error at line {} column {}",
         error.classify(),

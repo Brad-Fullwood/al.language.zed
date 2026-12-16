@@ -24,8 +24,9 @@ const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BcServerError {
+    /// The URL in the error has no user information, query or fragment.
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("Authentication failed (HTTP {status}): {message}")]
     AuthenticationFailed { status: u16, message: String },
     #[error("Package not found: {name} {version}")]
@@ -44,6 +45,12 @@ pub enum BcServerError {
     StatePoisoned(&'static str),
 }
 
+impl From<reqwest::Error> for BcServerError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(al_bc::launch::reqwest_error_for_log(error))
+    }
+}
+
 /// Callback for displaying authentication messages (device code URL, etc.) to the user.
 pub type MessageSink = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -57,6 +64,7 @@ pub struct BcServerClient {
     auth: AuthMethod,
     tenant: Option<String>,
     auth_settings: oauth::AuthSettings,
+    sign_in_mode: oauth::SignInMode,
     message_sink: MessageSink,
     /// Cached access token for the session (avoids re-auth per package).
     ///
@@ -110,6 +118,7 @@ impl BcServerClient {
             auth,
             tenant,
             auth_settings: oauth::AuthSettings::default(),
+            sign_in_mode: oauth::SignInMode::Auto,
             message_sink,
             cached_token: tokio::sync::RwLock::new(None),
             stale_env_token: std::sync::atomic::AtomicBool::new(false),
@@ -122,6 +131,14 @@ impl BcServerClient {
     #[must_use]
     pub fn with_auth_settings(mut self, settings: oauth::AuthSettings) -> Self {
         self.auth_settings = settings;
+        self
+    }
+
+    /// Background callers can use the cache and refresh it without starting
+    /// an interactive flow that nobody can answer.
+    #[must_use]
+    pub fn with_sign_in_mode(mut self, mode: oauth::SignInMode) -> Self {
+        self.sign_in_mode = mode;
         self
     }
 
@@ -210,7 +227,7 @@ impl BcServerClient {
         dep: &AppDependency,
         dest: &Path,
     ) -> Result<PathBuf, BcServerError> {
-        debug!(url = %url, package = %dep.name, "Downloading from BC server");
+        debug!(url = %al_bc::launch::url_for_log(url), package = %dep.name, "Downloading from BC server");
         let response = self.send_with_retry(url, dep).await?;
         let status = response.status().as_u16();
 
@@ -308,6 +325,7 @@ impl BcServerClient {
                     return Ok(response);
                 }
                 Err(error) if attempt + 1 < MAX_ATTEMPTS => {
+                    let error = al_bc::launch::reqwest_error_for_log(error);
                     let retry_after = std::time::Duration::from_millis(200 * (1u64 << attempt));
                     warn!(
                         package = %dep.name,
@@ -435,7 +453,7 @@ impl BcServerClient {
                         &self.client,
                         tenant,
                         &self.auth_settings,
-                        oauth::SignInMode::Auto,
+                        self.sign_in_mode,
                         &*sink,
                     )
                     .await
