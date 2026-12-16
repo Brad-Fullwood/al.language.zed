@@ -1405,6 +1405,34 @@ mod code_lens_command_wiring_tests {
         assert!(arr[0].get("uri").is_some() && arr[0].get("range").is_some());
     }
 
+    /// A download command with a blank `config`, or one that is no string, is
+    /// refused instead of downloading from the first launch configuration.
+    #[tokio::test]
+    async fn a_malformed_configuration_name_is_refused() {
+        let (service, _uri) = build_server();
+        let server = service.inner();
+        for config in [
+            serde_json::json!(""),
+            serde_json::json!(4),
+            serde_json::Value::Null,
+        ] {
+            let params = ExecuteCommandParams {
+                command: "al.downloadSymbolsServer".to_string(),
+                arguments: vec![serde_json::json!({ "config": config })],
+                work_done_progress_params: Default::default(),
+            };
+            let error = server
+                .execute_command(params)
+                .await
+                .expect_err("a malformed config is refused");
+            assert_eq!(
+                error.code,
+                tower_lsp::jsonrpc::ErrorCode::InvalidParams,
+                "{config}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn show_profiler_command_returns_active_session() {
         let (service, uri) = build_server();

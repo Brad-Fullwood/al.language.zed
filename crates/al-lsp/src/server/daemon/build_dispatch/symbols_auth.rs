@@ -81,20 +81,34 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
     id: u64,
     params: &serde_json::Value,
 ) -> Response {
-    let cmd = params
-        .get("cmd")
-        .and_then(|v| v.as_str())
-        .unwrap_or("login");
+    // Both selectors are checked before any sign-in state is read. A blank or
+    // mistyped `tenant` is refused instead of read as "every tenant", and a
+    // command other than the three documented ones is refused instead of
+    // starting a sign-in.
+    let cmd = match params.get("cmd") {
+        None => "login",
+        Some(serde_json::Value::String(cmd))
+            if matches!(cmd.as_str(), "login" | "status" | "clear") =>
+        {
+            cmd.as_str()
+        }
+        Some(_) => {
+            return rpc_error(
+                id,
+                error_codes::INVALID_PARAMS,
+                "'cmd' must be login, status or clear when supplied",
+            )
+        }
+    };
+    let filter = match crate::server::daemon::optional_non_empty_string(params, "tenant") {
+        Ok(filter) => filter,
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
 
     match cmd {
         "status" => {
             // An optional `tenant` names one tenant. The match ignores case. A
             // tenant the project does not configure gets one unconfigured entry.
-            let filter = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
             let tenants = get_project_tenants(workspace);
             let selected: Vec<String> = match filter {
                 Some(wanted) => tenants
@@ -162,12 +176,9 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
             }
         }
         "clear" => {
+            // With no `tenant`, every tenant the project lists is cleared.
             let tenants = get_project_tenants(workspace);
-            let tenant_filter = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
+            let tenant_filter = filter;
             let mut cleared = 0;
             let mut matched = false;
             for tenant in &tenants {
@@ -196,13 +207,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
             }
         }
         _ => {
-            let requested = params
-                .get("tenant")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-
-            let Some(requested) = requested else {
+            let Some(requested) = filter else {
                 return Response {
                     id,
                     result: None,
@@ -1281,6 +1286,10 @@ mod tests {
 
     /// A workspace whose project has one launch configuration, for `tenant`.
     async fn workspace_with_tenant(root: &std::path::Path, tenant: &str) -> Workspace {
+        workspace_with_tenants(root, &[tenant]).await
+    }
+
+    async fn workspace_with_tenants(root: &std::path::Path, tenants: &[&str]) -> Workspace {
         let ws = empty_ws();
         let manifest = al_project::project::AppManifest {
             id: "root-id".to_string(),
@@ -1297,11 +1306,10 @@ mod tests {
             app_json: manifest,
             packages_dir: root.join(".alpackages"),
             packages: Vec::new(),
-            server_configs: vec![launch_config(
-                al_bc::launch::EnvironmentType::Sandbox,
-                tenant,
-                false,
-            )],
+            server_configs: tenants
+                .iter()
+                .map(|tenant| launch_config(al_bc::launch::EnvironmentType::Sandbox, tenant, false))
+                .collect(),
             launch_config_error: None,
         });
         ws
@@ -1407,6 +1415,89 @@ mod tests {
         .await;
         assert_eq!(resp.result.expect("result")["cleared"], 1);
         assert!(!file.exists());
+    }
+
+    /// Two tenants the project lists, each with a cached sign-in file. No
+    /// real account uses these tenants.
+    async fn two_signed_in_tenants(root: &std::path::Path) -> (Workspace, [std::path::PathBuf; 2]) {
+        const FIRST: &str = "a3a3a3a3-0000-4000-8000-00000000c1f1";
+        const SECOND: &str = "a3a3a3a3-0000-4000-8000-00000000c1f2";
+        let ws = workspace_with_tenants(root, &[FIRST, SECOND]).await;
+        let files = [FIRST, SECOND].map(al_symbols::oauth::token_cache_path);
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"{}").unwrap();
+        }
+        (ws, files)
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tenant_selector_clears_no_sign_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        for tenant in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::Value::Null,
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::json!(["a3a3a3a3-0000-4000-8000-00000000c1f1"]),
+            serde_json::json!({}),
+        ] {
+            for cmd in ["clear", "status"] {
+                let params = serde_json::json!({ "cmd": cmd, "tenant": tenant });
+                let resp = dispatch_authenticate(&ws, 1, &params).await;
+                let error = resp
+                    .error
+                    .unwrap_or_else(|| panic!("{cmd} with tenant {tenant} must be refused"));
+                assert_eq!(error.code, error_codes::INVALID_PARAMS, "{cmd} {tenant}");
+                assert!(error.message.contains("'tenant'"), "{}", error.message);
+            }
+            for file in &files {
+                assert!(file.exists(), "tenant {tenant} removed {}", file.display());
+            }
+        }
+
+        // A well formed tenant the project does not list touches only its own entry.
+        let params = serde_json::json!({
+            "cmd": "clear",
+            "tenant": "a3a3a3a3-0000-4000-8000-00000000c1f3"
+        });
+        let resp = dispatch_authenticate(&ws, 2, &params).await;
+        assert_eq!(resp.result.expect("result")["cleared"], 0);
+        for file in &files {
+            assert!(file.exists(), "{}", file.display());
+        }
+
+        // With no tenant at all, clear signs out of every tenant the project lists.
+        let resp = dispatch_authenticate(&ws, 3, &serde_json::json!({ "cmd": "clear" })).await;
+        assert_eq!(resp.result.expect("result")["cleared"], 2);
+        for file in &files {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_authenticate_command_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        for cmd in [
+            serde_json::json!("logout"),
+            serde_json::json!("CLEAR"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let resp = dispatch_authenticate(&ws, 1, &serde_json::json!({ "cmd": cmd })).await;
+            let error = resp
+                .error
+                .unwrap_or_else(|| panic!("cmd {cmd} must be refused"));
+            assert_eq!(error.code, error_codes::INVALID_PARAMS, "{cmd}");
+            assert!(error.message.contains("'cmd'"), "{}", error.message);
+        }
+        for file in &files {
+            assert!(file.exists(), "{}", file.display());
+        }
     }
 
     #[tokio::test]

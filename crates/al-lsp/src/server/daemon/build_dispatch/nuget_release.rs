@@ -169,6 +169,20 @@ pub(in crate::server::daemon) async fn dispatch_environment_version(
     params: &serde_json::Value,
 ) -> al_protocol::jsonrpc::Response {
     use al_protocol::jsonrpc::{error_codes, Response, RpcError};
+    let requested = match crate::server::daemon::optional_non_empty_string(params, "config") {
+        Ok(requested) => requested,
+        Err(message) => {
+            return Response {
+                id,
+                result: None,
+                error: Some(RpcError {
+                    code: error_codes::INVALID_PARAMS,
+                    message,
+                }),
+                ..Default::default()
+            }
+        }
+    };
     let configs = match workspace.project.try_read() {
         Ok(guard) => guard.as_ref().map(|p| p.server_configs.clone()),
         Err(_) => None,
@@ -184,7 +198,6 @@ pub(in crate::server::daemon) async fn dispatch_environment_version(
             ..Default::default()
         };
     };
-    let requested = params.get("config").and_then(serde_json::Value::as_str);
     let result = match lookup(workspace, &configs, requested, params).await {
         Ok(Lookup::Environment { version, config }) => {
             serde_json::json!({"version": version, "config": config})
@@ -290,6 +303,30 @@ mod tests {
         assert_eq!(release_line(CDX_BASE_APP), "29.0.0.0");
         let deps = on_release_line(&core_deps("28.0.0.0"), CDX_BASE_APP);
         assert!(deps.iter().all(|d| d.version == "29.0.0.0"));
+    }
+
+    /// A `config` that is blank or no string is refused, so it cannot fall back
+    /// to the first launch configuration.
+    #[tokio::test]
+    async fn a_malformed_configuration_name_is_refused() {
+        let workspace = al_workspace::Workspace::new();
+        for config in [
+            serde_json::json!(""),
+            serde_json::json!(" "),
+            serde_json::json!(3),
+            serde_json::Value::Null,
+            serde_json::json!(["Sandbox"]),
+        ] {
+            let params = serde_json::json!({ "config": config });
+            let response = dispatch_environment_version(&workspace, 1, &params).await;
+            let error = response.error.expect("refused");
+            assert_eq!(
+                error.code,
+                al_protocol::jsonrpc::error_codes::INVALID_PARAMS,
+                "{config}"
+            );
+            assert!(error.message.contains("'config'"), "{}", error.message);
+        }
     }
 
     #[tokio::test]
