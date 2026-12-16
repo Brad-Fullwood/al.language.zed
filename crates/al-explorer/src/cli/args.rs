@@ -686,7 +686,12 @@ Examples:
         live: LiveArgs,
         /// Stop in the breakpoints of this debugger: the debug context
         /// that `debug start` and the launch of the debug adapter print
-        #[arg(long = "debug-context", value_name = "CONTEXT", requires = "live")]
+        #[arg(
+            long = "debug-context",
+            value_name = "CONTEXT",
+            requires = "live",
+            allow_hyphen_values = true
+        )]
         debug_context: Option<String>,
     },
     /// Show test coverage summary
@@ -984,6 +989,14 @@ mod clap_wiring_tests {
         let mut full = vec!["al-explorer"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
+    }
+
+    #[test]
+    fn debug_context_accepts_a_leading_hyphen() {
+        let cli = parse(&["test-run", "98103", "--live", "--debug-context", "-id@node"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::TestRun { debug_context: Some(id), .. } if id == "-id@node")
+        );
     }
 
     #[test]

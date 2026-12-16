@@ -81,7 +81,7 @@ live in [ROADMAP.md](../ROADMAP.md).
   triggers and procedures, and workspace event subscribers. Transactions,
   permissions, locking, `RecordRef`/`FieldRef`, package-only table schemas, manual
   event subscriptions, UI, HTTP, reports, sessions, and other platform behavior
-  route to `liveBc`, where they are reported as skipped. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet.
+  route to `liveBc`, where they are skipped unless live execution is enabled. A timed-out method can still finish on BC.
 - Routing remains conservative, but production classification now walks resolved syntax bodies
   across the transitive call/event graph and includes lifecycle, configured handlers, and
   codeunit-shared state. The enforced runtime capability boundary still prevents a missed record
@@ -113,8 +113,7 @@ live in [ROADMAP.md](../ROADMAP.md).
   expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
   with a few nested blocks reaches after about 360 calls. Past either limit the test fails with
   the `Not supported by the local runtime:` error.
-- `test-snapshot capture` is meant to record explicit breakpoint samples from a live BC test. Starting that test needs the missing TestRunnerHub client, so capture returns a "not implemented" error. `replay` needs the same client and returns the same
-  error. `validate` and `diff` work offline.
+- `test-snapshot capture` and `replay` execute tests on BC and require a matching published app. `validate` and `diff` work offline.
 - The native runtime formats and reads text as a server session in language 1033 (English, United
   States) does: `Format` gives a Date as `MM/DD/YY` and a Time as ` 1:30:01 PM`, and `Evaluate`
   reads those forms. A test that asserts on such text for another language passes on a server
@@ -135,7 +134,7 @@ live in [ROADMAP.md](../ROADMAP.md).
   2, while the repository fixture must pass publish, the live DAP control loop
   (attach, breakpoint verification, stack, evaluation, step, continue and
   disconnect), snapshot debugging, profiling and the symbol download. The
-  `liveBc`-routed test run is SKIP, because it needs the TestRunnerHub client. The profile
+  live steps also check test outcomes, a test breakpoint and both replay outcomes. The profile
   ends with a count of the steps passed, skipped and failed, and a skipped step
   is no evidence that the step works. A complete caller-supplied project
   contract remains available for app-specific validation.

@@ -13,7 +13,7 @@ real output (or inspect the screenshot), not just an exit code.
 | tree-sitter grammar or generator | Grammar crate/generator tests, fixture build, and `tree-sitter-al/tests/run_repo_tests.sh` |
 | `languages/al/*.scm`, `extension.toml`, language-server wiring, in-editor behavior | GUI e2e: `crates/al-test-harness/editor-e2e/drive.sh`, then **open the screenshot** |
 | Native `.app` emit / `alc` / live semantic bridge | env-gated harness tests with `AL_TOOL_PATH=…` (see below) |
-| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The live test run step is reported as SKIP until the TestRunnerHub client exists. The order of a debug session without a tenant: `cargo test -p al-test-harness --test dap_sequencing` |
+| Publish/install and native DAP | strict live service profile: `make live-bc-contracts` (see below). The order of a debug session without a tenant: `cargo test -p al-test-harness --test dap_sequencing` |
 | Generated artifacts (`languages/al`, grammar, themes) | `make repro-artifacts` (and `scripts/check-release-hygiene.sh`) |
 | Anything you intend to release | `make release-dryrun` |
 
@@ -238,6 +238,7 @@ To exercise a different app, set `AL_LIVE_BC_PROJECT` and the complete custom
 contract instead:
 
 ```bash
+AL_LIVE_BC_TENANT='00000000-0000-0000-0000-000000000000' \
 AL_LIVE_BC_PROJECT=/absolute/path/to/live-test-app \
 AL_LIVE_BC_CONFIG='BC Online Sandbox' \
 AL_LIVE_BC_TEST_CODEUNIT_ID=98100 \
@@ -250,11 +251,12 @@ BC_ACCESS_TOKEN='<headless AAD bearer token>' \
   make live-bc-contracts
 ```
 
-The test runs six named steps. Every step runs, each reports PASS, FAIL or
+The test runs eight named steps. Every step runs, each reports PASS, FAIL or
 SKIP(reason) with the BC API it hits, and the test fails if any step FAILs. A
 summary table is printed at the end. Every `al-explorer` call the test makes
 carries `--tenant`. A custom project needs the same pieces as the fixture: a
-test codeunit with the supplied breakpoint, and an API page
+test codeunit with the supplied breakpoint, codeunit 98103 from the fixture
+(`src/LiveOutcomeTests.Codeunit.al`), and an API page
 (`src/LiveContractApi.Page.al`, with the loop and the `LIVE_BC_SNAPPOINT` marker
 line of the fixture) so debugging and snapshot debugging have AL code to stop in
 and capture. Profiling samples page 98102 (`src/LiveWorkApi.Page.al`), which runs
@@ -273,22 +275,26 @@ first request to it detaches the debugger without a stop.
    A GET on the fixture's API page is the session that binds. The step checks
    the line it stops on and the value of `Total` before and after a step. The
    whole exchange has one deadline, `AL_LIVE_BC_TIMEOUT_SECS` (default 300).
-3. **live test run**: SKIP, because running the
-   test needs a client for BC's SignalR TestRunnerHub, which is not built yet.
-4. **snapshot debugging** (`snapshotdebugger/attach|status|finish`): start with
+3. **Live test run** checks one explicit skip, a pass, an assertion failure
+   and a six-second timeout while the selected method is running.
+4. **DAP from a live test** disconnects the CLI at a verified stop, starts a
+   fresh debug run, reads `Total = 42` and continues to a pass.
+5. **Live test snapshots** records one sample per method. The stable method
+   matches on replay. The method that creates a GUID gives one divergence.
+6. **snapshot debugging** (`snapshotdebugger/attach|status|finish`): start with
    `--break-on-next WebServiceClient` and a snappoint on the fixture API page,
    run `snapshot finish --wait-started 60 --after 5`, repeat a GET of the API page
    until that command ends, and run `snapshot show` on the zip. The zip must hold
    stops and every request must succeed. The detail lists the client type, the
    statuses, the stops and each request's status and duration.
-5. **profiling** (`snapshotdebugger/attach`, execution context Profiling):
+7. **profiling** (`snapshotdebugger/attach`, execution context Profiling):
    `profile start`, one GET for 4000 rows of the work page (repeated up to 5 times
    while the status stays `Initialized`), `profile stop`, `profile analyze`. The profile must hold
    measured time for `OnAfterGetRecord` of the fixture page 98102, and its
    totals must fit in the recording. When the check fails, the zip
    and the profile are copied to a directory under the system temporary
    directory, which the failure names.
-6. **symbol download** (`GET dev/packages`): `download-symbols --source server`
+8. **symbol download** (`GET dev/packages`): `download-symbols --source server`
    downloads packages and leaves `.app` files in `.alpackages`.
 
 The generated local project and snapshots are removed when the command exits.
@@ -324,6 +330,25 @@ user names.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-10-27 | 353fc565 plus the harness restructure | 29.0.54011.56136 (Sandbox) | PASS | FAIL: timed out waiting for a DAP message (AddBreakpoint answers null). Past that point the step could not pass either: it runs the test through `TestRunnerClient::run_codeunit`, which returns `LiveBcNotImplemented` | SKIP: no TestRunnerHub client | FAIL: the server answers 404 to status and finish for a context that attach accepted with a snappoint, so finish returns no zip | FAIL: 181 API requests over 60 s, the server returned an empty profile (`{"kind":1}`, no nodes or samples) | PASS |
 | 2026-12-15 | 6b74cb78 plus the snapshot and contract changes | 29.1.57326.59368 (Sandbox) | PASS | PASS | SKIP: no TestRunnerHub client | PASS: 3 stops | PASS: 5.8 s in `OnAfterGetRecord` of a 6.0 s recording | PASS |
+| 2026-12-16 | 57597f1c plus the CLI and live harness changes | 29.1.57326.59368 (CDX Sandbox) | PASS | PASS | PASS including DAP and replay | PASS with 3 stops | PASS with 8.86 s in a 9.19 s recording | PASS with 5 packages |
+| 2026-12-16 | Same changes, repeat with the final wrapper | 29.1.57326.59368 (CDX Sandbox) | PASS | FAIL waiting for the web service stop | PASS including DAP and replay | PASS with 3 stops | PASS with 8.53 s in an 8.80 s recording | PASS with 5 packages |
+
+The first 16 December run took 195.47 seconds. All eight steps passed, with zero
+steps skipped and zero failed. One method intentionally skipped without
+`--live` (exit 4). The runner checked codeunit 98100 and the individual
+methods on 98103 against their selected IDs. The live pass returned 0, the
+deliberate assertion returned 1 and the in-flight timeout returned 5 after
+six seconds. Disconnecting the client at a verified breakpoint triggered
+`StopTestExecution`. A fresh debug run read `Total = 42` and passed. Two
+real test captures produced one matching replay (exit 0) and one deliberate
+divergence (exit 1). The ordinary snapshot step is separate.
+
+The first Rust run passed. Its shell wrapper changed during execution and
+printed a second empty count. Replaying the table alone gave 8/0/0. With
+the wrapper unchanged, the repeat took 330.35 seconds and reported seven
+passes, zero skips and one failure (exit 1). The separate web service DAP
+attach received a termination event before a stop. All three live test
+steps passed again, including both stops inside the test method.
 
 Notes on the failing cells of the first run:
 

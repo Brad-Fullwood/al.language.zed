@@ -149,6 +149,7 @@ if [[ -z "${AL_LIVE_BC_PROJECT:-}" ]]; then
 fi
 
 required=(
+    AL_LIVE_BC_TENANT
     AL_LIVE_BC_PROJECT
     AL_LIVE_BC_CONFIG
     AL_LIVE_BC_TEST_CODEUNIT_ID

@@ -188,6 +188,9 @@ impl LiveContract {
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
         check_breakpoint_file(&project, &breakpoint_file)?;
         let server = selected_server_config(&project, &config_name)?;
+        let tenant = required_env("AL_LIVE_BC_TENANT")?;
+        let registry = al_bc::tenant_guard::load_registry(&al_bc::tenant_guard::registry_path())?;
+        al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)?;
         if server.authentication != AuthMethod::AAD {
             return Err(failure(format!(
                 "UNAVAILABLE: native live profile requires AAD/MicrosoftEntraID; config uses {:?}",
@@ -442,7 +445,7 @@ impl<T> std::future::Future for AbortOnDrop<T> {
 }
 
 /// The counts and the single method of a `test-run` result.
-fn expect_one_method(run: &Value, name: &str, status: &str) -> AnyResult<()> {
+fn expect_one_method(run: &Value, id: i32, name: &str, status: &str) -> AnyResult<()> {
     let result = &run["result"];
     let methods = result["methods"].as_array().map_or(&[][..], Vec::as_slice);
     let counted = match status {
@@ -450,18 +453,26 @@ fn expect_one_method(run: &Value, name: &str, status: &str) -> AnyResult<()> {
         "fail" => "failed",
         _ => "skipped",
     };
-    if methods.len() != 1
+    if result["id"] != id
+        || methods.len() != 1
         || methods[0]["name"] != name
         || methods[0]["status"] != status
         || result["total"] != 1
         || result[counted] != 1
     {
         return Err(failure(format!(
-            "expected only {name} with the status {status}: {run}"
+            "expected only {id}::{name} with the status {status}: {run}"
         ))
         .into());
     }
     Ok(())
+}
+
+#[test]
+fn a_method_of_another_codeunit_does_not_satisfy_the_selection() {
+    let response = json!({"result": {"id": 98100, "total": 1, "passed": 1,
+        "methods": [{"name": "Passes", "status": "pass"}]}});
+    assert!(expect_one_method(&response, OUTCOME_TESTS_ID, "Passes", "pass").is_err());
 }
 
 /// Without `--live` the test is skipped and the message names the option. With
@@ -484,17 +495,44 @@ fn exercise_live_test_run(contract: &LiveContract) -> AnyResult<()> {
         cli_json_with_exit(contract, &args, exit)
     };
     let skipped = run(contract.codeunit_id, &contract.method, false, 4)?;
-    expect_one_method(&skipped, &contract.method, "skip")?;
+    expect_one_method(&skipped, contract.codeunit_id, &contract.method, "skip")?;
     if !skipped.to_string().contains("--live") {
         return Err(failure(format!("the skip does not name --live: {skipped}")).into());
     }
     let passed = run(contract.codeunit_id, &contract.method, true, 0)?;
-    expect_one_method(&passed, &contract.method, "pass")?;
+    expect_one_method(&passed, contract.codeunit_id, &contract.method, "pass")?;
     let failed = run(OUTCOME_TESTS_ID, "FailsOnPurpose", true, 1)?;
-    expect_one_method(&failed, "FailsOnPurpose", "fail")?;
+    expect_one_method(&failed, OUTCOME_TESTS_ID, "FailsOnPurpose", "fail")?;
     let error = failed["result"]["methods"][0]["error"].as_str();
     if !error.is_some_and(|error| error.starts_with("Expected 42, got 41.")) {
         return Err(failure(format!("the failure has another message: {failed}")).into());
+    }
+    let slow = cli_json_with_exit(
+        contract,
+        &[
+            "test-run",
+            &OUTCOME_TESTS_ID.to_string(),
+            "--method",
+            "TakesAMinute",
+            "--config",
+            &contract.config_name,
+            "--live",
+            "--live-timeout-ms",
+            "6000",
+        ],
+        5,
+    )?;
+    expect_one_method(&slow, OUTCOME_TESTS_ID, "TakesAMinute", "fail")?;
+    let method = &slow["result"]["methods"][0];
+    if method["failureKind"] != "timeout"
+        || !method["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("while the test ran"))
+    {
+        return Err(failure(format!(
+            "the slow method did not time out in flight: {slow}"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -592,7 +630,7 @@ fn exercise_test_snapshots(contract: &LiveContract) -> AnyResult<()> {
 
 /// Launch the debugger without a browser, run a test with the debugger's
 /// connection ID and stop in it.
-async fn debug_a_live_test(contract: &LiveContract) -> AnyResult<()> {
+async fn debug_a_live_test(contract: &LiveContract, drop_client: bool) -> AnyResult<()> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let end = Instant::now() + contract.operation_timeout;
     let mut session = AdapterProcess::spawn(
@@ -603,17 +641,17 @@ async fn debug_a_live_test(contract: &LiveContract) -> AnyResult<()> {
     session
         .client
         .set_deadline(end - DAP_CLEANUP.min(contract.operation_timeout / 2));
-    let outcome = stop_in_a_live_test(contract, &mut session.client).await;
-    let printed = session.client.output_text();
+    let outcome = stop_in_a_live_test(contract, &mut session.client, drop_client).await;
     session.client.set_deadline(end);
     let cleanup = session.disconnect().await;
-    outcome.map_err(|error| failure(format!("{error}. The adapter printed: {printed}")))?;
+    outcome?;
     cleanup
 }
 
 async fn stop_in_a_live_test(
     contract: &LiveContract,
     dap: &mut DapClient<ChildStdout, ChildStdin>,
+    drop_client: bool,
 ) -> AnyResult<()> {
     dap.initialize("live-bc-contract").await?;
     let mut arguments = contract.server.debug_args.clone();
@@ -645,9 +683,17 @@ async fn stop_in_a_live_test(
     ];
     let mut command = tokio::process::Command::from(cli_command(contract, &test)?);
     command.kill_on_drop(true);
-    let run = AbortOnDrop(tokio::spawn(async move { command.output().await }));
+    let mut run = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    dap.event("initialized").await?;
+    tokio::select! {
+        initialized = dap.event("initialized") => { initialized?; }
+        status = run.wait() => {
+            return Err(failure(format!("test-run exited before the debugger initialized: {}", status?)).into());
+        }
+    }
     let line = marker_line(
         &contract.project,
         OUTCOME_TESTS_FILE,
@@ -664,13 +710,21 @@ async fn stop_in_a_live_test(
     let stop = dap.stopped().await?;
     expect_stop(&stop, OUTCOME_TESTS_FILE, line)?;
     expect_total(&dap.evaluate(stop.frame, "Total").await?, 42)?;
+    if drop_client {
+        // The verified stop proves the request is in flight when its client goes away.
+        if run.try_wait()?.is_some() {
+            return Err(failure("the client already left before the breakpoint").into());
+        }
+        timeout_at(dap.deadline(), run.kill()).await??;
+        return Ok(());
+    }
     dap.request("continue", json!({"threadId": stop.thread}))
         .await?;
-    let output = timeout_at(dap.deadline(), run)
+    let output = timeout_at(dap.deadline(), run.wait_with_output())
         .await
-        .map_err(|_| failure("the live test did not finish after continue"))???;
+        .map_err(|_| failure("the live test did not finish after continue"))??;
     let result = read_cli_json(&output, "test-run --debug-context", 0)?;
-    expect_one_method(&result, "Passes", "pass")
+    expect_one_method(&result, OUTCOME_TESTS_ID, "Passes", "pass")
 }
 
 fn repository_live_fixture() -> PathBuf {
@@ -1139,13 +1193,14 @@ async fn step_dap(contract: &LiveContract) -> AnyResult<String> {
 /// passes and one that fails.
 fn step_test_run(contract: &LiveContract) -> AnyResult<String> {
     exercise_live_test_run(contract)?;
-    pass("skipped without --live (exit 4), passed (exit 0), failed on purpose (exit 1)")
+    pass("skipped without --live (exit 4), passed (exit 0), failed on purpose (exit 1), timed out during execution (exit 5)")
 }
 
 /// DAP launch whose breakpoint a live test hits.
 async fn step_debug_test(contract: &LiveContract) -> AnyResult<String> {
-    debug_a_live_test(contract).await?;
-    pass("the breakpoint stopped the live test, evaluate answered, the test passed")
+    debug_a_live_test(contract, true).await?;
+    debug_a_live_test(contract, false).await?;
+    pass("client disconnected at a verified stop, a fresh run stopped with Total = 42 and passed")
 }
 
 /// live test snapshots: capture and replay (debugger hub and TestRunnerHub).
