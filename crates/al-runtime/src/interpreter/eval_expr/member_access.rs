@@ -198,6 +198,11 @@ pub(crate) fn eval_scope_access(
         }
     }
 
+    if type_name.eq_ignore_ascii_case("codeunit") {
+        return crate::interpreter::unsupported_error(format!(
+            "Codeunit::{member} object IDs and Codeunit.Run transactions"
+        ));
+    }
     let Some(ordinal) = resolve_workspace_enum_ordinal(ctx, &type_name, &member) else {
         return Eval::Error(crate::interpreter::unsupported_info(format!(
             "the enum member '{type_name}::{member}', which no workspace object declares"

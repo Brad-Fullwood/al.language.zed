@@ -2467,8 +2467,8 @@ mod tests {
         }), "Dequeue must write the value back to its var argument: {events:?}");
     }
 
-    /// A construct with no recorded server result is reported as not run
-    /// locally (skipped, with the reason), not as a failure.
+    /// The declared Text length is known (maxstrlen.text). The later
+    /// Duration format is still a tagged gap (format.dur.2).
     #[tokio::test]
     async fn a_gap_is_reported_as_not_run_locally() {
         let source = r#"codeunit 50102 "Gap Tests"
@@ -2480,8 +2480,13 @@ mod tests {
     var
         T: Text;
         I: Integer;
+        D: Duration;
     begin
         I := MaxStrLen(T);
+        if I <> 2147483647 then
+            Error('Wrong capacity for unbounded Text');
+        D := 5400000;
+        T := Format(D, 0, 2);
     end;
 }
 "#;
@@ -2506,10 +2511,9 @@ mod tests {
             .expect("one result");
         assert_eq!(result.status, TestStatus::Skip, "{result:?}");
         assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("Not supported by the local runtime: ")),
+            result.error.as_deref().is_some_and(|error| error
+                .starts_with("Not supported by the local runtime: ")
+                && error.contains("standard format 2 of a Duration")),
             "{result:?}"
         );
         assert!(

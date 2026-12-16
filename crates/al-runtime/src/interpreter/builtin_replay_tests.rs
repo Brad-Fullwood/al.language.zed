@@ -299,20 +299,35 @@ fn every_matching_error_row_is_caught_by_asserterror_with_its_code() {
         .zip(local_outcomes(&fixture))
         .enumerate()
     {
+        let run_assertion = || {
+            let mut ctx = DispatchCtx::new_with_records(workspace.clone(), Default::default());
+            dispatch_call(
+                Some("Chk Builtin Cases"),
+                &caught_procedure_name(index),
+                vec![],
+                &mut ctx,
+            )
+        };
+        if let Outcome::Gap(reason) = &local {
+            let Eval::Error(error) = run_assertion() else {
+                panic!("{}: asserterror swallowed {reason}", row.id)
+            };
+            assert_eq!(
+                error.error_type.as_deref(),
+                Some(ERROR_TYPE_UNSUPPORTED),
+                "{}",
+                row.id
+            );
+            assert_eq!(&error.message, reason, "{}", row.id);
+            continue;
+        }
         let Outcome::Error(text, Some(code)) = &row.server else {
             continue;
         };
         if !row.server.matched_by(&local) {
             continue;
         }
-        let mut ctx = DispatchCtx::new_with_records(workspace.clone(), Default::default());
-        let caught = dispatch_call(
-            Some("Chk Builtin Cases"),
-            &caught_procedure_name(index),
-            vec![],
-            &mut ctx,
-        );
-        match caught {
+        match run_assertion() {
             Eval::Normal(Value::Text(result)) | Eval::Exit(Value::Text(result)) => {
                 assert_eq!(result, format!("{text}|{code}"), "row {}", row.id)
             }
@@ -320,13 +335,26 @@ fn every_matching_error_row_is_caught_by_asserterror_with_its_code() {
         }
         checked += 1;
     }
-    assert!(checked >= 100, "only {checked} error rows were checked");
+    assert!(checked >= 108, "only {checked} error rows were checked");
 }
 
 #[test]
 fn every_server_row_matches_or_is_listed_as_an_open_difference() {
     let fixture = fixture();
     let open = open_items();
+    assert_eq!(
+        fixture.rows.len(),
+        674,
+        "review fixture coverage when adding a capture"
+    );
+    assert!(
+        open.differ.is_empty(),
+        "a supported result must match the capture"
+    );
+    assert!(
+        open.no_code.is_empty(),
+        "a supported error must include its code"
+    );
     let ids: BTreeSet<&str> = fixture.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids.len(), fixture.rows.len(), "fixture ids are unique");
     for id in open
@@ -521,4 +549,82 @@ fn every_dispatched_builtin_has_a_server_row_or_an_entry() {
         missing.is_empty() && stale.is_empty(),
         "builtins with no server row and no entry: {missing:?}\nentries that have a row now or name no builtin: {stale:?}"
     );
+}
+
+/// Clocks, random draws and GUIDs cannot be compared with a literal captured
+/// on another machine. Exercise the public AL dispatch for each property.
+mod properties {
+    use super::*;
+    use crate::interpreter::dispatch::test_support::{ctx, ok};
+    use crate::interpreter::value::{AL_EPOCH_TO_UNIX_DAYS, MS_PER_DAY};
+    use proptest::prelude::*;
+
+    fn call(ctx: &mut DispatchCtx, name: &str, args: Vec<Value>) -> Value {
+        ok(dispatch_call(None, name, args, ctx))
+    }
+
+    fn utc_now() -> i64 {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        AL_EPOCH_TO_UNIX_DAYS * MS_PER_DAY + elapsed.as_millis() as i64
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn seeded_draws_repeat_in_bounds(seed in any::<i32>(), bound in 1..=i32::MAX) {
+            let mut ctx = ctx();
+            let mut draw = || {
+                call(&mut ctx, "Randomize", vec![Value::Integer(seed.into())]);
+                (0..16).map(|_| {
+                    let value = call(&mut ctx, "Random", vec![Value::Integer(bound.into())]);
+                    let Value::Integer(n) = value else { panic!("Random gave {value:?}") };
+                    assert!((1..=i64::from(bound)).contains(&n));
+                    n
+                }).collect::<Vec<_>>()
+            };
+            prop_assert_eq!(draw(), draw());
+            prop_assert!(dispatch_call(None, "Random", vec![Value::Integer(0)], &mut ctx).is_error());
+        }
+
+        #[test]
+        fn new_guids_round_trip_as_distinct_non_null_v4_values(count in 2..32usize) {
+            let mut ctx = ctx();
+            let mut seen = BTreeSet::new();
+            for _ in 0..count {
+                let guid = call(&mut ctx, "CreateGuid", vec![]);
+                let Value::Guid(text) = &guid else { panic!("CreateGuid gave {guid:?}") };
+                prop_assert!(seen.insert(text.clone()));
+                prop_assert_eq!(text.len(), 38);
+                prop_assert_eq!(text.as_bytes()[15], b'4');
+                prop_assert!(matches!(text.as_bytes()[20], b'8' | b'9' | b'A' | b'B'));
+                let null = call(&mut ctx, "IsNullGuid", vec![guid.clone()]);
+                prop_assert_eq!(null, Value::Boolean(false));
+                let args = vec![Value::default_for("guid").unwrap(), Value::Text(text.clone())];
+                prop_assert_eq!(call(&mut ctx, "Evaluate", args), Value::Boolean(true));
+                prop_assert_eq!(ctx.var_writebacks.as_slice(), &[(0, guid)]);
+            }
+        }
+
+        #[test]
+        fn utc_clock_stays_independent_of_workdate(workday in 1..=700_000i64) {
+            let mut ctx = ctx();
+            call(&mut ctx, "WorkDate", vec![Value::Date(workday)]);
+            let before = utc_now();
+            let mut read = |name| call(&mut ctx, name, vec![]);
+            let Value::Date(day) = read("Today") else { panic!("expected Date") };
+            let Value::Time(time) = read("Time") else { panic!("expected Time") };
+            let Value::DateTime(stamp) = read("CurrentDateTime") else { panic!("expected DateTime") };
+            let after = utc_now();
+            prop_assert_eq!(read("WorkDate"), Value::Date(workday));
+            prop_assert!((before..=after).contains(&stamp));
+            let mut days = before / MS_PER_DAY..=after / MS_PER_DAY;
+            prop_assert!(days.contains(&day));
+            prop_assert!((0..MS_PER_DAY).contains(&time));
+            // A sample spanning midnight may have read Time on either day.
+            prop_assert!(days.any(|d| (before..=after).contains(&(d * MS_PER_DAY + time))));
+        }
+    }
 }

@@ -300,18 +300,17 @@ pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     if formula.trim().is_empty() {
         return Eval::Normal(Value::Date(date));
     }
-    match calc_date(formula, date) {
+    match calc_date_terms(formula, Some(date)) {
         // Server row calcdate.pastmax: a result after 9999-12-31 is an error.
         Ok(result) if result > crate::interpreter::value::al_days_from_ymd(9999, 12, 31) => {
             crate::interpreter::coded_error("The date is not valid.", "DateInvalid")
         }
         Ok(result) => Eval::Normal(Value::Date(result)),
-        Err(error) => error,
+        Err(error) => formula_error(formula, error, false),
     }
 }
 
-/// Reuse CalcDate's term parser. The reference day only drives the
-/// arithmetic, never the saved formula or its validity.
+/// Validate with the CalcDate parser without applying the terms to a date.
 pub(super) fn evaluate_formula(text: &str) -> Result<Value, Eval> {
     let formula = text
         .strip_prefix('<')
@@ -322,21 +321,22 @@ pub(super) fn evaluate_formula(text: &str) -> Result<Value, Eval> {
         .collect::<String>()
         .to_ascii_uppercase();
     if !formula.is_empty() {
-        calc_date(
-            &formula,
-            crate::interpreter::value::al_days_from_ymd(2000, 1, 1),
-        )?;
+        calc_date_terms(&formula, None).map_err(|error| formula_error(&formula, error, true))?;
     }
     Ok(Value::DateFormula(formula))
 }
 
-/// The date `formula` gives from `date`. A formula Business Central refuses
+/// A formula Business Central refuses
 /// gives its catchable error. A formula it accepts that this parser does not
 /// follow, the unit `WD` or a number after the unit (`D10`, `W3`), is a local
 /// runtime gap (checks-A5.md round 4, D8).
-fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
+fn formula_error(formula: &str, error: DateFormulaError, evaluating: bool) -> Eval {
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
-    calc_date_terms(formula, date).map_err(|error| match error {
+    // The CalcDate check D8-8 uses LF. Evaluate(DateFormula) captures
+    // CRLF in evaluate.dateformula.bad and df.evaluate.bad.
+    let newline = if evaluating { "\r\n" } else { "\n" };
+    match error {
+        DateFormulaError::Invalid(message) if evaluating => crate::interpreter::coded_error(message, "Evaluate"),
         DateFormulaError::Invalid(message) => eval_error(format!("CalcDate: {message}")),
         DateFormulaError::NoNumber => crate::interpreter::coded_error(
             format!("The date formula '{shown}' should include a number."),
@@ -351,8 +351,8 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
         ),
         DateFormulaError::NoUnit => crate::interpreter::coded_error(
             format!(
-                "The date formula '{shown}' should include a time unit.\r\n\r\nTime units can be: \
-             D,WD,W,M,Q, or Y.\r\nC, meaning current time unit based on date, can be specified \
+                "The date formula '{shown}' should include a time unit.{newline}{newline}Time units can be: \
+             D,WD,W,M,Q, or Y.{newline}C, meaning current time unit based on date, can be specified \
              as a prefix to the time unit."
             ),
             "Evaluate",
@@ -360,7 +360,7 @@ fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
         DateFormulaError::Unsupported(what) => {
             crate::interpreter::unsupported_error(format!("CalcDate with {what} in '{formula}'"))
         }
-    })
+    }
 }
 
 enum DateFormulaError {
@@ -375,7 +375,8 @@ enum DateFormulaError {
     Unsupported(&'static str),
 }
 
-fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError> {
+fn calc_date_terms(formula: &str, base: Option<i64>) -> Result<i64, DateFormulaError> {
+    let mut date = base.unwrap_or_default();
     use crate::interpreter::value::{al_days_from_ymd, ymd_from_al_days};
     let text: String = formula
         .trim()
@@ -443,11 +444,18 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
         }
-        if !current && !matches!(unit, 'D' | 'W' | 'M' | 'Q' | 'Y') {
-            return Err(DateFormulaError::NoUnit);
+        if !matches!(unit, 'D' | 'W' | 'M' | 'Q' | 'Y') {
+            return Err(if current {
+                DateFormulaError::NoNumber
+            } else {
+                DateFormulaError::NoUnit
+            });
         }
         if missing_number {
             return Err(DateFormulaError::NoNumber);
+        }
+        if base.is_none() {
+            continue;
         }
         let (year, month, _) = ymd_from_al_days(date);
         date = if current {

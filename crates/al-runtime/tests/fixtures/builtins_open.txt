@@ -1,45 +1,48 @@
-# Open items of the builtin replay test (src/interpreter/builtin_replay_tests.rs).
-# differ TAB fixture row id TAB reason: the local runtime gives another result than the server.
-# gap TAB fixture row id TAB reason: the local runtime reports the row as not run locally.
-# no-code TAB fixture row id TAB server code: the error text matches, the local error carries no code.
-# no-server-row TAB family.method TAB reason: a builtin the dispatch knows with no row in builtins_server.txt.
+# Replay exceptions for builtins_server.txt and runtime_server.txt
+# Platform 29.1.57326.58624, session language 1033 (US English), UTC.
+# checks_server.txt records the same locale and time zone without a build number.
+# Each row contains a category, fixture ID or family.method, and reason separated by tabs.
+# No differing results (differ) or missing error codes (no-code) remain.
 
-# Builtins with no row in builtins_server.txt.
+# Supported dispatch methods without a direct passing server row (no-server-row).
+
+# Client UI outside the API probe
 no-server-row	global.message	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.confirm	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.strmenu	needs a client session to answer a dialog, and the probe runs through the API
 no-server-row	global.hyperlink	needs a client session to answer a dialog, and the probe runs through the API
-no-server-row	global.getlasterrorcode	the probe read GetLastErrorCode after each error row, so every error row's code is its result; the replay test checks it after asserterror for each matching error row
-no-server-row	global.indexof	no case in the first slice
-no-server-row	global.time	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+
+# Rejected by the Microsoft compiler
 no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
-no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
+no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
+
+# Clock and random properties in builtin_replay_tests.rs
+no-server-row	global.time	UTC time changes on each call. Test its range and agreement with Today and CurrentDateTime.
+no-server-row	global.random	Test inclusive bounds and repeatability for generated seeds and maxima.
+no-server-row	global.randomize	The local generator repeats a seeded sequence. Server sequence parity is unmeasured.
+
+# Indirectly measured after each matching error
+no-server-row	global.getlasterrorcode	The probe captured the code after each error. The replay reads it after asserterror.
+
+# Unmeasured methods
+no-server-row	global.indexof	No case in the three captures.
 no-server-row	record.countapprox	unmeasured: the probe has no CountApprox case, and the server value is an estimate
 no-server-row	record.calcfields	unmeasured: the probe tables declare no FlowField, so the server rows have no CalcFields case
-no-server-row	jsonobject.values	no case in the first slice
-no-server-row	jsonobject.getbiginteger	no case in the first slice
-no-server-row	jsonobject.getcode	no case in the first slice
-no-server-row	jsonarray.getinteger	no case in the first slice
-no-server-row	jsonarray.getbiginteger	no case in the first slice
-no-server-row	jsonarray.getdecimal	no case in the first slice
-no-server-row	jsonarray.getboolean	no case in the first slice
-no-server-row	jsonarray.getcode	no case in the first slice
-no-server-row	jsontoken.asarray	no case in the first slice
+no-server-row	jsonobject.values	No case in the three captures.
+no-server-row	jsonobject.getbiginteger	No case in the three captures.
+no-server-row	jsonobject.getcode	No case in the three captures.
+no-server-row	jsonarray.getinteger	No case in the three captures.
+no-server-row	jsonarray.getbiginteger	No case in the three captures.
+no-server-row	jsonarray.getdecimal	No case in the three captures.
+no-server-row	jsonarray.getboolean	No case in the three captures.
+no-server-row	jsonarray.getcode	No case in the three captures.
+no-server-row	jsontoken.asarray	No case in the three captures.
 
-# Fixture rows where the local runtime differs from the server.
-
-
-# Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
-gap	try.codeunit.run	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
-gap	try.iface	not run locally: assignment to unbound identifier 'ifc'
-gap	codeunit.run.used	not run locally: the enum member 'Codeunit::Chk Err Cu', which no workspace object declares
+# Unsupported server rows (gap). Each must also escape asserterror.
+gap	try.codeunit.run	Codeunit.Run object IDs and transaction semantics are unsupported.
+gap	try.iface	Interface variables and calls through an interface are unsupported.
+gap	codeunit.run.used	Codeunit.Run object IDs and transaction semantics are unsupported.
 gap	enum.cap.language	Changing language is unsupported. Local formatting and captions use English (1033).
-gap	codeunit.run.used.nowrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
-gap	codeunit.run.used.afterwrite	not run locally: the enum member 'Codeunit::Chk Err Only', which no workspace object declares
+gap	codeunit.run.used.nowrite	Codeunit.Run object IDs and transaction semantics are unsupported.
+gap	codeunit.run.used.afterwrite	Codeunit.Run object IDs and transaction semantics are unsupported.
 gap	format.dur.2	not run locally: Format: standard format 2 of a Duration
-
-# Error rows whose text matches while the local error carries no code: none are open.
-
-# Rows of the third server batch that differ or are not run locally.
