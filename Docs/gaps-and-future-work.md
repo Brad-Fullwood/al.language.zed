@@ -28,14 +28,21 @@ environment has not supplied its contract evidence.
 
 ## Internal completion contracts
 
-| Area | Current completion evidence | State |
+This table records the completion run at `a4e7d5fe` on 29 July 2026 and
+subsequent fixture updates. Its verdicts apply to that run. The live test
+capture and replay results date from 16 December, after v0.5.1. See the
+[Corrections from the review of 12 December 2026](#corrections-from-the-review-of-12-december-2026).
+Results for the published v0.5.1 and for the changes after it are in
+[Release v0.5.1 and the next candidate](#release-v051-and-the-next-candidate).
+
+| Area | Historical completion evidence | State at the time |
 |---|---|---|
-| AL grammar | Pinned BCApps and ALAppExtensions corpus parses 46,389/46,389 files. 25 valid and 10 invalid focused fixtures pass. Grammar crate and generator tests pass. Full proprietary-input regeneration is byte-stable | Verified |
+| AL grammar | Pinned BCApps and ALAppExtensions corpus parses 46,389/46,389 files. 23 valid and 9 invalid focused fixtures passed in July. Two valid and one invalid fixture were added in August. Grammar crate and generator tests pass. Full proprietary-input regeneration is byte-stable | Verified |
 | Generated assets and schemas | Generator-owned grammar, queries, language metadata, themes, and Zed package reproduce without drift. Schema/snippet/settings/DAP consumers are cross-checked by repository tests. Ordinary and full-regeneration CI profiles exist | Verified |
 | Shared build architecture | Daemon `compile`/`package`, LSP compile, CLI, publish, and DAP route through `al_compile::build`/`BuildRequest`. Artifact selection, exact package staging, diagnostics, cancellation, timeout, and atomic handoff regressions pass | Verified |
 | Compiler settings | Official-only rulesets, probing paths, analyzer statistics, incremental mode, raw options, analyzers, and `AL_DOTNET_PATH` are mapped and tested. Native behavior and backend-specific limits are explicit in settings/schema documentation | Verified |
-| Native verifier | Release-binary accuracy corpus catches 14/14 isolated syntax, binding, type, and project defects with zero clean-control false positives. Malformed or incomplete workspace input is rejected | Verified |
-| Native package emission | Self-contained, dependency, 19-object-kind, small-through-XL Base Application, extension, permission/profile, XLIFF, navigation, report-layout, logo, control-add-in, and resource contracts pass structural comparison against `alc` 17 | Verified |
+| Native verifier | Release-binary accuracy corpus catches 14/14 isolated syntax, binding, type, and project defects with zero clean-control false positives. Malformed or incomplete workspace input is rejected | Verified at `a4e7d5fe`, corrected below |
+| Native package emission | Self-contained, dependency, 19-object-kind, small-through-XL Base Application, extension, permission/profile, XLIFF, navigation, report-layout, logo, control-add-in, and resource contracts pass structural comparison against `alc` 17 | Verified at `a4e7d5fe`, corrected below |
 | Native package validation | Both strict `pack-native --validate` cases pass. Official-compiler selection is explicit. Intentional provenance/GUID/discovery-order normalization is narrow, documented, and contract-tested | Verified |
 | Test routing and local runtime | Classification walks resolved transitive calls/events plus lifecycle, handlers, and shared state. Unsupported platform behavior routes to `liveBc`. Pure logic and the declared workspace-record subset enforce runtime capabilities end to end | Verified |
 | Coverage, snapshots, and mutation | Statement/path/CASE/loop/MC/DC accounting uses actual evaluation. File snapshot validate/diff contracts pass. Live capture/replay is not built yet (it needs the TestRunnerHub client). Mutation runs 19 variants, reports survivors and variants it could not run, and reports a graph failure as a failure instead of “no affected tests” | Verified |
@@ -50,18 +57,80 @@ environment has not supplied its contract evidence.
 | LSP correctness | Document mutation/version/generation handling, diagnostics, navigation, edits, commands, shutdown, malformed input, stale state, and long-runtime daemon transport regressions pass. Hover and definition cases assert concrete results | Verified |
 | Documentation accuracy | README, feature pages, settings, schemas, CLI/daemon/MCP catalogs, benchmarks, and limitations have been checked against current registrations and runtime wiring. Benchmark claims link clean raw evidence and distinguish phase-one diagnostics, semantic readiness, and forced Microsoft teardown | Verified |
 | Dependency and automation policy | `cargo-deny` advisories/bans/licenses/sources pass. All repository shell scripts pass ShellCheck. Root and grammar workflows pass Actionlint/YAML parsing | Verified |
-| Clean release hygiene | The current implementation series passed full Microsoft-extension regeneration with zero drift, Microsoft contracts, policy checks, deterministic performance audit, aliased-root platform regression coverage, and isolated editor comparison. Exact clean pushed root head `a4e7d5fe` then passed all 13 stages of `make release-dryrun` and all six jobs in [GitHub Actions run 30429227486](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/30429227486) | Verified |
-| Publication | Grammar head `f26b067` and superproject head `a4e7d5fe` are clean, pushed, remotely reachable, mergeable, and green in [AL-Tree-Sitter#2](https://github.com/Brad-Fullwood/AL-Tree-Sitter/pull/2) and [al.language.zed#26](https://github.com/Brad-Fullwood/al.language.zed/pull/26), respectively | Verified |
+| Clean release hygiene | The July implementation passed full Microsoft-extension regeneration with zero drift, Microsoft contracts, policy checks, deterministic performance audit, aliased-root platform regression coverage, and isolated editor comparison. Exact clean pushed root head `a4e7d5fe` then passed all 13 stages of `make release-dryrun` and all six jobs in [GitHub Actions run 30429227486](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/30429227486) | Verified at `a4e7d5fe`, corrected below |
+| Publication | Grammar head `f26b067` and superproject head `a4e7d5fe` are clean, pushed, remotely reachable, mergeable, and green in [AL-Tree-Sitter#2](https://github.com/Brad-Fullwood/AL-Tree-Sitter/pull/2) and [al.language.zed#26](https://github.com/Brad-Fullwood/al.language.zed/pull/26), respectively | Verified at `a4e7d5fe`, corrected below |
+
+### Corrections from the review of 12 December 2026
+
+The review covered `release/0.5.0` at `3d6fbb21`. Its findings and their
+fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
+
+- **Native verifier (B1, R7).** Both build paths accepted invalid programs. The
+  B1 fix is in v0.5.1, and the native build still accepts 320 of the 2,754
+  conversion pairs `alc` refuses. On the planted defects R7 measured LSP 6/14 twice, and
+  in one package layout the clean control was rejected while the script still
+  exited 0 with `valid: true`. A run with a failed clean control is no
+  accuracy evidence. The R7 fix is not in v0.5.1.
+- **Native package emission (B2, B5, B6, B7).** Packages exported the inactive
+  preprocessor branch, left out resources and manifest fields, and differed
+  from `alc`'s package. Fixed in v0.5.1 with the limits in the ledger rows.
+- **Test routing and local runtime (T1).** Selecting a codeunit and one of its
+  methods ran only the method. Fixed in v0.5.1.
+- **Profiling (D5).** An empty or invalid CPU profile passed as a successful
+  analysis. Fixed in v0.5.1, and the live step passed on 15 December.
+- **Clean release hygiene and publication.** `make release-dryrun` now has 22
+  stages and CI on a push has ten jobs. The 13-stage run and the six-job CI
+  run above are results for `a4e7d5fe` only.
+
+## Release v0.5.1 and the next candidate
+
+v0.5.1 was released from `aec64770` on 15 December 2026. "Candidate" below
+covers local changes since that tag. The T3 and R7 branches were merged
+locally into `17f8569d`. Their measurements below predate that merge.
+The plugin and replay checks ran on a separate branch. No single build
+has passed every row. Checked on 16 December 2026.
+
+| Check | Revision | Command or source | Versions | Last outcome | Not covered | Next check |
+|---|---|---|---|---|---|---|
+| CI on push | `aec64770` | GitHub Actions run 49660374361 | Hosted Ubuntu, macOS and Windows runners | 10 of 10 jobs passed | Live BC, Microsoft contracts, full regeneration, editor journey | The same jobs on the merged candidate |
+| Release build and assets | `aec64770`, tag `v0.5.1` | Release run 49667686582, `gh attestation verify`, `sha256sum -c` | Release workflow at `refs/tags/v0.5.1` | 9 assets. 8 have an attestation, `checksums.txt` lists the attested names and has none itself. The 30 files in the five archives match `binary-checksums.txt` | Running the macOS, Windows and aarch64 binaries | Repeat on the next tag |
+| Complete release dry run | `aec64770` | `make release-dryrun` | v0.5.1 Makefile, 22 stages | No complete run recorded | End-to-end run, dependency policy and Microsoft contracts at this revision | Run all stages in a clean clone with submodules, then `make microsoft-contracts` |
+| Compile | v0.5.1, `aec64770` | `al-test-harness/tests/native_checks.rs`, review B1 | Microsoft 29.0 packages, W1 corpus | Native checks agree on the focused cases. Native accepts 320 of 2,754 conversion pairs refused by `alc` | Unknown expression types and country apps | Rerun the conversion and corpus checks on the merged build |
+| Symbol and package equivalence | v0.5.1, `aec64770` | `al-emit/tests/package_contents.rs` and `al-test-harness/tests/emit_differential.rs`, review B2, B5, B6, B7 | AL 18 | Focused comparisons passed with the limits recorded in the review | External base definitions, four translation features and a repeat of July’s 60-pair matrix | Compare the merged emitter with `alc` on the pinned fixtures |
+| Accuracy corpus | Scorer `75a55f68`, integrated in `17f8569d` | `benchmarks/scripts/accuracy_bench.py`, R7 | v0.5.1 Linux binaries and bridge, `alc` 18.0.43.1464, six BC 28.x packages | Controls passed. Native detected 14/14, rejected 13. LSP detected 5/14 first and 13/14 settled | Binaries built from the integrated changes | Score the merged build and reject any failed control |
+| Plugin installation | `ba266a1e` on `fix/release-replay-verification` | `plugin/tests/al-fetch-release-test.sh`, real runs in `plugin/TESTING.md` | v0.5.1 assets | Clean install, second start, wrong pin, truncated archive, killed download and three runs at once behave as described there | macOS, Linux aarch64 | Pin each new release after its tag |
+| CLI installation | `8627a8ec` instructions | README released installation, `al-explorer --json search` on the test project | Linux x86_64 v0.5.1 | Empty home and isolated PATH. CLI alone failed. Whole archive passed two searches | Other platforms and Zed | Repeat from a clean machine on each platform |
+| Zed extension installation | `aec64770` | README released installation, `zed: install dev extension` | v0.5.1 | Unverified. The container harness supplies managed binaries | Clean profile and Zed’s own first download, cached start and interrupted download | Install the tagged clone into an empty Zed profile |
+| Gallery submission | v0.5.1 | [Issue 40](https://github.com/Brad-Fullwood/al.language.zed/issues/40) | Zed gallery | Not submitted | Distribution through Zed | Record the submission and its outcome |
+| Gallery lifecycle | v0.5.1 | Zed Extensions panel | No listed version | No run | Search, install, update and uninstall | Verify each operation independently after listing |
+| Actual BC fixture installation | `57597f1c` with harness changes later committed in `c68af0db` | `make live-bc-contracts`, POST `dev/apps` | CDX Sandbox 29.1.57326.59368 | Upload/install succeeded on both 16 December runs. The fixture answered live requests | No independent installation evidence for the native emitter matrix | Record the compiler and artifact digest alongside the next install |
+| Live contract | `6b74cb78` plus the snapshot and contract changes, before v0.5.1 | `make live-bc-contracts` | CDX Sandbox 29.1.57326.59368 | 15 December: publish, DAP attach, snapshot (3 stops), profiling (5.8 s in a 6.0 s recording) and symbols passed. Live tests skipped | TestRunnerHub execution was absent from v0.5.1 | Run on the merged candidate |
+| Live test execution | `57597f1c` with harness changes committed in `c68af0db`, integrated in `17f8569d` | `make live-bc-contracts`, recorded runs in the integration testing guide | CDX Sandbox 29.1.57326.59368 | All three test steps passed twice. First full run 8/8. Repeat 7/8, separate web service DAP attach terminated before a stop | Merged build and repeatability of web service attach | Repeat the full contract on the merged candidate |
+| Interactive debugging in an editor | `aec64770` and `17f8569d` | Zed debugger, launch and attach | Editor version unrecorded | No interactive run recorded for these revisions | Breakpoints, stepping and variables in the editor | Check them in the container with the merged build |
+| Snapshot replay against Microsoft's adapter | `cc76b0b4` | `replay_parity_env_zip`, `Docs/testing-guide.md` | AL extension 18.1.2842859 as the oracle | Both CDX captures matched in all four modes. See [D6 coverage](testing-guide.md#snapshot-replay-against-microsofts-adapter) | Captures with more than one snappoint line | A capture that steps across lines |
+| Library registry | v0.5.1 | Review R3 | Workspace manifests | Deferred by Brad | Registry resolution and publication | Revisit only when requested |
+
+**Release decision. Hold the next candidate.** The scorer at `3d6fbb21` was
+unchanged in v0.5.1. It could report `valid: true` after rejecting a clean
+project. Exclude those results.
+Only count a run with successful execution and passing controls. The corrected
+scorer measured released binaries. Its result cannot clear a newer build.
+The full dry run, fresh Zed installation, interactive debugging and repeat
+live contract still need evidence on the merged revision.
+[Machine-readable status](./campaign/findings/release-status-2026-12-16.json)
+records the distinction.
 
 ## External service contract
 
+The December runs above cover different revisions. The latest full run failed
+the web service attach even though the test steps passed.
+
 | Profile | Required evidence | State |
 |---|---|---|
-| Live Business Central | One declared tenant/environment must complete repository-fixture package upload/install, native DAP attach and control loop, and (after the TestRunnerHub client exists) an exact `liveBc`-routed test and snapshot capture/validate/replay/diff through `make live-bc-contracts` | Blocked externally |
+| Live Business Central | One declared tenant/environment must complete repository-fixture package upload/install, native DAP attach and control loop, and an exact `liveBc`-routed test and snapshot capture, validation and replay through `make live-bc-contracts` | Live contract |
 
-The live profile is implemented and strict. It carries a deterministic
-publishable test project and derives the exact test and breakpoint inputs from
-it. Callers may override it with a complete custom project contract. With no
+The live profile derives its test and breakpoint inputs from a fixture project.
+Callers may override it with a complete custom project contract. With no
 tenant, environment, version, and bearer token supplied, it prints `UNAVAILABLE`
 and exits 2 before Cargo starts. Exit 2 reports the profile as unavailable and
 is no evidence of a deployment.
@@ -86,7 +155,8 @@ self-contained release gate still validates every local package manifest.
   differentials including Base Application resources, and five built-in editor
   contracts.
 - Accuracy corpus: native build 14/14, `alc` 13/14, LSP 4/14,
-  `nativeCheck` 2/14, and zero false positives on the clean control.
+  `nativeCheck` 2/14, and zero false positives on the clean control. R7 later
+  showed that this script could report a valid run with a failed control.
 - Clean emitter matrix at `d21d0475`: six rounds per size, one discarded, four
   sizes, three build states, 60/60 measured native/`alc` artifact pairs
   semantically equivalent. Raw inputs, samples, load, phase timings, ratios, and
@@ -136,6 +206,5 @@ self-contained release gate still validates every local package manifest.
   end to end, including the Base Application differential against `alc`
   17.0.2273547 with an external BC 28.2 symbol set.
 
-The repository-controlled clean-head and publication gates are verified. The
-service-controlled live-BC gate remains unavailable until its explicit inputs
-are supplied.
+At `a4e7d5fe` the repository and publication gates passed. The July run
+lacked the inputs for the live BC gate.

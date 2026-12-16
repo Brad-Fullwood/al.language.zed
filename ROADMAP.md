@@ -2,9 +2,11 @@
 
 The project is not yet declared production- or release-ready. The
 [Completion Evidence Ledger](./Docs/gaps-and-future-work.md) tracks the blocking
-work and its evidence. [Current Limitations](./Docs/current-limitations.md) lists
-the known external-service and compatibility limits, and must not be used to
-hide implementation or verification work this project can do.
+work and its evidence, with a dated table for v0.5.1 and the changes after it in
+[Release v0.5.1 and the next candidate](./Docs/gaps-and-future-work.md#release-v051-and-the-next-candidate).
+[Current Limitations](./Docs/current-limitations.md) lists the known
+external-service and compatibility limits, and must not be used to hide
+implementation or verification work this project can do.
 
 ## Implemented Scope Awaiting Final Gates
 
@@ -25,6 +27,12 @@ hide implementation or verification work this project can do.
   cross-check settings, debug-snippet fields, and runtime consumers.
 
 ### Build, verification, and package emission
+
+The `alc` 17 figures and package matrix come from July 2026. The
+[December comparison](Docs/gaps-and-future-work.md#release-v051-and-the-next-candidate)
+uses a corrected scorer with v0.5.1 binaries. A failed clean control
+invalidates the run. A native warning can count as detection even when the
+build succeeds, and some conversions rejected by `alc` pass silently.
 
 - Daemon `compile`/`package`, LSP `al.compile`, CLI, publish, and native DAP
   launch use `al_compile::build` and one `BuildRequest` contract.
@@ -74,14 +82,15 @@ hide implementation or verification work this project can do.
   unsupported platform behavior to live BC.
 - Local execution covers pure logic and the supported workspace-record subset,
   deterministic lifecycle/handlers, statement/path/MC/DC coverage and scoped
-  mutation testing. Test snapshot capture on live BC is not built: it needs
-  the TestRunnerHub client.
+  mutation testing. v0.5.1 skips live tests. Local integration `17f8569d`
+  includes opt-in TestRunnerHub execution, capture and replay.
 - File snapshot validation/diff remain BC-free. Platform-object behavior runs
   on live Business Central.
 
 ## Compatibility Boundaries
 
-Each limit below is stated and handled explicitly:
+The native checks detect only part of the compatibility boundary.
+[Current Limitations](./Docs/current-limitations.md) lists known gaps.
 
 - Microsoft-wide compiler type inference, analyzer policy, and unmeasured
   package formats use the explicit `alc` validation/backend.
@@ -144,10 +153,10 @@ Microsoft extension and runs
 `scripts/check-release-hygiene.sh --full-regenerate`. The Microsoft differential
 profile sets `AL_TOOL_PATH`/package-cache inputs and runs the emitter, verifier,
 and semantic bridge comparisons. Live BC credentials enable the publish, symbol
-download, snapshot debugging and profiling integration profiles. The DAP
-breakpoint step and the live test run report SKIP until a TestRunnerHub client
-exists. Each profile reports missing
-external inputs as unavailable, not passed.
+download, snapshot debugging and profiling integration profiles. Web service
+DAP attach passed on 15 December but failed on the second 16 December run.
+The three live test steps passed on both 16 December runs. Missing inputs
+and skipped steps provide no evidence of success.
 
 `make crates-publish-dryrun` is the separate strict crates.io-resolution gate.
 It is not part of publishing the Zed extension and fails while any independent
