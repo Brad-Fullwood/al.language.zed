@@ -82,16 +82,26 @@ cp -p "$REPO/target/debug/al-lsp" "$DEV/al-lsp"
 # shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
 bridge=$(ls -dt "$REPO"/target/debug/build/al-semantic-*/out/bridge "$REPO"/target/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1)
 [ -n "$bridge" ] && cp -rp "$bridge" "$DEV/bridge"
-"$DEV/al-lsp" --version > "$DEV/BUILD" 2>/dev/null || true
+"$DEV/al-lsp" --version > "$DEV/BUILD" || exit 2
 echo "  dev/BUILD: $(cat "$DEV/BUILD")"
 if [ "${ZED_SHELL:-}" = fish ]; then
   export SHELL=/usr/bin/fish
   echo "  login shell: $SHELL"
 fi
-"$DEV/al-lsp" --help >/dev/null 2>&1 && echo "  al-lsp OK" || echo "  al-lsp NOT runnable"
-
 echo "=== writable copy of project under test ==="
 copy_project
+
+if [[ -n "${AL_TOOL_PATH:-}" ]]; then
+  export PATH="$DOTNET_ROOT:$DEV:$PATH"
+  dotnet --list-runtimes || exit 2
+  # Keep compiler output outside the project so the server sees only source inputs.
+  dotnet "$AL_TOOL_PATH/alc.dll" /project:/tmp/proj /packagecachepath:/tmp/proj/.alpackages \
+    /out:/tmp/control.app > /out/artifact-compiler.txt 2>&1
+  rc=$?
+  cat /out/artifact-compiler.txt
+  # An invalid fixture is useful for inspecting editor diagnostics.
+  if [[ $rc != 0 ]] && ! grep -Eq 'error AL[0-9]+' /out/artifact-compiler.txt; then exit 2; fi
+fi
 
 echo "=== launch Zed under cage (headless wlroots) ==="
 # WAYLAND_DEBUG logs each window title, and the title names the active file.
@@ -132,7 +142,13 @@ if compgen -G "/tmp/proj/.alpackages/*.app" > /dev/null; then
   for _ in {1..60}; do [ "$(packages_loaded)" -gt 0 ] && break; sleep 1; done
 fi
 sleep "$POST"
-[ -n "${KEYS:-}" ] && { echo "  extra keys: $KEYS"; eval "$KEYS"; sleep 3; }
+keys_rc=0
+if [[ -n "${KEYS:-}" ]]; then
+  echo "  extra keys: $KEYS"
+  eval "$KEYS"
+  keys_rc=$?
+  sleep 3
+fi
 
 take_frame "$OUT"; shot_rc=$?
 grep -av '^\[ *[0-9]*\.[0-9]*\] ' /tmp/zed.raw.log > /tmp/zed.log
@@ -170,4 +186,5 @@ if [ -n "${OUTD:-}" ]; then
   [ -z "$app_log" ] || cp "$app_log" "$OUTD/zed-app.log"
 fi
 stop_cage "$CAGE_PID"
+if [[ -n "${AL_TOOL_PATH:-}" && $keys_rc -ne 0 ]]; then exit "$keys_rc"; fi
 exit "$shot_rc"
