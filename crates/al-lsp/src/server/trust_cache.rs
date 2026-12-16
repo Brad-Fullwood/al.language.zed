@@ -234,25 +234,19 @@ impl TrustCache {
     }
 }
 
-/// Whether a watched file event at `path` can change what the cache holds.
+/// Whether any event in the batch can change what the cache holds.
 /// The trust inputs read `app.json` and the debug configuration files. An
 /// `.al` file counts only under a probing path: the configured ones and the
 /// ones the project's settings files add, which the probing stamp walks.
-pub(crate) fn event_changes_trust(
+pub(crate) fn events_change_trust<'a>(
     project_root: Option<&Path>,
     configured_probing: &[PathBuf],
-    path: &Path,
+    mut paths: impl Iterator<Item = &'a Path>,
 ) -> bool {
-    let is_al = path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("al"));
-    if !is_al {
-        return true;
-    }
     let Some(root) = project_root else {
         return true;
     };
-    configured_probing
+    let probing: Vec<_> = configured_probing
         .iter()
         .cloned()
         .chain(al_project::trust::repository_probing_paths(root))
@@ -263,7 +257,13 @@ pub(crate) fn event_changes_trust(
                 root.join(probing)
             }
         })
-        .any(|probing| path.starts_with(probing))
+        .collect();
+    paths.any(|path| {
+        !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("al"))
+            || probing.iter().any(|dir| path.starts_with(dir))
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

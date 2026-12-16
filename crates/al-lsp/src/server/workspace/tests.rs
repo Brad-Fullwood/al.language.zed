@@ -1005,6 +1005,280 @@ async fn a_watched_change_repairs_a_failed_start() {
         .is_some());
 }
 
+/// A started server over a project of `files` codeunits `C0.al`, `C1.al`, ...
+async fn watched_project(
+    files: usize,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    tower_lsp::LspService<crate::server::AlLsp>,
+) {
+    let directory = tempfile::tempdir().expect("temporary workspace");
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Watch","publisher":"Test","version":"1.0.0.0"}"#,
+    )
+    .unwrap();
+    for i in 0..files {
+        std::fs::write(root.join(format!("C{i}.al")), watched_source(i, "First")).unwrap();
+    }
+    let (service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    *server.root_uri.write().await = Some(Url::from_directory_path(&root).unwrap());
+    initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(Url::from_directory_path(&root).unwrap()),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    )
+    .await
+    .unwrap();
+    (directory, root, service)
+}
+
+fn watched_source(i: usize, procedure: &str) -> String {
+    format!(
+        "codeunit {} C{i}\n{{\n    procedure {procedure}()\n    begin\n    end;\n}}\n",
+        50100 + i
+    )
+}
+
+fn watched_event(
+    path: &std::path::Path,
+    typ: tower_lsp::lsp_types::FileChangeType,
+) -> tower_lsp::lsp_types::DidChangeWatchedFilesParams {
+    tower_lsp::lsp_types::DidChangeWatchedFilesParams {
+        changes: vec![tower_lsp::lsp_types::FileEvent::new(
+            Url::from_file_path(path).unwrap(),
+            typ,
+        )],
+    }
+}
+
+fn indexed_text(server: &crate::server::AlLsp, path: &std::path::Path) -> Option<String> {
+    server
+        .workspace
+        .file_index
+        .get_cached_parse(path)
+        .map(|(text, _)| text)
+}
+
+/// Wait until `count` watched batches stopped at the pause.
+async fn arrived(pause: &crate::server::cancel::test_pause::PauseGuard, count: usize) {
+    for _ in 0..500 {
+        if pause.arrived() >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{} of {count} batches arrived", pause.arrived());
+}
+
+/// A batch reads the disk without the generation lock: a request can take
+/// the read side while the batch reads, and the batch publishes after.
+/// Files whose text is already indexed change nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_batch_reads_without_holding_requests() {
+    use crate::server::cancel::test_pause::pause_workspace;
+    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::LanguageServer;
+
+    let (_directory, root, service) = watched_project(20).await;
+    let server = service.inner();
+    let all = |root: &std::path::Path| DidChangeWatchedFilesParams {
+        changes: (0..20)
+            .map(|i| {
+                FileEvent::new(
+                    Url::from_file_path(root.join(format!("C{i}.al"))).unwrap(),
+                    FileChangeType::CHANGED,
+                )
+            })
+            .collect(),
+    };
+
+    let revision = server.workspace.generation_revision();
+    server.did_change_watched_files(all(&root)).await;
+    assert_eq!(
+        server.workspace.generation_revision(),
+        revision,
+        "an unchanged batch published"
+    );
+
+    for i in 0..20 {
+        std::fs::write(root.join(format!("C{i}.al")), watched_source(i, "Second")).unwrap();
+    }
+    let pause = pause_workspace(&server.workspace);
+    let watch = server.did_change_watched_files(all(&root));
+    let check = async {
+        arrived(&pause, 1).await;
+        assert!(
+            server.workspace.generation_lock.try_read().is_ok(),
+            "the batch held the generation lock while it read"
+        );
+        assert!(indexed_text(server, &root.join("C3.al"))
+            .unwrap()
+            .contains("First"));
+        drop(pause);
+    };
+    tokio::join!(watch, check);
+    for i in 0..20 {
+        assert!(indexed_text(server, &root.join(format!("C{i}.al")))
+            .unwrap()
+            .contains("Second"));
+    }
+    assert_eq!(
+        server
+            .workspace
+            .file_index
+            .lookup_procedures("Second")
+            .map_or(0, |found| found.len()),
+        20
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_watched_batch_cannot_publish_and_a_retry_updates_diagnostics() {
+    use crate::server::cancel::test_pause::pause_workspace;
+    use tower_lsp::lsp_types::{FileChangeType, WorkspaceDiagnosticParams};
+    use tower_lsp::LanguageServer;
+    let (_directory, root, service) = watched_project(1).await;
+    let server = service.inner();
+    let path = root.join("C0.al");
+    std::fs::write(
+        &path,
+        watched_source(0, "Broken").replace("Broken()", "Broken("),
+    )
+    .unwrap();
+    let mut events = watched_event(&path, FileChangeType::DELETED);
+    events
+        .changes
+        .extend(watched_event(&path, FileChangeType::CREATED).changes);
+    let pause = pause_workspace(&server.workspace);
+    tokio::select! {
+        () = server.did_change_watched_files(events.clone()) => panic!("batch did not pause"),
+        () = arrived(&pause, 1) => {}
+    }
+    assert!(server.watched.lock().unwrap().1.is_empty());
+    drop(pause);
+    assert!(indexed_text(server, &path).unwrap().contains("First"));
+    let reports = || async {
+        let result = server
+            .workspace_diagnostic(WorkspaceDiagnosticParams {
+                identifier: None,
+                previous_result_ids: vec![],
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap();
+        let response = serde_json::to_value(result).unwrap();
+        response["items"].as_array().unwrap().iter().any(|report| {
+            report["uri"] == Url::from_file_path(&path).unwrap().as_str()
+                && !report["items"].as_array().unwrap().is_empty()
+        })
+    };
+    server.did_change_watched_files(events.clone()).await;
+    assert!(reports().await);
+    std::fs::write(&path, watched_source(0, "Fixed")).unwrap();
+    server.did_change_watched_files(events).await;
+    assert!(!reports().await);
+}
+
+/// Two saves of one file, a delete and recreate, and an open during the
+/// batch: the newest disk text or the buffer is what the index holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_batch_publishes_only_current_reads() {
+    use crate::server::cancel::test_pause::pause_workspace;
+    use tower_lsp::lsp_types::{
+        DidOpenTextDocumentParams, FileChangeType, HoverParams, TextDocumentIdentifier,
+        TextDocumentItem, TextDocumentPositionParams,
+    };
+    use tower_lsp::LanguageServer;
+
+    let (_directory, root, service) = watched_project(3).await;
+    let server = service.inner();
+    let saved = root.join("C0.al");
+    let recreated = root.join("C1.al");
+    let opened = root.join("C2.al");
+    let gates: Vec<tokio::sync::Notify> = (0..5).map(|_| tokio::sync::Notify::new()).collect();
+    let batch = |gate: usize, path: std::path::PathBuf, typ: FileChangeType| {
+        let gates = &gates;
+        async move {
+            gates[gate].notified().await;
+            server
+                .did_change_watched_files(watched_event(&path, typ))
+                .await
+        }
+    };
+    let buffer = watched_source(2, "InBuffer");
+    let pause = pause_workspace(&server.workspace);
+    let steps = async {
+        // Two saves: the first batch reads the first save, the second the
+        // newer one.
+        std::fs::write(&saved, watched_source(0, "SaveOne")).unwrap();
+        gates[0].notify_one();
+        arrived(&pause, 1).await;
+        std::fs::write(&saved, watched_source(0, "SaveTwo")).unwrap();
+        gates[1].notify_one();
+        // A delete, then the file is back with new text.
+        std::fs::remove_file(&recreated).unwrap();
+        gates[2].notify_one();
+        arrived(&pause, 3).await;
+        std::fs::write(&recreated, watched_source(1, "Recreated")).unwrap();
+        gates[3].notify_one();
+        // A file saved on disk and opened with other text while the batch
+        // reads.
+        std::fs::write(&opened, watched_source(2, "OnDisk")).unwrap();
+        gates[4].notify_one();
+        arrived(&pause, 5).await;
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    Url::from_file_path(&opened).unwrap(),
+                    "al".to_string(),
+                    1,
+                    buffer.clone(),
+                ),
+            })
+            .await;
+        drop(pause);
+    };
+    tokio::join!(
+        steps,
+        batch(0, saved.clone(), FileChangeType::CHANGED),
+        batch(1, saved.clone(), FileChangeType::CHANGED),
+        batch(2, recreated.clone(), FileChangeType::DELETED),
+        batch(3, recreated.clone(), FileChangeType::CREATED),
+        batch(4, opened.clone(), FileChangeType::CHANGED),
+    );
+
+    assert!(indexed_text(server, &saved).unwrap().contains("SaveTwo"));
+    assert!(indexed_text(server, &recreated)
+        .unwrap()
+        .contains("Recreated"));
+    assert_eq!(indexed_text(server, &opened).unwrap(), buffer);
+    assert!(server.watched.lock().unwrap().1.is_empty());
+    // A hover after the batches reads the buffer.
+    let hover = server
+        .hover(HoverParams {
+            text_document_position_params: TextDocumentPositionParams::new(
+                TextDocumentIdentifier::new(Url::from_file_path(&opened).unwrap()),
+                tower_lsp::lsp_types::Position::new(2, 16),
+            ),
+            work_done_progress_params: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        format!("{hover:?}").contains("InBuffer"),
+        "hover: {hover:?}"
+    );
+}
+
 /// One unreadable `.app` is skipped and the rest loads.
 #[tokio::test]
 async fn unreadable_package_is_skipped_and_initialization_succeeds() {

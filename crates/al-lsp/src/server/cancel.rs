@@ -70,6 +70,7 @@ pub(crate) mod test_pause {
     enum Key {
         /// The semaphore whose permit the work holds.
         Semaphore(usize),
+        Workspace(usize),
         /// The daemon method whose offloaded work it is.
         Method(&'static str),
     }
@@ -127,6 +128,16 @@ pub(crate) mod test_pause {
     /// Pause the blocking work started under a permit of `semaphore`.
     pub(crate) fn pause_work_of(semaphore: &Arc<tokio::sync::Semaphore>) -> PauseGuard {
         register(Key::Semaphore(Arc::as_ptr(semaphore) as usize))
+    }
+
+    pub(crate) fn pause_workspace(workspace: &Arc<al_workspace::Workspace>) -> PauseGuard {
+        register(Key::Workspace(Arc::as_ptr(workspace) as usize))
+    }
+
+    pub(crate) fn pause_for_workspace(
+        workspace: &Arc<al_workspace::Workspace>,
+    ) -> Option<Arc<Pause>> {
+        find(&Key::Workspace(Arc::as_ptr(workspace) as usize))
     }
 
     /// Pause the offloaded work of the daemon `method`. A test that uses it

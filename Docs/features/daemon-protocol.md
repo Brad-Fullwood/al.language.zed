@@ -120,7 +120,10 @@ path uses LSP handlers directly and does not go through the daemon. See
   `format`, `fix`, `sortMembers`, code actions and a rename that would change the file are refused.
 - **Changes on disk:** before each request other than `handshake`, `ping` and `shutdown` the
   daemon reads what changed in the project since the last one. A metadata walk reads each `.al` file that is new or whose size or mtime moved,
-  and drops deleted ones. `app.json`, `.zed/debug.json` and `.vscode/launch.json` are hashed by
+  and drops deleted ones. Overlapping requests can share the walk when it started after all of
+  them arrived and the project root and published generation still match. A request that arrives
+  during a walk needs another one because the first may have passed a file that just changed.
+  `app.json`, `.zed/debug.json` and `.vscode/launch.json` are hashed by
   content and read into the project again when the hash changed, so an edit to `application` or a
   dependency reaches the next `deps` or `download-symbols`. A manifest that no longer parses
   leaves the one read before in use, with a warning in the log. The settings files and the other

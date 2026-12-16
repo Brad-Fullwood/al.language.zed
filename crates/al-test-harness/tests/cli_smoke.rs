@@ -395,11 +395,20 @@ fn a_running_daemon_sees_files_written_after_it_started() {
     std::fs::write(&path, "codeunit 50190 \"Renamed Later\"\n{\n}\n").expect("rewrite");
     let renamed = search("Later");
 
-    std::fs::remove_file(&path).expect("delete");
+    let destination = project.path().join("Moved.Codeunit.al");
+    std::fs::rename(&path, &destination).expect("move");
+    let moved = run_al_in(
+        project.path(),
+        &["--json", "source", "Renamed Later", "--kind", "codeunit"],
+    );
+    std::fs::remove_file(&destination).expect("delete");
     let deleted = search("Later");
     let _ = run_al_in(project.path(), &["daemon-shutdown"]);
 
     assert!(found.contains("Written Later"), "a new file: {found}");
+    assert!(moved.status.success(), "a moved file: {moved:?}");
+    let source: serde_json::Value = serde_json::from_slice(&moved.stdout).unwrap();
+    assert_eq!(source["range"]["f"], "Moved.Codeunit.al");
     assert!(
         renamed.contains("Renamed Later") && !renamed.contains("Written Later"),
         "an edited file: {renamed}"

@@ -63,6 +63,16 @@ pub struct TestCodeunit {
 
 /// Discover all `[Test]` codeunits and procedures in workspace .al files.
 pub fn discover_tests(workspace: &Workspace) -> Result<Vec<TestCodeunit>, TestQueryError> {
+    let started = std::time::Instant::now();
+    let tests = workspace.cached_project_pass("test_discovery", || discover_uncached(workspace))?;
+    tracing::debug!(
+        discovery_us = started.elapsed().as_micros() as u64,
+        "test discovery"
+    );
+    Ok((*tests).clone())
+}
+
+fn discover_uncached(workspace: &Workspace) -> Result<Vec<TestCodeunit>, TestQueryError> {
     let mut results = Vec::new();
 
     let sources =

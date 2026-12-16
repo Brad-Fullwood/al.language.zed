@@ -136,6 +136,30 @@ pub struct FileMetadata {
     pub size: u64,
 }
 
+/// A source read from disk and parsed, not yet in the index.
+pub struct StagedSource {
+    path: PathBuf,
+    source: SourceText,
+    metadata: Option<FileMetadata>,
+    symbols: std::sync::Arc<[String]>,
+    tree: tree_sitter::Tree,
+    declarations: FileDeclarations,
+}
+
+struct FileDeclarations {
+    objects: Vec<CachedObjectInfo>,
+    symbols: Vec<al_syntax::types::SyntaxDocumentSymbol>,
+}
+
+impl FileDeclarations {
+    fn collect(tree: &tree_sitter::Tree, text: &str) -> Self {
+        Self {
+            objects: collect_object_declarations(tree, text),
+            symbols: al_syntax::extract_document_symbols(tree, text),
+        }
+    }
+}
+
 impl FileMetadata {
     pub fn read(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
@@ -638,6 +662,7 @@ impl FileIndex {
         root: &Path,
         read: impl Fn(&Path, &FileMetadata) -> Result<SourceText, ScanError>,
     ) -> Result<ScanDelta, ScanError> {
+        let traversal = std::time::Instant::now();
         let mut delta = ScanDelta::default();
         let paths = collect_al_files(root)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
@@ -726,6 +751,8 @@ impl FileIndex {
             staged.push((path.clone(), source, read_meta));
         }
 
+        let traversal_us = traversal.elapsed().as_micros() as u64;
+        let applying = std::time::Instant::now();
         // Discovery and every changed-file read completed successfully. Only
         // now publish the new generation and evict deleted paths.
         self.dir_app_root.clear();
@@ -771,6 +798,11 @@ impl FileIndex {
             delta.removed.push(path);
         }
         self.publish_gaps(&delta.skipped);
+        tracing::debug!(
+            traversal_us,
+            apply_us = applying.elapsed().as_micros() as u64,
+            "incremental source scan"
+        );
         Ok(delta)
     }
 
@@ -788,29 +820,37 @@ impl FileIndex {
     }
 
     fn add_source_with_meta(&self, path: PathBuf, source: SourceText, meta: Option<FileMetadata>) {
-        if source.utf16 {
-            self.utf16.insert(path.clone());
-        } else {
-            self.utf16.remove(&path);
-        }
+        self.set_encoding(&path, source.utf16);
         self.add_file_with_meta(path, source.text, meta);
+    }
+
+    fn set_encoding(&self, path: &Path, utf16: bool) {
+        if utf16 {
+            self.utf16.insert(path.to_path_buf());
+        } else {
+            self.utf16.remove(path);
+        }
     }
 
     /// Like [`add_file`] but accepts pre-read metadata to avoid a redundant
     /// `stat()` when the caller already has it (e.g., `incremental_scan`).
     fn add_file_with_meta(&self, path: PathBuf, content: String, meta: Option<FileMetadata>) {
-        let meta = meta.or_else(|| FileMetadata::read(&path));
-        if let Some(m) = meta {
-            if is_racy(&m, SystemTime::now()) {
-                self.racy.insert(path.clone());
-            } else {
-                self.racy.remove(&path);
-            }
-            self.file_metadata.insert(path.clone(), m);
-        }
+        self.record_metadata(&path, meta);
         let symbols = self.preprocessor_symbols_for(&path);
         let result = al_syntax::AlParser::parse_quick_with_symbols(&content, &symbols);
         self.replace_file_entries(path, content, &result.tree);
+    }
+
+    fn record_metadata(&self, path: &Path, meta: Option<FileMetadata>) {
+        let meta = meta.or_else(|| FileMetadata::read(path));
+        if let Some(m) = meta {
+            if is_racy(&m, SystemTime::now()) {
+                self.racy.insert(path.to_path_buf());
+            } else {
+                self.racy.remove(path);
+            }
+            self.file_metadata.insert(path.to_path_buf(), m);
+        }
     }
 
     /// Add a file to the index using a pre-parsed tree, skipping the internal parse.
@@ -823,6 +863,57 @@ impl FileIndex {
         self.replace_file_entries(path, content, &tree);
     }
 
+    /// Parse `source`, read from `path` with `metadata` taken before the
+    /// read, as [`Self::add_source`] would, without changing the index.
+    /// [`Self::add_staged`] adds it later.
+    pub fn stage_source(
+        &self,
+        path: PathBuf,
+        source: SourceText,
+        metadata: Option<FileMetadata>,
+    ) -> StagedSource {
+        let symbols = self.preprocessor_symbols_for(&path);
+        let tree = al_syntax::AlParser::parse_quick_with_symbols(&source.text, &symbols).tree;
+        StagedSource {
+            declarations: FileDeclarations::collect(&tree, &source.text),
+            path,
+            source,
+            metadata,
+            symbols,
+            tree,
+        }
+    }
+
+    /// Whether the index holds `source` as the text of `path`.
+    pub fn holds_source(&self, path: &Path, source: &SourceText) -> bool {
+        !self.file_gaps.contains_key(path)
+            && self.utf16.contains(path) == source.utf16
+            && self
+                .files
+                .get(path)
+                .is_some_and(|indexed| *indexed.value() == source.text)
+    }
+
+    /// Add a source [`Self::stage_source`] parsed. It is parsed again when
+    /// the preprocessor symbols of its app changed since.
+    pub fn add_staged(&self, staged: StagedSource) {
+        let StagedSource {
+            path,
+            source,
+            metadata,
+            symbols,
+            tree,
+            declarations,
+        } = staged;
+        if self.preprocessor_symbols_for(&path) != symbols {
+            self.add_source_with_meta(path, source, metadata);
+            return;
+        }
+        self.set_encoding(&path, source.utf16);
+        self.record_metadata(&path, metadata);
+        self.publish_declarations(path, source.text, &tree, declarations);
+    }
+
     /// Re-index `path`, replacing its entries rather than removing them first.
     ///
     /// Each object and procedure name the file still declares has its owner
@@ -831,6 +922,17 @@ impl FileIndex {
     /// window in which a request on another daemon connection found the
     /// file's objects missing while a refresh re-indexed it.
     fn replace_file_entries(&self, path: PathBuf, content: String, tree: &tree_sitter::Tree) {
+        let declarations = FileDeclarations::collect(tree, &content);
+        self.publish_declarations(path, content, tree, declarations);
+    }
+
+    fn publish_declarations(
+        &self,
+        path: PathBuf,
+        content: String,
+        tree: &tree_sitter::Tree,
+        declarations: FileDeclarations,
+    ) {
         self.file_gaps.remove(&path);
         let old_objects = self
             .path_to_object
@@ -838,7 +940,7 @@ impl FileIndex {
             .map(|names| names.value().clone())
             .unwrap_or_default();
         let old_procedures = self.procedures_snapshot(&path);
-        self.index_from_result(path.clone(), content, tree);
+        self.index_from_result(path.clone(), content, tree, declarations);
         let new_objects = self
             .path_to_object
             .get(&path)
@@ -905,14 +1007,20 @@ impl FileIndex {
     /// correspond to `content`.
     ///
     /// All secondary maps must be updated together when this method changes.
-    fn index_from_result(&self, path: PathBuf, content: String, tree: &tree_sitter::Tree) {
+    fn index_from_result(
+        &self,
+        path: PathBuf,
+        content: String,
+        tree: &tree_sitter::Tree,
+        declarations: FileDeclarations,
+    ) {
         // Cache the (text, tree) pair atomically under one Arc so a concurrent
         // reader can never observe a torn text/tree combination.
         self.file_trees.insert(
             path.clone(),
             std::sync::Arc::new((content.clone(), tree.clone())),
         );
-        let infos = collect_object_declarations(tree, &content);
+        let infos = declarations.objects;
         if infos.is_empty() {
             self.object_info.remove(&path);
             self.object_infos.remove(&path);
@@ -959,7 +1067,7 @@ impl FileIndex {
         // Inline the AlSymbolKind::Function/Event predicate here to avoid an
         // upward dependency from file_index (core infrastructure) into the
         // queries module (higher-level LSP feature code).
-        let doc_symbols = al_syntax::extract_document_symbols(tree, &content);
+        let doc_symbols = declarations.symbols;
         let mut by_name: Vec<(String, Vec<CachedProcedureInfo>)> = Vec::new();
         for sym in &doc_symbols {
             if let Some(children) = &sym.children {

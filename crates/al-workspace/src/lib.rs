@@ -456,6 +456,9 @@ pub struct Workspace {
     /// The directory the daemon was started for, which its per-request refresh
     /// scans when the workspace has no app.json project.
     pub scan_root: std::sync::OnceLock<PathBuf>,
+    /// The start, root and published generation of the last daemon scan.
+    /// Callers hold the generation write lock through document publication.
+    last_scan: std::sync::Mutex<Option<(std::time::Instant, PathBuf, u64)>>,
     /// Serializes publication of a fully staged source/package/project
     /// generation. LSP request handlers hold a read guard while querying; a
     /// reindex holds the write guard only for the final in-memory swap.
@@ -651,6 +654,7 @@ impl Workspace {
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
             scan_root: std::sync::OnceLock::new(),
+            last_scan: std::sync::Mutex::default(),
             semantic: RwLock::new(None),
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
@@ -1909,6 +1913,31 @@ fn warn_skipped_files(skipped: &[IndexGap]) {
     }
 }
 
+/// Refresh for a daemon request, or return `None` if the published scan
+/// started strictly after this request arrived. A scan already underway at
+/// arrival may have passed an edited file. No time window is safe for it.
+/// The caller holds the generation write lock until documents are in sync.
+pub fn refresh_workspace_files_since(
+    workspace: &Workspace,
+    root: &Path,
+    arrived: std::time::Instant,
+) -> Result<Option<al_source::file_index::ScanDelta>, al_source::file_index::ScanError> {
+    let mut last = workspace
+        .last_scan
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref().is_some_and(|(started, path, revision)| {
+        *started > arrived && path == root && *revision == workspace.generation_revision()
+    }) {
+        return Ok(None);
+    }
+    *last = None;
+    let started = std::time::Instant::now();
+    let delta = refresh_workspace_files(workspace, root)?;
+    *last = Some((started, root.to_path_buf(), workspace.generation_revision()));
+    Ok(Some(delta))
+}
+
 /// Bring the file index in line with the `.al` files under `root` on disk:
 /// re-read the ones whose size or modification time changed, add new ones,
 /// drop deleted ones, and invalidate what was derived from them.
@@ -1964,8 +1993,16 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
             return;
         };
         let mut stamps = workspace.project_file_stamps.lock().await;
+        let checking = std::time::Instant::now();
         refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        let manifest_us = checking.elapsed().as_micros() as u64;
+        let packages = std::time::Instant::now();
         refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+        tracing::debug!(
+            manifest_us,
+            packages_us = packages.elapsed().as_micros() as u64,
+            "project inputs checked"
+        );
     });
     if let Err(error) = task.await {
         tracing::warn!(%error, "workspace: the project file refresh task failed");
@@ -2154,6 +2191,99 @@ pub fn apply_disk_changes(workspace: &Workspace, changes: Vec<(PathBuf, DiskRead
     workspace.symbols.invalidate_all_composed();
     workspace.invalidate_insight_graph();
     workspace.mark_generation_changed();
+}
+
+/// One file the editor reported changed on disk, read and parsed by
+/// [`stage_disk_changes`] outside the generation lock.
+pub struct StagedDiskChange {
+    pub path: PathBuf,
+    /// The index entry of the file when it was read. Another writer that
+    /// replaced it since makes this read stale.
+    indexed: Option<Arc<(String, tree_sitter::Tree)>>,
+    read: StagedRead,
+}
+
+enum StagedRead {
+    Unchanged,
+    Source(al_source::file_index::StagedSource),
+    Removed,
+    Unread(al_source::file_index::ScanError),
+}
+
+/// Read and parse each of `changes` (`(path, deleted)`), without the
+/// generation lock. Even unchanged reads need a check for a racing writer.
+pub fn stage_disk_changes(
+    workspace: &Workspace,
+    changes: Vec<(PathBuf, bool)>,
+) -> Vec<StagedDiskChange> {
+    changes
+        .into_iter()
+        .map(|(path, deleted)| StagedDiskChange {
+            indexed: workspace.file_index.cached_parse_entry(&path),
+            read: stage_read(workspace, &path, deleted),
+            path,
+        })
+        .collect()
+}
+
+fn stage_read(workspace: &Workspace, path: &Path, deleted: bool) -> StagedRead {
+    if deleted {
+        return StagedRead::Removed;
+    }
+    let metadata = al_source::file_index::FileMetadata::read(path);
+    match al_source::file_index::read_source(path) {
+        Ok(Some(source)) if workspace.file_index.holds_source(path, &source) => {
+            StagedRead::Unchanged
+        }
+        Ok(Some(source)) => StagedRead::Source(workspace.file_index.stage_source(
+            path.to_path_buf(),
+            source,
+            metadata,
+        )),
+        Ok(None) => StagedRead::Removed,
+        Err(error) => StagedRead::Unread(error),
+    }
+}
+
+/// Publish `changes` that [`stage_disk_changes`] read, as
+/// [`apply_disk_changes`] does, and return how many were applied. The caller
+/// holds the generation write lock and has left out the files it must not
+/// change. A file whose index entry another writer replaced since it was
+/// read is read again here.
+pub fn apply_staged_disk_changes(workspace: &Workspace, changes: Vec<StagedDiskChange>) -> usize {
+    let mut applied = 0;
+    for change in changes {
+        let current = workspace.file_index.cached_parse_entry(&change.path);
+        let unchanged_since = match (&current, &change.indexed) {
+            (Some(now), Some(then)) => Arc::ptr_eq(now, then),
+            (None, None) => true,
+            _ => false,
+        };
+        let read = if unchanged_since {
+            change.read
+        } else {
+            stage_read(workspace, &change.path, false)
+        };
+        match read {
+            StagedRead::Unchanged => continue,
+            StagedRead::Source(staged) => workspace.file_index.add_staged(staged),
+            StagedRead::Removed => workspace.file_index.remove_file(&change.path),
+            StagedRead::Unread(error) => {
+                tracing::warn!(path = %change.path.display(), %error, "workspace: changed AL file not read");
+                workspace
+                    .file_index
+                    .record_unread_file(&change.path, &error);
+            }
+        }
+        applied += 1;
+    }
+    if applied > 0 {
+        forget_vanished_workspace_objects(workspace);
+        workspace.symbols.invalidate_all_composed();
+        workspace.invalidate_insight_graph();
+        workspace.mark_generation_changed();
+    }
+    applied
 }
 
 /// Drop the symbol entries of workspace objects no file declares any more.
