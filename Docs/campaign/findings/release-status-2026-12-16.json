@@ -1,10 +1,33 @@
 {
   "asOf": "2026-12-16",
   "published": {
-    "tag": "v0.5.1",
-    "revision": "aec64770"
+    "tag": "v0.5.2",
+    "revision": "1440f47bda1833e02df7e04d2027677d6d7096a6",
+    "ciRun": 49904140334,
+    "ciJobsPassed": 10,
+    "releaseRun": 49909530786,
+    "releaseJobsPassed": 13,
+    "verifiedAttestations": 8,
+    "verifiedExtractedFiles": 30,
+    "testedArchives": 5,
+    "zedLinuxX86_64": {
+      "cleanTagInstall": "passed",
+      "offlineRestart": "passed",
+      "interruptedDownloadRecovery": "passed",
+      "customerHover": "passed",
+      "compilerDiagnostic": "AL0132",
+      "correctedProjectCompiled": true
+    },
+    "pluginPinVersion": "0.1.1",
+    "unverifiedOnTag": [
+      "liveContract",
+      "interactiveDebugging",
+      "accuracy",
+      "galleryLifecycle"
+    ]
   },
   "candidate": {
+    "historical": true,
     "integrationRevision": "2a76462b",
     "separatePluginRevision": "ba266a1e",
     "separateReplayRevision": "cc76b0b4",
@@ -59,5 +82,9 @@
       "coversIntegratedBinaries": false
     }
   },
-  "registryPublication": "deferred"
+  "registryPublication": "deferred",
+  "previousPublished": {
+    "tag": "v0.5.1",
+    "revision": "aec64770"
+  }
 }

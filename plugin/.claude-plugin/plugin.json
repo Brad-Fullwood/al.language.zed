@@ -2,7 +2,7 @@
   "name": "al-bc",
   "displayName": "AL / Business Central",
   "description": "Answer Business Central questions from the AL symbol index, call and event graphs and impact analysis instead of decompiling .app files.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Brad Fullwood",
     "url": "https://github.com/Brad-Fullwood"

@@ -332,7 +332,7 @@ What it does, in order:
    bytes. No such asset, an empty one, or a digest that differs from the pin
    refuses before the archive is ever requested. A digest that differs is
    named in the refusal beside the pinned one. The script ships the digest
-   of the v0.5.1 listing in `AL_SHIPPED_PIN_SHA256` beside
+   of the v0.5.2 listing in `AL_SHIPPED_PIN_SHA256` beside
    `AL_SHIPPED_PIN_TAG`. It applies only while `AL_PIN_RELEASE_TAG` is that
    tag. Another tag with no digest in the environment refuses before any
    request, so a version bump turns the download off until a later commit
@@ -398,6 +398,24 @@ and the MCP server already find them in `$CLAUDE_PLUGIN_DATA/bin` through
 - **An https-only refusal**, pointing `AL_RELEASE_BASE_URL` at the same local
   server without `AL_ALLOW_INSECURE_RELEASE_URL=1`. Refused before any
   request, citing the non-https URL.
+
+### Release v0.5.2, 16 December 2026
+
+Plugin 0.1.1 pins the SHA-256 of the published `binary-checksums.txt`.
+GitHub verified the provenance of all eight listed assets against
+`release.yml` at tag `v0.5.2` and commit `1440f47b`. All eight hashes in
+`checksums.txt` and all 30 extracted files across five archives matched.
+
+On Linux x86_64 a standalone copy of the plugin downloaded the release
+into an empty cache. Both binaries and the bridge matched the release
+archive byte for byte. A second run reused the cache. The fetch tests
+rejected missing and incorrect digests, repaired an interrupted install
+and preserved a working install. Run `make plugin-validate` to repeat
+the offline checks.
+
+The pin was added after GitHub published the assets. Use plugin 0.1.1
+for automatic downloads. The tagged source still requires an explicit
+digest or an existing installation.
 
 ### Release v0.5.1, 16 December 2026
 

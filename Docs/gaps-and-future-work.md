@@ -32,7 +32,7 @@ This table records the completion run at `a4e7d5fe` on 29 July 2026 and
 subsequent fixture updates. Its verdicts apply to that run. The live test
 capture and replay results date from 16 December, after v0.5.1. See the
 [Corrections from the review of 12 December 2026](#corrections-from-the-review-of-12-december-2026).
-Results for the published v0.5.1 and for the changes after it are in
+See [v0.5.2](#release-v052) for current installation results. Earlier results are in
 [Release v0.5.1 and the next candidate](#release-v051-and-the-next-candidate).
 
 | Area | Historical completion evidence | State at the time |
@@ -82,6 +82,29 @@ fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
   stages and CI on a push has ten jobs. The 13-stage run and the six-job CI
   run above are results for `a4e7d5fe` only.
 
+## Release v0.5.2
+
+[GitHub released v0.5.2](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.2)
+from `1440f47b` on 16 December 2026. All [10 CI jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/49904140334)
+and [13 release jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/49909530786)
+passed. The release workflow ran the packaged server and two CLI searches
+for each of the five archives. [Plugin checks](../plugin/TESTING.md#release-v052-16-december-2026)
+cover provenance, hashes and the download pin.
+
+1. In a clean Linux x86_64 profile, Zed installed the tagged checkout through
+   **Install Dev Extension**, downloaded the release and started the server.
+   With networking disabled it started the same build from cache.
+2. A second profile started with a partial download and an incomplete
+   version directory. Zed recovered and ran the server. Both profiles had
+   the published binaries and bridge files.
+3. With five Microsoft packages and compiler 18.0.43.1464, Zed showed
+   Customer table 18 and AL0132 on the missing method. Removing that call
+   let the installed CLI compile the project.
+
+The gallery lifecycle remains separate in [issue 40](https://github.com/Brad-Fullwood/al.language.zed/issues/40).
+The earlier accuracy measurements, live contract and interactive debugger
+checks below do not establish results for this tag.
+
 ## Release v0.5.1 and the next candidate
 
 v0.5.1 was released from `aec64770` on 15 December 2026. "Candidate" below
@@ -114,13 +137,13 @@ passed every row.
 | Snapshot replay against Microsoft's adapter | `cc76b0b4` | `replay_parity_env_zip`, `Docs/testing-guide.md` | AL extension 18.1.2842859 as the oracle | Both CDX captures matched in all four modes. See [D6 coverage](testing-guide.md#snapshot-replay-against-microsofts-adapter) | Captures with more than one snappoint line | A capture that steps across lines |
 | Library registry | v0.5.1 | Review R3 | Workspace manifests | Deferred by Brad | Registry resolution and publication | Revisit only when requested |
 
-**Release decision. Hold the next candidate.** The scorer at `3d6fbb21` was
+**Earlier decision for local revision `2a76462b` (before v0.5.2).** The scorer at `3d6fbb21` was
 unchanged in v0.5.1. It could report `valid: true` after rejecting a clean
 project. Exclude those results.
 Only count a run with successful execution and passing controls. The corrected
 scorer measured released binaries. Its result cannot clear a newer build.
-The full dry run, fresh Zed installation, interactive debugging and repeat
-live contract still need evidence on the merged revision.
+At that point the full dry run, fresh Zed installation, interactive debugging and repeat
+live contract still needed evidence on the merged revision.
 [Machine-readable status](./campaign/findings/release-status-2026-12-16.json)
 records the distinction.
 
