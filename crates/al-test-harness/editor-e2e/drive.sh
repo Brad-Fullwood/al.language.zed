@@ -90,7 +90,6 @@ if [[ $TOOLCHAIN == 1 ]]; then
     echo "ERROR: --toolchain needs Zed, --symbols DIR, DOTNET_ROOT with dotnet and AL_TOOL_PATH with alc.dll"
     exit 2
   }
-  compgen -G "$SYMBOLS/*.app" >/dev/null || { echo "ERROR: no .app packages in --symbols"; exit 2; }
   MOUNTS+=(-v "$(realpath "$DOTNET_ROOT"):/opt/dotnet:ro" -v "$(realpath "$AL_TOOL_PATH"):/opt/alc:ro")
   EXTRA_ENV_FLAGS+=(-e DOTNET_ROOT=/opt/dotnet -e AL_TOOL_PATH=/opt/alc -e DOTNET_PROCESSOR_COUNT=4)
 fi

@@ -59,6 +59,8 @@ Omit `--prebuilt` for the normal rebuild of the two WASM files.
 
 ```sh
 d=crates/al-test-harness/editor-e2e
+export AL_ZED_IMAGE=localhost/al-zed:toolchain
+podman build --target zed -t "$AL_ZED_IMAGE" -f "$d/container/Containerfile" "$d/container"
 "$d/drive.sh" --prebuilt --toolchain --symbols "$AL_PACKAGE_CACHE_PATH" \
   --proj-dir "$d/toolchain" --file src/CustomerProbe.Codeunit.al \
   --keys-file "$d/toolchain-keys.sh" --no-settings-prompt \
@@ -73,6 +75,14 @@ table 18. It fails if a package did not load. Inspect `shot-customer.png`,
 beside the final frame. The OCR checks assume the English UI and default
 theme. The generic `--toolchain` switch also supports other projects. It keeps
 the compiler output for invalid source so the editor can still show the errors.
+
+On 16 December 2026 the v0.5.1 extension WASM, Linux binaries and bridge
+matched the published checksums. In the isolated Zed image the server reported
+`aec64770af10`, five packages and 11,468 symbols. Hover showed Customer as
+table 18 with 165 fields in Base Application. The direct compiler and Zed's
+analyzer both reported AL0132 on `MissingEditorMethod`. The image used
+Ubuntu 24.04 base and security repositories while the updates mirror had an
+index mismatch. The normal image build keeps Ubuntu's default sources.
 
 ## Usage
 

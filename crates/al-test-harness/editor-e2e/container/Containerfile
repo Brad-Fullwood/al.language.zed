@@ -5,7 +5,7 @@
 # Zed renders via Mesa software Vulkan (lavapipe), VS Code/Electron via its
 # bundled SwiftShader. grim captures the output; ImageMagick stitches the
 # comparison.
-FROM docker.io/library/ubuntu:24.04
+FROM docker.io/library/ubuntu:24.04 AS zed
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxfixes3 libxrandr2 libxshmfence1 libdrm2 libxkbfile1 libsecret-1-0 \
       libglib2.0-0t64 libdbus-1-3 libexpat1 \
       `# fonts + tooling` \
-      fontconfig fonts-dejavu-core ca-certificates curl xz-utils tar gzip jq procps \
+      fontconfig libicu74 fonts-dejavu-core ca-certificates curl xz-utils tar gzip jq procps \
     && rm -rf /var/lib/apt/lists/*
 
 # Zed (official stable Linux tarball).
@@ -35,16 +35,6 @@ RUN curl -fsSL https://zed.dev/api/releases/stable/latest/zed-linux-x86_64.tar.g
     && mkdir -p /opt/zed && tar -xzf /tmp/zed.tgz -C /opt/zed --strip-components=1 && rm /tmp/zed.tgz \
     && ( ln -sf /opt/zed/libexec/zed-editor /usr/local/bin/zed-editor 2>/dev/null || true ) \
     && ( ln -sf /opt/zed/bin/zed /usr/local/bin/zed 2>/dev/null || true )
-
-# VS Code (Microsoft official build — needed for marketplace access to the AL
-# extension) + Microsoft's AL extension into a baked, read-only extensions dir.
-RUN curl -fsSL "https://update.code.visualstudio.com/latest/linux-x64/stable" -o /tmp/vscode.tgz \
-    && mkdir -p /opt/vscode && tar -xzf /tmp/vscode.tgz -C /opt/vscode --strip-components=1 && rm /tmp/vscode.tgz \
-    && ln -sf /opt/vscode/bin/code /usr/local/bin/code
-RUN ( /opt/vscode/bin/code --no-sandbox --user-data-dir=/opt/vsdata-build \
-        --extensions-dir=/opt/vscode-exts --install-extension ms-dynamics-smb.al \
-      && rm -rf /opt/vsdata-build ) \
-    || echo "WARN: AL extension install failed at build time; VS Code will still render (plain text)."
 
 # Reads the text of a frame. A layer of its own keeps the editor downloads above cached.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr \
@@ -68,3 +58,20 @@ ENV WLR_BACKENDS=headless \
     VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
     XDG_RUNTIME_DIR=/tmp/xdg \
     ZED_ALLOW_EMULATED_GPU=1
+
+# The Zed toolchain probe needs no VS Code or Marketplace installation.
+FROM zed AS compare
+USER root
+ENV HOME=/root
+# VS Code (Microsoft official build — needed for marketplace access to the AL
+# extension) + Microsoft's AL extension into a baked, read-only extensions dir.
+RUN curl -fsSL "https://update.code.visualstudio.com/latest/linux-x64/stable" -o /tmp/vscode.tgz \
+    && mkdir -p /opt/vscode && tar -xzf /tmp/vscode.tgz -C /opt/vscode --strip-components=1 && rm /tmp/vscode.tgz \
+    && ln -sf /opt/vscode/bin/code /usr/local/bin/code
+RUN ( /opt/vscode/bin/code --no-sandbox --user-data-dir=/opt/vsdata-build \
+        --extensions-dir=/opt/vscode-exts --install-extension ms-dynamics-smb.al \
+      && rm -rf /opt/vsdata-build ) \
+    || echo "WARN: AL extension install failed at build time; VS Code will still render (plain text)."
+
+ENV HOME=/home/ubuntu
+USER ubuntu
