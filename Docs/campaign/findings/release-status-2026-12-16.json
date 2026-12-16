@@ -5,7 +5,7 @@
     "revision": "aec64770"
   },
   "candidate": {
-    "integrationRevision": "17f8569d",
+    "integrationRevision": "2a76462b",
     "separatePluginRevision": "ba266a1e",
     "separateReplayRevision": "cc76b0b4",
     "releaseReady": false,
@@ -16,6 +16,27 @@
       "cleanZedInstall": "unverified",
       "interactiveDebugging": "unverified",
       "lastPreMergeLiveContract": "failed_web_service_attach"
+    },
+    "includedRevisions": {
+      "liveTestsAndAccuracy": "17f8569d",
+      "runtime": "80156fbb",
+      "editorPerformance": "16682cf5",
+      "trustAndSignIn": "a391e9af",
+      "boundedOperations": "f1858eaa",
+      "releaseAndReplay": "e55ef048"
+    },
+    "focusedTests": {
+      "revision": "2a76462b",
+      "profile": "test",
+      "passed": 16,
+      "failed": 0,
+      "suites": {
+        "al-lsp": 4,
+        "al-runtime": 6,
+        "al-test": 1,
+        "al-workspace": 1,
+        "al-symbols": 4
+      }
     }
   },
   "accuracy": {

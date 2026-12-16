@@ -87,8 +87,12 @@ fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
 v0.5.1 was released from `aec64770` on 15 December 2026. "Candidate" below
 covers local changes since that tag. The T3 and R7 branches were merged
 locally into `17f8569d`. Their measurements below predate that merge.
-The plugin and replay checks ran on a separate branch. No single build
-has passed every row. Checked on 16 December 2026.
+The plugin and replay checks ran on a separate branch. Local revision
+`2a76462b` combines those changes with T3, R7, the runtime, editor and
+daemon fixes. On 16 December 2026, 16 focused Rust tests passed on
+`2a76462b` covering runtime replay, watched files, routing, shared scans,
+download deadlines, cancellation and log privacy. No single build has
+passed every row.
 
 | Check | Revision | Command or source | Versions | Last outcome | Not covered | Next check |
 |---|---|---|---|---|---|---|
