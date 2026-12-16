@@ -249,7 +249,7 @@ impl NuGetClient {
             ));
         }
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
+            .timeout(crate::retry::ATTEMPT_LIMIT)
             .build()?;
         Ok(Self {
             client,
@@ -285,12 +285,18 @@ impl NuGetClient {
     ///
     /// Returns the path to the extracted .app file.
     pub async fn download(&self, pkg: &PackageRef, dest: &Path) -> Result<PathBuf, NuGetError> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
+        crate::within_download_deadline(deadline, self.download_inner(pkg, dest)).await?
+    }
+
+    async fn download_inner(&self, pkg: &PackageRef, dest: &Path) -> Result<PathBuf, NuGetError> {
         // Serialise concurrent downloads of the SAME package id. If two
         // callers race on `Foo.symbols.<guid>`, only the first hits the
         // network; the second observes the on-disk artefact written by
         // the tempfile+rename below and short-circuits.
         let lock = self.lock_for(&pkg.id)?;
         let _serial = lock.lock().await;
+        crate::retry::check_deadline()?;
 
         let completion_key = (
             dest.to_path_buf(),
@@ -344,17 +350,21 @@ impl NuGetClient {
         deps: &[AppDependency],
         dest: &Path,
     ) -> Vec<Result<PathBuf, NuGetError>> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
         const MAX_CONCURRENT_DOWNLOADS: usize = 4;
         let refs = resolve_dependencies(deps, self.country.as_deref());
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
         let futures = refs.iter().map(|pkg_ref| {
             let sem = std::sync::Arc::clone(&semaphore);
             async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .expect("download_all semaphore is never closed");
-                self.download(pkg_ref, dest).await
+                crate::within_download_deadline(deadline, async {
+                    let _permit = sem
+                        .acquire()
+                        .await
+                        .expect("download_all semaphore is never closed");
+                    self.download_inner(pkg_ref, dest).await
+                })
+                .await?
             }
         });
         futures::future::join_all(futures).await
@@ -431,36 +441,25 @@ async fn download(
 
     tokio::fs::create_dir_all(dest).await?;
     let nupkg_tmp = download_temp_path(dest, &pkg.id);
-    let stream_result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&nupkg_tmp)
-            .await?;
-        let mut received = 0u64;
-        while let Some(chunk) = response.chunk().await? {
-            received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
-                body_too_large_error(&pkg.display_name, u64::MAX, MAX_NUPKG_BYTES)
-            })?;
-            if received > MAX_NUPKG_BYTES {
-                return Err(body_too_large_error(
-                    &pkg.display_name,
-                    received,
-                    MAX_NUPKG_BYTES,
-                ));
-            }
-            file.write_all(&chunk).await?;
+    let (_partial, mut file) = crate::retry::PartialFile::create(&nupkg_tmp)?;
+    let mut received = 0u64;
+    while let Some(chunk) = response.chunk().await? {
+        received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| body_too_large_error(&pkg.display_name, u64::MAX, MAX_NUPKG_BYTES))?;
+        if received > MAX_NUPKG_BYTES {
+            return Err(body_too_large_error(
+                &pkg.display_name,
+                received,
+                MAX_NUPKG_BYTES,
+            ));
         }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok::<(), NuGetError>(())
+        file.write_all(&chunk).await?;
     }
-    .await;
-    if let Err(error) = stream_result {
-        let _ = tokio::fs::remove_file(&nupkg_tmp).await;
-        return Err(error);
-    }
-
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    crate::retry::check_deadline()?;
     let app_result = extract_app_from_nupkg_file(
         &nupkg_tmp,
         dest,
@@ -468,7 +467,6 @@ async fn download(
         &pkg.app_id,
         pkg.version.as_deref().unwrap_or(&version),
     );
-    let _ = tokio::fs::remove_file(&nupkg_tmp).await;
     let app_path = app_result?;
     info!(
         package = %pkg.display_name,
@@ -596,6 +594,7 @@ async fn get_with_retry(
             {
                 let delay = crate::retry::retry_delay(response.headers(), attempt as u32 - 1);
                 warn!(url, status = %response.status(), attempt, ?delay, "Transient NuGet response; retrying");
+                drop(response);
                 tokio::time::sleep(delay).await;
             }
             Ok(response) => return response.error_for_status(),
@@ -763,11 +762,9 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
             ));
 
             std::fs::create_dir_all(dest)?;
+            let mut out_file = std::fs::File::create_new(&tmp_path)?;
+            let _partial = crate::retry::PartialFile(&tmp_path);
             {
-                let mut out_file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)?;
                 // Match the .app reader's 200 MB cap so downloads cannot
                 // publish an artifact the symbol engine will immediately reject.
                 // Use Read::take explicitly to avoid ambiguity with Iterator::take.
@@ -775,7 +772,6 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                 let mut limited = std::io::Read::take(file, MAX_APP_SIZE + 1);
                 let bytes_copied = std::io::copy(&mut limited, &mut out_file)?;
                 if bytes_copied > MAX_APP_SIZE {
-                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(NuGetError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
@@ -786,6 +782,7 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                 }
                 out_file.flush()?;
                 out_file.sync_all()?;
+                drop(out_file);
             }
             // Reject corrupt/truncated payloads before they become visible in
             // the package folder. Manifest-only validation avoids the much
@@ -793,7 +790,6 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
             let manifest = match super::app_reader::read_app_manifest_file(&tmp_path) {
                 Ok(manifest) => manifest,
                 Err(error) => {
-                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(error.into());
                 }
             };
@@ -801,7 +797,6 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                 if !manifest.app_id.eq_ignore_ascii_case(expected_id)
                     || !crate::model::version_at_least(&manifest.version, expected_version)
                 {
-                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(NuGetError::PackageIdentityMismatch {
                         expected_id: expected_id.to_string(),
                         expected_version: expected_version.to_string(),
@@ -810,17 +805,8 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                     });
                 }
             }
-            // Atomic rename: only the complete file is ever visible at the final path.
-            if let Err(error) = std::fs::rename(&tmp_path, &out_path) {
-                if out_path.exists() {
-                    std::fs::remove_file(&out_path)?;
-                    std::fs::rename(&tmp_path, &out_path)?;
-                } else {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(error.into());
-                }
-            }
-
+            crate::retry::check_deadline()?;
+            std::fs::rename(&tmp_path, &out_path)?;
             return Ok(out_path);
         }
     }
@@ -1564,6 +1550,43 @@ mod tests {
             error,
             NuGetError::StatePoisoned("completed downloads")
         ));
+    }
+
+    #[tokio::test]
+    async fn a_feed_retry_cannot_restart_the_command_clock() {
+        use tokio::time::{Duration, Instant};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(429).insert_header("Retry-After", "10"))
+            .mount(&server)
+            .await;
+        let client = NuGetClient::new(vec![NuGetFeed {
+            index_url: server.uri(),
+        }])
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let package = PackageRef {
+            id: "Pkg".into(),
+            display_name: "Pkg".into(),
+            version: None,
+            app_id: "00000000-0000-0000-0000-000000000000".into(),
+        };
+        let start = Instant::now();
+        let result = crate::within_download_deadline(
+            start + Duration::from_millis(150),
+            client.download(&package, tmp.path()),
+        )
+        .await;
+        eprintln!("feed retry took {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let error = match result {
+            Err(error) | Ok(Err(NuGetError::Io(error))) => error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(client.lock_for(&package.id).unwrap().try_lock().is_ok());
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]

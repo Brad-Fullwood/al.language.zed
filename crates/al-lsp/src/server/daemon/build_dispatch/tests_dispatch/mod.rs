@@ -1664,7 +1664,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_mutate(
 }
 
 mod live;
-pub(in crate::server::daemon) use live::for_client;
+pub(in crate::server::daemon) use live::{client_gone, client_has_left, for_client};
 mod snapshot;
 pub(in crate::server::daemon) use snapshot::*;
 

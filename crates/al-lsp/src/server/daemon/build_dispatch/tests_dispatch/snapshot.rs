@@ -533,7 +533,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         Ok(runner) => runner.company(company),
         Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
     };
-    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let timeout = crate::server::daemon::deadline::current()
+        .map(|end| end.saturating_duration_since(tokio::time::Instant::now()))
+        .unwrap_or_else(|| std::time::Duration::from_millis(timeout_ms));
     let (mut snapshot, test_result) = match capture_live_snapshot(
         LiveSnapshotRequest {
             server,

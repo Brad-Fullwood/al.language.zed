@@ -223,11 +223,11 @@ pub async fn capture_live_snapshot(
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError> {
     // Both hub connections are part of this future. On the heap they do not
     // count against the stack of every caller that holds it.
+    let deadline = Instant::now() + request.timeout;
     Box::pin(capture(
         &request,
         NativeDebugSession::start(request.debug.clone(), &request.access_token),
         async |context| {
-            let deadline = Instant::now() + request.timeout;
             let server = runner.debug_context(Some(context));
             let client = TestRunnerClient::connect(&server, deadline).await?;
             Ok(LiveTestSession { client, deadline })
@@ -257,15 +257,54 @@ where
         return Err(SnapshotCaptureError::MissingBreakpoints);
     }
 
-    let mut debug = start_debugger.await?;
+    let deadline = Instant::now() + request.timeout;
+    let timed_out = || SnapshotCaptureError::Timeout(request.timeout.as_millis());
+    tokio::pin!(stop);
+    let mut debug = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => return Err(timed_out()),
+        result = start_debugger => result?,
+        () = &mut stop => return Err(SnapshotCaptureError::Cancelled),
+    };
+    // A timer inside the polling loop cannot interrupt a state read once the
+    // tick wins. Bound the entire session, including binding and breakpoints.
     let capture_result = tokio::select! {
+        biased;
+        () = &mut stop => Err(SnapshotCaptureError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => Err(timed_out()),
         result = async {
             let runner = bind_runner(&mut debug, connect_runner).await?;
             capture_with_session(request, &mut debug, runner).await
         } => result,
-        () = stop => Err(SnapshotCaptureError::Cancelled),
     };
-    let shutdown_result = debug.stop().await;
+    // timeout_at polls stop once even if the budget is exhausted. A client
+    // leaving early must not wait the rest of a long capture for detach.
+    let cancelled = matches!(capture_result, Err(SnapshotCaptureError::Cancelled));
+    let detach_by = if cancelled {
+        deadline.min(Instant::now() + Duration::from_secs(2))
+    } else {
+        deadline
+    };
+    let shutdown = tokio::time::timeout_at(detach_by, debug.stop());
+    let shutdown_result = if cancelled {
+        shutdown.await
+    } else {
+        tokio::select! {
+            biased;
+            () = &mut stop => return Err(SnapshotCaptureError::Cancelled),
+            result = shutdown => result,
+        }
+    };
+    let Ok(shutdown_result) = shutdown_result else {
+        return Err(if cancelled {
+            SnapshotCaptureError::Cancelled
+        } else {
+            timed_out()
+        });
+    };
+    if !cancelled && Instant::now() >= deadline {
+        return Err(timed_out());
+    }
     match (capture_result, shutdown_result) {
         (Ok(snapshot), Ok(())) => Ok(snapshot),
         // The snapshot is complete and useful; a debugger BC failed to detach
@@ -366,17 +405,12 @@ where
     tokio::pin!(test_run);
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let deadline = tokio::time::sleep(request.timeout);
-    tokio::pin!(deadline);
     let mut samples = Vec::new();
     let mut iterations = HashMap::<u32, u32>::new();
 
     let test_result = loop {
         tokio::select! {
             result = &mut test_run => break result?,
-            _ = &mut deadline => {
-                return Err(SnapshotCaptureError::Timeout(request.timeout.as_millis()));
-            }
             _ = interval.tick() => {
                 let (state, current_object) = debug.state_and_object().await?;
                 if state.status != SessionStatus::Paused {
@@ -580,6 +614,7 @@ mod tests {
         /// Whether the server binds the test session, and the signal for it.
         binds: bool,
         bound: Rc<Notify>,
+        delay: Option<Delay>,
         stop_error: Option<DapError>,
         calls: CallLog,
     }
@@ -623,6 +658,7 @@ mod tests {
         async fn state_and_object(
             &mut self,
         ) -> al_dap::dap::Result<(DebugState, Option<(i32, i32)>)> {
+            delay(self.delay, Delay::State).await;
             let next = self.polls.pop_front();
             if self.polls.is_empty() {
                 self.polls_done.notify_one();
@@ -637,6 +673,7 @@ mod tests {
 
         async fn stop(&mut self) -> al_dap::dap::Result<()> {
             self.calls.borrow_mut().push(Call::Stop);
+            delay(self.delay, Delay::Stop).await;
             self.stop_error.take().map_or(Ok(()), Err)
         }
     }
@@ -684,6 +721,7 @@ mod tests {
         binds: bool,
         connect_error: Option<TestRunnerError>,
         cancelled: bool,
+        delay: Option<Delay>,
         stop_error: Option<DapError>,
     }
 
@@ -697,6 +735,7 @@ mod tests {
             binds: true,
             connect_error: None,
             cancelled: false,
+            delay: None,
             stop_error: None,
         }
     }
@@ -714,6 +753,7 @@ mod tests {
                 polls_done: Rc::clone(&polls_done),
                 binds: self.binds,
                 bound: Rc::clone(&bound),
+                delay: self.delay,
                 stop_error: self.stop_error,
                 calls: Rc::clone(&calls),
             };
@@ -726,7 +766,10 @@ mod tests {
             let binds = self.binds;
             let result = capture(
                 request,
-                async { Ok(debugger) },
+                async {
+                    delay(self.delay, Delay::Start).await;
+                    Ok(debugger)
+                },
                 async move |connection| {
                     connect_calls
                         .borrow_mut()
@@ -1358,6 +1401,52 @@ mod tests {
             .map(|sample| sample.breakpoint_id)
             .collect::<Vec<_>>();
         assert_eq!(ids, vec![2, 1]);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Delay {
+        Start,
+        State,
+        Stop,
+    }
+
+    async fn delay(selected: Option<Delay>, here: Delay) {
+        if selected == Some(here) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_capture_deadline_includes_setup_state_and_shutdown() {
+        let request = LiveSnapshotRequest {
+            timeout: Duration::from_millis(80),
+            ..request(vec![breakpoint("A.al", 10, 50100)])
+        };
+        for phase in [Delay::Start, Delay::State, Delay::Stop] {
+            let start = Instant::now();
+            let (result, calls) = Script {
+                delay: Some(phase),
+                polls: vec![(paused_at("A.al", 10, Vec::new()), Some((5, 50100)))],
+                ..script()
+            }
+            .run(&request)
+            .await;
+            let elapsed = start.elapsed();
+            eprintln!("{phase:?} took {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(350),
+                "{phase:?} took {elapsed:?}"
+            );
+            assert!(
+                matches!(result, Err(SnapshotCaptureError::Timeout(80))),
+                "{phase:?}: {result:?}"
+            );
+            if phase == Delay::Start {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls.last(), Some(&Call::Stop));
+            }
+        }
     }
 
     /// A 50 ms timeout, a session that never pauses and a run that never

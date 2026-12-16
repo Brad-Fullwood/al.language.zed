@@ -102,7 +102,7 @@ impl BcServerClient {
         }
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(insecure_tls)
-            .timeout(std::time::Duration::from_secs(300)) // 5 min for large packages
+            .timeout(crate::retry::ATTEMPT_LIMIT) // 5 min for large packages
             .build()?;
 
         Ok(Self {
@@ -159,6 +159,16 @@ impl BcServerClient {
         dep: &AppDependency,
         dest: &Path,
     ) -> Result<PathBuf, BcServerError> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
+        crate::within_download_deadline(deadline, self.download_inner(url, dep, dest)).await?
+    }
+
+    async fn download_inner(
+        &self,
+        url: &str,
+        dep: &AppDependency,
+        dest: &Path,
+    ) -> Result<PathBuf, BcServerError> {
         // Key for the lock and the completed-download cache: one entry per
         // requested package. The file written is named after the downloaded
         // manifest, see `stream_package_to_file`.
@@ -167,6 +177,7 @@ impl BcServerClient {
         // Held across the download: a second caller for the same package waits
         // and then reuses the first one's file.
         let _guard = lock.lock().await;
+        crate::retry::check_deadline()?;
 
         let completed = self
             .completed_downloads
@@ -324,6 +335,7 @@ impl BcServerClient {
         url_deps: &[(String, AppDependency)],
         dest: &Path,
     ) -> Vec<Result<PathBuf, BcServerError>> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
         const MAX_CONCURRENT_DOWNLOADS: usize = 4;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
         let futures: Vec<_> = url_deps
@@ -331,11 +343,14 @@ impl BcServerClient {
             .map(|(url, dep)| {
                 let semaphore = Arc::clone(&semaphore);
                 async move {
-                    let _permit = semaphore
-                        .acquire()
-                        .await
-                        .expect("download semaphore is never closed");
-                    self.download_one(url, dep, dest).await
+                    crate::within_download_deadline(deadline, async {
+                        let _permit = semaphore
+                            .acquire()
+                            .await
+                            .expect("download semaphore is never closed");
+                        self.download_inner(url, dep, dest).await
+                    })
+                    .await?
                 }
             })
             .collect();
@@ -451,67 +466,51 @@ async fn stream_package_to_file(
         sequence
     ));
 
-    let write_result: Result<u64, BcServerError> = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .await?;
-        let mut received = 0u64;
-        let mut magic = [0u8; 4];
-        let mut magic_len = 0usize;
+    let (_partial, mut file) = crate::retry::PartialFile::create(&temp_path)?;
+    let mut received = 0u64;
+    let mut magic = [0u8; 4];
+    let mut magic_len = 0usize;
 
-        while let Some(chunk) = response.chunk().await? {
-            received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
-                BcServerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "package response size overflow",
-                ))
-            })?;
-            if received > MAX_PACKAGE_BYTES {
-                return Err(BcServerError::ServerError {
-                    status: 200,
-                    message: format!(
-                        "Package '{name}' body exceeds {MAX_PACKAGE_BYTES} byte limit",
-                        name = dep.name
-                    ),
-                });
-            }
-            if magic_len < magic.len() {
-                let take = (magic.len() - magic_len).min(chunk.len());
-                magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
-                magic_len += take;
-            }
-            file.write_all(&chunk).await?;
-        }
-
-        if magic_len != magic.len() || &magic != b"NAVX" {
-            return Err(BcServerError::Io(std::io::Error::new(
+    while let Some(chunk) = response.chunk().await? {
+        received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
+            BcServerError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!(
-                    "BC server returned non-NAVX content for package '{}'",
-                    dep.name
+                "package response size overflow",
+            ))
+        })?;
+        if received > MAX_PACKAGE_BYTES {
+            return Err(BcServerError::ServerError {
+                status: 200,
+                message: format!(
+                    "Package '{name}' body exceeds {MAX_PACKAGE_BYTES} byte limit",
+                    name = dep.name
                 ),
-            )));
+            });
         }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(received)
+        if magic_len < magic.len() {
+            let take = (magic.len() - magic_len).min(chunk.len());
+            magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+            magic_len += take;
+        }
+        file.write_all(&chunk).await?;
     }
-    .await;
 
-    let received = match write_result {
-        Ok(received) => received,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(error);
-        }
-    };
+    if magic_len != magic.len() || &magic != b"NAVX" {
+        return Err(BcServerError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "BC server returned non-NAVX content for package '{}'",
+                dep.name
+            ),
+        )));
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
 
     let manifest = match crate::app_reader::read_app_manifest_file(&temp_path) {
         Ok(manifest) => manifest,
         Err(error) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(BcServerError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -524,7 +523,6 @@ async fn stream_package_to_file(
     if !manifest.app_id.eq_ignore_ascii_case(&dep.id)
         || !crate::model::version_at_least(&manifest.version, &dep.version)
     {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return Err(BcServerError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -543,17 +541,8 @@ async fn stream_package_to_file(
         &manifest.name,
         &manifest.version,
     ));
-    if let Err(error) = tokio::fs::rename(&temp_path, &output_path).await {
-        // Windows cannot atomically replace an existing destination. The full
-        // temp file is durable at this point, so fall back to remove+rename.
-        if tokio::fs::try_exists(&output_path).await.unwrap_or(false) {
-            tokio::fs::remove_file(&output_path).await?;
-            tokio::fs::rename(&temp_path, &output_path).await?;
-        } else {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(error.into());
-        }
-    }
+    crate::retry::check_deadline()?;
+    std::fs::rename(&temp_path, &output_path)?;
 
     // Earlier builds named the file after the requested version. Remove that
     // file when it holds the same app, so two files do not claim one package.
@@ -562,7 +551,7 @@ async fn stream_package_to_file(
         && crate::app_reader::read_app_manifest_file(&legacy_path)
             .is_ok_and(|legacy| legacy.app_id.eq_ignore_ascii_case(&dep.id))
     {
-        let _ = tokio::fs::remove_file(&legacy_path).await;
+        let _ = std::fs::remove_file(&legacy_path);
     }
 
     Ok((received, output_path))
@@ -981,6 +970,84 @@ mod tests {
             }
             other => panic!("expected PackageNotFound, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_partial_download_releases_the_connection_and_removes_the_temp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\nNAVX")
+                .await
+                .unwrap();
+            socket.read(&mut [0]).await.unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = no_auth_client();
+        let package = dep("Pkg", "Pub", "1.0.0.0");
+        let wait_for_temp = async {
+            while std::fs::read_dir(dir.path()).unwrap().next().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = client.download_one(&url, &package, dir.path()) => panic!("{result:?}"),
+            result = timeout(Duration::from_secs(3), wait_for_temp) => result.unwrap(),
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "cancel left a partial file"
+        );
+        assert!(client
+            .lock_for(&dir.path().join(package_filename("Pub", "Pkg", "1.0.0.0")))
+            .unwrap()
+            .try_lock()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_deadline_stops_a_retry_and_queued_dependencies() {
+        use tokio::time::{Duration, Instant};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(503).insert_header("Retry-After", "10"))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let client = no_auth_client();
+        let deps = (0..6)
+            .map(|i| (server.uri(), dep(&format!("Pkg{i}"), "Pub", "1.0.0.0")))
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let result = crate::within_download_deadline(
+            start + Duration::from_millis(150),
+            client.download_all(&deps, tmp.path()),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        eprintln!("retry and queue took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2));
+        match result {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut),
+            Ok(results) => assert!(results.iter().all(|entry| matches!(entry, Err(BcServerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut))),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]

@@ -46,9 +46,13 @@ pub(in crate::server::daemon) async fn for_client<F: Future>(
     CLIENT_GONE.scope(gone, work).await
 }
 
+pub(in crate::server::daemon) fn client_has_left() -> bool {
+    CLIENT_GONE.try_with(|gone| *gone.borrow()).unwrap_or(false)
+}
+
 /// Returns when the client that sent this request has closed its connection.
 /// Waits forever for a caller without one, such as a code lens.
-pub(super) async fn client_gone() {
+pub(in crate::server::daemon) async fn client_gone() {
     let Ok(mut gone) = CLIENT_GONE.try_with(watch::Receiver::clone) else {
         return std::future::pending().await;
     };

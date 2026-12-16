@@ -194,23 +194,24 @@ impl TestRunnerClient {
         run: CodeunitRun<'_>,
         stop: impl Future<Output = ()>,
     ) -> Result<TestCodeunitResult, TestRunnerError> {
+        let remaining = || STOP_TIMEOUT.min(run.deadline.saturating_duration_since(Instant::now()));
         let mut progress = Progress::default();
         let end = match self.follow(&run, &mut progress, stop).await {
             Ok(end) => end,
             Err(error) => {
-                self.hub.close(STOP_TIMEOUT).await;
+                self.hub.close(remaining()).await;
                 return Err(error);
             }
         };
         if matches!(end, End::Cancelled | End::TestTimeout(_) | End::RunTimeout) {
             let stopped = self.hub.invoke("StopTestExecution", Vec::new());
-            match timeout(STOP_TIMEOUT, stopped).await {
+            match timeout(remaining(), stopped).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => tracing::debug!("StopTestExecution: {}", error.log_text()),
-                Err(_) => tracing::debug!("StopTestExecution was not taken in {STOP_TIMEOUT:?}"),
+                Err(_) => tracing::debug!("StopTestExecution exceeded the remaining time"),
             }
         }
-        self.hub.close(STOP_TIMEOUT).await;
+        self.hub.close(remaining()).await;
         if matches!(end, End::Cancelled) {
             return Err(TestRunnerError::Cancelled);
         }
@@ -229,29 +230,30 @@ impl TestRunnerClient {
             .iter()
             .map(|name| name.unquote_identifier())
             .collect();
-        let invocation = match self
-            .hub
-            .invoke("RunTests", vec![json!(run.codeunit_id), json!(methods)])
-            .await
-        {
-            Ok(invocation) => invocation,
-            Err(error) => return Ok(End::Lost(error.to_string())),
-        };
         tokio::pin!(stop);
+        let invocation = tokio::select! {
+            biased;
+            () = &mut stop => return Ok(End::Cancelled),
+            () = sleep_until(run.deadline) => return Ok(End::RunTimeout),
+            result = self.hub.invoke("RunTests", vec![json!(run.codeunit_id), json!(methods)]) => match result {
+                Ok(invocation) => invocation,
+                Err(error) => return Ok(End::Lost(error.to_string())),
+            },
+        };
         let mut test_started = Instant::now();
         loop {
             let test_deadline = run.test_timeout.map(|limit| test_started + limit);
             let message = tokio::select! {
                 biased;
                 () = &mut stop => return Ok(End::Cancelled),
-                message = self.hub.next() => match message {
-                    Ok(message) => message,
-                    Err(error) => return Ok(End::Lost(error.to_string())),
-                },
                 () = sleep_until(run.deadline) => return Ok(End::RunTimeout),
                 () = sleep_until(test_deadline.unwrap_or(run.deadline)), if test_deadline.is_some() => {
                     return Ok(End::TestTimeout(run.test_timeout.unwrap_or_default()));
                 }
+                message = self.hub.next() => match message {
+                    Ok(message) => message,
+                    Err(error) => return Ok(End::Lost(error.to_string())),
+                },
             };
             match message {
                 HubMessage::Callback { target, arguments } => {

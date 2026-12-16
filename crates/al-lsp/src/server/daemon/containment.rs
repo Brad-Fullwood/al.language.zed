@@ -202,9 +202,22 @@ impl StagedOutputs {
     /// Move every file over its target. The moves run in one blocking task, so
     /// a request that is cancelled meanwhile does not end between two of them.
     pub(crate) async fn commit(self) -> Result<(), String> {
-        tokio::task::spawn_blocking(move || self.0.commit())
-            .await
-            .map_err(|error| format!("output replacement task failed: {error}"))?
+        // Dropping a queued spawn_blocking task does not stop it. Check
+        // cancellation at the start of the commit, before the first rename.
+        if super::build_dispatch::client_has_left() {
+            return Err("client disconnected before output replacement".to_string());
+        }
+        let flag = al_project::cancel::CancelFlag::default();
+        let _cancel = al_project::cancel::CancelOnDrop(flag.clone());
+        let end = super::deadline::current();
+        tokio::task::spawn_blocking(move || {
+            if flag.is_set() || end.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Err("output cancelled before replacement".to_string());
+            }
+            self.0.commit()
+        })
+        .await
+        .map_err(|error| format!("output replacement task failed: {error}"))?
     }
 }
 

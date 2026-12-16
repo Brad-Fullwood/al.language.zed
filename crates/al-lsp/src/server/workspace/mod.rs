@@ -821,6 +821,39 @@ async fn download_dependency_closure(
     direct: &[al_project::project::AppDependency],
     requested_config: Option<&str>,
 ) -> DownloadBatch {
+    let end = tokio::time::Instant::now() + al_symbols::DOWNLOAD_LIMIT;
+    let waves = download_waves(
+        workspace,
+        project,
+        source,
+        client,
+        session.clone(),
+        direct,
+        requested_config,
+    );
+    let cancelled = async {
+        match session {
+            Some(session) => session.until_cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => DownloadBatch::default(),
+        result = al_symbols::within_download_deadline(end, waves) =>
+            result.unwrap_or_else(|error| DownloadBatch { failures: vec![error.to_string()], ..Default::default() }),
+    }
+}
+
+async fn download_waves(
+    workspace: &al_workspace::Workspace,
+    project: &al_project::project::AlProject,
+    source: DownloadSource,
+    client: &tower_lsp::Client,
+    session: Option<LspSessionState>,
+    direct: &[al_project::project::AppDependency],
+    requested_config: Option<&str>,
+) -> DownloadBatch {
     let mut visited: std::collections::HashSet<String> = direct
         .iter()
         .map(|dependency| dependency.id.to_lowercase())

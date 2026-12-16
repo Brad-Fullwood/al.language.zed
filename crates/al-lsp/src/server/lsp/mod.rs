@@ -141,11 +141,20 @@ pub(crate) enum WorkspaceInitState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LspSessionState {
     cancelled: Arc<AtomicBool>,
+    ended: Arc<tokio::sync::Notify>,
 }
 
 impl LspSessionState {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.ended.notify_waiters();
+    }
+
+    pub(crate) async fn until_cancelled(&self) {
+        let ended = self.ended.notified();
+        if !self.is_cancelled() {
+            ended.await;
+        }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {

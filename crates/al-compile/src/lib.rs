@@ -13,6 +13,11 @@ use al_project::errors::AlError;
 /// Default cap on one `alc` process. Non-positive overrides disable it.
 const DEFAULT_COMPILE_TIMEOUT_SECS: u64 = 600;
 
+/// Interactive commands have a separate ceiling even when an administrator
+/// extends or disables the per-process timeout for standalone builds.
+pub const COMMAND_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(DEFAULT_COMPILE_TIMEOUT_SECS);
+
 pub(crate) fn compile_timeout() -> Result<Option<std::time::Duration>, String> {
     let default_timeout = Some(std::time::Duration::from_secs(DEFAULT_COMPILE_TIMEOUT_SECS));
     match std::env::var("AL_COMPILE_TIMEOUT_SECS") {
@@ -45,12 +50,18 @@ pub(crate) enum AlcRunError {
 /// daemon build path (`compile_project`) and the DAP compile path share timeout
 /// and child-process handling.
 pub(crate) async fn run_alc_with_timeout(
+    cmd: tokio::process::Command,
+) -> Result<std::process::Output, AlcRunError> {
+    run_child(cmd, compile_timeout().map_err(AlcRunError::InvalidTimeout)?).await
+}
+
+async fn run_child(
     mut cmd: tokio::process::Command,
+    timeout: Option<std::time::Duration>,
 ) -> Result<std::process::Output, AlcRunError> {
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let timeout = compile_timeout().map_err(AlcRunError::InvalidTimeout)?;
     let child = cmd.spawn().map_err(AlcRunError::Spawn)?;
     match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, child.wait_with_output()).await {
@@ -703,6 +714,13 @@ pub fn native_compile_with_packages(
             };
             let out = project_root.join(&built.file_name);
             let write_started = std::time::Instant::now();
+            if al_project::cancel::cancelled() {
+                return fail(
+                    "native compilation cancelled before publication".into(),
+                    diagnostics,
+                    Some(timings),
+                );
+            }
             let write_result = al_emit::package::write_artifact_atomically(&out, &built.bytes);
             timings.output_write_ns =
                 u64::try_from(write_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -839,8 +857,14 @@ pub async fn build(req: BuildRequest<'_>) -> Result<CompileResult, AlError> {
             // Native compilation performs blocking filesystem I/O.
             let root = req.project_root.to_path_buf();
             let packages = req.dependency_packages.map(<[PathBuf]>::to_vec);
+            // Dropping a JoinHandle leaves a running blocking closure alive.
+            // Carry cancellation to the last point before artifact publication.
+            let flag = al_project::cancel::CancelFlag::default();
+            let _cancel = al_project::cancel::CancelOnDrop(flag.clone());
             tokio::task::spawn_blocking(move || {
-                native_compile_with_packages(&root, packages.as_deref())
+                al_project::cancel::run_with(&flag, || {
+                    native_compile_with_packages(&root, packages.as_deref())
+                })
             })
             .await
             .map_err(|e| {
@@ -1524,6 +1548,41 @@ Build failed.";
             dir.path(),
             "manifest-derived artifact path must remain inside the project"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn compile_timeout_and_caller_cancellation_both_reap_the_child() {
+        use tokio::time::{sleep, timeout, Duration, Instant};
+        for caller in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.current_dir(dir.path())
+                .args(["-c", "echo $$ >pid && exec sleep 30"]);
+            let limit = Duration::from_millis(250);
+            let start = Instant::now();
+            if caller {
+                assert!(timeout(limit, run_child(cmd, None)).await.is_err());
+            } else {
+                assert!(matches!(
+                    run_child(cmd, Some(limit)).await,
+                    Err(AlcRunError::Timeout(_))
+                ));
+            }
+            let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+            let process = PathBuf::from("/proc").join(pid.trim());
+            timeout(Duration::from_secs(2), async {
+                while process.exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the compiler child was not reaped");
+            eprintln!(
+                "caller cancellation {caller}, child gone in {:?}",
+                start.elapsed()
+            );
+        }
     }
 
     #[test]

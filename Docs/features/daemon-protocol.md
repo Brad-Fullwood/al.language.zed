@@ -138,13 +138,33 @@ path uses LSP handlers directly and does not go through the daemon. See
   `id`. While 8 requests are running, the daemon reads one more request from that connection and
   holds it until one finishes, and reads nothing after it. The shipped client (`DaemonClient`) sends one request and waits for its response, so a
   caller that wants two requests running at once through it opens a second connection. Up to 64
-  connections are served at once. There is no per-request cancellation, so a request already
-  dispatched runs to completion even if its client gives up waiting.
+  connections are served at once. There is no per-request cancel message. A client that times
+  out but keeps the socket open can still receive a late reply. Once the daemon sees the socket
+  close, it cancels the bounded commands below.
 - **Files changed on disk:** `format`, `fix`, `fix.applicationArea`, `fix.tooltips`,
   `fix.dataClassification` and `sortMembers` compare the file on disk with the text they read
   before they write. When the file changed, they write nothing and answer an error that names the
   file and says to run the command again. The command fails with that error, and the user or
   agent runs it again, which reads the new text.
+
+## Command deadlines
+
+The daemon starts these clocks when it accepts a decoded request, before waiting for a free
+slot. MCP starts them at dispatch. Expiry returns `REQUEST_CANCELLED` (-32800). A client that
+stops waiting sooner can close the connection to cancel its bounded commands.
+
+| Command | Individual limit | Total command limit |
+|---|---|---|
+| `downloadSymbols` | 5 minutes per HTTP attempt, at most 30 seconds per retry delay | 10 minutes across dependencies, feeds, retries and indexing |
+| `compile`, `package` | `AL_COMPILE_TIMEOUT_SECS` controls one compiler process, default 600 seconds. Zero or less removes the process limit | 10 minutes even if the process limit is longer or disabled |
+| `tests.run`, `tests.run_batch`, `tests.run_auto` | `timeoutMs` per test, default 30 seconds locally and 120 seconds live. A live debugger suspends this per-test limit. `liveTimeoutMs` covers the live run, default 30 minutes | 1 hour including setup and reports |
+| `tests.snapshot_capture`, `tests.snapshot_replay` | The test runs under the capture clock | `timeoutMs`, default 5 minutes, including setup, debugger calls, detach and output |
+
+Cancellation drops pending network work, stops waiting for a compiler child and requests its
+termination. A server may finish a method already running. A blocking filesystem operation or
+native compiler step can finish after cancellation. Packages published before cancellation stay
+on disk. A queued report or snapshot commit checks for cancellation before the first rename.
+Once replacement starts the commit can finish, including the other files of a report set.
 
 ## Dispatch
 

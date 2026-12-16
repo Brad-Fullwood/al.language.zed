@@ -17,6 +17,7 @@
 
 mod build_dispatch;
 mod containment;
+mod deadline;
 mod debug_dispatch;
 mod insight_dispatch;
 mod lsp_dispatch;
@@ -732,8 +733,7 @@ async fn handle_connection(
     // Set when a write fails, so the read loop stops instead of queueing more
     // work for a client that is gone.
     let client_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Set when the client closes its side. A live test run ends then, because
-    // nobody is left to stop it. Every other request finishes.
+    // Bounded commands watch the client while they run.
     let (client_left, client_left_rx) = tokio::sync::watch::channel(false);
 
     // previously a 50 ms ring-buffer dedup over hover / completions /
@@ -816,10 +816,31 @@ async fn handle_connection(
 
         // Reading stops here while the connection is already at its in-flight
         // cap, which is the backpressure the sequential loop provided.
-        let permit = match Arc::clone(&permits).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
+        let end = deadline::for_request(&req);
+        let acquire = Arc::clone(&permits).acquire_owned();
+        let permit = match end {
+            Some(end) => match tokio::time::timeout_at(end, acquire).await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    if !req.is_notification()
+                        && !write_frame(
+                            &mut *writer.lock().await,
+                            &error_frame(
+                                echo_id,
+                                error_codes::REQUEST_CANCELLED,
+                                "command timed out waiting for admission",
+                            ),
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            },
+            None => acquire.await,
         };
+        let Ok(permit) = permit else { break };
 
         let workspace = Arc::clone(&workspace);
         let shutdown = Arc::clone(&shutdown);
@@ -842,7 +863,7 @@ async fn handle_connection(
                 if loading.load(Ordering::Acquire) {
                     dispatch_while_loading(&workspace, req, &shutdown).await
                 } else {
-                    let dispatch = dispatch_request(&workspace, req, &shutdown);
+                    let dispatch = dispatch_until(&workspace, req, &shutdown, end);
                     build_dispatch::for_client(client_left, dispatch).await
                 }
             };
@@ -1182,6 +1203,31 @@ async fn dispatch_while_loading(
 }
 
 pub(crate) async fn dispatch_request(
+    workspace: &std::sync::Arc<Workspace>,
+    req: Request,
+    shutdown: &Notify,
+) -> Response {
+    let end = deadline::for_request(&req);
+    dispatch_until(workspace, req, shutdown, end).await
+}
+
+async fn dispatch_until(
+    workspace: &std::sync::Arc<Workspace>,
+    req: Request,
+    shutdown: &Notify,
+    end: Option<tokio::time::Instant>,
+) -> Response {
+    let method = req.method.clone();
+    deadline::run(
+        end,
+        req.dispatch_id(),
+        &method,
+        Box::pin(dispatch_with_credentials(workspace, req, shutdown)),
+    )
+    .await
+}
+
+async fn dispatch_with_credentials(
     workspace: &std::sync::Arc<Workspace>,
     mut req: Request,
     shutdown: &Notify,

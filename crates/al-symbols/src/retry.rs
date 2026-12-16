@@ -2,6 +2,67 @@
 
 use std::time::Duration;
 
+/// An HTTP attempt has five minutes. One command, including all dependency
+/// waves, package locks, fallback feeds and retry sleeps, has ten.
+pub const DOWNLOAD_LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const ATTEMPT_LIMIT: Duration = Duration::from_secs(300);
+
+tokio::task_local! {
+    static DEADLINE: tokio::time::Instant;
+}
+
+/// Share one absolute deadline down to the file rename. A timeout around a
+/// single request would start the clock again for each dependency and retry.
+pub async fn within_download_deadline<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    work: F,
+) -> std::io::Result<F::Output> {
+    let deadline = DEADLINE
+        .try_with(|outer| deadline.min(*outer))
+        .unwrap_or(deadline);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    tokio::time::timeout_at(deadline, DEADLINE.scope(deadline, work))
+        .await
+        .map_err(|_| expired())
+}
+
+fn expired() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "symbol download command timed out",
+    )
+}
+
+pub(crate) fn check_deadline() -> std::io::Result<()> {
+    if DEADLINE
+        .try_with(|end| tokio::time::Instant::now() >= *end)
+        .unwrap_or(false)
+    {
+        return Err(expired());
+    }
+    Ok(())
+}
+
+/// Dropping a pending HTTP body skips async error handlers. Own the temporary
+/// name from creation, so cancellation removes it too. A detached tokio::fs
+/// create or rename could otherwise complete after its caller left.
+pub(crate) struct PartialFile<'a>(pub &'a std::path::Path);
+
+impl<'a> PartialFile<'a> {
+    pub(crate) fn create(path: &'a std::path::Path) -> std::io::Result<(Self, tokio::fs::File)> {
+        let file = std::fs::File::create_new(path)?;
+        Ok((Self(path), tokio::fs::File::from_std(file)))
+    }
+}
+
+impl Drop for PartialFile<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 /// Longest a server may push a retry out. A `Retry-After` beyond this, or a
 /// backoff that grows past it, is clamped: a congestion signal must not stall
 /// symbol download indefinitely.
