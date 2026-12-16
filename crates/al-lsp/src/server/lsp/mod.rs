@@ -248,6 +248,25 @@ impl std::ops::Deref for AlLsp {
     }
 }
 
+/// Register all paths before yielding. A missing entry also supersedes a
+/// read, since the newer batch may already have finished. Dropping a
+/// cancelled handler releases its remaining registrations.
+struct WatchedBatch {
+    server: Arc<AlServer>,
+    number: u64,
+}
+
+impl Drop for WatchedBatch {
+    fn drop(&mut self) {
+        self.server
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .retain(|_, newest| *newest != self.number);
+    }
+}
+
 pub struct AlServer {
     pub(crate) client: Client,
     pub(crate) workspace: Arc<Workspace>,
@@ -291,6 +310,9 @@ pub struct AlServer {
     /// The trust fingerprint this server's configuration was gated at, and
     /// the probing stamp and analyzers its semantic passes reuse.
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
+    /// The number of the newest watched file notification for each path
+    /// whose change is not yet published, and the last number given out.
+    pub(crate) watched: std::sync::Mutex<(u64, std::collections::HashMap<std::path::PathBuf, u64>)>,
     /// The cancel flag of the running code action request per document. A
     /// newer request for the document sets the older one's, which stops its
     /// Make Local caller scan. A request sets its own flag when it ends or is
@@ -398,6 +420,7 @@ impl AlServer {
             workspace_init_state,
             init_controls: Arc::new(workspace::InitControls::default()),
             trust_cache: Arc::default(),
+            watched: std::sync::Mutex::default(),
             code_action_cancels: std::sync::Mutex::default(),
             #[cfg(test)]
             code_action_hold: std::sync::Mutex::default(),
@@ -1373,6 +1396,38 @@ impl LanguageServer for AlLsp {
     /// project's `app.json` or debug configuration reads those files into the
     /// loaded project again.
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        // Keep the last event for each path, in notification order.
+        let mut invalid_path = false;
+        let mut seen = std::collections::HashSet::new();
+        let mut events: Vec<_> = params
+            .changes
+            .iter()
+            .rev()
+            .filter_map(|event| {
+                let Ok(path) = event.uri.to_file_path() else {
+                    invalid_path = true;
+                    return None;
+                };
+                seen.insert(path.clone())
+                    .then_some((path, event.typ == FileChangeType::DELETED))
+            })
+            .collect();
+        events.reverse();
+        let batch = {
+            let mut watched = self
+                .watched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            watched.0 += 1;
+            let number = watched.0;
+            watched
+                .1
+                .extend(seen.into_iter().map(|path| (path, number)));
+            WatchedBatch {
+                server: Arc::clone(&self.0),
+                number,
+            }
+        };
         // The semantic runtime lists the project folder again on its next
         // request.
         al_semantic::bridge::note_disk_change();
@@ -1403,15 +1458,13 @@ impl LanguageServer for AlLsp {
                 .await
                 .assembly_probing_paths
                 .clone();
-            if params.changes.iter().any(|event| {
-                event.uri.to_file_path().map_or(true, |path| {
-                    crate::server::trust_cache::event_changes_trust(
-                        root.as_deref(),
-                        &probing,
-                        &path,
-                    )
-                })
-            }) {
+            if invalid_path
+                || crate::server::trust_cache::events_change_trust(
+                    root.as_deref(),
+                    &probing,
+                    events.iter().map(|(path, _)| path.as_path()),
+                )
+            {
                 self.trust_cache.clear();
             }
         }
@@ -1440,11 +1493,9 @@ impl LanguageServer for AlLsp {
             .as_ref()
             .map(|project| project.root.clone());
         if let Some(root) = project_root.as_deref() {
-            if params
-                .changes
-                .iter()
-                .any(|event| is_project_file(root, &event.uri))
-            {
+            if params.changes.iter().any(|event| {
+                !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
+            }) {
                 let publication = self.workspace.generation_lock.write().await;
                 al_workspace::refresh_manifest_files(&self.workspace).await;
                 drop(publication);
@@ -1463,60 +1514,79 @@ impl LanguageServer for AlLsp {
                 None => return,
             },
         };
-        let mut events: Vec<(std::path::PathBuf, bool)> = params
-            .changes
-            .into_iter()
-            .filter_map(|event| {
-                let path = event.uri.to_file_path().ok()?;
-                al_source::file_index::is_scanned_path(&scan_root, &path)
-                    .then_some((path, event.typ == FileChangeType::DELETED))
-            })
-            .collect();
         if events.is_empty() {
             return;
         }
-        // Read under the write guard, so two notifications for one file apply
-        // in order: a read taken before the guard could lose to an older one.
-        let generation = self.workspace.generation_lock.write().await;
-        // Open documents belong to the editor, which may have opened one
-        // while this waited for the guard.
-        events.retain(|(path, _)| {
-            Url::from_file_path(path).map_or(true, |uri| !self.workspace.documents.contains(&uri))
-        });
-        // The files are read and indexed on the blocking pool. The write guard
-        // stays with this handler until the await returns, so readers wait for
-        // the whole batch.
-        let apply_workspace = Arc::clone(&self.workspace);
-        let count = match tokio::task::spawn_blocking(move || {
-            let changes = events
-                .into_iter()
-                .map(|(path, deleted)| {
-                    let read = if deleted {
-                        Ok(None)
-                    } else {
-                        al_source::file_index::read_source(&path)
-                    };
-                    (path, read)
-                })
-                .collect::<Vec<_>>();
-            let count = changes.len();
-            al_workspace::apply_disk_changes(&apply_workspace, changes);
-            count
+        // Files are read and parsed without the generation lock, so requests
+        // go on meanwhile. The lock is held only to publish what was read.
+        let staging = Arc::clone(&self.workspace);
+        let started = std::time::Instant::now();
+        let staged = match tokio::task::spawn_blocking(move || {
+            events.retain(|(path, _)| al_source::file_index::is_scanned_path(&scan_root, path));
+            let staged = al_workspace::stage_disk_changes(&staging, events);
+            #[cfg(test)]
+            if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
+                pause.wait();
+            }
+            staged
         })
         .await
         {
-            Ok(count) => count,
+            Ok(staged) => staged,
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
                 return;
             }
         };
+        let read_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // The worker itself holds the guard. Dropping an awaiting handler
+        // must not expose half a batch while the worker finishes.
+        let applied = tokio::task::spawn_blocking(move || {
+            let server = &batch.server;
+            let workspace = &server.workspace;
+            let waited = std::time::Instant::now();
+            let _generation = workspace.generation_lock.blocking_write();
+            let lock_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
+            let applying = std::time::Instant::now();
+            let mut staged = staged;
+            {
+                let watched = server
+                    .watched
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                staged.retain(|change| watched.1.get(&change.path) == Some(&batch.number));
+            }
+            staged.retain(|change| {
+                Url::from_file_path(&change.path)
+                    .map_or(true, |uri| !workspace.documents.contains(&uri))
+            });
+            let count = al_workspace::apply_staged_disk_changes(workspace, staged);
+            (
+                count,
+                lock_wait_ms,
+                applying.elapsed().as_secs_f64() * 1000.0,
+            )
+        })
+        .await;
+        let (count, lock_wait_ms, apply_ms) = match applied {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error, "watched file worker failed");
+                return;
+            }
+        };
+        tracing::debug!(
+            files = count,
+            read_ms,
+            lock_wait_ms,
+            apply_ms,
+            "watched files staged and published"
+        );
         if count == 0 {
             return;
         }
         tracing::info!(files = count, "files changed on disk");
         let scope = self.workspace.config.read().await.diagnostics_scope;
-        drop(generation);
         workspace::warn_incomplete_index(&self.workspace, &self.client, &self.init_controls).await;
         if scope == al_project::config::DiagnosticsScope::Project {
             self.schedule_workspace_diagnostics().await;

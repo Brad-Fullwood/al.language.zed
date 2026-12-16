@@ -2156,6 +2156,99 @@ pub fn apply_disk_changes(workspace: &Workspace, changes: Vec<(PathBuf, DiskRead
     workspace.mark_generation_changed();
 }
 
+/// One file the editor reported changed on disk, read and parsed by
+/// [`stage_disk_changes`] outside the generation lock.
+pub struct StagedDiskChange {
+    pub path: PathBuf,
+    /// The index entry of the file when it was read. Another writer that
+    /// replaced it since makes this read stale.
+    indexed: Option<Arc<(String, tree_sitter::Tree)>>,
+    read: StagedRead,
+}
+
+enum StagedRead {
+    Unchanged,
+    Source(al_source::file_index::StagedSource),
+    Removed,
+    Unread(al_source::file_index::ScanError),
+}
+
+/// Read and parse each of `changes` (`(path, deleted)`), without the
+/// generation lock. Even unchanged reads need a check for a racing writer.
+pub fn stage_disk_changes(
+    workspace: &Workspace,
+    changes: Vec<(PathBuf, bool)>,
+) -> Vec<StagedDiskChange> {
+    changes
+        .into_iter()
+        .map(|(path, deleted)| StagedDiskChange {
+            indexed: workspace.file_index.cached_parse_entry(&path),
+            read: stage_read(workspace, &path, deleted),
+            path,
+        })
+        .collect()
+}
+
+fn stage_read(workspace: &Workspace, path: &Path, deleted: bool) -> StagedRead {
+    if deleted {
+        return StagedRead::Removed;
+    }
+    let metadata = al_source::file_index::FileMetadata::read(path);
+    match al_source::file_index::read_source(path) {
+        Ok(Some(source)) if workspace.file_index.holds_source(path, &source) => {
+            StagedRead::Unchanged
+        }
+        Ok(Some(source)) => StagedRead::Source(workspace.file_index.stage_source(
+            path.to_path_buf(),
+            source,
+            metadata,
+        )),
+        Ok(None) => StagedRead::Removed,
+        Err(error) => StagedRead::Unread(error),
+    }
+}
+
+/// Publish `changes` that [`stage_disk_changes`] read, as
+/// [`apply_disk_changes`] does, and return how many were applied. The caller
+/// holds the generation write lock and has left out the files it must not
+/// change. A file whose index entry another writer replaced since it was
+/// read is read again here.
+pub fn apply_staged_disk_changes(workspace: &Workspace, changes: Vec<StagedDiskChange>) -> usize {
+    let mut applied = 0;
+    for change in changes {
+        let current = workspace.file_index.cached_parse_entry(&change.path);
+        let unchanged_since = match (&current, &change.indexed) {
+            (Some(now), Some(then)) => Arc::ptr_eq(now, then),
+            (None, None) => true,
+            _ => false,
+        };
+        let read = if unchanged_since {
+            change.read
+        } else {
+            stage_read(workspace, &change.path, false)
+        };
+        match read {
+            StagedRead::Unchanged => continue,
+            StagedRead::Source(staged) => workspace.file_index.add_staged(staged),
+            StagedRead::Removed => workspace.file_index.remove_file(&change.path),
+            StagedRead::Unread(error) => {
+                tracing::warn!(path = %change.path.display(), %error, "workspace: changed AL file not read");
+                workspace
+                    .file_index
+                    .record_unread_file(&change.path, &error);
+            }
+        }
+        applied += 1;
+    }
+    if applied > 0 {
+        forget_vanished_workspace_objects(workspace);
+        workspace.symbols.invalidate_all_composed();
+        workspace.invalidate_insight_graph();
+        workspace.mark_generation_changed();
+    }
+    applied
+}
+
 /// Drop the symbol entries of workspace objects no file declares any more.
 ///
 /// They are re-registered when the call graph is next built; until then

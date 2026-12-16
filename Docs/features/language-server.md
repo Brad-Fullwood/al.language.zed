@@ -120,7 +120,11 @@ When the client supports dynamic registration, the server registers watchers for
 `**/app.json`, `**/.zed/debug.json` and `**/.vscode/launch.json` on `initialized`.
 `workspace/didChangeWatchedFiles` then re-reads each `.al` file created, changed or deleted outside
 the editor, so a branch switch or a code generator reaches the index without the files being opened.
-Documents open in the editor are skipped, because their editor text is newer than the disk.
+The last event for each path in a batch wins. The server reads files, parses changed text and
+extracts declarations while requests can still use the previous index. It publishes the batch
+under the generation lock, excluding open buffers and paths superseded by a newer notification.
+If a different writer replaced a file during staging, the server checks the disk again before
+applying that change. Debug logs include read, lock wait and publication times.
 
 The server reads the project's `app.json`, `.zed/debug.json` and `.vscode/launch.json` at
 initialization, on `al.reindex`, when the watcher reports a change to one of them, and before each
