@@ -6,7 +6,7 @@
 
 use crate::{
     check_bridge_files, check_stage_files, checksums_asset, commit_release_dir, expected_sha256,
-    is_safe_version, read_stage_digests, release_tag,
+    is_safe_version, read_checksum_listing, read_listing_from, read_stage_digests, release_tag,
 };
 use std::{fs, path::Path};
 use zed_extension_api as zed;
@@ -322,4 +322,38 @@ fn commit_release_dir_without_staging_keeps_the_old_directory() {
     assert!(error.contains("missing"), "{error}");
     assert!(Path::new(&format!("{final_dir}/old/al-lsp")).is_file());
     fs::remove_dir_all(&root).expect("the scratch directory is removed");
+}
+
+#[test]
+fn the_checksum_listing_is_read_up_to_its_limit() {
+    let root = scratch_dir("listing-limit");
+    fs::create_dir_all(&root).unwrap();
+    let path = format!("{root}/binary-checksums.txt");
+    fs::write(&path, "0123456789").unwrap();
+    let path = path.as_str();
+    assert_eq!(read_checksum_listing(path, 64).unwrap(), "0123456789");
+    assert_eq!(read_checksum_listing(path, 10).unwrap(), "0123456789");
+    let error = read_checksum_listing(path, 9).unwrap_err();
+    assert!(error.starts_with("verify release: "), "{error}");
+    assert!(error.contains("limit of 9 bytes"), "{error}");
+
+    let folder = read_checksum_listing(&root, 64).unwrap_err();
+    assert!(folder.contains("not a regular file"), "{folder}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_checksum_listing_that_grows_after_it_was_opened_is_refused() {
+    use std::io::Write;
+
+    let root = scratch_dir("listing-growth");
+    fs::create_dir_all(&root).unwrap();
+    let path = format!("{root}/binary-checksums.txt");
+    fs::write(&path, "12345").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writer.write_all(&[b'x'; 64]).unwrap();
+    let error = read_listing_from(file, "listing", 16).unwrap_err();
+    assert!(error.contains("limit of 16 bytes"), "{error}");
+    fs::remove_dir_all(&root).unwrap();
 }

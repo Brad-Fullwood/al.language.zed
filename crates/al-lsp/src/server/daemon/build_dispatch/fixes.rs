@@ -941,6 +941,10 @@ fn data_classification_param(params: &serde_json::Value) -> Result<&str, String>
             format!("'value' must be a supported DataClassification value; got '{value}'")
         })
 }
+/// The largest `.alarch.json` an architecture lint reads. Rule files are a few
+/// KB, so 1 MiB leaves room for any of them.
+const MAX_ARCH_RULES_BYTES: u64 = 1_048_576;
+
 pub(in crate::server::daemon) async fn dispatch_arch_lint(
     workspace: &Workspace,
     id: u64,
@@ -953,7 +957,14 @@ pub(in crate::server::daemon) async fn dispatch_arch_lint(
         .map(|project| project.root.clone());
     let config = if let Some(root) = root {
         let path = root.join(".alarch.json");
-        match tokio::fs::read_to_string(&path).await {
+        let read = crate::server::daemon::blocking(|| {
+            al_types::regular_file::read_regular_text_capped(
+                &path,
+                MAX_ARCH_RULES_BYTES,
+                "read architecture rules",
+            )
+        });
+        match read {
             Ok(json) => match al_analysis::queries::arch_lint::ArchConfig::from_json(&json) {
                 Ok(config) => config,
                 Err(error) => {
@@ -964,13 +975,13 @@ pub(in crate::server::daemon) async fn dispatch_arch_lint(
                     );
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) if error.is_missing() => Default::default(),
             Err(error) => {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!("Failed to read {}: {error}", path.display()),
-                );
+                let code = match error.failure {
+                    al_types::regular_file::CappedReadFailure::Io(_) => error_codes::INTERNAL_ERROR,
+                    _ => error_codes::INVALID_PARAMS,
+                };
+                return rpc_error(id, code, &error.to_string());
             }
         }
     } else {
@@ -1105,6 +1116,84 @@ mod tests {
             .expect("an incomplete workspace must not return a partial lint array");
         assert_eq!(error.code, error_codes::INTERNAL_ERROR);
         assert!(error.message.contains("MissingCache.al"));
+    }
+
+    async fn arch_lint_workspace(root: &std::path::Path) -> Workspace {
+        let workspace = Workspace::new();
+        *workspace.project.write().await = Some(al_project::project::AlProject {
+            root: root.to_path_buf(),
+            app_json: al_project::project::AppManifest {
+                id: "test".to_string(),
+                name: "Test".to_string(),
+                publisher: "Test".to_string(),
+                version: "1.0.0.0".to_string(),
+                dependencies: Vec::new(),
+                application: None,
+                platform: None,
+                runtime: None,
+            },
+            packages_dir: root.join(".alpackages"),
+            packages: Vec::new(),
+            server_configs: Vec::new(),
+            launch_config_error: None,
+        });
+        workspace
+    }
+
+    #[tokio::test]
+    async fn arch_lint_refuses_rules_over_the_limit_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rules = r#"{"rules":[]}"#;
+        let limit = super::MAX_ARCH_RULES_BYTES as usize;
+        let path = tmp.path().join(".alarch.json");
+        let workspace = arch_lint_workspace(tmp.path()).await;
+
+        std::fs::write(&path, format!("{rules}{}", " ".repeat(limit - rules.len()))).unwrap();
+        let response = dispatch_arch_lint(&workspace, 4).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+
+        std::fs::write(
+            &path,
+            format!("{rules}{}", " ".repeat(limit + 1 - rules.len())),
+        )
+        .unwrap();
+        let error = dispatch_arch_lint(&workspace, 5)
+            .await
+            .error
+            .expect("rules over the limit are refused");
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+        assert!(
+            error.message.contains("read architecture rules"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("limit"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arch_lint_refuses_rules_that_are_a_fifo_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".alarch.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let workspace = arch_lint_workspace(tmp.path()).await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispatch_arch_lint(&workspace, 4),
+        )
+        .await
+        .expect("the read must not wait on the FIFO")
+        .error
+        .expect("a FIFO is refused");
+        assert!(
+            error.message.contains("not a regular file"),
+            "{}",
+            error.message
+        );
     }
 
     #[tokio::test]

@@ -109,6 +109,12 @@ path uses LSP handlers directly and does not go through the daemon. See
   limits are fixed: open the folder of one app, or move AL files that are not part of the app
   into a folder whose name starts with a dot. The next request after the repair answers without
   the warning. The other responses have no `warnings` field.
+- **Read limits:** a request reads each input file through one open that does not wait on a FIFO,
+  checks that the handle is a regular file and stops one byte past its limit, so a file that grows
+  while it is read is refused too. The error starts with the operation that refused it, such as
+  `read snapshot:` or `read architecture rules:`. Limits: `app.json`, `AppSourceCop.json` and
+  `.alarch.json` 1 MiB, a source file 50 MiB, a test snapshot 64 MiB, a profile 500 MiB, and the
+  extension's `binary-checksums.txt` 1 MiB.
 - **UTF-16 source:** the Microsoft compiler reads UTF-16 with a byte order mark, so such a file is
   decoded for the index, search and navigation. The commands that write source write UTF-8, so
   `format`, `fix`, `sortMembers`, code actions and a rename that would change the file are refused.

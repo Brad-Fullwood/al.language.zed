@@ -3,6 +3,22 @@
 use super::*;
 use al_syntax::IdentifierText;
 
+/// The largest test snapshot a snapshot request reads.
+pub(super) const MAX_TEST_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The bytes of `path` on the blocking pool, read with `cap` and refused with
+/// the name of `operation` when the file is not regular or is larger.
+async fn read_capped(path: &std::path::Path, cap: u64, operation: &str) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    let operation = operation.to_string();
+    tokio::task::spawn_blocking(move || {
+        al_types::regular_file::read_regular_capped(&path, cap, &operation)
+    })
+    .await
+    .map_err(|error| format!("read task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
 pub(in crate::server::daemon) async fn dispatch_tests_snapshot_validate(
     workspace: &Workspace,
     id: u64,
@@ -21,15 +37,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_validate(
         Ok(path) => path,
         Err(rejection) => return rejection.into_response(id),
     };
-    let bytes = match tokio::fs::read(&path).await {
+    let bytes = match read_capped(&path, MAX_TEST_SNAPSHOT_BYTES, "read snapshot").await {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("read snapshot failed: {error}"),
-            );
-        }
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
     let mut snapshot = match al_snapshot::deserialize_snapshot(&bytes) {
         Ok(snapshot) => snapshot,
@@ -444,15 +454,15 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         };
         source_hasher.update(stable_path.to_string_lossy().replace('\\', "/").as_bytes());
         source_hasher.update([0]);
-        let bytes = match tokio::fs::read(file).await {
+        let bytes = match read_capped(
+            file,
+            al_source::file_index::MAX_AL_FILE_BYTES,
+            "read breakpoint source",
+        )
+        .await
+        {
             Ok(bytes) => bytes,
-            Err(error) => {
-                return rpc_error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    &format!("read breakpoint source failed: {error}"),
-                );
-            }
+            Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
         };
         source_hasher.update(bytes);
         source_hasher.update([0]);
@@ -619,15 +629,15 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_replay(
             Ok(path) => path,
             Err(rejection) => return rejection.into_response(id),
         };
-    let bytes = match tokio::fs::read(&snapshot_path).await {
+    let bytes = match read_capped(
+        &snapshot_path,
+        MAX_TEST_SNAPSHOT_BYTES,
+        "read baseline snapshot",
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("read baseline snapshot failed: {error}"),
-            );
-        }
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
     let mut baseline = match al_snapshot::deserialize_snapshot(&bytes) {
         Ok(snapshot) => snapshot,
@@ -761,15 +771,15 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_replay(
             );
         }
     };
-    let observed_bytes = match tokio::fs::read(&replay_output).await {
+    let observed_bytes = match read_capped(
+        &replay_output,
+        MAX_TEST_SNAPSHOT_BYTES,
+        "read replay snapshot",
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("read replay snapshot failed: {error}"),
-            );
-        }
+        Err(message) => return rpc_error(id, error_codes::INTERNAL_ERROR, &message),
     };
     if let Err(error) = tokio::fs::remove_file(&replay_output).await {
         return rpc_error(
@@ -854,9 +864,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_diff(
     let read = async |key: &str, p: &str| -> Result<al_snapshot::format::Snapshot, PathRejection> {
         let path = resolve_existing_snapshot_path(workspace, key, p)?;
         let invalid = |e: String| PathRejection::invalid(format!("{key}: {e}"));
-        let bytes = tokio::fs::read(path)
+        let bytes = read_capped(&path, MAX_TEST_SNAPSHOT_BYTES, "read snapshot")
             .await
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(invalid)?;
         let mut snapshot = al_snapshot::format::deserialize_snapshot(&bytes)
             .map_err(|e| invalid(e.to_string()))?;
         normalize_snapshot_sample_paths(workspace, &mut snapshot, &project_root).map_err(

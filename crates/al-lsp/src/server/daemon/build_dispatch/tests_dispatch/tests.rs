@@ -2056,6 +2056,54 @@ async fn snapshot_validate_unreadable_path_is_invalid_params() {
 }
 
 #[tokio::test]
+async fn snapshot_validate_and_diff_refuse_a_snapshot_over_the_limit() {
+    let ws = empty_ws();
+    let tmp = tempfile::TempDir::new().unwrap();
+    install_empty_project(&ws, tmp.path()).await;
+    // Sparse, so the file takes no disk space.
+    let file = std::fs::File::create(tmp.path().join("huge.snap.json")).unwrap();
+    file.set_len(super::snapshot::MAX_TEST_SNAPSHOT_BYTES + 1)
+        .unwrap();
+    drop(file);
+
+    let resp = dispatch_tests_snapshot_validate(
+        &ws,
+        1,
+        &serde_json::json!({ "snapshotPath": "huge.snap.json" }),
+    )
+    .await;
+    let err = resp.error.expect("a snapshot over the limit is refused");
+    assert!(err.message.contains("read snapshot"), "{}", err.message);
+    assert!(err.message.contains("limit"), "{}", err.message);
+
+    let resp = dispatch_tests_snapshot_diff(
+        &ws,
+        2,
+        &serde_json::json!({ "pathA": "huge.snap.json", "pathB": "huge.snap.json" }),
+    )
+    .await;
+    let err = resp.error.expect("a snapshot over the limit is refused");
+    assert!(err.message.contains("pathA"), "{}", err.message);
+    assert!(err.message.contains("limit"), "{}", err.message);
+
+    // The same workspace still answers a symbols request after the refusal.
+    let outside = tempfile::TempDir::new().unwrap();
+    let symbols = crate::server::daemon::lsp_dispatch::dispatch_document_symbols(
+        &ws,
+        3,
+        &serde_json::json!({
+            "file": outside.path().join("Probe.Codeunit.al"),
+            "text": "codeunit 50100 \"Probe After Refusal\" { }",
+        }),
+    );
+    let result = symbols.result.expect("symbols after the refusal");
+    assert!(
+        result.to_string().contains("Probe After Refusal"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn snapshot_replay_requires_baseline_and_runtime_metadata() {
     let ws = std::sync::Arc::new(empty_ws());
     let missing_path = dispatch_tests_snapshot_replay(&ws, 1, &serde_json::json!({})).await;

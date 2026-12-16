@@ -958,16 +958,21 @@ pub fn event_source(
     file: &std::path::Path,
     line_1based: u32,
 ) -> Result<EventSourceResult, String> {
-    let (source_text, tree) = workspace
-        .file_index
-        .get_cached_parse(file)
-        .or_else(|| {
-            let text = al_syntax::lone_cr_to_lf(std::fs::read_to_string(file).ok()?);
+    let (source_text, tree) = match workspace.file_index.get_cached_parse(file) {
+        Some(parsed) => parsed,
+        None => {
+            let text = al_types::regular_file::read_regular_text_capped(
+                file,
+                al_source::file_index::MAX_AL_FILE_BYTES,
+                "read event subscriber source",
+            )
+            .map_err(|error| error.to_string())?;
+            let text = al_syntax::lone_cr_to_lf(text);
             let symbols = workspace.file_index.preprocessor_symbols_for(file);
             let result = al_syntax::AlParser::parse_quick_with_symbols(&text, &symbols);
-            Some((text, result.tree))
-        })
-        .ok_or_else(|| format!("Cannot read or parse '{}'", file.display()))?;
+            (text, result.tree)
+        }
+    };
 
     // Find the procedure/trigger declaration containing (or starting at)
     // the requested line. tree-sitter rows are 0-based.
@@ -1319,6 +1324,30 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_source_refuses_a_file_that_is_a_fifo_without_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Subscriber.al");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let workspace = Workspace::new();
+            let result = event_source(&workspace, &path, 1).map(|_| ());
+            send.send(result)
+        });
+        let error = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read must not wait on the FIFO")
+            .unwrap_err();
+        assert!(error.contains("read event subscriber source"), "{error}");
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     #[test]

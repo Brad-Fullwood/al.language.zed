@@ -160,14 +160,26 @@ pub async fn analyze_profile_file(
     path: &std::path::Path,
     top_n: usize,
 ) -> Result<ProfilingResult, ProfilingError> {
-    let size = tokio::fs::metadata(path).await?.len();
-    if size > MAX_PROFILE_FILE_BYTES {
-        return Err(ProfilingError::ParseError(format!(
-            "profile file {} is {size} bytes, exceeds {MAX_PROFILE_FILE_BYTES} byte limit",
-            path.display()
-        )));
-    }
-    let data = tokio::fs::read(path).await?;
+    analyze_profile_file_capped(path, top_n, MAX_PROFILE_FILE_BYTES).await
+}
+
+async fn analyze_profile_file_capped(
+    path: &std::path::Path,
+    top_n: usize,
+    cap: u64,
+) -> Result<ProfilingResult, ProfilingError> {
+    let owned = path.to_path_buf();
+    // One open of the path: the size is checked on that handle, and the read
+    // stops one byte past `cap` when the file grows meanwhile.
+    let data = tokio::task::spawn_blocking(move || crate::regular_file::read_capped(&owned, cap))
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => {
+                ProfilingError::ParseError(format!("read profile: {error}"))
+            }
+            _ => ProfilingError::Io(error),
+        })?;
     let mut result = analyze_profile(&data, top_n)?;
     result.profile_path = Some(path.to_path_buf());
     Ok(result)
@@ -563,12 +575,53 @@ mod tests {
         let err = analyze_profile_file(&path, 10).await;
         match err {
             Err(ProfilingError::ParseError(message)) => {
-                assert!(message.contains("exceeds"), "got: {message}");
+                assert!(message.contains("limit"), "got: {message}");
             }
             other => panic!("expected ParseError for oversize file, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn analyze_profile_file_refuses_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.alcpuprofile");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            analyze_profile_file(&path, 10),
+        )
+        .await
+        .expect("the read must not wait on the FIFO");
+        match err {
+            Err(ProfilingError::ParseError(message)) => {
+                assert!(message.contains("not a regular file"), "got: {message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn analyze_profile_file_reads_up_to_a_small_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.alcpuprofile");
+        let profile = br#"{"nodes":[],"startTime":0,"endTime":0}"#;
+        std::fs::write(&path, profile).unwrap();
+        let cap = profile.len() as u64;
+        assert!(analyze_profile_file_capped(&path, 10, cap).await.is_ok());
+        match analyze_profile_file_capped(&path, 10, cap - 1).await {
+            Err(ProfilingError::ParseError(message)) => {
+                assert!(message.starts_with("read profile: "), "got: {message}");
+                assert!(message.contains("limit"), "got: {message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]

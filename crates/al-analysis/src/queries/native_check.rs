@@ -400,12 +400,14 @@ impl AffixRules {
 /// AppSourceCop is not silently disabled by malformed configuration.
 pub fn affix_rules_from_appsourcecop(root: &Path) -> Result<AffixRules, String> {
     let path = root.join("AppSourceCop.json");
-    let content = match std::fs::read_to_string(&path) {
+    let content = match al_types::regular_file::read_regular_text_capped(
+        &path,
+        al_types::regular_file::MAX_APP_JSON_BYTES,
+        "read AppSourceCop settings",
+    ) {
         Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AffixRules::default());
-        }
-        Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
+        Err(error) if error.is_missing() => return Ok(AffixRules::default()),
+        Err(error) => return Err(error.to_string()),
     };
     let value: serde_json::Value = serde_json::from_str(&content)
         .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
@@ -1210,6 +1212,50 @@ mod tests {
         )
         .unwrap();
         assert!(affix_rules_from_appsourcecop(dir.path()).is_err());
+    }
+
+    #[test]
+    fn appsourcecop_settings_over_the_limit_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AppSourceCop.json");
+        let rules = r#"{"mandatoryAffixes":["ABC"]}"#;
+        let limit = al_types::regular_file::MAX_APP_JSON_BYTES as usize;
+        std::fs::write(&path, format!("{rules}{}", " ".repeat(limit - rules.len()))).unwrap();
+        assert_eq!(
+            affix_rules_from_appsourcecop(dir.path())
+                .unwrap()
+                .affixes
+                .len(),
+            1
+        );
+
+        std::fs::write(
+            &path,
+            format!("{rules}{}", " ".repeat(limit + 1 - rules.len())),
+        )
+        .unwrap();
+        let error = affix_rules_from_appsourcecop(dir.path()).unwrap_err();
+        assert!(error.contains("read AppSourceCop settings"), "{error}");
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appsourcecop_settings_that_are_a_fifo_are_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AppSourceCop.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let root = dir.path().to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(affix_rules_from_appsourcecop(&root)));
+        let result = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read must not wait on the FIFO");
+        assert!(result.unwrap_err().contains("not a regular file"));
     }
 
     /// A file may declare several objects. Each object's fields and enum

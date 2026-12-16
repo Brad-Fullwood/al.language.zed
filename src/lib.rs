@@ -346,6 +346,42 @@ fn commit_release_dir(staging: &str, final_dir: &str) -> std::result::Result<(),
         .map_err(|error| format!("Failed to move {staging} to {final_dir}: {error}"))
 }
 
+/// The largest checksum listing an install reads. A release lists a few
+/// dozen files at about 100 bytes a line.
+const MAX_CHECKSUM_LISTING_BYTES: u64 = 1024 * 1024;
+
+/// The text of the downloaded checksum listing at `path`, read up to `cap`
+/// bytes from one open of a regular file.
+fn read_checksum_listing(path: &str, cap: u64) -> Result<String> {
+    let file = fs::File::open(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+    let is_file = file
+        .metadata()
+        .map_err(|e| format!("Failed to read {path}: {e}"))?
+        .is_file();
+    if !is_file {
+        return Err(format!(
+            "verify release: {path} is not a regular file, so the release was not installed"
+        ));
+    }
+    read_listing_from(file, path, cap)
+}
+
+fn read_listing_from(file: impl std::io::Read, path: &str, cap: u64) -> Result<String> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read {path}: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "verify release: {path} is larger than the limit of {cap} bytes, so the release \
+             was not installed"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("Failed to read {path}: {e}"))
+}
+
 /// The checksum file of `release`. Without it the executables cannot be
 /// verified, so the release is refused instead of installed unchecked.
 fn checksums_asset(release: &zed::GithubRelease) -> Result<&zed::GithubReleaseAsset> {
@@ -419,8 +455,7 @@ impl AlExtension {
             zed::DownloadedFileType::Uncompressed,
         )
         .map_err(|e| format!("Failed to download {BINARY_CHECKSUMS_ASSET}: {e}"))?;
-        let listing = fs::read_to_string(&listing_path)
-            .map_err(|e| format!("Failed to read {listing_path}: {e}"))?;
+        let listing = read_checksum_listing(&listing_path, MAX_CHECKSUM_LISTING_BYTES)?;
 
         // The listing has to name both programs. Their digests are compared
         // below with every other file of the archive.
