@@ -704,6 +704,80 @@ fn diff_tree(path: &str, ours: &[Value], golden: &[Value], depth: usize, out: &m
     }
 }
 
+/// What the variables of one stop are compared with.
+#[derive(Debug, PartialEq)]
+struct ExpectedVariables<'a> {
+    /// The Globals and Locals the host showed at this stop, one level deep.
+    host: Option<(&'a Value, &'a Value)>,
+    /// The number of the snapshot sample in the host's variable dump.
+    sample: Option<usize>,
+}
+
+/// A user breakpoint can add a stop absent from the continue-only dump.
+/// Match the host frames independently of our variable contents, so an
+/// unexpected EmptyNodeMessage cannot suppress a comparison.
+fn added_breakpoint_stop(bp: &Value, stop: &Value, sample: Option<&Value>) -> bool {
+    let frame = &stop["frames"][0];
+    bp.is_object()
+        && frame["line"] == bp["line"]
+        && frame["sourcePath"] == bp["path"]
+        && !sample.is_some_and(|g| {
+            let top = &g["frames"][0];
+            top["line"] == frame["line"] && top["name"] == frame["name"]
+        })
+}
+
+/// A stop after `configurationDone` or `continue` is the next sample of the
+/// dump, whether or not the oracle also recorded the host's variables there.
+/// A step can stay on the sample it started from, so it is compared only with
+/// the host's own variables, when the oracle recorded them.
+fn expected_variables<'a>(
+    op: &str,
+    host_stop: &'a Value,
+    samples_seen: &mut usize,
+    extra_breakpoint: bool,
+) -> ExpectedVariables<'a> {
+    let scope = |name: &str| {
+        host_stop["scopes"]
+            .as_array()?
+            .iter()
+            .find(|s| s["name"] == name)
+            .and_then(|s| s.get("variables"))
+            .filter(|v| v.is_array())
+    };
+    let host = scope("Globals").zip(scope("Locals"));
+    let sample = (!extra_breakpoint && matches!(op, "configurationDone" | "continue")).then(|| {
+        *samples_seen += 1;
+        *samples_seen
+    });
+    ExpectedVariables { host, sample }
+}
+
+/// Differences between our first level of variables and the host's. The
+/// oracle keeps the first 80 characters of a value.
+fn diff_host_scope(path: &str, ours: &[Value], host: &Value, out: &mut Vec<String>) {
+    let host = host.as_array().map(Vec::as_slice).unwrap_or_default();
+    if ours.len() != host.len() {
+        out.push(format!(
+            "{path}: {} variables vs host {}",
+            ours.len(),
+            host.len()
+        ));
+        return;
+    }
+    for (o, h) in ours.iter().zip(host) {
+        let here = format!("{path}/{}", h["name"].as_str().unwrap_or("?"));
+        let value: String = o["value"].as_str().unwrap_or("").chars().take(80).collect();
+        let ours = [o["name"].clone(), json!(value), o["type"].clone()];
+        for (k, ours) in ["name", "value", "type"].into_iter().zip(ours) {
+            let theirs = h.get(k).cloned().unwrap_or(json!(""));
+            if ours != theirs {
+                out.push(format!("{here} {k}: ours {ours} vs host {theirs}"));
+            }
+        }
+    }
+}
+
 /// The file the adapter wrote for the object that `file_name` (`Page%42.al`)
 /// names. The launch reply's snappoints event gives its path. An object
 /// without a snappoint is looked up in the folder of one that has.
@@ -823,6 +897,9 @@ async fn parity_run(
             .map(|o| o.as_str().unwrap().to_string()),
     );
     let mut snap_seen = 0usize;
+    let mut not_recorded = 0usize;
+    let mut deep = 0usize;
+    let mut recorded = 0usize;
     let mut n = 0usize;
     let mut ended = false;
     for op in &ops {
@@ -916,44 +993,40 @@ async fn parity_run(
         let scopes = sc[0]["body"]["scopes"].as_array().unwrap().clone();
         let globals = tree(&st, scopes[0]["variablesReference"].as_i64().unwrap(), 3).await;
         let locals = tree(&st, scopes[1]["variablesReference"].as_i64().unwrap(), 3).await;
-        let is_empty_node = locals.len() == 1 && locals[0]["name"] == "EmptyNodeMessage";
         let gstops = golden["stops"].as_array().unwrap();
-        let g = if is_empty_node {
-            gstops
-                .iter()
-                .find(|g| g["scopes"][1]["variables"][0]["name"] == "EmptyNodeMessage")
-        } else {
-            snap_seen += 1;
-            gstops.get(snap_seen - 1)
-        };
-        match g {
-            Some(g) => {
-                let mut d = Vec::new();
-                diff_tree(
-                    &format!("stop {n} Globals"),
-                    &globals,
-                    g["scopes"][0]["variables"].as_array().unwrap(),
-                    3,
-                    &mut d,
-                );
-                diff_tree(
-                    &format!("stop {n} Locals"),
-                    &locals,
-                    g["scopes"][1]["variables"].as_array().unwrap(),
-                    3,
-                    &mut d,
-                );
-                diffs.extend(d);
-            }
-            None => {
-                if !is_empty_node {
-                    diffs.push(format!(
-                        "stop {n}: snappoint stop {snap_seen} has no golden entry"
-                    ));
-                }
-            }
+        let extra_breakpoint =
+            added_breakpoint_stop(&oracle["bpSetup"], host, gstops.get(snap_seen));
+        let expected = expected_variables(op, host, &mut snap_seen, extra_breakpoint);
+        if let Some((g, l)) = expected.host {
+            recorded += 1;
+            diff_host_scope(&format!("stop {n} Globals"), &globals, g, &mut diffs);
+            diff_host_scope(&format!("stop {n} Locals"), &locals, l, &mut diffs);
+        }
+        if let Some(k) = expected.sample {
+            let Some(g) = gstops.get(k - 1) else {
+                diffs.push(format!("stop {n}: snappoint stop {k} has no golden entry"));
+                continue;
+            };
+            deep += 1;
+            diff_tree(
+                &format!("stop {n} Globals"),
+                &globals,
+                g["scopes"][0]["variables"].as_array().unwrap(),
+                3,
+                &mut diffs,
+            );
+            diff_tree(
+                &format!("stop {n} Locals"),
+                &locals,
+                g["scopes"][1]["variables"].as_array().unwrap(),
+                3,
+                &mut diffs,
+            );
+        } else if expected.host.is_none() {
+            not_recorded += 1;
         }
     }
+    eprintln!("variables: stops={n} deep={deep} host={recorded} NotRecorded={not_recorded}");
     let host_end = oracle["end"]["event"].as_str().unwrap();
     if host_end == "terminated" && !ended {
         diffs.push(format!(
@@ -1303,6 +1376,105 @@ fn a_source_the_adapter_did_not_write_is_an_error() {
         let error = adapter_source(&[event(path)], name).unwrap_err();
         assert!(error.contains(expected), "{path}: {error}");
     }
+}
+
+#[test]
+fn a_breakpoint_only_adds_a_stop_away_from_the_next_sample() {
+    let bp = json!({"path": "Page%42.al", "line": 7});
+    let stop = json!({"frames": [{"sourcePath": "Page%42.al", "line": 7, "name": "Main"}]});
+    let next = json!({"frames": [{"line": 8, "name": "Main"}]});
+    assert!(added_breakpoint_stop(&bp, &stop, Some(&next)));
+    assert!(added_breakpoint_stop(&bp, &stop, None));
+    assert!(!added_breakpoint_stop(&bp, &stop, Some(&stop)));
+    assert!(!added_breakpoint_stop(&Value::Null, &stop, None));
+}
+
+/// Step In can stay on the sample it started
+/// from, as Microsoft's adapter showed on a real capture with two samples of
+/// one line. Only `configurationDone` and `continue` move to the next sample
+/// of the dump, also where the oracle recorded the host's variables, so a
+/// trace that mixes recorded and unrecorded stops keeps its sample numbers.
+#[test]
+fn a_step_is_compared_with_the_host_and_not_with_the_next_sample() {
+    let bare = json!({"scopes": [{"name": "Globals"}, {"name": "Locals"}]});
+    let recorded = json!({"scopes": [
+        {"name": "Globals", "variables": [{"name": "Rec", "value": "'10000'", "type": "Record"}]},
+        {"name": "Locals", "variables": []},
+        {"name": "Database Statistics"},
+    ]});
+    let mut seen = 0;
+    let picks: Vec<_> = [
+        ("configurationDone", &bare),
+        ("stepIn", &bare),
+        ("stepIn", &recorded),
+        ("continue", &recorded),
+        ("next", &bare),
+        ("continue", &bare),
+    ]
+    .into_iter()
+    .map(|(op, stop)| {
+        let e = expected_variables(op, stop, &mut seen, false);
+        (e.host.is_some(), e.sample)
+    })
+    .collect();
+    assert_eq!(
+        picks,
+        [
+            (false, Some(1)),
+            (false, None),
+            (true, None),
+            (true, Some(2)),
+            (false, None),
+            (false, Some(3)),
+        ]
+    );
+
+    assert_eq!(seen, 3);
+    let extra = expected_variables("continue", &bare, &mut seen, true);
+    assert_eq!(
+        extra,
+        ExpectedVariables {
+            host: None,
+            sample: None
+        }
+    );
+    assert_eq!(seen, 3);
+
+    let mut seen = 0;
+    let (globals, locals) = expected_variables("stepIn", &recorded, &mut seen, false)
+        .host
+        .unwrap();
+    let rec = |value: &str| json!([{"name": "Rec", "value": value, "type": "Record"}]);
+    let mut d = Vec::new();
+    diff_host_scope(
+        "stop 2 Globals",
+        rec("'10000'").as_array().unwrap(),
+        globals,
+        &mut d,
+    );
+    diff_host_scope("stop 2 Locals", &[], locals, &mut d);
+    assert!(d.is_empty(), "{d:?}");
+    diff_host_scope(
+        "stop 2 Globals",
+        rec("'20000'").as_array().unwrap(),
+        globals,
+        &mut d,
+    );
+    assert_eq!(
+        d,
+        ["stop 2 Globals/Rec value: ours \"'20000'\" vs host \"'10000'\""]
+    );
+
+    let long = "x".repeat(120);
+    let host = json!([{"name": "Text", "value": "x".repeat(80), "type": "Text"}]);
+    let mut d = Vec::new();
+    diff_host_scope(
+        "stop 1 Locals",
+        &[json!({"name": "Text", "value": long, "type": "Text"})],
+        &host,
+        &mut d,
+    );
+    assert!(d.is_empty(), "the host keeps 80 characters: {d:?}");
 }
 
 #[test]

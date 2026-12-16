@@ -1,0 +1,42 @@
+{
+  "asOf": "2026-12-16",
+  "published": {
+    "tag": "v0.5.1",
+    "revision": "aec64770"
+  },
+  "candidate": {
+    "integrationRevision": "17f8569d",
+    "separatePluginRevision": "ba266a1e",
+    "separateReplayRevision": "cc76b0b4",
+    "releaseReady": false,
+    "decision": "hold",
+    "checks": {
+      "all22Stages": "unverified",
+      "accuracyOnIntegratedBinaries": "unverified",
+      "cleanZedInstall": "unverified",
+      "interactiveDebugging": "unverified",
+      "lastPreMergeLiveContract": "failed_web_service_attach"
+    }
+  },
+  "accuracy": {
+    "rejectOnFailedControl": true,
+    "rejectOnExecutionError": true,
+    "missingPackages": "unavailable",
+    "legacyScorer": {
+      "measuredRevision": "3d6fbb21",
+      "unchangedIn": "aec64770",
+      "reportedValidWithFailedControl": true,
+      "acceptedForRelease": false
+    },
+    "correctedRun": {
+      "evidence": "17f8569d:Docs/campaign/findings/accuracy-2026-12-16.json",
+      "scorerRevision": "75a55f68126c68e0cb901ffb044f6ab28c05f950",
+      "binaries": "v0.5.1 (aec64770af10)",
+      "valid": true,
+      "failedControls": [],
+      "executionErrors": [],
+      "coversIntegratedBinaries": false
+    }
+  },
+  "registryPublication": "deferred"
+}

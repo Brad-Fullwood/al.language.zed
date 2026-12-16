@@ -14,6 +14,14 @@ Accuracy, package emission, and symbol-index results identify clean commit
 `d21d0475651bff5597d14ec5974e2f9610ab76aa`; LSP results identify clean commit
 `50d3bcc85614ee8fdd87ca2171e834181ad89d3b`.
 
+The July accuracy figures are historical. On 12 December two runs found 6/14
+with LSP. One layout rejected a clean project and still reported
+`valid: true`. Exclude any run with a failed control from release evidence.
+The [16 December comparison](Docs/gaps-and-future-work.md#release-v051-and-the-next-candidate)
+used corrected scoring at `75a55f68` with the v0.5.1 binaries. All controls
+passed. LSP found 5/14 on first publication and 13/14 after settling.
+The native build found 14/14 but only rejected 13.
+
 ## Correctness gates
 
 ### Accuracy on 16 December 2026

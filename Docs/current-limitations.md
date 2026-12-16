@@ -1,10 +1,12 @@
 # Current Limitations
 
 This page lists confirmed compatibility and external-service boundaries in the
-current implementation. They are not hidden implementation backlogs: native
-surfaces fail closed or route explicitly to the authoritative Microsoft/live-BC
-backend when a boundary is crossed. Release status and maintenance invariants
-live in [ROADMAP.md](../ROADMAP.md).
+current implementation. The native surface can refuse an operation or route
+it to the Microsoft or live Business Central backend. Some differences pass
+silently. For example, the native build accepted 320 of the 2,754 conversion
+pairs that `alc` refused in the December review. Release status by revision is in the
+[Completion Evidence Ledger](./gaps-and-future-work.md#release-v051-and-the-next-candidate),
+and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
 
 ## Compiler and semantic analysis
 

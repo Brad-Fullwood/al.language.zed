@@ -48,11 +48,10 @@ AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 # archive. A listing whose digest differs is refused before the archive is
 # fetched.
 #
-# v0.4.0 already publishes binary-checksums.txt with bridge entries (its
-# .github/workflows/release.yml has the "Collect per-binary checksums" step).
-# The pin stays "unset" by choice until a commit after the v0.5.1 tag, so every
-# download refuses until then. When bumping the tag, fill the pin from the new
-# release:
+# The pin can only be filled after the tag's release exists, so it names the
+# tag it belongs to. When AL_RELEASE_TAG moves to a new version and the pin
+# still names the old tag, automatic download is off until a later commit pins
+# the new listing. To pin a release:
 #
 #   gh release download <tag> --repo Brad-Fullwood/al.language.zed \
 #     --pattern binary-checksums.txt --dir /tmp/al-pin
@@ -61,10 +60,20 @@ AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 #   sha256sum /tmp/al-pin/binary-checksums.txt
 #
 # The attestation step checks that the file came out of release.yml, which
-# attests every name in checksums.txt, binary-checksums.txt included. Set
-# AL_PIN_RELEASE_TAG and this pin together: the environment can override
-# both, and a tag override needs the digest of that tag's listing.
-AL_PIN_CHECKSUMS_SHA256="${AL_PIN_CHECKSUMS_SHA256:-unset}"
+# attests every name in checksums.txt, binary-checksums.txt included. The
+# v0.5.1 listing below was checked that way: its attestation names
+# release.yml at refs/tags/v0.5.1 and commit aec64770. Set
+# AL_PIN_RELEASE_TAG and AL_PIN_CHECKSUMS_SHA256 together to trust another
+# release: a tag override needs the digest of that tag's listing.
+AL_SHIPPED_PIN_TAG="v0.5.1"
+AL_SHIPPED_PIN_SHA256="ee33ddbf8e375a81e95e5f9da1d86699c2dbdcc7cc4058b3e5bf24ee230a0e04"
+if [ -z "${AL_PIN_CHECKSUMS_SHA256:-}" ]; then
+	if [ "$AL_PIN_RELEASE_TAG" = "$AL_SHIPPED_PIN_TAG" ]; then
+		AL_PIN_CHECKSUMS_SHA256="$AL_SHIPPED_PIN_SHA256"
+	else
+		AL_PIN_CHECKSUMS_SHA256="unset"
+	fi
+fi
 
 log() {
 	printf 'al-fetch-release: %s\n' "$1" >&2
@@ -205,7 +214,7 @@ case "$AL_PIN_CHECKSUMS_SHA256" in
 *) [ "${#AL_PIN_CHECKSUMS_SHA256}" -eq 64 ] && pin_ok=1 ;;
 esac
 if [ "$pin_ok" -ne 1 ]; then
-	report "automatic download is off in this plugin version: no $BINARY_CHECKSUMS_ASSET digest is pinned. Install the tools from source: clone https://github.com/Brad-Fullwood/al.language.zed and run \`make install\` (README, Installation). Nothing was downloaded"
+	report "automatic download is off in this plugin version: no $BINARY_CHECKSUMS_ASSET digest is pinned for release $AL_PIN_RELEASE_TAG. Install the tools from source: clone https://github.com/Brad-Fullwood/al.language.zed and run \`make install\` (README, Installation). Nothing was downloaded"
 	exit 0
 fi
 
@@ -319,10 +328,11 @@ if ! have_pair "$stage_dir"; then
 fi
 
 # Each step has to name itself on failure, or a broken step here reports
-# "installed" over binaries that never moved. The old bin_dir is removed only
-# after the verified stage is fully in place at bin_dir.new, so a failure
-# between here and the last mv leaves either the old install or the new one
-# staged at bin_dir.new, never neither.
+# "installed" over binaries that never moved. An earlier bin_dir is moved
+# aside, not deleted, until the verified stage is in place, and moved back
+# when that last move fails. A run stopped between two steps leaves bin_dir,
+# bin_dir.old or bin_dir.new: the next run removes the stale ones and installs
+# again, because al-bin.sh finds no pair in them.
 install_step() {
 	# $1 = what this step does, for the refusal message. Remaining args = the
 	# command.
@@ -335,9 +345,57 @@ install_step() {
 }
 
 install_step "create $data_dir" mkdir -p "$data_dir"
+
+# Two sessions that start together both download. Only one of them may move
+# folders, or each removes the other's bin.new as stale. The lock is flock(2)
+# on bin.lock through file descriptor 9, taken by flock(1) on Linux and by
+# perl on macOS, which ships no flock(1). The kernel drops it when this
+# process ends, however it ends, so a killed run leaves no lock to take over.
+lock_file="$data_dir/bin.lock"
+lock_wait=60
+if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
+	report "could not open the install lock $lock_file. Nothing was installed"
+	exit 0
+fi
+lock_tool=""
+if command -v flock >/dev/null 2>&1; then
+	lock_tool="flock"
+	flock -w "$lock_wait" 9 && lock_rc=0 || lock_rc=$?
+elif command -v perl >/dev/null 2>&1; then
+	lock_tool="perl"
+	perl -MFcntl=:flock -e '
+		open(my $fh, ">&=", 9) or exit 2;
+		$SIG{ALRM} = sub { exit 1 };
+		alarm shift;
+		flock($fh, LOCK_EX) or exit 1;
+		exit 0;
+	' "$lock_wait" && lock_rc=0 || lock_rc=$?
+fi
+if [ -z "$lock_tool" ]; then
+	report "neither flock nor perl is on PATH, so the install lock that keeps two sessions apart cannot be taken. Nothing was installed. Install util-linux (flock) or perl, or install al-lsp and al-explorer by hand"
+	exit 0
+elif [ "$lock_rc" -ne 0 ]; then
+	report "another session held the install lock $lock_file for more than $lock_wait seconds. Nothing was installed by this one"
+	exit 0
+fi
+if have_pair "$bin_dir"; then
+	log "another session installed al-lsp and al-explorer into $bin_dir; nothing more to do"
+	exit 0
+fi
+
 install_step "clear a stale $bin_dir.new left from an earlier attempt" rm -rf "${bin_dir:?}.new"
+install_step "clear a stale $bin_dir.old left from an earlier attempt" rm -rf "${bin_dir:?}.old"
 install_step "stage the verified binaries at $bin_dir.new" mv "$stage_dir" "$bin_dir.new"
-install_step "remove the old $bin_dir to make room for $bin_dir.new" rm -rf "${bin_dir:?}"
-install_step "move the verified binaries from $bin_dir.new into $bin_dir" mv "$bin_dir.new" "$bin_dir"
+if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
+	install_step "move the earlier $bin_dir aside to $bin_dir.old" mv "$bin_dir" "$bin_dir.old"
+fi
+if ! mv "$bin_dir.new" "$bin_dir"; then
+	if [ -e "$bin_dir.old" ] && ! [ -e "$bin_dir" ]; then
+		mv "$bin_dir.old" "$bin_dir" || true
+	fi
+	report "could not move the verified binaries from $bin_dir.new into $bin_dir. Nothing was installed"
+	exit 0
+fi
+rm -rf "${bin_dir:?}.old" || log "could not remove $bin_dir.old, the install in $bin_dir is complete"
 
 report "installed al-lsp and al-explorer $AL_PIN_RELEASE_TAG into $bin_dir, verified against $BINARY_CHECKSUMS_ASSET. Add it to PATH this session to call them directly: export PATH=\"$bin_dir:\$PATH\" (every al-bc skill and the MCP server already find it there through al-bin.sh)"
