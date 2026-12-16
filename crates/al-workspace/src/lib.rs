@@ -456,6 +456,9 @@ pub struct Workspace {
     /// The directory the daemon was started for, which its per-request refresh
     /// scans when the workspace has no app.json project.
     pub scan_root: std::sync::OnceLock<PathBuf>,
+    /// The start, root and published generation of the last daemon scan.
+    /// Callers hold the generation write lock through document publication.
+    last_scan: std::sync::Mutex<Option<(std::time::Instant, PathBuf, u64)>>,
     /// Serializes publication of a fully staged source/package/project
     /// generation. LSP request handlers hold a read guard while querying; a
     /// reindex holds the write guard only for the final in-memory swap.
@@ -651,6 +654,7 @@ impl Workspace {
             project: RwLock::new(None),
             project_file_stamps: tokio::sync::Mutex::new(ProjectFileStamps::default()),
             scan_root: std::sync::OnceLock::new(),
+            last_scan: std::sync::Mutex::default(),
             semantic: RwLock::new(None),
             semantic_lifecycle_lock: tokio::sync::Mutex::new(()),
             file_index: Arc::new(FileIndex::new()),
@@ -1909,6 +1913,31 @@ fn warn_skipped_files(skipped: &[IndexGap]) {
     }
 }
 
+/// Refresh for a daemon request, or return `None` if the published scan
+/// started strictly after this request arrived. A scan already underway at
+/// arrival may have passed an edited file. No time window is safe for it.
+/// The caller holds the generation write lock until documents are in sync.
+pub fn refresh_workspace_files_since(
+    workspace: &Workspace,
+    root: &Path,
+    arrived: std::time::Instant,
+) -> Result<Option<al_source::file_index::ScanDelta>, al_source::file_index::ScanError> {
+    let mut last = workspace
+        .last_scan
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref().is_some_and(|(started, path, revision)| {
+        *started > arrived && path == root && *revision == workspace.generation_revision()
+    }) {
+        return Ok(None);
+    }
+    *last = None;
+    let started = std::time::Instant::now();
+    let delta = refresh_workspace_files(workspace, root)?;
+    *last = Some((started, root.to_path_buf(), workspace.generation_revision()));
+    Ok(Some(delta))
+}
+
 /// Bring the file index in line with the `.al` files under `root` on disk:
 /// re-read the ones whose size or modification time changed, add new ones,
 /// drop deleted ones, and invalidate what was derived from them.
@@ -1964,8 +1993,16 @@ pub async fn refresh_project_files(workspace: &Arc<Workspace>) {
             return;
         };
         let mut stamps = workspace.project_file_stamps.lock().await;
+        let checking = std::time::Instant::now();
         refresh_manifest_and_launch_files(workspace, &root, &mut stamps.files).await;
+        let manifest_us = checking.elapsed().as_micros() as u64;
+        let packages = std::time::Instant::now();
         refresh_package_folders(workspace, &root, &mut stamps.packages).await;
+        tracing::debug!(
+            manifest_us,
+            packages_us = packages.elapsed().as_micros() as u64,
+            "project inputs checked"
+        );
     });
     if let Err(error) = task.await {
         tracing::warn!(%error, "workspace: the project file refresh task failed");

@@ -1058,12 +1058,8 @@ where
 
 /// Pick up `.al` files written, edited or deleted since the last request.
 ///
-/// A metadata walk of the project per request; files whose size and mtime are
-/// unchanged are not read. Refreshes run one at a time, so a burst of requests
-/// after an edit re-reads the file once and every one of them sees it.
-async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
-    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
+/// Only requests that arrived before a scan began can share its result.
+async fn refresh_workspace_files(workspace: &Arc<Workspace>, arrived: Instant) {
     // The root the startup scan indexed: the project, or the directory the
     // daemon was started for when it has no app.json.
     let project_root = workspace
@@ -1075,20 +1071,23 @@ async fn refresh_workspace_files(workspace: &std::sync::Arc<Workspace>) {
     let Some(scan_root) = project_root.or_else(|| workspace.scan_root.get().cloned()) else {
         return;
     };
-    let _serialized = REFRESH.lock().await;
-    // A rename reads many files and answers with their digests, so it holds the
-    // read side.
-    let _generation = workspace.generation_lock.write().await;
-    let scan_workspace = std::sync::Arc::clone(workspace);
+    let scan_workspace = Arc::clone(workspace);
     let failed_root = scan_root.clone();
+    // Keep publication inside the worker so cancellation cannot release the
+    // lock halfway through a scan. Each workspace serializes its own scans.
     let scanned = tokio::task::spawn_blocking(move || {
-        let delta = al_workspace::refresh_workspace_files(&scan_workspace, &scan_root)?;
-        sync_disk_documents(&scan_workspace, &delta);
+        let _generation = scan_workspace.generation_lock.blocking_write();
+        let delta =
+            al_workspace::refresh_workspace_files_since(&scan_workspace, &scan_root, arrived)?;
+        if let Some(delta) = &delta {
+            sync_disk_documents(&scan_workspace, delta);
+        }
         Ok::<_, al_source::file_index::ScanError>(delta)
     })
     .await;
     match scanned {
-        Ok(Ok(delta)) if !delta.is_empty() => tracing::info!(
+        Ok(Ok(None)) => tracing::debug!("daemon: shared a source scan"),
+        Ok(Ok(Some(delta))) if !delta.is_empty() => tracing::info!(
             changed = delta.changed.len(),
             removed = delta.removed.len(),
             topology_changed = delta.topology_changed,
@@ -1223,9 +1222,10 @@ async fn dispatch_request_inner(
     }
     // Trust first: it swaps in the configuration whose package folders the
     // project refresh lists.
+    let arrived = Instant::now();
     refresh_trust(workspace).await;
     al_workspace::refresh_project_files(workspace).await;
-    refresh_workspace_files(workspace).await;
+    refresh_workspace_files(workspace, arrived).await;
     let method = req.method.clone();
     let params = req.params.clone().unwrap_or(serde_json::Value::Null);
     let declared = DISPATCHERS

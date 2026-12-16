@@ -3,6 +3,37 @@ use super::*;
 mod workspace_lifecycle_tests {
     use super::*;
 
+    #[test]
+    fn only_an_overlapping_request_for_the_same_generation_shares_a_scan() {
+        use std::time::{Duration, Instant};
+        let ws = Workspace::new();
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let earlier = Instant::now() - Duration::from_secs(1);
+        let scan = |root, arrived| refresh_workspace_files_since(&ws, root, arrived).unwrap();
+        let path = root.path().join("Sample.al");
+        std::fs::write(&path, "codeunit 50100 Sample { }").unwrap();
+        assert_eq!(
+            scan(root.path(), earlier).unwrap().changed,
+            std::slice::from_ref(&path)
+        );
+        for _ in 1..8 {
+            assert!(scan(root.path(), earlier).is_none());
+        }
+        ws.mark_generation_changed();
+        assert!(scan(root.path(), earlier).is_some());
+        assert!(scan(other.path(), earlier).is_some());
+        assert!(scan(root.path(), earlier).is_some());
+        std::fs::write(&path, b"invalid text \xff").unwrap();
+        let gap = scan(root.path(), Instant::now()).unwrap();
+        assert_eq!(gap.skipped.len(), 1);
+        assert!(scan(root.path(), earlier).is_none());
+        assert!(!ws.file_index.is_complete());
+        std::fs::write(&path, "codeunit 50101 Repaired { }").unwrap();
+        assert_eq!(scan(root.path(), Instant::now()).unwrap().changed, [path]);
+        assert!(ws.file_index.is_complete());
+    }
+
     /// A deleted file's object stayed in the symbol index, and so in
     /// `search`, until the call graph was next built.
     #[test]

@@ -662,6 +662,7 @@ impl FileIndex {
         root: &Path,
         read: impl Fn(&Path, &FileMetadata) -> Result<SourceText, ScanError>,
     ) -> Result<ScanDelta, ScanError> {
+        let traversal = std::time::Instant::now();
         let mut delta = ScanDelta::default();
         let paths = collect_al_files(root)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
@@ -750,6 +751,8 @@ impl FileIndex {
             staged.push((path.clone(), source, read_meta));
         }
 
+        let traversal_us = traversal.elapsed().as_micros() as u64;
+        let applying = std::time::Instant::now();
         // Discovery and every changed-file read completed successfully. Only
         // now publish the new generation and evict deleted paths.
         self.dir_app_root.clear();
@@ -795,6 +798,11 @@ impl FileIndex {
             delta.removed.push(path);
         }
         self.publish_gaps(&delta.skipped);
+        tracing::debug!(
+            traversal_us,
+            apply_us = applying.elapsed().as_micros() as u64,
+            "incremental source scan"
+        );
         Ok(delta)
     }
 

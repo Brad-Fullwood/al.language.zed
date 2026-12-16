@@ -36,10 +36,22 @@ pub(in crate::server::daemon) async fn dispatch_free_ids(
         .as_ref()
         .map(|project| project.root.clone());
 
-    match free_ids(workspace, root.as_deref(), &query) {
+    // An overlapping scan may publish gaps or replace the set of used IDs.
+    let _generation = workspace.generation_lock.read().await;
+    let started = std::time::Instant::now();
+    let result = free_ids(workspace, root.as_deref(), &query);
+    let query_us = started.elapsed().as_micros() as u64;
+    let serializing = std::time::Instant::now();
+    let response = match result {
         Ok(report) => serialized_response(id, &report, "freeIds"),
         Err(error) => rpc_error(id, error_code(&error), &error.to_string()),
-    }
+    };
+    tracing::debug!(
+        query_us,
+        serialize_us = serializing.elapsed().as_micros() as u64,
+        "freeIds response"
+    );
+    response
 }
 
 /// JSON-RPC code per failure class: a caller mistake or an exhausted range is
