@@ -379,8 +379,8 @@ CodeLens emits lenses with three more execute commands, which the same dispatche
 
 The installed language package ships the tasks in `languages/al/tasks.json` plus the inline
 runnables in `languages/al/runnables.scm`. Every one of them runs `command = "al-explorer"`, so they
-work once `al-explorer` is on `PATH`. Stable Zed task definitions cannot address a binary the
-extension downloaded into its own work directory. See
+need the directory containing the installed tools on `PATH`. Stable Zed task definitions cannot
+address a binary the extension downloaded into its own work directory. See
 [Language assets](Docs/features/language-assets.md#al-explorer-must-be-on-path) for the install step.
 Run the code action **AL: Doctor** in an AL file to check the setup, including whether the tasks will
 find `al-explorer`. The language server runs it, so it works before anything is installed.
@@ -485,21 +485,25 @@ installer offers.
 
 ### A released version
 
-These steps name v0.5.1, the version this README describes. If the
-[releases page](https://github.com/Brad-Fullwood/al.language.zed/releases) does not list it yet, use
-the newest tag it lists.
+Use the [v0.5.1 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.1)
+for both the extension and the command-line tools.
 
 1. Run `git clone --recurse-submodules --branch v0.5.1 https://github.com/Brad-Fullwood/al.language.zed`.
 2. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
    When the first AL file opens, the extension downloads `al-lsp` for the platform from the release
    of the cloned tag and checks every file against the release's `binary-checksums.txt` before it
    runs it.
-3. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. Download the archive
-   for the platform and `checksums.txt` from the release, run
-   `sha256sum -c --ignore-missing checksums.txt` (`shasum -a 256 -c` on macOS), and copy
-   `al-explorer` (`al-explorer.exe` on Windows) from the archive to a folder on `PATH`.
-   `gh attestation verify <archive> --repo Brad-Fullwood/al.language.zed` checks that the archive
-   came from the release workflow.
+3. For tasks and the run buttons beside tests, download the platform archive and
+   `checksums.txt` from that release into an empty directory. On Linux, run
+   `sha256sum -c --ignore-missing checksums.txt` there. On macOS, run
+   `grep -F "  <archive>" checksums.txt | shasum -a 256 -c` with the downloaded filename
+   in place of `<archive>`. On Windows, compare `Get-FileHash <archive> -Algorithm SHA256`
+   with the entry for that filename. Check that the archive itself passed before extracting it.
+   `gh attestation verify <archive> --repo Brad-Fullwood/al.language.zed` checks its origin.
+4. Extract the entire archive into a new directory, add that directory to `PATH` and restart
+   Zed. Keep `al-explorer`, `al-lsp` and `bridge/` together. The CLI starts its own daemon
+   and cannot use Zed's private download. Run `al-explorer version` to check the version and
+   **AL: Doctor** in an AL file to check Zed's path.
 
 ### Ahead of a release (Linux and macOS)
 
