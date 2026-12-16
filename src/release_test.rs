@@ -6,7 +6,8 @@
 
 use crate::{
     check_bridge_files, check_stage_files, checksums_asset, commit_release_dir, expected_sha256,
-    is_safe_version, read_checksum_listing, read_listing_from, read_stage_digests, release_tag,
+    install_release, is_safe_version, prune_release_dirs_in, read_checksum_listing,
+    read_listing_from, read_stage_digests, release_tag, staging_dir_name,
 };
 use std::{fs, path::Path};
 use zed_extension_api as zed;
@@ -288,6 +289,142 @@ fn scratch_dir(name: &str) -> String {
     dir.to_string_lossy().into_owned()
 }
 
+/// A release directory is complete when it holds both programs.
+fn complete(dir: &str) -> bool {
+    Path::new(&format!("{dir}/al-lsp")).is_file()
+        && Path::new(&format!("{dir}/al-explorer")).is_file()
+}
+
+/// Stage a release that names its writer in both programs, pausing between
+/// the two files so that two writers overlap.
+fn stage_as(writer: &'static str) -> impl FnOnce(&str) -> zed::Result<()> {
+    move |staging: &str| {
+        fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+        fs::write(format!("{staging}/al-lsp"), writer).map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        fs::write(format!("{staging}/al-explorer"), writer).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[test]
+fn two_instances_installing_the_same_release_leave_one_whole_release() {
+    let root = scratch_dir("install-race");
+    fs::create_dir_all(&root).unwrap();
+    let version_dir = format!("{root}/al-lsp-v0.5.2");
+    let partial = format!("{version_dir}.partial-interrupted");
+    fs::create_dir(&partial).unwrap();
+    fs::write(format!("{partial}/al-lsp"), "unfinished").unwrap();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let installs: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|writer| {
+            let start = std::sync::Arc::clone(&start);
+            let version_dir = version_dir.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                install_release(&version_dir, stage_as(writer), complete, |_, _| Ok(()))
+            })
+        })
+        .collect();
+    for install in installs {
+        install
+            .join()
+            .unwrap()
+            .expect("each instance ends with a release");
+    }
+
+    let server = fs::read_to_string(format!("{version_dir}/al-lsp")).unwrap();
+    let explorer = fs::read_to_string(format!("{version_dir}/al-explorer")).unwrap();
+    assert_eq!(
+        server, explorer,
+        "both programs come from one staging directory"
+    );
+    assert!(!complete(&partial));
+    fs::remove_dir_all(&partial).unwrap();
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["al-lsp-v0.5.2".to_string()],
+        "no staging directory is left"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_complete_release_another_instance_installed_is_kept() {
+    let root = scratch_dir("commit-winner");
+    let staging = format!("{root}/al-lsp-v0.5.2.partial-b");
+    let final_dir = format!("{root}/al-lsp-v0.5.2");
+    for (dir, writer) in [(&final_dir, "winner"), (&staging, "loser")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(format!("{dir}/al-lsp"), writer).unwrap();
+        fs::write(format!("{dir}/al-explorer"), writer).unwrap();
+    }
+
+    commit_release_dir(&staging, &final_dir, complete).expect("the winner is adopted");
+    let error = install_release(&final_dir, stage_as("loser"), complete, |_, _| {
+        Err("bad winner checksum".to_string())
+    })
+    .unwrap_err();
+    assert_eq!(error, "bad winner checksum");
+
+    assert_eq!(
+        fs::read_to_string(format!("{final_dir}/al-lsp")).unwrap(),
+        "winner"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn each_install_attempt_stages_in_a_directory_of_its_own() {
+    let first = staging_dir_name("al-lsp-v0.5.2");
+    let second = staging_dir_name("al-lsp-v0.5.2");
+    assert_ne!(first, second);
+    assert!(first.starts_with("al-lsp-v0.5.2.partial-"), "{first}");
+}
+
+/// A restart during extraction leaves a staging directory behind. The prune
+/// removes it once it is old, and leaves the young one another instance may
+/// still be writing.
+#[test]
+fn the_prune_removes_old_staging_and_keeps_an_install_in_progress() {
+    let root = scratch_dir("prune-staging");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    for name in [
+        "al-lsp-v0.5.2",
+        "al-lsp-v0.5.1",
+        "al-lsp-v0.5.2.partial-dead",
+        "al-lsp-v0.5.2.partial",
+        "al-lsp-v0.5.2.partial-live",
+        "other",
+    ] {
+        fs::create_dir_all(format!("{root}/{name}")).unwrap();
+    }
+    for name in ["al-lsp-v0.5.2.partial-dead", "al-lsp-v0.5.2.partial"] {
+        fs::File::open(format!("{root}/{name}"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    prune_release_dirs_in(&root, "al-lsp-v0.5.2");
+
+    let mut names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["al-lsp-v0.5.2", "al-lsp-v0.5.2.partial-live", "other"]
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn commit_release_dir_replaces_an_old_directory() {
     let root = scratch_dir("commit-replaces");
@@ -297,7 +434,7 @@ fn commit_release_dir_replaces_an_old_directory() {
     fs::write(format!("{staging}/al-lsp"), b"new").expect("the staged binary is written");
     fs::create_dir_all(format!("{final_dir}/old")).expect("the old release is created");
 
-    commit_release_dir(&staging, &final_dir).expect("the staged release is committed");
+    commit_release_dir(&staging, &final_dir, complete).expect("the staged release is committed");
 
     assert_eq!(
         fs::read(format!("{final_dir}/al-lsp")).expect("the committed binary is read"),
@@ -316,7 +453,7 @@ fn commit_release_dir_without_staging_keeps_the_old_directory() {
     fs::create_dir_all(format!("{final_dir}/old")).expect("the old release is created");
     fs::write(format!("{final_dir}/old/al-lsp"), b"old").expect("the old binary is written");
 
-    let error = commit_release_dir(&staging, &final_dir)
+    let error = commit_release_dir(&staging, &final_dir, complete)
         .expect_err("a missing staging directory must be refused");
 
     assert!(error.contains("missing"), "{error}");

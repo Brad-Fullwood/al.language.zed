@@ -52,6 +52,30 @@ fn read_xlf_capped(path: &std::path::Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("Cannot read {}: {e}", path.display()))
 }
 
+/// Hold the folder across the merge so a replacement at the same path,
+/// even one containing identical text, cannot receive the write.
+fn language_target<'a>(
+    project_root: &std::path::Path,
+    path: &'a std::path::Path,
+) -> std::io::Result<(al_bc::output_file::OutputDir, &'a str)> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("'{}' is not a file in a folder", path.display()),
+        )
+    };
+    let folder = path.parent().ok_or_else(invalid)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let root = project_root.canonicalize()?;
+    Ok((
+        al_bc::output_file::OutputDir::open_shared(&root, folder)?,
+        name,
+    ))
+}
+
 /// Parse an `.xlf` file, or the `INVALID_PARAMS` response that names it.
 fn parse_xlf(
     id: u64,
@@ -218,9 +242,11 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         );
     }
 
-    let preferred_name = require_project_root(workspace, id)
-        .ok()
-        .and_then(|root| al_analysis::xliff::project_generated_xlf_name(&root));
+    let root = match require_project_root(workspace, id) {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    let preferred_name = al_analysis::xliff::project_generated_xlf_name(&root);
     let generated_path = if let Some(g) = params.get("generated").and_then(|v| v.as_str()) {
         std::path::PathBuf::from(g)
     } else {
@@ -245,11 +271,10 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         );
     }
 
-    let (gen_content, lang_content) = match blocking(|| {
-        Ok::<_, String>((
-            read_xlf_capped(&generated_path)?,
-            read_xlf_capped(&xlf_path)?,
-        ))
+    let (gen_content, lang_content, (folder, name)) = match blocking(|| {
+        let generated = read_xlf_capped(&generated_path)?;
+        let target = language_target(&root, &xlf_path).map_err(|e| e.to_string())?;
+        Ok::<_, String>((generated, read_xlf_capped(&xlf_path)?, target))
     }) {
         Ok(contents) => contents,
         Err(message) => {
@@ -286,12 +311,18 @@ pub(in crate::server::daemon) async fn dispatch_xlf_refresh(
         }
     };
     if refreshed.content != lang_content {
-        if let Err(e) = blocking(|| al_analysis::xliff::replace_xlf(&xlf_path, &refreshed.content))
-        {
+        if let Err(error) = blocking(|| {
+            folder.replace_if_unchanged(name, lang_content.as_bytes(), refreshed.content.as_bytes())
+        }) {
+            let code = if al_bc::output_file::is_changed_on_disk(&error) {
+                al_protocol::jsonrpc::error_codes::CONTENT_MODIFIED
+            } else {
+                al_protocol::jsonrpc::error_codes::INTERNAL_ERROR
+            };
             return rpc_error(
                 id,
-                al_protocol::jsonrpc::error_codes::INTERNAL_ERROR,
-                &format!("Cannot write {}: {e}", xlf_path.display()),
+                code,
+                &format!("Cannot write {}: {error}", xlf_path.display()),
             );
         }
     }
@@ -577,6 +608,56 @@ mod tests {
         expected.sort();
         expected.push("Table 9 - Field 9 - Property Caption");
         assert_eq!(ids, expected);
+    }
+
+    /// The translator saves the language file while the refresh merges what
+    /// it read. The merged text does not replace the save.
+    #[test]
+    fn a_translator_save_during_the_merge_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Translations")).unwrap();
+        let path = root.join("Translations").join("App.de-DE.xlf");
+        std::fs::write(&path, "read by the refresh").unwrap();
+        let (folder, name) = language_target(&root, &path).unwrap();
+        let read = read_xlf_capped(&path).unwrap();
+        std::fs::write(&path, "saved by the translator").unwrap();
+
+        let error = folder
+            .replace_if_unchanged(name, read.as_bytes(), b"merged")
+            .unwrap_err();
+        assert!(al_bc::output_file::is_changed_on_disk(&error), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "saved by the translator"
+        );
+
+        folder
+            .replace_if_unchanged(name, b"saved by the translator", b"merged")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "merged");
+    }
+
+    /// `Translations` becomes a link to a folder outside the project after
+    /// the request resolved the path. Nothing is written through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_language_folder_replaced_by_a_link_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("App.de-DE.xlf"), "read").unwrap();
+        std::fs::create_dir(root.join("Translations")).unwrap();
+        let path = root.join("Translations").join("App.de-DE.xlf");
+        std::fs::write(&path, "read").unwrap();
+        std::fs::rename(root.join("Translations"), root.join("Moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("Translations")).unwrap();
+
+        assert!(language_target(&root, &path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("App.de-DE.xlf")).unwrap(),
+            "read"
+        );
     }
 
     /// A character device reports a length of 0, which passed the old size

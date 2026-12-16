@@ -53,6 +53,38 @@ pub(crate) fn not_regular_refusal(path: &Path) -> std::io::Error {
     )
 }
 
+/// A write found its file or folder changed since the caller read it, so it
+/// replaced nothing. [`is_changed_on_disk`] picks it out of an I/O error.
+#[derive(Debug)]
+pub struct ChangedOnDisk {
+    pub path: std::path::PathBuf,
+    pub what: &'static str,
+}
+
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' {}, so it was not replaced",
+            self.path.display(),
+            self.what
+        )
+    }
+}
+
+impl std::error::Error for ChangedOnDisk {}
+
+/// Whether `error` is a [`ChangedOnDisk`] refusal.
+pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ChangedOnDisk>())
+}
+
+fn changed_on_disk(path: std::path::PathBuf, what: &'static str) -> std::io::Error {
+    std::io::Error::other(ChangedOnDisk { path, what })
+}
+
 /// Distinguishes temp names of writes running at the same time in one process.
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -267,6 +299,114 @@ impl OutputDir {
         Ok(self.path.join(name))
     }
 
+    /// [`write`](Self::write) when `name` still holds `expected`, for a file
+    /// that someone else may save while the caller works on what it read.
+    ///
+    /// The bytes at `name` are compared after the new file is complete,
+    /// directly before the rename, and the folder has to be at the path it was
+    /// opened at, before and after the new file is written. Otherwise the
+    /// error is a [`ChangedOnDisk`] and `name` stays as it is. A save that
+    /// lands between the comparison and the rename is still replaced.
+    pub fn replace_if_unchanged(
+        &self,
+        name: &str,
+        expected: &[u8],
+        contents: &[u8],
+    ) -> std::io::Result<std::path::PathBuf> {
+        if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected one file name",
+            ));
+        }
+        self.check_in_place()?;
+        let temp = self.write_temp(name, contents)?;
+        self.check_unchanged(name, expected)
+            .and_then(|()| self.check_in_place())
+            .and_then(|()| self.replace(&temp, name))
+            .inspect_err(|_| self.discard(&temp))?;
+        Ok(self.path.join(name))
+    }
+
+    /// Refuse a folder that was moved, removed or replaced at its path after
+    /// it was opened.
+    fn check_in_place(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = std::fs::File::from(self.fd.try_clone()?).metadata()?;
+            let moved =
+                || changed_on_disk(self.path.clone(), "is no longer the folder that was opened");
+            let current = std::fs::symlink_metadata(&self.path).map_err(|_| moved())?;
+            if current.file_type().is_symlink()
+                || current.dev() != opened.dev()
+                || current.ino() != opened.ino()
+            {
+                return Err(moved());
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse when `name` no longer holds `expected`.
+    fn check_unchanged(&self, name: &str, expected: &[u8]) -> std::io::Result<()> {
+        use std::io::Read;
+        let target = self.path.join(name);
+        let file = self
+            .open_existing(name)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    changed_on_disk(target.clone(), "was removed after it was read")
+                }
+                _ => error,
+            })?;
+        let mut current = Vec::with_capacity(expected.len());
+        file.take(expected.len() as u64 + 1)
+            .read_to_end(&mut current)?;
+        if current != expected {
+            return Err(changed_on_disk(target, "changed after it was read"));
+        }
+        Ok(())
+    }
+
+    /// `name` in this folder opened for reading, refusing a link and anything
+    /// that is not a regular file.
+    fn open_existing(&self, name: &str) -> std::io::Result<std::fs::File> {
+        let target = self.path.join(name);
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let name = c_name(std::ffi::OsStr::new(name))?;
+            // Safety: the folder is open and the name is NUL terminated.
+            let fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(if error.raw_os_error() == Some(libc::ELOOP) {
+                    symlink_refusal(&target)
+                } else {
+                    error
+                });
+            }
+            // Safety: `openat` returned a new descriptor that nothing else owns.
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        };
+        #[cfg(not(unix))]
+        let file = {
+            refuse_existing_non_regular(&target)?;
+            std::fs::File::open(&target)?
+        };
+        if !file.metadata()?.is_file() {
+            return Err(not_regular_refusal(&target));
+        }
+        Ok(file)
+    }
+
     /// Write `contents` to a temp file beside `name`, to be moved over `name`
     /// by [`StagedFile::commit`]. The entry at `name` is checked as in
     /// [`write`](Self::write) and not changed.
@@ -409,6 +549,7 @@ impl StagedFile {
     /// there after the staging instead of following it.
     pub fn commit(self) -> std::io::Result<()> {
         // The drop that follows finds no temp file after a rename that worked.
+        self.dir.check_in_place()?;
         self.dir.replace(&self.temp, &self.name)
     }
 }
@@ -441,6 +582,111 @@ mod tests {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn a_file_that_still_holds_what_was_read_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("de-DE.xlf"), b"read").unwrap();
+        let out = OutputDir::open_shared(&root, &root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("de-DE.xlf"),
+                std::fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        out.replace_if_unchanged("de-DE.xlf", b"read", b"merged")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(root.join("de-DE.xlf"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+        assert_eq!(std::fs::read(root.join("de-DE.xlf")).unwrap(), b"merged");
+    }
+
+    #[test]
+    fn a_file_saved_after_it_was_read_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("de-DE.xlf"), b"read").unwrap();
+        let out = OutputDir::open_shared(&root, &root).unwrap();
+        std::fs::write(root.join("de-DE.xlf"), b"saved by the translator").unwrap();
+        let error = out
+            .replace_if_unchanged("de-DE.xlf", b"read", b"merged")
+            .unwrap_err();
+        assert!(is_changed_on_disk(&error), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("de-DE.xlf")).unwrap(),
+            b"saved by the translator"
+        );
+        std::fs::remove_file(root.join("de-DE.xlf")).unwrap();
+        let error = out
+            .replace_if_unchanged("de-DE.xlf", b"read", b"merged")
+            .unwrap_err();
+        assert!(is_changed_on_disk(&error), "{error}");
+        assert!(!root.join("de-DE.xlf").exists());
+        let leftovers = std::fs::read_dir(&root).unwrap().count();
+        assert_eq!(leftovers, 0, "the temp file is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_folder_aborts_a_staged_file_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("out");
+        let staged = OutputDir::open_shared(&root, &folder)
+            .unwrap()
+            .stage("report.xml", b"new")
+            .unwrap();
+        std::fs::rename(&folder, root.join("moved")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(is_changed_on_disk(&staged.commit().unwrap_err()));
+        for path in [folder, root.join("moved")] {
+            assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+        }
+    }
+
+    /// The folder is moved after it was opened and a link to another folder
+    /// takes its place. The write stops instead of landing in either.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_changed_after_the_open_aborts_a_checked_write() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.join("Translations");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("de-DE.xlf"), b"read").unwrap();
+        std::fs::write(outside.path().join("de-DE.xlf"), b"read").unwrap();
+        let out = OutputDir::open_shared(&root, &dir).unwrap();
+        std::fs::rename(&dir, root.join("Moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+
+        let error = out
+            .replace_if_unchanged("de-DE.xlf", b"read", b"merged")
+            .unwrap_err();
+        assert!(is_changed_on_disk(&error), "{error}");
+        assert_eq!(
+            std::fs::read(root.join("Moved/de-DE.xlf")).unwrap(),
+            b"read"
+        );
+        assert_eq!(
+            std::fs::read(outside.path().join("de-DE.xlf")).unwrap(),
+            b"read"
+        );
     }
 
     /// A folder on the path is replaced by a link to a folder outside the

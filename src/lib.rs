@@ -271,9 +271,9 @@ pub fn read_stage_digests(dir: &str) -> std::result::Result<Vec<(String, String)
             let file_type = entry
                 .file_type()
                 .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
-            if file_type.is_symlink() {
+            if !file_type.is_file() && !file_type.is_dir() {
                 return Err(format!(
-                    "{} is a link, so the downloaded archive is refused",
+                    "{} is a link or special file, so the downloaded archive is refused",
                     path.display()
                 ));
             }
@@ -333,17 +333,132 @@ fn remove_dir_if_present(dir: &str) -> std::result::Result<(), String> {
     }
 }
 
-/// Replaces `final_dir` with the verified `staging` directory. The old
-/// directory is removed only after `staging` is confirmed to exist.
-fn commit_release_dir(staging: &str, final_dir: &str) -> std::result::Result<(), String> {
+/// Marks a staging directory: `<version_dir>.partial-<nonce>`.
+const STAGING_MARKER: &str = ".partial";
+
+/// A staging directory left this long belongs to an install that stopped,
+/// for example at a restart during extraction, and the next prune removes it.
+/// A younger one may belong to another extension instance that is installing.
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A staging directory name for one install attempt of `version_dir`. Two
+/// extension instances that share the work directory use different names.
+fn staging_dir_name(version_dir: &str) -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // RandomState is seeded from the system's random source.
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    std::time::SystemTime::now().hash(&mut hasher);
+    ATTEMPT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .hash(&mut hasher);
+    format!("{version_dir}{STAGING_MARKER}-{:016x}", hasher.finish())
+}
+
+/// Install a release into `version_dir`. `stage` downloads and verifies it
+/// into the staging directory it is given, and `complete` tells whether a
+/// release directory holds both programs. The staging directory is removed
+/// unless it became `version_dir`.
+fn install_release(
+    version_dir: &str,
+    stage: impl FnOnce(&str) -> Result<()>,
+    complete: impl Fn(&str) -> bool,
+    verify_winner: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
+    // create_dir reserves a name even if two WASM instances suggest the same one.
+    let staging = loop {
+        let name = staging_dir_name(version_dir);
+        match fs::create_dir(&name) {
+            Ok(()) => break name,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot create {name}: {error}")),
+        }
+    };
+    let result = stage(&staging)
+        .and_then(|()| commit_release_dir(&staging, version_dir, complete))
+        .and_then(|published| {
+            if published {
+                Ok(())
+            } else {
+                verify_winner(&staging, version_dir)
+            }
+        });
+    let _ = remove_dir_if_present(&staging);
+    result
+}
+
+/// Move the verified `staging` directory to `final_dir`.
+///
+/// When `final_dir` exists and is complete, another instance installed the
+/// same release first. Only verified directories are moved there, and that
+/// instance may be running from it, so it is kept and `staging` is left for
+/// the caller to remove. An incomplete `final_dir` is replaced.
+fn commit_release_dir(
+    staging: &str,
+    final_dir: &str,
+    complete: impl Fn(&str) -> bool,
+) -> std::result::Result<bool, String> {
     if !std::path::Path::new(staging).is_dir() {
         return Err(format!(
             "{staging} is missing, so the release was not installed"
         ));
     }
-    remove_dir_if_present(final_dir)?;
-    fs::rename(staging, final_dir)
-        .map_err(|error| format!("Failed to move {staging} to {final_dir}: {error}"))
+    let publish = || {
+        fs::rename(staging, final_dir)
+            .map_err(|error| format!("Failed to move {staging} to {final_dir}: {error}"))
+    };
+    if publish().is_ok() {
+        return Ok(true);
+    }
+    if complete(final_dir) {
+        return Ok(false);
+    }
+    // Only an incomplete old install needs removal. Recheck under an
+    // exclusive repair marker so two repairs cannot remove a new winner.
+    let marker = format!("{final_dir}.partial-repair");
+    fs::create_dir(&marker).map_err(|error| format!("Cannot repair {final_dir}: {error}"))?;
+    let repair = || {
+        if !complete(final_dir) {
+            remove_dir_if_present(final_dir)?;
+            return match publish() {
+                Ok(()) => Ok(true),
+                Err(_) if complete(final_dir) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
+        Ok(false)
+    };
+    let result = repair();
+    let _ = fs::remove_dir(&marker);
+    result
+}
+
+/// Remove every release directory in `dir` other than `keep`, and every
+/// staging directory older than [`STALE_STAGING`]. A failure here only leaves
+/// an obsolete directory.
+fn prune_release_dirs_in(dir: &str, keep: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(RELEASE_DIR_PREFIX) || name == keep {
+            continue;
+        }
+        if name.contains(STAGING_MARKER) {
+            let fresh = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_none_or(|age| age < STALE_STAGING);
+            if fresh {
+                continue;
+            }
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
 }
 
 /// The largest checksum listing an install reads. A release lists a few
@@ -412,19 +527,9 @@ impl AlExtension {
         .then_some(binary_path)
     }
 
-    /// Remove every release directory other than `keep`, the one for this
-    /// extension's version. A failure here only leaves an obsolete directory.
+    /// Remove obsolete release directories from the work directory.
     fn prune_release_dirs(keep: &str) {
-        let Ok(entries) = fs::read_dir(".") else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(RELEASE_DIR_PREFIX) && name != keep {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        prune_release_dirs_in(".", keep);
     }
 
     /// Compare every extracted file against the release's published digests
@@ -604,12 +709,10 @@ impl AlExtension {
             _ => ("al-lsp", "al-explorer"),
         };
         // zed_extension_api 0.7 has no atomic install. The archive is extracted
-        // into a staging directory, and only a fully verified one is renamed to
-        // `version_dir`, so rejected bytes never sit where the cache looks.
-        let staging_dir = format!("{version_dir}.partial");
-        let staged_binary = format!("{staging_dir}/{binary_name}");
-        let staged_explorer = format!("{staging_dir}/{explorer_name}");
-
+        // into a staging directory of this attempt, and only a fully verified
+        // one is renamed to `version_dir`, so rejected bytes never sit where
+        // the cache looks, and two instances that share the work directory do
+        // not write into the same staging directory.
         if let Some(id) = status_id {
             zed::set_language_server_installation_status(
                 id,
@@ -617,9 +720,10 @@ impl AlExtension {
             );
         }
 
-        let install = || -> Result<()> {
-            remove_dir_if_present(&staging_dir)?;
-            zed::download_file(&asset.download_url, &staging_dir, archive_type)
+        let stage = |staging_dir: &str| -> Result<()> {
+            let staged_binary = format!("{staging_dir}/{binary_name}");
+            let staged_explorer = format!("{staging_dir}/{explorer_name}");
+            zed::download_file(&asset.download_url, staging_dir, archive_type)
                 .map_err(|e| unavailable(&format!("download failed: {e}")))?;
 
             for (tool, path) in [
@@ -639,7 +743,7 @@ impl AlExtension {
                 (binary_name, staged_binary.as_str()),
                 (explorer_name, staged_explorer.as_str()),
             ];
-            Self::verify_extracted_binaries(&release, &asset_name, &extracted, &staging_dir)?;
+            Self::verify_extracted_binaries(&release, &asset_name, &extracted, staging_dir)?;
 
             for (tool, path) in [
                 ("al-lsp", &staged_binary),
@@ -648,13 +752,21 @@ impl AlExtension {
                 zed::make_file_executable(path)
                     .map_err(|e| format!("Failed to make {tool} executable: {e}"))?;
             }
-
-            commit_release_dir(&staging_dir, &version_dir)
+            Ok(())
         };
-        if let Err(error) = install() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(error);
-        }
+        install_release(
+            &version_dir,
+            stage,
+            |dir| Self::downloaded_release(dir, os).is_some(),
+            |staging, winner| {
+                // Use our own verified listing, never the other writer's copy.
+                let listing = read_checksum_listing(
+                    &format!("{staging}/{BINARY_CHECKSUMS_ASSET}"),
+                    MAX_CHECKSUM_LISTING_BYTES,
+                )?;
+                check_stage_files(&listing, &asset_name, &read_stage_digests(winner)?)
+            },
+        )?;
 
         let binary_path = format!("{version_dir}/{binary_name}");
         Self::prune_release_dirs(&version_dir);

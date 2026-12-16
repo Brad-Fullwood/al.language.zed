@@ -96,6 +96,11 @@ Defensive bound: `MAX_XLF_FILE_BYTES = 64 MiB`.
 
 ## Refreshing a language file
 
+If someone saves the language file during a merge, refresh compares the text again before
+replacing it and returns `CONTENT_MODIFIED` on a difference. Run refresh again against the saved
+file. On Unix the folder stays open during the merge and a moved folder also stops the write.
+A save between that last comparison and the rename can still be lost.
+
 The refresh changes the parts listed here. All other bytes of the file stay, including inline
 elements in targets, unit attributes, translator notes, namespace declarations, unit order, line
 endings, a byte order mark and the XML declaration. A file that needs no change is not written.
