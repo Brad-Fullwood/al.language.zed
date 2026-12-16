@@ -79,3 +79,52 @@ extraction. Applying includes the editor and notification checks and index updat
 Overlapping bulk notifications can still delay a reader during publication. With each
 batch allowed to finish, the 10,000-file edited hover median was 75.44 ms. The settled
 hover took 1.07 ms.
+
+## F4. Running one local method
+
+The projects include a test codeunit, ID 90000, with one arithmetic assertion in `AddsUp`.
+The largest replaces one generated codeunit so the total stays at 10,000. Each row uses
+one MCP session. Discard the first call for each operation and take the median of five.
+The same method passed locally at every size.
+
+| Files | Free IDs | Classify | Run method | Classify again |
+|---:|---:|---:|---:|---:|
+| 21 | 3.03 → 2.66 | 9.74 → 3.32 | 10.00 → 4.51 | 5.42 → 2.51 |
+| 401 | 18.70 → 23.00 | 79.56 → 23.47 | 96.91 → 22.12 | 87.03 → 21.86 |
+| 2,501 | 105.25 → 98.30 | 497.71 → 42.33 | 908.74 → 37.06 | 770.82 → 36.09 |
+| 10,000 | 520.08 → 265.66 | 2,704.88 → 252.03 | 1,454.18 → 203.50 | 2,518.06 → 96.21 |
+
+Append a comment to an unrelated codeunit, classify and run again. Then add `Commit()`
+to the test and repeat. Both builds returned `interp` with no reasons after the comment.
+Both returned `liveBc` with the same reason, “calls platform operation Commit”, on line 8
+of `PerfTest.al` after the call changed. The latter run timings measure a local skip.
+No tenant was contacted. The first classification pays the cost of invalidation.
+
+| Files | Edit | First classify | Warm classify | First run | Warm run |
+|---:|---|---:|---:|---:|---:|
+| 21 | Comment | 12.30 → 10.71 | 6.75 → 4.16 | 8.97 → 3.91 | 11.87 → 3.70 |
+| 21 | Call | 16.89 → 12.54 | 10.47 → 5.27 | 10.04 → 6.65 | 13.11 → 8.09 |
+| 401 | Comment | 235.46 → 203.13 | 106.69 → 15.66 | 84.54 → 14.43 | 77.23 → 10.37 |
+| 401 | Call | 209.05 → 151.70 | 105.04 → 18.18 | 82.94 → 20.10 | 125.64 → 31.15 |
+| 2,501 | Comment | 2,011.39 → 378.65 | 771.71 → 25.69 | 1,282.59 → 21.88 | 745.01 → 21.77 |
+| 2,501 | Call | 1,598.03 → 320.16 | 613.72 → 20.14 | 502.15 → 20.85 | 662.42 → 23.07 |
+| 10,000 | Comment | 5,857.46 → 2,174.30 | 2,306.04 → 138.08 | 3,503.38 → 125.25 | 3,464.51 → 116.51 |
+| 10,000 | Call | 6,542.38 → 3,360.26 | 2,969.72 → 125.90 | 3,918.34 → 87.79 | 3,044.71 → 141.37 |
+
+A separate 2,501-file trace rebuilt routing inputs three times in 42 classifications.
+The graph lookup includes rebuilding the shared graph when invalidated. The first lookup
+hit an existing graph. The router uses its nodes and adds only workspace edges.
+
+| Phase | Initial | After comment | After call |
+|---|---:|---:|---:|
+| Discovery | 70.535 | 51.460 | 44.643 |
+| Graph lookup | 0.013 | 308.657 | 353.853 |
+| Share nodes | 0.039 | 0.044 | 0.038 |
+| Workspace edges | 10.335 | 9.696 | 9.482 |
+| Procedure catalog | 22.411 | 21.319 | 20.467 |
+| Classify requested tests | 0.303 | 0.267 | 0.310 |
+
+The next five warm classifications took medians of 0.049 ms for discovery, 0.023 ms for
+the routing input lookup and 0.702 ms for the decisions. Disk refresh still runs on every
+sequential request. In the 32-file regression, repeating classification copied 101 source
+texts before the change and fewer than 10 afterward.

@@ -2122,6 +2122,67 @@ mod dispatch_tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_routing_refreshes_manifest_symbols_and_copied_packages() {
+        let dir = ranged_project();
+        let manifest = dir.path().join("app.json");
+        let file = dir.path().join("Checks.al");
+        std::fs::write(
+            &file,
+            "codeunit 50100 Checks
+{
+Subtype = Test;
+[Test]
+procedure Sample()
+begin
+#if USE_PLATFORM
+Commit();
+#endif
+end;
+}
+",
+        )
+        .unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&ws, dir.path())
+            .await
+            .unwrap();
+        let shutdown = Notify::new();
+        let classify = || async {
+            dispatch_request(&ws, Request::new(1, "tests.classify", None), &shutdown)
+                .await
+                .result
+                .unwrap()["classifications"][0]
+                .clone()
+        };
+        let first = classify().await;
+        assert_eq!(first["decision"], "interp", "{first}");
+        assert_eq!(classify().await, first);
+
+        let mut app: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        app["preprocessorSymbols"] = serde_json::json!(["USE_PLATFORM"]);
+        std::fs::write(&manifest, app.to_string()).unwrap();
+        let promoted = classify().await;
+        assert_eq!(promoted["decision"], "liveBc", "{promoted}");
+        assert!(promoted["reasons"].to_string().contains("Commit"));
+        assert_eq!(classify().await, promoted);
+
+        let before = ws.call_graph_build_count();
+        let packages = dir.path().join(".alpackages");
+        std::fs::create_dir_all(&packages).unwrap();
+        write_table_package(
+            &packages.join("Tests_New_1.0.0.0.app"),
+            "00000000-0000-0000-0000-0000000001a3",
+            "New",
+            50142,
+            "New Table",
+        );
+        assert_eq!(classify().await, promoted);
+        assert!(ws.call_graph_build_count() > before);
+        assert_eq!(classify().await, promoted);
+    }
+
     /// The daemon listed `.alpackages` once at startup, so a package copied in
     /// by hand, by `git pull` or by another editor's download was missing from
     /// `packages` and from every symbol lookup until the daemon exited.

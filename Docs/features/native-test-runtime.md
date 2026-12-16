@@ -244,6 +244,10 @@ access, PureLogic fails with a capability error instead of running it against th
 - **Discovery:** codeunits with `Subtype = Test` or `[Test]` procedures are found without BC.
   `[TestInitialize]`, `[TestCleanup]`, and each test's `[HandlerFunctions(...)]` are retained as
   execution metadata rather than listed as independent tests.
+- **Repeated runs** reuse discovery, the procedure catalog and the workspace graph while the
+  workspace generation, call graph revision and dependency package fingerprint still match.
+  The router shares the node table and replays workspace calls without adding package call edges.
+  It evaluates decisions and reasons again for the requested tests each time.
 - **Routing:** syntax-aware classification follows the fully resolved transitive workspace call,
   trigger, interface, and event graph, including `Rename`, `DeleteAll`, `ModifyAll`, and the record
   calls table code makes through `Rec`, `xRec` or a bare method, so a reachable event subscriber on

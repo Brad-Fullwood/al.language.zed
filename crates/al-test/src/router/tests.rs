@@ -1325,6 +1325,22 @@ end;
         "{:?}",
         result.reasons
     );
+    let path = PathBuf::from("/tmp/Sub.Codeunit.al");
+    let text = workspace
+        .file_index
+        .cached_parse_entry(&path)
+        .unwrap()
+        .0
+        .replace("Total += 10;", "Commit();");
+    workspace.file_index.add_file(path, text);
+    workspace.invalidate_call_graph_only();
+    let promoted = classify_all(&workspace).unwrap();
+    assert_eq!(promoted[0].decision, RoutingDecision::LiveBc);
+    assert_eq!(classify_all(&workspace).unwrap(), promoted);
+    assert!(promoted[0]
+        .reasons
+        .iter()
+        .any(|reason| reason.message.contains("Commit")));
 }
 
 /// A table procedure's event with IncludeSender passes the record to a
@@ -2904,5 +2920,79 @@ end;
             &helper("exit(1);"),
         );
         assert_eq!(result.decision, expected, "{test} {:?}", result.reasons);
+    }
+}
+
+/// An unchanged run must not copy all the unrelated source texts again.
+/// Compare the entire route, including reason order and locations, to a
+/// fresh workspace after each edit.
+#[test]
+fn warm_routing_matches_a_fresh_workspace_across_edits() {
+    let workspace = Workspace::new();
+    let helper = "codeunit 50100 Helper { procedure Work() begin end; procedure Save() begin Commit(); end; }";
+    let test = "codeunit 50101 Checks { Subtype = Test; [Test] procedure CheckIt() var H: Codeunit Helper; begin H.Work(); end; }";
+    let mut files = vec![
+        ("Helper.al".to_string(), helper.to_string()),
+        ("Checks.al".to_string(), test.to_string()),
+    ];
+    for id in 50102..50132 {
+        files.push((format!("C{id}.al"), format!("codeunit {id} C{id} {{ }}")));
+    }
+    let fill = |ws: &Workspace, files: &[(String, String)]| {
+        for (name, text) in files {
+            ws.file_index.add_file(
+                std::env::temp_dir().join("routing-fixture").join(name),
+                text.clone(),
+            );
+        }
+    };
+    fill(&workspace, &files);
+    let first = classify_all(&workspace).unwrap();
+    assert_eq!(first[0].decision, RoutingDecision::Interp);
+    let before = workspace.file_index.text_copies();
+    assert_eq!(classify_all(&workspace).unwrap(), first);
+    let copies = workspace.file_index.text_copies() - before;
+    assert!(
+        copies < 10,
+        "warm classification copied {copies} source texts"
+    );
+
+    for (index, source, expected) in [
+        (
+            2,
+            format!("{} // unrelated", files[2].1),
+            RoutingDecision::Interp,
+        ),
+        (
+            1,
+            test.replace("H.Work()", "H.Save()"),
+            RoutingDecision::LiveBc,
+        ),
+        (0, helper.replace("Commit();", ""), RoutingDecision::Interp),
+        (
+            1,
+            test.replace("[Test]", "[Test] [HandlerFunctions('Missing')]"),
+            RoutingDecision::LiveBc,
+        ),
+        (
+            1,
+            test.replace("CheckIt", "Renamed"),
+            RoutingDecision::Interp,
+        ),
+    ] {
+        files[index].1 = source;
+        let (name, text) = &files[index];
+        let path = std::env::temp_dir().join("routing-fixture").join(name);
+        al_workspace::on_document_change(
+            &workspace,
+            &url::Url::from_file_path(path).unwrap(),
+            text,
+        );
+        let cold = Workspace::new();
+        fill(&cold, &files);
+        let fresh = classify_all(&cold).unwrap();
+        assert_eq!(fresh[0].decision, expected, "{text}: {fresh:?}");
+        assert_eq!(classify_all(&workspace).unwrap(), fresh);
+        assert_eq!(classify_all(&workspace).unwrap(), fresh);
     }
 }

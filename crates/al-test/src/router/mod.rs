@@ -201,6 +201,50 @@ const PLATFORM_GLOBALS: &[&str] = &[
     "page",
 ];
 
+/// The general call graph includes package calls. Routing needs only the
+/// workspace edges and a catalog built from the same source generation.
+struct RoutingInputs {
+    insight: std::sync::Arc<al_insight::graph::InsightGraph>,
+    graph: CallGraph,
+    catalog: ProcedureCatalog,
+}
+
+fn routing_inputs(workspace: &Workspace) -> Result<std::sync::Arc<RoutingInputs>, RoutingError> {
+    workspace.cached_project_pass("test_routing", || {
+        let started = std::time::Instant::now();
+        let (insight, cached_graph) = workspace.get_or_build_call_graph()?;
+        let insight_us = started.elapsed().as_micros() as u64;
+        let nodes = std::time::Instant::now();
+        let mut graph = match cached_graph.as_ref() {
+            Some(graph) => graph.with_shared_nodes(&insight),
+            None => CallGraph::build_from_insight(&insight),
+        };
+        drop(cached_graph);
+        let nodes_us = nodes.elapsed().as_micros() as u64;
+        let edges = std::time::Instant::now();
+        let rows = workspace.workspace_call_rows(&insight)?;
+        al_insight::calls::resolve_all_call_edges_from_rows(
+            rows.iter().flat_map(|file| file.iter()),
+            &mut graph,
+        )?;
+        let edges_us = edges.elapsed().as_micros() as u64;
+        let building = std::time::Instant::now();
+        let catalog = build_procedure_catalog(workspace);
+        tracing::debug!(
+            insight_us,
+            nodes_us,
+            edges_us,
+            catalog_us = building.elapsed().as_micros() as u64,
+            "built test routing inputs"
+        );
+        Ok(RoutingInputs {
+            insight,
+            graph,
+            catalog,
+        })
+    })
+}
+
 /// Classify every discovered test in the workspace using the fully-resolved
 /// workspace call/event graph and syntax nodes from every reachable body.
 pub fn classify_all(workspace: &Workspace) -> Result<Vec<ClassifyResult>, RoutingError> {
@@ -214,16 +258,15 @@ pub fn classify_codeunits(
     workspace: &Workspace,
     codeunits: &[impl std::borrow::Borrow<TestCodeunit>],
 ) -> Result<Vec<ClassifyResult>, RoutingError> {
-    let (insight, cached_graph) = workspace.get_or_build_call_graph()?;
-    drop(cached_graph);
-    let mut graph = CallGraph::build_from_insight(&insight);
-    al_insight::calls::resolve_all_workspace_call_edges(
-        &workspace.file_index,
-        &workspace.symbols,
-        &insight,
-        &mut graph,
-    )?;
-    let catalog = build_procedure_catalog(workspace);
+    let started = std::time::Instant::now();
+    let inputs = routing_inputs(workspace)?;
+    let router_us = started.elapsed().as_micros() as u64;
+    let RoutingInputs {
+        insight,
+        graph,
+        catalog,
+    } = inputs.as_ref();
+    let classifying = std::time::Instant::now();
     let mut out = Vec::new();
     for cu in codeunits {
         let cu: &TestCodeunit = cu.borrow();
@@ -236,7 +279,7 @@ pub fn classify_codeunits(
             let (handler_support, handler_reasons) = local_handler_support(workspace, cu, proc);
             let key =
                 NodeKey::Procedure(kind, cu.name.identifier_key(), proc.name.identifier_key());
-            let Some(root) = CallGraph::node_id_for(&insight, &key) else {
+            let Some(root) = CallGraph::node_id_for(insight, &key) else {
                 out.push(conservative_result(
                     cu,
                     proc,
@@ -244,13 +287,8 @@ pub fn classify_codeunits(
                 ));
                 continue;
             };
-            let (mut decision, mut reasons) = classify_reachable(
-                workspace,
-                (&graph, &insight),
-                &catalog,
-                root,
-                handler_support,
-            );
+            let (mut decision, mut reasons) =
+                classify_reachable(workspace, (graph, insight), catalog, root, handler_support);
             for reason in handler_reasons {
                 decision = RoutingDecision::LiveBc;
                 push_reason(&mut reasons, reason);
@@ -261,7 +299,7 @@ pub fn classify_codeunits(
                     cu.name.identifier_key(),
                     lifecycle.name.identifier_key(),
                 );
-                let Some(lifecycle_root) = CallGraph::node_id_for(&insight, &lifecycle_key) else {
+                let Some(lifecycle_root) = CallGraph::node_id_for(insight, &lifecycle_key) else {
                     decision = RoutingDecision::LiveBc;
                     push_reason(
                         &mut reasons,
@@ -278,8 +316,8 @@ pub fn classify_codeunits(
                 };
                 let (lifecycle_decision, lifecycle_reasons) = classify_reachable(
                     workspace,
-                    (&graph, &insight),
-                    &catalog,
+                    (graph, insight),
+                    catalog,
                     lifecycle_root,
                     handler_support,
                 );
@@ -291,7 +329,7 @@ pub fn classify_codeunits(
             for handler in &proc.handler_functions {
                 let handler_key =
                     NodeKey::Procedure(kind, cu.name.identifier_key(), handler.identifier_key());
-                let Some(handler_root) = CallGraph::node_id_for(&insight, &handler_key) else {
+                let Some(handler_root) = CallGraph::node_id_for(insight, &handler_key) else {
                     decision = RoutingDecision::LiveBc;
                     push_reason(
                         &mut reasons,
@@ -307,8 +345,8 @@ pub fn classify_codeunits(
                 };
                 let (handler_decision, handler_reasons) = classify_reachable(
                     workspace,
-                    (&graph, &insight),
-                    &catalog,
+                    (graph, insight),
+                    catalog,
                     handler_root,
                     handler_support,
                 );
@@ -352,6 +390,11 @@ pub fn classify_codeunits(
             }
         }
     }
+    tracing::debug!(
+        router_us,
+        classify_us = classifying.elapsed().as_micros() as u64,
+        "classified tests"
+    );
     Ok(out)
 }
 
