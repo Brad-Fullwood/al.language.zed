@@ -79,10 +79,11 @@ pub(super) fn record_exists(store: &RecordStore, key: &[(FieldNo, Value)]) -> Ev
 
 /// A filter as `GetFilter` and the error texts show it.
 pub(super) fn filter_text(source: &FilterSource) -> String {
+    let bound = |v: &Value| crate::mock::filter::quote_operand(&plain_value_text(v));
     match source {
-        FilterSource::Range(low, high) if low == high => plain_value_text(low),
+        FilterSource::Range(low, high) if low == high => bound(low),
         FilterSource::Range(low, high) => {
-            format!("{}..{}", plain_value_text(low), plain_value_text(high))
+            format!("{}..{}", bound(low), bound(high))
         }
         FilterSource::Text(text) => text.clone(),
     }

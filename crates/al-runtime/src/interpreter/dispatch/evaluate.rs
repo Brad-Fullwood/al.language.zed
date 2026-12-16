@@ -28,7 +28,7 @@ pub(super) fn failure_text(target: &Value, raw: &str) -> String {
 }
 
 /// A Date. An empty text is the undefined date 0D (row evaluate.date.empty).
-pub(super) fn parse_date(text: &str, xml: bool) -> Option<Value> {
+pub(crate) fn parse_date(text: &str, xml: bool) -> Option<Value> {
     if text.is_empty() {
         return Some(Value::Date(0));
     }
@@ -37,7 +37,7 @@ pub(super) fn parse_date(text: &str, xml: bool) -> Option<Value> {
         [y, m, d] if y.len() == 4 => (number(y)?, number(m)?, number(d)?),
         _ if xml => return None,
         [m, d, y] => (year_of(y)?, number(m)?, number(d)?),
-        [digits] if digits.len() == 6 || digits.len() == 8 => (
+        [digits] if digits.is_ascii() && matches!(digits.len(), 6 | 8) => (
             year_of(&digits[4..])?,
             number(&digits[..2])?,
             number(&digits[2..4])?,

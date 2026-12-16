@@ -130,7 +130,7 @@ fn field_cmp(value: &Value, bound: &Value) -> Option<std::cmp::Ordering> {
             // under `'É'`.
             x.to_uppercase().cmp(&y.to_uppercase())
         } else {
-            x.cmp(&y)
+            crate::interpreter::value::text_cmp(&x, &y)
         });
     }
     // Same-variant non-string scalars (Date/Time/DateTime/Boolean/…).
@@ -279,6 +279,8 @@ pub struct RecordView {
     /// Snapshot of `current` before the last Modify/Rename (xRec).
     x_rec: Row,
     filters: BTreeMap<FieldNo, FieldFilter>,
+    marks: BTreeSet<PrimaryKey>,
+    marked_only: bool,
     sort_key: SortKey,
     /// Filtered, sorted keys ready for iteration (built by FindFirst/FindSet).
     iter_set: Vec<PrimaryKey>,
@@ -318,6 +320,13 @@ impl RecordView {
         self.current = other.current.clone();
         self.x_rec = other.x_rec.clone();
         self.calculated = other.calculated.clone();
+    }
+
+    /// TransferFields changes the buffer but leaves xRec and filters alone.
+    pub(crate) fn transfer_fields_from(&mut self, other: &RecordView) {
+        self.current.clone_from(&other.current);
+        self.calculated.clear();
+        self.iter_pos = None;
     }
 
     /// The fields of this view's filters, in field number order.
@@ -408,6 +417,9 @@ fn sum_cells<'a>(cells: impl Iterator<Item = &'a Value>) -> Result<Value, Record
 /// FlowField reads the value calculated for that row (see
 /// [`RecordView::set_flow_filter_values`]), not the stored cell.
 fn row_matches_filters(view: &RecordView, key: &PrimaryKey, row: &Row) -> bool {
+    if view.marked_only && !view.marks.contains(key) {
+        return false;
+    }
     for (&field, filter) in &view.filters {
         let value = match &view.flow_filter_values {
             Some(flow) if flow.fields.contains(&field) => {
@@ -591,6 +603,8 @@ impl MockRecord {
     /// `RESET` — clear all filters and the sort key; reset to primary key order.
     pub fn reset_in(&self, view: &mut RecordView) {
         view.filters.clear();
+        view.marks.clear();
+        view.marked_only = false;
         view.sort_key = SortKey::from_fields(self.primary_key_fields.clone());
         view.iter_set.clear();
         view.iter_pos = None;
@@ -890,6 +904,32 @@ impl MockRecord {
         self.with_default_view(|table, view| table.set_range_in(view, field, low, high));
     }
 
+    /// Marks belong to a variable, like its filters. Get bypasses both.
+    pub(crate) fn mark_in(&self, view: &mut RecordView, set: Option<bool>) -> bool {
+        let key = self.buffer_key(view);
+        if let Some(mark) = set {
+            if mark {
+                view.marks.insert(key.clone());
+            } else {
+                view.marks.remove(&key);
+            }
+            if view.marked_only {
+                view.iter_set.clear();
+                view.iter_pos = None;
+            }
+        }
+        view.marks.contains(&key)
+    }
+
+    pub(crate) fn marked_only_in(&self, view: &mut RecordView, set: Option<bool>) -> bool {
+        if let Some(active) = set {
+            view.marked_only = active;
+            view.iter_set.clear();
+            view.iter_pos = None;
+        }
+        view.marked_only
+    }
+
     /// Remove the active filter for one field.
     pub fn clear_filter_in(&self, view: &mut RecordView, field: FieldNo) {
         view.filters.remove(&field);
@@ -910,11 +950,21 @@ impl MockRecord {
     ) -> Result<(), RecordError> {
         let parsed =
             filter::parse(expr).map_err(|e| RecordError::FilterParse(field, e.to_string()))?;
+        self.set_parsed_filter_in(view, field, parsed, expr.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn set_parsed_filter_in(
+        &self,
+        view: &mut RecordView,
+        field: FieldNo,
+        parsed: filter::FilterExpr,
+        display: String,
+    ) {
         view.filters
-            .insert(field, FieldFilter::Expr(parsed, expr.to_string()));
+            .insert(field, FieldFilter::Expr(parsed, display));
         view.iter_set.clear();
         view.iter_pos = None;
-        Ok(())
     }
 
     pub fn set_filter(&mut self, field: FieldNo, expr: &str) -> Result<(), RecordError> {
@@ -2145,6 +2195,43 @@ mod tests {
         assert!(rec.is_empty());
         rec.reset();
         assert!(!rec.is_empty());
+    }
+
+    #[test]
+    fn marks_are_local_to_the_view_and_reset_removes_them() {
+        let mut rec = make_table();
+        insert_row(&mut rec, 1, "one");
+        insert_row(&mut rec, 2, "two");
+        let mut v = rec.new_view();
+        rec.get_in(&mut v, vec![Value::Integer(1)]).unwrap();
+        assert!(!rec.mark_in(&mut v, None));
+        assert!(rec.mark_in(&mut v, Some(true)));
+        rec.marked_only_in(&mut v, Some(true));
+        assert_eq!(rec.count_in(&v), 1);
+        assert_eq!(rec.count(), 2);
+        rec.get_in(&mut v, vec![Value::Integer(2)]).unwrap();
+        assert!(!rec.mark_in(&mut v, None));
+        rec.reset_in(&mut v);
+        assert!(!rec.marked_only_in(&mut v, None));
+        rec.marked_only_in(&mut v, Some(true));
+        assert_eq!(rec.count_in(&v), 0);
+    }
+
+    #[test]
+    fn english_text_range_orders_accents_before_case() {
+        let mut rec = make_table();
+        for (i, s) in ["F", "é", "f", "E", "e", "Z"].iter().enumerate() {
+            insert_row(&mut rec, i as i64, s);
+        }
+        rec.set_current_key(vec![2]);
+        rec.set_range(2, Value::Text("e".into()), Value::Text("f".into()));
+        assert!(rec.find_first().unwrap());
+        for (expected, step) in [("e", 1), ("E", 1), ("é", 1), ("f", 0)] {
+            assert_eq!(rec.field_get(2), Some(&Value::Text(expected.into())));
+            assert_eq!(rec.next(1).unwrap(), step);
+        }
+        rec.set_filter(2, "e..f").unwrap();
+        assert_eq!(rec.count(), 4);
     }
 
     #[test]

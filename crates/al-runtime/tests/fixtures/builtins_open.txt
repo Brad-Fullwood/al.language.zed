@@ -16,7 +16,6 @@ no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), s
 no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
 no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	record.setfilter	the SetFilter server rows also call GetFilter, so none passes until GetFilter runs locally
 no-server-row	record.countapprox	unmeasured: the probe has no CountApprox case, and the server value is an estimate
 no-server-row	record.calcfields	unmeasured: the probe tables declare no FlowField, so the server rows have no CalcFields case
 no-server-row	jsonobject.values	no case in the first slice
@@ -31,55 +30,11 @@ no-server-row	jsontoken.asarray	no case in the first slice
 
 # Fixture rows where the local runtime differs from the server.
 
-differ	filter.openupper	the server accepts this filter form, the local parser refuses it with a plain error
-differ	filter.openlower	the server accepts this filter form, the local parser refuses it with a plain error
-differ	filter.empty	the server accepts this filter form, the local parser refuses it with a plain error
-differ	filter.empty.text	the server accepts this filter form, the local parser refuses it with a plain error
-differ	filter.unquoted.space	the server accepts this filter form, the local parser refuses it with a plain error
-differ	filter.placeholder.space	the server accepts this filter form, the local parser refuses it with a plain error
 differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
 
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
 gap	session.globallanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
 gap	session.windowslanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: WindowsLanguage)
-gap	filter.spaces.around	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.range.spaces	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.or	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.ne	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.and	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.paren	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.int.bad	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.placeholder.amp	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.placeholder.pipe	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.placeholder.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.placeholder.star	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.placeholder.at	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.literal.star	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.literal.at	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.literal.question	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.literal.wild.case	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.ne.blank	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.eq.blank	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.quoted.space	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.date.text.ge	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.date.text.eq	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.date.placeholder	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.date.placeholder.range	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.date.blank	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.code.range	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.code.range.lower	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.code.eq.lower	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.code.wild	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	filter.text.range.mixedcase	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.placeholder.ten	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.placeholder.int	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.placeholder.missing	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.id.range.or	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
-gap	filter.decimal.text	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.setrange.space	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.setrange.amp	Record.GetFilter is not implemented (not run locally: unbound identifier: Txt)
-gap	filter.setrange.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	filter.getfilters	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
 gap	df.format.brackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	df.format.nobrackets	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
 gap	df.format.9	a DateFormula local gets no value, Value::default_for has no DateFormula type (not run locally: unbound identifier: DF)
@@ -111,17 +66,4 @@ gap	json.value.asdate	not run locally: a call to object 'JV', which the workspac
 # Error rows whose text matches while the local error carries no code: none are open.
 
 # Rows of the third server batch that differ or are not run locally.
-differ	rec.findset.order.txt	a Text key sorts in the server collation (lower case before upper case, symbols first), the local store sorts by code point
-gap	rec.setrange.one	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
-gap	rec.setrange.clear	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
-gap	rec.setrange.reversed	Record.GetFilter is not implemented (not run locally: unbound identifier: Id)
-gap	rec.setrange.code.case	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	rec.reset	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	rec.copy	Record.GetFilter is not implemented, and Record.Copy is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
-gap	rec.transferfields	Record.TransferFields is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
-gap	rec.mark	Record.Mark is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	rec.getfilter.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
-gap	rec.getfilter.date	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	rec.getfilters.order	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-differ	op.text.compare.case	the server orders text by its collation ignoring case, so a < B, the local runtime compares code points
 gap	op.char.int	not run locally: the binary operator `+` on (Text, Integer)

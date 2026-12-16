@@ -38,6 +38,12 @@ pub const RECORD_METHODS: &[&str] = &[
     "get",
     "setrange",
     "setfilter",
+    "getfilter",
+    "getfilters",
+    "mark",
+    "markedonly",
+    "copy",
+    "transferfields",
     "findset",
     "findfirst",
     "findlast",
@@ -187,7 +193,7 @@ pub(crate) fn dispatch_record_method(
     }
 
     // Field-reference methods: arg 0 is a field name (raw text), the rest values.
-    let field_methods = matches!(lower.as_str(), "setrange" | "setfilter");
+    let field_methods = matches!(lower.as_str(), "setrange" | "setfilter" | "getfilter");
 
     // Evaluate the value-bearing argument nodes up front (records store is
     // touched afterwards, so the two mutable borrows of ctx don't overlap).
@@ -259,6 +265,36 @@ pub(crate) fn dispatch_record_method(
         };
 
         let store = ctx.records.get_mut(&key).expect("store just ensured");
+        if matches!(lower.as_str(), "copy" | "transferfields") {
+            // Sharing temporary tables and mapping unlike table schemas need
+            // different semantics from copying a view of this physical table.
+            let [Value::Record(source)] = values.as_slice() else {
+                return crate::interpreter::unsupported_error(format!(
+                    "{method} with these arguments"
+                ));
+            };
+            if source.temporary
+                || table.temp_owner.is_some()
+                || !source.table_name.eq_ignore_ascii_case(&table.name)
+            {
+                return crate::interpreter::unsupported_error(format!(
+                    "{method} across tables or with temporary records"
+                ));
+            }
+            let from = source
+                .handle
+                .and_then(|h| store.views.get(&h))
+                .cloned()
+                .unwrap_or_else(|| store.record.new_view());
+            if lower == "copy" {
+                store.put_view(handle, from);
+            } else {
+                let mut view = store.take_view(handle);
+                view.transfer_fields_from(&from);
+                store.put_view(handle, view);
+            }
+            return Eval::Normal(Value::Empty);
+        }
         let mut view = store.take_view(handle);
         let result = run_record_method(
             store,
@@ -994,8 +1030,45 @@ fn run_record_method(
                 Err(_) => Eval::Normal(Value::Boolean(false)),
             }
         }
+        "mark" | "markedonly" => {
+            let set = match values.as_slice() {
+                [] => None,
+                [Value::Boolean(flag)] => Some(*flag),
+                _ => return eval_error(format!("{method} expects an optional Boolean")),
+            };
+            let active = if lower == "mark" {
+                store.record.mark_in(view, set)
+            } else {
+                store.record.marked_only_in(view, set)
+            };
+            Eval::Normal(Value::Boolean(active))
+        }
+        "getfilter" | "getfilters" => {
+            if let Err(error) = require_no_args(method, &values) {
+                return eval_error(error);
+            }
+            let text = match field_no {
+                Some(field) => store
+                    .record
+                    .filter_sources_in(view)
+                    .into_iter()
+                    .find(|(number, _)| *number == field)
+                    .map(|(_, source)| messages::filter_text(&source))
+                    .unwrap_or_default(),
+                None => messages::filters_text(store, view),
+            };
+            Eval::Normal(Value::Text(text))
+        }
         "setrange" => {
             let f = field_no.unwrap();
+            let mut values = values;
+            if matches!(store.field_defaults.get(&f), Some(Value::Code(_))) {
+                for value in &mut values {
+                    if let Value::Text(s) | Value::Code(s) = value {
+                        *value = Value::Code(s.trim().to_uppercase());
+                    }
+                }
+            }
             match values.len() {
                 0 => {
                     store.record.clear_filter_in(view, f);
@@ -1047,9 +1120,30 @@ fn run_record_method(
                 }
                 Err(error) => return eval_error(format!("SetFilter: {error}")),
             };
-            match store.record.set_filter_in(view, f, &expr) {
-                Ok(()) => Eval::Normal(Value::Empty),
-                Err(e) => eval_error(format!("SetFilter: {e}")),
+            if expr.is_empty() {
+                store.record.clear_filter_in(view, f);
+                return Eval::Normal(Value::Empty);
+            }
+            let field = store.field_defaults.get(&f);
+            match crate::mock::filter::parse_for_field(&expr, field) {
+                Ok((predicate, display)) => {
+                    store
+                        .record
+                        .set_parsed_filter_in(view, f, predicate, display);
+                    Eval::Normal(Value::Empty)
+                }
+                Err(crate::mock::filter::FilterParseError::InvalidValue(value)) => {
+                    let detail = if value.starts_with('%') {
+                        format!("The variable \"{value}\" was not understood.")
+                    } else {
+                        format!(
+                            "The value \"{value}\" can't be evaluated into type {}.",
+                            field.unwrap().type_name()
+                        )
+                    };
+                    crate::interpreter::coded_error(format!("The filter \"{expr}\" is not valid for the {} field on the {} table. {detail}",store.captions.field(f),store.captions.table()),"Filter:CSide")
+                }
+                Err(e) => crate::interpreter::unsupported_error(format!("SetFilter: {e}")),
             }
         }
         "findset" => {

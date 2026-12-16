@@ -487,7 +487,7 @@ fn value_ordering(a: &Value, b: &Value) -> Result<std::cmp::Ordering, ErrorInfo>
     }
     Ok(match (a, b) {
         (Boolean(left), Boolean(right)) => left.cmp(right),
-        (Text(x), Text(y)) => x.cmp(y),
+        (Text(x), Text(y)) => crate::interpreter::value::text_cmp(x, y),
         // `Code` is caseless in BC, so relational operators must compare it
         // case-insensitively too — matching `values_equal` and the record
         // filter. A Text/Code mix coerces to caseless Code.

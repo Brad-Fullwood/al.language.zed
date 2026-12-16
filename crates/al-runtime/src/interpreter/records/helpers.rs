@@ -195,7 +195,7 @@ pub(super) fn optional_boolean(method: &str, values: &[Value]) -> Result<bool, S
 
 /// Render a `SetFilter` placeholder value into the filter expression.
 ///
-/// Date, Time and DateTime render as the day or millisecond carrier the cell
+/// Dates use the lossless XML form. Time and DateTime use the millisecond carrier the cell
 /// itself holds, and an Option as its ordinal, because BC filters an option
 /// field by ordinal. Both then compare through the numeric arms of
 /// `filter::cmp_value`, so a `SetFilter(F, '%1..%2', A, B)` selects the rows
@@ -204,9 +204,11 @@ pub(super) fn render_filter_value(v: &Value) -> Result<String, String> {
     match v {
         Value::Integer(n) | Value::BigInteger(n) => Ok(n.to_string()),
         Value::Decimal(d) => Ok(d.normalize().to_string()),
-        Value::Text(s) | Value::Code(s) => Ok(s.clone()),
+        Value::Text(s) | Value::Code(s) => Ok(crate::mock::filter::quote_operand(s)),
         Value::Boolean(b) => Ok(b.to_string()),
-        Value::Date(d) | Value::Time(d) | Value::DateTime(d) => Ok(d.to_string()),
+        Value::Date(0) => Ok("''".into()),
+        Value::Date(_) => Ok(crate::interpreter::dispatch::render_value_xml(v)),
+        Value::Time(d) | Value::DateTime(d) => Ok(d.to_string()),
         // -1 keeps the undefined time apart from midnight (0) in a filter.
         Value::UndefinedTime => Ok("-1".to_string()),
         Value::Option { ordinal, .. } => Ok(ordinal.to_string()),

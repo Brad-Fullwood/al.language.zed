@@ -93,9 +93,12 @@ live in [ROADMAP.md](../ROADMAP.md).
   entry/natural-exit paths, and condition-level MC/DC for compound
   IF/WHILE/REPEAT decisions. MC/DC vectors come from the original evaluation,
   so coverage does not repeat calls or alter runtime semantics.
-- A Text field in a key sorts and range filters in exact character order (`A B Z a b é`).
-  Business Central compares letters first, then accent, then case (`a A b B é Z`, and
-  `e..f` holds `E` and `é` but not `F`). Code keys sort as on BC (`1 10 2 A1 A10 A2`).
+- Text ordering follows the captured English examples for letters, accents and
+  case. Other locales and the full SQL collation are unverified. Date filters
+  use US English. Filter expressions allow up to 64 nested groups.
+- Record marks belong to one variable. Copy and TransferFields support one
+  argument on the same persistent table. Sharing temporary records and
+  mapping fields across different tables are reported as unsupported.
 - AL the local runtime does not implement fails the test with a message that starts
   `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
   JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit

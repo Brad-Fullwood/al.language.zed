@@ -496,6 +496,33 @@ enum Step {
     Descend(Vec<Value>, Vec<Value>),
 }
 
+/// The captured English session sorts by letter, then accent, then case
+/// (lowercase first). Rust string ordering compares code points instead.
+/// Keep an ordinal tie-break for distinct strings used as map keys.
+pub(crate) fn text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+            .then_with(|| b.cmp(a));
+    }
+    let nfd = icu_normalizer::DecomposingNormalizer::new_nfd();
+    let key = |s: &str| {
+        let mut letters = String::new();
+        let mut accents = Vec::new();
+        for c in nfd.normalize_iter(s.chars().flat_map(char::to_lowercase)) {
+            if matches!(c, '\u{300}'..='\u{36f}') {
+                accents.push((letters.len(), c));
+            } else {
+                letters.push(c);
+            }
+        }
+        (letters, accents)
+    };
+    key(a).cmp(&key(b)).then_with(|| b.cmp(a))
+}
+
 /// Compare two values. Nested Arrays, Lists and Dictionaries are walked with
 /// a stack of the sequences being compared, so a chain of lists nested a
 /// hundred thousand deep takes heap and no native stack.
@@ -586,7 +613,8 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
         (Decimal(a), Decimal(b)) => a.cmp(b),
         (Boolean(a), Boolean(b)) => a.cmp(b),
         (Char(a), Char(b)) => a.cmp(b),
-        (Text(a), Text(b)) | (Code(a), Code(b)) => a.cmp(b),
+        (Text(a), Text(b)) => text_cmp(a, b),
+        (Code(a), Code(b)) => a.cmp(b),
         (TextBuilder(a), TextBuilder(b)) if a.same(b) => Ordering::Equal,
         (TextBuilder(a), TextBuilder(b)) => a.snapshot().cmp(&b.snapshot()),
         (Date(a), Date(b)) | (DateTime(a), DateTime(b)) => a.cmp(b),

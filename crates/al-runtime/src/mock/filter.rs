@@ -18,8 +18,12 @@ pub enum FilterParseError {
     UnexpectedChar(char, usize),
     #[error("empty filter expression")]
     Empty,
+    #[error("invalid field value '{0}'")]
+    InvalidValue(String),
     #[error("unmatched parenthesis")]
     UnmatchedParen,
+    #[error("filters nested more than 64 levels")]
+    Nesting,
     #[error("invalid range: '{0}..{1}'")]
     InvalidRange(String, String),
 }
@@ -82,11 +86,22 @@ impl fmt::Display for OrderableValue {
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    field: Option<&'a Value>,
+    display: String,
+    copied: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Parser { input, pos: 0 }
+        Parser {
+            input,
+            pos: 0,
+            field: None,
+            display: String::new(),
+            copied: 0,
+            depth: 0,
+        }
     }
 
     fn remaining(&self) -> &str {
@@ -155,7 +170,12 @@ impl<'a> Parser<'a> {
         self.skip_whitespace();
         if self.peek() == Some('(') {
             self.advance();
+            if self.depth >= 64 {
+                return Err(FilterParseError::Nesting);
+            }
+            self.depth += 1;
             let inner = self.parse_expr()?;
+            self.depth -= 1;
             self.skip_whitespace();
             if self.advance() != Some(')') {
                 return Err(FilterParseError::UnmatchedParen);
@@ -199,15 +219,30 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 // Could be a range `low..high` or a plain equality/wildcard pattern.
+                if self.remaining().starts_with("..") {
+                    self.pos += 2;
+                    return Ok(FilterAtom::LessEqual(self.parse_orderable()?));
+                }
                 let first_str = self.read_token()?;
                 self.skip_whitespace();
                 if self.remaining().starts_with("..") {
                     self.pos += 2;
+                    self.skip_whitespace();
+                    if matches!(self.peek(), None | Some('|' | '&' | ')')) {
+                        return Ok(FilterAtom::GreaterEqual(
+                            self.orderable(&first_str)
+                                .ok_or(FilterParseError::UnexpectedEnd)?,
+                        ));
+                    }
                     let second_str = self.read_token()?;
-                    let lo = parse_orderable_str(&first_str).ok_or(
-                        FilterParseError::InvalidRange(first_str.clone(), second_str.clone()),
-                    )?;
-                    let hi = parse_orderable_str(&second_str)
+                    let lo = self
+                        .orderable(&first_str)
+                        .ok_or(FilterParseError::InvalidRange(
+                            first_str.clone(),
+                            second_str.clone(),
+                        ))?;
+                    let hi = self
+                        .orderable(&second_str)
                         .ok_or(FilterParseError::InvalidRange(first_str, second_str))?;
                     Ok(FilterAtom::Range(lo, hi))
                 } else {
@@ -240,16 +275,25 @@ impl<'a> Parser<'a> {
 
     fn parse_orderable(&mut self) -> Result<OrderableValue, FilterParseError> {
         let token = self.read_token()?;
-        parse_orderable_str(&token).ok_or(FilterParseError::UnexpectedEnd)
+        self.orderable(&token)
+            .ok_or(FilterParseError::UnexpectedEnd)
     }
 
-    /// Read until a delimiter: whitespace, `|`, `&`, `)`, or end.
+    fn orderable(&self, token: &str) -> Option<OrderableValue> {
+        if matches!(self.field, Some(Value::Code(_) | Value::Text(_))) {
+            return Some(OrderableValue::Text(token.into()));
+        }
+        parse_orderable_str(token)
+    }
+
+    /// Read until a delimiter: `|`, `&`, `)`, or end.
     /// Quoted strings (single or double quote) are read in full.
     fn read_token(&mut self) -> Result<String, FilterParseError> {
         self.skip_whitespace();
         if self.at_end() {
             return Err(FilterParseError::UnexpectedEnd);
         }
+        let start = self.pos;
         let mut result = String::new();
         let mut quoted = false;
         let first = self.peek().unwrap();
@@ -261,6 +305,10 @@ impl<'a> Parser<'a> {
             loop {
                 match self.advance() {
                     None => return Err(FilterParseError::UnexpectedEnd),
+                    Some(c) if c == quote && self.peek() == Some(quote) => {
+                        self.advance();
+                        result.push(c);
+                    }
                     Some(c) if c == quote => break,
                     Some(c) => result.push(c),
                 }
@@ -268,7 +316,7 @@ impl<'a> Parser<'a> {
         } else {
             loop {
                 match self.peek() {
-                    None | Some(' ') | Some('\t') | Some('|') | Some('&') | Some(')') => break,
+                    None | Some('|') | Some('&') | Some(')') => break,
                     // `..` is a range separator — stop before it.
                     Some('.') if self.remaining().starts_with("..") => break,
                     Some(c) => {
@@ -279,13 +327,59 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if !quoted {
+            result.truncate(result.trim_end().len());
+        }
         // A quoted empty string (`''` / `""`) is a legitimate token — it is
         // BC's idiom for filtering blank values (`<>''`, `SetFilter(F, '''')`).
         if result.is_empty() && !quoted {
             Err(FilterParseError::UnexpectedEnd)
         } else {
-            Ok(result)
+            let Some(field) = self.field else {
+                return Ok(result);
+            };
+            // Preserve grouping and operators. GetFilter prints typed tokens
+            // in session format while the predicate uses storage values.
+            self.display.push_str(self.input[self.copied..start].trim());
+            self.copied = self.pos;
+            let invalid = || FilterParseError::InvalidValue(result.clone());
+            let value = match field {
+                Value::Date(_) => {
+                    let date = crate::interpreter::dispatch::evaluate::parse_date(&result, false)
+                        .ok_or_else(invalid)?;
+                    let shown = crate::interpreter::dispatch::render_value(&date);
+                    self.display
+                        .push_str(if shown.is_empty() { "''" } else { &shown });
+                    return Ok(value_to_filter_string(&date));
+                }
+                Value::Decimal(_) => result
+                    .parse::<Decimal>()
+                    .map_err(|_| invalid())?
+                    .normalize()
+                    .to_string(),
+                Value::Integer(_) | Value::BigInteger(_) => {
+                    result.parse::<i64>().map_err(|_| invalid())?.to_string()
+                }
+                Value::Code(_) => result.to_uppercase(),
+                _ => result,
+            };
+            self.display.push_str(&quote_operand(&value));
+            Ok(value)
         }
+    }
+}
+
+/// Quote structural delimiters in a substituted operand without disabling
+/// SetFilter wildcards. Doubled apostrophes stand for one apostrophe.
+pub(crate) fn quote_operand(s: &str) -> String {
+    if s.is_empty()
+        || s.trim() != s
+        || s.contains("..")
+        || s.contains(['&', '|', '(', ')', '\'', '"', '<', '>'])
+    {
+        format!("'{}'", s.replace('\'', "''"))
+    } else {
+        s.to_string()
     }
 }
 
@@ -300,11 +394,19 @@ fn parse_orderable_str(s: &str) -> Option<OrderableValue> {
 }
 
 pub fn parse(expr: &str) -> Result<FilterExpr, FilterParseError> {
+    parse_for_field(expr, None).map(|(expr, _)| expr)
+}
+
+pub(crate) fn parse_for_field(
+    expr: &str,
+    field: Option<&Value>,
+) -> Result<(FilterExpr, String), FilterParseError> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Err(FilterParseError::Empty);
     }
     let mut parser = Parser::new(trimmed);
+    parser.field = field;
     let result = parser.parse_expr()?;
     parser.skip_whitespace();
     if !parser.at_end() {
@@ -313,7 +415,8 @@ pub fn parse(expr: &str) -> Result<FilterExpr, FilterParseError> {
             parser.pos,
         ));
     }
-    Ok(result)
+    parser.display.push_str(trimmed[parser.copied..].trim());
+    Ok((result, parser.display))
 }
 
 pub fn matches(expr: &FilterExpr, value: &Value) -> bool {
@@ -439,7 +542,9 @@ fn cmp_value(value: &Value, ov: &OrderableValue) -> Option<std::cmp::Ordering> {
         // Full Unicode folding, matching the caseless primary-key index in
         // `mock::record::normalize_key_value`.
         (Value::Code(a), OrderableValue::Text(b)) => Some(a.to_uppercase().cmp(&b.to_uppercase())),
-        (Value::Text(a), OrderableValue::Text(b)) => Some(a.cmp(b)),
+        (Value::Text(a), OrderableValue::Text(b)) => {
+            Some(crate::interpreter::value::text_cmp(a, b))
+        }
         // The undefined time compares as -1, before midnight (0), so a filter
         // on 0T and a filter on 000000T select different rows.
         (Value::UndefinedTime, OrderableValue::Integer(b)) => Some((-1i64).cmp(b)),
@@ -682,9 +787,12 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_missing_range_end() {
-        let result = parse("100..");
-        assert!(result.is_err());
+    fn range_open_upper_bound() {
+        let expr = parse("100..").unwrap();
+        assert!(!matches(&expr, &int(99)));
+        assert!(matches(&expr, &int(100)));
+        assert!(matches(&expr, &int(101)));
+        assert!(parse("..").is_err());
     }
 
     #[test]
@@ -754,11 +862,10 @@ mod tests {
 
     #[test]
     fn range_open_lower_bound() {
-        let result = parse("..100");
-        assert!(
-            result.is_err(),
-            "..100 currently rejected — BC supports it as open lower bound"
-        );
+        let expr = parse("..100").unwrap();
+        assert!(matches(&expr, &int(99)));
+        assert!(matches(&expr, &int(100)));
+        assert!(!matches(&expr, &int(101)));
     }
 
     #[test]
