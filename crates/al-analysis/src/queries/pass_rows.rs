@@ -130,6 +130,7 @@ pub(crate) struct WorkCounts {
     bound: AtomicUsize,
     obsolete: AtomicUsize,
     arch: AtomicUsize,
+    references: AtomicUsize,
 }
 
 /// Which part of a pass read a file.
@@ -143,6 +144,7 @@ pub(crate) enum Work {
     Bound,
     Obsolete,
     Arch,
+    References,
 }
 
 impl WorkCounts {
@@ -156,6 +158,7 @@ impl WorkCounts {
             Work::Bound => &self.bound,
             Work::Obsolete => &self.obsolete,
             Work::Arch => &self.arch,
+            Work::References => &self.references,
         }
     }
 }
@@ -192,6 +195,8 @@ pub struct PassWork {
     pub lens_declarations: usize,
     /// Files whose call sites the code lens counts read.
     pub lens_sites: usize,
+    /// Files a reference search read.
+    pub references: usize,
 }
 
 impl std::ops::Sub for PassWork {
@@ -208,6 +213,7 @@ impl std::ops::Sub for PassWork {
             arch: self.arch - before.arch,
             lens_declarations: self.lens_declarations - before.lens_declarations,
             lens_sites: self.lens_sites - before.lens_sites,
+            references: self.references - before.references,
         }
     }
 }
@@ -228,5 +234,6 @@ pub fn pass_work(workspace: &Workspace) -> PassWork {
         arch: read(Work::Arch),
         lens_declarations: read(Work::LensDeclarations),
         lens_sites: read(Work::LensSites),
+        references: read(Work::References),
     }
 }

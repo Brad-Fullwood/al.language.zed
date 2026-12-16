@@ -12,6 +12,18 @@ pub fn references(
     position: Position,
     include_declaration: bool,
 ) -> Result<Vec<Location>, WorkspaceStateError> {
+    references_with(workspace, uri, position, include_declaration, true)
+}
+
+/// [`references`], with the search of a local or parameter kept to its
+/// procedure when `scope_locals` is set.
+fn references_with(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    include_declaration: bool,
+    scope_locals: bool,
+) -> Result<Vec<Location>, WorkspaceStateError> {
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(Vec::new());
     };
@@ -40,12 +52,26 @@ pub fn references(
 
     // Collect binding-filtered identifier refs and publisher-matched event
     // subscriber refs from one parsed file into `locations`.
+    // A local variable, parameter or named return value is visible only in
+    // its procedure or trigger, so its uses are all inside that body.
+    let local_scope = if scope_locals {
+        local_scope(&tree, &text, uri, &cursor_decl)
+    } else {
+        None
+    };
     let mut collect_from = |file_uri: &Url,
                             ftext: &str,
                             ftree: &tree_sitter::Tree|
      -> Result<(), WorkspaceStateError> {
+        super::pass_rows::note(workspace, super::pass_rows::Work::References, 1);
         let bytes = ftext.as_bytes();
         for r in al_syntax::find_variable_references(ftree, ftext, clean_name) {
+            if local_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.contains(&r.start_byte))
+            {
+                continue;
+            }
             let range: Range = al_syntax::ts_range_to_syntax(&r, bytes).into();
             if binder.decl_loc_for_reference(workspace, file_uri, ftext, ftree, &r)? == cursor_decl
             {
@@ -97,14 +123,26 @@ pub fn references(
     let current_path = uri.to_file_path().ok();
     // Snapshot file paths to avoid holding the DashMap shard lock across
     // cached-parse lookups and AST walks.
-    let file_paths: Vec<std::path::PathBuf> = workspace
-        .file_index
-        .files
-        .iter()
-        .map(|e| e.key().clone())
-        .collect();
+    let file_paths: Vec<std::path::PathBuf> = if local_scope.is_some() {
+        Vec::new()
+    } else {
+        workspace
+            .file_index
+            .files
+            .iter()
+            .map(|e| e.key().clone())
+            .collect()
+    };
 
     for file_path in file_paths {
+        if local_scope.is_some() {
+            break;
+        }
+        // A cancelled request reads no result, so the walk stops between
+        // files.
+        if al_project::cancel::cancelled() {
+            break;
+        }
         if current_path.as_ref() == Some(&file_path) {
             continue;
         }
@@ -138,10 +176,95 @@ pub fn references(
     Ok(locations)
 }
 
+/// The byte range of the procedure or trigger that `decl` is a parameter,
+/// named return value or local variable of, when `decl` is in the file of
+/// `uri`. `None` for every other declaration, an object variable included.
+///
+/// A parameter of a procedure with an event attribute stays on the project
+/// wide search, as subscribers in other files declare parameters that
+/// correspond to it.
+fn local_scope(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    uri: &Url,
+    decl: &super::binding::BindKey,
+) -> Option<std::ops::Range<usize>> {
+    if decl.0 != uri.as_str() {
+        return None;
+    }
+    let position = Position {
+        line: decl.1,
+        character: decl.2,
+    };
+    let node = al_syntax::find_node_at_position(tree, text, position.into())?;
+    let covers = |outer: tree_sitter::Node<'_>| {
+        outer.start_byte() <= node.start_byte() && node.end_byte() <= outer.end_byte()
+    };
+    let mut declaration = None;
+    let mut in_var_section = false;
+    let mut current = Some(node);
+    while let Some(n) = current {
+        match n.kind() {
+            "parameter" | "regular_variable_declaration" | "label_declaration"
+                if declaration.is_none() =>
+            {
+                let mut names = n.walk();
+                if !n.children_by_field_name("name", &mut names).any(covers) {
+                    return None;
+                }
+                declaration = Some(n.kind());
+            }
+            "var_section" => in_var_section = true,
+            "procedure_declaration"
+            | "trigger_declaration"
+            | "event_procedure_declaration"
+            | "event_declaration" => {
+                let local = match declaration {
+                    Some("parameter") => !publishes_or_subscribes(n, text),
+                    Some(_) => in_var_section,
+                    None => n.child_by_field_name("return_var").is_some_and(covers),
+                };
+                return local.then(|| n.byte_range());
+            }
+            "object_var_section" | "object_declaration" => return None,
+            _ => {}
+        }
+        current = n.parent();
+    }
+    None
+}
+
+/// Whether `procedure` carries an attribute that names an event, such as
+/// `[IntegrationEvent(...)]` or `[EventSubscriber(...)]`.
+fn publishes_or_subscribes(procedure: tree_sitter::Node<'_>, text: &str) -> bool {
+    let is_event_attribute = |node: tree_sitter::Node<'_>| {
+        node.kind() == "attribute"
+            && node
+                .utf8_text(text.as_bytes())
+                .is_ok_and(|attribute| attribute.to_ascii_lowercase().contains("event"))
+    };
+    let mut cursor = procedure.walk();
+    if procedure.children(&mut cursor).any(is_event_attribute) {
+        return true;
+    }
+    let mut sibling = procedure.prev_sibling();
+    while let Some(node) = sibling {
+        if is_event_attribute(node) {
+            return true;
+        }
+        if !matches!(node.kind(), "attribute" | "comment") {
+            break;
+        }
+        sibling = node.prev_sibling();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use al_workspace::Workspace;
+    use std::path::PathBuf;
     use url::Url;
 
     fn references(
@@ -372,6 +495,153 @@ mod tests {
             "expected A's declaration and call, got {}",
             locs.len()
         );
+    }
+
+    const SCOPED: &str = "codeunit 50100 \"Scoped\"
+{
+    var
+        Counter: Integer;
+
+    procedure UsesGlobal()
+    begin
+        Counter := 1;
+    end;
+
+    procedure Shadows()
+    var
+        Counter: Integer;
+    begin
+        Counter := 2;
+    end;
+
+    procedure Takes(Customer: Record Customer; A: Integer) Total: Integer
+    var
+        Note: Label 'x';
+    begin
+        Customer.Get();
+        Total := A + 1;
+        Message(Note);
+    end;
+
+    [IntegrationEvent(false, false)]
+    procedure OnThing(Amount: Decimal)
+    begin
+    end;
+}";
+
+    /// A workspace with `SCOPED` open and `others` more codeunits that use
+    /// the same local and parameter names, one of them a subscriber.
+    fn scoped_workspace(others: usize) -> (Workspace, Url) {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///scoped/Scoped.al").unwrap();
+        ws.documents.open(uri.clone(), SCOPED.to_string()).unwrap();
+        ws.file_index
+            .add_file(uri.to_file_path().unwrap(), SCOPED.to_string());
+        for i in 0..others {
+            let text = format!(
+                "codeunit {} \"Gen {i}\"\n{{\n    procedure Calc{i}(A: Integer; Customer: Record Customer): Integer\n    var\n        Counter: Integer;\n        Note: Label 'y';\n    begin\n        Counter := A + 2;\n        Message(Note);\n        exit(Counter);\n    end;\n\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::Scoped, 'OnThing', '', false, false)]\n    local procedure Sub{i}(Amount: Decimal)\n    begin\n        Takes(Customer, Amount);\n    end;\n}}",
+                50200 + i
+            );
+            ws.file_index
+                .add_file(PathBuf::from(format!("/scoped/gen/Gen{i}.al")), text);
+        }
+        (ws, uri)
+    }
+
+    /// The position of the `nth` occurrence of `needle` in `SCOPED`.
+    fn scoped_position(needle: &str, nth: usize) -> Position {
+        let byte = SCOPED
+            .match_indices(needle)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("{needle} #{nth}"))
+            .0;
+        let line = SCOPED[..byte].matches('\n').count() as u32;
+        let column = byte - SCOPED[..byte].rfind('\n').map_or(0, |newline| newline + 1);
+        Position {
+            line,
+            character: column as u32,
+        }
+    }
+
+    fn located(locations: &[Location]) -> Vec<String> {
+        let mut rows: Vec<String> = locations
+            .iter()
+            .map(|location| format!("{} {:?}", location.uri, location.range))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// A local, parameter or named return value is searched in its file
+    /// only, and the result equals the project wide search for every
+    /// declaration kind, shadowing case and `includeDeclaration` value.
+    #[test]
+    fn a_local_search_reads_one_file_and_matches_the_project_search() {
+        use crate::queries::pass_rows::pass_work;
+        let (ws, uri) = scoped_workspace(30);
+        // (needle, occurrence, searched in its file only)
+        let cases = [
+            ("Counter: Integer", 0, false),
+            ("Counter := 1", 0, false),
+            ("Counter: Integer", 1, true),
+            ("Counter := 2", 0, true),
+            ("Customer: Record", 0, true),
+            // No table `Customer` exists, so the type name binds to the
+            // parameter in both searches.
+            ("Customer;", 0, true),
+            ("Customer.Get", 0, true),
+            ("A: Integer", 0, true),
+            ("A + 1", 0, true),
+            ("Total: Integer", 0, true),
+            ("Total :=", 0, true),
+            ("Note: Label", 0, true),
+            ("Note);", 0, true),
+            ("Amount: Decimal", 0, false),
+            ("Takes(", 0, false),
+        ];
+        for (needle, nth, local) in cases {
+            let at = scoped_position(needle, nth);
+            for include_declaration in [true, false] {
+                let before = pass_work(&ws).references;
+                let scoped =
+                    super::references_with(&ws, &uri, at, include_declaration, true).unwrap();
+                let read = pass_work(&ws).references - before;
+                let full =
+                    super::references_with(&ws, &uri, at, include_declaration, false).unwrap();
+                assert_eq!(
+                    located(&scoped),
+                    located(&full),
+                    "{needle} #{nth}, includeDeclaration {include_declaration}"
+                );
+                assert!(
+                    !full.is_empty() || !include_declaration,
+                    "{needle}: nothing found"
+                );
+                if local {
+                    assert_eq!(read, 1, "{needle} #{nth}: files read");
+                } else {
+                    assert_eq!(read, 31, "{needle} #{nth}: files read");
+                }
+            }
+        }
+    }
+
+    /// A cancelled project wide search stops before the second file.
+    #[test]
+    fn a_cancelled_project_search_stops_between_files() {
+        use crate::queries::pass_rows::pass_work;
+        let (ws, uri) = scoped_workspace(30);
+        let at = scoped_position("Takes(", 0);
+        let flag = al_project::cancel::CancelFlag::default();
+        flag.cancel();
+        let before = pass_work(&ws).references;
+        al_project::cancel::run_with(&flag, || {
+            super::references(&ws, &uri, at, true).unwrap();
+        });
+        assert_eq!(pass_work(&ws).references - before, 1);
+        let before = pass_work(&ws).references;
+        super::references(&ws, &uri, at, true).unwrap();
+        assert_eq!(pass_work(&ws).references - before, 31);
     }
 
     #[test]

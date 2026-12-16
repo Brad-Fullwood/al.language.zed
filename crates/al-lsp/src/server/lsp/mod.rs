@@ -566,9 +566,13 @@ impl AlServer {
             drop(generation);
 
             let pass = Arc::clone(&work);
-            let result = tokio::task::spawn_blocking(move || pass())
-                .await
-                .map_err(|error| internal_error(format!("{what} worker failed: {error}")))?;
+            // A request the client cancels drops this future, which sets the
+            // flag the file walks check between files.
+            let result = crate::server::cancel::cancellable(async move {
+                crate::server::cancel::spawn_blocking(move || pass()).await
+            })
+            .await
+            .map_err(|error| internal_error(format!("{what} worker failed: {error}")))?;
 
             let generation = self.workspace.generation_lock.read().await;
             let moved = self.workspace.generation_revision() != revision;
