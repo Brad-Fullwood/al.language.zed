@@ -12,7 +12,14 @@ pub fn references(
     position: Position,
     include_declaration: bool,
 ) -> Result<Vec<Location>, WorkspaceStateError> {
-    references_with(workspace, uri, position, include_declaration, true)
+    references_with(
+        workspace,
+        uri,
+        position,
+        include_declaration,
+        true,
+        al_project::cancel::cancelled,
+    )
 }
 
 /// [`references`], with the search of a local or parameter kept to its
@@ -23,6 +30,7 @@ fn references_with(
     position: Position,
     include_declaration: bool,
     scope_locals: bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Location>, WorkspaceStateError> {
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(Vec::new());
@@ -135,12 +143,9 @@ fn references_with(
     };
 
     for file_path in file_paths {
-        if local_scope.is_some() {
-            break;
-        }
         // A cancelled request reads no result, so the walk stops between
         // files.
-        if al_project::cancel::cancelled() {
+        if cancelled() {
             break;
         }
         if current_path.as_ref() == Some(&file_path) {
@@ -603,11 +608,25 @@ mod tests {
             let at = scoped_position(needle, nth);
             for include_declaration in [true, false] {
                 let before = pass_work(&ws).references;
-                let scoped =
-                    super::references_with(&ws, &uri, at, include_declaration, true).unwrap();
+                let scoped = super::references_with(
+                    &ws,
+                    &uri,
+                    at,
+                    include_declaration,
+                    true,
+                    al_project::cancel::cancelled,
+                )
+                .unwrap();
                 let read = pass_work(&ws).references - before;
-                let full =
-                    super::references_with(&ws, &uri, at, include_declaration, false).unwrap();
+                let full = super::references_with(
+                    &ws,
+                    &uri,
+                    at,
+                    include_declaration,
+                    false,
+                    al_project::cancel::cancelled,
+                )
+                .unwrap();
                 assert_eq!(
                     located(&scoped),
                     located(&full),
@@ -626,19 +645,25 @@ mod tests {
         }
     }
 
-    /// A cancelled project wide search stops before the second file.
+    /// Cancel after the search has already read two other files.
     #[test]
     fn a_cancelled_project_search_stops_between_files() {
         use crate::queries::pass_rows::pass_work;
         let (ws, uri) = scoped_workspace(30);
         let at = scoped_position("Takes(", 0);
         let flag = al_project::cancel::CancelFlag::default();
-        flag.cancel();
         let before = pass_work(&ws).references;
         al_project::cancel::run_with(&flag, || {
-            super::references(&ws, &uri, at, true).unwrap();
+            super::references_with(&ws, &uri, at, true, true, || {
+                if pass_work(&ws).references - before == 3 {
+                    flag.cancel();
+                }
+                al_project::cancel::cancelled()
+            })
+            .unwrap();
         });
-        assert_eq!(pass_work(&ws).references - before, 1);
+        assert!(flag.is_set());
+        assert_eq!(pass_work(&ws).references - before, 3);
         let before = pass_work(&ws).references;
         super::references(&ws, &uri, at, true).unwrap();
         assert_eq!(pass_work(&ws).references - before, 31);
