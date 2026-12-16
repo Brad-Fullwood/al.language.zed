@@ -80,8 +80,17 @@ pub enum RecordError {
 enum FieldFilter {
     /// Exact single value (SetRange with lo == hi).
     Range(Value, Value),
-    /// Parsed BC filter expression (SetFilter).
-    Expr(FilterExpr),
+    /// Parsed BC filter expression (SetFilter) and the text it was parsed from.
+    Expr(FilterExpr, String),
+}
+
+/// What a field's filter was set from, for `GetFilter` and error texts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterSource {
+    /// `SetRange` bounds, equal for a single value.
+    Range(Value, Value),
+    /// The `SetFilter` text after its placeholders were filled in.
+    Text(String),
 }
 
 impl FieldFilter {
@@ -95,7 +104,7 @@ impl FieldFilter {
                 field_cmp(value, lo).is_some_and(|o| o.is_ge())
                     && field_cmp(value, hi).is_some_and(|o| o.is_le())
             }
-            FieldFilter::Expr(expr) => filter::matches(expr, value),
+            FieldFilter::Expr(expr, _) => filter::matches(expr, value),
         }
     }
 }
@@ -862,6 +871,21 @@ impl MockRecord {
         view.iter_pos = None;
     }
 
+    /// Each filtered field of the view in field number order, with what its
+    /// filter was set from.
+    pub fn filter_sources_in(&self, view: &RecordView) -> Vec<(FieldNo, FilterSource)> {
+        view.filters
+            .iter()
+            .map(|(&field, filter)| {
+                let source = match filter {
+                    FieldFilter::Range(low, high) => FilterSource::Range(low.clone(), high.clone()),
+                    FieldFilter::Expr(_, text) => FilterSource::Text(text.clone()),
+                };
+                (field, source)
+            })
+            .collect()
+    }
+
     pub fn set_range(&mut self, field: FieldNo, low: Value, high: Value) {
         self.with_default_view(|table, view| table.set_range_in(view, field, low, high));
     }
@@ -886,7 +910,8 @@ impl MockRecord {
     ) -> Result<(), RecordError> {
         let parsed =
             filter::parse(expr).map_err(|e| RecordError::FilterParse(field, e.to_string()))?;
-        view.filters.insert(field, FieldFilter::Expr(parsed));
+        view.filters
+            .insert(field, FieldFilter::Expr(parsed, expr.to_string()));
         view.iter_set.clear();
         view.iter_pos = None;
         Ok(())

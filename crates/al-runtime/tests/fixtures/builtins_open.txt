@@ -15,32 +15,9 @@ no-server-row	global.maximum	the Microsoft compiler refuses the call (AL0118), s
 no-server-row	global.minimum	the Microsoft compiler refuses the call (AL0118), so the server has no such builtin
 no-server-row	global.random	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
 no-server-row	global.randomize	the result changes per call (clock, random number or new Guid), so one server row cannot pin it
-no-server-row	record.init	record methods are left for a later slice
-no-server-row	record.insert	record methods are left for a later slice
-no-server-row	record.modify	record methods are left for a later slice
-no-server-row	record.delete	record methods are left for a later slice
-no-server-row	record.get	record methods are left for a later slice
-no-server-row	record.setrange	record methods are left for a later slice
-no-server-row	record.setfilter	record methods are left for a later slice
-no-server-row	record.findset	record methods are left for a later slice
-no-server-row	record.findfirst	record methods are left for a later slice
-no-server-row	record.findlast	record methods are left for a later slice
-no-server-row	record.find	record methods are left for a later slice
-no-server-row	record.next	record methods are left for a later slice
-no-server-row	record.count	record methods are left for a later slice
-no-server-row	record.countapprox	record methods are left for a later slice
-no-server-row	record.isempty	record methods are left for a later slice
-no-server-row	record.reset	record methods are left for a later slice
-no-server-row	record.setcurrentkey	record methods are left for a later slice
-no-server-row	record.deleteall	record methods are left for a later slice
-no-server-row	record.calcfields	record methods are left for a later slice
-no-server-row	record.calcsums	record methods are left for a later slice
-no-server-row	record.modifyall	record methods are left for a later slice
-no-server-row	record.ascending	record methods are left for a later slice
-no-server-row	record.rename	record methods are left for a later slice
-no-server-row	record.testfield	record methods are left for a later slice
-no-server-row	record.validate	record methods are left for a later slice
-no-server-row	record.istemporary	record methods are left for a later slice
+no-server-row	record.setfilter	the SetFilter server rows also call GetFilter, so none passes until GetFilter runs locally
+no-server-row	record.countapprox	unmeasured: the probe has no CountApprox case, and the server value is an estimate
+no-server-row	record.calcfields	unmeasured: the probe tables declare no FlowField, so the server rows have no CalcFields case
 no-server-row	jsonobject.values	no case in the first slice
 no-server-row	jsonobject.getbiginteger	no case in the first slice
 no-server-row	jsonobject.getcode	no case in the first slice
@@ -59,45 +36,6 @@ differ	decimal.precision	Dec / 3 * 3 gives 10 where the server gives 9.999999999
 differ	json.array.indexof	JsonArray.IndexOf of a JsonValue holding 2 gives 1 where the server gives -1
 differ	json.decimal.writeto	JsonObject.WriteTo writes a Decimal normalized (1.5) where the server keeps its scale (1.50, 1000000.0)
 
-differ	rec.get.miss	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.get.miss.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.get.miss.intkey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.get.miss.twokey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.insert.dup	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.insert.dup.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.insert.dup.twokey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.insert.dup.intkey	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.modify.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.modify.missing.nocap	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.delete.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.findfirst.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
-differ	rec.findfirst.miss.filter	the server says there is no record within the filter and lists the filters (DB:NothingInsideFilter), the local text is invented and has no code
-differ	rec.findfirst.miss.twofilters	the server says there is no record within the filter and lists the filters (DB:NothingInsideFilter), the local text is invented and has no code
-differ	rec.findfirst.miss.nocap	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
-differ	rec.findlast.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
-differ	rec.findset.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
-differ	rec.find.minus.miss	the server says the table is empty (DB:TableIsEmpty), the local text is invented and has no code
-differ	rec.find.eq.miss	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.testfield.empty.text	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.inserted	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.int	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.decimal	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.date	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.bool	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.option	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.nokey	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.nocap	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.empty.twokey	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.text	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.int	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.nocap	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.bool	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.date	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.emptyexpected	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.validate.relation.miss	the server text names the table and field captions, the local text the names, and the local error has no code
-differ	rec.rename.existing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.rename.existing.if	Rename to an existing key raises on the server even when its value is used, the local runtime returns false
-differ	rec.rename.missing	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
 differ	filter.openupper	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.openlower	the server accepts this filter form, the local parser refuses it with a plain error
 differ	filter.empty	the server accepts this filter form, the local parser refuses it with a plain error
@@ -113,22 +51,10 @@ differ	evaluate.date.w	the server reads a day number, t (today) and w (work date
 differ	format.int.3	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
 differ	format.int.4	formats 3 and 4 do not exist for an Integer on the server, the local runtime renders them
 differ	rec.insert.dup.deferred	the server raises a duplicate Insert used as a statement at the next database call on the table, the local runtime raises it at once
-differ	rec.insert.dup.deferred.flushed	the record error text follows the server form with table and field captions and the key values, the local text is invented and has no code
-differ	rec.rename.existing.used	Rename to an existing key raises on the server even when its value is used, the local runtime returns false
-differ	asserterror.noerror.text	the server text is "An error was expected inside an ASSERTERROR statement.", the local text differs
 
 # Fixture rows the local runtime reports as not run locally (tagged gap), with the reason it gives.
 gap	session.globallanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: GlobalLanguage)
 gap	session.windowslanguage	not run locally: a call to a procedure the workspace does not declare (procedure not found: WindowsLanguage)
-differ	rec.testfield.wrong.option	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-differ	rec.testfield.wrong.enum	the TestField text names the table and field captions and the key, the local text names the field and table as written and no key, and has no code
-gap	rec.fielderror.plain	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
-gap	rec.fielderror.text	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
-gap	rec.fielderror.value	Record.FieldError is not implemented (not run locally: unbound identifier: Description)
-gap	rec.fielderror.nocap	Record.FieldError is not implemented (not run locally: unbound identifier: Name)
-gap	rec.tablecaption	Record.TableCaption is not implemented (not run locally: a call to object 'RI', which the workspace does not declare)
-gap	rec.fieldcaption	Record.FieldCaption is not implemented (not run locally: unbound identifier: Description)
-gap	rec.tablename	Record.TableName is not implemented (not run locally: a call to object 'RI', which the workspace does not declare)
 gap	filter.spaces.around	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
 gap	filter.range.spaces	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
 gap	filter.or	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
@@ -256,7 +182,6 @@ gap	rec.reset	Record.GetFilters is not implemented (not run locally: a call to o
 gap	rec.copy	Record.GetFilter is not implemented, and Record.Copy is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
 gap	rec.transferfields	Record.TransferFields is not implemented (not run locally: a call to object 'FR2', which the workspace does not declare)
 gap	rec.mark	Record.Mark is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
-gap	rec.fieldno	Record.FieldNo is not implemented (not run locally: unbound identifier: Txt)
 gap	rec.getfilter.range	Record.GetFilter is not implemented (not run locally: unbound identifier: Amount)
 gap	rec.getfilter.date	Record.GetFilter is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)
 gap	rec.getfilters.order	Record.GetFilters is not implemented (not run locally: a call to object 'FR', which the workspace does not declare)

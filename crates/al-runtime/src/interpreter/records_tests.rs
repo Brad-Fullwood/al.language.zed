@@ -512,10 +512,12 @@ fn insert_duplicate_key_errors() {
         vec![],
     );
     match r {
-        Eval::Error(e) => assert!(
-            e.message.to_lowercase().contains("duplicate"),
-            "expected duplicate-key error, got: {}",
-            e.message
+        Eval::Error(e) => assert_eq!(
+            (e.message.as_str(), e.code.as_deref()),
+            (
+                "The record in table Item already exists. Identification fields and values: No.='1'",
+                Some("DB:RecordExists")
+            )
         ),
         other => panic!("expected Error, got {other:?}"),
     }
@@ -2096,10 +2098,7 @@ fn statement_position_findfirst_miss_errors() {
         vec![],
     );
     let message = error_message(result);
-    assert!(
-        message.contains("no 'Num' record matches"),
-        "got: {message}"
-    );
+    assert_eq!(message, "The Num table is empty.");
 }
 
 #[test]
@@ -3607,9 +3606,9 @@ fn textbuilder_guids_rename_and_testfield_run_locally() {
         "{empty}"
     );
     let wrong = error_message(call("TestFieldValue"));
-    assert!(
-        wrong.contains("Description must be equal to 'Table' in Item. Current value is 'Chair'."),
-        "{wrong}"
+    assert_eq!(
+        wrong,
+        "Description must be equal to 'Table'  in Item: No.=. Current value is 'Chair'."
     );
 }
 
@@ -4113,9 +4112,11 @@ fn rename_code_sees_the_new_key_as_rec_and_the_stored_row_as_xrec() {
     );
     let refused = error_message(call("RenameToShortKey"));
     assert!(refused.contains("AB is too short"), "{refused}");
+    // Server rows rec.rename.existing.if and rec.rename.existing.used: a
+    // Rename onto a key the table holds raises even where its value is used.
     assert_eq!(
-        ok(call("FailedRenameKeepsTheOldKey")),
-        Value::Code("OLD".into())
+        error_message(call("FailedRenameKeepsTheOldKey")),
+        "The record in table Renamed Member already exists. Identification fields and values: No.='TAKEN'"
     );
 }
 

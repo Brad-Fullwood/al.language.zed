@@ -709,11 +709,12 @@ fn eval_asserterror(
         // semantics treat Exit as control flow that bypasses the assertion.
         // Break/Continue are loop control flow — likewise pass them through.
         cf @ (Eval::Exit(_) | Eval::Break | Eval::Continue) => cf,
+        // Server row asserterror.noerror.text.
         Eval::Normal(_) => Eval::Error(ErrorInfo {
-            message: "asserterror: expected an error to be raised, but none was".to_string(),
+            message: "An error was expected inside an ASSERTERROR statement.".to_string(),
             error_type: Some("AssertError".to_string()),
             source: None,
-            code: None,
+            code: Some("AssertError".to_string()),
         }),
     }
 }
@@ -1680,7 +1681,7 @@ mod tests {
         );
         if let Eval::Error(e) = eval {
             assert!(
-                e.message.contains("expected") || e.message.contains("none was"),
+                e.message == "An error was expected inside an ASSERTERROR statement.",
                 "error message should mention 'expected': {}",
                 e.message
             );

@@ -361,6 +361,8 @@ fn local_family(fixture_local: &str) -> Option<&'static str> {
         "jsonvalue"
     } else if declared.starts_with("enum") {
         "enum"
+    } else if declared.starts_with("record") {
+        "record"
     } else {
         return None;
     };

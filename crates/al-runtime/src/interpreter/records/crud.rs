@@ -21,6 +21,7 @@ use crate::mock::record::{FieldNo, RecordView};
 
 use super::field_access::{record_value_on, x_rec_of};
 use super::helpers::{node_text, optional_boolean, render_filter_value, require_no_args};
+use super::messages;
 use super::relations::{RelationIndex, RenameCascade};
 use super::store::{ensure_store, records_disabled_error, records_enabled, RecordStore, TableRef};
 use super::validate::{
@@ -56,6 +57,11 @@ pub const RECORD_METHODS: &[&str] = &[
     "testfield",
     "validate",
     "istemporary",
+    "tablecaption",
+    "tablename",
+    "fieldcaption",
+    "fieldno",
+    "fielderror",
 ];
 
 /// True if `method` is a record API method implemented by the local runtime.
@@ -132,6 +138,12 @@ pub(crate) fn dispatch_record_method(
     }
     if lower == "istemporary" {
         return Eval::Normal(Value::Boolean(table.temp_owner.is_some()));
+    }
+    if matches!(
+        lower.as_str(),
+        "tablecaption" | "tablename" | "fieldcaption" | "fieldno" | "fielderror"
+    ) {
+        return dispatch_names(table, handle, &lower, &nodes, source, stack, ctx);
     }
     // Validate(Field[, Value]): the first argument names a field.
     if lower == "validate" {
@@ -279,6 +291,66 @@ pub(crate) fn dispatch_record_method(
             result
         }
         None => operate(ctx),
+    }
+}
+
+/// `TableCaption()`, `TableName()`, `FieldCaption(Field)`, `FieldNo(Field)`
+/// and `FieldError(Field[, Text])`. The field argument names a field and is
+/// not evaluated.
+fn dispatch_names(
+    table: &TableRef,
+    handle: u64,
+    method: &str,
+    nodes: &[Node<'_>],
+    source: &[u8],
+    stack: &mut ScopeStack,
+    ctx: &mut DispatchCtx,
+) -> Eval {
+    let text = match (method, nodes) {
+        ("fielderror", [_, text]) => match eval_expr(*text, source, stack, ctx) {
+            Eval::Normal(Value::Text(text) | Value::Code(text)) => Some(text),
+            Eval::Normal(other) => {
+                return eval_error(format!(
+                    "FieldError expects Text as its second argument, got {}",
+                    other.type_name()
+                ))
+            }
+            other => return other,
+        },
+        _ => None,
+    };
+    let key = match ensure_store(ctx, table) {
+        Ok(key) => key,
+        Err(error) => return crate::interpreter::unsupported_error(error),
+    };
+    let store = ctx.records.get(&key).expect("store just ensured");
+    let field = match (method, nodes) {
+        ("tablecaption" | "tablename", []) => None,
+        ("fieldcaption" | "fieldno", [field]) | ("fielderror", [field] | [field, _]) => {
+            match store.resolve_field(&node_text(*field, source)) {
+                Ok(field) => Some(field),
+                Err(error) => return eval_error(format!("{method}: {error}")),
+            }
+        }
+        _ => return eval_error(format!("{method}: wrong number of arguments")),
+    };
+    match (method, field) {
+        ("tablecaption", _) => Eval::Normal(Value::Text(store.captions.table().to_string())),
+        ("tablename", _) => Eval::Normal(Value::Text(store.record.table_name.clone())),
+        ("fieldcaption", Some(field)) => Eval::Normal(Value::Text(store.captions.field(field))),
+        ("fieldno", Some(field)) => Eval::Normal(Value::Integer(i64::from(field))),
+        (_, Some(field)) => {
+            let fresh_view;
+            let view = match store.views.get(&handle) {
+                Some(view) => view,
+                None => {
+                    fresh_view = store.record.new_view();
+                    &fresh_view
+                }
+            };
+            messages::field_error(store, view, field, text.as_deref(), ctx)
+        }
+        _ => unreachable!("every name method without a field returned above"),
     }
 }
 
@@ -570,12 +642,15 @@ fn dispatch_rename(
             Err(reason) => return eval_error(format!("Rename: {reason}")),
         },
     };
-    let failed = |error: crate::mock::record::RecordError| {
-        if stmt_position {
-            eval_error(format!("Rename: {error}"))
-        } else {
-            Eval::Normal(Value::Boolean(false))
+    // A Rename to a key the table holds raises even where its value is used
+    // (server rows rec.rename.existing.if and rec.rename.existing.used).
+    let failed = |store: &RecordStore, error: crate::mock::record::RecordError| match error {
+        crate::mock::record::RecordError::DuplicateKey => messages::record_exists(store, &new_key),
+        crate::mock::record::RecordError::NotFound if stmt_position => {
+            messages::record_not_found(store, &old_key)
         }
+        error if stmt_position => eval_error(format!("Rename: {error}")),
+        _ => Eval::Normal(Value::Boolean(false)),
     };
 
     let trigger = table_code::TableCode::Trigger("OnRename");
@@ -593,7 +668,7 @@ fn dispatch_rename(
     store.put_view(handle, view);
     let pending = match started {
         Ok(pending) => pending,
-        Err(error) => return failed(error),
+        Err(error) => return failed(store, error),
     };
 
     let mut code_result = raise_table_event(
@@ -635,7 +710,7 @@ fn dispatch_rename(
     };
     store.put_view(handle, view);
     if let Err(error) = finished {
-        return failed(error);
+        return failed(store, error);
     }
     if let Err(error) = cascade_rename(&key, &cascades, &old_key, &new_key, ctx) {
         return eval_error(format!("Rename: {error}"));
@@ -798,23 +873,37 @@ fn run_record_method(
     // Map a mutation failure with BC statement/expression semantics:
     // a statement-position failure raises; `if Rec.Insert() then` takes the
     // false branch. Capability errors (trigger execution) always raise.
-    let mutation_result = |method: &str, result: Result<(), RecordError>| match result {
+    let mutation_result = |method: &str,
+                           store: &RecordStore,
+                           view: &RecordView,
+                           result: Result<(), RecordError>| match result {
         Ok(()) => Eval::Normal(Value::Boolean(true)),
         Err(error @ RecordError::TriggerExecutionUnsupported(_)) => {
             crate::interpreter::unsupported_error(format!("{method}: {error}"))
+        }
+        Err(RecordError::DuplicateKey) if stmt_position => {
+            messages::record_exists(store, &messages::buffer_key(store, view))
+        }
+        Err(RecordError::NotFound) if stmt_position => {
+            messages::record_not_found(store, &messages::buffer_key(store, view))
         }
         Err(error) if stmt_position => eval_error(format!("{method}: {error}")),
         Err(_) => Eval::Normal(Value::Boolean(false)),
     };
     // A find-class miss errors in statement position and yields false in
-    // expression position.
-    let find_result = |method: &str, table: &str, found: Result<bool, RecordError>| match found {
+    // expression position. `Find('=')` looks for the buffer's key, the other
+    // forms for any row within the filters.
+    let find_result = |method: &str,
+                       store: &RecordStore,
+                       view: &RecordView,
+                       found: Result<bool, RecordError>| match found {
         Ok(true) => Eval::Normal(Value::Boolean(true)),
-        Ok(false) if stmt_position => eval_error(format!(
-            "{method}: no '{table}' record matches the current filters"
-        )),
+        Ok(false) if stmt_position && method == "Find=" => {
+            messages::record_not_found(store, &messages::buffer_key(store, view))
+        }
+        Ok(false) if stmt_position => messages::nothing_found(store, view),
         Ok(false) => Eval::Normal(Value::Boolean(false)),
-        Err(error) => eval_error(format!("{method}: {error}")),
+        Err(error) => eval_error(format!("{}: {error}", method.trim_end_matches('='))),
     };
 
     match lower {
@@ -842,17 +931,27 @@ fn run_record_method(
         },
         "insert" => match optional_boolean("Insert", &values) {
             Ok(run_trigger) if store.temporary => {
-                mutation_result("Insert", insert_temporary(store, view, run_trigger))
+                let result = insert_temporary(store, view, run_trigger);
+                mutation_result("Insert", store, view, result)
             }
-            Ok(run_trigger) => mutation_result("Insert", store.record.insert_in(view, run_trigger)),
+            Ok(run_trigger) => {
+                let result = store.record.insert_in(view, run_trigger);
+                mutation_result("Insert", store, view, result)
+            }
             Err(error) => eval_error(error),
         },
         "modify" => match optional_boolean("Modify", &values) {
-            Ok(run_trigger) => mutation_result("Modify", store.record.modify_in(view, run_trigger)),
+            Ok(run_trigger) => {
+                let result = store.record.modify_in(view, run_trigger);
+                mutation_result("Modify", store, view, result)
+            }
             Err(error) => eval_error(error),
         },
         "delete" => match optional_boolean("Delete", &values) {
-            Ok(run_trigger) => mutation_result("Delete", store.record.delete_in(view, run_trigger)),
+            Ok(run_trigger) => {
+                let result = store.record.delete_in(view, run_trigger);
+                mutation_result("Delete", store, view, result)
+            }
             Err(error) => eval_error(error),
         },
         "get" => {
@@ -885,12 +984,13 @@ fn run_record_method(
                     ));
                 }
             };
-            match store.record.get_in(view, key_values) {
+            let fields = store.record.primary_key_fields().to_vec();
+            match store.record.get_in(view, key_values.clone()) {
                 Ok(()) => Eval::Normal(Value::Boolean(true)),
-                Err(_) if stmt_position => eval_error(format!(
-                    "Get: the record does not exist in table '{}'",
-                    store.record.table_name
-                )),
+                Err(_) if stmt_position => messages::record_not_found(
+                    store,
+                    &fields.into_iter().zip(key_values).collect::<Vec<_>>(),
+                ),
                 Err(_) => Eval::Normal(Value::Boolean(false)),
             }
         }
@@ -960,22 +1060,22 @@ fn run_record_method(
             {
                 return eval_error("FindSet: expects up to two optional Boolean arguments");
             }
-            let table = store.record.table_name.clone();
-            find_result("FindSet", &table, store.record.find_first_in(view))
+            let found = store.record.find_first_in(view);
+            find_result("FindSet", store, view, found)
         }
         "findfirst" => {
             if let Err(error) = require_no_args("FindFirst", &values) {
                 return eval_error(error);
             }
-            let table = store.record.table_name.clone();
-            find_result("FindFirst", &table, store.record.find_first_in(view))
+            let found = store.record.find_first_in(view);
+            find_result("FindFirst", store, view, found)
         }
         "findlast" => {
             if let Err(error) = require_no_args("FindLast", &values) {
                 return eval_error(error);
             }
-            let table = store.record.table_name.clone();
-            find_result("FindLast", &table, store.record.find_last_in(view))
+            let found = store.record.find_last_in(view);
+            find_result("FindLast", store, view, found)
         }
         "find" => {
             let which = match values.as_slice() {
@@ -983,8 +1083,9 @@ fn run_record_method(
                 [Value::Text(which)] | [Value::Code(which)] => which.as_str(),
                 _ => return eval_error("Find: expects at most one Text or Code argument"),
             };
-            let table = store.record.table_name.clone();
-            find_result("Find", &table, store.record.find_in(view, which))
+            let found = store.record.find_in(view, which);
+            let method = if which == "=" { "Find=" } else { "Find" };
+            find_result(method, store, view, found)
         }
         "next" => {
             let steps = match values.as_slice() {
@@ -1342,10 +1443,9 @@ mod tests {
             Value::Boolean(false)
         );
         match run_sources(&sources, "Setup Tests", "GetStatementOnEmptyTable") {
-            Eval::Error(error) => assert!(
-                error.message.contains("does not exist in table"),
-                "unexpected message: {}",
-                error.message
+            Eval::Error(error) => assert_eq!(
+                error.message,
+                "The T does not exist. Identification fields and values: No=''"
             ),
             other => panic!("expected an interpreter error, got {other:?}"),
         }
@@ -1364,7 +1464,10 @@ mod tests {
         assert_eq!(ok(run("FindEqualThenNext")), Value::Integer(2));
         assert_eq!(ok(run("FindNextLarger")), Value::Integer(2));
         for (proc, text) in [
-            ("FindMissInStatement", "no 'Price Line' record matches"),
+            (
+                "FindMissInStatement",
+                "The Price Line does not exist. Identification fields and values: Item No.='A',Line No.='3'",
+            ),
             (
                 "FindEmptyString",
                 "invalid character in the Find expression ''",
