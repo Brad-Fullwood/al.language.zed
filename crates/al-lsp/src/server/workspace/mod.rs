@@ -1214,7 +1214,7 @@ pub(crate) fn effective_nuget_feeds(
             if !acceptable {
                 warn!(
                     feed = %feed.name,
-                    url = %feed.url,
+                    url = %al_bc::launch::url_for_log(&feed.url),
                     "Ignoring a NuGet feed that is neither https nor http to loopback"
                 );
             }

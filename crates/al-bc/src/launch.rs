@@ -402,6 +402,34 @@ pub fn without_user_info(server: &str) -> String {
     }
 }
 
+/// `url` for a log line or an error message: user information replaced by
+/// `***`, and the query and fragment dropped, as either can carry a signature
+/// or a token. The scheme, host, port and path stay.
+#[must_use]
+pub fn url_for_log(url: &str) -> String {
+    let mut text = without_user_info(url);
+    if let Some(end) = text.find(['?', '#']) {
+        text.truncate(end);
+    }
+    text
+}
+
+/// `error` with its URL reduced as [`url_for_log`] reduces it, so neither the
+/// error's text nor a log line of it carries user information or a query.
+#[must_use]
+pub fn reqwest_error_for_log(error: reqwest::Error) -> reqwest::Error {
+    let Some(mut url) = error.url().cloned() else {
+        return error;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_password(None);
+        let _ = url.set_username("***");
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    error.with_url(url)
+}
+
 /// The reason `server` is refused, or `None` when [`is_safe_http_server`] accepts it.
 #[must_use]
 pub fn server_refusal(server: &str) -> Option<&'static str> {
@@ -1058,6 +1086,24 @@ mod tests {
         let mut cfg = onprem_config();
         cfg.server_instance = Some("..".to_string());
         assert!(cfg.dev_packages_url(&make_dep()).is_none());
+    }
+
+    #[test]
+    fn a_url_for_a_log_keeps_its_host_and_path_only() {
+        let mut url = url::Url::parse("https://feed.example/v3/index.json").unwrap();
+        url.set_username("someone").unwrap();
+        url.set_password(Some("PASSMARK")).unwrap();
+        url.set_query(Some("sig=QUERYMARK"));
+        url.set_fragment(Some("FRAGMARK"));
+        assert_eq!(
+            url_for_log(url.as_str()),
+            "https://***@feed.example/v3/index.json"
+        );
+        assert_eq!(url_for_log("feed.example/a#b"), "feed.example/a");
+        assert_eq!(
+            url_for_log("https://feed.example/a"),
+            "https://feed.example/a"
+        );
     }
 
     #[test]

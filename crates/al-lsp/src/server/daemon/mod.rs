@@ -713,6 +713,17 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// A request id for a log line: a number as it is, any other id by its type
+/// and size, as a client chooses its text.
+fn request_id_for_log(id: &serde_json::Value) -> String {
+    match id {
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => format!("a string of {} bytes", text.len()),
+        serde_json::Value::Null => "none".to_string(),
+        _ => "not a number or string".to_string(),
+    }
+}
+
 async fn handle_connection(
     stream: LocalSocketStream,
     workspace: Arc<Workspace>,
@@ -763,7 +774,10 @@ async fn handle_connection(
                 // error to `handle_connection` and the original malformed-JSON
                 // reason would be lost — only a generic "connection error" would
                 // surface. Logging first preserves the diagnostic either way.
-                tracing::warn!(error = %e, "daemon: malformed JSON-RPC request");
+                tracing::warn!(
+                    reason = %al_symbols::oauth::json_error_position(&e),
+                    "daemon: malformed JSON-RPC request"
+                );
                 if !write_frame(
                     &mut *writer.lock().await,
                     &error_frame(
@@ -787,7 +801,11 @@ async fn handle_connection(
         let req = match serde_json::from_value::<Request>(raw_message) {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(error = %e, "daemon: invalid JSON-RPC request object");
+                tracing::warn!(
+                    reason = %al_symbols::oauth::json_error_position(&e),
+                    id = %request_id_for_log(&echo_id),
+                    "daemon: invalid JSON-RPC request object"
+                );
                 if !write_frame(
                     &mut *writer.lock().await,
                     &error_frame(

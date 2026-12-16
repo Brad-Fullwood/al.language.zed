@@ -24,8 +24,9 @@ const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BcServerError {
+    /// The URL in the error has no user information, query or fragment.
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("Authentication failed (HTTP {status}): {message}")]
     AuthenticationFailed { status: u16, message: String },
     #[error("Package not found: {name} {version}")]
@@ -42,6 +43,12 @@ pub enum BcServerError {
     OAuth(#[from] oauth::OAuthError),
     #[error("BC server client state lock '{0}' is poisoned")]
     StatePoisoned(&'static str),
+}
+
+impl From<reqwest::Error> for BcServerError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(al_bc::launch::reqwest_error_for_log(error))
+    }
 }
 
 /// Callback for displaying authentication messages (device code URL, etc.) to the user.
@@ -199,7 +206,7 @@ impl BcServerClient {
         dep: &AppDependency,
         dest: &Path,
     ) -> Result<PathBuf, BcServerError> {
-        debug!(url = %url, package = %dep.name, "Downloading from BC server");
+        debug!(url = %al_bc::launch::url_for_log(url), package = %dep.name, "Downloading from BC server");
         let response = self.send_with_retry(url, dep).await?;
         let status = response.status().as_u16();
 
@@ -297,6 +304,7 @@ impl BcServerClient {
                     return Ok(response);
                 }
                 Err(error) if attempt + 1 < MAX_ATTEMPTS => {
+                    let error = al_bc::launch::reqwest_error_for_log(error);
                     let retry_after = std::time::Duration::from_millis(200 * (1u64 << attempt));
                     warn!(
                         package = %dep.name,

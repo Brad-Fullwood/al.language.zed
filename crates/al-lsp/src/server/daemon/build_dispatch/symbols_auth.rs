@@ -292,13 +292,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                 &tenant,
                 &settings,
                 al_symbols::oauth::SignInMode::Auto,
-                move |msg| {
-                    if let Ok(mut guard) = msgs_clone.lock() {
-                        guard.push(msg.to_string());
-                    }
-                    tracing::info!("{msg}");
-                    al_symbols::oauth::announce(msg);
-                },
+                sign_in_sink(msgs_clone),
             )
             .await
             {
@@ -342,6 +336,19 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         }
     }
 }
+/// Where a sign-in message goes: the response's `messages` and stderr, the
+/// interactive channels. The log notes only that one was sent, because the
+/// text can hold a device code or a sign-in URL.
+fn sign_in_sink(messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> impl Fn(&str) {
+    move |msg| {
+        if let Ok(mut guard) = messages.lock() {
+            guard.push(msg.to_string());
+        }
+        al_symbols::oauth::log_sign_in_message(msg);
+        al_symbols::oauth::announce(msg);
+    }
+}
+
 pub(in crate::server::daemon) fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
     let mut tenants = Vec::new();
     if let Ok(guard) = workspace.project.try_read() {
@@ -452,7 +459,10 @@ async fn download_dependency_wave(
         let client = match al_symbols::bc_server::BcServerClient::new(
             auth,
             cfg.tenant.clone(),
-            std::sync::Arc::new(|msg| tracing::info!("{msg}")),
+            std::sync::Arc::new(|msg: &str| {
+                al_symbols::oauth::log_sign_in_message(msg);
+                al_symbols::oauth::announce(msg);
+            }),
             effective_insecure_tls(cfg, &authorization),
         ) {
             Ok(c) => c,
@@ -1429,6 +1439,47 @@ mod tests {
             std::fs::write(file, b"{}").unwrap();
         }
         (ws, files)
+    }
+
+    /// A mock sign-in prompt with a made up code reaches the response's
+    /// messages, and the log notes only that a message was sent.
+    #[test]
+    fn a_sign_in_prompt_reaches_the_client_and_not_the_log() {
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+            type Writer = CapturedLog;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let sink = sign_in_sink(std::sync::Arc::clone(&messages));
+            sink("Open https://microsoft.com/devicelogin and enter code: USERMARK");
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        assert!(messages.lock().unwrap()[0].contains("USERMARK"));
+        assert!(text.contains("a sign-in message was sent"), "{text}");
+        assert!(!text.contains("USERMARK"), "{text}");
+        assert!(!text.contains("devicelogin"), "{text}");
     }
 
     #[tokio::test]
