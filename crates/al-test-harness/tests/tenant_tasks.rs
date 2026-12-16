@@ -94,6 +94,7 @@ impl Sandbox {
             ("XDG_RUNTIME_DIR", at("run")),
             ("XDG_DATA_HOME", at("data")),
             ("XDG_CACHE_HOME", at("cache")),
+            ("AL_LSP_CACHE_DIR", at("cache/al-lsp")),
             ("XDG_CONFIG_HOME", at("config")),
             ("BC_TENANTS_FILE", at("tenants.json")),
             ("BC_ACCESS_TOKEN", FOREIGN_TOKEN.to_string()),
@@ -368,7 +369,6 @@ fn each_refusal_names_its_own_reason() {
     }
 }
 
-/// An on-premises server has no Entra tenant, so there is nothing to ask.
 /// Sign-out through the CLI, the daemon and MCP with a tenant that is empty,
 /// of the wrong type or listed nowhere. Two made up sign-ins are cached and
 /// stay until a clear with no tenant, which signs out of both.
@@ -504,10 +504,17 @@ fn a_detached_download_returns_the_sign_in_command() {
             "{row}"
         );
     }
-    let log = std::fs::read_to_string(sandbox.root.join("data/al-lsp/logs/al-lsp.log")).unwrap();
+    // dirs::data_local_dir uses the sandbox home on macOS and XDG_DATA_HOME on Linux.
+    let data = if cfg!(target_os = "macos") {
+        sandbox.root.join("home/Library/Application Support")
+    } else {
+        sandbox.root.join("data")
+    };
+    let log = std::fs::read_to_string(data.join("al-lsp/logs/al-lsp.log")).unwrap();
     assert!(!log.contains("a sign-in message was sent"), "{log}");
 }
 
+/// An on-premises server has no Entra tenant, so there is nothing to ask.
 #[test]
 fn an_on_premises_project_is_not_asked() {
     let sandbox = Sandbox::new(DEMO);
