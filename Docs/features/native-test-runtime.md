@@ -2,10 +2,10 @@
 
 **Modules:** `crates/al-runtime/src/` (interpreter), `crates/al-test/src/` (routing/execution),
 `crates/al-snapshot/src/`. **Status:** 🟢 pure logic and the supported workspace-record subset run
-natively. Tests that need platform behavior are classified `liveBc` and reported as skipped.
+natively. Tests that need platform behavior are classified `liveBc` and skipped unless live execution is enabled.
 
 A native AL interpreter runs a supported subset of AL test codeunits with no .NET runtime and no
-live Business Central server. Tests that need platform semantics are routed to `liveBc`. Tests that need live BC are classified and reported as skipped. Running them needs a client for BC's SignalR TestRunnerHub (`/dev/TestRunnerHub`), which is not built yet.
+live Business Central server. Tests that need platform semantics are routed to `liveBc`.
 
 ## Pipeline
 
@@ -17,14 +17,30 @@ discover [Test] tests ──► router classifies each test ──► backend ex
 - **Interp** tests (pure logic) run locally on the Rust interpreter.
 - **InterpRecord** tests run locally with an isolated in-memory database when every referenced table
   is defined in the workspace and every operation is in the supported record subset.
-- **LiveBc** classifies HTTP/UI/report/session/transaction/package-table and other platform tests. They are reported as
-  skipped with the message `Skipped: runs on live BC, which needs the TestRunnerHub client (not implemented yet, see
-  Docs/features/native-test-runtime.md)`. Skipped tests do not fail a run. BC runs tests through the SignalR hub
-  `{base}/dev/TestRunnerHub`, and this project has no client for it yet. An earlier version called a `tests/{codeunit}/run` route under `/dev` that BC does not have.
-- **Snapshot** is meant to record breakpoint-sampled state from a live BC test run. The capture and replay steps that
-  start the test run need the same missing TestRunnerHub client and return a "not implemented" error. Replay resolves
-  the recorded indexed test method. Validation and file-to-file diff remain
-  available without BC.
+- **LiveBc** runs platform-dependent tests through Business Central's SignalR
+  `/dev/TestRunnerHub`. Publish the matching app first. The runner opens one
+  session per codeunit and requests the selected methods once each.
+- **Snapshot** records variables at explicit breakpoints while one live test runs.
+  Replay runs the recorded method again. Validation and file comparison work offline.
+
+### Opting in to live execution
+
+Use a trusted project, a sandbox launch configuration and a matching registered
+tenant. Pass `--live --tenant <guid>` to `test-run` or `test-run-all`, or set
+`live: true` and supply the tenant to MCP. Supply a purpose for a customer tenant.
+Without opt-in, local tests still run and the summary counts every live skip.
+The Run Test lens uses `al.runLiveTests` (off by default) and refuses production.
+The CLI also refuses production unless you explicitly pass `--allow-production`.
+
+Use `--company` to override the configured company. The default whole-run limit
+is 30 minutes. Set `--live-timeout-ms` to shorten it. A timeout or client
+disconnect requests `StopTestExecution` and closes the connection, each with
+a two-second limit. BC can finish a method already in progress. A disconnect
+does not guarantee rollback.
+
+A failed assertion exits 1. A selection where nothing ran exits 4. Timeout,
+lost connection and missing transport exit 5, 6 and 7 respectively. Inspect
+`failureKind` in JSON for individual methods. A live run can change server data.
 
 ## The interpreter (`crates/al-runtime`)
 
@@ -348,11 +364,9 @@ al-explorer test-coverage        al-explorer test-classify    al-explorer test-r
 al-explorer test-affected <files...>    al-explorer test-mutate [--files ...] [--parallel]
 al-explorer test-snapshot validate <snapshot>
 al-explorer test-snapshot diff <baseline> <actual>
-# capture: not available yet (needs the TestRunnerHub client, which is not built)
-al-explorer test-snapshot capture <codeunit-id> <codeunit-name> <method> \
+al-explorer test-snapshot capture --tenant <guid> <codeunit-id> <codeunit-name> <method> \
     --bc-version <version> --breakpoint <file:line> --output <snapshot>
-# replay: not available yet (needs the TestRunnerHub client, which is not built)
-al-explorer test-snapshot replay <snapshot> --bc-version <current-version> [--config <name>]
+al-explorer test-snapshot replay --tenant <guid> <snapshot> --bc-version <current-version> [--config <name>]
 ```
 
 `test-run-all --filter` is a case-insensitive method-name glob (`*` matches zero or more
@@ -367,8 +381,8 @@ another one worked, the error lists the replaced and the unchanged files. The re
 history (`test-results`) in both cases. A replaced report keeps its permissions.
 
 MCP `al_runtests` maps to `tests.run_auto`: pure logic and supported workspace records run locally.
-The remaining tests are reported as skipped and need no launch configuration, so `test-run-all` runs every local test
-and exits nonzero only when a local test fails. Its result includes a
+By default the remaining tests are skipped without a launch configuration.
+The result includes a
 `routing` entry per test method with the classifier decision, the actual codeunit backend,
 `runsLocally`, a short execution note, and reasons with their source locations. If live-BC configuration is
 missing, the MCP error still includes the classifications so an agent can separate runnable local
@@ -394,9 +408,8 @@ tests from blocked server tests.
   error instead of being ignored.
 - `MaxStrLen` is exact for bounded `Text[N]` and `Code[N]` variables and parameters. Unbounded text
   and computed expressions have no finite declaration capacity in the native value model.
-- Live capture is not available yet: it needs the TestRunnerHub client, which is not built, and returns a
-  "not implemented" error. The design composes the native debug hub and live test runner, records explicitly
-  configured breakpoint locations plus variables, and fails if BC rejects a breakpoint or the test hits none.
+- Live capture uses the native debugger and test runner. It records variables at
+  configured breakpoints and fails if BC rejects a breakpoint or the test hits none.
   Capture and replay require explicit BC-version metadata because the debug hub does not report it.
   Replay requires the recorded codeunit and method to resolve uniquely in the current workspace,
   recreates the recorded breakpoint conditions, and compares by project-relative file/line rather
@@ -410,5 +423,5 @@ that error, so a test that expects an error does not pass on a gap. The differen
 remain in local runs are listed in [current limitations](../current-limitations.md#native-test-runtime).
 
 `make live-bc-contracts` checks publish, the DAP control loop, snapshot debugging, profiling and the symbol download
-against a tenant and environment you supply. Its live test run is reported SKIP until the TestRunnerHub client exists. The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
+against a tenant and environment you supply. It also runs the live tests, hits a test breakpoint and checks matching and divergent replays. The profile ends with a count of the steps passed, skipped and failed. Its harness test is marked ignored,
 so a plain `cargo test` run does not count it as a pass.

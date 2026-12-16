@@ -1,26 +1,91 @@
-//! Live BC backend: classified, reported as skipped, not run.
+//! Live BC backend: runs tests through the test runner hub of Business Central.
 //!
-//! BC runs tests through the SignalR hub `{base}/dev/TestRunnerHub`, and this
-//! crate has no client for it yet (see [`crate::test_runner`]). `LiveBcMode` keeps the
-//! `liveBc` routing path alive and reports every test routed to it as skipped
-//! with [`LIVE_BC_SKIP_MESSAGE`], so a run that mixes local and live tests still
-//! runs the local ones and does not fail on the live ones. It makes no network
-//! call and needs no launch config.
+//! A run that did not ask for live tests has no server here. `LiveBcMode` then
+//! reports every test routed to it as skipped with [`LIVE_BC_SKIP_MESSAGE`], so
+//! the local tests of the same request still run and nothing connects.
+//!
+//! With a server the codeunits run one after the other whatever
+//! [`RunOptions::parallel`] says. Every codeunit run holds a server session,
+//! and tests of two codeunits can change the same company data.
+
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestMethodResult, TestStatus};
 use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
-use crate::session::{RunOptions, TestEvent, TestSession};
-use crate::test_runner::LIVE_BC_SKIP_MESSAGE;
+use crate::session::{RunOptions, TestEvent, TestId, TestSession};
+use crate::test_runner::{
+    unreached, CodeunitRun, LiveServer, TestRunnerClient, DEFAULT_LIVE_TEST_TIMEOUT,
+    LIVE_BC_SKIP_MESSAGE,
+};
 
 #[derive(Default)]
-pub struct LiveBcMode;
+pub struct LiveBcMode {
+    server: Option<LiveServer>,
+}
 
 impl LiveBcMode {
+    /// Skip every test.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Run the tests on `server`.
+    pub fn on(server: LiveServer) -> Self {
+        Self {
+            server: Some(server),
+        }
+    }
+}
+
+/// The connection of one request. The first failure to get a session stands
+/// for the codeunits after it, so a server that is down is asked once.
+struct LiveRun<'a> {
+    server: &'a LiveServer,
+    test_timeout: Option<Duration>,
+    deadline: Instant,
+    unreachable: Option<TestRunnerError>,
+}
+
+impl LiveRun<'_> {
+    /// The results of `methods`, or of the whole codeunit for `None`. An error
+    /// means the receiver of the events is gone.
+    async fn run(
+        &mut self,
+        codeunit: &SelectedCodeunit,
+        methods: Option<&[String]>,
+        tx: &mpsc::Sender<TestEvent>,
+    ) -> Result<Vec<TestMethodResult>, TestRunnerError> {
+        let run = CodeunitRun {
+            codeunit_id: codeunit.codeunit_id,
+            codeunit_name: &codeunit.codeunit_name,
+            methods,
+            test_timeout: self.test_timeout,
+            deadline: self.deadline,
+        };
+        if let Some(error) = &self.unreachable {
+            return Ok(unreached(&run, error).methods);
+        }
+        let connected = tokio::select! {
+            () = tx.closed() => return Err(TestRunnerError::Cancelled),
+            connected = TestRunnerClient::connect(self.server, self.deadline) => connected,
+        };
+        let client = match connected {
+            Ok(client) => client,
+            Err(error) => {
+                let results = unreached(&run, &error).methods;
+                self.unreachable = Some(error);
+                return Ok(results);
+            }
+        };
+        match client.run_codeunit(run, tx.closed()).await {
+            Ok(result) => Ok(result.methods),
+            Err(TestRunnerError::Cancelled) => Err(TestRunnerError::Cancelled),
+            Err(error) => Ok(unreached(&run, &error).methods),
+        }
     }
 }
 
@@ -51,42 +116,70 @@ fn skipped_result(name: String, codeunit: &SelectedCodeunit) -> TestMethodResult
     }
 }
 
+fn undeclared_result(method: &str, codeunit: &SelectedCodeunit) -> TestMethodResult {
+    TestMethodResult {
+        name: method.to_string(),
+        status: TestStatus::Fail,
+        error: Some(undeclared_method(method, &codeunit.codeunit_name)),
+        duration_ms: None,
+        failure_kind: None,
+    }
+}
+
 impl TestSession for LiveBcMode {
     async fn run(
         &self,
         tests: TestSelection,
-        _opts: RunOptions,
+        opts: RunOptions,
         tx: mpsc::Sender<TestEvent>,
     ) -> Result<(), TestRunnerError> {
-        let (mut total, mut failed, mut skipped) = (0, 0, 0);
+        let mut live = self.server.as_ref().map(|server| LiveRun {
+            server,
+            // A test that waits at a breakpoint is not late.
+            test_timeout: (!server.has_debugger()).then(|| {
+                opts.timeout_ms
+                    .map_or(DEFAULT_LIVE_TEST_TIMEOUT, Duration::from_millis)
+            }),
+            deadline: Instant::now() + server.run_limit(),
+            unreachable: None,
+        });
+        let (mut total, mut passed, mut failed, mut skipped) = (0, 0, 0, 0);
         for codeunit in tests.codeunits() {
-            let mut results = Vec::new();
-            // The whole of a codeunit whose methods are not known (BC would
-            // supply them) is one entry named after the codeunit.
-            for id in codeunit.targets() {
-                let result = match id.method_name.as_deref() {
-                    Some(method) if codeunit.lacks_method(method) => TestMethodResult {
-                        name: method.to_string(),
-                        status: TestStatus::Fail,
-                        error: Some(undeclared_method(method, &codeunit.codeunit_name)),
-                        duration_ms: None,
-                        failure_kind: None,
-                    },
-                    method => skipped_result(
-                        method.unwrap_or(&codeunit.codeunit_name).to_string(),
-                        codeunit,
-                    ),
+            let (missing, wanted): (Vec<_>, Vec<_>) = codeunit
+                .targets()
+                .into_iter()
+                .filter_map(|target| target.method_name)
+                .partition(|method| codeunit.lacks_method(method));
+            let mut results = match &mut live {
+                // The whole of a codeunit whose methods are not known. The
+                // server names them.
+                Some(live) if codeunit.methods.is_none() => live.run(codeunit, None, &tx).await?,
+                Some(_) if wanted.is_empty() => Vec::new(),
+                Some(live) => live.run(codeunit, Some(&wanted), &tx).await?,
+                None if codeunit.methods.is_none() => {
+                    vec![skipped_result(codeunit.codeunit_name.clone(), codeunit)]
+                }
+                None => wanted
+                    .into_iter()
+                    .map(|method| skipped_result(method, codeunit))
+                    .collect(),
+            };
+            results.extend(
+                missing
+                    .iter()
+                    .map(|method| undeclared_result(method, codeunit)),
+            );
+            for result in &results {
+                let id = TestId {
+                    codeunit_id: codeunit.codeunit_id,
+                    codeunit_name: codeunit.codeunit_name.clone(),
+                    method_name: (codeunit.methods.is_some()
+                        || result.name != codeunit.codeunit_name)
+                        .then(|| result.name.clone()),
                 };
                 send_event(&tx, TestEvent::CaseStarted { id: id.clone() }).await?;
-                send_event(
-                    &tx,
-                    TestEvent::CaseResult {
-                        id,
-                        result: result.clone(),
-                    },
-                )
-                .await?;
-                results.push(result);
+                let result = result.clone();
+                send_event(&tx, TestEvent::CaseResult { id, result }).await?;
             }
             let summary = TestCodeunitResult::from_methods(
                 codeunit.codeunit_name.clone(),
@@ -94,6 +187,7 @@ impl TestSession for LiveBcMode {
                 results,
             );
             total += summary.total;
+            passed += summary.passed;
             failed += summary.failed;
             skipped += summary.skipped;
             send_event(
@@ -110,7 +204,7 @@ impl TestSession for LiveBcMode {
             &tx,
             TestEvent::SessionComplete {
                 total,
-                passed: 0,
+                passed,
                 failed,
                 skipped,
             },

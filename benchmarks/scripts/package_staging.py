@@ -82,3 +82,17 @@ def stage_package_set(project: Path, package_source: Path | None) -> list[dict[s
             }
         )
     return metadata
+
+
+def package_problems(project: Path) -> list[str]:
+    """Why a tool that stays inside ``project`` cannot read its package set."""
+    root = project.resolve()
+    folder = project / ".alpackages"
+    problems = []
+    for name in PACKAGE_NAMES:
+        package = folder / name
+        if not package.is_file():
+            problems.append(f"{name} is missing")
+        elif not _is_within(package.resolve(), root):
+            problems.append(f"{name} is a link to a file outside the project")
+    return problems

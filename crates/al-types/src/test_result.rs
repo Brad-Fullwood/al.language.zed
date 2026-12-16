@@ -20,9 +20,14 @@ pub enum TestStatus {
 pub enum TestFailureKind {
     /// The backend stopped waiting for the server before it answered.
     Timeout,
-    /// The run never reached the test: no client, transport error, HTTP 5xx,
-    /// or a response the backend could not match to the request.
+    /// The run never reached the test: no connection, transport error, HTTP
+    /// 5xx, or a response the backend could not match to the request.
     Infrastructure,
+    /// The connection was lost after the run started.
+    Disconnected,
+    /// The server ended the run without running this test, for example because
+    /// the published app does not have it.
+    NotReported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -82,6 +82,12 @@ setting for it.
 | `al.useOfficialCompiler` | boolean\|null | unset (auto) | ✅ three states. Unset builds with Microsoft's `dotnet alc` when the toolchain is found and with the native emitter otherwise. `true` requires `alc` and fails without a toolchain. `false` forces the native emitter, whose known differences from `alc` are in `Docs/current-limitations.md` |
 | `al.dotnetPath` | string\|null | `null` | ✅ the `dotnet` executable for every .NET and `alc` process the toolchain spawns, the setting form of `AL_DOTNET_PATH`, 🔒. A path inside the project is dropped by the extension for the language server and the debug adapter. An `AL_DOTNET_PATH` that reaches al-lsp and names a program inside the project, or reached through a link written inside it, is checked again before each spawn |
 
+## Tests
+
+| Setting | Type | Default | Status |
+| --- | --- | --- | --- |
+| `al.runLiveTests` | boolean | `false` | ✅ the Run Test code lens runs a test that needs Business Central on the server of the first launch configuration, 🔒. Off, the lens reports such a test as skipped. A Production environment is refused either way. The CLI uses `--live` instead |
+
 ## Resource limits & escape hatches
 
 | Setting | Type | Default | Status |

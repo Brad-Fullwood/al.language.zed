@@ -20,6 +20,8 @@ pub mod handlers;
 pub mod hover;
 pub mod lsp;
 pub mod mcp;
+#[cfg(test)]
+mod scratch_config;
 mod trust_cache;
 pub mod workspace;
 

@@ -34,6 +34,30 @@ impl AuthenticateCommand {
     }
 }
 
+/// The options of a command that can run tests on Business Central.
+#[derive(clap::Args)]
+pub struct LiveArgs {
+    /// Run the tests that need Business Central on the server of the launch
+    /// configuration. Without it they are skipped. This executes code there.
+    #[arg(long)]
+    pub live: bool,
+    /// Allow a Production environment
+    #[arg(long = "allow-production", requires = "live")]
+    pub allow_production: bool,
+    /// Company the live tests run in (default: startupCompany of the launch
+    /// configuration, else the server's default company)
+    #[arg(long, requires = "live")]
+    pub company: Option<String>,
+    /// Limit for all live tests together in milliseconds
+    #[arg(
+        long = "live-timeout-ms",
+        value_name = "MS",
+        requires = "live",
+        default_value_t = 1_800_000
+    )]
+    pub live_timeout_ms: u64,
+}
+
 #[derive(Parser)]
 #[command(
     name = "al-explorer",
@@ -644,7 +668,7 @@ Examples:
     },
     /// Discover test codeunits in the workspace
     Tests,
-    /// Run tests in a codeunit using the native or live-BC backend selected by the router
+    /// Run the tests of a codeunit. Tests that need Business Central are skipped without --live
     #[command(name = "test-run")]
     TestRun {
         /// Codeunit object ID to run
@@ -655,9 +679,20 @@ Examples:
         /// Run only this specific test method
         #[arg(long)]
         method: Option<String>,
-        /// Named launch config to use (defaults to first)
+        /// Named launch config of a live run (defaults to first)
         #[arg(long)]
         config: Option<String>,
+        #[command(flatten)]
+        live: LiveArgs,
+        /// Stop in the breakpoints of this debugger: the debug context
+        /// that `debug start` and the launch of the debug adapter print
+        #[arg(
+            long = "debug-context",
+            value_name = "CONTEXT",
+            requires = "live",
+            allow_hyphen_values = true
+        )]
+        debug_context: Option<String>,
     },
     /// Show test coverage summary
     TestCoverage,
@@ -702,13 +737,14 @@ Examples:
         #[arg(long, requires = "codeunit")]
         method: Option<String>,
     },
-    /// Run all discovered tests, optionally writing JUnit/Cobertura output
+    /// Run all discovered tests, optionally writing JUnit/Cobertura output.
+    /// Tests that need Business Central are skipped without --live
     #[command(name = "test-run-all")]
     TestRunAll {
         /// Run codeunits in parallel
         #[arg(long)]
         parallel: bool,
-        /// Per-test timeout in milliseconds (default 30_000)
+        /// Per-test timeout in milliseconds (default 30_000, live tests 120_000)
         #[arg(long)]
         timeout_ms: Option<u64>,
         /// Path to write JUnit XML report
@@ -725,6 +761,11 @@ Examples:
         /// --cobertura-out, writes a dynamic-mode Cobertura doc instead of static.
         #[arg(long)]
         coverage: bool,
+        /// Named launch config of a live run (defaults to first)
+        #[arg(long)]
+        config: Option<String>,
+        #[command(flatten)]
+        live: LiveArgs,
     },
     /// Generate an AL object scaffold (page, report, test)
     Generate {
@@ -948,6 +989,14 @@ mod clap_wiring_tests {
         let mut full = vec!["al-explorer"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
+    }
+
+    #[test]
+    fn debug_context_accepts_a_leading_hyphen() {
+        let cli = parse(&["test-run", "98103", "--live", "--debug-context", "-id@node"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::TestRun { debug_context: Some(id), .. } if id == "-id@node")
+        );
     }
 
     #[test]

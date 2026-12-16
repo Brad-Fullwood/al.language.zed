@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::session_config::BcDebugConfig;
 use super::wire::percent_encode_url;
 
-const AFFINITY_COOKIE: &str = "ApplicationGatewayAffinity";
+pub(super) const AFFINITY_COOKIE: &str = "ApplicationGatewayAffinity";
 const ACTIVITY_ID_HEADER: &str = "d365-bc-client-activity-telemetry-id";
 const SESSION_ID_HEADER: &str = "d365-bc-client-session-telemetry-id";
 const CORRELATION_ID_HEADER: &str = "x-ms-correlation-id";
@@ -404,12 +404,7 @@ fn session_telemetry_id() -> &'static str {
 
 /// Refuse Production unless the caller says it is allowed.
 pub fn guard_production(config: &BcDebugConfig, allow_production: bool) -> Result<()> {
-    let production = config.environment_type.eq_ignore_ascii_case("Production")
-        || config
-            .environment_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case("Production"));
-    if production && !allow_production {
+    if config.is_production() && !allow_production {
         return Err(SnapshotDebuggerError::Production);
     }
     Ok(())

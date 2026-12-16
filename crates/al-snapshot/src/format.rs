@@ -39,7 +39,8 @@ pub struct Snapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
-    /// Numeric breakpoint identifier returned by the BC debug hub.
+    /// Number of the breakpoint in the capture. A live capture counts from 1 in
+    /// the order of the request, see `backends::snapshot` in `al-test`.
     pub breakpoint_id: u32,
     /// Source file path as registered with the debug hub.
     pub file: String,

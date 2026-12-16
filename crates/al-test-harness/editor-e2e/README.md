@@ -24,13 +24,65 @@ stray `pkill` can take down the developer's real editor windows.
 - **podman** (rootless is fine).
 - The `tree-sitter` CLI and Rust's `wasm32-wasip2` target. `drive.sh` rebuilds
   the gitignored `extension.wasm` component and `grammars/al.wasm` from the
-  current checkout before every Zed run, so stale dev-extension artifacts
+  current checkout before each Zed run unless you select `--prebuilt`, so stale dev-extension artifacts
   cannot produce a false pass.
 - `target/debug/al-lsp` (built automatically by `drive.sh` if missing). The
   host-built Linux binary runs as-is inside the Ubuntu container. `container/run-zed.sh`
   copies it, with `al-explorer`, the bridge and a `BUILD` stamp, into the container Zed's
   extension work dir (`dev/`), the place `make install` writes on a host. The extension does not
   look at `PATH`. The Zed assertion checks that the running server is that copy.
+
+## Microsoft compiler and Base Application in Zed
+
+Use local read-only mounts. Nothing from the toolchain or the symbol directory
+is added to the image or the repository. The project and its packages are
+copied into the disposable container. Use a dedicated folder with only the
+five matching Microsoft packages for System, System Application, Business
+Foundation, Base Application and Application.
+
+1. Set `DOTNET_ROOT` to a portable Linux x64 runtime directory with `dotnet`
+   and `host/fxr`. The verified runtime is Microsoft's .NET 10.0.14 tarball.
+   A distribution build can require newer glibc than the Ubuntu image.
+2. Set `AL_TOOL_PATH` to the directory containing `alc.dll` from Microsoft's
+   `Microsoft.Dynamics.BusinessCentral.Development.Tools` package. The verified
+   version is 18.0.43.1464, under `tools/net10.0/any`.
+3. Set `AL_PACKAGE_CACHE_PATH` to the symbol folder. The fixture targets BC 28
+   or later. The verified run used BC 29.1 packages.
+4. Prepare the semantic build of `al-lsp`, its bridge, and `al-explorer`.
+   For a release check, place the matching binaries and `gen-zed-index` in
+   `target/debug`, the release bridge in
+   `target/debug/build/al-semantic-installed/out/bridge` and the release WASM
+   files in `extension.wasm` and `grammars/al.wasm`. Use a disposable checkout.
+
+From the repository root, run the following with those variables exported.
+Omit `--prebuilt` for the normal rebuild of the two WASM files.
+
+```sh
+d=crates/al-test-harness/editor-e2e
+export AL_ZED_IMAGE=localhost/al-zed:toolchain
+podman build --target zed -t "$AL_ZED_IMAGE" -f "$d/container/Containerfile" "$d/container"
+"$d/drive.sh" --prebuilt --toolchain --symbols "$AL_PACKAGE_CACHE_PATH" \
+  --proj-dir "$d/toolchain" --file src/CustomerProbe.Codeunit.al \
+  --keys-file "$d/toolchain-keys.sh" --no-settings-prompt \
+  --out target/toolchain/zed.png
+```
+
+The source deliberately calls a missing method. The check requires the
+compiler to report AL0132 at line 8, column 24, the semantic bridge to finish,
+and Zed to display both the analyzer error and the Base Application hover for
+table 18. It fails if a package did not load. Inspect `shot-customer.png`,
+`shot-diagnostics.png`, `artifact-compiler.txt` and `artifact-toolchain.log`
+beside the final frame. The OCR checks assume the English UI and default
+theme. The generic `--toolchain` switch also supports other projects. It keeps
+the compiler output for invalid source so the editor can still show the errors.
+
+On 16 December 2026 the v0.5.1 extension WASM, Linux binaries and bridge
+matched the published checksums. In the isolated Zed image the server reported
+`aec64770af10`, five packages and 11,468 symbols. Hover showed Customer as
+table 18 with 165 fields in Base Application. The direct compiler and Zed's
+analyzer both reported AL0132 on `MissingEditorMethod`. The image used
+Ubuntu 24.04 base and security repositories while the updates mirror had an
+index mismatch. The normal image build keeps Ubuntu's default sources.
 
 ## Usage
 

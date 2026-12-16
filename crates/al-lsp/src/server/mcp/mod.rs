@@ -375,6 +375,11 @@ fn result_schema(tool_name: &str) -> serde_json::Value {
                         "passed": {"type": "integer"},
                         "failed": {"type": "integer"},
                         "skipped": {"type": "integer"},
+                        "failureKinds": {
+                            "type": "object",
+                            "description": "Failed tests without a verdict from an assertion, counted by failureKind: timeout, disconnected, infrastructure (no transport or no session) and notReported.",
+                            "additionalProperties": {"type": "integer"},
+                        },
                     },
                     "required": ["total", "passed", "failed", "skipped"],
                 },
@@ -1059,9 +1064,45 @@ fn tools() -> &'static [ToolDef] {
             method: "tests.run_auto",
             description: "Discover and run the project's AL tests. Pure-logic tests and \
                           supported workspace-record tests run on the built-in interpreter \
-                          (no BC server needed); platform-dependent tests need a launch \
-                          config + live BC.",
-            schema: || obj_schema(serde_json::json!({}), &[]),
+                          (no BC server needed). Tests that need Business Central are \
+                          skipped unless live is true. live executes the tests on the server \
+                          of the project's launch configuration, so set it only when the \
+                          user asked for a live run.",
+            schema: || {
+                obj_schema(
+                    serde_json::json!({
+                        "filter": {
+                            "type": "string",
+                            "description": "Method names to run, case-insensitive, * is a wildcard."
+                        },
+                        "timeoutMs": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Limit of each test. Default 30000, live tests 120000."
+                        },
+                        "live": {
+                            "type": "boolean",
+                            "description": "Run the tests that need Business Central on its server."
+                        },
+                        "config": {
+                            "type": "string",
+                            "description": "Launch configuration of a live run. Default: the first."
+                        },
+                        "company": {
+                            "type": "string",
+                            "description": "Company of a live run. Default: startupCompany of the launch configuration."
+                        },
+                        "allowProduction": {
+                            "type": "boolean",
+                            "description": "Allow a live run on a Production environment."
+                        },
+                        "liveTimeoutMs": {
+                            "type": "integer", "minimum": 1,
+                            "description": "Limit of all live tests together. Default 1800000."
+                        },
+                    }),
+                    &[],
+                )
+            },
         },
         ToolDef {
             name: "al_deadcode",
@@ -1206,12 +1247,12 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshot",
             method: "tests.snapshot_capture",
-            description: "Not available yet: it needs the TestRunnerHub client, which is not \
-                          built, and returns a 'not implemented' error. Meant to capture \
-                          breakpoint-sampled variables while one exact [Test] method \
-                          runs on live Business Central. This is a live mutation and requires \
-                          a launch configuration; snapshot validation and file-to-file diff \
-                          remain separate daemon methods available through al_call.",
+            description: "Run one [Test] method on the Business Central server of the launch \
+                          configuration and save the variables at each breakpoint it stops on. \
+                          This executes the published app's code on that server. Production is \
+                          refused unless allowProduction is true. Snapshot validation and \
+                          file-to-file diff are separate daemon methods available through \
+                          al_call.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
@@ -1235,6 +1276,8 @@ fn tools() -> &'static [ToolDef] {
                         },
                         "outputPath": {"type": "string"},
                         "config": {"type": "string"},
+                        "company": {"type": "string"},
+                        "allowProduction": {"type": "boolean"},
                         "timeoutMs": {"type": "integer", "minimum": 1}
                     }),
                     &[
@@ -1251,18 +1294,20 @@ fn tools() -> &'static [ToolDef] {
         ToolDef {
             name: "al_testsnapshotreplay",
             method: "tests.snapshot_replay",
-            description: "Not available yet: it needs the TestRunnerHub client, which is not \
-                          built, and returns a 'not implemented' error. Meant to re-run the \
-                          exact test recorded by a baseline snapshot on live \
-                          Business Central, recapture the same source breakpoints, and return \
-                          field-level divergences. The baseline must be inside the project and \
-                          the current BC runtime version is required explicitly.",
+            description: "Run the test of a baseline snapshot again on the Business Central \
+                          server of the launch configuration, stop on the same breakpoints and \
+                          return each variable that differs. This executes the published app's \
+                          code on that server. Production is refused unless allowProduction is \
+                          true. The baseline must be inside the project, and bcVersion names \
+                          the server's current version.",
             schema: || {
                 obj_schema(
                     serde_json::json!({
                         "snapshotPath": {"type": "string"},
                         "bcVersion": {"type": "string"},
                         "config": {"type": "string"},
+                        "company": {"type": "string"},
+                        "allowProduction": {"type": "boolean"},
                         "timeoutMs": {"type": "integer", "minimum": 1}
                     }),
                     &["snapshotPath", "bcVersion"],

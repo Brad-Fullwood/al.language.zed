@@ -4,16 +4,9 @@
 Every case is its own project (see gen_accuracy_corpus.py), so a parse error in
 one case cannot suppress semantic analysis in another.
 
-Scoring is deliberately strict. A tool "catches" a case only when it emits an
-error- or warning-severity diagnostic in the defect file within
-+/-LINE_TOLERANCE lines of the planted defect. Merely flagging the file
-somewhere is not enough — an earlier revision of this script credited a
-duplicate-ID finding as a catch for an undeclared-variable case, which
-flattered the wrong tool. Diagnostics in the right file but the wrong place
-are counted separately as `off_target`; severity remains visible in the raw
-result.
-
-The control case inverts the test: any error there is a false positive.
+Only the exact engine, code, file and line specified by the case earn credit.
+Report warnings separately from rejected builds. A diagnostic on a clean
+control invalidates the comparison. Measure initial and settled LSP results.
 
 Sides:
   alc          — Microsoft's compiler; the engine behind VS Code / Cursor.
@@ -27,6 +20,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -36,19 +30,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
 REPO = os.path.dirname(BENCH)
 sys.path.insert(0, HERE)
+from package_staging import PACKAGE_NAMES, package_problems, sha256_file
 
 ALC = os.environ.get("ALC_PATH") or os.path.join(
     os.environ.get("AL_MS_EXT", ""), "bin", "linux", "alc.dll")
 EXPLORER = os.path.join(REPO, "target", "release", "al-explorer")
 AL_LSP = os.path.join(REPO, "target", "release", "al-lsp")
 ROOT = os.path.join(BENCH, "projects", "accuracy")
-SHARED_PKGS = os.path.join(ROOT, "_packages")
 RESULT_PATH = Path(os.environ.get(
     "AL_BENCH_ACCURACY_RESULT",
     os.path.join(BENCH, "results", "accuracy.json"),
 ))
 
-LINE_TOLERANCE = 2
+QUIET_SECONDS = 1.0
 
 ALC_DIAG = re.compile(r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\):\s+"
                       r"(?P<sev>error|warning|info)\s+(?P<code>[A-Za-z0-9]+):\s+(?P<msg>.*)$")
@@ -62,7 +56,7 @@ def run_alc(proj):
     try:
         p = subprocess.run(
             ["dotnet", ALC, f"/project:{proj}", f"/out:{out_app}",
-             f"/packagecachepath:{SHARED_PKGS}"],
+             f"/packagecachepath:{proj}/.alpackages"],
             capture_output=True, text=True, timeout=600)
         rc, blob, timed_out = p.returncode, p.stdout + "\n" + p.stderr, False
     except subprocess.TimeoutExpired:
@@ -158,7 +152,44 @@ def run_native_build(proj):
             "parse_error": parse_error}
 
 
-def run_al_lsp(proj, files, timeout=45.0):
+def publications(events, wanted, start):
+    """LSP publications replace the previous set for that URI, even when empty."""
+    first, last = {}, {}
+    for msg, timestamp in events:
+        params = msg.get("params", {})
+        uri = params.get("uri")
+        if (timestamp >= start and msg.get("method") == "textDocument/publishDiagnostics"
+                and uri in wanted and params.get("version") in (None, 1)):
+            last[uri] = timestamp, params["diagnostics"]
+            first.setdefault(uri, last[uri])
+    return first, last
+
+
+def compiler_completion(events):
+    """The server ends work-done progress just before publishing project diagnostics."""
+    for msg, timestamp in reversed(events):
+        if msg.get("method") != "$/progress":
+            continue
+        params = msg["params"]
+        if str(params["token"]).startswith("al-project-analysis-"):
+            value = params["value"]
+            if value["kind"] == "end":
+                return timestamp, value.get("message", "")
+            return None, ""
+    return None, ""
+
+
+def flatten(batch, wanted):
+    return [
+        {"file": wanted[uri], "line": d["range"]["start"]["line"] + 1,
+         "severity": {1: "error", 2: "warning", 3: "info", 4: "hint"}.get(
+             d.get("severity", 1), "error"),
+         "code": str(d.get("code", "")), "message": d.get("message", "")}
+        for uri, (_, items) in batch.items() for d in items
+    ]
+
+
+def run_al_lsp(proj, files, timeout=90.0):
     from lsp_bench import LspClient, path_to_uri
     log = str(RESULT_PATH.parent / "accuracy_al_lsp.stderr.log")
     cli = LspClient([AL_LSP], cwd=proj, stderr_path=log)
@@ -169,94 +200,69 @@ def run_al_lsp(proj, files, timeout=45.0):
                              "textDocument": {"synchronization": {"didSave": True},
                                               "publishDiagnostics": {"relatedInformation": True}},
                              "window": {"workDoneProgress": True}},
-            "initializationOptions": {}}
+            "initializationOptions": {"al": {"codeAnalyzers": []}}}
     r, _ = cli.request("initialize", init, timeout=60)
     if r is None or "error" in r:
         cli.close()
         return {"diagnostics": [], "error": "initialize failed", "missing_files": files}
     cli.notify("initialized", {})
-    want = set()
-    for fn in files:
-        p = os.path.join(proj, "src", fn)
-        want.add(fn)
-        cli.notify("textDocument/didOpen", {"textDocument": {
-            "uri": path_to_uri(p), "languageId": "al", "version": 1,
-            "text": open(p, encoding="utf-8").read()}})
-
-    deadline = time.time() + timeout
-    seen = set()
-    while time.time() < deadline:
+    want = {path_to_uri(os.path.join(proj, "src", fn)): fn for fn in files}
+    start = time.perf_counter()
+    try:
+        for uri, fn in want.items():
+            cli.notify("textDocument/didOpen", {"textDocument": {
+                "uri": uri, "languageId": "al", "version": 1,
+                "text": Path(proj, "src", fn).read_text(encoding="utf-8")}})
+        # publishDiagnostics has no final flag. Require a full quiet interval
+        # after all files have reported, with an absolute upper bound.
         with cli._event:
-            cli._event.wait(0.2)
-            seen = {
-                os.path.basename(m.get("params", {}).get("uri", ""))
-                for m, _ in cli._notifications
-                if m.get("method") == "textDocument/publishDiagnostics"
-            }
-        if want.issubset(seen):
-            break
-
-    diags = []
-    with cli._event:
-        for msg, _ in cli._notifications:
-            if msg.get("method") != "textDocument/publishDiagnostics":
-                continue
-            params = msg.get("params", {})
-            fn = os.path.basename(params.get("uri", ""))
-            for d in params.get("diagnostics", []):
-                sev = {1: "error", 2: "warning", 3: "info", 4: "hint"}.get(
-                    d.get("severity", 1), "error")
-                diags.append({"file": fn,
-                              "line": d.get("range", {}).get("start", {}).get("line", 0) + 1,
-                              "severity": sev, "code": str(d.get("code", "")),
-                              "message": d.get("message", "")})
-    cli.close()
-    missing = sorted(want - seen)
-    return {
-        "diagnostics": diags,
-        "error": (
-            f"publishDiagnostics missing for: {', '.join(missing)}"
-            if missing
-            else None
-        ),
-        "missing_files": missing,
-    }
+            while True:
+                first, last = publications(cli._notifications, want, start)
+                now = time.perf_counter()
+                latest = max((ts for ts, _ in last.values()), default=start)
+                ended, message = compiler_completion(cli._notifications)
+                complete = len(last) == len(want) and ended is not None
+                quiet = max(ended or start, latest) + QUIET_SECONDS - now
+                error = None
+                if not cli._alive:
+                    error = "server disconnected before diagnostics settled"
+                elif ended and ("failed" in message or "not available" in message):
+                    error = message
+                elif complete and quiet <= 0:
+                    break
+                elif now >= start + timeout:
+                    error = "diagnostics did not settle before timeout"
+                if error:
+                    break
+                cli._event.wait(min(start + timeout - now, quiet if complete else timeout))
+        return {
+            "first_diagnostics": flatten(first, want),
+            "diagnostics": flatten(last, want),
+            "first_ms": round((min(ts for ts, _ in first.values()) - start) * 1000, 1) if first else None,
+            "last_publication_ms": round((latest - start) * 1000, 1) if last else None,
+            "compiler_ms": round((ended - start) * 1000, 1) if ended else None,
+            "settled_ms": round((now - start) * 1000, 1) if not error else None,
+            "error": error,
+            "missing_files": sorted(want[u] for u in want.keys() - last.keys()),
+        }
+    finally:
+        cli.close()
 
 
-# A defect the developer is told about counts as caught regardless of whether
-# the tool calls it an error or a warning — native-check reports its findings
-# as warnings (AL-NC*) where alc reports errors, and scoring only `error` would
-# credit alc for work we also do. Severity is recorded so the report can say
-# which side treats a given defect as build-breaking.
-REPORTED = ("error", "warning")
-
-
-def judge(case, diags):
-    """Did this tool find THIS defect, at roughly the right place?"""
-    rep = [d for d in diags if d["severity"] in REPORTED]
-    in_file = [d for d in rep if d["file"] == case["defect_file"]]
-    if case["class"] == "control":
-        return {"caught": len(rep) == 0, "on_target": 0,
-                "off_target": len(rep), "severities": sorted({d["severity"] for d in rep}),
-                "codes": sorted({d["code"] for d in rep}),
-                "messages": [d["message"][:120] for d in rep[:3]]}
-    on = [d for d in in_file
-          if case["defect_line"] is not None
-          and abs(d["line"] - case["defect_line"]) <= LINE_TOLERANCE]
-    return {"caught": len(on) > 0, "on_target": len(on),
-            "off_target": len(in_file) - len(on),
-            "severities": sorted({d["severity"] for d in on}),
-            "codes": sorted({d["code"] for d in on}),
-            "messages": [f"L{d['line']} {d['severity']} {d['code']}: {d['message'][:90]}"
-                         for d in on[:2]]}
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def judge(case, diags, tool, rc=None):
+    reported = [d for d in diags if d["severity"] in ("error", "warning")]
+    control = case["class"] == "control"
+    sites = [] if control else case["expected"][tool]
+    on = [d for d in reported if {"code": d["code"], "file": d["file"],
+                                  "line": d["line"] or None} in sites]
+    relevant = reported if control else on
+    severities = sorted({d["severity"] for d in relevant})
+    return {"caught": (not reported and rc in (None, 0)) if control else bool(on),
+            "on_target": len(on), "off_target": len(reported) - len(on),
+            "warning_only": bool(on) and severities == ["warning"],
+            "rejected": rc == 1 if tool in ("alc", "native_build") else None,
+            "severities": severities, "codes": sorted({d["code"] for d in relevant}),
+            "messages": [d["message"][:120] for d in relevant[:3]]}
 
 
 def command_output(args, default="unknown"):
@@ -308,6 +314,8 @@ def machine_metadata():
 
 
 def compiler_metadata():
+    if not shutil.which("dotnet"):
+        raise RuntimeError("dotnet is not on PATH")
     if not os.path.isfile(ALC):
         raise RuntimeError(f"alc.dll not found at {ALC}")
     version_output = command_output(["dotnet", ALC, "/?"])
@@ -315,22 +323,24 @@ def compiler_metadata():
         (line.strip() for line in version_output.splitlines() if "AL Compiler version" in line),
         "unknown",
     )
+    if version == "unknown":
+        raise RuntimeError("dotnet could not load the Microsoft AL compiler")
     binaries = {}
     for name, path in (("alc", ALC), ("alExplorer", EXPLORER), ("alLsp", AL_LSP)):
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or (name != "alc" and not os.access(path, os.X_OK)):
             raise RuntimeError(f"required release binary is missing: {path}")
-        binaries[name] = {"sha256": sha256_file(path)}
+        binaries[name] = {"sha256": sha256_file(Path(path))}
     return {"version": version, "binaries": binaries}
 
 
-def package_metadata():
+def package_metadata(project):
     return [
         {
             "name": path.name,
             "bytes": path.stat().st_size,
-            "sha256": sha256_file(path),
+            "sha256": sha256_file(Path(path)),
         }
-        for path in sorted(Path(SHARED_PKGS).glob("*.app"))
+        for path in sorted((Path(project) / ".alpackages").glob("*.app"))
     ]
 
 
@@ -367,67 +377,95 @@ def prepare_result_directory():
 
 def main():
     prepare_result_directory()
-    with open(os.path.join(ROOT, "manifest.json"), encoding="utf-8") as handle:
-        manifest = json.load(handle)
     out = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "repository": repository_metadata(),
         "machine": machine_metadata(),
-        "compiler": compiler_metadata(),
-        "packageSet": package_metadata(),
-        "line_tolerance": LINE_TOLERANCE,
+        "quietSeconds": QUIET_SECONDS,
+        "codeAnalyzers": [],
+        "valid": False,
         "cases": {},
     }
     tools = ("alc", "al_lsp", "native_build", "native_check")
     execution_errors = []
-    if not manifest:
-        raise RuntimeError("accuracy manifest is empty")
+    unavailable = []
+    try:
+        manifest = json.loads(Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        manifest = []
+        unavailable.append(str(exc))
     if not any(case.get("class") == "control" for case in manifest):
-        raise RuntimeError("accuracy manifest has no clean control case")
-    if not out["packageSet"]:
-        raise RuntimeError("accuracy corpus has no shared .app package set")
+        unavailable.append("accuracy manifest has no clean control case")
+    if not any(case.get("class") != "control" for case in manifest):
+        unavailable.append("accuracy manifest has no planted defects")
+    for case in manifest:
+        project = Path(case["project"])
+        problems = package_problems(project)
+        if not problems:
+            packages = package_metadata(project)
+            if len(packages) != len(PACKAGE_NAMES) or packages != out.setdefault("packageSet", packages):
+                problems.append("package set differs from the pinned case inputs")
+        unavailable.extend(f"{case['id']}: {problem}" for problem in problems)
+        if "expected" not in case:
+            unavailable.append(f"{case['id']}: regenerate the outdated manifest")
+    try:
+        out["compiler"] = compiler_metadata()
+    except (OSError, RuntimeError) as exc:
+        unavailable.append(str(exc))
+    if unavailable:
+        out["unavailableInputs"] = unavailable
+        write_result(manifest, out)
+        print(f"UNAVAILABLE: {unavailable[0]}", file=sys.stderr)
+        return 2
 
     for m in manifest:
         proj = m["project"]
         print(f"\n### {m['id']}  ({m['class']})")
         res = {}
         a = run_alc(proj)
-        if a["timed_out"] or (a["rc"] != 0 and not a["diagnostics"]):
+        if a["rc"] not in (0, 1) or a["timed_out"] or (a["rc"] and not a["diagnostics"]):
             execution_errors.append(
                 f"{m['id']}: alc execution was not scoreable (rc={a['rc']}, timeout={a['timed_out']})"
             )
-        res["alc"] = {"raw": a, "score": judge(m, a["diagnostics"])}
+        res["alc"] = {"raw": a, "score": judge(m, a["diagnostics"], "alc", a.get("rc"))}
         print(f"  alc          rc={a['rc']:<4} diags={len(a['diagnostics']):<3} "
               f"{a['ms']:>7.0f} ms  caught={res['alc']['score']['caught']}")
         l = run_al_lsp(proj, m["files"])
         if l.get("error"):
             execution_errors.append(f"{m['id']}: al-lsp {l['error']}")
-        res["al_lsp"] = {"raw": l, "score": judge(m, l["diagnostics"])}
+        res["al_lsp"] = {"raw": l, "score": judge(m, l["diagnostics"], "al_lsp", l.get("rc"))}
+        res["al_lsp"]["first_score"] = judge(m, l.get("first_diagnostics", []), "al_lsp")
         print(f"  al-lsp       diags={len(l['diagnostics']):<3} "
               f"caught={res['al_lsp']['score']['caught']}")
         b = run_native_build(proj)
-        if b["timed_out"] or b["parse_error"] or (b["rc"] != 0 and not b["diagnostics"]):
+        if b["rc"] not in (0, 1) or b["timed_out"] or b["parse_error"] or (b["rc"] and not b["diagnostics"]):
             execution_errors.append(
                 f"{m['id']}: native build execution was not scoreable "
                 f"(rc={b['rc']}, timeout={b['timed_out']}, parse={b['parse_error']})"
             )
-        res["native_build"] = {"raw": b, "score": judge(m, b["diagnostics"])}
+        res["native_build"] = {"raw": b, "score": judge(m, b["diagnostics"], "native_build", b.get("rc"))}
         print(f"  native-build rc={b['rc']:<4} diags={len(b['diagnostics']):<3} "
               f"{b['ms']:>7.0f} ms  caught={res['native_build']['score']['caught']}")
-        n = run_native_check(proj)
+        try:
+            n = run_native_check(proj)
+        finally:
+            # Each generated case owns a separate workspace daemon. Leaving
+            # those running changes the load for the cases that follow.
+            subprocess.run([EXPLORER, "daemon-shutdown"], cwd=proj,
+                           capture_output=True, timeout=30, check=False)
         # `native-check` deliberately exits non-zero when it reports
         # build-blocking findings. A non-zero status is scoreable when the
         # JSON contract parsed and contains diagnostics, just like
         # `pack-native`; only a silent non-zero exit is an execution failure.
-        if n["timed_out"] or n["parse_error"] or (
+        if n["rc"] not in (0, 1) or n["timed_out"] or n["parse_error"] or (
             n["rc"] != 0 and not n["diagnostics"]
         ):
             execution_errors.append(
                 f"{m['id']}: native-check execution was not scoreable "
                 f"(rc={n['rc']}, timeout={n['timed_out']}, parse={n['parse_error']})"
             )
-        res["native_check"] = {"raw": n, "score": judge(m, n["diagnostics"])}
+        res["native_check"] = {"raw": n, "score": judge(m, n["diagnostics"], "native_check", n.get("rc"))}
         print(f"  native-check rc={n['rc']:<4} diags={len(n['diagnostics']):<3} "
               f"{n['ms']:>7.0f} ms  caught={res['native_check']['score']['caught']}")
         out["cases"][m["id"]] = {"class": m["class"], "expect": m["expect"], "tools": res}
@@ -456,8 +494,20 @@ def main():
     for t in tools:
         n = sum(1 for m in real if out["cases"][m["id"]]["tools"][t]["score"]["caught"])
         fp = any(not out["cases"][m["id"]]["tools"][t]["score"]["caught"] for m in ctrl)
-        totals[t] = {"caught": n, "total": len(real), "false_positive": fp}
-        print(f"  {t:<14} {n}/{len(real)}" + ("   FALSE POSITIVE ON CONTROL" if fp else ""))
+        scores = [out["cases"][m["id"]]["tools"][t]["score"] for m in real]
+        totals[t] = {"caught": n, "total": len(real), "false_positive": fp,
+                     "warning_only": sum(score["warning_only"] for score in scores),
+                     "rejected": (sum(score["rejected"] for score in scores)
+                                  if t in ("alc", "native_build") else None)}
+        if t == "al_lsp":
+            totals[t]["first_caught"] = sum(
+                out["cases"][m["id"]]["tools"][t]["first_score"]["caught"] for m in real)
+            totals[t]["first_false_positive"] = any(
+                not out["cases"][m["id"]]["tools"][t]["first_score"]["caught"] for m in ctrl)
+        counts = totals[t]
+        print(f"  {t:<14} {n}/{len(real)}  warnings only={counts['warning_only']}"
+              + (f"  rejected={counts['rejected']}" if counts["rejected"] is not None else "")
+              + (f"  first={counts['first_caught']}/{len(real)}" if t == "al_lsp" else ""))
     ours_n = sum(1 for m in real
                  if out["cases"][m["id"]]["tools"]["al_lsp"]["score"]["caught"]
                  or out["cases"][m["id"]]["tools"]["native_build"]["score"]["caught"]
@@ -484,11 +534,16 @@ def main():
 
     out["totals"] = totals
     out["by_class"] = by_class
-    out["valid"] = not execution_errors
+    controls = [t for t in tools if totals[t]["false_positive"]
+                or totals[t].get("first_false_positive")]
+    out["failedControls"] = controls
+    out["valid"] = not execution_errors and not controls
     out["executionErrors"] = execution_errors
     write_result(manifest, out)
     print(f"\nwrote {RESULT_PATH}")
-    if execution_errors:
+    if not out["valid"]:
+        for tool in controls:
+            print(f"INVALID: {tool} failed the clean control", file=sys.stderr)
         for error in execution_errors:
             print(f"INVALID: {error}", file=sys.stderr)
         return 1

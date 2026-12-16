@@ -218,6 +218,14 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         Ok(config) => config,
         Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
     };
+    let allow_production = match optional_bool_param(params, "allowProduction", false) {
+        Ok(allowed) => allowed,
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
+    let company = match optional_non_empty_string(params, "company") {
+        Ok(company) => company.map(str::to_string),
+        Err(message) => return rpc_error(id, error_codes::INVALID_PARAMS, &message),
+    };
     let supplied_token = match params.get("accessToken") {
         None => "",
         Some(value) => match value.as_str() {
@@ -498,18 +506,9 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         return rpc_error(id, error_codes::INVALID_PARAMS, &message);
     }
 
-    // Connect the test runner before asking for a token or attaching a
-    // debugger, so a run that cannot happen touches neither.
-    let runner = match al_test::test_runner::TestRunnerClient::connect() {
-        Ok(runner) => runner,
-        Err(error) => {
-            return rpc_error(
-                id,
-                error_codes::INTERNAL_ERROR,
-                &format!("snapshot capture failed: {error}"),
-            );
-        }
-    };
+    if let Err(error) = al_test::test_runner::check_live_target(&debug, allow_production) {
+        return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string());
+    }
 
     // The launch configuration this token is about to be sent to ships in the
     // repository, so the authorisation inside `acquire_bc_token` is what stops
@@ -526,6 +525,14 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
         Err((code, message)) => return rpc_error(id, code, &message),
     };
 
+    let runner = match al_test::test_runner::LiveServer::new(
+        debug.clone(),
+        access_token.clone(),
+        allow_production,
+    ) {
+        Ok(runner) => runner.company(company),
+        Err(error) => return rpc_error(id, error_codes::INVALID_PARAMS, &error.to_string()),
+    };
     let timeout = std::time::Duration::from_millis(timeout_ms);
     let (mut snapshot, test_result) = match capture_live_snapshot(
         LiveSnapshotRequest {
@@ -541,6 +548,7 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_capture(
             timeout,
         },
         runner,
+        live::client_gone(),
     )
     .await
     {
@@ -737,7 +745,13 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_replay(
         "breakpoints": breakpoints,
         "outputPath": replay_output,
     });
-    for name in ["config", "timeoutMs", "accessToken"] {
+    for name in [
+        "config",
+        "timeoutMs",
+        "accessToken",
+        "allowProduction",
+        "company",
+    ] {
         if let Some(value) = params.get(name) {
             capture_params[name] = value.clone();
         }

@@ -9,7 +9,7 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum TestSnapshotCommands {
-    /// Not available yet: capture state at breakpoints while a test runs on live BC. Needs the TestRunnerHub client and returns a "not implemented" error.
+    /// Run one test on the Business Central server of the launch configuration and save the variables at each breakpoint it stops on.
     Capture {
         /// Test codeunit object ID
         codeunit: i32,
@@ -29,6 +29,13 @@ pub enum TestSnapshotCommands {
         /// Named launch configuration (uses first config if omitted)
         #[arg(long)]
         config: Option<String>,
+        /// Allow a Production environment
+        #[arg(long = "allow-production")]
+        allow_production: bool,
+        /// Company the test runs in (default: startupCompany of the launch
+        /// configuration, else the server's default company)
+        #[arg(long)]
+        company: Option<String>,
         /// Capture timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
@@ -38,7 +45,7 @@ pub enum TestSnapshotCommands {
         /// Path to the .snap.json file
         path: String,
     },
-    /// Not available yet: run the captured test again on live BC and compare the state. Needs the TestRunnerHub client and returns a "not implemented" error.
+    /// Run the test of a snapshot again on the Business Central server of the launch configuration and compare the variables.
     Replay {
         /// Path to the baseline .snap.json file
         path: String,
@@ -48,6 +55,13 @@ pub enum TestSnapshotCommands {
         /// Named launch configuration (uses first config if omitted)
         #[arg(long)]
         config: Option<String>,
+        /// Allow a Production environment
+        #[arg(long = "allow-production")]
+        allow_production: bool,
+        /// Company the test runs in (default: startupCompany of the launch
+        /// configuration, else the server's default company)
+        #[arg(long)]
+        company: Option<String>,
         /// Replay timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,

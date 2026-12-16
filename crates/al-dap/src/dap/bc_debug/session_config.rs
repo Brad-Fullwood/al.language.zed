@@ -597,6 +597,22 @@ impl BcDebugConfig {
         }
     }
 
+    /// Whether the type or the name says this is a Production environment.
+    pub fn is_production(&self) -> bool {
+        self.environment_type.eq_ignore_ascii_case("Production")
+            || self
+                .environment_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Production"))
+    }
+
+    /// URL of the hub that runs tests. Unlike [`Self::debug_hub_url`] the cloud
+    /// form names the tenant, as [`Self::base_url`] does. A sandbox on BC 29.1
+    /// accepts both requests there.
+    pub fn test_runner_hub_url(&self) -> String {
+        format!("{}/TestRunnerHub", self.base_url())
+    }
+
     /// Query parameters of the hub URL, in the order and under the conditions of
     /// `HubBasedDebuggerService.OpenConnectionAsync` (HubBasedDebuggerService.cs:176-200):
     /// `tenant` (on premises only, `FindOnPremiseConfig`, DebugAdapterStartRequestHandler.cs:130),

@@ -55,6 +55,10 @@ pub struct StackFrame {
     pub column: u32,
 }
 
+/// Node that Business Central adds to the variables of a stack frame: SQL
+/// latency, statement counts and the last statements of the session.
+pub const DATABASE_STATISTICS_NODE: &str = "<Database Statistics>";
+
 /// A variable with optional Record field expansion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

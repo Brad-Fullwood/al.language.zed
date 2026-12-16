@@ -1,0 +1,660 @@
+{
+  "generatedAtUtc": "2026-12-16T18:52:37.927577+00:00",
+  "repository": {
+    "commit": "75a55f68126c68e0cb901ffb044f6ab28c05f950",
+    "dirty": false,
+    "trackedDiffSha256": null
+  },
+  "compiler": {
+    "version": "Microsoft (R) AL Compiler version 18.0.43.1464",
+    "binaries": {
+      "alc": {
+        "sha256": "ef19d8da1bf12c42140e84de31c7129a1698cb379cb52df11f00870f6ac7b9b4"
+      },
+      "alExplorer": {
+        "sha256": "f1a35843ba724ae61c0f3387d58cf93ec2898548b9682cb811fbd5beabc01889"
+      },
+      "alLsp": {
+        "sha256": "e966035413fc955e0f8ccad3869607f115412b1b1e731900c383d3f8e6bedd42"
+      }
+    }
+  },
+  "packageSet": [
+    {
+      "name": "Microsoft_Application_28.1.49838.50065.app",
+      "bytes": 18672,
+      "sha256": "fca4696ef4f05881b23da44138b2aa73cc118f68eed24bb943356aa229f26eee"
+    },
+    {
+      "name": "Microsoft_Base Application_28.1.49838.51422.app",
+      "bytes": 45240692,
+      "sha256": "57177b3278f7bb8f5a03c51eb18dd18826dd82ddf20d9bde7e0b5314ec34b31c"
+    },
+    {
+      "name": "Microsoft_Business Foundation_28.1.49838.50065.app",
+      "bytes": 476841,
+      "sha256": "d83d7d619b3c65708840a926b8818712e8008c0ad2d962d846fa02820afcfda4"
+    },
+    {
+      "name": "Microsoft_System Application_28.1.49838.50794.app",
+      "bytes": 15999869,
+      "sha256": "ba00842d4b90a7e57e3275fbbe2723fcafc003545d87d1bda236abb503316c03"
+    },
+    {
+      "name": "Microsoft_System_28.0.51202.0.app",
+      "bytes": 4540037,
+      "sha256": "7c6d82f64dafc151d6fced69fd99e1d4cb25c1a7e5c767ba106d4f808e942d24"
+    },
+    {
+      "name": "System.app",
+      "bytes": 55853,
+      "sha256": "cd538ca09c43a3fe78296ee4bc6a8c337c39b61ef873bca32577ede894b9cb04"
+    }
+  ],
+  "quietSeconds": 1.0,
+  "codeAnalyzers": [],
+  "totals": {
+    "alc": {
+      "caught": 13,
+      "total": 14,
+      "false_positive": false,
+      "warning_only": 0,
+      "rejected": 13
+    },
+    "al_lsp": {
+      "caught": 13,
+      "total": 14,
+      "false_positive": false,
+      "warning_only": 0,
+      "rejected": null,
+      "first_caught": 5,
+      "first_false_positive": false
+    },
+    "native_build": {
+      "caught": 14,
+      "total": 14,
+      "false_positive": false,
+      "warning_only": 1,
+      "rejected": 13
+    },
+    "native_check": {
+      "caught": 2,
+      "total": 14,
+      "false_positive": false,
+      "warning_only": 1,
+      "rejected": null
+    },
+    "ours_combined": {
+      "caught": 14,
+      "total": 14
+    }
+  },
+  "valid": true,
+  "failedControls": [],
+  "executionErrors": [],
+  "release": "v0.5.1 (aec64770af10)",
+  "cases": {
+    "syn_missing_semicolon": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0111"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0111",
+          "syntax"
+        ],
+        "firstCodes": [
+          "syntax"
+        ],
+        "first_ms": 37.0,
+        "last_publication_ms": 16644.5,
+        "compiler_ms": 16629.7,
+        "settled_ms": 17644.7
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "ALN0001"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "syn_unclosed_brace": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0104"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0104",
+          "syntax"
+        ],
+        "firstCodes": [
+          "syntax"
+        ],
+        "first_ms": 9.2,
+        "last_publication_ms": 10634.9,
+        "compiler_ms": 10634.2,
+        "settled_ms": 11635.1
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "ALN0001"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "syn_bad_property": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0124"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0124"
+        ],
+        "firstCodes": [],
+        "first_ms": 60.5,
+        "last_publication_ms": 12261.4,
+        "compiler_ms": 12260.5,
+        "settled_ms": 13261.6
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "ALN2405"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "sem_undeclared_var": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0118"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0118"
+        ],
+        "firstCodes": [
+          "AL0118"
+        ],
+        "first_ms": 6.1,
+        "last_publication_ms": 9315.0,
+        "compiler_ms": 9314.3,
+        "settled_ms": 10315.2
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0118"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "sem_unknown_object": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0185"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0185"
+        ],
+        "firstCodes": [],
+        "first_ms": 3.1,
+        "last_publication_ms": 12017.5,
+        "compiler_ms": 12017.3,
+        "settled_ms": 13017.7
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0185"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "sem_unknown_field": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0132"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0132"
+        ],
+        "firstCodes": [],
+        "first_ms": 10.0,
+        "last_publication_ms": 8592.0,
+        "compiler_ms": 8591.8,
+        "settled_ms": 9592.1
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0132"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "sem_unknown_method": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0132"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0132"
+        ],
+        "firstCodes": [],
+        "first_ms": 1.9,
+        "last_publication_ms": 9841.3,
+        "compiler_ms": 9841.0,
+        "settled_ms": 10841.4
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0132"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "sem_unknown_procedure": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0118"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0118"
+        ],
+        "firstCodes": [
+          "AL0118"
+        ],
+        "first_ms": 40.5,
+        "last_publication_ms": 13190.4,
+        "compiler_ms": 12988.6,
+        "settled_ms": 14190.6
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0118"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "typ_assign_mismatch": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0122"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0122"
+        ],
+        "firstCodes": [],
+        "first_ms": 3.7,
+        "last_publication_ms": 14614.2,
+        "compiler_ms": 14614.0,
+        "settled_ms": 15614.4
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0122"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "typ_arg_count": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0126"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0126"
+        ],
+        "firstCodes": [],
+        "first_ms": 4.3,
+        "last_publication_ms": 13222.5,
+        "compiler_ms": 13222.2,
+        "settled_ms": 14222.6
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0126"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "typ_arg_type": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0133"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0133"
+        ],
+        "firstCodes": [],
+        "first_ms": 4.5,
+        "last_publication_ms": 7132.2,
+        "compiler_ms": 7132.0,
+        "settled_ms": 8132.4
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0133"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "typ_missing_return": {
+      "alc": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": false,
+        "codes": []
+      },
+      "al_lsp": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [],
+        "firstCodes": [],
+        "first_ms": 1.4,
+        "last_publication_ms": 6337.7,
+        "compiler_ms": 6348.2,
+        "settled_ms": 7348.3
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": true,
+        "rejected": false,
+        "codes": [
+          "ALN2210"
+        ]
+      },
+      "native_check": {
+        "caught": false,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    },
+    "prj_id_out_of_range": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0297"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL0297"
+        ],
+        "firstCodes": [],
+        "first_ms": 2.0,
+        "last_publication_ms": 7035.0,
+        "compiler_ms": 7034.5,
+        "settled_ms": 8035.1
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "ALN1003"
+        ]
+      },
+      "native_check": {
+        "caught": true,
+        "warning_only": true,
+        "rejected": null,
+        "codes": [
+          "AL-NC002"
+        ]
+      }
+    },
+    "prj_duplicate_id": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "AL0264"
+        ]
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL-NC001",
+          "AL0264"
+        ],
+        "firstCodes": [
+          "AL-NC001"
+        ],
+        "first_ms": 2.1,
+        "last_publication_ms": 10970.3,
+        "compiler_ms": 10969.4,
+        "settled_ms": 11970.5
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": true,
+        "codes": [
+          "ALN1001"
+        ]
+      },
+      "native_check": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [
+          "AL-NC001"
+        ]
+      }
+    },
+    "ok_clean": {
+      "alc": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": false,
+        "codes": []
+      },
+      "al_lsp": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": [],
+        "firstCodes": [],
+        "first_ms": 13.4,
+        "last_publication_ms": 13210.2,
+        "compiler_ms": 13224.9,
+        "settled_ms": 14225.0
+      },
+      "native_build": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": false,
+        "codes": []
+      },
+      "native_check": {
+        "caught": true,
+        "warning_only": false,
+        "rejected": null,
+        "codes": []
+      }
+    }
+  }
+}

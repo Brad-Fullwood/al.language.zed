@@ -20,6 +20,8 @@
 #   drive.sh --mount HOST:CONT            # extra read-only mount (e.g. a dotnet runtime), repeatable
 #   drive.sh --source-index DIR           # a prebuilt al-lsp source-index store (host dir) linked as the container's <data dir>/al-lsp/source-index
 #   drive.sh --no-settings-prompt         # pre-create al-lsp's .settings-prompt-shown file in the container
+#   drive.sh --toolchain                  # read-only DOTNET_ROOT and AL_TOOL_PATH, requires --symbols
+#   drive.sh --prebuilt                   # use this checkout's prepared WASM and target/debug binaries
 #   drive.sh --symbols DIR                # symbol packages for a project that has none in .alpackages
 #   drive.sh --line TEXT                  # text that must be readable in the frame (default: one of the
 #                                         #   longest lines at the top of the file)
@@ -36,6 +38,8 @@ MODE="zed"
 OPEN_FILE="src/HelloWorld.al"
 OUT=""
 BUILD_IMAGE=0
+TOOLCHAIN=0
+PREBUILT=0
 KEYS=""
 PROJ=""   # repo-relative project subdir to open (default: the bundled fixture in run-zed.sh)
 PROJ_DIR=""      # absolute project dir outside the repo
@@ -53,6 +57,8 @@ while [[ $# -gt 0 ]]; do
     --compare)     MODE="compare"; shift ;;
     --file)        OPEN_FILE="$2"; shift 2 ;;
     --out)         OUT="$2"; shift 2 ;;
+    --toolchain)   TOOLCHAIN=1; shift ;;
+    --prebuilt)    PREBUILT=1; shift ;;
     --build-image) BUILD_IMAGE=1; shift ;;
     --keys)        KEYS="$2"; shift 2 ;;
     --proj)        PROJ="$2"; shift 2 ;;
@@ -78,6 +84,16 @@ if [[ -n "$SYMBOLS" ]]; then
   MOUNTS+=(-v "$SYMBOLS:/symbols:ro")
 fi
 
+if [[ $TOOLCHAIN == 1 ]]; then
+  [[ "$MODE" != vscode && -n "$SYMBOLS" && -n "${DOTNET_ROOT:-}" && -n "${AL_TOOL_PATH:-}" &&
+     -x "$DOTNET_ROOT/dotnet" && -f "$AL_TOOL_PATH/alc.dll" ]] || {
+    echo "ERROR: --toolchain needs Zed, --symbols DIR, DOTNET_ROOT with dotnet and AL_TOOL_PATH with alc.dll"
+    exit 2
+  }
+  MOUNTS+=(-v "$(realpath "$DOTNET_ROOT"):/opt/dotnet:ro" -v "$(realpath "$AL_TOOL_PATH"):/opt/alc:ro")
+  EXTRA_ENV_FLAGS+=(-e DOTNET_ROOT=/opt/dotnet -e AL_TOOL_PATH=/opt/alc -e DOTNET_PROCESSOR_COUNT=4)
+fi
+
 # A picture of an earlier run must not pass for this one.
 OUT_DIR="$(dirname "$OUT")"
 case "$MODE" in
@@ -91,7 +107,11 @@ rm -f "${OUT%.png}.failed.log"
 #    compiles Rust extensions for wasm32-wasip2; using a stale artifact (or a
 #    wasm32-wasip1 core module) can make a screenshot look highlighted while
 #    the extension code and every LSP/DAP/MCP adapter actually failed to load.
-if [[ "$MODE" != "vscode" ]]; then
+if [[ "$MODE" != vscode && $PREBUILT == 1 ]]; then
+  "$ROOT/scripts/check-zed-wasm-component.sh" "$ROOT/extension.wasm" || exit 1
+  [[ -s "$ROOT/grammars/al.wasm" && -x "$ROOT/target/debug/al-lsp" &&
+     -x "$ROOT/target/debug/gen-zed-index" ]] || { echo "ERROR: incomplete prebuilt extension"; exit 2; }
+elif [[ "$MODE" != vscode ]]; then
   command -v tree-sitter >/dev/null 2>&1 || {
     echo "ERROR: tree-sitter CLI is required to build the current grammar WASM."
     exit 1
@@ -132,7 +152,11 @@ LOG="$(mktemp)"
 INDEX_ENV=()
 if [[ "$MODE" != "vscode" ]]; then
   echo "=== generating Zed extensions/index.json (gen-zed-index) ==="
-  ( cd "$ROOT" && cargo run -q -p al-test-harness --bin gen-zed-index -- "$ROOT" ) > "$OUTDIR/zed-index.json" \
+  if [[ $PREBUILT == 1 ]]; then
+    "$ROOT/target/debug/gen-zed-index" "$ROOT"
+  else
+    ( cd "$ROOT" && cargo run -q -p al-test-harness --bin gen-zed-index -- "$ROOT" )
+  fi > "$OUTDIR/zed-index.json" \
     || { echo "gen-zed-index failed"; exit 1; }
   INDEX_ENV=(-e ZED_INDEX_JSON=/out/zed-index.json)
   if [[ -n "${ZED_SETTINGS:-}" ]]; then
@@ -219,6 +243,9 @@ if [[ -z "$KEYS" || "$MODE" == compare ]]; then
   done
   if line=$(visible_line); then echo "VISIBLE_LINE: $line"
   else bad_behaviour "no known line of $OPEN_FILE is readable in: ${FRAMES[*]} (--line names one)"; fi
+fi
+if [[ $TOOLCHAIN == 1 && "$(state zed symbols)" != loaded ]]; then
+  bad_behaviour "Zed symbol load: $(state zed symbols)"
 fi
 if [[ "$MODE" == compare ]]; then
   for f in zed vscode; do

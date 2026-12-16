@@ -3144,3 +3144,15 @@ async fn shutdown_sends_one_stop_for_a_customer_tenant_session() {
         "{sent:?}"
     );
 }
+
+/// Every request holds the future of the largest method, and a debug build
+/// copies it once per calling frame. At about 110 KB the copies filled the
+/// 2 MB stack of a worker thread and the daemon aborted.
+#[tokio::test]
+async fn the_dispatch_future_leaves_room_on_a_worker_stack() {
+    let workspace = std::sync::Arc::new(Workspace::new());
+    let shutdown = Notify::new();
+    let request = serde_json::from_value(serde_json::json!({"id": 1, "method": "ping"})).unwrap();
+    let size = std::mem::size_of_val(&dispatch_request_inner(&workspace, request, &shutdown));
+    assert!(size < 64 * 1024, "the dispatch future has {size} bytes");
+}

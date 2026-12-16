@@ -18,14 +18,15 @@ use std::time::Duration;
 
 use al_bc::launch::BcServerConfig;
 use al_dap::dap::bc_debug::BcDebugConfig;
-use al_dap::dap::types::{BreakpointInfo, DebugState, SessionStatus};
+use al_dap::dap::types::{BreakpointInfo, DebugState, SessionStatus, DATABASE_STATISTICS_NODE};
 use al_dap::native_debug::NativeDebugSession;
 use al_snapshot::{Sample, Snapshot};
 use thiserror::Error;
+use tokio::time::Instant;
 
 use crate::error::TestRunnerError;
 use crate::result::TestCodeunitResult;
-use crate::test_runner::TestRunnerClient;
+use crate::test_runner::{CodeunitRun, LiveServer, TestRunnerClient};
 
 #[derive(Debug, Clone)]
 pub struct SnapshotBreakpoint {
@@ -68,10 +69,6 @@ pub enum SnapshotCaptureError {
         expected: usize,
         returned: usize,
     },
-    #[error("Business Central returned breakpoint ID {0}, which is outside the snapshot format")]
-    InvalidBreakpointId(i64),
-    #[error("verified breakpoint {file}:{line} lost its server ID")]
-    MissingBreakpointId { file: String, line: u32 },
     #[error("snapshot capture timed out after {0} ms")]
     Timeout(u128),
     #[error("debug session stopped at an unconfigured location (line {line}, object {object:?})")]
@@ -90,6 +87,14 @@ pub enum SnapshotCaptureError {
     },
     #[error("debug session paused without a source location (object {object:?})")]
     MissingStopLocation { object: Option<(i32, i32)> },
+    #[error(
+        "Business Central did not bind the test session to the debugger, so the test was not run"
+    )]
+    NotBound,
+    #[error("the capture was cancelled")]
+    Cancelled,
+    #[error("the live test did not complete: {0}")]
+    TestIncomplete(String),
     #[error("live test completed without hitting any configured breakpoint")]
     NoSamples,
     #[error(
@@ -109,8 +114,19 @@ pub enum SnapshotCaptureError {
     CaptureAndShutdown { capture: String, shutdown: String },
 }
 
+/// How often the capture handles the debugger's callbacks while the test
+/// runner connects. The server waits about ten seconds for the debugger.
+const BIND_INTERVAL: Duration = Duration::from_millis(50);
+
 /// The debug hub calls a snapshot capture makes.
 trait SnapshotDebugger {
+    /// The text that makes the test runner run the test under this debugger.
+    fn debug_context(&self) -> String;
+
+    /// Answer the server once it binds the test session to this debugger. True
+    /// when that is done or was rejected. The next call reports a rejection.
+    async fn bind_pending(&mut self) -> bool;
+
     async fn set_breakpoints(
         &mut self,
         file: &str,
@@ -129,6 +145,14 @@ trait SnapshotDebugger {
 }
 
 impl SnapshotDebugger for NativeDebugSession {
+    fn debug_context(&self) -> String {
+        NativeDebugSession::debug_context(self)
+    }
+
+    async fn bind_pending(&mut self) -> bool {
+        NativeDebugSession::bind_pending(self).await
+    }
+
     async fn set_breakpoints(
         &mut self,
         file: &str,
@@ -158,45 +182,72 @@ impl SnapshotDebugger for NativeDebugSession {
 /// The test runner call a snapshot capture makes.
 trait SnapshotTestRunner {
     async fn run_codeunit(
-        &self,
+        self,
         codeunit_id: i32,
         codeunit_name: &str,
-        method: Option<&str>,
+        method: &str,
     ) -> Result<TestCodeunitResult, TestRunnerError>;
 }
 
-impl SnapshotTestRunner for TestRunnerClient {
+/// A test session on the server, and when its run has to end.
+struct LiveTestSession {
+    client: TestRunnerClient,
+    deadline: Instant,
+}
+
+impl SnapshotTestRunner for LiveTestSession {
     async fn run_codeunit(
-        &self,
+        self,
         codeunit_id: i32,
         codeunit_name: &str,
-        method: Option<&str>,
+        method: &str,
     ) -> Result<TestCodeunitResult, TestRunnerError> {
-        TestRunnerClient::run_codeunit(self, codeunit_id, codeunit_name, method).await
+        let methods = [method.to_string()];
+        let run = CodeunitRun {
+            codeunit_id,
+            codeunit_name,
+            methods: Some(&methods),
+            test_timeout: None,
+            deadline: self.deadline,
+        };
+        self.client.run_codeunit(run, std::future::pending()).await
     }
 }
 
-/// Capture a snapshot on live BC with a test runner the caller connected
-/// through [`TestRunnerClient::connect`].
+/// Capture a snapshot of one test that runs on `runner`. `stop` ends the
+/// capture with [`SnapshotCaptureError::Cancelled`].
 pub async fn capture_live_snapshot(
     request: LiveSnapshotRequest,
-    runner: TestRunnerClient,
+    runner: LiveServer,
+    stop: impl Future<Output = ()>,
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError> {
-    capture(
+    // Both hub connections are part of this future. On the heap they do not
+    // count against the stack of every caller that holds it.
+    Box::pin(capture(
         &request,
         NativeDebugSession::start(request.debug.clone(), &request.access_token),
-        move || Ok(runner),
-    )
+        async |context| {
+            let deadline = Instant::now() + request.timeout;
+            let server = runner.debug_context(Some(context));
+            let client = TestRunnerClient::connect(&server, deadline).await?;
+            Ok(LiveTestSession { client, deadline })
+        },
+        stop,
+    ))
     .await
 }
 
-/// Run one capture. When the request has breakpoints, `connect_runner` is
-/// called first and `start_debugger` is awaited only when it succeeds, so a
-/// runner that cannot connect starts no debug session.
+/// Run one capture: start the debugger, connect the test runner to it with the
+/// debug context of the debugger, set the breakpoints and run the test.
+///
+/// The server accepts a breakpoint only once a session is bound, and runs a
+/// test without the debugger when the binding did not complete. So the test
+/// starts after the binding and after every breakpoint was verified.
 async fn capture<D, R>(
     request: &LiveSnapshotRequest,
     start_debugger: impl Future<Output = al_dap::dap::Result<D>>,
-    connect_runner: impl FnOnce() -> Result<R, TestRunnerError>,
+    connect_runner: impl AsyncFnOnce(String) -> Result<R, TestRunnerError>,
+    stop: impl Future<Output = ()>,
 ) -> Result<(Snapshot, TestCodeunitResult), SnapshotCaptureError>
 where
     D: SnapshotDebugger,
@@ -206,9 +257,14 @@ where
         return Err(SnapshotCaptureError::MissingBreakpoints);
     }
 
-    let client = connect_runner()?;
     let mut debug = start_debugger.await?;
-    let capture_result = capture_with_session(request, &mut debug, client).await;
+    let capture_result = tokio::select! {
+        result = async {
+            let runner = bind_runner(&mut debug, connect_runner).await?;
+            capture_with_session(request, &mut debug, runner).await
+        } => result,
+        () = stop => Err(SnapshotCaptureError::Cancelled),
+    };
     let shutdown_result = debug.stop().await;
     match (capture_result, shutdown_result) {
         (Ok(snapshot), Ok(())) => Ok(snapshot),
@@ -228,6 +284,32 @@ where
             shutdown: shutdown.to_string(),
         }),
     }
+}
+
+/// Connect the test runner while `debug` answers the server, which holds the
+/// test session back until the debugger is configured.
+async fn bind_runner<D, R>(
+    debug: &mut D,
+    connect_runner: impl AsyncFnOnce(String) -> Result<R, TestRunnerError>,
+) -> Result<R, SnapshotCaptureError>
+where
+    D: SnapshotDebugger,
+{
+    let connect = connect_runner(debug.debug_context());
+    tokio::pin!(connect);
+    let mut interval = tokio::time::interval(BIND_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut bound = false;
+    let runner = loop {
+        tokio::select! {
+            runner = &mut connect => break runner?,
+            _ = interval.tick(), if !bound => bound = debug.bind_pending().await,
+        }
+    };
+    if !bound && !debug.bind_pending().await {
+        return Err(SnapshotCaptureError::NotBound);
+    }
+    Ok(runner)
 }
 
 async fn capture_with_session<D, R>(
@@ -251,7 +333,6 @@ where
             .or_default()
             .push((breakpoint.line, breakpoint.condition.clone()));
     }
-    let mut breakpoint_ids = HashMap::<(i32, i32, u32), u32>::new();
     for ((file, object_type, object_id), points) in grouped {
         let lines = points
             .iter()
@@ -274,16 +355,13 @@ where
                     line: *line,
                 });
             }
-            let breakpoint_id = u32::try_from(info.id)
-                .map_err(|_| SnapshotCaptureError::InvalidBreakpointId(info.id))?;
-            breakpoint_ids.insert((object_type, object_id, *line), breakpoint_id);
         }
     }
 
     let test_run = client.run_codeunit(
         request.codeunit_id,
         &request.codeunit_name,
-        Some(&request.method_name),
+        &request.method_name,
     );
     tokio::pin!(test_run);
     let mut interval = tokio::time::interval(Duration::from_millis(20));
@@ -315,7 +393,10 @@ where
                 let candidates = request
                     .breakpoints
                     .iter()
-                    .filter(|breakpoint| {
+                    // The server's IDs are 64-bit and end with the session, so
+                    // a sample has the position of its breakpoint in the request.
+                    .zip(1u32..)
+                    .filter(|(breakpoint, _)| {
                         breakpoint.line == location.line
                             && current_object.is_none_or(|(object_type, object_id)| {
                                 breakpoint.object_type == object_type
@@ -324,8 +405,8 @@ where
                             && (location.file.is_empty() || breakpoint.file == location.file)
                     })
                     .collect::<Vec<_>>();
-                let configured = match candidates.as_slice() {
-                    [breakpoint] => *breakpoint,
+                let (configured, breakpoint_id) = match candidates.as_slice() {
+                    [candidate] => *candidate,
                     // Two breakpoints on the same line of different files and
                     // no object identity: the capture was configured exactly as
                     // asked, and saying the stop was "unconfigured" sends the
@@ -336,7 +417,7 @@ where
                             count: candidates.len(),
                             files: candidates
                                 .iter()
-                                .map(|breakpoint| breakpoint.file.clone())
+                                .map(|(breakpoint, _)| breakpoint.file.clone())
                                 .collect(),
                         });
                     }
@@ -347,17 +428,10 @@ where
                         });
                     }
                 };
-                let breakpoint_id = breakpoint_ids
-                    .get(&(
-                        configured.object_type,
-                        configured.object_id,
-                        configured.line,
-                    ))
-                    .copied()
-                    .ok_or_else(|| SnapshotCaptureError::MissingBreakpointId {
-                        file: configured.file.clone(),
-                        line: configured.line,
-                    })?;
+                // The statistics differ between two runs of the same code, so a
+                // replay would never match with them.
+                let mut variables = state.variables;
+                variables.retain(|variable| variable.name != DATABASE_STATISTICS_NODE);
                 let iteration = iterations.entry(breakpoint_id).or_default();
                 samples.push(Sample {
                     breakpoint_id,
@@ -365,7 +439,7 @@ where
                     line: configured.line,
                     condition: configured.condition.clone(),
                     iteration: *iteration,
-                    variables: serde_json::to_value(state.variables)?,
+                    variables: serde_json::to_value(variables)?,
                 });
                 *iteration += 1;
                 debug.continue_exec().await?;
@@ -373,6 +447,15 @@ where
         }
     };
 
+    if let Some(method) = test_result
+        .methods
+        .iter()
+        .find(|method| method.failure_kind.is_some())
+    {
+        return Err(SnapshotCaptureError::TestIncomplete(
+            method.error.clone().unwrap_or_default(),
+        ));
+    }
     if samples.is_empty() {
         return Err(SnapshotCaptureError::NoSamples);
     }
@@ -440,7 +523,10 @@ mod tests {
                 accept_invalid_certs: false,
                 debug_args: serde_json::json!({}),
             },
-            debug: BcDebugConfig::from_dap_args(&serde_json::json!({})),
+            debug: BcDebugConfig {
+                environment_type: "OnPrem".to_string(),
+                ..BcDebugConfig::default()
+            },
             access_token: String::new(),
             codeunit_id: 50100,
             codeunit_name: "Snapshot Tests".to_string(),
@@ -450,7 +536,9 @@ mod tests {
             breakpoints: Vec::new(),
             timeout: Duration::from_secs(1),
         };
-        let error = capture_live_snapshot(request, TestRunnerClient)
+        let server = LiveServer::new(request.debug.clone(), String::new(), false)
+            .expect("an on-premises server");
+        let error = capture_live_snapshot(request, server, std::future::pending())
             .await
             .expect_err("empty breakpoints must fail");
         assert!(matches!(error, SnapshotCaptureError::MissingBreakpoints));
@@ -464,11 +552,13 @@ mod tests {
             lines: Vec<(u32, Option<String>)>,
             object: (i32, i32),
         },
-        ConnectRunner,
+        /// The debug context the runner was given.
+        ConnectRunner(String),
+        Bind,
         RunCodeunit {
             codeunit_id: i32,
             codeunit_name: String,
-            method: Option<String>,
+            method: String,
         },
         Continue,
         Stop,
@@ -487,11 +577,26 @@ mod tests {
         /// used up the session reports `Running` and `polls_done` is notified.
         polls: VecDeque<(DebugState, Option<(i32, i32)>)>,
         polls_done: Rc<Notify>,
+        /// Whether the server binds the test session, and the signal for it.
+        binds: bool,
+        bound: Rc<Notify>,
         stop_error: Option<DapError>,
         calls: CallLog,
     }
 
     impl SnapshotDebugger for FakeDebugger {
+        fn debug_context(&self) -> String {
+            "debugger-1".to_string()
+        }
+
+        async fn bind_pending(&mut self) -> bool {
+            if self.binds {
+                self.calls.borrow_mut().push(Call::Bind);
+                self.bound.notify_one();
+            }
+            self.binds
+        }
+
         async fn set_breakpoints(
             &mut self,
             file: &str,
@@ -540,27 +645,27 @@ mod tests {
     struct FakeRunner {
         /// What the run returns. `None` keeps the run going until the
         /// capture gives up.
-        outcome: RefCell<Option<Result<TestCodeunitResult, TestRunnerError>>>,
+        outcome: Option<Result<TestCodeunitResult, TestRunnerError>>,
         polls_done: Rc<Notify>,
         calls: CallLog,
     }
 
     impl SnapshotTestRunner for FakeRunner {
         fn run_codeunit(
-            &self,
+            self,
             codeunit_id: i32,
             codeunit_name: &str,
-            method: Option<&str>,
+            method: &str,
         ) -> impl Future<Output = Result<TestCodeunitResult, TestRunnerError>> {
             // Recorded here rather than in the future, so the call lands in
             // the log when the capture makes it.
             self.calls.borrow_mut().push(Call::RunCodeunit {
                 codeunit_id,
                 codeunit_name: codeunit_name.to_string(),
-                method: method.map(str::to_string),
+                method: method.to_string(),
             });
-            let outcome = self.outcome.borrow_mut().take();
-            let polls_done = Rc::clone(&self.polls_done);
+            let outcome = self.outcome;
+            let polls_done = self.polls_done;
             async move {
                 let Some(outcome) = outcome else {
                     return std::future::pending().await;
@@ -576,6 +681,9 @@ mod tests {
         replies: HashMap<String, Vec<BreakpointInfo>>,
         polls: Vec<(DebugState, Option<(i32, i32)>)>,
         outcome: Option<Result<TestCodeunitResult, TestRunnerError>>,
+        binds: bool,
+        connect_error: Option<TestRunnerError>,
+        cancelled: bool,
         stop_error: Option<DapError>,
     }
 
@@ -586,6 +694,9 @@ mod tests {
             replies: HashMap::new(),
             polls: Vec::new(),
             outcome: Some(Ok(result_for(&["Captures"]))),
+            binds: true,
+            connect_error: None,
+            cancelled: false,
             stop_error: None,
         }
     }
@@ -596,23 +707,42 @@ mod tests {
         async fn run(self, request: &LiveSnapshotRequest) -> (CaptureResult, Vec<Call>) {
             let calls = CallLog::default();
             let polls_done = Rc::new(Notify::new());
+            let bound = Rc::new(Notify::new());
             let debugger = FakeDebugger {
                 replies: self.replies,
                 polls: self.polls.into(),
                 polls_done: Rc::clone(&polls_done),
+                binds: self.binds,
+                bound: Rc::clone(&bound),
                 stop_error: self.stop_error,
                 calls: Rc::clone(&calls),
             };
             let runner = FakeRunner {
-                outcome: RefCell::new(self.outcome),
+                outcome: self.outcome,
                 polls_done,
                 calls: Rc::clone(&calls),
             };
             let connect_calls = Rc::clone(&calls);
-            let result = capture(request, async { Ok(debugger) }, move || {
-                connect_calls.borrow_mut().push(Call::ConnectRunner);
-                Ok(runner)
-            })
+            let binds = self.binds;
+            let result = capture(
+                request,
+                async { Ok(debugger) },
+                async move |connection| {
+                    connect_calls
+                        .borrow_mut()
+                        .push(Call::ConnectRunner(connection));
+                    // As the server does, wait for the debugger's answer.
+                    if binds {
+                        bound.notified().await;
+                    }
+                    self.connect_error.map_or(Ok(runner), Err)
+                },
+                async {
+                    if !self.cancelled {
+                        std::future::pending::<()>().await;
+                    }
+                },
+            )
             .await;
             (result, calls.take())
         }
@@ -730,10 +860,11 @@ mod tests {
                 started.set(true);
                 Err::<FakeDebugger, _>(DapError::ConnectionFailed("unused".to_string()))
             },
-            || {
+            async |_| {
                 connected.set(true);
                 Err::<FakeRunner, _>(TestRunnerError::MissingCredentials)
             },
+            std::future::pending(),
         )
         .await;
         let error = result.expect_err("no breakpoints");
@@ -748,8 +879,8 @@ mod tests {
     /// Breakpoints on B.al line 5 (object 50101), A.al line 12 and A.al line
     /// 10 with a condition (both object 50100), and one stop on A.al line 12.
     /// The capture sets the breakpoints in one call per file and object, A.al
-    /// before B.al, with the lines in request order. Then it connects the
-    /// runner, runs `Captures` in codeunit 50100, continues after the stop and
+    /// before B.al, with the lines in request order, after the runner connected
+    /// to the debugger and the session was bound. Then it runs `Captures` in codeunit 50100, continues after the stop and
     /// stops the session last.
     #[tokio::test]
     async fn breakpoints_are_set_per_file_and_object_before_the_test_runs() {
@@ -771,7 +902,8 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                Call::ConnectRunner,
+                Call::ConnectRunner("debugger-1".to_string()),
+                Call::Bind,
                 Call::SetBreakpoints {
                     file: "A.al".to_string(),
                     lines: vec![(12, None), (10, Some("Count > 1".to_string()))],
@@ -785,7 +917,7 @@ mod tests {
                 Call::RunCodeunit {
                     codeunit_id: 50100,
                     codeunit_name: "Snapshot Tests".to_string(),
-                    method: Some("Captures".to_string()),
+                    method: "Captures".to_string(),
                 },
                 Call::Continue,
                 Call::Stop,
@@ -795,8 +927,8 @@ mod tests {
 
     /// Breakpoints on A.al line 10 and line 12 (with a condition), and stops
     /// on line 10, line 12 and line 10 again with an Integer `Count` of 1, 2
-    /// and 3. The fake gives each line the ID 1000 + line. The snapshot has
-    /// three samples in stop order with IDs 1010, 1012 and 1010, the condition
+    /// and 3. The snapshot has three samples in stop order for breakpoints 1, 2
+    /// and 1, the condition
     /// on the line 12 sample only, and iterations 0, 0 and 1, since the
     /// iteration counts earlier hits of the same breakpoint. The header comes
     /// from the request, `run_id` is `50100-Captures-` and the capture time in
@@ -840,7 +972,7 @@ mod tests {
             snapshot.samples,
             vec![
                 Sample {
-                    breakpoint_id: 1010,
+                    breakpoint_id: 1,
                     file: "A.al".to_string(),
                     line: 10,
                     condition: None,
@@ -848,7 +980,7 @@ mod tests {
                     variables: count("1"),
                 },
                 Sample {
-                    breakpoint_id: 1012,
+                    breakpoint_id: 2,
                     file: "A.al".to_string(),
                     line: 12,
                     condition: Some("Count > 1".to_string()),
@@ -856,7 +988,7 @@ mod tests {
                     variables: count("2"),
                 },
                 Sample {
-                    breakpoint_id: 1010,
+                    breakpoint_id: 1,
                     file: "A.al".to_string(),
                     line: 10,
                     condition: None,
@@ -916,8 +1048,8 @@ mod tests {
         );
     }
 
-    /// Replies that give line 7 of A.al (object 50100) the ID 71 and line 7
-    /// of B.al (object 50101) the ID 72.
+    /// Replies that give line 7 of A.al (object 50100) a reply, and line 7
+    /// of B.al (object 50101) another.
     fn line_seven_in_two_files() -> (LiveSnapshotRequest, HashMap<String, Vec<BreakpointInfo>>) {
         let request = request(vec![
             breakpoint("A.al", 7, 50100),
@@ -930,10 +1062,10 @@ mod tests {
         (request, replies)
     }
 
-    /// Breakpoints on line 7 of A.al (object 50100, ID 71) and B.al (object
-    /// 50101, ID 72), and a stop on line 7 that BC reports in object 50101
+    /// Breakpoints on line 7 of A.al (object 50100) and B.al (object
+    /// 50101), and a stop on line 7 that BC reports in object 50101
     /// with no file. The object picks B.al, so the sample has file B.al and
-    /// ID 72.
+    /// breakpoint number 2.
     #[tokio::test]
     async fn a_stop_is_matched_by_the_object_bc_reports() {
         let (request, replies) = line_seven_in_two_files();
@@ -947,11 +1079,11 @@ mod tests {
         let (snapshot, _) = result.expect("the object picks one breakpoint");
         assert_eq!(snapshot.samples.len(), 1);
         assert_eq!(snapshot.samples[0].file, "B.al");
-        assert_eq!(snapshot.samples[0].breakpoint_id, 72);
+        assert_eq!(snapshot.samples[0].breakpoint_id, 2);
     }
 
     /// The same two breakpoints, and a stop on line 7 of B.al with no object.
-    /// The file picks B.al, so the sample has file B.al and ID 72.
+    /// The file picks B.al, so the sample has file B.al and breakpoint number 2.
     #[tokio::test]
     async fn a_stop_without_an_object_is_matched_by_its_file() {
         let (request, replies) = line_seven_in_two_files();
@@ -965,7 +1097,7 @@ mod tests {
         let (snapshot, _) = result.expect("the file picks one breakpoint");
         assert_eq!(snapshot.samples.len(), 1);
         assert_eq!(snapshot.samples[0].file, "B.al");
-        assert_eq!(snapshot.samples[0].breakpoint_id, 72);
+        assert_eq!(snapshot.samples[0].breakpoint_id, 2);
     }
 
     /// The same two breakpoints, and a stop on line 7 with neither an object
@@ -1167,39 +1299,37 @@ mod tests {
         }
     }
 
-    /// A breakpoint whose ID is 2^32, one more than the largest `u32`. The
-    /// snapshot format stores IDs as `u32`, so the capture fails with
-    /// `InvalidBreakpointId(4294967296)`.
+    /// A stop whose variables are the database statistics of the session and an
+    /// Integer `Total`. The sample has `Total` only.
     #[tokio::test]
-    async fn a_breakpoint_id_above_u32_is_an_error() {
-        let request = request(vec![breakpoint("A.al", 10, 50100)]);
-        let (result, calls) = Script {
-            replies: HashMap::from([(
-                "A.al".to_string(),
-                vec![verified("A.al", 10, 4_294_967_296)],
-            )]),
+    async fn samples_leave_out_the_database_statistics() {
+        let statistics = Variable {
+            name: "<Database Statistics>".to_string(),
+            value: String::new(),
+            type_name: String::new(),
+            fields: vec![integer("Number of SQL Executes", "14")],
+        };
+        let (result, _) = Script {
+            polls: vec![(
+                paused_at("A.al", 10, vec![statistics, integer("Total", "42")]),
+                Some((5, 50100)),
+            )],
             ..script()
         }
-        .run(&request)
+        .run(&request(vec![breakpoint("A.al", 10, 50100)]))
         .await;
-        let error = result.expect_err("the ID does not fit in u32");
-        assert!(
-            matches!(
-                error,
-                SnapshotCaptureError::InvalidBreakpointId(4_294_967_296)
-            ),
-            "got {error:?}"
+        let (snapshot, _) = result.expect("one stop at a configured breakpoint");
+        assert_eq!(
+            snapshot.samples[0].variables,
+            serde_json::json!([{ "name": "Total", "value": "42", "typeName": "Integer" }])
         );
-        assert!(!calls
-            .iter()
-            .any(|call| matches!(call, Call::RunCodeunit { .. })));
     }
 
-    /// A breakpoint whose ID is 1 and one whose ID is 4294967295, the
-    /// smallest and largest IDs a snapshot can store. Both are accepted, and
-    /// a stop at each gives a sample with that ID.
+    /// Business Central identifies breakpoints with 64-bit numbers. Samples
+    /// have the position of the breakpoint in the request, 1 for line 10 and 2
+    /// for line 12.
     #[tokio::test]
-    async fn the_smallest_and_largest_u32_breakpoint_ids_are_kept() {
+    async fn samples_number_their_breakpoints_in_request_order() {
         let request = request(vec![
             breakpoint("A.al", 10, 50100),
             breakpoint("A.al", 12, 50100),
@@ -1208,23 +1338,26 @@ mod tests {
         let (result, _) = Script {
             replies: HashMap::from([(
                 "A.al".to_string(),
-                vec![verified("A.al", 10, 1), verified("A.al", 12, 4_294_967_295)],
+                vec![
+                    verified("A.al", 10, 6_733_504_595_428_900_866),
+                    verified("A.al", 12, i64::MAX),
+                ],
             )]),
             polls: vec![
-                (paused_at("A.al", 10, Vec::new()), object),
                 (paused_at("A.al", 12, Vec::new()), object),
+                (paused_at("A.al", 10, Vec::new()), object),
             ],
             ..script()
         }
         .run(&request)
         .await;
-        let (snapshot, _) = result.expect("both IDs fit in u32");
+        let (snapshot, _) = result.expect("the size of a server ID does not matter");
         let ids = snapshot
             .samples
             .iter()
             .map(|sample| sample.breakpoint_id)
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec![1, u32::MAX]);
+        assert_eq!(ids, vec![2, 1]);
     }
 
     /// A 50 ms timeout, a session that never pauses and a run that never
@@ -1249,22 +1382,19 @@ mod tests {
         assert_eq!(calls.last(), Some(&Call::Stop));
     }
 
-    /// A runner that connects, then a debug session that fails to start with
-    /// "refused". The capture fails with that `Debug` error.
+    /// A debug session that fails to start with "refused". The capture fails
+    /// with that `Debug` error and connects no test runner.
     #[tokio::test]
     async fn a_debug_session_that_fails_to_start_is_reported() {
         let connected = Cell::new(false);
         let result = capture(
             &request(vec![breakpoint("A.al", 10, 50100)]),
             async { Err::<FakeDebugger, _>(DapError::ConnectionFailed("refused".to_string())) },
-            || {
+            async |_| {
                 connected.set(true);
-                Ok(FakeRunner {
-                    outcome: RefCell::new(None),
-                    polls_done: Rc::new(Notify::new()),
-                    calls: CallLog::default(),
-                })
+                Err::<FakeRunner, _>(TestRunnerError::MissingCredentials)
             },
+            std::future::pending(),
         )
         .await;
         let error = result.expect_err("the session did not start");
@@ -1276,34 +1406,95 @@ mod tests {
             ),
             "got {error:?}"
         );
-        assert!(connected.get(), "the runner connects first");
+        assert!(!connected.get(), "no runner for a debugger that is absent");
     }
 
-    /// A runner that fails to connect with `LiveBcNotImplemented`, the error
-    /// `TestRunnerClient::connect` returns today. The capture fails with that
-    /// `Test` error and never starts the debug session, so no BC debugger is
-    /// attached for a test that cannot run.
+    /// A runner that fails to connect. The capture fails with its `Test` error
+    /// and stops the debug session without running a test.
     #[tokio::test]
-    async fn a_runner_that_fails_to_connect_starts_no_debug_session() {
-        let starts = Cell::new(0_u32);
-        let result = capture(
-            &request(vec![breakpoint("A.al", 10, 50100)]),
-            async {
-                starts.set(starts.get() + 1);
-                Err::<FakeDebugger, _>(DapError::ConnectionFailed("unused".to_string()))
-            },
-            TestRunnerClient::connect,
-        )
+    async fn a_runner_that_fails_to_connect_stops_the_debug_session() {
+        let (result, calls) = Script {
+            binds: false,
+            connect_error: Some(TestRunnerError::TransportUnavailable("down".to_string())),
+            ..script()
+        }
+        .run(&request(vec![breakpoint("A.al", 10, 50100)]))
         .await;
         let error = result.expect_err("the runner did not connect");
         assert!(
             matches!(
                 error,
-                SnapshotCaptureError::Test(TestRunnerError::LiveBcNotImplemented)
+                SnapshotCaptureError::Test(TestRunnerError::TransportUnavailable(_))
             ),
             "got {error:?}"
         );
-        assert_eq!(starts.get(), 0, "the debug session must not start");
+        assert_eq!(
+            calls,
+            [Call::ConnectRunner("debugger-1".to_string()), Call::Stop]
+        );
+    }
+
+    /// The server starts the test session without binding it to the debugger,
+    /// as it does when the debugger does not answer in time. The test would run
+    /// without a stop, so it is not started.
+    #[tokio::test]
+    async fn a_session_that_is_not_bound_runs_no_test() {
+        let (result, calls) = Script {
+            binds: false,
+            ..script()
+        }
+        .run(&request(vec![breakpoint("A.al", 10, 50100)]))
+        .await;
+        let error = result.expect_err("the session is not bound");
+        assert!(
+            matches!(error, SnapshotCaptureError::NotBound),
+            "got {error:?}"
+        );
+        assert_eq!(
+            calls,
+            [Call::ConnectRunner("debugger-1".to_string()), Call::Stop]
+        );
+    }
+
+    /// A caller that leaves while the test runs. The session is stopped, so no
+    /// test stays paused on the server.
+    #[tokio::test]
+    async fn a_cancelled_capture_stops_the_debug_session() {
+        let (result, calls) = Script {
+            outcome: None,
+            cancelled: true,
+            ..script()
+        }
+        .run(&request(vec![breakpoint("A.al", 10, 50100)]))
+        .await;
+        let error = result.expect_err("the caller left");
+        assert!(
+            matches!(error, SnapshotCaptureError::Cancelled),
+            "got {error:?}"
+        );
+        assert_eq!(calls.last(), Some(&Call::Stop));
+    }
+
+    /// One stop, then a lost connection. The samples cover part of the test, so
+    /// they are no snapshot to replay against.
+    #[tokio::test]
+    async fn a_lost_connection_after_a_stop_is_not_a_snapshot() {
+        let mut lost = result_for(&["Captures"]);
+        lost.methods[0].status = TestStatus::Fail;
+        lost.methods[0].error = Some("connection lost".to_string());
+        lost.methods[0].failure_kind = Some(crate::result::TestFailureKind::Disconnected);
+        let (result, _) = Script {
+            polls: vec![(paused_at("A.al", 10, Vec::new()), Some((5, 50100)))],
+            outcome: Some(Ok(lost)),
+            ..script()
+        }
+        .run(&request(vec![breakpoint("A.al", 10, 50100)]))
+        .await;
+        let error = result.expect_err("the test did not complete");
+        assert!(
+            matches!(&error, SnapshotCaptureError::TestIncomplete(reason) if reason == "connection lost"),
+            "got {error:?}"
+        );
     }
 
     /// One stop, then a run that fails with HTTP 500 "boom". The capture fails
