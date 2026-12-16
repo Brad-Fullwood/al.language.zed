@@ -994,15 +994,26 @@ fn binaries_are_verified_before_they_are_made_executable() {
 #[test]
 fn the_release_is_committed_after_it_is_made_executable() {
     let lib = include_str!("lib.rs");
-    let make_executable = lib
-        .find("zed::make_file_executable(path)")
-        .expect("download_matching_release must make the binaries executable");
-    let commit = lib
-        .find("commit_release_dir(&")
-        .expect("download_matching_release must commit the staged release");
+    let (_, stage) = lib
+        .split_once("let stage = |staging_dir:")
+        .expect("download_matching_release must stage the release");
+    let (stage, install) = stage
+        .split_once("install_release(")
+        .expect("download_matching_release must install the staged release");
+    assert!(stage.contains("zed::make_file_executable(path)"));
+    assert!(install.trim_start().starts_with("&version_dir,"));
+    assert!(install
+        .split(',')
+        .nth(1)
+        .is_some_and(|arg| arg.trim() == "stage"));
+    let helper = lib.split_once("fn install_release(").unwrap().1;
+    let helper = helper.split_once("\n}").unwrap().0;
     assert!(
-        make_executable < commit,
-        "src/lib.rs commits the staged release before making its binaries executable"
+        helper
+            .split_whitespace()
+            .collect::<String>()
+            .contains("stage(&staging).and_then(|()|commit_release_dir(&staging,"),
+        "install_release must commit only after the staging callback succeeds"
     );
 }
 

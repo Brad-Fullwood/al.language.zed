@@ -174,31 +174,13 @@ jobs:
     # Enforces the deny.toml license, advisory, source, and banned-crate policy.
     name: Dependency policy (cargo-deny)
     runs-on: ubuntu-latest
-    timeout-minutes: 5 # about 3x the longest green run (1.4 min), rounded up
+    timeout-minutes: 25 # compile the pinned policy tools on the runner
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
-      # zed-al (the published WASM extension) is included: its dependency
-      # tree (zed_extension_api, wit-bindgen, serde/serde_json, …) is small
-      # and entirely permissively licensed, so there is no reason to exempt
-      # it from the license/advisory/ban policy that gates every other crate.
-      - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          arguments: --workspace
-
-      # The grammar generator has its own Cargo.lock outside the workspace.
-      # scripts/check-dependency-policy.sh runs the same checks for a release.
-      - name: Run cargo-deny for the grammar generator
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: tree-sitter-al/generator/Cargo.toml
-          arguments: --all-features
-          command: check advisories
-
       # A dependency nothing uses still compiles, still reaches cargo-deny,
       # and hides which crate owns a capability: al-lsp carried thirteen
       # after the al-core split moved their code elsewhere.
@@ -206,6 +188,12 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, 2026-09-03
         with:
           toolchain: stable
+      # Use the release check directly. The Docker action can be rate limited
+      # before it checks any crates on a shared runner.
+      - name: Check workspace, grammar and generator dependencies
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          ./scripts/check-dependency-policy.sh
       - name: Unused dependencies (cargo-machete)
         run: |
           cargo install cargo-machete --version 0.9.2 --locked

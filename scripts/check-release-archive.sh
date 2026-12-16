@@ -102,3 +102,20 @@ while read -r digest path; do
 done <"$work/list"
 
 echo "check-release-archive: $name holds $(wc -l <"$work/have" | tr -d ' ') files, all in $list with matching digests"
+
+# Only a compatible runner can execute the archive. Cross builds check its
+# contents above and the release workflow sends it to the matching runner.
+if [ -n "${AL_SMOKE_RELEASE:-}" ]; then
+    fixture="$AL_SMOKE_RELEASE"
+    bin=$(cd "$work/files" && pwd)
+    (
+        cd "$fixture"
+        "$bin/$lsp" --version
+        trap '"$bin/$explorer" daemon-shutdown || true' EXIT
+        for attempt in 1 2; do
+            "$bin/$explorer" --json search "Hello World" >"$bin/result-$attempt.json"
+            grep -Eq '"name":[[:space:]]*"Hello World"' "$bin/result-$attempt.json" ||
+                fail "$name did not find the fixture on search $attempt"
+        done
+    )
+fi

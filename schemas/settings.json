@@ -4,6 +4,11 @@
   "description": "Configuration for the AL Language Server (al-lsp). In Zed these keys live inside \"lsp\": { \"al-lsp\": { \"settings\": { ... } } } in settings.json. They control analysis, diagnostics, completions, symbol resolution, scaffolding, and debugging.",
   "type": "object",
   "properties": {
+    "al.runLiveTests": {
+      "type": "boolean",
+      "default": false,
+      "description": "Allow Run Test to execute tests that need Business Central on the first launch configuration. Requires TestRunnerHub. Production environments are refused."
+    },
     "al.enableCodeAnalysis": {
       "type": "boolean",
       "default": true,

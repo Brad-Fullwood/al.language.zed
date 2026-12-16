@@ -257,7 +257,9 @@ check_license() {
     ok "${notices} present, staged into both release archives, licence lists agree"
     # The workflow text shows the copy lines. What an archive really holds is
     # checked by scripts/check-release-archive.sh at packaging time.
-    staged="$(grep -cE '^[[:space:]]*(run: )?bash scripts/check-release-archive\.sh "' "${workflow}" || true)"
+    # Count only the packaging calls. The smoke tests recheck downloaded artifacts.
+    staged="$(awk '/^  build-binaries:/ { active = 1; next } active && /^  [a-z]/ { exit } active' "${workflow}" |
+        grep -cE '^[[:space:]]*(run: )?bash scripts/check-release-archive\.sh "' || true)"
     [ "${staged}" -eq 2 ] || fail "${workflow} must run scripts/check-release-archive.sh on the Unix and the Windows archive (found ${staged} of 2 calls)"
     ok "both release archives are checked against their digest list before upload"
 }
