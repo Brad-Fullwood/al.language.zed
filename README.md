@@ -23,7 +23,7 @@ This project reimplements a large part of that tooling in Rust:
 - Symbol discovery reads an in-memory index instead of scanning packages on each request.
 - Native `.app` compilation is implemented in Rust: source is syntax/project/declaration/binding verified, packaged into NAVX/ZIP `.app` artifacts, reopened for integrity checks, and atomically handed off only after all blocking checks pass.
 - Business Central-specific workflows such as impact analysis, event tracing, subscriber lookup, dead-code detection, SQL anti-pattern detection, audit checks, and upgrade reports are exposed through the CLI, daemon JSON-RPC, and MCP tools.
-- Batch test execution includes native interpreter paths for pure-logic codeunits and the supported workspace-record subset, with conservative routing to `liveBc` for base-app/package records, unsupported record behavior, mixed/unknown codeunits, and platform-dependent behavior. `liveBc` tests are reported as skipped until a client for BC's TestRunnerHub exists.
+- Batch test execution includes native interpreter paths for pure-logic codeunits and the supported workspace-record subset, with conservative routing to `liveBc` for base-app/package records, unsupported record behavior, mixed/unknown codeunits, and platform-dependent behavior. Use `--live --tenant <guid>` for `liveBc` tests. Otherwise the runner counts them as skipped.
 - Zed talks to the same engine through LSP, DAP, and the `al-tools` MCP context server. The language package also ships an AL task list and inline test runnables that drive `al-explorer`, and repository contributors have extra CLI tasks in `.zed/tasks.json`.
 
 The goal is full native implementation where that is realistic, with Microsoft compatibility and fallback where exact compiler or runtime behavior still belongs to Microsoft.
@@ -42,7 +42,7 @@ The table shows what is native and what still uses Microsoft components.
 | `.app` inspection and emit fidelity | Native NAVX/ZIP inspection, manifest parsing, generated `SymbolReference.json`, profile symbol references, supported-subset XLIFF/navigation/resources, control-add-in bundles, entitlements, permissions, and ALC golden tests. Parity is measured on fixtures only. The remaining differences are listed in `Docs/current-limitations.md`, and `pack-native --validate` names them for a project | Broader real-world resource shapes still require `pack-native --validate` or official `alc`. Business Central publish/runtime behavior is the final compatibility validator |
 | Symbols | Native `.app` reader, symbol model, package cache, source map, composed objects, NuGet/server download orchestration | Symbol package contents and compiler output formats come from the Business Central ecosystem |
 | Analysis | Native impact, event, call graph, dead code, SQL scan, duplicates, architecture lint, breaking/upgrade/obsolete/audit reports | Package-only call-site bodies cannot be recovered when Microsoft `.app` symbols do not contain source bodies |
-| Tests | Native discovery, resolved transitive per-codeunit routing, pure-logic and supported workspace-record interpreters, local initialize/cleanup plus deterministic Message/Confirm/StrMenu/Hyperlink handlers, breakpoint-snapshot validate/diff (capture and replay wait for the TestRunnerHub client), JUnit output, static call-graph and opt-in dynamic statement/path/MC/DC Cobertura coverage, and scoped mutation testing for interpreter-routed tests | Base-app/package record schemas, unsupported record/platform behavior, HTTP, UI, report, XmlPort, session, transaction, and mixed/unknown codeunits route to `liveBc` and are reported as skipped (no TestRunnerHub client yet) |
+| Tests | Native discovery, resolved transitive per-codeunit routing, pure-logic and supported workspace-record interpreters, local initialize/cleanup plus deterministic Message/Confirm/StrMenu/Hyperlink handlers, live test capture and replay, offline snapshot validation and diff, JUnit output, static call-graph and opt-in dynamic statement/path/MC/DC Cobertura coverage, and scoped mutation testing for interpreter-routed tests | Base-app/package record schemas, unsupported record/platform behavior, HTTP, UI, report, XmlPort, session, transaction, and mixed/unknown codeunits route to `liveBc` and require explicit live execution |
 | Debugging | Native Zed DAP adapter mode, config conversion, compile/publish/deploy plumbing, SignalR and BC debug data mapping, snapshot capture and replay ([docs](Docs/features/snapshot-debugging.md)) | Business Central runtime/debug service remains the execution backend |
 | Automation | `al-explorer`, daemon JSON-RPC, MCP server, contributor-only `.zed` tasks | None required for pure analysis. BC credentials/runtime required for publish/debug/live-test workflows |
 
@@ -135,7 +135,7 @@ Current MCP tools:
 - `al_downloadsymbols` - download dependency symbol packages into `.alpackages`.
 - `al_symbolsearch` - fuzzy-search symbols across workspace and packages.
 - `al_getdiagnostics` - run diagnostics for an AL file.
-- `al_runtests` - discover tests and delegate to batch routing: `Interp` and supported `InterpRecord` codeunits run locally. Unsupported or platform-dependent codeunits are reported as skipped (live BC needs a TestRunnerHub client, not built yet). Results include each method's classified/actual backend, local/live status, and routing reasons.
+- `al_runtests` - discover tests and delegate to batch routing: `Interp` and supported `InterpRecord` codeunits run locally. Set `live: true` with the tenant to run platform-dependent codeunits on BC. Otherwise they are skipped. Results include each method's classified/actual backend, local/live status, and routing reasons.
 - `al_deadcode` - find unused procedures, fields, and orphaned subscribers.
 - `al_sqlscan` - detect SQL anti-patterns.
 - `al_entrypoints` - list procedures with no incoming calls.
@@ -144,8 +144,8 @@ Current MCP tools:
 - `al_suggestevent` - suggest integration event publishers to subscribe to, by tracing the call/event graph from a procedure, table, or event.
 - `al_testclassify` - classify every discovered AL test by where it runs (local interpreter or live BC), with the reasons behind each decision.
 - `al_testcoverage` - report conservative qualified/transitive static coverage across the workspace. Ambiguous overload targets are returned in `unresolvedCalls` and are not credited. No live BC required.
-- `al_testsnapshot` - meant to capture breakpoint-sampled variables while one exact test method runs on live BC. It needs the TestRunnerHub client and returns a "not implemented" error.
-- `al_testsnapshotreplay` - meant to re-run the test recorded by a baseline snapshot on live BC and return field-level divergences. It needs the TestRunnerHub client and returns a "not implemented" error.
+- `al_testsnapshot` - capture breakpoint-sampled variables while one exact test method runs on live BC.
+- `al_testsnapshotreplay` - re-run the test recorded by a baseline snapshot on live BC and return field-level divergences.
 - `al_depgraph` - build a GUID-keyed graph from the current `app.json` and loaded `.app` manifests, including implicit/transitive dependencies, missing packages, and real minimum-version conflicts, as JSON or Graphviz `dot`.
 - `al_freeids` - pick the next free object ID, table field number or enum value ordinal inside the `app.json` idRanges, counting every object in the workspace and every dependency package object in the same range. A table extension's fields are checked against the base table and the other extensions of it.
 
@@ -257,16 +257,15 @@ The conservative router classifies resolved syntax bodies across the transitive 
 graph, including test initialize/cleanup procedures, configured handlers, and codeunit-wide shared
 state. `Interp` and supported `InterpRecord` codeunits run locally from `test-run`, `test-run-all`,
 the TUI, and MCP `al_runtests`. Codeunits that need base-app/package tables, unsupported record
-behavior, HTTP, UI, reports, sessions, or transactions route to `liveBc` and are reported as skipped until a TestRunnerHub client exists.
+behavior, HTTP, UI, reports, sessions, or transactions route to `liveBc` and run only with live execution enabled.
 
 The record runtime reads workspace table definitions and provides isolated in-memory data, keys, BC-style filters, common CRUD/navigation methods, and CalcFormula-backed FlowFields. It does not emulate platform triggers, transactions, permissions, RecordRef/FieldRef, or package-only table schemas.
 
 `test-run-all --filter` applies a case-insensitive method glob, where `*` matches any run of
 characters, before backend routing, including when the initial request targets a whole codeunit.
 
-`test-snapshot capture` is meant to run one exact test method on live Business Central and write breakpoint
-samples to a snapshot file. `capture` and `replay` both need the TestRunnerHub client, which is
-not built yet, and return a "not implemented" error. `validate` and `diff` work offline: `validate`
+`test-snapshot capture` runs one exact test method on live Business Central and writes breakpoint
+samples to a snapshot file. Both capture and replay execute server code and require a matching tenant. `validate` and `diff` work offline: `validate`
 checks an existing file and `diff` compares two files.
 
 ## Specialized AL Workflows

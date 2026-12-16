@@ -163,9 +163,20 @@ fn test_run<'a>(totals: &Value, methods: impl IntoIterator<Item = &'a Value>) ->
                 )
             })
             .unwrap_or_default();
+        let kinds: Vec<_> = totals["failureKinds"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect();
+        let kinds = if kinds.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", kinds.join(", "))
+        };
         return Operation::new(
             Outcome::Failed,
-            format!("{failed} of {} tests failed{first}", passed + failed),
+            format!("{failed} of {} tests failed{kinds}{first}", passed + failed),
         );
     }
     match first {
@@ -350,6 +361,14 @@ mod tests {
                 "failed",
                 "1 of 2 tests failed. First: B: expected 1".to_string()
             )
+        );
+        let lost = json!({
+            "totals": {"passed": 0, "failed": 3, "failureKinds": {"disconnected": 2, "timeout": 1}},
+            "summaries": [],
+        });
+        assert_eq!(
+            outcome("tests.run_auto", lost).1,
+            "3 of 3 tests failed (2 disconnected, 1 timeout)"
         );
         assert_eq!(run(1, 0, json!([skip])), ("succeeded", String::new()));
         assert_eq!(

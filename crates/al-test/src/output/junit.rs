@@ -59,6 +59,8 @@ fn failure_type(kind: Option<TestFailureKind>) -> &'static str {
         None => "AssertionError",
         Some(TestFailureKind::Timeout) => "Timeout",
         Some(TestFailureKind::Infrastructure) => "InfrastructureError",
+        Some(TestFailureKind::Disconnected) => "Disconnected",
+        Some(TestFailureKind::NotReported) => "NotReported",
     }
 }
 

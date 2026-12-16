@@ -63,8 +63,8 @@ feature pages for implementation details and limitations.
 | Routing transparency (`test-classify`) | ✅ | ❌ |
 | JUnit output / coverage | ✅ (static call-graph plus opt-in dynamic statement/path/MC/DC coverage) | partial (needs BC) |
 | Mutation testing | ✅ interpreter-routed, optionally parallel. Runs the unmutated suite first and refuses (no score, nonzero exit) when a test fails. Skips `Subtype = Test` codeunits unless `--files` names them | ❌ |
-| Test snapshot files | BC-free validation and file diff. Live capture and replay are not available yet (they need the TestRunnerHub client) | partial (snapshot debugging) |
-| Base-app/package DB, unsupported record, HTTP/UI/report/platform tests | 🔷 classified `liveBc` and reported as skipped. Running them needs a TestRunnerHub client, not built yet | 🔷 live BC |
+| Test snapshot files | BC-free validation and file diff. Capture and replay run on BC | partial (snapshot debugging) |
+| Base-app/package DB, unsupported record, HTTP/UI/report/platform tests | 🔷 classified `liveBc` and skipped unless live execution is enabled | 🔷 live BC |
 
 ## Debugging
 

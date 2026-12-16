@@ -85,73 +85,59 @@ fn check_breakpoint_file(project: &Path, configured: &str) -> AnyResult<()> {
     Ok(())
 }
 
-/// Run `al-explorer --json <args> --tenant <tenant>` in the project. Every call
+/// `al-explorer --json <args> --tenant <tenant>` in the project. Every call
 /// types the tenant GUID, as the CLI requires for any command that may connect.
-fn cli_json(contract: &LiveContract, args: &[&str]) -> AnyResult<Value> {
-    let project = &contract.project;
-    let tenant = contract.tenant()?;
-    let deadline = contract.timeout_ms.to_string();
-    let output = Command::new(al_explorer_binary())
+fn cli_command(contract: &LiveContract, args: &[&str]) -> AnyResult<Command> {
+    let mut command = Command::new(al_explorer_binary());
+    command
         .arg("--json")
         .args(args)
         .args([
             "--tenant",
-            tenant.as_str(),
+            contract.tenant()?.as_str(),
             "--timeout-ms",
-            deadline.as_str(),
+            contract.timeout_ms.to_string().as_str(),
         ])
-        .current_dir(project)
+        .current_dir(&contract.project);
+    Ok(command)
+}
+
+/// Run a command that has to succeed and read its JSON.
+fn cli_json(contract: &LiveContract, args: &[&str]) -> AnyResult<Value> {
+    cli_json_with_exit(contract, args, 0)
+}
+
+/// Run a command that has to end with the exit code `expected`.
+fn cli_json_with_exit(contract: &LiveContract, args: &[&str], expected: i32) -> AnyResult<Value> {
+    let output = cli_command(contract, args)?
         .output()
         .map_err(|error| failure(format!("run al-explorer {}: {error}", args.join(" "))))?;
-    if !output.status.success() {
-        return Err(failure(format!(
-            "al-explorer {} failed with {:?}\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            output.status.code(),
+    read_cli_json(&output, &args.join(" "), expected)
+}
+
+fn read_cli_json(output: &std::process::Output, shown: &str, expected: i32) -> AnyResult<Value> {
+    let streams = || {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    if output.status.code() != Some(expected) {
+        return Err(failure(format!(
+            "al-explorer {shown} ended with {:?}, expected {expected}\n{}",
+            output.status.code(),
+            streams()
         ))
         .into());
     }
     serde_json::from_slice(&output.stdout).map_err(|error| {
         failure(format!(
-            "al-explorer {} returned invalid JSON: {error}\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "al-explorer {shown} returned invalid JSON: {error}\n{}",
+            streams()
         ))
         .into()
     })
-}
-
-fn json_has_string(value: &Value, key: &str, expected: &str) -> bool {
-    match value {
-        Value::Object(object) => {
-            object.get(key).and_then(Value::as_str) == Some(expected)
-                || object
-                    .values()
-                    .any(|value| json_has_string(value, key, expected))
-        }
-        Value::Array(values) => values
-            .iter()
-            .any(|value| json_has_string(value, key, expected)),
-        _ => false,
-    }
-}
-
-fn json_has_u64(value: &Value, key: &str, expected: u64) -> bool {
-    match value {
-        Value::Object(object) => {
-            object.get(key).and_then(Value::as_u64) == Some(expected)
-                || object
-                    .values()
-                    .any(|value| json_has_u64(value, key, expected))
-        }
-        Value::Array(values) => values
-            .iter()
-            .any(|value| json_has_u64(value, key, expected)),
-        _ => false,
-    }
 }
 
 struct LiveContract {
@@ -202,6 +188,9 @@ impl LiveContract {
             .map_err(|_| failure("live BC timeout does not fit milliseconds"))?;
         check_breakpoint_file(&project, &breakpoint_file)?;
         let server = selected_server_config(&project, &config_name)?;
+        let tenant = required_env("AL_LIVE_BC_TENANT")?;
+        let registry = al_bc::tenant_guard::load_registry(&al_bc::tenant_guard::registry_path())?;
+        al_bc::tenant_guard::require(Some(&tenant), None, server.tenant.as_deref(), &registry)?;
         if server.authentication != AuthMethod::AAD {
             return Err(failure(format!(
                 "UNAVAILABLE: native live profile requires AAD/MicrosoftEntraID; config uses {:?}",
@@ -310,9 +299,10 @@ async fn exercise_native_dap(contract: &LiveContract) -> AnyResult<()> {
         .client
         .set_deadline(end - DAP_CLEANUP.min(contract.operation_timeout / 2));
     let outcome = debug_one_request(contract, &mut session.client, api, page).await;
+    let printed = session.client.output_text();
     session.client.set_deadline(end);
     let cleanup = session.disconnect().await;
-    outcome?;
+    outcome.map_err(|error| failure(format!("{error}. The adapter printed: {printed}")))?;
     cleanup
 }
 
@@ -333,16 +323,23 @@ async fn debug_one_request(
     dap.request("attach", arguments).await?;
 
     // Client attachment. Business Central reports the attachment when a
-    // session binds. When it has not done so on its own, the request below is
-    // the session that binds.
-    let mut request = None;
-    if !dap
+    // session binds. When it has not done so on its own, a request below is
+    // the session that binds. The load balancer can give a request to another
+    // server instance than the debugger's. That one ends without the debugger
+    // and the next is sent. A bound request waits for the debugger.
+    let mut request: Option<AbortOnDrop<_>> = None;
+    while !dap
         .event_within("initialized", Duration::from_secs(5))
         .await?
     {
-        request = Some(spawn_get(&api, &page));
+        if request.as_ref().is_none_or(|sent| sent.0.is_finished()) {
+            request = Some(spawn_get(&api, &page));
+        }
+        if Instant::now() >= dap.deadline() {
+            // Returns the error that lists what the adapter sent.
+            dap.event("initialized").await?;
+        }
     }
-    dap.event("initialized").await?;
 
     let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
     let source = contract.project.join(SNAPPOINT_FILE);
@@ -357,7 +354,7 @@ async fn debug_one_request(
     let request = request.unwrap_or_else(|| spawn_get(&api, &page));
 
     let stop = dap.stopped().await?;
-    expect_stop(&stop, line)?;
+    expect_stop(&stop, SNAPPOINT_FILE, line)?;
     let locals = dap.scope(stop.frame, "Locals").await?;
     for name in ["Counter", "Total"] {
         if !locals
@@ -375,7 +372,7 @@ async fn debug_one_request(
     dap.request("next", json!({"threadId": stop.thread}))
         .await?;
     let stop = dap.stopped().await?;
-    expect_stop(&stop, line + 1)?;
+    expect_stop(&stop, SNAPPOINT_FILE, line + 1)?;
     expect_total(
         &dap.evaluate(stop.frame, "Total").await?,
         TOTAL_AT_BREAKPOINT + 1,
@@ -394,15 +391,12 @@ async fn debug_one_request(
     Ok(())
 }
 
-fn expect_stop(stop: &Stop, line: usize) -> AnyResult<()> {
+fn expect_stop(stop: &Stop, source: &str, line: usize) -> AnyResult<()> {
     let file = Path::new(&stop.source)
         .file_name()
         .and_then(|name| name.to_str());
-    if usize::try_from(stop.line).ok() != Some(line) || file != SNAPPOINT_FILE.rsplit('/').next() {
-        return Err(failure(format!(
-            "expected a stop at {SNAPPOINT_FILE}:{line}, got {stop:?}"
-        ))
-        .into());
+    if usize::try_from(stop.line).ok() != Some(line) || file != source.rsplit('/').next() {
+        return Err(failure(format!("expected a stop at {source}:{line}, got {stop:?}")).into());
     }
     Ok(())
 }
@@ -420,7 +414,7 @@ fn expect_total(shown: &str, expected: i64) -> AnyResult<()> {
 }
 
 /// A GET in the background, aborted when the handle is dropped.
-fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop {
+fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop<reqwest::Result<reqwest::StatusCode>> {
     let request = api.get(url);
     AbortOnDrop(tokio::spawn(async move {
         let response = request.send().await?;
@@ -431,16 +425,16 @@ fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop {
     }))
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<reqwest::Result<reqwest::StatusCode>>);
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-impl std::future::Future for AbortOnDrop {
-    type Output = Result<reqwest::Result<reqwest::StatusCode>, tokio::task::JoinError>;
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
@@ -450,103 +444,287 @@ impl std::future::Future for AbortOnDrop {
     }
 }
 
-fn exercise_cli_live_test_and_snapshots(contract: &LiveContract) -> AnyResult<()> {
+/// The counts and the single method of a `test-run` result.
+fn expect_one_method(run: &Value, id: i32, name: &str, status: &str) -> AnyResult<()> {
+    let result = &run["result"];
+    let methods = result["methods"].as_array().map_or(&[][..], Vec::as_slice);
+    let counted = match status {
+        "pass" => "passed", // gitleaks:allow
+        "fail" => "failed",
+        _ => "skipped",
+    };
+    if result["id"] != id
+        || methods.len() != 1
+        || methods[0]["name"] != name
+        || methods[0]["status"] != status
+        || result["total"] != 1
+        || result[counted] != 1
+    {
+        return Err(failure(format!(
+            "expected only {id}::{name} with the status {status}: {run}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_method_of_another_codeunit_does_not_satisfy_the_selection() {
+    let response = json!({"result": {"id": 98100, "total": 1, "passed": 1,
+        "methods": [{"name": "Passes", "status": "pass"}]}});
+    assert!(expect_one_method(&response, OUTCOME_TESTS_ID, "Passes", "pass").is_err());
+}
+
+/// Without `--live` the test is skipped and the message names the option. With
+/// it the configured test passes and the failing test of the fixture fails.
+fn exercise_live_test_run(contract: &LiveContract) -> AnyResult<()> {
     let _daemon = DaemonGuard::reset(&contract.project);
-    let codeunit_id_string = contract.codeunit_id.to_string();
-    let timeout_string = contract.timeout_ms.to_string();
-    let live_run = cli_json(
+    let run = |codeunit: i32, method: &str, live: bool, exit: i32| {
+        let codeunit = codeunit.to_string();
+        let mut args = vec![
+            "test-run",
+            &codeunit,
+            "--method",
+            method,
+            "--config",
+            &contract.config_name,
+        ];
+        if live {
+            args.push("--live");
+        }
+        cli_json_with_exit(contract, &args, exit)
+    };
+    let skipped = run(contract.codeunit_id, &contract.method, false, 4)?;
+    expect_one_method(&skipped, contract.codeunit_id, &contract.method, "skip")?;
+    if !skipped.to_string().contains("--live") {
+        return Err(failure(format!("the skip does not name --live: {skipped}")).into());
+    }
+    let passed = run(contract.codeunit_id, &contract.method, true, 0)?;
+    expect_one_method(&passed, contract.codeunit_id, &contract.method, "pass")?;
+    let failed = run(OUTCOME_TESTS_ID, "FailsOnPurpose", true, 1)?;
+    expect_one_method(&failed, OUTCOME_TESTS_ID, "FailsOnPurpose", "fail")?;
+    let error = failed["result"]["methods"][0]["error"].as_str();
+    if !error.is_some_and(|error| error.starts_with("Expected 42, got 41.")) {
+        return Err(failure(format!("the failure has another message: {failed}")).into());
+    }
+    let slow = cli_json_with_exit(
         contract,
         &[
             "test-run",
-            &codeunit_id_string,
-            "--name",
-            &contract.codeunit_name,
+            &OUTCOME_TESTS_ID.to_string(),
             "--method",
-            &contract.method,
+            "TakesAMinute",
             "--config",
             &contract.config_name,
+            "--live",
+            "--live-timeout-ms",
+            "6000",
         ],
+        5,
     )?;
-    if !json_has_string(&live_run, "decision", "liveBc") || !json_has_u64(&live_run, "passed", 1) {
-        return Err(failure(format!(
-            "CLI test did not prove a passing live-BC route: {live_run}"
-        ))
-        .into());
-    }
-
-    let snapshots = tempfile::Builder::new()
-        .prefix(".al-live-contract-")
-        .tempdir_in(&contract.project)?;
-    let snapshot = snapshots.path().join("capture.snap.json");
-    let snapshot_string = snapshot.to_string_lossy().into_owned();
-    let breakpoint = format!("{}:{}", contract.breakpoint_file, contract.breakpoint_line);
-    let capture = cli_json(
-        contract,
-        &[
-            "test-snapshot",
-            "capture",
-            &codeunit_id_string,
-            &contract.codeunit_name,
-            &contract.method,
-            "--bc-version",
-            &contract.bc_version,
-            "--breakpoint",
-            &breakpoint,
-            "--output",
-            &snapshot_string,
-            "--config",
-            &contract.config_name,
-            "--timeout-ms",
-            &timeout_string,
-        ],
-    )?;
-    if capture["sampleCount"].as_u64().unwrap_or(0) == 0 || !snapshot.is_file() {
-        return Err(failure(format!(
-            "live snapshot capture produced no persisted samples: {capture}"
-        ))
-        .into());
-    }
-    let validated = cli_json(contract, &["test-snapshot", "validate", &snapshot_string])?;
-    if validated["sampleCount"].as_u64().unwrap_or(0) == 0 {
-        return Err(failure(format!(
-            "captured snapshot did not validate with samples: {validated}"
-        ))
-        .into());
-    }
-    let replay = cli_json(
-        contract,
-        &[
-            "test-snapshot",
-            "replay",
-            &snapshot_string,
-            "--bc-version",
-            &contract.bc_version,
-            "--config",
-            &contract.config_name,
-            "--timeout-ms",
-            &timeout_string,
-        ],
-    )?;
-    if replay["divergences"]
-        .as_array()
-        .is_none_or(|divergences| !divergences.is_empty())
+    expect_one_method(&slow, OUTCOME_TESTS_ID, "TakesAMinute", "fail")?;
+    let method = &slow["result"]["methods"][0];
+    if method["failureKind"] != "timeout"
+        || !method["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("while the test ran"))
     {
         return Err(failure(format!(
-            "live snapshot replay diverged from the capture: {replay}"
+            "the slow method did not time out in flight: {slow}"
         ))
         .into());
-    }
-    let diff = cli_json(
-        contract,
-        &["test-snapshot", "diff", &snapshot_string, &snapshot_string],
-    )?;
-    if diff["divergences"]
-        .as_array()
-        .is_none_or(|divergences| !divergences.is_empty())
-    {
-        return Err(failure(format!("snapshot self-diff was not clean: {diff}")).into());
     }
     Ok(())
+}
+
+/// Capture the configured test and replay it with a match, then capture a test
+/// that reads a new value in each run and replay it with one divergence.
+fn exercise_test_snapshots(contract: &LiveContract) -> AnyResult<()> {
+    let _daemon = DaemonGuard::reset(&contract.project);
+    let directory = tempfile::Builder::new()
+        .prefix(".al-live-contract-")
+        .tempdir_in(&contract.project)?;
+    let capture =
+        |codeunit: i32, name: &str, method: &str, breakpoint: &str| -> AnyResult<String> {
+            let snapshot = directory.path().join(format!("{method}.snap.json"));
+            let path = snapshot.to_string_lossy().into_owned();
+            let captured = cli_json(
+                contract,
+                &[
+                    "test-snapshot",
+                    "capture",
+                    &codeunit.to_string(),
+                    name,
+                    method,
+                    "--bc-version",
+                    &contract.bc_version,
+                    "--breakpoint",
+                    breakpoint,
+                    "--output",
+                    &path,
+                    "--config",
+                    &contract.config_name,
+                ],
+            )?;
+            if captured["sampleCount"] != 1 || !snapshot.is_file() {
+                return Err(failure(format!(
+                    "{method} did not give one saved sample: {captured}"
+                ))
+                .into());
+            }
+            Ok(path)
+        };
+    let replay = |path: &str, exit: i32| {
+        cli_json_with_exit(
+            contract,
+            &[
+                "test-snapshot",
+                "replay",
+                path,
+                "--bc-version",
+                &contract.bc_version,
+                "--config",
+                &contract.config_name,
+            ],
+            exit,
+        )
+    };
+
+    let stable = capture(
+        contract.codeunit_id,
+        &contract.codeunit_name,
+        &contract.method,
+        &format!("{}:{}", contract.breakpoint_file, contract.breakpoint_line),
+    )?;
+    let validated = cli_json(contract, &["test-snapshot", "validate", &stable])?;
+    if validated["sampleCount"] != 1 {
+        return Err(failure(format!("the snapshot does not validate: {validated}")).into());
+    }
+    let matching = replay(&stable, 0)?;
+    if matching["matched"] != true || matching["divergences"] != json!([]) {
+        return Err(failure(format!("the replay does not match: {matching}")).into());
+    }
+    let line = marker_line(
+        &contract.project,
+        OUTCOME_TESTS_FILE,
+        "LIVE_BC_CHANGING_STATE",
+    )?;
+    let changing = capture(
+        OUTCOME_TESTS_ID,
+        OUTCOME_TESTS_NAME,
+        "ReadsANewValue",
+        &format!("{OUTCOME_TESTS_FILE}:{line}"),
+    )?;
+    let divergent = replay(&changing, 1)?;
+    let divergences = divergent["divergences"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if divergent["matched"] != false
+        || divergences.len() != 1
+        || divergences[0]["old_value"] == divergences[0]["new_value"]
+    {
+        return Err(failure(format!("expected one divergence, got {divergent}")).into());
+    }
+    Ok(())
+}
+
+/// Launch the debugger without a browser, run a test with the debugger's
+/// connection ID and stop in it.
+async fn debug_a_live_test(contract: &LiveContract, drop_client: bool) -> AnyResult<()> {
+    let _daemon = DaemonGuard::reset(&contract.project);
+    let end = Instant::now() + contract.operation_timeout;
+    let mut session = AdapterProcess::spawn(
+        &al_lsp_binary(),
+        &contract.project,
+        contract.operation_timeout,
+    )?;
+    session
+        .client
+        .set_deadline(end - DAP_CLEANUP.min(contract.operation_timeout / 2));
+    let outcome = stop_in_a_live_test(contract, &mut session.client, drop_client).await;
+    session.client.set_deadline(end);
+    let cleanup = session.disconnect().await;
+    outcome?;
+    cleanup
+}
+
+async fn stop_in_a_live_test(
+    contract: &LiveContract,
+    dap: &mut DapClient<ChildStdout, ChildStdin>,
+    drop_client: bool,
+) -> AnyResult<()> {
+    dap.initialize("live-bc-contract").await?;
+    let mut arguments = contract.server.debug_args.clone();
+    let fields = arguments
+        .as_object_mut()
+        .ok_or_else(|| failure("selected launch configuration is not a JSON object"))?;
+    fields.insert("request".to_string(), json!("launch"));
+    fields.insert("launchBrowser".to_string(), json!(false));
+    dap.request("launch", arguments).await?;
+    let output = dap.output_text();
+    let context = output
+        .split_once("--debug-context ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .ok_or_else(|| failure(format!("the launch printed no debug context: {output}")))?
+        .to_string();
+
+    // The test session is the one that binds, so the run starts before the
+    // `initialized` event.
+    let test = [
+        "test-run",
+        &OUTCOME_TESTS_ID.to_string(),
+        "--method",
+        "Passes",
+        "--live",
+        "--debug-context",
+        &context,
+        "--config",
+        &contract.config_name,
+    ];
+    let mut command = tokio::process::Command::from(cli_command(contract, &test)?);
+    command.kill_on_drop(true);
+    let mut run = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    tokio::select! {
+        initialized = dap.event("initialized") => { initialized?; }
+        status = run.wait() => {
+            return Err(failure(format!("test-run exited before the debugger initialized: {}", status?)).into());
+        }
+    }
+    let line = marker_line(
+        &contract.project,
+        OUTCOME_TESTS_FILE,
+        "LIVE_BC_STABLE_STATE",
+    )?;
+    let source = contract.project.join(OUTCOME_TESTS_FILE);
+    let source = source
+        .to_str()
+        .ok_or_else(|| failure("the project path is not UTF-8"))?;
+    let breakpoints = dap.set_breakpoints(source, &[u32::try_from(line)?]).await?;
+    dap.request("configurationDone", json!({})).await?;
+    dap.wait_until_verified(&breakpoints).await?;
+
+    let stop = dap.stopped().await?;
+    expect_stop(&stop, OUTCOME_TESTS_FILE, line)?;
+    expect_total(&dap.evaluate(stop.frame, "Total").await?, 42)?;
+    if drop_client {
+        // The verified stop proves the request is in flight when its client goes away.
+        if run.try_wait()?.is_some() {
+            return Err(failure("the client already left before the breakpoint").into());
+        }
+        timeout_at(dap.deadline(), run.kill()).await??;
+        return Ok(());
+    }
+    dap.request("continue", json!({"threadId": stop.thread}))
+        .await?;
+    let output = timeout_at(dap.deadline(), run.wait_with_output())
+        .await
+        .map_err(|_| failure("the live test did not finish after continue"))??;
+    let result = read_cli_json(&output, "test-run --debug-context", 0)?;
+    expect_one_method(&result, OUTCOME_TESTS_ID, "Passes", "pass")
 }
 
 fn repository_live_fixture() -> PathBuf {
@@ -675,6 +853,11 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
     }
     let workspace = al_workspace::Workspace::new();
     workspace.file_index.add_file(source_path, source);
+    let outcomes_path = temp.path().join("src/LiveOutcomeTests.Codeunit.al");
+    let outcomes_source = std::fs::read_to_string(&outcomes_path)?;
+    workspace
+        .file_index
+        .add_file(outcomes_path, outcomes_source);
     let classified = al_test::router::classify_all(&workspace)?;
     let exact = classified
         .iter()
@@ -690,6 +873,22 @@ fn repository_live_fixture_builds_and_routes_the_exact_test_to_live_bc() -> AnyR
             exact.decision, exact.reasons
         ))
         .into());
+    }
+    let outcomes: Vec<_> = classified
+        .iter()
+        .filter(|entry| entry.codeunit_id == 98103)
+        .map(|entry| (entry.method_name.as_str(), &entry.decision))
+        .collect();
+    let live = &al_test::router::RoutingDecision::LiveBc;
+    if outcomes
+        != [
+            ("Passes", live),
+            ("FailsOnPurpose", live),
+            ("ReadsANewValue", live),
+            ("TakesAMinute", live),
+        ]
+    {
+        return Err(failure(format!("live outcome tests routed as {outcomes:?}")).into());
     }
     Ok(())
 }
@@ -762,37 +961,30 @@ fn repository_live_fixture_rejects_an_unsafe_tenant_before_network() -> AnyResul
     Ok(())
 }
 
-/// What one contract step reports.
-enum Outcome {
-    Pass(String),
-    Skip(String),
-}
-
 struct StepReport {
     name: &'static str,
     api: &'static str,
-    result: Result<Outcome, String>,
+    result: Result<String, String>,
 }
 
 impl StepReport {
     fn status(&self) -> &'static str {
         match &self.result {
-            Ok(Outcome::Pass(_)) => "PASS",
-            Ok(Outcome::Skip(_)) => "SKIP",
+            Ok(_) => "PASS",
             Err(_) => "FAIL",
         }
     }
 
     fn detail(&self) -> String {
         match &self.result {
-            Ok(Outcome::Pass(detail)) | Ok(Outcome::Skip(detail)) => detail.clone(),
+            Ok(detail) => detail.clone(),
             Err(message) => message.clone(),
         }
     }
 }
 
-fn pass(detail: impl Into<String>) -> AnyResult<Outcome> {
-    Ok(Outcome::Pass(detail.into()))
+fn pass(detail: impl Into<String>) -> AnyResult<String> {
+    Ok(detail.into())
 }
 
 /// The text on one line, at most 1600 characters.
@@ -803,6 +995,11 @@ fn first_line(text: &str) -> String {
 
 /// Where the fixture app's API page sets its snappoint.
 const SNAPPOINT_FILE: &str = "src/LiveContractApi.Page.al";
+
+/// The fixture's tests with a known outcome each.
+const OUTCOME_TESTS_ID: i32 = 98103;
+const OUTCOME_TESTS_NAME: &str = "Live Outcome Tests";
+const OUTCOME_TESTS_FILE: &str = "src/LiveOutcomeTests.Codeunit.al";
 
 /// Business Central API root for the selected Sandbox, used only to create
 /// server activity for the snapshot and profiling steps.
@@ -980,29 +1177,36 @@ async fn cli_during_gets(
 const REQUEST_DELAY: Duration = Duration::from_secs(2);
 
 /// publish (POST dev/apps)
-async fn step_publish(contract: &LiveContract) -> AnyResult<Outcome> {
+async fn step_publish(contract: &LiveContract) -> AnyResult<String> {
     publish_succeeds_on_http_status(&contract.project, &contract.config_name).await?;
     pass("uploaded and installed through dev/apps")
 }
 
 /// DAP attach, breakpoint, stepping and evaluate (Debugger hub, dev/debug).
 /// A GET on the fixture's API page is the session that binds and stops.
-async fn step_dap(contract: &LiveContract) -> AnyResult<Outcome> {
+async fn step_dap(contract: &LiveContract) -> AnyResult<String> {
     exercise_native_dap(contract).await?;
     pass("breakpoint verified and hit, locals, evaluate, step and disconnect answered")
 }
 
-/// live test run (TestRunnerHub). The client does not exist
-/// (Docs/testing-guide.md), so the step is reported SKIP and never
-/// counted as a pass. `AL_LIVE_BC_TRY_TEST_RUN=1` runs the old CLI route.
-fn step_test_run(contract: &LiveContract) -> AnyResult<Outcome> {
-    if std::env::var("AL_LIVE_BC_TRY_TEST_RUN").as_deref() != Ok("1") {
-        return Ok(Outcome::Skip(
-            "no TestRunnerHub client, so a live test run is not attempted".to_string(),
-        ));
-    }
-    exercise_cli_live_test_and_snapshots(contract)?;
-    pass("test-run and test-snapshot capture, validate, replay and diff")
+/// live test run (TestRunnerHub): one test skipped without `--live`, one that
+/// passes and one that fails.
+fn step_test_run(contract: &LiveContract) -> AnyResult<String> {
+    exercise_live_test_run(contract)?;
+    pass("skipped without --live (exit 4), passed (exit 0), failed on purpose (exit 1), timed out during execution (exit 5)")
+}
+
+/// DAP launch whose breakpoint a live test hits.
+async fn step_debug_test(contract: &LiveContract) -> AnyResult<String> {
+    debug_a_live_test(contract, true).await?;
+    debug_a_live_test(contract, false).await?;
+    pass("client disconnected at a verified stop, a fresh run stopped with Total = 42 and passed")
+}
+
+/// live test snapshots: capture and replay (debugger hub and TestRunnerHub).
+fn step_test_snapshots(contract: &LiveContract) -> AnyResult<String> {
+    exercise_test_snapshots(contract)?;
+    pass("two captures, one matching replay (exit 0), one divergent replay (exit 1)")
 }
 
 /// The 1-based line of `marker` in a project file.
@@ -1018,7 +1222,7 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
 /// snapshot debugging (snapshotdebugger attach, status, finish, then show).
 /// The server drops the context when the captured request ends, so the finish
 /// is sent while it runs.
-async fn step_snapshot(contract: &LiveContract) -> AnyResult<Outcome> {
+async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
     let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
@@ -1238,7 +1442,7 @@ const PROFILED_ROWS: u32 = 4000;
 const PROFILE_REQUESTS: u32 = 5;
 
 /// profiling (snapshotdebugger attach with ExecutionContext Profiling, sampling)
-async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
+async fn step_profile(contract: &LiveContract) -> AnyResult<String> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
     let started = cli_json(
@@ -1298,7 +1502,7 @@ async fn step_profile(contract: &LiveContract) -> AnyResult<Outcome> {
 }
 
 /// symbol download (server route, dev/packages)
-fn step_symbols(contract: &LiveContract) -> AnyResult<Outcome> {
+fn step_symbols(contract: &LiveContract) -> AnyResult<String> {
     let result = cli_json(contract, &["download-symbols", "--source", "server"])?;
     let downloaded = result["downloaded"].as_u64().unwrap_or(0);
     let failed = result["failed"].as_u64().unwrap_or(0);
@@ -1337,7 +1541,7 @@ fn print_summary(reports: &[StepReport]) {
 async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
     let contract = LiveContract::from_env()?;
     // Every step runs. One failing step does not hide the others, and the test
-    // fails at the end if any step failed. SKIP is not a pass.
+    // fails at the end if any step failed.
     let mut reports = Vec::new();
     macro_rules! step {
         ($name:expr, $api:expr, $run:expr) => {{
@@ -1364,9 +1568,19 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
         "debugger hub, dev/debug breakpoints",
         step_dap(&contract)
     );
-    step!("live test run", "TestRunnerHub (no client)", async {
+    step!("live test run", "dev/TestRunnerHub", async {
         step_test_run(&contract)
     });
+    step!(
+        "dap from live test",
+        "debugger hub, dev/TestRunnerHub",
+        step_debug_test(&contract)
+    );
+    step!(
+        "live test snapshots",
+        "debugger hub, dev/TestRunnerHub",
+        async { step_test_snapshots(&contract) }
+    );
     step!(
         "snapshot debugging",
         "v2.0/{env}/snapshotdebugger/attach|status|finish",

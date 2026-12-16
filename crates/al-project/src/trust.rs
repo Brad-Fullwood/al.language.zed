@@ -48,6 +48,7 @@ pub const ADVISORY_KEYS: &[&str] = &[
     "al.nugetFeeds",
     "al.packageCachePath",
     "al.ruleSetPath",
+    "al.runLiveTests",
     "al.useOnlyCustomFeeds",
     LINKED_PACKAGE_FOLDER_KEY,
     PATH_OPTION_KEY,
@@ -441,6 +442,7 @@ pub struct RepositoryAsk {
     app_local_folder_paths: Vec<PathBuf>,
     nuget_feed_urls: Vec<String>,
     use_only_custom_feeds: bool,
+    run_live_tests: bool,
     /// `dotnetPath` and the language-server `binary.path`, which name programs
     /// to run rather than values in `AlConfig`.
     executable_paths: Vec<String>,
@@ -486,6 +488,9 @@ impl RepositoryAsk {
         if self.use_only_custom_feeds {
             config.use_only_custom_feeds = false;
         }
+        if self.run_live_tests {
+            config.run_live_tests = false;
+        }
     }
 
     fn absorb(&mut self, other: RepositoryAsk) {
@@ -499,6 +504,7 @@ impl RepositoryAsk {
             .extend(other.app_local_folder_paths);
         self.nuget_feed_urls.extend(other.nuget_feed_urls);
         self.use_only_custom_feeds |= other.use_only_custom_feeds;
+        self.run_live_tests |= other.run_live_tests;
         self.executable_paths.extend(other.executable_paths);
         self.settings.extend(other.settings);
     }
@@ -827,6 +833,7 @@ pub fn deny_privileged(config: &mut AlConfig) {
     config.app_local_folder_paths.clear();
     config.nuget_feeds.clear();
     config.use_only_custom_feeds = false;
+    config.run_live_tests = false;
 }
 
 /// A cheap fingerprint of every file a trust decision reads.
@@ -1894,6 +1901,11 @@ fn privileged_changes(
     if candidate.use_only_custom_feeds && !base.use_only_custom_feeds {
         ask.use_only_custom_feeds = true;
         record(&mut ask, "al.useOnlyCustomFeeds", "true".to_string());
+    }
+
+    if candidate.run_live_tests && !base.run_live_tests {
+        ask.run_live_tests = true;
+        record(&mut ask, "al.runLiveTests", "true".to_string());
     }
 
     for reason in unhashable {

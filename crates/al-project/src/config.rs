@@ -141,6 +141,10 @@ pub struct AlConfig {
     /// Use only custom feeds (disable built-in `dynamicssmb2` feed).
     pub use_only_custom_feeds: bool,
 
+    /// Let the Run Test code lens execute a test that needs Business Central
+    /// on the server of the launch configuration.
+    pub run_live_tests: bool,
+
     /// Additional compilation options passed to alc.
     pub compilation_options: Vec<String>,
 
@@ -282,6 +286,7 @@ impl Default for AlConfig {
             nuget_feeds: Vec::new(),
             symbols_country_region: None,
             use_only_custom_feeds: false,
+            run_live_tests: false,
             compilation_options: Vec::new(),
             incremental_build: false,
             use_official_compiler: None,
@@ -735,6 +740,7 @@ impl AlConfig {
                     merge_optional_string(obj, key, &mut self.symbols_country_region)
                 }
                 "useOnlyCustomFeeds" => merge_bool(obj, key, &mut self.use_only_custom_feeds),
+                "runLiveTests" => merge_bool(obj, key, &mut self.run_live_tests),
                 "compilationOptions" => merge_string_array(obj, key, &mut self.compilation_options),
                 "incrementalBuild" => merge_bool(obj, key, &mut self.incremental_build),
                 "useOfficialCompiler" => match obj.get(key) {
@@ -832,6 +838,7 @@ fn is_al_setting_key(key: &str) -> bool {
             | "nugetFeeds"
             | "symbolsCountryRegion"
             | "useOnlyCustomFeeds"
+            | "runLiveTests"
             | "compilationOptions"
             | "incrementalBuild"
             | "useOfficialCompiler"
@@ -854,6 +861,7 @@ fn validate_setting_shapes(
             | "enableCodeActions"
             | "enableNativeLint"
             | "useOnlyCustomFeeds"
+            | "runLiveTests"
             | "incrementalBuild" => value.is_boolean(),
             "useOfficialCompiler" => value.is_null() || value.is_boolean(),
             "diagnosticsScope" | "diagnosticsTrigger" => value.is_string(),

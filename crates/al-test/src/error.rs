@@ -4,8 +4,23 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum TestRunnerError {
-    #[error("running tests on live BC needs a client for the TestRunnerHub SignalR hub, which is not implemented yet (see Docs/features/native-test-runtime.md)")]
-    LiveBcNotImplemented,
+    #[error("{0}")]
+    TenantRefused(String),
+    #[error("refusing to run tests on the Production environment '{0}': the tests execute code there. Pass --allow-production (or `allowProduction: true`) to run them anyway")]
+    ProductionRefused(String),
+    /// No connection to the hub was made.
+    #[error("could not reach the test runner of Business Central: {0}")]
+    TransportUnavailable(String),
+    #[error("Business Central did not start a test session in {company}: {message}. Check the company name")]
+    SessionRefused { company: String, message: String },
+    #[error("the connection to Business Central was lost: {0}")]
+    Disconnected(String),
+    #[error("Business Central did not answer within {0:?}")]
+    TimedOut(std::time::Duration),
+    #[error("the time for the whole live run ended before this test codeunit started")]
+    RunTimeEnded,
+    #[error("the live test run was cancelled. Business Central may still finish the test it was running")]
+    Cancelled,
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Authentication failed (HTTP {status}): {message}")]

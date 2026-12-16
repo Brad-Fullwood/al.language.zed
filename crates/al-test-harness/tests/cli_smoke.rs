@@ -737,13 +737,13 @@ fn test_run_tells_apart_the_four_targets_it_cannot_run_locally() {
             let (expected_code, expected_text) = match id {
                 "50146" => (1, "codeunit 50146 'Ordinary' is not a test codeunit"),
                 "59999" => (1, "no codeunit with ID 59999"),
-                "50147" => (4, "TestRunnerHub"),
+                "50147" => (4, "pass --live"),
                 _ => (4, in_package),
             };
             assert_eq!(code, Some(expected_code), "{id}: {output}");
             assert!(output.contains(expected_text), "{id}: {output}");
             assert_eq!(
-                output.contains("TestRunnerHub"),
+                output.contains("pass --live"),
                 expected_code == 4,
                 "{id}: {output}"
             );
@@ -837,9 +837,45 @@ fn test_run_all_runs_local_tests_and_skips_live_bc_tests_without_a_launch_config
     assert!(
         live["error"]
             .as_str()
-            .is_some_and(|message| message.contains("needs the TestRunnerHub client")),
+            .is_some_and(|message| message.contains("pass --live")),
         "{stdout}"
     );
+}
+
+/// A live run for a tenant the registry does not list exits 3 and runs no
+/// test, and the options of a live run do nothing without `--live`.
+#[test]
+fn a_live_test_run_is_refused_for_an_unlisted_tenant() {
+    let project = isolated_test_project();
+    std::fs::write(
+        project.path().join("src/LiveOnly.Codeunit.al"),
+        "codeunit 50152 \"Live Only Test\"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure TestOpensAPage()\n    begin\n        Page.Run(Page::\"Customer List\");\n    end;\n}\n",
+    )
+    .expect("write the live fixture");
+    std::fs::create_dir(project.path().join(".vscode")).expect("create .vscode");
+    std::fs::write(
+        project.path().join(".vscode/launch.json"),
+        r#"{"version":"0.2.0","configurations":[{"name":"Cloud","type":"al","request":"launch","environmentType":"Sandbox","environmentName":"Sandbox","tenant":"00000000-0000-4000-8000-000000000001"}]}"#,
+    )
+    .expect("write the launch configuration");
+
+    let run = |args: &[&str]| {
+        let output = run_al_in(project.path(), args);
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.code(), text)
+    };
+    let one = run(&["test-run", "50152", "--live"]);
+    let all = run(&["test-run-all", "--live"]);
+    let without = run(&["test-run", "50152", "--company", "CRONUS"]);
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+
+    for (code, text) in [one, all] {
+        assert_eq!(code, Some(3), "{text}");
+        assert!(!text.contains("passed"), "{text}");
+    }
+    assert_eq!(without.0, Some(2), "{}", without.1);
+    assert!(without.1.contains("--live"), "{}", without.1);
 }
 
 /// `collect_permissions` stopped failing on the first unparseable `.al` and

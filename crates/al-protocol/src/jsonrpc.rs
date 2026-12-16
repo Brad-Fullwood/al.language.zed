@@ -247,6 +247,8 @@ pub mod error_codes {
     /// The document changed while the request was computed, so the result
     /// would be for text the client no longer has. The client asks again.
     pub const CONTENT_MODIFIED: i32 = -32801;
+    /// The client went away or cancelled before the answer (LSP number).
+    pub const REQUEST_CANCELLED: i32 = -32800;
 }
 
 #[cfg(test)]

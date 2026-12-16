@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+use crate::cli::LiveArgs;
 use crate::cli::commands::*;
 
 pub fn cmd_tests_discover(json: bool) -> ExitCode {
@@ -87,15 +88,17 @@ pub fn cmd_tests_coverage(json: bool) -> ExitCode {
     )
 }
 
-/// `al test-run <codeunit> [--name <name>] [--method <method>] [--config <config>]`
+/// `al test-run <codeunit> [--name <name>] [--method <method>] [--live ...]`
 ///
-/// Sends a `tests.run` JSON-RPC request to the al-lsp daemon. The daemon
-/// calls the BC REST dev API and returns the test results plus diagnostics.
+/// Sends a `tests.run` JSON-RPC request to the al-lsp daemon.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_test_run(
     codeunit: i64,
     name: Option<&str>,
     method: Option<&str>,
     config: Option<&str>,
+    live: &LiveArgs,
+    debug_context: Option<&str>,
     json: bool,
 ) -> ExitCode {
     let mut client = match connect(None) {
@@ -112,6 +115,13 @@ pub fn cmd_test_run(
     }
     if let Some(c) = config {
         params["config"] = serde_json::Value::String(c.to_string());
+    }
+    if let Some(id) = debug_context {
+        params["debugContext"] = serde_json::Value::String(id.to_string());
+    }
+    if live.live {
+        add_live_params(&mut params, live);
+        set_command_timeout(&mut client, live_deadline(live));
     }
 
     match request_checked(&mut client, "tests.run", Some(params)) {
@@ -185,7 +195,48 @@ fn test_run_text(run: &serde_json::Value) -> String {
 /// because each was skipped or none was found.
 pub(crate) const NO_TEST_RAN_EXIT: u8 = 4;
 
-/// 1 when a test failed, [`NO_TEST_RAN_EXIT`] when no test ran, else 0.
+/// The exit codes of a live run without a failed assertion in which a test
+/// timed out, lost its connection, or did not get a server at all.
+pub(crate) const TIMED_OUT_EXIT: u8 = 5;
+pub(crate) const DISCONNECTED_EXIT: u8 = 6;
+pub(crate) const NO_TRANSPORT_EXIT: u8 = 7;
+
+/// The exit code of a run with failed tests, from their `methods`: 1 when one
+/// of them failed for a reason in the test itself, else the code of the most
+/// basic fault, no server before a lost connection before a timeout.
+fn failure_exit_code<'a>(methods: impl IntoIterator<Item = &'a serde_json::Value>) -> u8 {
+    let code = methods
+        .into_iter()
+        .filter(|method| method["status"] == "fail")
+        .map(|method| match method["failureKind"].as_str() {
+            Some("infrastructure") => NO_TRANSPORT_EXIT,
+            Some("disconnected") => DISCONNECTED_EXIT,
+            Some("timeout") => TIMED_OUT_EXIT,
+            _ => 1,
+        })
+        .max_by_key(|code| if *code == 1 { u8::MAX } else { *code });
+    code.unwrap_or(1)
+}
+
+fn add_live_params(params: &mut serde_json::Value, live: &LiveArgs) {
+    params["live"] = true.into();
+    params["liveTimeoutMs"] = live.live_timeout_ms.into();
+    if live.allow_production {
+        params["allowProduction"] = true.into();
+    }
+    if let Some(company) = &live.company {
+        params["company"] = company.as_str().into();
+    }
+}
+
+/// How long the client waits for a live run: the limit of the run, and time to
+/// load the project, sign in and report.
+fn live_deadline(live: &LiveArgs) -> std::time::Duration {
+    std::time::Duration::from_millis(live.live_timeout_ms) + std::time::Duration::from_secs(120)
+}
+
+/// The [`failure_exit_code`] of a run with failed tests,
+/// [`NO_TEST_RAN_EXIT`] when no test ran, else 0.
 fn test_run_exit_code(result: &serde_json::Value) -> Result<ExitCode, String> {
     let run = result.get("result");
     let failed = run
@@ -195,7 +246,10 @@ fn test_run_exit_code(result: &serde_json::Value) -> Result<ExitCode, String> {
             "validated test-run response has no non-negative integer failed count".to_string()
         })?;
     if failed > 0 {
-        Ok(ExitCode::FAILURE)
+        let methods = run.and_then(|run| run["methods"].as_array());
+        Ok(ExitCode::from(failure_exit_code(
+            methods.into_iter().flatten(),
+        )))
     } else if run.and_then(no_test_ran_reason).is_some() {
         Ok(ExitCode::from(NO_TEST_RAN_EXIT))
     } else {
@@ -438,6 +492,7 @@ fn classifications_text(classifications: &[serde_json::Value]) -> String {
 /// `--coverage` collects *dynamic* executed-line coverage on
 /// interpreter-routed tests: the daemon returns a `coverage` object and, when
 /// `--cobertura-out` is also given, writes a dynamic-mode Cobertura document.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_test_run_all(
     parallel: bool,
     timeout_ms: Option<u64>,
@@ -445,6 +500,8 @@ pub fn cmd_test_run_all(
     cobertura_out: Option<&str>,
     filter: Option<&str>,
     coverage: bool,
+    config: Option<&str>,
+    live: &LiveArgs,
     json: bool,
 ) -> ExitCode {
     let mut params = serde_json::json!({ "parallel": parallel });
@@ -463,27 +520,39 @@ pub fn cmd_test_run_all(
     if coverage {
         params["coverage"] = serde_json::Value::Bool(true);
     }
+    if let Some(name) = config {
+        params["config"] = serde_json::Value::String(name.to_string());
+    }
 
     let mut client = match connect(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
-    // A full test run (live BC or interpreter) can take many minutes.
-    set_command_timeout(&mut client, std::time::Duration::from_secs(1800));
+    // A full run on the interpreter can take many minutes. The live tests of
+    // the same run have their own limit.
+    let mut deadline = std::time::Duration::from_secs(1800);
+    if live.live {
+        add_live_params(&mut params, live);
+        deadline += live_deadline(live);
+    }
+    set_command_timeout(&mut client, deadline);
 
     match request_checked(&mut client, "tests.run_auto", Some(params)) {
         Ok(result) => {
+            let methods = result["summaries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|codeunit| codeunit["methods"].as_array())
+                .flatten();
+            let exit_code = if result["totals"]["failed"].as_u64().unwrap_or(0) > 0 {
+                ExitCode::from(failure_exit_code(methods))
+            } else {
+                ExitCode::SUCCESS
+            };
             if json {
                 print_json(&result);
-                let failed = result
-                    .get("totals")
-                    .and_then(|t| t.get("failed"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if failed > 0 {
-                    return ExitCode::FAILURE;
-                }
-                return ExitCode::SUCCESS;
+                return exit_code;
             }
 
             let summaries = result
@@ -521,14 +590,36 @@ pub fn cmd_test_run_all(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             eprintln!("\nTotal: {passed}/{total} passed, {failed} failed, {skipped} skipped");
-            if failed > 0 {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
+            if let Some(kinds) = failure_kinds_text(&result) {
+                eprintln!("{kinds}");
             }
+            exit_code
         }
         Err(e) => report_error(&e, json),
     }
+}
+
+/// The failed tests that have no verdict from an assertion, by reason. `None`
+/// when there are none.
+fn failure_kinds_text(result: &serde_json::Value) -> Option<String> {
+    let kinds = result["totals"]["failureKinds"].as_object()?;
+    let parts: Vec<_> = kinds
+        .iter()
+        .map(|(kind, count)| {
+            let reason = match kind.as_str() {
+                "timeout" => "timed out",
+                "disconnected" => "lost the connection",
+                "infrastructure" => "could not run",
+                "notReported" => "not reported by the server",
+                other => other,
+            };
+            [&count.to_string(), reason].join(" ")
+        })
+        .collect();
+    Some(format!(
+        "Of the failed tests: {}",
+        terminal_text(&parts.join(", "))
+    ))
 }
 
 #[cfg(test)]
@@ -612,6 +703,47 @@ mod exit_status_tests {
         );
         let reason = no_test_ran_reason(&result["result"]).expect("no test ran");
         assert_eq!(no_test_ran_line(&reason), format!("No test ran: {SKIP}"));
+    }
+
+    #[test]
+    fn each_fault_of_a_live_run_has_its_exit_code() {
+        let run = |kinds: &[Option<&str>]| {
+            let methods: Vec<_> = kinds
+                .iter()
+                .map(|kind| serde_json::json!({"status": "fail", "failureKind": kind}))
+                .chain([serde_json::json!({"status": "pass"})])
+                .collect();
+            failure_exit_code(&methods)
+        };
+        assert_eq!(run(&[None]), 1);
+        assert_eq!(run(&[Some("notReported")]), 1);
+        assert_eq!(run(&[Some("timeout")]), TIMED_OUT_EXIT);
+        assert_eq!(run(&[Some("disconnected")]), DISCONNECTED_EXIT);
+        assert_eq!(run(&[Some("infrastructure")]), NO_TRANSPORT_EXIT);
+        assert_eq!(
+            run(&[
+                Some("timeout"),
+                Some("infrastructure"),
+                Some("disconnected")
+            ]),
+            NO_TRANSPORT_EXIT
+        );
+        assert_eq!(run(&[Some("infrastructure"), None]), 1);
+        assert_eq!(
+            test_run_exit_code(&serde_json::json!({"result": {
+                "passed": 0, "failed": 1,
+                "methods": [{"status": "fail", "failureKind": "timeout"}],
+            }}))
+            .unwrap(),
+            ExitCode::from(TIMED_OUT_EXIT)
+        );
+        assert_eq!(
+            failure_kinds_text(&serde_json::json!({
+                "totals": {"failureKinds": {"disconnected": 1, "timeout": 2}},
+            }))
+            .as_deref(),
+            Some("Of the failed tests: 1 lost the connection, 2 timed out")
+        );
     }
 
     /// A codeunit with no method that matched also ran nothing.

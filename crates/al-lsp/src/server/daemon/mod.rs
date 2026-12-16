@@ -732,6 +732,9 @@ async fn handle_connection(
     // Set when a write fails, so the read loop stops instead of queueing more
     // work for a client that is gone.
     let client_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Set when the client closes its side. A live test run ends then, because
+    // nobody is left to stop it. Every other request finishes.
+    let (client_left, client_left_rx) = tokio::sync::watch::channel(false);
 
     // previously a 50 ms ring-buffer dedup over hover / completions /
     // signatureHelp / inlayHints replied to repeat requests with `null` /
@@ -825,6 +828,7 @@ async fn handle_connection(
         let client_gone = Arc::clone(&client_gone);
         let in_flight = Arc::clone(&in_flight);
         let loading = Arc::clone(&loading);
+        let client_left = client_left_rx.clone();
         in_flight_tasks.spawn(async move {
             let _permit = permit;
             let is_notification = req.is_notification();
@@ -838,7 +842,8 @@ async fn handle_connection(
                 if loading.load(Ordering::Acquire) {
                     dispatch_while_loading(&workspace, req, &shutdown).await
                 } else {
-                    dispatch_request(&workspace, req, &shutdown).await
+                    let dispatch = dispatch_request(&workspace, req, &shutdown);
+                    build_dispatch::for_client(client_left, dispatch).await
                 }
             };
             let elapsed = start.elapsed();
@@ -884,6 +889,7 @@ async fn handle_connection(
         while in_flight_tasks.try_join_next().is_some() {}
     }
 
+    client_left.send_replace(true);
     // Requests already accepted must finish and answer before the connection
     // closes, so a client that pipelined and then stopped reading still gets
     // every response it was owed.
@@ -1567,7 +1573,18 @@ const CHECKED_PARAMS: &[(&str, &[&str])] = &[
     ("tests.coverage", &[]),
     (
         "tests.run",
-        &["codeunit", "codeunitName", "method", "config", "timeoutMs"],
+        &[
+            "codeunit",
+            "codeunitName",
+            "method",
+            "config",
+            "timeoutMs",
+            "live",
+            "allowProduction",
+            "company",
+            "debugContext",
+            "liveTimeoutMs",
+        ],
     ),
     (
         "tests.run_batch",
@@ -1582,6 +1599,11 @@ const CHECKED_PARAMS: &[(&str, &[&str])] = &[
             "junitOut",
             "coberturaOut",
             "coverage",
+            "live",
+            "allowProduction",
+            "company",
+            "debugContext",
+            "liveTimeoutMs",
         ],
     ),
     (
@@ -1594,6 +1616,11 @@ const CHECKED_PARAMS: &[(&str, &[&str])] = &[
             "junitOut",
             "coberturaOut",
             "coverage",
+            "live",
+            "allowProduction",
+            "company",
+            "debugContext",
+            "liveTimeoutMs",
         ],
     ),
     ("tests.last_results", &["codeunitId", "methodName"]),

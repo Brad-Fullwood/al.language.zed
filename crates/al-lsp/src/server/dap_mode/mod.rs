@@ -879,6 +879,7 @@ pub async fn editor_debug_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::scratch_config::ScratchConfig;
 
     #[cfg(unix)]
     #[test]
@@ -1394,35 +1395,6 @@ mod tests {
             "arguments": {"snapshotFileName": "/x/a.zip", "server": "https://erp.example.test"},
         });
         assert!(refuse_unauthorised_launch(&launch, "/nonexistent", &AtomicI64::new(1)).is_none());
-    }
-
-    /// Points `XDG_CONFIG_HOME` at a scratch directory, so trust is decided
-    /// against an empty store rather than the user's own. The variable is
-    /// process-wide, so every test that uses this is `serial`.
-    struct ScratchConfig {
-        _dir: tempfile::TempDir,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl ScratchConfig {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("XDG_CONFIG_HOME");
-            std::env::set_var("XDG_CONFIG_HOME", dir.path());
-            Self {
-                _dir: dir,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for ScratchConfig {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
     }
 
     /// A project whose `.zed/debug.json` names `server`, the file a clone

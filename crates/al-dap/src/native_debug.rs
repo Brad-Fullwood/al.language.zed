@@ -150,6 +150,11 @@ impl NativeDebugSession {
         &self.session.connection_id
     }
 
+    /// The debug context that puts a test run under this debugger.
+    pub fn debug_context(&self) -> String {
+        self.session.debug_context()
+    }
+
     /// Set breakpoints for a file. Removes old breakpoints for the same file first.
     ///
     /// `object_type` and `object_id` come from the workspace file index — the caller

@@ -31,6 +31,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 tokio = { workspace = true, features = ["full"] }
 proptest = "1"
 regex = { workspace = true }
+al-bc = { path = "../al-bc", version = "0.1.0", features = ["test-support"] }
+# The mock test runner hub of tests/support.
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 
 [[bench]]
 name = "interpreter"
