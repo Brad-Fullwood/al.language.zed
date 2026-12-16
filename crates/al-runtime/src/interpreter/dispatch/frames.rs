@@ -383,6 +383,10 @@ fn bind_label_decl(label: tree_sitter::Node<'_>, source: &[u8], frame: &mut Call
 
 pub(crate) fn declared_text_length(type_text: &str) -> Option<usize> {
     let trimmed = type_text.trim();
+    // MaxStrLen on a declared, unbounded Text (server row maxstrlen.text).
+    if trimmed.eq_ignore_ascii_case("text") {
+        return Some(i32::MAX as usize);
+    }
     let base = trimmed.split('[').next()?.trim();
     if !matches!(base.to_ascii_lowercase().as_str(), "text" | "code") {
         return None;

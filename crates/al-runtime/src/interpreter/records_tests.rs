@@ -54,7 +54,8 @@ fn run(files: &[(&str, &str)], object: &str, proc: &str, args: Vec<Value>) -> Ev
             .add_file(std::path::PathBuf::from(path), src.to_string());
     }
     let mut ctx = DispatchCtx::new_with_records(ws, Default::default());
-    dispatch_call(Some(object), proc, args, &mut ctx)
+    let result = dispatch_call(Some(object), proc, args, &mut ctx);
+    ctx.finish_test(result)
 }
 
 fn ok(eval: Eval) -> Value {
@@ -512,10 +513,12 @@ fn insert_duplicate_key_errors() {
         vec![],
     );
     match r {
-        Eval::Error(e) => assert!(
-            e.message.to_lowercase().contains("duplicate"),
-            "expected duplicate-key error, got: {}",
-            e.message
+        Eval::Error(e) => assert_eq!(
+            (e.message.as_str(), e.code.as_deref()),
+            (
+                "The record in table Item already exists. Identification fields and values: No.='1'",
+                Some("DB:RecordExists")
+            )
         ),
         other => panic!("expected Error, got {other:?}"),
     }
@@ -2096,10 +2099,7 @@ fn statement_position_findfirst_miss_errors() {
         vec![],
     );
     let message = error_message(result);
-    assert!(
-        message.contains("no 'Num' record matches"),
-        "got: {message}"
-    );
+    assert_eq!(message, "The Num table is empty.");
 }
 
 #[test]
@@ -3607,9 +3607,9 @@ fn textbuilder_guids_rename_and_testfield_run_locally() {
         "{empty}"
     );
     let wrong = error_message(call("TestFieldValue"));
-    assert!(
-        wrong.contains("Description must be equal to 'Table' in Item. Current value is 'Chair'."),
-        "{wrong}"
+    assert_eq!(
+        wrong,
+        "Description must be equal to 'Table'  in Item: No.=. Current value is 'Chair'."
     );
 }
 
@@ -4113,9 +4113,11 @@ fn rename_code_sees_the_new_key_as_rec_and_the_stored_row_as_xrec() {
     );
     let refused = error_message(call("RenameToShortKey"));
     assert!(refused.contains("AB is too short"), "{refused}");
+    // Server rows rec.rename.existing.if and rec.rename.existing.used: a
+    // Rename onto a key the table holds raises even where its value is used.
     assert_eq!(
-        ok(call("FailedRenameKeepsTheOldKey")),
-        Value::Code("OLD".into())
+        error_message(call("FailedRenameKeepsTheOldKey")),
+        "The record in table Renamed Member already exists. Identification fields and values: No.='TAKEN'"
     );
 }
 
@@ -9124,4 +9126,63 @@ fn calcfields_on_a_normal_field_raises_the_bc_error() {
         Value::Integer(1),
         "a field argument written as Rec.Field"
     );
+}
+
+#[test]
+fn unsupported_session_and_conversion_calls_escape_asserterror() {
+    let cu = r#"codeunit 50101 "Unsupported Cases"
+{
+    procedure Language()
+    begin
+        asserterror GlobalLanguage(1030);
+    end;
+    procedure Formula()
+    var F: DateFormula;
+    begin
+        asserterror Evaluate(F, '<1WD>');
+    end;
+    procedure JsonDate()
+    var J: JsonValue; D: Date;
+    begin
+        J.SetValue('invalid');
+        asserterror D := J.AsDate();
+    end;
+    procedure SharedCopy()
+    var A: Record Item; B: Record Item;
+    begin
+        asserterror A.Copy(B, true);
+    end;
+    procedure OtherTable()
+    var A: Record Item; B: Record Num;
+    begin
+        asserterror A.TransferFields(B);
+    end;
+}"#;
+    for (proc, detail) in [
+        ("Language", "1033"),
+        ("Formula", "WD"),
+        ("JsonDate", "AsDate"),
+        ("SharedCopy", "Copy"),
+        ("OtherTable", "TransferFields"),
+    ] {
+        let result = run(
+            &[
+                ("/ws/Item.al", ITEM_TABLE),
+                ("/ws/Num.al", NUM_TABLE),
+                ("/ws/Cases.al", cu),
+            ],
+            "Unsupported Cases",
+            proc,
+            vec![],
+        );
+        let Eval::Error(error) = result else {
+            panic!("{proc}: {result:?}")
+        };
+        assert_eq!(
+            error.error_type.as_deref(),
+            Some(crate::interpreter::value::ERROR_TYPE_UNSUPPORTED),
+            "{proc}: {error:?}"
+        );
+        assert!(error.message.contains(detail), "{proc}: {error:?}");
+    }
 }

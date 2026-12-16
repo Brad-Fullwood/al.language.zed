@@ -31,6 +31,34 @@ pub(super) struct TableMeta {
     pub(super) pk_fields: Vec<FieldNo>,
     /// Field number → (field name, raw text) of each field's `InitValue`.
     pub(super) init_values: HashMap<FieldNo, (String, String)>,
+    /// The names and captions error texts and `TableCaption` show.
+    pub(super) captions: Captions,
+}
+
+/// The table's and each field's name as declared and its `Caption`. A
+/// table or field without a `Caption` shows its name.
+#[derive(Debug, Default)]
+pub(crate) struct Captions {
+    pub(super) table_name: String,
+    pub(super) table_caption: Option<String>,
+    /// Field number → (declared name, `Caption`).
+    pub(super) fields: HashMap<FieldNo, (String, Option<String>)>,
+}
+
+impl Captions {
+    /// The table's `Caption`, else its name.
+    pub(crate) fn table(&self) -> &str {
+        self.table_caption.as_deref().unwrap_or(&self.table_name)
+    }
+
+    /// The field's `Caption`, else its name.
+    pub(crate) fn field(&self, field: FieldNo) -> String {
+        match self.fields.get(&field) {
+            Some((_, Some(caption))) => caption.clone(),
+            Some((name, None)) => name.clone(),
+            None => field.to_string(),
+        }
+    }
 }
 
 /// Locate and parse a workspace table object's metadata by name.
@@ -98,6 +126,11 @@ fn parse_table_meta(
     let mut field_defaults: HashMap<FieldNo, Value> = HashMap::new();
     let mut field_lengths: HashMap<FieldNo, usize> = HashMap::new();
     let mut init_values: HashMap<FieldNo, (String, String)> = HashMap::new();
+    let mut captions = Captions {
+        table_name: table_name.clone(),
+        table_caption: caption_of(body, source),
+        fields: HashMap::new(),
+    };
 
     let fields_body = section_body(body, "fields", source)
         .ok_or_else(|| "fields section is missing".to_string())?;
@@ -118,6 +151,10 @@ fn parse_table_meta(
         if field_by_name.insert(normalized_name, no).is_some() {
             return Err(format!("duplicate field name '{name}'"));
         }
+        let field_caption = fdef
+            .child_by_field_name("body")
+            .and_then(|body| caption_of(body, source));
+        captions.fields.insert(no, (name.clone(), field_caption));
         if let Some(text) = field_property_text(fdef, source, "InitValue") {
             init_values.insert(no, (name.clone(), text));
         }
@@ -186,6 +223,7 @@ fn parse_table_meta(
         field_lengths,
         pk_fields,
         init_values,
+        captions,
     })
 }
 
@@ -417,7 +455,18 @@ fn parse_option_members(section: Node<'_>, source: &[u8]) -> Option<String> {
 /// The verbatim value of the named property in a field's body, `None` when the
 /// field does not declare it.
 fn field_property_text(section: Node<'_>, source: &[u8], property: &str) -> Option<String> {
-    let body = section.child_by_field_name("body")?;
+    body_property_text(section.child_by_field_name("body")?, source, property)
+}
+
+/// The `Caption` an object or field body declares, as its first string literal.
+fn caption_of(body: Node<'_>, source: &[u8]) -> Option<String> {
+    body_property_text(body, source, "Caption")
+        .as_deref()
+        .and_then(crate::interpreter::enums::first_string_literal)
+}
+
+/// The value text of the `property` assignment directly inside `body`.
+fn body_property_text(body: Node<'_>, source: &[u8], property: &str) -> Option<String> {
     let mut cursor = body.walk();
     let found = body
         .named_children(&mut cursor)

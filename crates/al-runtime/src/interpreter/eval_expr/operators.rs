@@ -289,7 +289,10 @@ fn checked_int(result: Option<i64>, big: bool) -> Eval {
             Eval::Normal(Value::Integer(n))
         }
         // Server row int.overflow (builtins_server.txt).
-        _ => Eval::Error(error_info("Arithmetic operation resulted in an overflow.")),
+        _ => crate::interpreter::coded_error(
+            "Arithmetic operation resulted in an overflow.",
+            "AL:Overflow",
+        ),
     }
 }
 
@@ -314,9 +317,20 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
         let (a, b) = (l.to_decimal(), r.to_decimal());
         if b == Decimal::ZERO {
             // Server row div.zero (builtins_server.txt).
-            return Eval::Error(error_info("Attempted to divide by zero."));
+            return crate::interpreter::coded_error(
+                "Attempted to divide by zero.",
+                "AL:DivideByZero",
+            );
         }
-        return checked_decimal(a.checked_div(b));
+        // Server rows decimal.precision and op.decimal.divide: the quotient
+        // keeps 18 significant digits (1 / 3 * 3 is 0.999999999999999999).
+        return checked_decimal(a.checked_div(b).and_then(|q| {
+            if q.mantissa().unsigned_abs() < 1_000_000_000_000_000_000 {
+                Some(q)
+            } else {
+                q.round_sf(18)
+            }
+        }));
     }
     match (l, r) {
         (Num::Int { val: a, big: ab }, Num::Int { val: b, big: bb }) => {
@@ -328,7 +342,10 @@ fn apply_numeric(op: &str, l: Num, r: Num) -> Eval {
                 "div" => {
                     if b == 0 {
                         // Server row div.zero (builtins_server.txt).
-                        Eval::Error(error_info("Attempted to divide by zero."))
+                        crate::interpreter::coded_error(
+                            "Attempted to divide by zero.",
+                            "AL:DivideByZero",
+                        )
                     } else {
                         // i32::MIN / -1 (or i64::MIN / -1) overflows → error.
                         checked_int(a.checked_div(b), big)
@@ -470,14 +487,15 @@ fn value_ordering(a: &Value, b: &Value) -> Result<std::cmp::Ordering, ErrorInfo>
     }
     Ok(match (a, b) {
         (Boolean(left), Boolean(right)) => left.cmp(right),
-        (Text(x), Text(y)) => x.cmp(y),
+        (Text(x), Text(y)) => crate::interpreter::value::text_cmp(x, y),
         // `Code` is caseless in BC, so relational operators must compare it
         // case-insensitively too — matching `values_equal` and the record
         // filter. A Text/Code mix coerces to caseless Code.
         (Code(x), Code(y)) | (Text(x), Code(y)) | (Code(x), Text(y)) => {
             x.to_ascii_uppercase().cmp(&y.to_ascii_uppercase())
         }
-        (Date(x), Date(y)) | (DateTime(x), DateTime(y)) => x.cmp(y),
+        (Date(_) | ClosingDate(_), Date(_) | ClosingDate(_)) => a.cmp(b),
+        (DateTime(x), DateTime(y)) => x.cmp(y),
         // The undefined time sorts before midnight. `Ord` holds that rule.
         (Time(_) | UndefinedTime, Time(_) | UndefinedTime) => a.cmp(b),
         (l, r) => {

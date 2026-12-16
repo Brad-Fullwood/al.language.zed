@@ -93,9 +93,12 @@ live in [ROADMAP.md](../ROADMAP.md).
   entry/natural-exit paths, and condition-level MC/DC for compound
   IF/WHILE/REPEAT decisions. MC/DC vectors come from the original evaluation,
   so coverage does not repeat calls or alter runtime semantics.
-- A Text field in a key sorts and range filters in exact character order (`A B Z a b é`).
-  Business Central compares letters first, then accent, then case (`a A b B é Z`, and
-  `e..f` holds `E` and `é` but not `F`). Code keys sort as on BC (`1 10 2 A1 A10 A2`).
+- Text ordering follows the captured English examples for letters, accents and
+  case. Other locales and the full SQL collation are unverified. Date filters
+  use US English. Filter expressions allow up to 64 nested groups.
+- Record marks belong to one variable. Copy and TransferFields support one
+  argument on the same persistent table. Sharing temporary records and
+  mapping fields across different tables are reported as unsupported.
 - AL the local runtime does not implement fails the test with a message that starts
   `Not supported by the local runtime:`, and `asserterror` does not catch it. This covers a
   JSONPath step the runtime does not follow, the `CalcDate` unit `WD` and a number after the unit
@@ -103,12 +106,21 @@ live in [ROADMAP.md](../ROADMAP.md).
   not support, a call to an object or procedure the workspace does not declare, and an enum no
   workspace object declares. A date formula Business Central refuses (`<CX>`, `<1X>`) raises its
   catchable error.
-- Some builtins give another result than a Business Central server. Each one is listed with its
-  reason in `crates/al-runtime/tests/fixtures/builtins_open.txt`. Among them: `Power` and Decimal
-  division keep 28 digits where the server rounds, `JsonObject.WriteTo` writes a Decimal without
-  its scale (`1.5` for `1.50`), `JsonArray.IndexOf` of a JsonValue gives its position where the
-  server gives -1, `Format` number 2 of a Duration is not implemented, and
-  `JsonValue.AsDate` and `MaxStrLen` of an unbounded Text are not implemented.
+- A duplicate plain Insert statement on a persistent table with no insert
+  subscribers raises on the next database call on that table, at the end of
+  an enclosing asserterror or at test completion. Insert with a Boolean
+  result still returns false immediately. No SQL transaction is simulated.
+- Record errors of Get, Insert, Modify, Delete, Rename, the Find methods, TestField, FieldError
+  and the TableRelation check of Validate give the server text, with the table and field
+  captions and the key values. Each error a server row pins carries the code `GetLastErrorCode`
+  gives on the server. `GetLastErrorCode` after an error whose code no server row pins is not run
+  locally.
+- The builtin replay uses platform 29.1.57326.58624, language 1033 and UTC.
+  [Open cases](../crates/al-runtime/tests/fixtures/builtins_open.txt) distinguish
+  differing results, unsupported operations and methods without a direct server row.
+  These include Duration format 2 and changing the session language.
+  DateFormula uses the same supported terms as CalcDate. JsonValue.AsDate
+  accepts XML dates. Other JSON date forms are reported as unsupported.
 - Calls nest at most 512 deep, where Business Central reaches about 990. Statements and
   expressions nest at most 2560 levels each, counted over the whole call chain, which a procedure
   with a few nested blocks reaches after about 360 calls. Past either limit the test fails with

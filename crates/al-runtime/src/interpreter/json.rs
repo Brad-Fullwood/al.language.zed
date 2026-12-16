@@ -263,7 +263,9 @@ impl JsonArena {
             }
             Node::Scalar(Scalar::Null) => out.push_str("null"),
             Node::Scalar(Scalar::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-            Node::Scalar(Scalar::Number(n)) => out.push_str(&n.normalize().to_string()),
+            // Server row json.decimal.writeto: a Decimal keeps its scale
+            // (`1.50`, `1000000.0`).
+            Node::Scalar(Scalar::Number(n)) => out.push_str(&n.to_string()),
             Node::Scalar(Scalar::Text(t)) => write_string(t, out),
         }
         Ok(())
@@ -855,6 +857,7 @@ pub const JSON_VALUE_METHODS: &[&str] = &[
     "asinteger",
     "asbiginteger",
     "asdecimal",
+    "asdate",
     "asboolean",
     "isnull",
     "isundefined",
@@ -1020,13 +1023,17 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
                 })?,
                 other => number(other)?,
             };
+            // Server row json.asinteger.big: a value past the Integer range
+            // gives the conversion error.
             let whole = n
                 .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven)
-                .to_i64()
+                .to_i32()
                 .ok_or_else(|| {
-                    JsonError::Invalid(format!("the JSON value {n} is not an Integer"))
+                    JsonError::Invalid(
+                        "Unable to convert from Microsoft.Dynamics.Nav.Runtime.NavJsonValue to System.Int32.".to_string(),
+                    )
                 })?;
-            Value::Integer(whole)
+            Value::Integer(i64::from(whole))
         }
         "biginteger" => {
             let n = number(scalar)?;
@@ -1039,6 +1046,18 @@ fn scalar_as(scalar: &Scalar, as_type: &str) -> Result<Value, JsonError> {
                 })?;
             Value::BigInteger(whole)
         }
+        "date" => match scalar {
+            Scalar::Text(s) if !s.is_empty() => {
+                crate::interpreter::dispatch::evaluate::parse_date(s, true).ok_or_else(|| {
+                    JsonError::Unsupported("JsonValue.AsDate outside XML date format".into())
+                })?
+            }
+            _ => {
+                return Err(JsonError::Unsupported(
+                    "JsonValue.AsDate without a date string".into(),
+                ))
+            }
+        },
         "decimal" => Value::Decimal(number(scalar)?),
         "boolean" => match scalar {
             Scalar::Bool(b) => Value::Boolean(*b),
@@ -1067,12 +1086,38 @@ pub(crate) fn dispatch_json_method(
     match run(recv, method, &args, stack, ctx) {
         Ok(value) => Eval::Normal(value),
         Err(JsonError::Failed(_)) if !statement => Eval::Normal(Value::Boolean(false)),
-        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => eval_error(error),
+        Err(JsonError::Failed(error) | JsonError::Invalid(error)) => match server_code(&error) {
+            Some(code) => crate::interpreter::coded_error(error, code),
+            None => eval_error(error),
+        },
         Err(JsonError::Prefixed(error)) => eval_error(format!("{method}: {error}")),
         Err(JsonError::Unsupported(error)) => {
             crate::interpreter::unsupported_error(format!("{method}: {error}"))
         }
     }
+}
+
+/// The code the server gives with each JSON error text the runtime copies
+/// from it (server rows json.object.*, json.array.get.out,
+/// json.readfrom.bad.stmt, json.token.asobject.wrong, json.asinteger.texthalf).
+fn server_code(message: &str) -> Option<&'static str> {
+    const CODES: [(&str, &str); 5] = [
+        (
+            "The JSON object already contains the key ",
+            "DuplicateJsonProperty",
+        ),
+        ("There is no property with the ", "JsonPropertyNotFound"),
+        ("Unable to convert from ", "Conversion"),
+        (
+            "The data does not represent a valid JSON token.",
+            "InvalidJsonData",
+        ),
+        ("Index out of bounds.", "IndexOutOfBounds"),
+    ];
+    CODES
+        .iter()
+        .find(|(start, _)| message.starts_with(start))
+        .map(|(_, code)| *code)
 }
 
 fn run(
@@ -1304,12 +1349,16 @@ fn run(
         }
         (JsonKind::Array, "indexof", Node::Array(items)) => {
             let wanted = match args.first() {
+                // Server rows json.array.indexof and json.array.indexof.token:
+                // a JSON argument is found when it is the element itself, and a
+                // JsonValue with an equal value is not.
                 Some(Value::Json(JsonRef {
                     handle: Some(handle),
                     kind,
                 })) => {
-                    let node = arena.target(*handle, *kind);
-                    arena.text_of(node)?
+                    let target = arena.target(*handle, *kind);
+                    let at = items.iter().position(|item| *item == target);
+                    return Ok(Value::Integer(at.map_or(-1, |at| at as i64)));
                 }
                 Some(other) => {
                     let probe = arena.child_for(node, other)?;

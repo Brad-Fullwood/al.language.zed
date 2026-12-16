@@ -633,7 +633,7 @@ fn run_procedure_interp(
             result = lifecycle;
         }
     }
-    (result, ctx.coverage)
+    (ctx.finish_test(result), ctx.coverage)
 }
 
 fn eval_succeeded(result: &Eval) -> bool {
@@ -2020,6 +2020,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unflushed_duplicate_fails_the_test_at_completion() {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/Buffered.Table.al"),
+            r#"table 50140 Buffered {
+                fields { field(1; Id; Integer) { } }
+                keys { key(PK; Id) { } }
+            }"#
+            .to_string(),
+        );
+        workspace.file_index.add_file(
+            std::path::PathBuf::from("/tmp/BufferedTests.Codeunit.al"),
+            r#"codeunit 50141 "Buffered Tests" {
+                Subtype = Test;
+                [Test]
+                procedure Duplicate()
+                var R: Record Buffered;
+                begin
+                    R.Id := 1;
+                    R.Insert();
+                    R.Insert();
+                end;
+            }"#
+            .to_string(),
+        );
+        let events = collect_events(
+            &InterpMode::with_records(Arc::new(workspace)),
+            vec![TestId {
+                codeunit_id: 50141,
+                codeunit_name: "Buffered Tests".into(),
+                method_name: Some("Duplicate".into()),
+            }],
+            RunOptions::default(),
+        )
+        .await;
+        assert!(events.iter().any(|event| matches!(event, TestEvent::CaseResult { result, .. }
+            if result.status == TestStatus::Fail && result.error.as_deref().is_some_and(|e| e.contains("already exists")))), "{events:?}");
+    }
+
+    #[tokio::test]
     async fn test_initialize_shares_record_context_with_test_body() {
         let table = r#"table 50140 "Lifecycle Entry"
 {
@@ -2427,8 +2467,8 @@ mod tests {
         }), "Dequeue must write the value back to its var argument: {events:?}");
     }
 
-    /// A construct with no recorded server result is reported as not run
-    /// locally (skipped, with the reason), not as a failure.
+    /// The declared Text length is known (maxstrlen.text). The later
+    /// Duration format is still a tagged gap (format.dur.2).
     #[tokio::test]
     async fn a_gap_is_reported_as_not_run_locally() {
         let source = r#"codeunit 50102 "Gap Tests"
@@ -2440,8 +2480,13 @@ mod tests {
     var
         T: Text;
         I: Integer;
+        D: Duration;
     begin
         I := MaxStrLen(T);
+        if I <> 2147483647 then
+            Error('Wrong capacity for unbounded Text');
+        D := 5400000;
+        T := Format(D, 0, 2);
     end;
 }
 "#;
@@ -2466,10 +2511,9 @@ mod tests {
             .expect("one result");
         assert_eq!(result.status, TestStatus::Skip, "{result:?}");
         assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("Not supported by the local runtime: ")),
+            result.error.as_deref().is_some_and(|error| error
+                .starts_with("Not supported by the local runtime: ")
+                && error.contains("standard format 2 of a Duration")),
             "{result:?}"
         );
         assert!(

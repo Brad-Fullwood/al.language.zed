@@ -42,6 +42,13 @@ pub(super) fn builtin_format(args: &[Value]) -> Eval {
     let rendered = match args.get(2) {
         None | Some(Value::Integer(0)) => render_value(value),
         Some(Value::Integer(9)) => render_value_xml(value),
+        // Server rows format.int.3 and format.int.4.
+        Some(Value::Integer(n @ (3 | 4))) if matches!(value, Value::Integer(_)) => {
+            return crate::interpreter::coded_error(
+                format!("Standard format number {n} does not exist for the type 'Integer'."),
+                "InvalidStandardFormat",
+            )
+        }
         Some(Value::Integer(n)) => match render_standard_by_type(value, *n) {
             Some(text) => text,
             None => match super::picture::render_standard(value, *n) {
@@ -191,7 +198,7 @@ pub(crate) fn render_value_xml(v: &Value) -> String {
         Value::Decimal(n) => n.normalize().to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::Date(0) | Value::UndefinedTime | Value::DateTime(0) => String::new(),
-        Value::Date(d) => {
+        Value::Date(d) | Value::ClosingDate(d) => {
             let (y, m, day) = crate::interpreter::value::ymd_from_al_days(*d);
             format!("{y:04}-{m:02}-{day:02}")
         }
@@ -257,6 +264,8 @@ pub(crate) fn render_value(v: &Value) -> String {
         Value::TextBuilder(s) => s.snapshot(),
         Value::Date(0) | Value::UndefinedTime | Value::DateTime(0) => String::new(),
         Value::Date(d) => render_date_short(*d),
+        Value::ClosingDate(d) => format!("C{}", render_date_short(*d)),
+        Value::DateFormula(text) => text.clone(),
         // Server row format.time.default: ` 1:30:01 PM`.
         Value::Time(t) => render_clock(*t, true, false, false),
         // Server row format.datetime.default: `01/05/26 01:30 PM`.

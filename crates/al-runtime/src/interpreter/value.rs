@@ -383,6 +383,10 @@ pub enum Value {
     Json(crate::interpreter::json::JsonRef),
     /// AL `Date` — days since AL epoch (0001-01-01).
     Date(AlDate),
+    /// An end-of-day posting date, distinct from its ordinary date.
+    ClosingDate(AlDate),
+    /// Validated, language 1033 formula without angle brackets.
+    DateFormula(String),
     /// AL `Time` — milliseconds since midnight.
     Time(AlTime),
     /// AL `DateTime` — milliseconds since AL epoch.
@@ -496,6 +500,33 @@ enum Step {
     Descend(Vec<Value>, Vec<Value>),
 }
 
+/// The captured English session sorts by letter, then accent, then case
+/// (lowercase first). Rust string ordering compares code points instead.
+/// Keep an ordinal tie-break for distinct strings used as map keys.
+pub(crate) fn text_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+            .then_with(|| b.cmp(a));
+    }
+    let nfd = icu_normalizer::DecomposingNormalizer::new_nfd();
+    let key = |s: &str| {
+        let mut letters = String::new();
+        let mut accents = Vec::new();
+        for c in nfd.normalize_iter(s.chars().flat_map(char::to_lowercase)) {
+            if matches!(c, '\u{300}'..='\u{36f}') {
+                accents.push((letters.len(), c));
+            } else {
+                letters.push(c);
+            }
+        }
+        (letters, accents)
+    };
+    key(a).cmp(&key(b)).then_with(|| b.cmp(a))
+}
+
 /// Compare two values. Nested Arrays, Lists and Dictionaries are walked with
 /// a stack of the sequences being compared, so a chain of lists nested a
 /// hundred thousand deep takes heap and no native stack.
@@ -566,6 +597,8 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
             Range { .. } => 23,
             TextBuilder(_) => 24,
             Json(_) => 25,
+            DateFormula(_) => 26,
+            ClosingDate(_) => 8,
         }
     }
     /// The keys and values of a Dictionary's entries, entry by entry.
@@ -586,10 +619,16 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
         (Decimal(a), Decimal(b)) => a.cmp(b),
         (Boolean(a), Boolean(b)) => a.cmp(b),
         (Char(a), Char(b)) => a.cmp(b),
-        (Text(a), Text(b)) | (Code(a), Code(b)) => a.cmp(b),
+        (Text(a), Text(b)) => text_cmp(a, b),
+        (Code(a), Code(b)) => a.cmp(b),
         (TextBuilder(a), TextBuilder(b)) if a.same(b) => Ordering::Equal,
         (TextBuilder(a), TextBuilder(b)) => a.snapshot().cmp(&b.snapshot()),
-        (Date(a), Date(b)) | (DateTime(a), DateTime(b)) => a.cmp(b),
+        (Date(a), Date(b)) | (ClosingDate(a), ClosingDate(b)) | (DateTime(a), DateTime(b)) => {
+            a.cmp(b)
+        }
+        (Date(a), ClosingDate(b)) => a.cmp(b).then(Ordering::Less),
+        (ClosingDate(a), Date(b)) => a.cmp(b).then(Ordering::Greater),
+        (DateFormula(a), DateFormula(b)) => a.cmp(b),
         // The undefined time sorts before midnight, the first defined time.
         (UndefinedTime, UndefinedTime) => Ordering::Equal,
         (UndefinedTime, Time(_)) => Ordering::Less,
@@ -988,6 +1027,14 @@ impl Value {
                     ordinal: *n,
                 }
             }
+            (Value::Integer(_), Value::Char(c)) => Value::Integer(*c as i64),
+            (Value::Char(_), Value::Text(s) | Value::Code(s)) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Value::Char(c),
+                    _ => return Err("Char expects one character".into()),
+                }
+            }
             // Server row format.char: `Ch := 65` holds 'A'.
             (Value::Char(_), Value::Integer(n)) => {
                 match u32::try_from(*n).ok().and_then(char::from_u32) {
@@ -1010,6 +1057,7 @@ impl Value {
             "text" => Some(Value::Text(String::new())),
             "code" => Some(Value::Code(String::new())),
             "date" => Some(Value::Date(0)),
+            "dateformula" => Some(Value::DateFormula(String::new())),
             "time" => Some(Value::UndefinedTime),
             "datetime" => Some(Value::DateTime(0)),
             "duration" => Some(Value::Duration(0)),
@@ -1074,7 +1122,8 @@ impl Value {
                 crate::interpreter::json::JsonKind::Token => "JsonToken",
                 crate::interpreter::json::JsonKind::Value => "JsonValue",
             },
-            Value::Date(_) => "Date",
+            Value::Date(_) | Value::ClosingDate(_) => "Date",
+            Value::DateFormula(_) => "DateFormula",
             Value::Time(_) | Value::UndefinedTime => "Time",
             Value::DateTime(_) => "DateTime",
             Value::Duration(_) => "Duration",

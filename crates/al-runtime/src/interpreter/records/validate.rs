@@ -23,6 +23,7 @@ use crate::mock::record::{FieldNo, FlowAgg, FlowFilter, PrimaryKey, Row};
 use super::crud::{write_all, RecordWrite};
 use super::field_access::{read_buffer_field, record_value_on, visible_field_value, x_rec_of};
 use super::helpers::node_text;
+use super::messages;
 use super::store::{ensure_store, RecordStore, TableRef};
 use super::table_meta::load_table_meta;
 
@@ -210,10 +211,21 @@ fn check_table_relation(
         related_value,
     );
     if store.record.count_in(&view) == 0 {
-        return Err(eval_error(format!(
-            "The field {field_name} of table {table_name} contains a value ({}) that cannot be found in the related table ({target}).",
-            crate::interpreter::dispatch::render_value(value)
-        )));
+        let related_table = store.captions.table().to_string();
+        let key = ensure_store(ctx, &TableRef::persistent(table_name.to_string())).map_err(gap)?;
+        let store = ctx.records.get(&key).expect("store just ensured");
+        let field_caption = store
+            .resolve_field(field_name)
+            .map(|field| store.captions.field(field))
+            .unwrap_or_else(|_| field_name.to_string());
+        return Err(crate::interpreter::coded_error(
+            format!(
+                "The field {field_caption} of table {} contains a value ({}) that cannot be found in the related table ({related_table}).",
+                store.captions.table(),
+                crate::interpreter::dispatch::render_value(value)
+            ),
+            "DB:PrimRecordNotFound",
+        ));
     }
     Ok(())
 }
@@ -256,19 +268,25 @@ pub(super) fn dispatch_testfield(
         .cloned()
         .unwrap_or(Value::Empty);
     let current = visible_field_value(store, handle, field_no);
-    let table_name = store.record.table_name.clone();
+    let store = ctx.records.get(&key).expect("store just ensured");
+    let fresh_view;
+    let view = match store.views.get(&handle) {
+        Some(view) => view,
+        None => {
+            fresh_view = store.record.new_view();
+            &fresh_view
+        }
+    };
     match expected {
-        None if current == default || matches!(current, Value::Empty | Value::Null) => eval_error(
-            format!("{field_name} must have a value in {table_name}. It cannot be zero or empty."),
-        ),
+        None if current == default || matches!(current, Value::Empty | Value::Null) => {
+            messages::testfield_empty(store, view, field_no, &current, ctx)
+        }
         None => Eval::Normal(Value::Empty),
         Some(expected) => match store.coerce_to_field(field_no, expected) {
             Ok(expected) if expected == current => Eval::Normal(Value::Empty),
-            Ok(expected) => eval_error(format!(
-                "{field_name} must be equal to '{}' in {table_name}. Current value is '{}'.",
-                crate::interpreter::dispatch::render_value(&expected),
-                crate::interpreter::dispatch::render_value(&current)
-            )),
+            Ok(expected) => {
+                messages::testfield_wrong(store, view, field_no, (&expected, &current), ctx)
+            }
             Err(error) => eval_error(format!("TestField: {error}")),
         },
     }

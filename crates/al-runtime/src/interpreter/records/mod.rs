@@ -28,6 +28,7 @@ mod collection_methods;
 mod crud;
 mod field_access;
 mod helpers;
+mod messages;
 mod relations;
 mod store;
 mod table_meta;

@@ -58,9 +58,9 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
         Some(v) => match arg_decimal(v) {
             Some(p) if p > Decimal::ZERO => p,
             // Server row round.badprec (builtins_server.txt).
-            Some(p) => return eval_error(format!(
+            Some(p) => return crate::interpreter::coded_error(format!(
                 "The value of ROUND parameter 2 is outside of the permitted range. The current value is: {p}. The permitted range is: from 1 to 2,147,483,647."
-            )),
+            ), "OutsidePermittedRange"),
             None => {
                 return eval_error(format!(
                     "Round: precision must be numeric, got {}",
@@ -91,7 +91,12 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
         "<" => quotient.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::ToZero),
         ">" => quotient.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::AwayFromZero),
         // Server row round.baddir (builtins_server.txt).
-        _ => return eval_error("The supplied value is not valid."),
+        _ => {
+            return crate::interpreter::coded_error(
+                "The supplied value is not valid.",
+                "InvalidValue",
+            )
+        }
     };
     match rounded.checked_mul(precision) {
         Some(result) => Eval::Normal(Value::Decimal(result.normalize())),
@@ -101,7 +106,7 @@ pub(super) fn builtin_round(args: &[Value]) -> Eval {
 
 /// `Power(base, exponent)` — returns `Decimal`, like BC's `Power`.
 pub(super) fn builtin_power(args: &[Value]) -> Eval {
-    use rust_decimal::MathematicalOps;
+    use rust_decimal::prelude::ToPrimitive;
     let (base, exponent) = match args {
         [a, b] => match (arg_decimal(a), arg_decimal(b)) {
             (Some(base), Some(exponent)) => (base, exponent),
@@ -115,7 +120,18 @@ pub(super) fn builtin_power(args: &[Value]) -> Eval {
         },
         _ => return eval_error("Power expects exactly 2 arguments"),
     };
-    match base.checked_powd(exponent) {
+    // Server rows power.*: the server raises in double precision and keeps
+    // 15 significant digits of the result, as a .NET conversion of a double
+    // to a Decimal does (Power(2, 0.5) is 1.4142135623731).
+    let result = match (base.to_f64(), exponent.to_f64()) {
+        (Some(base), Some(exponent)) => base.powf(exponent),
+        _ => f64::NAN,
+    };
+    let decimal = result
+        .is_finite()
+        .then(|| format!("{result:.14e}"))
+        .and_then(|text| rust_decimal::Decimal::from_scientific(&text).ok());
+    match decimal {
         Some(result) => Eval::Normal(Value::Decimal(result.normalize())),
         None => eval_error("Power: arithmetic overflow or undefined result"),
     }

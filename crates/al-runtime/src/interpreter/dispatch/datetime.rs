@@ -47,7 +47,7 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
     };
     // Server row date2dmy.zero (builtins_server.txt).
     if date == 0 {
-        return eval_error("The date is not valid.");
+        return crate::interpreter::coded_error("The date is not valid.", "DateInvalid");
     }
     let (year, month, day) = crate::interpreter::value::ymd_from_al_days(date);
     let part = match what {
@@ -56,9 +56,9 @@ pub(super) fn builtin_date2dmy(args: &[Value]) -> Eval {
         3 => year,
         // Server row date2dmy.bad (builtins_server.txt).
         other => {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DATE2DMY parameter 2 is outside of the permitted range. The current value is: {other}. The permitted range is: from 1 to 3."
-            ))
+            ), "OutsidePermittedRange")
         }
     };
     Eval::Normal(Value::Integer(part))
@@ -103,15 +103,15 @@ pub(super) fn builtin_dmy2date(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
 fn dmy2date_error(year: i64, month: i64, day: i64) -> Eval {
     if (1..=9999).contains(&year) {
         if !(1..=12).contains(&month) {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DMY2Date parameter 2 is outside of the permitted range. The current value is: {month}. The permitted range is: from 1 to 12."
-            ));
+            ), "OutsidePermittedRange");
         }
         let max_day = days_in_month(year, month);
         if !(1..=max_day).contains(&day) {
-            return eval_error(format!(
+            return crate::interpreter::coded_error(format!(
                 "The value of DMY2Date parameter 1 is outside of the permitted range. The current value is: {day}. The permitted range is: from 1 to {max_day}."
-            ));
+            ), "OutsidePermittedRange");
         }
     }
     eval_error(format!(
@@ -185,6 +185,30 @@ pub(super) fn builtin_workdate(args: &[Value], ctx: &mut DispatchCtx) -> Eval {
     }
 }
 
+/// The date `Evaluate` reads into a Date from `t` (today), `w` (the work
+/// date) or a day number of the work date's month, in either letter case
+/// (server rows evaluate.date.t, evaluate.date.w and evaluate.date.day).
+/// `None` for any other text, and with format number 9.
+pub(super) fn relative_date(args: &[Value], ctx: &DispatchCtx) -> Option<i64> {
+    let text = match args {
+        [Value::Date(_), Value::Text(text) | Value::Code(text)]
+        | [Value::Date(_), Value::Text(text) | Value::Code(text), Value::Integer(0)] => text.trim(),
+        _ => return None,
+    };
+    if text.eq_ignore_ascii_case("t") {
+        return Some(clock_today());
+    }
+    if text.eq_ignore_ascii_case("w") {
+        return Some(current_work_date(ctx));
+    }
+    if text.is_empty() || text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: i64 = text.parse().ok()?;
+    let (year, month, _) = crate::interpreter::value::ymd_from_al_days(current_work_date(ctx));
+    checked_al_date(year, month, day)
+}
+
 /// Signed milliseconds since the Unix epoch.
 fn unix_now_ms() -> i64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -256,51 +280,87 @@ pub(super) fn builtin_date2dwy(args: &[Value]) -> Eval {
 /// right (`<CM+1D>` is the first of next month). Without `date`, today.
 pub(super) fn builtin_calcdate(args: &[Value]) -> Eval {
     let (formula, date) = match args {
-        [Value::Text(f) | Value::Code(f)] => (f.as_str(), clock_today()),
-        [Value::Text(f) | Value::Code(f), Value::Date(d)] => (f.as_str(), *d),
+        [Value::Text(f) | Value::Code(f) | Value::DateFormula(f)] => (f.as_str(), clock_today()),
+        [Value::Text(f) | Value::Code(f) | Value::DateFormula(f), Value::Date(d) | Value::ClosingDate(d)] => {
+            (f.as_str(), *d)
+        }
         _ => return eval_error("CalcDate expects (Text[, Date])"),
     };
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
     // Server rows calcdate.undefined and calcdate.empty (builtins_server.txt).
     if date == 0 {
-        return eval_error(format!(
+        return crate::interpreter::coded_error(
+            format!(
             "You cannot base a date calculation on an undefined date.\r\n\r\nDate: 0D\r\nFormula: \
              {shown}."
-        ));
+        ),
+            "Argument",
+        );
     }
     if formula.trim().is_empty() {
         return Eval::Normal(Value::Date(date));
     }
-    match calc_date(formula, date) {
+    match calc_date_terms(formula, Some(date)) {
+        // Server row calcdate.pastmax: a result after 9999-12-31 is an error.
+        Ok(result) if result > crate::interpreter::value::al_days_from_ymd(9999, 12, 31) => {
+            crate::interpreter::coded_error("The date is not valid.", "DateInvalid")
+        }
         Ok(result) => Eval::Normal(Value::Date(result)),
-        Err(error) => error,
+        Err(error) => formula_error(formula, error, false),
     }
 }
 
-/// The date `formula` gives from `date`. A formula Business Central refuses
+/// Validate with the CalcDate parser without applying the terms to a date.
+pub(super) fn evaluate_formula(text: &str) -> Result<Value, Eval> {
+    let formula = text
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(text)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !formula.is_empty() {
+        calc_date_terms(&formula, None).map_err(|error| formula_error(&formula, error, true))?;
+    }
+    Ok(Value::DateFormula(formula))
+}
+
+/// A formula Business Central refuses
 /// gives its catchable error. A formula it accepts that this parser does not
 /// follow, the unit `WD` or a number after the unit (`D10`, `W3`), is a local
 /// runtime gap (checks-A5.md round 4, D8).
-fn calc_date(formula: &str, date: i64) -> Result<i64, Eval> {
+fn formula_error(formula: &str, error: DateFormulaError, evaluating: bool) -> Eval {
     let shown = formula.trim().trim_start_matches('<').trim_end_matches('>');
-    calc_date_terms(formula, date).map_err(|error| match error {
+    // The CalcDate check D8-8 uses LF. Evaluate(DateFormula) captures
+    // CRLF in evaluate.dateformula.bad and df.evaluate.bad.
+    let newline = if evaluating { "\r\n" } else { "\n" };
+    match error {
+        DateFormulaError::Invalid(message) if evaluating => crate::interpreter::coded_error(message, "Evaluate"),
         DateFormulaError::Invalid(message) => eval_error(format!("CalcDate: {message}")),
-        DateFormulaError::NoNumber => eval_error(format!(
-            "The date formula '{shown}' should include a number."
-        )),
-        DateFormulaError::TooLarge => eval_error(format!(
+        DateFormulaError::NoNumber => crate::interpreter::coded_error(
+            format!("The date formula '{shown}' should include a number."),
+            "Evaluate",
+        ),
+        DateFormulaError::TooLarge => crate::interpreter::coded_error(
+            format!(
             "The date formula '{shown}' contains a number that is too large.\r\n\r\nThe number \
              must be in the range 0 - 9999."
-        )),
-        DateFormulaError::NoUnit => eval_error(format!(
-            "The date formula '{shown}' should include a time unit.\n\nTime units can be: \
-             D,WD,W,M,Q, or Y.\nC, meaning current time unit based on date, can be specified \
+        ),
+            "Evaluate",
+        ),
+        DateFormulaError::NoUnit => crate::interpreter::coded_error(
+            format!(
+                "The date formula '{shown}' should include a time unit.{newline}{newline}Time units can be: \
+             D,WD,W,M,Q, or Y.{newline}C, meaning current time unit based on date, can be specified \
              as a prefix to the time unit."
-        )),
+            ),
+            "Evaluate",
+        ),
         DateFormulaError::Unsupported(what) => {
             crate::interpreter::unsupported_error(format!("CalcDate with {what} in '{formula}'"))
         }
-    })
+    }
 }
 
 enum DateFormulaError {
@@ -315,7 +375,8 @@ enum DateFormulaError {
     Unsupported(&'static str),
 }
 
-fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError> {
+fn calc_date_terms(formula: &str, base: Option<i64>) -> Result<i64, DateFormulaError> {
+    let mut date = base.unwrap_or_default();
     use crate::interpreter::value::{al_days_from_ymd, ymd_from_al_days};
     let text: String = formula
         .trim()
@@ -383,8 +444,18 @@ fn calc_date_terms(formula: &str, mut date: i64) -> Result<i64, DateFormulaError
         if chars.get(index).is_some_and(char::is_ascii_digit) {
             return Err(DateFormulaError::Unsupported("a number after the unit"));
         }
+        if !matches!(unit, 'D' | 'W' | 'M' | 'Q' | 'Y') {
+            return Err(if current {
+                DateFormulaError::NoNumber
+            } else {
+                DateFormulaError::NoUnit
+            });
+        }
         if missing_number {
             return Err(DateFormulaError::NoNumber);
+        }
+        if base.is_none() {
+            continue;
         }
         let (year, month, _) = ymd_from_al_days(date);
         date = if current {

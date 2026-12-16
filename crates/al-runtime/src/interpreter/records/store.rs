@@ -18,7 +18,7 @@ use crate::interpreter::scope::{Eval, ScopeStack};
 use crate::interpreter::value::{RecordValue, Value};
 use crate::mock::record::{FieldNo, MockRecord, RecordView};
 
-use super::table_meta::{load_table_meta, FlowDef, TableMeta};
+use super::table_meta::{load_table_meta, Captions, FlowDef, TableMeta};
 
 /// A live record-table backing store: the `MockRecord` data plus the
 /// field-name→number map recovered from the workspace table definition.
@@ -47,6 +47,8 @@ pub struct RecordStore {
     /// FlowField value that Modify wrote to a temporary record and reads it back,
     /// while Insert writes zero (checked on 2026-11-28).
     pub(super) temporary: bool,
+    /// The names and captions the table declares.
+    pub(super) captions: Arc<Captions>,
 }
 
 impl RecordStore {
@@ -162,6 +164,7 @@ pub(super) fn ensure_store(ctx: &mut DispatchCtx, table: &TableRef) -> Result<St
         field_lengths: meta.field_lengths,
         views: HashMap::new(),
         temporary: table.temp_owner.is_some(),
+        captions: Arc::new(meta.captions),
     };
     ctx.records.insert(key.clone(), store);
     Ok(key)

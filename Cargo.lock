@@ -293,6 +293,7 @@ dependencies = [
  "al-syntax",
  "al-types",
  "getrandom 0.4.2",
+ "icu_normalizer",
  "indexmap",
  "proptest",
  "rust_decimal",

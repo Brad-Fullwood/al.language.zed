@@ -250,6 +250,23 @@ pub(crate) fn dispatch_call_scoped(
             "maxstrlen" => return builtin_maxstrlen(&args),
             "createdatetime" => return builtin_createdatetime(&args),
             "currentdatetime" => return Eval::Normal(Value::DateTime(clock_current_datetime())),
+            "globallanguage" | "windowslanguage" => {
+                return if args.is_empty() {
+                    Eval::Normal(Value::Integer(1033))
+                } else {
+                    crate::interpreter::unsupported_error("changing the session language (local formatting and captions use English, 1033)")
+                };
+            }
+            "closingdate" => {
+                return match args.as_slice() {
+                    [Value::Date(d) | Value::ClosingDate(d)] if *d != 0 => {
+                        Eval::Normal(Value::ClosingDate(*d))
+                    }
+                    _ => {
+                        crate::interpreter::unsupported_error("ClosingDate without a defined Date")
+                    }
+                }
+            }
             "today" => return Eval::Normal(Value::Date(clock_today())),
             "time" => return Eval::Normal(Value::Time(clock_time())),
             "abs" => return builtin_abs(&args),
@@ -303,6 +320,11 @@ pub(crate) fn dispatch_call_scoped(
                 };
             }
             "evaluate" => {
+                if let Some(date) = super::datetime::relative_date(&args, ctx) {
+                    ctx.var_writebacks.clear();
+                    ctx.var_writebacks.push((0, Value::Date(date)));
+                    return Eval::Normal(Value::Boolean(true));
+                }
                 // A failed Evaluate as a statement is a runtime error in BC;
                 // in an expression (`if Evaluate(...)`) it is `false`.
                 return match builtin_evaluate(&args) {
@@ -313,14 +335,20 @@ pub(crate) fn dispatch_call_scoped(
                     }
                     // Server rows evaluate.int.bad.stmt, evaluate.int.decimal,
                     // evaluate.bool.bad and evaluate.date.bad (builtins_server.txt).
-                    Ok(_) if statement => eval_error(super::evaluate::failure_text(
-                        &args[0],
-                        match &args[1] {
-                            Value::Text(t) | Value::Code(t) => t.as_str(),
-                            _ => "",
-                        },
-                    )),
+                    Ok(_) if statement => crate::interpreter::coded_error(
+                        super::evaluate::failure_text(
+                            &args[0],
+                            match &args[1] {
+                                Value::Text(t) | Value::Code(t) => t.as_str(),
+                                _ => "",
+                            },
+                        ),
+                        "Evaluate",
+                    ),
                     Ok(_) => Eval::Normal(Value::Boolean(false)),
+                    Err(Eval::Error(e)) if !statement && e.code.as_deref() == Some("Evaluate") => {
+                        Eval::Normal(Value::Boolean(false))
+                    }
                     Err(error) => error,
                 };
             }
@@ -340,6 +368,22 @@ pub(crate) fn dispatch_call_scoped(
                     .map(|error| error.message.clone())
                     .unwrap_or_default();
                 return Eval::Normal(Value::Text(text));
+            }
+            "getlasterrorcode" => {
+                if !args.is_empty() {
+                    return eval_error("GetLastErrorCode expects no arguments");
+                }
+                return match &ctx.last_error {
+                    None => Eval::Normal(Value::Text(String::new())),
+                    Some(error) => match &error.code {
+                        Some(code) => Eval::Normal(Value::Text(code.clone())),
+                        None => crate::interpreter::unsupported_error(format!(
+                            "GetLastErrorCode of an error whose server code the local runtime \
+                             does not know: {}",
+                            error.message
+                        )),
+                    },
+                };
             }
             "clearlasterror" => {
                 if !args.is_empty() {
@@ -395,7 +439,8 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
         Value::Text(_) => Value::Text(String::new()),
         Value::Code(_) => Value::Code(String::new()),
         Value::TextBuilder(_) => Value::text_builder(String::new()),
-        Value::Date(_) => Value::Date(0),
+        Value::Date(_) | Value::ClosingDate(_) => Value::Date(0),
+        Value::DateFormula(_) => Value::DateFormula(String::new()),
         Value::Time(_) | Value::UndefinedTime => Value::UndefinedTime,
         Value::DateTime(_) => Value::DateTime(0),
         Value::Duration(_) => Value::Duration(0),
@@ -485,6 +530,9 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
     "maxstrlen",
     "createdatetime",
     "currentdatetime",
+    "closingdate",
+    "globallanguage",
+    "windowslanguage",
     "today",
     "time",
     "abs",
@@ -513,6 +561,7 @@ pub const GLOBAL_BUILTINS: &[&str] = &[
     "random",
     "randomize",
     "getlasterrortext",
+    "getlasterrorcode",
     "clearlasterror",
     "clear",
 ];
@@ -651,6 +700,9 @@ mod tests {
             "MaxStrLen",
             "CreateDateTime",
             "CurrentDateTime",
+            "ClosingDate",
+            "GlobalLanguage",
+            "WindowsLanguage",
             "Today",
             "Time",
             "Abs",
@@ -679,6 +731,7 @@ mod tests {
             "Random",
             "Randomize",
             "GetLastErrorText",
+            "GetLastErrorCode",
             "ClearLastError",
             "Clear",
         ];
@@ -698,7 +751,7 @@ mod tests {
             }
         }
         assert!(
-            !supports_global_builtin("GlobalLanguage"),
+            !supports_global_builtin("CompanyName"),
             "unimplemented globals must stay off the safe-list"
         );
         assert!(!supports_global_builtin("ApplicationPath"));

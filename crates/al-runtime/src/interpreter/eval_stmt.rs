@@ -358,18 +358,21 @@ fn eval_for(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Dis
         }
         let in_range = if is_downto { i >= end_i } else { i <= end_i };
         ctx.cov_record_decision(node, in_range);
+        // Even an empty range binds the start value (stmt.for.empty).
+        // A completed loop keeps its last in-range value (stmt.for.after).
+        if in_range || i == start_i {
+            if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
+                if let Err(message) =
+                    slot.store(&format!("The for variable '{var_name}'"), make_counter(i))
+                {
+                    return Eval::Error(error_info(message));
+                }
+            } else if let Some(frame) = stack.top_mut() {
+                frame.bind(&var_name, make_counter(i));
+            }
+        }
         if !in_range {
             break;
-        }
-
-        if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
-            if let Err(message) =
-                slot.store(&format!("The for variable '{var_name}'"), make_counter(i))
-            {
-                return Eval::Error(error_info(message));
-            }
-        } else if let Some(frame) = stack.top_mut() {
-            frame.bind(&var_name, make_counter(i));
         }
 
         if let Some(body) = body_node {
@@ -682,7 +685,13 @@ fn eval_asserterror(
         None => return Eval::Error(error_info("asserterror: missing body statement")),
     };
 
-    let result = eval_stmt(body_node, source, stack, ctx);
+    // The assertion boundary observes writes made by its body. Do not
+    // accidentally catch a pending error from an earlier statement.
+    let before = ctx.deferred_inserts.len();
+    let mut result = eval_stmt(body_node, source, stack, ctx);
+    if matches!(result, Eval::Normal(_)) && ctx.deferred_inserts.len() > before {
+        result = Eval::Error(ctx.deferred_inserts.remove(before).1);
+    }
 
     match result {
         // Deadline, cancel and local runtime gap errors are not AL errors, so
@@ -709,11 +718,12 @@ fn eval_asserterror(
         // semantics treat Exit as control flow that bypasses the assertion.
         // Break/Continue are loop control flow — likewise pass them through.
         cf @ (Eval::Exit(_) | Eval::Break | Eval::Continue) => cf,
+        // Server row asserterror.noerror.text.
         Eval::Normal(_) => Eval::Error(ErrorInfo {
-            message: "asserterror: expected an error to be raised, but none was".to_string(),
+            message: "An error was expected inside an ASSERTERROR statement.".to_string(),
             error_type: Some("AssertError".to_string()),
             source: None,
-            code: None,
+            code: Some("AssertError".to_string()),
         }),
     }
 }
@@ -931,9 +941,10 @@ pub(crate) fn eval_call_parts(
                             apply_var_writebacks(args_node, &elements, source, stack, ctx)
                                 .unwrap_or(Eval::Normal(Value::Boolean(true)))
                         }
-                        Ok(None) if statement => {
-                            crate::interpreter::eval_error(records::DICTIONARY_KEY_NOT_FOUND)
-                        }
+                        Ok(None) if statement => crate::interpreter::coded_error(
+                            records::DICTIONARY_KEY_NOT_FOUND,
+                            "KeyNotFound",
+                        ),
                         Ok(None) => Eval::Normal(Value::Boolean(false)),
                         Err(error) => crate::interpreter::unsupported_error(error),
                     };
@@ -1680,7 +1691,7 @@ mod tests {
         );
         if let Eval::Error(e) = eval {
             assert!(
-                e.message.contains("expected") || e.message.contains("none was"),
+                e.message == "An error was expected inside an ASSERTERROR statement.",
                 "error message should mention 'expected': {}",
                 e.message
             );
@@ -2060,12 +2071,12 @@ mod tests {
 
     #[test]
     fn for_empty_range_does_not_run_body() {
-        let (eval, stack) = run_stmt("for x := 5 to 1 do begin end;");
+        let (eval, stack) = run_stmt("for x := 5 to 1 do Error('unexpected iteration');");
         assert!(matches!(eval, Eval::Normal(_)));
         assert_eq!(
             stack.lookup("x"),
-            Some(&Value::Integer(0)),
-            "empty upward range must not bind the loop variable"
+            Some(&Value::Integer(5)),
+            "empty upward range binds its start value"
         );
     }
 
