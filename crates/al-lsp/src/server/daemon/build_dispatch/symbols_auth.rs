@@ -291,7 +291,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                 &client,
                 &tenant,
                 &settings,
-                al_symbols::oauth::SignInMode::Auto,
+                daemon_sign_in_mode(),
                 sign_in_sink(msgs_clone),
             )
             .await
@@ -328,7 +328,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
                     result: None,
                     error: Some(RpcError {
                         code: error_codes::INTERNAL_ERROR,
-                        message: format!("Authentication failed: {e}"),
+                        message: sign_in_failure(&e),
                     }),
                     ..Default::default()
                 },
@@ -336,6 +336,27 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         }
     }
 }
+
+/// A daemon answers once, after sign-in. Only a terminal can show a code
+/// while it is still useful. The CLI closes its startup pipe before dispatch.
+fn daemon_sign_in_mode() -> al_symbols::oauth::SignInMode {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        al_symbols::oauth::SignInMode::Auto
+    } else {
+        al_symbols::oauth::SignInMode::CachedOnly
+    }
+}
+
+fn sign_in_failure(error: &al_symbols::oauth::OAuthError) -> String {
+    let reason = error.log_text();
+    if daemon_sign_in_mode() == al_symbols::oauth::SignInMode::CachedOnly {
+        format!("Authentication failed: {reason}. Run al-explorer authenticate login --ask-tenant in a terminal, then retry.")
+    } else {
+        format!("Authentication failed: {reason}")
+    }
+}
+
 /// Where a sign-in message goes: the response's `messages` and stderr, the
 /// interactive channels. The log notes only that one was sent, because the
 /// text can hold a device code or a sign-in URL.
@@ -475,7 +496,9 @@ async fn download_dependency_wave(
             .and_then(|guard| guard.as_ref().map(|p| p.root.clone()));
         let client =
             match al_symbols::oauth::AuthSettings::for_launch(root.as_deref(), &cfg.debug_args) {
-                Ok(settings) => client.with_auth_settings(settings),
+                Ok(settings) => client
+                    .with_auth_settings(settings)
+                    .with_sign_in_mode(daemon_sign_in_mode()),
                 Err(e) => return vec![server_failure(e.to_string())],
             };
         // A dependency with no dev-packages URL is a failure, not a skip:
@@ -514,7 +537,10 @@ async fn download_dependency_wave(
                     Err(e) => serde_json::json!({
                         "name": sym_dep.name,
                         "status": "error",
-                        "error": e.to_string(),
+                        "error": match e {
+                            al_symbols::bc_server::BcServerError::OAuth(error) => sign_in_failure(&error),
+                            other => other.to_string(),
+                        },
                     }),
                 },
             ))

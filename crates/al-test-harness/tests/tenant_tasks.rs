@@ -468,6 +468,46 @@ fn a_malformed_tenant_signs_out_of_nothing() {
     }
 }
 
+/// The daemon has no terminal after startup. Ask the caller to sign in
+/// separately instead of sending a device code to the closed stderr pipe.
+#[test]
+fn a_detached_download_returns_the_sign_in_command() {
+    let sandbox = Sandbox::new(DEMO);
+    let output = Command::new(al_explorer_binary())
+        .args([
+            "download-symbols",
+            "--source",
+            "server",
+            "--tenant",
+            DEMO,
+            "--json",
+        ])
+        .current_dir(sandbox.root.join("project"))
+        .envs(sandbox.environment())
+        .env_remove("BC_ACCESS_TOKEN")
+        .env_remove("BC_TOKEN")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the download");
+    assert_eq!(output.status.code(), Some(1));
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = reply["results"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert!(
+            row["error"]
+                .as_str()
+                .unwrap()
+                .contains("al-explorer authenticate login --ask-tenant"),
+            "{row}"
+        );
+    }
+    let log = std::fs::read_to_string(sandbox.root.join("data/al-lsp/logs/al-lsp.log")).unwrap();
+    assert!(!log.contains("a sign-in message was sent"), "{log}");
+}
+
 #[test]
 fn an_on_premises_project_is_not_asked() {
     let sandbox = Sandbox::new(DEMO);

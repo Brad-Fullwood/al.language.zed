@@ -241,7 +241,10 @@ carries `pid=<id>` after the timestamp, so the lines of one process can be picke
 names a feed or server URL by scheme, host, port and path, with user information as `***` and no
 query or fragment, and HTTP errors carry the same reduced URL. A sign-in message, which can hold a
 device code, goes to the editor (`window/showMessage`), the `messages` of an `authenticate`
-answer or stderr, and the log notes only that one was sent. A daemon request that does not decode
+answer or stderr, and the log notes only that one was sent. With no terminal on stderr, daemon
+login and server symbol downloads use the sign-in cache and can refresh it. If sign-in is needed,
+run `al-explorer authenticate login --ask-tenant` in a terminal and retry the request.
+A daemon request that does not decode
 is logged by the class and position of the error and its numeric id. State that
 belongs to one project, such as `test-results.json`, lives in `$XDG_DATA_HOME/al-lsp/<hash of the
 project root>/` with a `project-root` file naming the project. At start `al-lsp` removes those

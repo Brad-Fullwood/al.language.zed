@@ -64,6 +64,7 @@ pub struct BcServerClient {
     auth: AuthMethod,
     tenant: Option<String>,
     auth_settings: oauth::AuthSettings,
+    sign_in_mode: oauth::SignInMode,
     message_sink: MessageSink,
     /// Cached access token for the session (avoids re-auth per package).
     ///
@@ -117,6 +118,7 @@ impl BcServerClient {
             auth,
             tenant,
             auth_settings: oauth::AuthSettings::default(),
+            sign_in_mode: oauth::SignInMode::Auto,
             message_sink,
             cached_token: tokio::sync::RwLock::new(None),
             stale_env_token: std::sync::atomic::AtomicBool::new(false),
@@ -129,6 +131,14 @@ impl BcServerClient {
     #[must_use]
     pub fn with_auth_settings(mut self, settings: oauth::AuthSettings) -> Self {
         self.auth_settings = settings;
+        self
+    }
+
+    /// Background callers can use the cache and refresh it without starting
+    /// an interactive flow that nobody can answer.
+    #[must_use]
+    pub fn with_sign_in_mode(mut self, mode: oauth::SignInMode) -> Self {
+        self.sign_in_mode = mode;
         self
     }
 
@@ -428,7 +438,7 @@ impl BcServerClient {
                         &self.client,
                         tenant,
                         &self.auth_settings,
-                        oauth::SignInMode::Auto,
+                        self.sign_in_mode,
                         &*sink,
                     )
                     .await
