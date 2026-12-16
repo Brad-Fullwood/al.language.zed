@@ -314,6 +314,22 @@ dump. The breakpoint goes into the source file the adapter returns for the objec
 does not exist is a difference. Keep the zip, traces and dump outside the repository, because they
 hold tenant data. `.gitignore` covers their names except `*.zip`.
 
+The dump follows Continue. The harness compares Globals and Locals three levels deep at
+the initial stop and each subsequent Continue sample. An extra user breakpoint does not
+consume a sample. A step can stay on one sample, so the harness compares the step's own
+recorded variables (names, types and the first 80 characters of values). The log reports
+`deep` and `host` counts separately. They overlap when both sources cover a stop.
+`NotRecorded` counts stops with neither comparison. The frame and stop checks still run.
+
+On 16 December 2026 both CDX archives matched all four original traces from AL
+18.1.2842859. Continue and Breakpoint each matched five stops on one archive and two
+on the other. Both breakpoints verified on the recorded line. Next matched one stop
+each. Step In matched 201 stops each at the host cap, with 200 `NotRecorded` per trace.
+Separate traces with the same operations, frames and breakpoint locations recorded
+variables at every stop and matched with zero `NotRecorded`. A changed host value
+failed Step In. In a mixed trace, changing a nested value at the second sample failed
+Continue and Breakpoint even with that stop's shallow variables omitted.
+
 ### Recorded runs
 
 One row per full run. Cells are PASS, FAIL or SKIP with a short reason.
