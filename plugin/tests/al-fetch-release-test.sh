@@ -13,8 +13,9 @@
 #   to the shipped tag only.
 #   An interrupted earlier install is replaced and its stale folders
 #   removed. A complete earlier install is kept and nothing is fetched.
-#   Two runs at once leave one verified install. A held install lock stops
-#   a run, and a lock older than ten minutes does not.
+#   Two runs at once leave one verified install, with the lock taken by
+#   flock or by perl. A held lock is waited for, a dead holder's is not.
+#   Without flock and perl the install is refused before any folder moves.
 #   A missing or mismatched al-lsp skips an eval case by name, with the
 #   reason al-explorer gave.
 #   al-bin.sh --resolve prints the default data directory when
@@ -134,8 +135,9 @@ done
 [ "$ready" -eq 1 ] || fail "local http server on $base_url did not come up"
 
 # $1 = CLAUDE_PLUGIN_DATA for this attempt, $2 = AL_PIN_CHECKSUMS_SHA256.
+# fetch_path, when set, replaces test_path as the script's PATH.
 run_fetch_pinned() {
-	PATH="$test_path" \
+	PATH="${fetch_path:-$test_path}" \
 		CLAUDE_PLUGIN_DATA="$1" \
 		AL_RELEASE_BASE_URL="$base_url" \
 		AL_ALLOW_INSECURE_RELEASE_URL=1 \
@@ -380,43 +382,103 @@ scenario_interrupted_install() {
 }
 
 # ── two sessions that start together leave one verified install ─────
-# Each run downloads, and the install lock lets one of them move folders. A
-# fresh lock held by a run still going stops the other one, and a lock older
-# than ten minutes is taken over.
-scenario_concurrent_installs() {
-	local data="$work/data-concurrent" out rc pid1 pid2 rc1 rc2
-	rm -rf "$data"
-	serve_release "$work/stage-concurrent" together
-	run_fetch "$data" >"$work/concurrent-1.out" 2>&1 &
+# Each run downloads, and the flock on bin.lock lets one of them move folders
+# at a time. The kernel drops the lock when its holder dies, so the bin.lock
+# file a killed run leaves behind stops nobody. The lock is taken by flock(1)
+# where it exists and by perl where it does not, as on macOS.
+concurrent_runs() {
+	# $1 = data folder, $2 = PATH, $3 = label for messages
+	local data="$1" path="$2" label="$3" pid1 pid2 rc1 rc2 outs
+	fetch_path="$path" run_fetch "$data" >"$work/concurrent-1.out" 2>&1 &
 	pid1=$!
-	run_fetch "$data" >"$work/concurrent-2.out" 2>&1 &
+	fetch_path="$path" run_fetch "$data" >"$work/concurrent-2.out" 2>&1 &
 	pid2=$!
 	wait "$pid1" && rc1=0 || rc1=$?
 	wait "$pid2" && rc2=0 || rc2=$?
-	[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail "concurrent installs: exit codes $rc1 and $rc2"
+	outs="$(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
+	[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail "$label: exit codes $rc1 and $rc2. Output: $outs"
 	[ "$("$data/bin/al-lsp")" = "lsp together" ] && [ "$("$data/bin/al-explorer")" = "explorer together" ] ||
-		fail "concurrent installs: no complete install. Output: $(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
-	if grep -qF "could not" "$work/concurrent-1.out" "$work/concurrent-2.out"; then
-		fail "concurrent installs: a run failed a step. Output: $(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
+		fail "$label: no complete install. Output: $outs"
+	if printf '%s\n' "$outs" | grep -qE "could not|held the install lock|without the lock"; then
+		fail "$label: a run failed a step or ran without the lock. Output: $outs"
 	fi
-	[ ! -e "$data/bin.lock" ] && [ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
-		fail "concurrent installs: the lock or a staging folder is left in $data"
+	[ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
+		fail "$label: a staging folder is left in $data"
+}
 
+scenario_concurrent_installs() {
+	local data="$work/data-concurrent" out rc holder child start no_flock dir entry name i dirs
+	command -v flock >/dev/null 2>&1 || fail "concurrent installs: the test needs flock(1)"
+	serve_release "$work/stage-concurrent" together
+
+	for i in 1 2 3; do
+		rm -rf "$data"
+		concurrent_runs "$data" "$test_path" "concurrent installs, round $i"
+	done
+
+	# Two runs that both find the bin.lock file of a run killed earlier.
 	rm -rf "$data"
-	mkdir -p "$data/bin.lock"
-	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
-	[ "$rc" -eq 0 ] || fail "held lock: al-fetch-release.sh exited $rc. Output: $out"
-	printf '%s\n' "$out" | grep -qF "another session is installing" ||
-		fail "held lock: expected the run to name the other session. Output: $out"
-	[ ! -e "$data/bin" ] || fail "held lock: a run installed while another held the lock"
-	[ -d "$data/bin.lock" ] || fail "held lock: the other session's lock was removed"
+	mkdir -p "$data"
+	: >"$data/bin.lock"
+	concurrent_runs "$data" "$test_path" "left lock file"
 
-	touch -t "$(date -d '-20 minutes' +%Y%m%d%H%M 2>/dev/null || date -v-20M +%Y%m%d%H%M)" "$data/bin.lock"
+	# perl takes the lock when flock(1) is not on PATH.
+	no_flock="$work/path-no-flock"
+	rm -rf "$no_flock"
+	mkdir -p "$no_flock"
+	IFS=':' read -ra dirs <<<"$test_path"
+	for dir in "${dirs[@]}"; do
+		for entry in "$dir"/*; do
+			name="${entry##*/}"
+			[ "$name" != flock ] && [ -x "$entry" ] && [ ! -e "$no_flock/$name" ] || continue
+			ln -s "$entry" "$no_flock/$name"
+		done
+	done
+	PATH="$no_flock" command -v perl >/dev/null 2>&1 || fail "concurrent installs: the test needs perl"
+	! PATH="$no_flock" command -v flock >/dev/null 2>&1 || fail "concurrent installs: flock is still on the PATH without flock"
+	for i in 1 2 3; do
+		rm -rf "$data"
+		concurrent_runs "$data" "$no_flock" "perl lock, round $i"
+	done
+
+	# Without flock and perl no lock can be taken, and nothing is moved.
+	rm -rf "$no_flock/perl"
+	rm -rf "$data"
+	out="$(fetch_path="$no_flock" run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ "$rc" -eq 0 ] || fail "no lock tool: al-fetch-release.sh exited $rc. Output: $out"
+	printf '%s\n' "$out" | grep -qF "neither flock nor perl is on PATH" ||
+		fail "no lock tool: expected a refusal naming flock and perl. Output: $out"
+	[ ! -e "$data/bin" ] && [ ! -e "$data/bin.new" ] || fail "no lock tool: a folder was moved without the lock"
+
+	# A run waits for a held lock and installs once it is released.
+	rm -rf "$data"
+	mkdir -p "$data"
+	flock "$data/bin.lock" sleep 2 &
+	holder=$!
+	sleep 0.3
+	start=$SECONDS
 	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
-	[ "$("$data/bin/al-lsp")" = "lsp together" ] ||
-		fail "stale lock: a lock older than ten minutes stopped the install. Output: $out"
-	[ ! -e "$data/bin.lock" ] || fail "stale lock: the lock is left after the install"
-	pass "two runs at once leave one verified install, a held lock stops a run and a stale one does not"
+	wait "$holder" || true
+	[ "$rc" -eq 0 ] || fail "held lock: al-fetch-release.sh exited $rc. Output: $out"
+	[ $((SECONDS - start)) -ge 1 ] || fail "held lock: the run did not wait for the lock. Output: $out"
+	[ "$("$data/bin/al-lsp")" = "lsp together" ] || fail "held lock: nothing was installed after the lock was released. Output: $out"
+
+	# A holder killed with SIGKILL leaves no lock behind.
+	rm -rf "$data"
+	mkdir -p "$data"
+	# -o: sleep does not inherit the lock, so it dies with the flock process.
+	flock -o "$data/bin.lock" sleep 30 &
+	holder=$!
+	sleep 0.3
+	child="$(pgrep -P "$holder" || true)"
+	kill -KILL "$holder"
+	wait "$holder" 2>/dev/null || true
+	[ -z "$child" ] || kill "$child" 2>/dev/null || true
+	start=$SECONDS
+	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
+	[ $((SECONDS - start)) -lt 10 ] || fail "killed holder: the run waited for a dead holder"
+	[ "$("$data/bin/al-lsp")" = "lsp together" ] || fail "killed holder: nothing was installed. Output: $out"
+	pass "runs at once leave one verified install with flock or perl, a held lock is waited for and a dead holder's is not, and no lock tool refuses"
 }
 
 # ── a second release under the pinned tag is refused ────────────────

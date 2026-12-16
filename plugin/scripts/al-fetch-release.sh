@@ -198,8 +198,7 @@ expected_digest() {
 }
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/al-fetch-release.XXXXXX")"
-lock_dir=""
-trap 'rm -rf "$work_dir"; [ -z "$lock_dir" ] || rmdir "$lock_dir" 2>/dev/null' EXIT
+trap 'rm -rf "$work_dir"' EXIT
 
 fetch() {
 	# $1 = url, $2 = destination file.
@@ -348,23 +347,37 @@ install_step() {
 install_step "create $data_dir" mkdir -p "$data_dir"
 
 # Two sessions that start together both download. Only one of them may move
-# folders, or each removes the other's bin.new as stale. mkdir is atomic, and
-# a lock older than ten minutes is left from a run that was killed.
-lock_path="$data_dir/bin.lock"
-if ! mkdir "$lock_path" 2>/dev/null; then
-	if [ -n "$(find "$lock_path" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
-		rmdir "$lock_path" 2>/dev/null
-	fi
-	if ! mkdir "$lock_path" 2>/dev/null; then
-		if have_pair "$bin_dir"; then
-			log "another session installed al-lsp and al-explorer into $bin_dir; nothing more to do"
-		else
-			report "another session is installing al-lsp and al-explorer into $bin_dir. Nothing was installed by this one"
-		fi
-		exit 0
-	fi
+# folders, or each removes the other's bin.new as stale. The lock is flock(2)
+# on bin.lock through file descriptor 9, taken by flock(1) on Linux and by
+# perl on macOS, which ships no flock(1). The kernel drops it when this
+# process ends, however it ends, so a killed run leaves no lock to take over.
+lock_file="$data_dir/bin.lock"
+lock_wait=60
+if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
+	report "could not open the install lock $lock_file. Nothing was installed"
+	exit 0
 fi
-lock_dir="$lock_path"
+lock_tool=""
+if command -v flock >/dev/null 2>&1; then
+	lock_tool="flock"
+	flock -w "$lock_wait" 9 && lock_rc=0 || lock_rc=$?
+elif command -v perl >/dev/null 2>&1; then
+	lock_tool="perl"
+	perl -MFcntl=:flock -e '
+		open(my $fh, ">&=", 9) or exit 2;
+		$SIG{ALRM} = sub { exit 1 };
+		alarm shift;
+		flock($fh, LOCK_EX) or exit 1;
+		exit 0;
+	' "$lock_wait" && lock_rc=0 || lock_rc=$?
+fi
+if [ -z "$lock_tool" ]; then
+	report "neither flock nor perl is on PATH, so the install lock that keeps two sessions apart cannot be taken. Nothing was installed. Install util-linux (flock) or perl, or install al-lsp and al-explorer by hand"
+	exit 0
+elif [ "$lock_rc" -ne 0 ]; then
+	report "another session held the install lock $lock_file for more than $lock_wait seconds. Nothing was installed by this one"
+	exit 0
+fi
 if have_pair "$bin_dir"; then
 	log "another session installed al-lsp and al-explorer into $bin_dir; nothing more to do"
 	exit 0

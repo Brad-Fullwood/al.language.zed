@@ -347,11 +347,13 @@ What it does, in order:
    (`bridge/AlBridge.dll`, say) refuses the same way, as `check_bridge_files`
    in `src/lib.rs` does for the Zed extension.
 6. Only once every file matches does it `chmod +x` the two binaries and move
-   the staging directory into place. It holds `$CLAUDE_PLUGIN_DATA/bin.lock`
-   (a directory made with `mkdir`) while it moves folders, so two sessions
-   that start together leave one install. A lock older than ten minutes was
-   left by a killed run and is taken over. An earlier `bin` is moved to
-   `bin.old` until the new one is in place, and back when that move fails.
+   the staging directory into place. While it moves folders it holds a
+   flock(2) lock on `$CLAUDE_PLUGIN_DATA/bin.lock`, taken by flock(1) on
+   Linux and by perl on macOS, so two sessions that start together leave one
+   install. The kernel drops the lock when its holder dies. A run waits up to
+   60 seconds for the lock. Without flock and perl it refuses before moving
+   anything. An earlier `bin` is moved to `bin.old` until the new one is in
+   place, and back when that move fails.
 
 One line always goes to stderr. When there is something worth telling the
 session (installed, or refused for an actionable reason), the same line also
@@ -424,11 +426,14 @@ Each run below used a copy of `plugin/` outside the checkout, an empty
 | One byte changed in `al-lsp`, archive rebuilt | "checksum mismatch for al-lsp" with both digests, nothing installed |
 | `kill -9` during the archive download, three times | Nothing in the data folder. The next run installed the verified pair |
 | Three runs at once | One installed, two reported that another session had installed it |
+| Clean install with `flock` taken off `PATH` | perl took the lock, installed and verified |
 
 The plugin tests in `plugin/tests/al-fetch-release-test.sh` repeat the
-refusals, an interrupted install, a held and a stale lock, and two runs at
-once against a local server. Before the lock, two runs at once failed 4 of 6
-times, twice with no install left.
+refusals, an interrupted install, two runs at once with flock and with perl,
+two runs at once that find a lock file left by a killed run, a held lock, a
+holder killed with SIGKILL and a `PATH` with neither tool, against a local
+server. Before the lock, two runs at once failed 4 of 6 times, twice with no
+install left.
 
 ## Validation
 
