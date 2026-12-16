@@ -12,6 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
 pub const COMPANY: &str = "Mock Company";
@@ -68,7 +69,8 @@ impl Seen {
 
 pub struct MockHub {
     pub port: u16,
-    /// The hub calls, plus `negotiate` and `closed`.
+    /// The hub calls, plus `negotiate`, `upgrade` and `closed`. The first two
+    /// have the Cookie header as their argument, or no argument.
     pub seen: Seen,
 }
 
@@ -94,8 +96,13 @@ async fn serve(mut stream: TcpStream, tests: &'static [(&'static str, Outcome)],
     }
     if &method == b"POST" {
         let mut request = vec![0u8; 8192];
-        let _ = stream.read(&mut request).await;
-        seen.add("negotiate", Vec::new());
+        let length = stream.read(&mut request).await.unwrap_or_default();
+        let request = String::from_utf8_lossy(&request[..length]).into_owned();
+        let cookies = request.lines().filter_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("cookie").then(|| json!(value))
+        });
+        seen.add("negotiate", cookies.collect());
         let body = r#"{"negotiateVersion":1,"connectionId":"c","connectionToken":"t","availableTransports":[]}"#;
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -104,7 +111,17 @@ async fn serve(mut stream: TcpStream, tests: &'static [(&'static str, Outcome)],
         let _ = stream.write_all(reply.as_bytes()).await;
         return;
     }
-    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let upgrades = seen.clone();
+    #[allow(clippy::result_large_err)]
+    let record_cookies = move |request: &Request, response: Response| {
+        let cookies = request.headers().get_all("cookie").iter();
+        let cookies = cookies.map(|value| json!(value.to_str().unwrap()));
+        upgrades.add("upgrade", cookies.collect());
+        Ok(response)
+    };
+    let mut socket = tokio_tungstenite::accept_hdr_async(stream, record_cookies)
+        .await
+        .unwrap();
     let _handshake = socket.next().await;
     let _ = socket.send(Message::Text("{}\x1e".into())).await;
 

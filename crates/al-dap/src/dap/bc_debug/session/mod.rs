@@ -277,6 +277,7 @@ impl BcDebugSession {
             &query,
             access_token,
             config.accept_invalid_certs,
+            None,
             (deadline_at, deadline),
         )
         .await?;

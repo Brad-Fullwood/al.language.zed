@@ -126,7 +126,7 @@ impl LiveOptions {
         let server = LiveServer::new(config, token, self.allow_production)
             .map_err(|error| invalid(error.to_string()))?
             .company(self.company)
-            .debugger_connection(self.debugger);
+            .debug_context(self.debugger);
         Ok(match self.run_timeout {
             Some(limit) => server.run_timeout(limit),
             None => server,

@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::session_config::BcDebugConfig;
 use super::wire::percent_encode_url;
 
-const AFFINITY_COOKIE: &str = "ApplicationGatewayAffinity";
+pub(super) const AFFINITY_COOKIE: &str = "ApplicationGatewayAffinity";
 const ACTIVITY_ID_HEADER: &str = "d365-bc-client-activity-telemetry-id";
 const SESSION_ID_HEADER: &str = "d365-bc-client-session-telemetry-id";
 const CORRELATION_ID_HEADER: &str = "x-ms-correlation-id";

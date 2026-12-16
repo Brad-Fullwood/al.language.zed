@@ -491,8 +491,8 @@ pub(in crate::server::daemon) async fn dispatch_tests_run(
 /// - `live`: bool (default false, run the tests that need Business Central on
 ///   its server in place of reporting them as skipped)
 /// - `config`: str (named launch config of a live run; defaults to first)
-/// - `allowProduction`: bool, `company`: str, `debugContext`: str (hub
-///   connection of the debugger), `liveTimeoutMs`: u64 (all live tests
+/// - `allowProduction`: bool, `company`: str, `debugContext`: str (as a
+///   debug start returns it), `liveTimeoutMs`: u64 (all live tests
 ///   together, default 30 minutes). Each needs `live`
 /// - `parallel`: bool (default false)
 /// - `timeoutMs`: u64 for each test (default 30_000, live tests 120_000)

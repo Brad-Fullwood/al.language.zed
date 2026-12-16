@@ -589,6 +589,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
     {
         Ok(mut session) => {
             let session_id = session.session_id().to_string();
+            let debug_context = session.debug_context();
             let browser_url = if launch_browser {
                 match al_dap::dap::native_dap::build_debug_browser_url_with_affinity(
                     &session.config,
@@ -658,6 +659,7 @@ async fn debug_start(workspace: &Workspace, id: u64, params: &serde_json::Value)
                     "cmd": "start",
                     "status": "running",
                     "session": session_id,
+                    "debugContext": debug_context,
                     "browserUrl": browser_url,
                 })),
                 error: None,

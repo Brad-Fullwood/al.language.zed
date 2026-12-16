@@ -328,6 +328,7 @@ where
                 // Capture connection ID before moving session into Arc+mutex
                 let conn_id = debug_session.connection_id.clone();
                 let affinity = debug_session.affinity_cookie.clone();
+                let debug_context = debug_session.debug_context();
                 let web_url = if command == "launch" && config.launch_browser {
                     match build_debug_browser_url_with_affinity(
                         &config,
@@ -359,8 +360,14 @@ where
                 if let Some(problem) = stop_problem {
                     self.emit_output(out, "console", &problem).await?;
                 }
-                self.emit_output(out, "console", "Debug session started.\r\n")
-                    .await?;
+                let started = if command == "launch" {
+                    format!(
+                        "Debug session started. To stop in a live test, run: al-explorer test-run <codeunit ID> --live --debug-context {debug_context}\r\n"
+                    )
+                } else {
+                    "Debug session started.\r\n".to_string()
+                };
+                self.emit_output(out, "console", &started).await?;
 
                 write_dap(
                     out,

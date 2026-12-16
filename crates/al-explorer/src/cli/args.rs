@@ -648,9 +648,9 @@ Examples:
         config: Option<String>,
         #[command(flatten)]
         live: LiveArgs,
-        /// Stop in the breakpoints of this debugger: the hub connection id
-        /// that `al-lsp debug-adapter` reports for its session
-        #[arg(long = "debug-context", value_name = "ID", requires = "live")]
+        /// Stop in the breakpoints of this debugger: the debug context
+        /// that `debug start` and the launch of the debug adapter print
+        #[arg(long = "debug-context", value_name = "CONTEXT", requires = "live")]
         debug_context: Option<String>,
     },
     /// Show test coverage summary

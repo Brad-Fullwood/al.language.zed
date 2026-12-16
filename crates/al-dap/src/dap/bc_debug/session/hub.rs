@@ -6,11 +6,13 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
+use reqwest::header::COOKIE;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use super::super::snapshot_debugger::AFFINITY_COOKIE;
 use super::*;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -44,6 +46,33 @@ pub(super) struct OpenHub {
     pub(super) affinity_cookie: Option<String>,
 }
 
+/// The text that names a debugger hub connection to another hub client: the
+/// connection id, and after an `@` the load balancer cookie of the connection.
+/// The connection is known only to the server instance that holds it, and the
+/// cookie leads the other client there.
+fn debug_context(connection_id: &str, affinity_cookie: Option<&str>) -> String {
+    match affinity_cookie {
+        Some(cookie) => format!("{connection_id}@{cookie}"),
+        None => connection_id.to_string(),
+    }
+}
+
+/// The connection id and the load balancer cookie of a debug context.
+pub fn split_debug_context(context: &str) -> (&str, Option<&str>) {
+    match context.split_once('@') {
+        Some((id, cookie)) => (id, Some(cookie).filter(|cookie| !cookie.is_empty())),
+        None => (context, None),
+    }
+}
+
+impl BcDebugSession {
+    /// The debug context that puts a test run under this debugger, see
+    /// [`split_debug_context`].
+    pub fn debug_context(&self) -> String {
+        debug_context(&self.connection_id, self.affinity_cookie.as_deref())
+    }
+}
+
 /// The query both hub requests carry, see [`BcDebugConfig::debug_hub_query`].
 pub(super) fn hub_query(config: &BcDebugConfig, access_token: &str, attaching: bool) -> String {
     config
@@ -69,7 +98,8 @@ pub(super) fn hub_http_client(accept_invalid_certs: bool) -> Result<reqwest::Cli
 /// Open the hub at `hub_url`. Microsoft puts the query parameters on the hub
 /// URL, so negotiate and the WebSocket both carry them
 /// (HubBasedDebuggerService.cs:176-200). The SignalR client appends
-/// `negotiateVersion` and `id` after them. The last argument is the instant to
+/// `negotiateVersion` and `id` after them. `affinity` is the load balancer
+/// cookie of the server instance to reach. The last argument is the instant to
 /// stop at and the time that was allowed, which the error names.
 pub(super) async fn open_hub(
     http: &reqwest::Client,
@@ -77,18 +107,22 @@ pub(super) async fn open_hub(
     query: &str,
     access_token: &str,
     accept_invalid_certs: bool,
+    affinity: Option<&str>,
     (deadline_at, deadline): (tokio::time::Instant, Duration),
 ) -> std::result::Result<OpenHub, HubError> {
     let negotiate_url = format!("{hub_url}/negotiate?{query}&negotiateVersion=1");
     // The query holds the bearer token, so only the path is logged.
     info!("SignalR negotiate: {hub_url}/negotiate");
-    let negotiate_send = http
+    let mut negotiate_request = http
         .post(&negotiate_url)
         .header(AUTHORIZATION, format!("Bearer {access_token}"))
         .header("Content-Length", "0")
-        .body("")
-        .send();
-    let negotiate_resp = within(deadline_at, deadline, "negotiate", negotiate_send)
+        .body("");
+    let affinity = affinity.map(|value| format!("{AFFINITY_COOKIE}={value}"));
+    if let Some(cookie) = &affinity {
+        negotiate_request = negotiate_request.header(COOKIE, cookie);
+    }
+    let negotiate_resp = within(deadline_at, deadline, "negotiate", negotiate_request.send())
         .await?
         .map_err(|e| {
             // reqwest errors print the URL, which carries the bearer token.
@@ -100,7 +134,7 @@ pub(super) async fn open_hub(
     // so the Application Gateway affinity cookie set by negotiate reaches the
     // WebSocket. reqwest's cookie store is not enabled here, so the name=value
     // pairs are forwarded by hand.
-    let cookie_header = negotiate_resp
+    let mut cookie_header = negotiate_resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
@@ -110,6 +144,9 @@ pub(super) async fn open_hub(
         .filter(|pair| pair.contains('='))
         .collect::<Vec<_>>()
         .join("; ");
+    if cookie_header.is_empty() {
+        cookie_header = affinity.unwrap_or_default();
+    }
     let affinity_cookie = negotiate_resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -117,7 +154,8 @@ pub(super) async fn open_hub(
         .filter_map(|value| value.to_str().ok())
         .find_map(|value| {
             let value = value
-                .strip_prefix("ApplicationGatewayAffinity=")?
+                .strip_prefix(AFFINITY_COOKIE)?
+                .strip_prefix('=')?
                 .split(';')
                 .next()?;
             (!value.is_empty()).then(|| value.to_string())
@@ -282,11 +320,13 @@ pub struct HubConnection {
 
 impl HubConnection {
     /// Open `hub_url` with the query and token handling of the debugger hub.
+    /// `affinity` is the cookie part of a debug context.
     /// `deadline` covers negotiate, the WebSocket upgrade and the handshake.
     pub async fn open(
         config: &BcDebugConfig,
         hub_url: &str,
         access_token: &str,
+        affinity: Option<&str>,
         deadline: Duration,
     ) -> std::result::Result<Self, HubError> {
         if config.accept_invalid_certs {
@@ -299,6 +339,7 @@ impl HubConnection {
             &hub_query(config, access_token, false),
             access_token,
             config.accept_invalid_certs,
+            affinity,
             (tokio::time::Instant::now() + deadline, deadline),
         )
         .await?;

@@ -268,6 +268,19 @@ async fn a_wrong_company_runs_nothing_and_is_tried_once() {
 }
 
 #[tokio::test]
+async fn a_debug_context_leads_to_the_server_instance_of_the_debugger() {
+    let hub = MockHub::start(&[("Adds", Outcome::Pass)]).await;
+    let tests = [test_id(CODEUNIT, Some("Adds"))];
+    let cookie = [vec![json!("ApplicationGatewayAffinity=a1b2c3")]];
+    let server = server(hub.port).debug_context(Some("debugger-1@a1b2c3".to_string()));
+    let results = run_on(server, &tests, None).await;
+    assert_eq!(results[0].status, TestStatus::Pass);
+    assert_eq!(hub.seen.calls("negotiate"), cookie);
+    assert_eq!(hub.seen.calls("upgrade"), cookie);
+    assert_eq!(hub.seen.calls("Initialize")[0][1], json!("debugger-1"));
+}
+
+#[tokio::test]
 async fn a_server_that_is_down_is_missing_transport() {
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

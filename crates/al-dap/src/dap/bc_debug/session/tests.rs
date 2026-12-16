@@ -1091,6 +1091,15 @@ async fn connect_sends_the_hub_query_on_both_requests_and_forwards_the_cookie() 
         .await
         .expect("connect succeeds against the local hub");
     assert_eq!(session.connection_id, "cid");
+    let context = session.debug_context();
+    assert_eq!(
+        crate::dap::bc_debug::split_debug_context(&context),
+        ("cid", Some("abc123"))
+    );
+    assert_eq!(
+        crate::dap::bc_debug::split_debug_context("cid"),
+        ("cid", None)
+    );
     assert_eq!(session.debugger_major, Some(9));
 
     let (negotiate_request, (ws_uri, ws_cookie), _ws) = server.await.unwrap();

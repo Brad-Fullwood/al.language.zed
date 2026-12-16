@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use al_dap::dap::bc_debug::{BcDebugConfig, HubConnection, HubError, HubMessage};
+use al_dap::dap::bc_debug::{
+    split_debug_context, BcDebugConfig, HubConnection, HubError, HubMessage,
+};
 use al_syntax::IdentifierText;
 use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout, Instant};
@@ -80,7 +82,7 @@ pub struct LiveServer {
     access_token: String,
     /// The company the tests run in. Empty is the default company of the user.
     company: String,
-    debugger_connection: Option<String>,
+    debug_context: Option<String>,
     run_timeout: Duration,
 }
 
@@ -95,7 +97,7 @@ impl LiveServer {
             company: config.startup_company.clone().unwrap_or_default(),
             config,
             access_token,
-            debugger_connection: None,
+            debug_context: None,
             run_timeout: DEFAULT_LIVE_RUN_TIMEOUT,
         })
     }
@@ -108,10 +110,10 @@ impl LiveServer {
         self
     }
 
-    /// Run the tests under the debugger whose hub connection has this id.
+    /// Run the tests under the debugger that gave this debug context.
     #[must_use]
-    pub fn debugger_connection(mut self, id: Option<String>) -> Self {
-        self.debugger_connection = id;
+    pub fn debug_context(mut self, context: Option<String>) -> Self {
+        self.debug_context = context;
         self
     }
 
@@ -127,7 +129,7 @@ impl LiveServer {
     }
 
     pub(crate) fn has_debugger(&self) -> bool {
-        self.debugger_connection.is_some()
+        self.debug_context.is_some()
     }
 }
 
@@ -157,10 +159,13 @@ impl TestRunnerClient {
             return Err(TestRunnerError::RunTimeEnded);
         }
         let limit = CONNECT_TIMEOUT.min(remaining);
+        let (debugger, affinity) =
+            split_debug_context(server.debug_context.as_deref().unwrap_or_default());
         let mut hub = HubConnection::open(
             &server.config,
             &server.config.test_runner_hub_url(),
             &server.access_token,
+            affinity,
             limit,
         )
         .await
@@ -173,7 +178,7 @@ impl TestRunnerClient {
         })?;
 
         let limit = INITIALIZE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-        timeout(limit, initialize(&mut hub, server))
+        timeout(limit, initialize(&mut hub, server, debugger))
             .await
             .map_err(|_| TestRunnerError::TimedOut(limit))??;
         Ok(Self { hub })
@@ -270,9 +275,12 @@ impl TestRunnerClient {
     }
 }
 
-async fn initialize(hub: &mut HubConnection, server: &LiveServer) -> Result<(), TestRunnerError> {
+async fn initialize(
+    hub: &mut HubConnection,
+    server: &LiveServer,
+    debugger: &str,
+) -> Result<(), TestRunnerError> {
     let lost = |error: al_dap::dap::DapError| TestRunnerError::Disconnected(error.to_string());
-    let debugger = server.debugger_connection.as_deref().unwrap_or_default();
     let no_coverage = 0;
     let arguments = vec![json!(server.company), json!(debugger), json!(no_coverage)];
     let invocation = hub.invoke("Initialize", arguments).await.map_err(lost)?;

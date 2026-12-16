@@ -357,6 +357,13 @@ fn debug_start_text(result: &Value) -> String {
             terminal_text(url)
         );
     }
+    if let Some(context) = result.get("debugContext").and_then(Value::as_str) {
+        let _ = writeln!(
+            out,
+            "To stop in a live test: al-explorer test-run <codeunit ID> --live --debug-context {}",
+            terminal_text(context)
+        );
+    }
     out
 }
 
@@ -967,8 +974,10 @@ mod debug_start_and_status_tests {
             "session": "abc",
             "status": "Started",
             "browserUrl": "http://localhost:1234/bind",
+            "debugContext": "abc@node1",
         });
         let text = debug_start_text(&result);
+        assert!(text.contains("test-run <codeunit ID> --live --debug-context abc@node1"));
         assert!(text.contains("Debug session started: abc (status: Started)"));
         assert!(text.contains("Open this URL to bind the session: http://localhost:1234/bind"));
     }

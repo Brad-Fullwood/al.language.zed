@@ -120,9 +120,8 @@ const BIND_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The debug hub calls a snapshot capture makes.
 trait SnapshotDebugger {
-    /// The id the test runner names, so the server runs the test under this
-    /// debugger.
-    fn connection_id(&self) -> &str;
+    /// The text that makes the test runner run the test under this debugger.
+    fn debug_context(&self) -> String;
 
     /// Answer the server once it binds the test session to this debugger. True
     /// when that is done or was rejected. The next call reports a rejection.
@@ -146,8 +145,8 @@ trait SnapshotDebugger {
 }
 
 impl SnapshotDebugger for NativeDebugSession {
-    fn connection_id(&self) -> &str {
-        self.session_id()
+    fn debug_context(&self) -> String {
+        NativeDebugSession::debug_context(self)
     }
 
     async fn bind_pending(&mut self) -> bool {
@@ -227,9 +226,9 @@ pub async fn capture_live_snapshot(
     Box::pin(capture(
         &request,
         NativeDebugSession::start(request.debug.clone(), &request.access_token),
-        async |connection| {
+        async |context| {
             let deadline = Instant::now() + request.timeout;
-            let server = runner.debugger_connection(Some(connection));
+            let server = runner.debug_context(Some(context));
             let client = TestRunnerClient::connect(&server, deadline).await?;
             Ok(LiveTestSession { client, deadline })
         },
@@ -239,7 +238,7 @@ pub async fn capture_live_snapshot(
 }
 
 /// Run one capture: start the debugger, connect the test runner to it with the
-/// debugger's connection id, set the breakpoints and run the test.
+/// debug context of the debugger, set the breakpoints and run the test.
 ///
 /// The server accepts a breakpoint only once a session is bound, and runs a
 /// test without the debugger when the binding did not complete. So the test
@@ -296,7 +295,7 @@ async fn bind_runner<D, R>(
 where
     D: SnapshotDebugger,
 {
-    let connect = connect_runner(debug.connection_id().to_string());
+    let connect = connect_runner(debug.debug_context());
     tokio::pin!(connect);
     let mut interval = tokio::time::interval(BIND_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -553,7 +552,7 @@ mod tests {
             lines: Vec<(u32, Option<String>)>,
             object: (i32, i32),
         },
-        /// The connection id the runner was given.
+        /// The debug context the runner was given.
         ConnectRunner(String),
         Bind,
         RunCodeunit {
@@ -586,8 +585,8 @@ mod tests {
     }
 
     impl SnapshotDebugger for FakeDebugger {
-        fn connection_id(&self) -> &str {
-            "debugger-1"
+        fn debug_context(&self) -> String {
+            "debugger-1".to_string()
         }
 
         async fn bind_pending(&mut self) -> bool {
