@@ -96,6 +96,9 @@ live in [ROADMAP.md](../ROADMAP.md).
 - Text ordering follows the captured English examples for letters, accents and
   case. Other locales and the full SQL collation are unverified. Date filters
   use US English. Filter expressions allow up to 64 nested groups.
+- An interface variable runs the methods of the codeunit assigned to it, also after it is
+  passed as a parameter. A call through one with no codeunit assigned is not run locally. The
+  test router still sends a test that calls through an interface to live BC.
 - Record marks belong to one variable. Copy and TransferFields support one
   argument on the same persistent table. Sharing temporary records and
   mapping fields across different tables are reported as unsupported.

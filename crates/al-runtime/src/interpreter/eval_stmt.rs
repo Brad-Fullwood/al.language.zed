@@ -993,6 +993,11 @@ pub(crate) fn eval_call_parts(
                     &value, &proc_name, &args, ctx,
                 );
             }
+            Some(Value::Codeunit { object_name, .. }) if object_name.is_empty() => {
+                return crate::interpreter::unsupported_error(format!(
+                    "the call {recv}.{proc_name} through an interface variable that holds no codeunit"
+                ));
+            }
             Some(Value::Codeunit {
                 object_name,
                 instance,

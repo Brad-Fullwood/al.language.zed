@@ -40,7 +40,6 @@ no-server-row	jsontoken.asarray	No case in the three captures.
 
 # Unsupported server rows (gap). Each must also escape asserterror.
 gap	try.codeunit.run	Codeunit.Run object IDs and transaction semantics are unsupported.
-gap	try.iface	Interface variables and calls through an interface are unsupported.
 gap	codeunit.run.used	Codeunit.Run object IDs and transaction semantics are unsupported.
 gap	enum.cap.language	Changing language is unsupported. Local formatting and captions use English (1033).
 gap	codeunit.run.used.nowrite	Codeunit.Run object IDs and transaction semantics are unsupported.
