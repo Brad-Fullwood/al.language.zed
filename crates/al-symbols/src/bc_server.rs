@@ -45,6 +45,26 @@ pub enum BcServerError {
     StatePoisoned(&'static str),
 }
 
+impl BcServerError {
+    /// The error for a log line. A sign-in error gives
+    /// [`oauth::OAuthError::log_text`], and a server's answer gives its status
+    /// and the length of its body, as either can name the user.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::OAuth(error) => format!("OAuth error: {}", error.log_text()),
+            Self::AuthenticationFailed { status, message } => format!(
+                "Authentication failed (HTTP {status}), a message of {} bytes",
+                message.len()
+            ),
+            Self::ServerError { status, message } => format!(
+                "Server error (HTTP {status}), a message of {} bytes",
+                message.len()
+            ),
+            other => other.to_string(),
+        }
+    }
+}
+
 impl From<reqwest::Error> for BcServerError {
     fn from(error: reqwest::Error) -> Self {
         Self::Http(al_bc::launch::reqwest_error_for_log(error))
@@ -619,6 +639,25 @@ fn package_filename(publisher: &str, name: &str, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_text_keeps_a_server_answer_and_a_sign_in_description_out() {
+        let answer = BcServerError::ServerError {
+            status: 500,
+            message: "BODYMARK".into(),
+        };
+        assert_eq!(
+            answer.log_text(),
+            "Server error (HTTP 500), a message of 8 bytes"
+        );
+        let sign_in = BcServerError::OAuth(oauth::OAuthError::Protocol {
+            error: "invalid_grant".into(),
+            description: "DESCMARK for someone@example.invalid".into(),
+        });
+        let text = sign_in.log_text();
+        assert!(text.contains("invalid_grant"), "{text}");
+        assert!(!text.contains("DESCMARK"), "{text}");
+    }
 
     #[test]
     fn test_app_filename() {

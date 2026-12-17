@@ -365,9 +365,14 @@ fn sign_in_sink(messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> impl
         if let Ok(mut guard) = messages.lock() {
             guard.push(msg.to_string());
         }
-        al_symbols::oauth::log_sign_in_message(msg);
-        al_symbols::oauth::announce(msg);
+        announce_sign_in(msg);
     }
+}
+
+/// A sign-in message on stderr, with a note in the log that names no text.
+fn announce_sign_in(msg: &str) {
+    al_symbols::oauth::log_sign_in_message(msg);
+    al_symbols::oauth::announce(msg);
 }
 
 pub(in crate::server::daemon) fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
@@ -480,10 +485,7 @@ async fn download_dependency_wave(
         let client = match al_symbols::bc_server::BcServerClient::new(
             auth,
             cfg.tenant.clone(),
-            std::sync::Arc::new(|msg: &str| {
-                al_symbols::oauth::log_sign_in_message(msg);
-                al_symbols::oauth::announce(msg);
-            }),
+            std::sync::Arc::new(announce_sign_in),
             effective_insecure_tls(cfg, &authorization),
         ) {
             Ok(c) => c,
