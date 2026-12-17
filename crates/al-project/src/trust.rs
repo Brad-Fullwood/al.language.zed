@@ -2672,6 +2672,7 @@ fn update_store<R>(
     pause_after_read();
     let (result, changed) = change(&mut store);
     if changed {
+        remove_stale_temp_files(&path);
         store.version = store_version();
         let json = serde_json::to_vec_pretty(&store)
             .map_err(|error| failed(std::io::Error::other(error)))?;
@@ -2732,6 +2733,26 @@ fn read_store_for_update(path: &Path) -> Result<TrustStore, TrustStoreError> {
             path: path.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Remove temp files a writer killed before its rename left beside the
+/// store. The caller holds the lock, so no other writer's temp file is in use,
+/// and a leftover with this process's id would make the next temp name taken.
+fn remove_stale_temp_files(path: &Path) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!(".{}.", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with(&prefix) && file_name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

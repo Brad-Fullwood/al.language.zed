@@ -728,6 +728,25 @@ mod two_processes {
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), malformed);
     }
 
+    /// A writer killed between creating its temp file and the rename leaves
+    /// the file behind. A later writer that gets the same process id must
+    /// still write the store.
+    #[test]
+    fn a_temp_file_left_by_a_killed_writer_does_not_stop_the_next() {
+        let store = Store::new();
+        store.seed(SEED_C);
+        let child = store.paused_after_read("grant /p/a");
+        let leftover = store
+            .path()
+            .with_file_name(format!(".trusted-projects.json.{}.0.tmp", child.id()));
+        std::fs::write(&leftover, "{").unwrap();
+        store.release();
+
+        assert!(wait(child));
+        assert_eq!(store.recorded(), ["/p/a", "/p/c"]);
+        assert!(!leftover.exists());
+    }
+
     #[test]
     fn a_writer_killed_holding_the_store_does_not_block_the_next() {
         let store = Store::new();
