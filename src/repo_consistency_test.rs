@@ -997,12 +997,17 @@ fn the_release_is_committed_after_it_is_made_executable() {
     let make_executable = lib
         .find("zed::make_file_executable(path)")
         .expect("download_matching_release must make the binaries executable");
-    let commit = lib
-        .find("commit_release_dir(&")
-        .expect("download_matching_release must commit the staged release");
+    let install = lib
+        .find("install_release(\n            &version_dir,\n            stage,")
+        .expect("download_matching_release must install through its stage step");
     assert!(
-        make_executable < commit,
-        "src/lib.rs commits the staged release before making its binaries executable"
+        make_executable < install,
+        "src/lib.rs installs the staged release before its stage step makes the binaries \
+         executable"
+    );
+    assert!(
+        lib.contains("stage(&staging)\n        .and_then(|()| commit_release_dir("),
+        "install_release must commit only a release its stage step finished"
     );
 }
 
