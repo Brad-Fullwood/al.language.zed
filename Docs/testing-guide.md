@@ -311,11 +311,7 @@ AL_SNAPSHOT_PARITY_ZIP=/path/<context>.zip AL_SNAPSHOT_PARITY_ORACLE_DIR=/path/t
 The trace folder holds `oracle-<first 8 characters of the zip name>-<mode>.json` for the modes
 `continue`, `next`, `stepin` and `breakpoint`, and one `golden-<same 8 characters>*.json` variable
 dump. The breakpoint goes into the source file the adapter returns for the object, and a file that
-does not exist is a difference. A stop after `configurationDone` or `continue` is compared, three
-levels deep, with the next sample of the dump. A step can stay on the sample it started from, so a
-stop after a step is compared with the host's own variables, one level deep, when the oracle
-recorded them there. `step_oracle.py` records them only in `continue` mode. The test prints how
-many step stops it did not compare. Keep the zip, traces and dump outside the repository, because they
+does not exist is a difference. Keep the zip, traces and dump outside the repository, because they
 hold tenant data. `.gitignore` covers their names except `*.zip`.
 
 The dump follows Continue. The harness compares Globals and Locals three levels deep at
