@@ -40,6 +40,16 @@ pub(crate) fn default_for_structured(type_text: &str) -> Option<Value> {
             }
         }
     }
+    // An interface variable holds the codeunit assigned to it, and calls
+    // through it run that codeunit's methods. It starts with no codeunit.
+    if let Some(rest) = lower.strip_prefix("interface") {
+        if rest.starts_with(char::is_whitespace) {
+            return Some(Value::Codeunit {
+                object_name: String::new(),
+                instance: None,
+            });
+        }
+    }
     if lower.starts_with("list of") {
         let arguments = type_arguments(&trimmed["list of".len()..]);
         return Some(Value::List(Collection::new(
