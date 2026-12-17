@@ -2755,14 +2755,26 @@ fn remove_stale_temp_files(path: &Path) {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };
-    let prefix = format!(".{}.", name.to_string_lossy());
+    // write_no_follow_blocking uses .<name>.<pid>.<counter>.tmp. Only
+    // our own PID can collide. Preserve backups, links and other writers' files.
+    let prefix = format!(".{}.{}.", name.to_string_lossy(), std::process::id());
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        if file_name.starts_with(&prefix) && file_name.ends_with(".tmp") {
+        let Some(counter) = file_name
+            .to_str()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if counter
+            .parse::<u64>()
+            .is_ok_and(|n| n.to_string() == counter)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }

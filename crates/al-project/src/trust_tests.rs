@@ -752,11 +752,21 @@ mod two_processes {
             .path()
             .with_file_name(format!(".trusted-projects.json.{}.0.tmp", child.id()));
         std::fs::write(&leftover, "{").unwrap();
+        let backup = store
+            .path()
+            .with_file_name(".trusted-projects.json.backup.tmp");
+        std::fs::write(&backup, "keep").unwrap();
+        let link = store
+            .path()
+            .with_file_name(format!(".trusted-projects.json.{}.1.tmp", child.id()));
+        std::os::unix::fs::symlink(&backup, &link).unwrap();
         store.release();
 
         assert!(wait(child));
         assert_eq!(store.recorded(), ["/p/a", "/p/c"]);
         assert!(!leftover.exists());
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "keep");
+        assert!(link.is_symlink());
     }
 
     #[test]
