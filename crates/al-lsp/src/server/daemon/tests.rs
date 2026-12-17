@@ -338,7 +338,7 @@ mod dispatch_tests {
             "the client sees its own error: {}",
             answers[0]
         );
-        assert!(text.contains("41"), "the request id is logged: {text}");
+        assert!(text.contains("id=41"), "the request id is logged: {text}");
         assert!(text.contains("line 1"), "the position is logged: {text}");
         for marker in ["7123456789", "QUERYMARK"] {
             assert!(!text.contains(marker), "{marker} in the log: {text}");

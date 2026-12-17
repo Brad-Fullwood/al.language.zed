@@ -1202,7 +1202,7 @@ async fn download_symbols_from_server(
             Err(e) => {
                 warn!(
                     package = %dep.name,
-                    error = %e,
+                    error = %e.log_text(),
                     "Failed to download from BC server"
                 );
                 batch.failures.push(format!("{}: {e}", dep.name));

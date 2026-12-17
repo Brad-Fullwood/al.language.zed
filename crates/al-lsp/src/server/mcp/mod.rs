@@ -2423,7 +2423,10 @@ where
         let msg: serde_json::Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(error = %e, "mcp: malformed JSON line");
+                tracing::warn!(
+                    reason = %al_symbols::oauth::json_error_position(&e),
+                    "mcp: malformed JSON line"
+                );
                 let frame = serde_json::json!({
                     "jsonrpc": "2.0", "id": null,
                     "error": {"code": -32700, "message": format!("Parse error: {e}")}
