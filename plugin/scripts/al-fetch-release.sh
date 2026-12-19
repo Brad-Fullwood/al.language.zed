@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Called from the SessionStart hook (al-session-context.sh) when al-bin.sh
-# would otherwise fail: neither al-lsp nor al-explorer is on PATH or in the
-# plugin's own cache directory. Downloads the release's binary-checksums.txt,
+# Called from the SessionStart hook (al-session-context.sh) to install or
+# refresh the managed pair when no external installation takes precedence.
+# Downloads the release's binary-checksums.txt,
 # checks its SHA-256 against the digest pinned below beside the release tag,
 # then downloads the platform release archive, verifies every file it
 # contains against that listing, and only then installs it. Nothing reaches
@@ -98,10 +98,10 @@ have_pair() {
 	[ -x "$1/al-explorer" ] && [ -x "$1/al-lsp" ]
 }
 
-# 1. Already available: al-bin.sh finds a complete pair through AL_BIN_DIR, an
-# enclosing target/ directory, PATH or the plugin data directory. Nothing to
-# do, and nothing worth telling the agent.
-if "$(dirname "$0")/al-bin.sh" --resolve >/dev/null; then
+# The install advice puts bin on PATH. Compare directory identity so a
+# relative path or symlink to that cache cannot suppress later upgrades.
+if resolved="$("$(dirname "$0")/al-bin.sh" --resolve)" &&
+	{ [ -L "$bin_dir" ] || ! [ "$resolved" -ef "$bin_dir" ]; }; then
 	log "al-explorer and al-lsp are already available; nothing to download"
 	exit 0
 fi
@@ -130,26 +130,6 @@ arm64 | aarch64) plat_arch="aarch64" ;;
 esac
 
 asset_name="al-${plat_os}-${plat_arch}.tar.gz"
-
-# 3. https only, unless a test explicitly opts into a local http server.
-base_url="${AL_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download/$AL_PIN_RELEASE_TAG}"
-proto="https"
-case "$base_url" in
-https://*) ;;
-*)
-	if [ "${AL_ALLOW_INSECURE_RELEASE_URL:-}" != "1" ]; then
-		report "refusing to fetch a release from a non-https URL ($base_url); nothing was downloaded"
-		exit 0
-	fi
-	log "AL_ALLOW_INSECURE_RELEASE_URL=1 is set; allowing a non-https URL for testing ($base_url)"
-	proto="https,http"
-	;;
-esac
-
-if ! command -v curl >/dev/null 2>&1; then
-	report "no curl on PATH; cannot download al-lsp and al-explorer automatically. Install them by hand (see al-bin.sh's message)"
-	exit 0
-fi
 
 sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then
@@ -197,9 +177,6 @@ expected_digest() {
 	return 1
 }
 
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/al-fetch-release.XXXXXX")"
-trap 'rm -rf "$work_dir"' EXIT
-
 fetch() {
 	# $1 = url, $2 = destination file.
 	curl --fail --silent --show-error --location \
@@ -217,6 +194,126 @@ if [ "$pin_ok" -ne 1 ]; then
 	report "automatic download is off in this plugin version: no $BINARY_CHECKSUMS_ASSET digest is pinned for release $AL_PIN_RELEASE_TAG. Install the tools from source: clone https://github.com/Brad-Fullwood/al.language.zed and run \`make install\` (README, Installation). Nothing was downloaded"
 	exit 0
 fi
+
+# Name the failed step instead of reporting an install that never finished.
+install_step() {
+	# $1 = what this step does, for the refusal message. Remaining args = the
+	# command.
+	local doing="$1"
+	shift
+	if ! "$@"; then
+		report "could not $doing. Nothing was installed"
+		exit 0
+	fi
+}
+
+install_step "create $data_dir" mkdir -p "$data_dir"
+
+# Serialize the cache check and download so a waiting session can reuse
+# the completed install. The lock is flock(2)
+# on bin.lock through file descriptor 9, taken by flock(1) on Linux and by
+# perl on macOS, which ships no flock(1). The kernel drops it when this
+# process ends, however it ends, so a killed run leaves no lock to take over.
+lock_file="$data_dir/bin.lock"
+lock_wait=60
+if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
+	report "could not open the install lock $lock_file. Nothing was installed"
+	exit 0
+fi
+lock_tool=""
+if command -v flock >/dev/null 2>&1; then
+	lock_tool="flock"
+	flock -w "$lock_wait" 9 && lock_rc=0 || lock_rc=$?
+elif command -v perl >/dev/null 2>&1; then
+	lock_tool="perl"
+	perl -MFcntl=:flock -e '
+		open(my $fh, ">&=", 9) or exit 2;
+		$SIG{ALRM} = sub { exit 1 };
+		alarm shift;
+		flock($fh, LOCK_EX) or exit 1;
+		exit 0;
+	' "$lock_wait" && lock_rc=0 || lock_rc=$?
+fi
+if [ -z "$lock_tool" ]; then
+	report "neither flock nor perl is on PATH, so the install lock that keeps two sessions apart cannot be taken. Nothing was installed. Install util-linux (flock) or perl, or install al-lsp and al-explorer by hand"
+	exit 0
+elif [ "$lock_rc" -ne 0 ]; then
+	report "another session held the install lock $lock_file for more than $lock_wait seconds. Nothing was installed by this one"
+	exit 0
+fi
+
+# An interrupted two-rename swap may leave the previous pair only in
+# bin.old. Recover it before even trying the network.
+if [ ! -e "$bin_dir" ] && [ ! -L "$bin_dir" ] && have_pair "$bin_dir.old"; then
+	install_step "restore $bin_dir.old" mv "$bin_dir.old" "$bin_dir"
+fi
+
+# A stamp alone cannot detect a damaged binary or missing bridge dependency.
+# Authenticate the saved listing first, then check this platform in one
+# sha256sum/shasum invocation. Reject symlinks and unlisted files too.
+cache_matches() (
+	cd "$bin_dir" || return 1
+	have_pair . || return 1
+	[ -f .al-checksums ] && [ ! -L .al-checksums ] || return 1
+	[ "$(sha256_of .al-checksums)" = "$AL_PIN_CHECKSUMS_SHA256" ] || return 1
+	local unexpected listed actual
+	unexpected="$(find . ! -type f ! -type d)" || return 1
+	[ -z "$unexpected" ] || return 1
+	listed="$(listing_entries .al-checksums | awk -v prefix="$asset_name/" '
+		{
+			digest = $1
+			sub(/^[^ ]+ /, "")
+			if (index($0, prefix) == 1)
+				print digest "  " substr($0, length(prefix) + 1)
+		}
+	')" || return 1
+	actual="$(find . -type f ! -path './.al-pin' ! -path './.al-checksums' | sed 's|^\./||' | LC_ALL=C sort)" || return 1
+	[ "$actual" = "$(printf '%s\n' "$listed" | cut -d' ' -f3- | LC_ALL=C sort)" ] || return 1
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -c - <<<"$listed"
+	else
+		shasum -a 256 -c - <<<"$listed"
+	fi
+)
+
+if [ -f "$bin_dir/.al-pin" ] && [ ! -L "$bin_dir/.al-pin" ] &&
+	IFS=' ' read -r installed_digest installed_tag <"$bin_dir/.al-pin" &&
+	[ "$installed_tag" = "$AL_PIN_RELEASE_TAG" ]; then
+	if [[ "$installed_digest" =~ ^[a-f0-9]{64}$ ]] && [ "$installed_digest" != "$AL_PIN_CHECKSUMS_SHA256" ]; then
+		report "refusing to replace release $installed_tag with a different listing digest for the same tag. Nothing was downloaded"
+		exit 0
+	fi
+	if [ "$installed_digest" = "$AL_PIN_CHECKSUMS_SHA256" ] && cache_matches >/dev/null 2>&1; then
+		log "verified $AL_PIN_RELEASE_TAG in $bin_dir; nothing to download"
+		exit 0
+	fi
+fi
+
+# 3. https only, unless a test explicitly opts into a local http server.
+base_url="${AL_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download/$AL_PIN_RELEASE_TAG}"
+proto="https"
+case "$base_url" in
+https://*) ;;
+*)
+	if [ "${AL_ALLOW_INSECURE_RELEASE_URL:-}" != "1" ]; then
+		report "refusing to fetch a release from a non-https URL ($base_url); nothing was downloaded"
+		exit 0
+	fi
+	log "AL_ALLOW_INSECURE_RELEASE_URL=1 is set; allowing a non-https URL for testing ($base_url)"
+	proto="https,http"
+	;;
+esac
+
+if ! command -v curl >/dev/null 2>&1; then
+	report "no curl on PATH; cannot download al-lsp and al-explorer automatically. Install them by hand (see al-bin.sh's message)"
+	exit 0
+fi
+
+if ! work_dir="$(mktemp -d "${TMPDIR:-/tmp}/al-fetch-release.XXXXXX")"; then
+	report "could not create a temporary download directory. Nothing was installed"
+	exit 0
+fi
+trap 'rm -rf "$work_dir"' EXIT
 
 checksums_path="$work_dir/$BINARY_CHECKSUMS_ASSET"
 checksums_url="$base_url/$BINARY_CHECKSUMS_ASSET"
@@ -327,75 +424,37 @@ if ! have_pair "$stage_dir"; then
 	exit 0
 fi
 
-# Each step has to name itself on failure, or a broken step here reports
-# "installed" over binaries that never moved. An earlier bin_dir is moved
-# aside, not deleted, until the verified stage is in place, and moved back
-# when that last move fails. A run stopped between two steps leaves bin_dir,
-# bin_dir.old or bin_dir.new: the next run removes the stale ones and installs
-# again, because al-bin.sh finds no pair in them.
-install_step() {
-	# $1 = what this step does, for the refusal message. Remaining args = the
-	# command.
-	local doing="$1"
-	shift
-	if ! "$@"; then
-		report "could not $doing. Nothing was installed"
-		exit 0
-	fi
-}
-
-install_step "create $data_dir" mkdir -p "$data_dir"
-
-# Two sessions that start together both download. Only one of them may move
-# folders, or each removes the other's bin.new as stale. The lock is flock(2)
-# on bin.lock through file descriptor 9, taken by flock(1) on Linux and by
-# perl on macOS, which ships no flock(1). The kernel drops it when this
-# process ends, however it ends, so a killed run leaves no lock to take over.
-lock_file="$data_dir/bin.lock"
-lock_wait=60
-if ! { exec 9>>"$lock_file"; } 2>/dev/null; then
-	report "could not open the install lock $lock_file. Nothing was installed"
-	exit 0
-fi
-lock_tool=""
-if command -v flock >/dev/null 2>&1; then
-	lock_tool="flock"
-	flock -w "$lock_wait" 9 && lock_rc=0 || lock_rc=$?
-elif command -v perl >/dev/null 2>&1; then
-	lock_tool="perl"
-	perl -MFcntl=:flock -e '
-		open(my $fh, ">&=", 9) or exit 2;
-		$SIG{ALRM} = sub { exit 1 };
-		alarm shift;
-		flock($fh, LOCK_EX) or exit 1;
-		exit 0;
-	' "$lock_wait" && lock_rc=0 || lock_rc=$?
-fi
-if [ -z "$lock_tool" ]; then
-	report "neither flock nor perl is on PATH, so the install lock that keeps two sessions apart cannot be taken. Nothing was installed. Install util-linux (flock) or perl, or install al-lsp and al-explorer by hand"
-	exit 0
-elif [ "$lock_rc" -ne 0 ]; then
-	report "another session held the install lock $lock_file for more than $lock_wait seconds. Nothing was installed by this one"
-	exit 0
-fi
-if have_pair "$bin_dir"; then
-	log "another session installed al-lsp and al-explorer into $bin_dir; nothing more to do"
+# Keep the pinned listing with the files it describes. The tag and digest
+# move in the same rename as the executables, including on rollback.
+install_step "save the verified listing" cp "$checksums_path" "$stage_dir/.al-checksums"
+if ! printf '%s %s\n' "$AL_PIN_CHECKSUMS_SHA256" "$AL_PIN_RELEASE_TAG" >"$stage_dir/.al-pin"; then
+	report "could not record the release pin. Nothing was installed"
 	exit 0
 fi
 
 install_step "clear a stale $bin_dir.new left from an earlier attempt" rm -rf "${bin_dir:?}.new"
 install_step "clear a stale $bin_dir.old left from an earlier attempt" rm -rf "${bin_dir:?}.old"
 install_step "stage the verified binaries at $bin_dir.new" mv "$stage_dir" "$bin_dir.new"
-if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
-	install_step "move the earlier $bin_dir aside to $bin_dir.old" mv "$bin_dir" "$bin_dir.old"
-fi
-if ! mv "$bin_dir.new" "$bin_dir"; then
-	if [ -e "$bin_dir.old" ] && ! [ -e "$bin_dir" ]; then
-		mv "$bin_dir.old" "$bin_dir" || true
+# GNU mv supports an atomic exchange on recent systems. Older mv and
+# macOS need two same-filesystem renames with rollback and recovery above.
+if [ -d "$bin_dir" ] && mv --help 2>&1 | grep -F -- '--exchange' >/dev/null; then
+	install_step "move the verified binaries into $bin_dir" mv --exchange -T "$bin_dir.new" "$bin_dir"
+	rm -rf "${bin_dir:?}.new" || log "could not remove $bin_dir.new after exchange"
+else
+	if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
+		install_step "move the earlier $bin_dir aside to $bin_dir.old" mv "$bin_dir" "$bin_dir.old"
 	fi
-	report "could not move the verified binaries from $bin_dir.new into $bin_dir. Nothing was installed"
-	exit 0
+	if ! mv "$bin_dir.new" "$bin_dir"; then
+		if [ -e "$bin_dir.old" ] && ! [ -e "$bin_dir" ]; then
+			if ! mv "$bin_dir.old" "$bin_dir"; then
+				report "could not restore $bin_dir. The previous installation is in $bin_dir.old"
+				exit 0
+			fi
+		fi
+		report "could not move the verified binaries from $bin_dir.new into $bin_dir. Nothing was installed"
+		exit 0
+	fi
+	rm -rf "${bin_dir:?}.old" || log "could not remove $bin_dir.old, the install in $bin_dir is complete"
 fi
-rm -rf "${bin_dir:?}.old" || log "could not remove $bin_dir.old, the install in $bin_dir is complete"
 
 report "installed al-lsp and al-explorer $AL_PIN_RELEASE_TAG into $bin_dir, verified against $BINARY_CHECKSUMS_ASSET. Add it to PATH this session to call them directly: export PATH=\"$bin_dir:\$PATH\" (every al-bc skill and the MCP server already find it there through al-bin.sh)"

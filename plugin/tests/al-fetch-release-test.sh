@@ -12,7 +12,9 @@
 #   pin, nothing is downloaded past the listing. The shipped digest applies
 #   to the shipped tag only.
 #   An interrupted earlier install is replaced and its stale folders
-#   removed. A complete earlier install is kept and nothing is fetched.
+#   removed. Only a healthy install of the pinned tag is reused offline.
+#   A new tag upgrades the managed pair. A new digest for the same tag
+#   is refused, and a failed upgrade preserves the previous pair.
 #   Two runs at once leave one verified install, with the lock taken by
 #   flock or by perl. A held lock is waited for, a dead holder's is not.
 #   Without flock and perl the install is refused before any folder moves.
@@ -352,7 +354,7 @@ scenario_shipped_pin() {
 # ── an interrupted earlier install is replaced, a working one is kept ─
 # A run stopped part way leaves an incomplete bin and stale bin.new and
 # bin.old. The next run installs over them and removes the stale folders. A
-# complete pair already in bin is found by al-bin.sh, and nothing is fetched.
+# new digest for the same tag must not displace that recovered install.
 scenario_interrupted_install() {
 	local data="$work/data-interrupted" out rc before
 	rm -rf "$data"
@@ -369,26 +371,86 @@ scenario_interrupted_install() {
 		fail "interrupted install: the verified al-lsp did not replace the incomplete one. Output: $out"
 	[ "$("$data/bin/al-explorer")" = "explorer recovered" ] ||
 		fail "interrupted install: the verified al-explorer was not installed. Output: $out"
-	[ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
+	{ [ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ]; } ||
 		fail "interrupted install: a stale bin.new or bin.old is left in $data"
 
 	serve_release "$work/stage-interrupted-2" newer
 	before="$(request_count)"
 	out="$(run_fetch "$data" 2>&1)" && rc=0 || rc=$?
 	[ "$rc" -eq 0 ] || fail "kept install: al-fetch-release.sh exited $rc. Output: $out"
-	[ "$(request_count)" = "$before" ] || fail "kept install: a request was made although bin holds a complete pair"
+	[[ "$out" = *"different listing digest for the same tag"* ]] || fail "same-tag change not refused: $out"
+	[ "$(request_count)" = "$before" ] || fail "kept install: same-tag digest change made a request"
 	[ "$("$data/bin/al-lsp")" = "lsp recovered" ] || fail "kept install: the working install was replaced"
 	pass "an interrupted install is replaced and cleaned up, and a working install is kept"
 }
 
+scenario_managed_upgrade() {
+	local data="$work/data-upgrade" stage="$work/stage-upgrade" before out shim="$work/shim"
+	local AL_PIN_RELEASE_TAG=v1
+	export AL_PIN_RELEASE_TAG
+	serve_release "$stage" legacy
+	mkdir -p "$data"
+	cp -R "$stage" "$data/bin"
+	ln -s "$data/bin" "$work/path-alias"
+	serve_release "$stage" first
+	before="$(request_count)"
+	out="$(CLAUDE_PLUGIN_DATA="$data" PATH="$test_path" bash "$bin_script" al-lsp)"
+	[ "$out" = "lsp legacy" ] || fail "ordinary command lost the working legacy pair"
+	[ "$(request_count)" = "$before" ] || fail "ordinary command fetched a release"
+	fetch_path="$work/path-alias:$test_path" run_fetch "$data" >"$work/upgrade.out" 2>&1
+	[ "$("$data/bin/al-lsp")" = "lsp first" ] || fail "unmarked cache on PATH blocked upgrade"
+
+	AL_PIN_RELEASE_TAG=v2
+	fetch_path="$stage:$test_path" run_fetch "$data" >"$work/external.out" 2>&1
+	[ "$(request_count)" -eq "$((before + 2))" ] || fail "external installation on PATH caused a download"
+	serve_release "$stage" second
+	mkdir -p "$stage/bridge"
+	printf 'bridge-v2\n' >"$stage/bridge/AlBridge.dll"
+	printf '%s  %s/bridge/AlBridge.dll\n' "$(sha256_of "$stage/bridge/AlBridge.dll")" "$asset_name" >>"$serve_dir/binary-checksums.txt"
+	(cd "$stage" && tar -czf "$serve_dir/$asset_name" al-explorer al-lsp bridge)
+	run_fetch_pinned "$data" "$(printf '%064d' 0)" >"$work/bad-pin.out" 2>&1
+	[ "$("$data/bin/al-lsp")" = "lsp first" ] || fail "bad pin displaced the working pair"
+
+	mkdir -p "$shim"
+	cat >"$shim/mv" <<'SH'
+#!/bin/sh
+case "$1" in
+	--help | */bin.new) exit 1 ;;
+esac
+exec /bin/mv "$@"
+SH
+	chmod +x "$shim/mv"
+	out="$(fetch_path="$shim:$test_path" run_fetch "$data" 2>&1)"
+	[[ "$out" = *"could not move"* ]] || fail "failed swap was not reported: $out"
+	[ "$("$data/bin/al-lsp")" = "lsp first" ] || fail "failed swap lost the previous install"
+	mv "$data/bin" "$data/bin.old"
+	run_fetch_pinned "$data" "$(printf '%064d' 0)" >"$work/interrupted.out" 2>&1
+	[ "$("$data/bin/al-lsp")" = "lsp first" ] || fail "interrupted swap lost the previous install"
+
+	run_fetch "$data" >"$work/retry.out" 2>&1
+	[ "$("$data/bin/al-lsp")" = "lsp second" ] || fail "new verified tag did not upgrade"
+	[ "$("$data/bin/al-explorer")" = "explorer second" ] || fail "new tag left mixed pair"
+	before="$(request_count)"
+	out="$(run_fetch "$data" 2>/dev/null)"
+	[ -z "$out" ] || fail "healthy install emitted context: $out"
+	[ "$(request_count)" = "$before" ] || fail "healthy install contacted server"
+	printf 'damaged\n' >"$data/bin/bridge/AlBridge.dll"
+	run_fetch "$data" >"$work/repair.out" 2>&1
+	cmp "$data/bin/bridge/AlBridge.dll" "$stage/bridge/AlBridge.dll" || fail "bridge repair failed"
+	printf 'damaged\n' >"$data/bin/al-explorer"
+	run_fetch "$data" >"$work/repair.out" 2>&1
+	cmp "$data/bin/al-explorer" "$stage/al-explorer" || fail "binary repair failed"
+	pass "managed upgrades preserve working tools on failure, repair corruption and reuse verified files offline"
+}
+
 # ── two sessions that start together leave one verified install ─────
-# Each run downloads, and the flock on bin.lock lets one of them move folders
-# at a time. The kernel drops the lock when its holder dies, so the bin.lock
+# Only one run downloads. Its peer verifies the cache under the same lock. The kernel drops the lock when its holder dies, so the bin.lock
 # file a killed run leaves behind stops nobody. The lock is taken by flock(1)
 # where it exists and by perl where it does not, as on macOS.
 concurrent_runs() {
 	# $1 = data folder, $2 = PATH, $3 = label for messages
-	local data="$1" path="$2" label="$3" pid1 pid2 rc1 rc2 outs
+	local data="$1" path="$2" label="$3" pid1 pid2 rc1 rc2 outs before
+	before="$(archive_requests)"
 	fetch_path="$path" run_fetch "$data" >"$work/concurrent-1.out" 2>&1 &
 	pid1=$!
 	fetch_path="$path" run_fetch "$data" >"$work/concurrent-2.out" 2>&1 &
@@ -396,13 +458,14 @@ concurrent_runs() {
 	wait "$pid1" && rc1=0 || rc1=$?
 	wait "$pid2" && rc2=0 || rc2=$?
 	outs="$(cat "$work/concurrent-1.out" "$work/concurrent-2.out")"
-	[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail "$label: exit codes $rc1 and $rc2. Output: $outs"
-	[ "$("$data/bin/al-lsp")" = "lsp together" ] && [ "$("$data/bin/al-explorer")" = "explorer together" ] ||
+	[ "$(archive_requests)" -eq "$((before + 1))" ] || fail "$label: expected one shared download. Output: $outs"
+	{ [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]; } || fail "$label: exit codes $rc1 and $rc2. Output: $outs"
+	{ [ "$("$data/bin/al-lsp")" = "lsp together" ] && [ "$("$data/bin/al-explorer")" = "explorer together" ]; } ||
 		fail "$label: no complete install. Output: $outs"
 	if printf '%s\n' "$outs" | grep -qE "could not|held the install lock|without the lock"; then
 		fail "$label: a run failed a step or ran without the lock. Output: $outs"
 	fi
-	[ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ] ||
+	{ [ ! -e "$data/bin.new" ] && [ ! -e "$data/bin.old" ]; } ||
 		fail "$label: a staging folder is left in $data"
 }
 
@@ -430,7 +493,7 @@ scenario_concurrent_installs() {
 	for dir in "${dirs[@]}"; do
 		for entry in "$dir"/*; do
 			name="${entry##*/}"
-			[ "$name" != flock ] && [ -x "$entry" ] && [ ! -e "$no_flock/$name" ] || continue
+			{ [ "$name" != flock ] && [ -x "$entry" ] && [ ! -e "$no_flock/$name" ]; } || continue
 			ln -s "$entry" "$no_flock/$name"
 		done
 	done
@@ -448,7 +511,7 @@ scenario_concurrent_installs() {
 	[ "$rc" -eq 0 ] || fail "no lock tool: al-fetch-release.sh exited $rc. Output: $out"
 	printf '%s\n' "$out" | grep -qF "neither flock nor perl is on PATH" ||
 		fail "no lock tool: expected a refusal naming flock and perl. Output: $out"
-	[ ! -e "$data/bin" ] && [ ! -e "$data/bin.new" ] || fail "no lock tool: a folder was moved without the lock"
+	{ [ ! -e "$data/bin" ] && [ ! -e "$data/bin.new" ]; } || fail "no lock tool: a folder was moved without the lock"
 
 	# A run waits for a held lock and installs once it is released.
 	rm -rf "$data"
@@ -752,6 +815,7 @@ scenario_cargo_target_dir() {
 	pass "a complete pair under CARGO_TARGET_DIR is found before target/release in the checkout"
 }
 
+scenario_managed_upgrade
 scenario_symlink_member
 scenario_directory_member
 scenario_failed_install_step

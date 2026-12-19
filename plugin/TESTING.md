@@ -308,96 +308,43 @@ reads three commands and prints `pwned`.
 
 ## Downloading al-lsp and al-explorer
 
-`plugin/scripts/al-fetch-release.sh`, called from the `SessionStart` hook
-(`al-session-context.sh`) right after it confirms the working directory is an
-AL project. Step 1 asks `al-bin.sh --resolve` whether a complete pair is already
-available. The search order is: `$AL_BIN_DIR`, then `$CARGO_TARGET_DIR/editor`,
-`release` and `debug` when `CARGO_TARGET_DIR` is set, then `target/editor`,
-`target/release` and `target/debug` in an enclosing checkout of this repository,
-then `PATH`, then `${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/al-bc}/bin` from
-an earlier session. The download runs only when all of them miss.
+In an AL project, the `SessionStart` hook runs `plugin/scripts/al-fetch-release.sh`.
+Set `AL_SKIP_FETCH_RELEASE=1` to disable the download. Running a skill or starting
+the MCP server uses `al-bin.sh`, which only searches locally.
 
-What it does, in order:
+1. `al-bin.sh --resolve` looks for both tools together. It tries `AL_BIN_DIR`,
+   the `editor`, `release` and `debug` profiles under `CARGO_TARGET_DIR` and
+   the enclosing checkout, then `PATH`, then the plugin cache. An external
+   installation wins. A `PATH` entry pointing to the cache still gets updates.
+2. On Linux and macOS the installer takes an exclusive lock on
+   `$CLAUDE_PLUGIN_DATA/bin.lock` for up to 60 seconds. It uses `flock`
+   or Perl. A waiting session can reuse the first session's download.
+   The default data directory is `~/.claude/plugins/data/al-bc`.
+3. The installer checks the tag and digest in `bin/.al-pin`. It verifies
+   `bin/.al-checksums` against the pinned digest and every installed file
+   against that listing. A matching cache needs no network access.
+4. For a new tag, an unmarked cache or damaged files, the installer fetches
+   `binary-checksums.txt` over HTTPS. It checks the listing against the
+   pinned SHA-256 before downloading the platform archive. It refuses a
+   different pinned digest for the same installed tag.
+5. The installer verifies the extracted files in a private directory before
+   making the tools executable. It swaps directories with `mv --exchange`
+   where available. Otherwise it keeps the old directory in `bin.old` until
+   the replacement succeeds. If the process stops between renames, the next
+   run restores the old pair before it tries the network.
 
-1. Runs `al-bin.sh --resolve`. When it prints a directory, the script exits 0
-   and downloads nothing. When it exits 127, the script resolves the platform
-   triple (`linux`/`macos` and `x86_64`/`aarch64`) and refuses on anything
-   else, naming the manual install instead.
-2. Refuses immediately, before any network request, if the URL it would fetch
-   from is not `https://`.
-3. Fetches `binary-checksums.txt` from the pinned release
-   (`AL_PIN_RELEASE_TAG` in the script) and compares its SHA-256 with
-   `AL_PIN_CHECKSUMS_SHA256`, the digest pinned beside the tag. A tag can be
-   moved and a release's assets uploaded again, so the tag alone pins no
-   bytes. No such asset, an empty one, or a digest that differs from the pin
-   refuses before the archive is ever requested. A digest that differs is
-   named in the refusal beside the pinned one. The script ships the digest
-   of the v0.5.2 listing in `AL_SHIPPED_PIN_SHA256` beside
-   `AL_SHIPPED_PIN_TAG`. It applies only while `AL_PIN_RELEASE_TAG` is that
-   tag. Another tag with no digest in the environment refuses before any
-   request, so a version bump turns the download off until a later commit
-   pins the new release. The comment above the pin says how to fill it.
-4. Fetches the platform archive and extracts it into a private staging
-   directory, not yet the plugin's cache directory.
-5. Hashes every extracted file and compares it against
-   `binary-checksums.txt`. A file the listing does not name, or a digest that
-   does not match, deletes the staging directory and refuses; nothing is made
-   executable and nothing is added to `$CLAUDE_PLUGIN_DATA/bin`. A file the
-   listing names under the archive's name that the archive does not hold
-   (`bridge/AlBridge.dll`, say) refuses the same way, as `check_bridge_files`
-   in `src/lib.rs` does for the Zed extension.
-6. Only once every file matches does it `chmod +x` the two binaries and move
-   the staging directory into place. While it moves folders it holds a
-   flock(2) lock on `$CLAUDE_PLUGIN_DATA/bin.lock`, taken by flock(1) on
-   Linux and by perl on macOS, so two sessions that start together leave one
-   install. The kernel drops the lock when its holder dies. A run waits up to
-   60 seconds for the lock. Without flock and perl it refuses before moving
-   anything. An earlier `bin` is moved to `bin.old` until the new one is in
-   place, and back when that move fails.
+A release pin is recorded after the assets exist. When the tag in the
+checkout is newer than the pin, the hook leaves installed tools alone.
+To supply your own verified pin, set both `AL_PIN_RELEASE_TAG` and
+`AL_PIN_CHECKSUMS_SHA256`. The script reports failures without blocking
+session startup. If no pair is available, `al-bin.sh` prints install
+instructions and exits 127.
 
-One line always goes to stderr. When there is something worth telling the
-session (installed, or refused for an actionable reason), the same line also
-goes to stdout, which `al-session-context.sh` folds into the `SessionStart`
-context; the steady-state case, both binaries already available, stays on
-stderr only, so a normal session adds nothing to the model's context. The
-script always exits 0: a session starting must not fail because a download
-did or did not happen, and `al-bin.sh` still refuses clearly, with
-installation instructions, if a skill or the MCP server ends up trying to run
-a binary that was never installed.
+### Offline installer tests
 
-It cannot add the install directory to the session's actual `PATH`: a
-`SessionStart` hook has no such mechanism (its output is context text, not
-environment). On a successful install it says so in its message and gives the
-`export PATH=...` line for calling the binaries directly; every al-bc skill
-and the MCP server already find them in `$CLAUDE_PLUGIN_DATA/bin` through
-`al-bin.sh` regardless.
-
-### What has been tested
-
-- **The download path, forced.** An empty `PATH` and a temporary `$HOME` /
-  `$CLAUDE_PLUGIN_DATA` (so no binary is found anywhere `al-bin.sh` or this
-  script would look), run against the real repository's latest tagged
-  release (`v0.2.2`). Result: a real network request, followed by a correct
-  refusal, because `v0.2.2` predates `binary-checksums.txt` (that asset and
-  the `.github/workflows/release.yml` step that produces it were added after
-  the tag). This is the honest current state: until a release is cut that
-  publishes it, the script refuses every real download rather than
-  installing an unverified binary. See the `binary-checksums.txt` item in
-  `plugin/ROADMAP.md`. Since `AL_PIN_CHECKSUMS_SHA256` was added the same run
-  refuses before any request, because the pin holds the placeholder `unset`
-  for a tag with no listing.
-- **A full successful install**, against `v0.2.2`'s real `al-linux-x86_64.tar.gz`
-  served from a local `python3 -m http.server`, with a `binary-checksums.txt`
-  built by hand from that archive's real digests (standing in for the asset
-  that release does not publish). Verified the extracted `al-explorer` runs
-  and reports its version, and that a second run finds it in
-  `$CLAUDE_PLUGIN_DATA/bin` and makes no network request.
-- **A checksum mismatch**, same local server, one digest in
-  `binary-checksums.txt` changed. Refused with the expected-vs-actual digest
-  in the message; nothing extracted was made executable or installed.
-- **An https-only refusal**, pointing `AL_RELEASE_BASE_URL` at the same local
-  server without `AL_ALLOW_INSECURE_RELEASE_URL=1`. Refused before any
-  request, citing the non-https URL.
+Run `make plugin-validate`. The local fixture checks upgrades, reuse,
+damaged and incomplete archives, bad pins, rollback, interrupted installs,
+concurrent sessions, external installations and the resolver search order.
 
 ### Release v0.5.2, 16 December 2026
 
