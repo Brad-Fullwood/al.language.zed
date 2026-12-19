@@ -192,6 +192,20 @@ fn eval_name(
     stack: &mut ScopeStack,
     ctx: &mut DispatchCtx,
 ) -> Option<Eval> {
+    // A codeunit read as a value is about to be copied: assigned, passed
+    // or returned. It gets its instance now, so the copy shares the
+    // variable's globals the way a copy made after its first call does.
+    if let Some(Value::Codeunit {
+        object_name,
+        instance: instance @ None,
+        ..
+    }) = stack.lookup_mut(name)
+    {
+        if !object_name.is_empty() {
+            ctx.next_codeunit_instance += 1;
+            *instance = Some(ctx.next_codeunit_instance);
+        }
+    }
     if let Some(value) = stack.lookup(name) {
         return Some(Eval::Normal(value.clone()));
     }

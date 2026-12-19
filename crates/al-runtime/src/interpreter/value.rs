@@ -429,8 +429,13 @@ pub enum Value {
         /// The declared subtype object name (e.g. `"Library - Sales"`).
         object_name: String,
         /// The instance whose globals this variable's calls see, given on
-        /// its first call. Copies of the variable share it.
+        /// its first call or when it is first copied. Copies of the
+        /// variable share it.
         instance: Option<u64>,
+        /// Whether the variable is declared as an `Interface`. It then holds
+        /// the codeunit assigned to it, and `object_name` is empty until one
+        /// is assigned.
+        interface: bool,
     },
     /// AL `BigInteger` — 64-bit signed. Appended to the enum to preserve the
     /// variant-ordering stability contract; it is treated as the same numeric
@@ -676,10 +681,12 @@ fn compare_one(left: &Value, right: &Value, met: &mut MetPairs) -> Step {
             Codeunit {
                 object_name: a,
                 instance: a_instance,
+                ..
             },
             Codeunit {
                 object_name: b,
                 instance: b_instance,
+                ..
             },
         ) => (a, a_instance).cmp(&(b, b_instance)),
         (
@@ -1027,6 +1034,21 @@ impl Value {
                     ordinal: *n,
                 }
             }
+            // An interface variable stays one when a codeunit is assigned
+            // to it, and a codeunit variable takes the codeunit an interface
+            // holds.
+            (
+                Value::Codeunit { interface, .. },
+                Value::Codeunit {
+                    object_name,
+                    instance,
+                    ..
+                },
+            ) => Value::Codeunit {
+                object_name: object_name.clone(),
+                instance: *instance,
+                interface: *interface,
+            },
             (Value::Integer(_), Value::Char(c)) => Value::Integer(*c as i64),
             (Value::Char(_), Value::Text(s) | Value::Code(s)) => {
                 let mut chars = s.chars();
