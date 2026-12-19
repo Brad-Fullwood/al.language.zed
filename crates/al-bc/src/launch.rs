@@ -485,7 +485,7 @@ pub fn server_refusal(server: &str) -> Option<&'static str> {
 pub fn server_with_scheme(server: &str) -> Option<String> {
     let server = server.trim();
     if let Some(reason) = server_refusal(server) {
-        warn!(server = %without_user_info(server), "refusing to build a request URL: {reason}");
+        warn!("refusing to build a request URL: {reason}");
         return None;
     }
     // `is_safe_http_server` has already required the scheme, in any case, to
@@ -1147,6 +1147,28 @@ mod tests {
             url_for_log("user:PASSMARK@feed.example:x/p"),
             "***@feed.example:x"
         );
+    }
+
+    #[test]
+    fn a_refused_server_keeps_the_entire_setting_out_of_the_warning() {
+        use std::io::{Read, Seek};
+
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.try_clone().unwrap())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            assert!(server_with_scheme("https://USERMARK@host/PATHMARK?sig=QUERYMARK").is_none());
+        });
+        log.rewind().unwrap();
+        let mut text = String::new();
+        log.read_to_string(&mut text).unwrap();
+        assert!(text.contains("refusing to build a request URL"), "{text}");
+        for marker in ["USERMARK", "PATHMARK", "QUERYMARK"] {
+            assert!(!text.contains(marker), "{marker} in the warning: {text}");
+        }
     }
 
     #[test]

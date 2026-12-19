@@ -31,6 +31,7 @@ libc = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 wiremock = "0.6"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
