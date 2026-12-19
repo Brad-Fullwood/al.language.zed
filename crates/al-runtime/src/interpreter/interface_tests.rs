@@ -509,6 +509,46 @@ const STATE: &[(&str, &str)] = &[
         asserterror S.Inc();
     end;
 
+    procedure EnumArgument(): Integer
+    begin
+        Bump(Enum::"Kind"::B);
+        exit(1);
+    end;
+
+    procedure EnumVariableArgument(): Integer
+    var
+        K: Enum "Kind";
+    begin
+        K := K::B;
+        Bump(K);
+        exit(1);
+    end;
+
+    procedure EnumArgumentUnderAssertError()
+    begin
+        asserterror Bump(Enum::"Kind"::B);
+    end;
+
+    procedure EnumReturned(): Text
+    begin
+        exit(MakeFromEnum().Kind());
+    end;
+
+    local procedure MakeFromEnum(): Interface "Counting"
+    begin
+        exit(Enum::"Kind"::B);
+    end;
+
+    procedure EnumNamedReturn(): Text
+    begin
+        exit(MakeNamedFromEnum().Kind());
+    end;
+
+    local procedure MakeNamedFromEnum() Made: Interface "Counting"
+    begin
+        Made := Enum::"Kind"::B;
+    end;
+
     procedure FromEnumUnderAssertError()
     var
         S: Interface "Counting";
@@ -621,6 +661,23 @@ fn an_enum_assigned_to_an_interface_is_not_run_locally() {
             "{procedure}: {message}"
         );
     }
+}
+
+#[test]
+fn an_enum_passed_or_returned_as_an_interface_is_not_run_locally() {
+    for procedure in [
+        "EnumArgument",
+        "EnumVariableArgument",
+        "EnumArgumentUnderAssertError",
+    ] {
+        let message = gap(procedure);
+        assert!(
+            message.contains("for the interface parameter 'X'"),
+            "{procedure}: {message}"
+        );
+    }
+    assert!(gap("EnumReturned").contains("returns as an interface"));
+    assert!(gap("EnumNamedReturn").contains("to the interface variable 'Made'"));
 }
 
 #[test]
