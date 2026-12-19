@@ -59,6 +59,20 @@ impl From<reqwest::Error> for NuGetError {
     }
 }
 
+impl NuGetError {
+    /// The error for a log line. A JSON error gives its kind and position, as
+    /// serde's text quotes values from the feed's answer.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::Json(error) => format!(
+                "JSON parse error: {}",
+                crate::oauth::json_error_position(error)
+            ),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// A feed or package URL for a log line or an error message.
 fn shown(url: &str) -> String {
     al_bc::launch::url_for_log(url)
@@ -337,7 +351,7 @@ impl NuGetClient {
                     return Ok(path);
                 }
                 Err(e) => {
-                    tracing::debug!(feed = %shown(&feed.index_url), error = %e, "Feed failed, trying next");
+                    tracing::debug!(feed = %shown(&feed.index_url), error = %e.log_text(), "Feed failed, trying next");
                     last_err = Some(e);
                 }
             }
@@ -1489,7 +1503,8 @@ mod tests {
             .await;
         let address = server.address().to_string();
         let secret = |scheme: &str, host: &str| {
-            let mut url = url::Url::parse(&format!("{scheme}://{host}/v3/index.json")).unwrap();
+            let mut url =
+                url::Url::parse(&format!("{scheme}://{host}/PATHMARK/v3/index.json")).unwrap();
             url.set_username("feeduser").unwrap();
             url.set_password(Some("PASSMARK")).unwrap();
             url.set_query(Some("sig=QUERYMARK"));
@@ -1526,12 +1541,54 @@ mod tests {
 
         assert!(text.contains("retrying"), "{text}");
         assert!(text.contains(&address), "the host is kept: {text}");
-        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK"] {
+        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK", "PATHMARK"] {
             assert!(!text.contains(marker), "{marker} in the log: {text}");
             for error in &errors {
                 assert!(!error.contains(marker), "{marker} in an error: {error}");
             }
         }
+    }
+
+    /// A feed whose answer does not decode: serde's text quotes the value, so
+    /// the log line names the decode error by kind and position only.
+    #[tokio::test]
+    async fn a_feed_answer_that_does_not_decode_stays_out_of_the_log() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(r#"{"version":"3.0.0","resources":"BODYMARK"}"#),
+            )
+            .mount(&server)
+            .await;
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let client = NuGetClient::new(vec![NuGetFeed {
+            index_url: format!("{}/v3/index.json", server.uri()),
+        }])
+        .unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let package = PackageRef {
+            id: "Publisher.App.symbols".into(),
+            version: Some("1.0.0.0".into()),
+            display_name: "App".into(),
+            app_id: "00000000-0000-0000-0000-000000000001".into(),
+        };
+        let error = client.download(&package, dest.path()).await.unwrap_err();
+        drop(guard);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        assert!(text.contains("Feed failed"), "{text}");
+        assert!(!text.contains("BODYMARK"), "the answer in the log: {text}");
+        let line = error.log_text();
+        assert!(line.contains("line 1"), "{line}");
+        assert!(!line.contains("BODYMARK"), "{line}");
     }
 
     #[tokio::test]

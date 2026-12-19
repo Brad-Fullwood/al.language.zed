@@ -1288,7 +1288,7 @@ async fn download_packages_nuget(
             Err(e) => {
                 warn!(
                     package = %deps[i].name,
-                    error = %e,
+                    error = %e.log_text(),
                     "Failed to download symbol package from NuGet"
                 );
                 batch.failures.push(format!("{}: {e}", deps[i].name));
