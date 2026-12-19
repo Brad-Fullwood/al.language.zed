@@ -4,18 +4,35 @@
     "description": "Schema for app.json — the AL extension/app manifest for Business Central",
     "type": "object",
     "required": ["id", "name", "publisher", "version"],
+    "definitions": {
+        "guid": {
+            "type": "string",
+            "pattern": "^\\s*(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\})\\s*$"
+        },
+        "httpUrl": {
+            "type": "string",
+            "pattern": "^(?:\\s*[hH][tT][tT][pP][sS]?://\\S.*)?$"
+        },
+        "onPrem": {
+            "type": "string",
+            "pattern": "^[oO][nN][pP][rR][eE][mM]$"
+        }
+    },
     "properties": {
         "id": {
             "type": "string",
             "description": "The unique ID (GUID) of the extension. Used at runtime to bind table names; changing it orphans existing data.",
-            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            "allOf": [{ "$ref": "#/definitions/guid" }],
+            "pattern": "[1-9a-fA-F]"
         },
         "name": {
             "type": "string",
+            "pattern": "^\\S(?:.*\\S)?$",
             "description": "The unique extension name. May be used by other extensions to express a compile-time dependency."
         },
         "publisher": {
             "type": "string",
+            "pattern": "^\\S(?:.*\\S)?$",
             "description": "The name of the publisher. May be used by other extensions to express a compile-time dependency."
         },
         "version": {
@@ -33,26 +50,34 @@
         },
         "privacyStatement": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
             "description": "URL to the privacy statement for the extension (required for Marketplace submission)."
         },
         "EULA": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
             "description": "URL to the license terms (end-user license agreement) for the extension (required for Marketplace submission)."
         },
         "help": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
             "description": "URL to online help and troubleshooting content. Used in Marketplace; can match contextSensitiveHelpUrl (required for Marketplace submission)."
         },
         "helpBaseUrl": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
+            "pattern": "\\{0\\}",
             "description": "URL that overrides all Help for the specified locales. Intended for localization apps; requires supportedLocales to be set. Overrides the default /{0}/dynamics365/business-central."
         },
         "contextSensitiveHelpUrl": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
+            "minLength": 1,
             "description": "Base URL for context-sensitive Help, e.g. https://mysite.com/documentation/. Include a /{0}/ locale placeholder if not all locales are supported, and set supportedLocales (required for Marketplace submission)."
         },
         "url": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/httpUrl" }],
             "description": "URL of the extension package, shown as Website on the Extension Management page (required for Marketplace submission)."
         },
         "logo": {
@@ -77,12 +102,21 @@
         "runtime": {
             "type": "string",
             "description": "The AL runtime version the project targets (e.g. 14.0, 15.0, 16.0, 17.0). The project can be published to a server supporting the same or higher runtime. If omitted, the highest available major version is used.",
-            "pattern": "^\\d+(\\.\\d+)?$"
+            "pattern": "^\\d+\\.\\d+$"
         },
         "target": {
             "type": "string",
-            "description": "Compilation target. Defaults to Cloud. Use OnPrem on-premises to access restricted APIs and .NET Interop. Internal and Extension are legacy synonyms.",
-            "enum": ["Internal", "Extension", "Cloud", "OnPrem"]
+            "description": "Compilation target. Defaults to Cloud. Use OnPrem for restricted APIs and .NET interoperability.",
+            "anyOf": [
+                { "enum": ["Cloud", "OnPrem"] },
+                { "pattern": "^[cC][lL][oO][uU][dD]$" },
+                { "$ref": "#/definitions/onPrem" }
+            ]
+        },
+        "capabilities": {
+            "type": "array",
+            "description": "Legacy capabilities, deprecated since runtime 4.0.",
+            "items": { "type": "string" }
         },
         "features": {
             "type": "array",
@@ -95,7 +129,9 @@
                     "GenerateLockedTranslations",
                     "ExcludeGeneratedTranslations",
                     "NoImplicitWith",
-                    "NoPromotedActionProperties"
+                    "NoPromotedActionProperties",
+                    "FullNamespaceScope",
+                    "TranslationsWithNamespaces"
                 ]
             }
         },
@@ -104,8 +140,8 @@
             "description": "A single range of allowed application object IDs. Use either idRange or idRanges, not both.",
             "required": ["from", "to"],
             "properties": {
-                "from": { "type": "integer", "minimum": 1, "description": "First object ID in the range (inclusive)." },
-                "to": { "type": "integer", "minimum": 1, "description": "Last object ID in the range (inclusive)." }
+                "from": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "First object ID in the range (inclusive)." },
+                "to": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Last object ID in the range (inclusive)." }
             },
             "additionalProperties": false
         },
@@ -116,8 +152,8 @@
                 "type": "object",
                 "required": ["from", "to"],
                 "properties": {
-                    "from": { "type": "integer", "minimum": 1, "description": "First object ID in the range (inclusive)." },
-                    "to": { "type": "integer", "minimum": 1, "description": "Last object ID in the range (inclusive)." }
+                    "from": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "First object ID in the range (inclusive)." },
+                    "to": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Last object ID in the range (inclusive)." }
                 },
                 "additionalProperties": false
             }
@@ -128,16 +164,17 @@
             "items": {
                 "type": "object",
                 "required": ["name", "publisher", "version"],
+                "anyOf": [{ "required": ["id"] }, { "required": ["appId"] }],
                 "properties": {
                     "id": {
                         "type": "string",
                         "description": "The app ID (GUID) of the dependency.",
-                        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                        "allOf": [{ "$ref": "#/definitions/guid" }]
                     },
                     "appId": {
                         "type": "string",
                         "description": "Legacy alternative to id, used when runtime is 4.0 or earlier.",
-                        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                        "allOf": [{ "$ref": "#/definitions/guid" }]
                     },
                     "name": { "type": "string", "description": "Name of the dependency." },
                     "publisher": { "type": "string", "description": "Publisher of the dependency." },
@@ -151,12 +188,17 @@
             "description": "List of modules granted access to objects marked Internal via the Access property in the current module.",
             "items": {
                 "type": "object",
-                "required": ["id", "name", "publisher"],
+                "required": ["name", "publisher"],
+                "anyOf": [{ "required": ["id"] }, { "required": ["appId"] }],
                 "properties": {
+                    "appId": {
+                        "description": "Legacy spelling of the module ID.",
+                        "allOf": [{ "$ref": "#/definitions/guid" }]
+                    },
                     "id": {
                         "type": "string",
                         "description": "The app ID (GUID) of the module granted access.",
-                        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                        "allOf": [{ "$ref": "#/definitions/guid" }]
                     },
                     "name": { "type": "string", "description": "Name of the module granted access." },
                     "publisher": { "type": "string", "description": "Publisher of the module granted access." }
@@ -173,7 +215,7 @@
             "description": "IDs of applications that will be replaced by this application. Used by apps that replace the base application.",
             "items": {
                 "type": "string",
-                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                "allOf": [{ "$ref": "#/definitions/guid" }]
             }
         },
         "screenshots": {
@@ -193,6 +235,8 @@
         },
         "supportedLocales": {
             "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
             "description": "List of locales supported in Help if different from all locales. The first locale is the default, e.g. [\"da-DK\", \"en-US\"].",
             "items": { "type": "string" }
         },
@@ -220,7 +264,11 @@
         "keyVaultUrls": {
             "type": "array",
             "description": "URLs of Azure Key Vaults from which the extension can retrieve secrets. All must belong to the same Microsoft Entra tenant.",
-            "items": { "type": "string" }
+            "maxItems": 2,
+            "items": {
+                "type": "string",
+                "pattern": "^\\s*[hH][tT][tT][pP][sS]://[^/?\\s]+\\.[vV][aA][uU][lL][tT]\\.[aA][zZ][uU][rR][eE]\\.[nN][eE][tT]/*\\s*$"
+            }
         },
         "applicationInsightsConnectionString": {
             "type": "string",
@@ -228,6 +276,7 @@
         },
         "applicationInsightsKey": {
             "type": "string",
+            "allOf": [{ "$ref": "#/definitions/guid" }],
             "description": "Instrumentation key of the Azure Application Insights resource (legacy; prefer applicationInsightsConnectionString)."
         },
         "source": {
@@ -253,5 +302,37 @@
             "description": "Expose source code (legacy; use resourceExposurePolicy instead)."
         }
     },
-    "additionalProperties": true
+    "allOf": [
+        { "not": { "required": ["idRange", "idRanges"] } },
+        { "not": { "required": ["showMyCode", "resourceExposurePolicy"] } },
+        {
+            "if": {
+                "required": ["applicationInsightsKey", "applicationInsightsConnectionString"],
+                "properties": {
+                    "applicationInsightsKey": { "pattern": "[1-9a-fA-F]" },
+                    "applicationInsightsConnectionString": { "pattern": "\\S" }
+                }
+            },
+            "then": false
+        },
+        {
+            "if": {
+                "required": ["alternateIds"],
+                "properties": { "alternateIds": { "minItems": 1 } }
+            },
+            "then": {
+                "required": ["target"],
+                "properties": { "target": { "$ref": "#/definitions/onPrem" } }
+            }
+        },
+        {
+            "if": {
+                "required": ["contextSensitiveHelpUrl"],
+                "properties": { "contextSensitiveHelpUrl": { "pattern": "\\{0\\}" } }
+            },
+            "then": { "required": ["supportedLocales"] }
+        }
+    ],
+    "dependencies": { "helpBaseUrl": ["supportedLocales"] },
+    "additionalProperties": false
 }

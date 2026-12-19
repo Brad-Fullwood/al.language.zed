@@ -1,0 +1,54 @@
+// Run with Node and Ajv 8: node --test crates/al-test-harness/tests/app_schema.cjs
+// Exercise the draft-07 schema Zed associates with app.json. The native writer
+// and the compiler comparison use the same manifest cases.
+const assert = require("node:assert/strict")
+const test = require("node:test")
+const Ajv = require("ajv")
+const schema = require("../../../schemas/app.json")
+const cases = require("../../al-emit/tests/fixtures/manifest_cases.json")
+
+const validate = new Ajv({ allErrors: true, strict: false }).compile(schema)
+const base = {
+    id: "10000000-1111-2222-3333-123456789abc",
+    name: "Test App",
+    publisher: "Test Publisher",
+    version: "1.0.0.0",
+    runtime: "15.0",
+    target: "Cloud",
+    idRanges: [{ from: 50100, to: 50199 }],
+    dependencies: [],
+}
+
+test("the editor agrees with the compiler on manifest structure", () => {
+    // Draft 7 checks the authored types. The compiler coerces scalars,
+    // checks runtime compatibility and compares values across the manifest.
+    const compilerOnly = new Set([
+        "boolean as text", "numbers in text fields", "range bounds as text",
+        "alternate IDs on an old runtime", "runtime that was not released",
+        "exposure policy on an old runtime", "warning suppression on an old runtime",
+        "range is reversed", "ranges overlap", "dependency on itself",
+        "dependency repeated in other notation", "locale twice",
+    ])
+    const wrong = []
+    for (const { name, set, unset = [], code } of cases) {
+        if (compilerOnly.delete(name)) continue
+        const manifest = { ...base, ...set }
+        for (const field of unset) delete manifest[field]
+        if (validate(manifest) !== !code) wrong.push([name, validate.errors || code])
+    }
+    assert.deepEqual([...compilerOnly], [], "named compiler cases must still exist")
+    assert.deepEqual(wrong, [])
+})
+
+test("each dependency or friend names its app, including the legacy spelling", () => {
+    const id = "20000000-1111-2222-3333-123456789abc"
+    for (const key of ["dependencies", "internalsVisibleTo"]) {
+        const dep = { name: "Example", publisher: "Test" }
+        if (key === "dependencies") dep.version = "1.0.0.0"
+        assert.equal(validate({ ...base, [key]: [dep] }), false, key)
+        for (const field of ["appId", "id"]) {
+            assert.equal(validate({ ...base, [key]: [{ ...dep, [field]: id }] }), true, key)
+            assert.equal(validate({ ...base, [key]: [{ ...dep, [field]: "broken" }] }), false, key)
+        }
+    }
+})
