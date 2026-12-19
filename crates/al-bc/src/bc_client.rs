@@ -346,7 +346,7 @@ pub async fn upload_dev_app(
         .unwrap_or("extension.app")
         .to_string();
 
-    debug!(url = %url, file = %file_name, bytes = app_bytes.len(), is_rad = upload.is_rad, "Publishing app");
+    debug!(url = %crate::launch::url_for_log(&url), file = %file_name, bytes = app_bytes.len(), is_rad = upload.is_rad, "Publishing app");
 
     let part = reqwest::multipart::Part::bytes(app_bytes).file_name(file_name.clone());
     let form = reqwest::multipart::Form::new().part(file_name, part);
