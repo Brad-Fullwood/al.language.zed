@@ -444,12 +444,10 @@ pub(super) async fn acquire_bc_token(
                 &config.tenant,
                 &settings,
                 sign_in,
-                |message| {
-                    // The text goes to the user. It can hold a sign-in code or
-                    // the Entra error, so the log only records that it was shown.
-                    tracing::info!("Business Central authentication message shown to the user");
-                    al_symbols::oauth::announce(message);
-                },
+                // The text can hold a sign-in code or the Entra error. It
+                // goes to stderr only when that is a terminal, and the log
+                // records only that there was one.
+                crate::server::daemon::build_dispatch::announce_sign_in,
             )
             .await
             .map_err(token_failure)

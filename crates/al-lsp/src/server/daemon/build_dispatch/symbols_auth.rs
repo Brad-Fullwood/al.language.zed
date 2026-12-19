@@ -369,10 +369,27 @@ fn sign_in_sink(messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> impl
     }
 }
 
-/// A sign-in message on stderr, with a note in the log that names no text.
-fn announce_sign_in(msg: &str) {
-    al_symbols::oauth::log_sign_in_message(msg);
-    al_symbols::oauth::announce(msg);
+/// A sign-in message on stderr when stderr is a terminal, with a note in the
+/// log that names no text. A daemon started by the CLI has its stderr on a
+/// pipe the CLI closes after startup, and a daemon started another way can
+/// have it on a file, so without a terminal the text is not written.
+pub(in crate::server::daemon) fn announce_sign_in(msg: &str) {
+    use std::io::IsTerminal;
+    let stderr = std::io::stderr();
+    let terminal = stderr.is_terminal();
+    announce_sign_in_to(&mut stderr.lock(), terminal, msg);
+}
+
+fn announce_sign_in_to(out: &mut impl std::io::Write, terminal: bool, msg: &str) {
+    if terminal {
+        al_symbols::oauth::log_sign_in_message(msg);
+        al_symbols::oauth::announce_to(out, msg);
+    } else {
+        tracing::info!(
+            bytes = msg.len(),
+            "a sign-in message was not written to stderr, which is not a terminal"
+        );
+    }
 }
 
 pub(in crate::server::daemon) fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
@@ -1472,6 +1489,17 @@ mod tests {
     /// A mock sign-in prompt with a made up code reaches the response's
     /// messages, and the log notes only that a message was sent.
     #[test]
+    fn a_sign_in_prompt_reaches_stderr_only_when_it_is_a_terminal() {
+        let message = "Open https://microsoft.com/devicelogin and enter code: USERMARK";
+        let mut terminal = Vec::new();
+        announce_sign_in_to(&mut terminal, true, message);
+        assert!(String::from_utf8(terminal).unwrap().contains("USERMARK"));
+        let mut file = Vec::new();
+        announce_sign_in_to(&mut file, false, message);
+        assert!(file.is_empty(), "written without a terminal");
+    }
+
+    #[test]
     fn a_sign_in_prompt_reaches_the_client_and_not_the_log() {
         #[derive(Clone, Default)]
         struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -1505,7 +1533,7 @@ mod tests {
         let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
 
         assert!(messages.lock().unwrap()[0].contains("USERMARK"));
-        assert!(text.contains("a sign-in message was sent"), "{text}");
+        assert!(text.contains("a sign-in message was"), "{text}");
         assert!(!text.contains("USERMARK"), "{text}");
         assert!(!text.contains("devicelogin"), "{text}");
     }
