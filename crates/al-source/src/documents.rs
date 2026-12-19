@@ -5,6 +5,7 @@
 
 use dashmap::DashMap;
 use ropey::Rope;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use url::Url;
 
@@ -157,13 +158,54 @@ pub struct DocumentStoreMemoryStats {
     pub tracked_bytes: usize,
 }
 
+/// A disk document already has an immutable, normalized index snapshot.
+/// Keep it until an edit needs a rope. A reader requesting an Arc<String>
+/// needs a separate allocation because the snapshot also owns its tree.
+enum DocumentText {
+    Indexed {
+        snapshot: Arc<(String, tree_sitter::Tree)>,
+        shared: OnceLock<Arc<String>>,
+    },
+    Editable {
+        rope: Rope,
+        normalized: Arc<String>,
+    },
+}
+
+impl DocumentText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Indexed { snapshot, .. } => &snapshot.0,
+            Self::Editable { normalized, .. } => normalized,
+        }
+    }
+
+    fn shared(&self) -> Arc<String> {
+        match self {
+            Self::Indexed { snapshot, shared } => {
+                Arc::clone(shared.get_or_init(|| Arc::new(snapshot.0.clone())))
+            }
+            Self::Editable { normalized, .. } => Arc::clone(normalized),
+        }
+    }
+
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Indexed { shared, .. } => shared.get().map_or(0, |text| text.len()),
+            Self::Editable { normalized, .. } => normalized.len(),
+        }
+    }
+
+    fn edit_candidate(&self) -> Rope {
+        match self {
+            Self::Indexed { snapshot, .. } => Rope::from_str(&snapshot.0),
+            Self::Editable { rope, .. } => rope.clone(),
+        }
+    }
+}
+
 struct Document {
-    /// The text as the client has it, which is what its positions refer to.
-    text: Rope,
-    /// The text for every reader, with a lone carriage return as a line feed.
-    /// Cached Arc<String> -- updated on every change, avoids repeated Rope::to_string().
-    /// Arc allows get_text_arc() to return a cheap pointer copy instead of a string clone.
-    text_cache: std::sync::Arc<String>,
+    text: DocumentText,
     version: i32,
     /// The last client-supplied LSP document version (from `didOpen`/`didChange`
     /// params). Distinct from `version`, which is the store's internal edit
@@ -261,7 +303,7 @@ impl DocumentStore {
         let document_text_bytes = self
             .docs
             .iter()
-            .map(|entry| entry.value().text_cache.len())
+            .map(|entry| entry.value().text.owned_bytes())
             .sum::<usize>();
         let document_index_bytes = self
             .docs
@@ -370,7 +412,7 @@ impl DocumentStore {
             .docs
             .iter()
             .filter_map(|entry| {
-                let bytes = entry.value().text_cache.len();
+                let bytes = entry.value().text.as_str().len();
                 (bytes > cap).then(|| (entry.key().clone(), bytes))
             })
             .collect();
@@ -447,8 +489,10 @@ impl DocumentStore {
         self.docs.insert(
             uri.clone(),
             Document {
-                text: Rope::from_str(&text),
-                text_cache: std::sync::Arc::new(al_syntax::lone_cr_to_lf(text)),
+                text: DocumentText::Editable {
+                    rope: Rope::from_str(&text),
+                    normalized: Arc::new(al_syntax::lone_cr_to_lf(text)),
+                },
                 version: 0,
                 client_version,
             },
@@ -471,18 +515,45 @@ impl DocumentStore {
         self.validate_size(&uri, text.len())?;
         let rope = Rope::from_str(&text);
         let text = std::sync::Arc::new(al_syntax::lone_cr_to_lf(text));
+        let version = self.publish_document(
+            uri,
+            DocumentText::Editable {
+                rope,
+                normalized: Arc::clone(&text),
+            },
+        );
+        Ok((text, version))
+    }
+
+    /// Publish the immutable snapshot already parsed during a disk scan.
+    /// The file index normalizes disk line endings before parsing. An editor
+    /// overlay still enters through `open_with_client_version` with raw text.
+    pub fn publish_indexed(
+        &self,
+        uri: Url,
+        snapshot: Arc<(String, tree_sitter::Tree)>,
+    ) -> Result<i32, DocumentMutationError> {
+        self.validate_size(&uri, snapshot.0.len())?;
+        Ok(self.publish_document(
+            uri,
+            DocumentText::Indexed {
+                snapshot,
+                shared: OnceLock::new(),
+            },
+        ))
+    }
+
+    fn publish_document(&self, uri: Url, text: DocumentText) -> i32 {
         let version = match self.docs.entry(uri.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 let document = entry.get_mut();
-                document.text = rope;
-                document.text_cache = std::sync::Arc::clone(&text);
+                document.text = text;
                 document.version += 1;
                 document.version
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(Document {
-                    text: rope,
-                    text_cache: std::sync::Arc::clone(&text),
+                    text,
                     version: 0,
                     client_version: 0,
                 });
@@ -490,7 +561,7 @@ impl DocumentStore {
             }
         };
         self.trees.remove(&uri);
-        Ok((text, version))
+        version
     }
 
     /// Close a document and its derived caches.
@@ -566,7 +637,7 @@ impl DocumentStore {
 
     /// Prefer `get_text_arc` on hot paths to avoid deep-copying large file content.
     pub fn get_text(&self, uri: &Url) -> Option<String> {
-        self.docs.get(uri).map(|d| d.text_cache.as_ref().clone())
+        self.docs.get(uri).map(|d| d.text.as_str().to_owned())
     }
 
     /// Return the document text as a cheaply-cloneable `Arc<String>`.
@@ -574,9 +645,7 @@ impl DocumentStore {
     /// Cloning the returned `Arc` is a pointer copy -- no string allocation.
     /// Use this on hot query paths to avoid deep-copying large file content.
     pub fn get_text_arc(&self, uri: &Url) -> Option<std::sync::Arc<String>> {
-        self.docs
-            .get(uri)
-            .map(|d| std::sync::Arc::clone(&d.text_cache))
+        self.docs.get(uri).map(|d| d.text.shared())
     }
 
     /// Return the document text and version captured under a **single** read
@@ -590,9 +659,7 @@ impl DocumentStore {
     /// tree parsed against different text, producing wrong `utf8_text()` results
     /// or out-of-bounds slices. Capturing both atomically prevents that skew.
     pub fn get_text_and_version(&self, uri: &Url) -> Option<(std::sync::Arc<String>, i32)> {
-        self.docs
-            .get(uri)
-            .map(|d| (std::sync::Arc::clone(&d.text_cache), d.version))
+        self.docs.get(uri).map(|d| (d.text.shared(), d.version))
     }
 
     /// Return text and the last client-supplied LSP version from one document
@@ -602,7 +669,7 @@ impl DocumentStore {
     pub fn get_text_and_client_version(&self, uri: &Url) -> Option<(std::sync::Arc<String>, i32)> {
         self.docs
             .get(uri)
-            .map(|d| (std::sync::Arc::clone(&d.text_cache), d.client_version))
+            .map(|d| (d.text.shared(), d.client_version))
     }
 
     pub fn get_version(&self, uri: &Url) -> Option<i32> {
@@ -703,7 +770,7 @@ impl DocumentStore {
 
         // Work on a candidate rope so a later invalid change cannot expose a
         // partially applied batch.
-        let mut candidate = doc.text.clone();
+        let mut candidate = doc.text.edit_candidate();
         for change in changes {
             if let Some(range) = change.range {
                 let start = position_to_offset(&candidate, range.start_line, range.start_character);
@@ -745,8 +812,10 @@ impl DocumentStore {
         }
 
         let text = std::sync::Arc::new(al_syntax::lone_cr_to_lf(candidate.to_string()));
-        doc.text = candidate;
-        doc.text_cache = std::sync::Arc::clone(&text);
+        doc.text = DocumentText::Editable {
+            rope: candidate,
+            normalized: Arc::clone(&text),
+        };
         doc.version += 1;
         if let Some(client_version) = client_version {
             doc.client_version = client_version;
@@ -906,6 +975,56 @@ mod tests {
 
     fn test_uri(name: &str) -> Url {
         Url::parse(&format!("file:///test/{}.al", name)).unwrap()
+    }
+
+    #[test]
+    fn indexed_documents_share_disk_text_and_detach_on_edit() {
+        let store = DocumentStore::new();
+        let index = crate::file_index::FileIndex::new();
+        let path = std::env::temp_dir().join("indexed.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        let original = "codeunit 50123 First {}";
+        index.add_file(path.clone(), original.to_string());
+        let snapshot = index.cached_parse_entry(&path).unwrap();
+        store
+            .publish_indexed(uri.clone(), Arc::clone(&snapshot))
+            .unwrap();
+        assert_eq!(store.get_text(&uri).as_deref(), Some(original));
+        assert_eq!(store.memory_stats().document_text_bytes, 0);
+        assert!(store.validate_max_doc_bytes(Some(4)).is_err());
+        let (first, version) = store.get_text_and_version(&uri).unwrap();
+        assert_eq!(version, 0);
+        assert!(Arc::ptr_eq(&first, &store.get_text_arc(&uri).unwrap()));
+        assert_eq!(store.memory_stats().document_text_bytes, original.len());
+        let change = TextChange {
+            range: Some(TextRange {
+                start_line: 0,
+                start_character: 15,
+                end_line: 0,
+                end_character: 20,
+            }),
+            text: "Edited".to_string(),
+        };
+        store
+            .apply_versioned_changes_and_get(&uri, 42, &[change])
+            .unwrap();
+        assert_eq!(store.get_text(&uri).unwrap(), "codeunit 50123 Edited {}");
+        assert_eq!(&*first, original);
+        assert_eq!(snapshot.0, original);
+        assert_eq!(store.get_version(&uri), Some(1));
+        index.add_file(path.clone(), "codeunit 50123 Second {}".to_string());
+        let next = index.cached_parse_entry(&path).unwrap();
+        store.set_max_doc_bytes(Some(4));
+        assert!(store
+            .publish_indexed(uri.clone(), Arc::clone(&next))
+            .is_err());
+        assert_eq!(store.get_version(&uri), Some(1));
+        store.set_max_doc_bytes(None);
+        assert_eq!(store.publish_indexed(uri.clone(), next).unwrap(), 2);
+        assert_eq!(store.get_client_version(&uri), Some(42));
+        assert_eq!(store.get_text(&uri).unwrap(), "codeunit 50123 Second {}");
+        assert_eq!(store.memory_stats().document_text_bytes, 0);
+        assert_eq!(&*first, original);
     }
 
     #[test]

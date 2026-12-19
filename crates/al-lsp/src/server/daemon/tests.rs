@@ -2291,6 +2291,49 @@ end;
         assert_eq!(classify().await, promoted);
     }
 
+    /// Listing a catalog must not walk a large source tree. The next
+    /// source-dependent request still has to see every intervening disk edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalogs_leave_source_refresh_to_the_next_source_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("New.al");
+        let uri = url::Url::from_file_path(&path).unwrap();
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        super::initialize_daemon_workspace(&ws, &root)
+            .await
+            .unwrap();
+        ws.scan_root.set(root).unwrap();
+        let shutdown = Notify::new();
+        let first = "codeunit 50123 NewExample {}";
+        let second = "codeunit 50124 UpdatedExample {}";
+        std::fs::write(&path, first).unwrap();
+        let search = |id| Request::new(id, "search", Some(serde_json::json!({"query":"Example"})));
+        for method in ["rules", "packages"] {
+            let response = dispatch_request(&ws, Request::new(1, method, None), &shutdown).await;
+            assert!(response.error.is_none(), "{method}: {:?}", response.error);
+            assert!(
+                !ws.file_index.files.contains_key(&path),
+                "{method} scanned AL files"
+            );
+        }
+        let answer = dispatch_request(&ws, search(2), &shutdown).await;
+        assert!(answer.error.is_none(), "{:?}", answer.error);
+        assert_eq!(ws.documents.get_text(&uri).as_deref(), Some(first));
+        std::fs::write(&path, second).unwrap();
+        dispatch_request(&ws, Request::new(3, "packages", None), &shutdown).await;
+        assert_eq!(ws.documents.get_text(&uri).as_deref(), Some(first));
+        dispatch_request(&ws, search(4), &shutdown).await;
+        assert_eq!(ws.documents.get_text(&uri).as_deref(), Some(second));
+        assert_eq!(ws.documents.get_version(&uri), Some(1));
+        std::fs::remove_file(&path).unwrap();
+        dispatch_request(&ws, Request::new(5, "rules", None), &shutdown).await;
+        assert!(ws.documents.contains(&uri));
+        dispatch_request(&ws, search(6), &shutdown).await;
+        assert!(!ws.documents.contains(&uri));
+        assert!(!ws.file_index.files.contains_key(&path));
+    }
+
     /// The daemon listed `.alpackages` once at startup, so a package copied in
     /// by hand, by `git pull` or by another editor's download was missing from
     /// `packages` and from every symbol lookup until the daemon exited.

@@ -1172,17 +1172,12 @@ fn sync_disk_documents(workspace: &Workspace, delta: &al_source::file_index::Sca
         let Ok(uri) = url::Url::from_file_path(path) else {
             continue;
         };
-        let Some(text) = workspace
-            .file_index
-            .files
-            .get(path)
-            .map(|entry| entry.value().clone())
-        else {
+        let Some(snapshot) = workspace.file_index.cached_parse_entry(path) else {
             // The file changed into one the index set aside.
             workspace.documents.close(&uri);
             continue;
         };
-        if let Err(error) = workspace.documents.replace_or_open(uri.clone(), text) {
+        if let Err(error) = workspace.documents.publish_indexed(uri.clone(), snapshot) {
             tracing::warn!(path = %path.display(), %error, "daemon: changed file rejected by the document store");
         } else {
             set_document_symbols(workspace, &uri, path);
@@ -1279,7 +1274,10 @@ async fn dispatch_request_inner(
 ) -> Response {
     // These answer without the per request refreshes. `status` is not listed
     // because it reports the launch configuration error those refreshes read.
-    if matches!(req.method.as_str(), "handshake" | "ping" | "shutdown") {
+    if matches!(
+        req.method.as_str(),
+        "handshake" | "ping" | "shutdown" | "rules"
+    ) {
         let method = req.method.clone();
         let params = req.params.clone().unwrap_or(serde_json::Value::Null);
         let declared = DISPATCHERS
@@ -1295,7 +1293,14 @@ async fn dispatch_request_inner(
     let arrived = Instant::now();
     refresh_trust(workspace).await;
     al_workspace::refresh_project_files(workspace).await;
-    refresh_workspace_files(workspace, arrived).await;
+    // Package inventory tracks manifests, trust and package folders. The
+    // compiler catalogs also honor the current toolchain. None uses AL files.
+    if !matches!(
+        req.method.as_str(),
+        "packages" | "builtinTypes" | "errorCodes"
+    ) {
+        refresh_workspace_files(workspace, arrived).await;
+    }
     let method = req.method.clone();
     let params = req.params.clone().unwrap_or(serde_json::Value::Null);
     let declared = DISPATCHERS
@@ -2900,7 +2905,16 @@ pub(crate) async fn initialize_daemon_workspace(
             skipped.push(path.display().to_string());
             continue;
         };
-        if let Err(error) = workspace.documents.open(uri.clone(), entry.value().clone()) {
+        // The normal scan produces a complete parse entry. Keep the fallback
+        // for embedders which seed only the file map.
+        let published = match workspace.file_index.cached_parse_entry(&path) {
+            Some(snapshot) => workspace
+                .documents
+                .publish_indexed(uri.clone(), snapshot)
+                .map(|_| ()),
+            None => workspace.documents.open(uri.clone(), entry.value().clone()),
+        };
+        if let Err(error) = published {
             tracing::warn!(
                 path = %path.display(),
                 %error,
