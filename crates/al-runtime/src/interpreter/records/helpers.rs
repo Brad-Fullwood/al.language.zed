@@ -36,6 +36,7 @@ pub(crate) fn default_for_structured(type_text: &str) -> Option<Value> {
                 return Some(Value::Codeunit {
                     object_name,
                     instance: None,
+                    interface: false,
                 });
             }
         }
@@ -47,6 +48,7 @@ pub(crate) fn default_for_structured(type_text: &str) -> Option<Value> {
             return Some(Value::Codeunit {
                 object_name: String::new(),
                 instance: None,
+                interface: true,
             });
         }
     }

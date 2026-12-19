@@ -461,9 +461,20 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
                 ..record.clone()
             })
         }
-        Value::Codeunit { object_name, .. } => Value::Codeunit {
-            object_name: object_name.clone(),
+        // A cleared interface variable holds no codeunit. A cleared
+        // codeunit variable is a new instance of its codeunit.
+        Value::Codeunit {
+            object_name,
+            interface,
+            ..
+        } => Value::Codeunit {
+            object_name: if *interface {
+                String::new()
+            } else {
+                object_name.clone()
+            },
             instance: None,
+            interface: *interface,
         },
         Value::Variant(_) => Value::Variant(Box::new(Value::Null)),
         // List and Dictionary are references: the variable gets new empty

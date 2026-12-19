@@ -548,6 +548,29 @@ fn run_declaration_body(
         // `BigInteger` parameter keeps i64 semantics even when passed a small
         // Integer literal and vice versa, matching BC's fixed parameter types.
         let val = coerce_int_width(val, &param.type_name);
+        // A codeunit passed to an `Interface` parameter is held by an
+        // interface variable in the callee.
+        let val = match val {
+            Value::Codeunit {
+                object_name,
+                instance,
+                interface: false,
+            } if matches!(
+                crate::interpreter::records::default_for_structured(&param.type_name),
+                Some(Value::Codeunit {
+                    interface: true,
+                    ..
+                })
+            ) =>
+            {
+                Value::Codeunit {
+                    object_name,
+                    instance,
+                    interface: true,
+                }
+            }
+            val => val,
+        };
         let val = if param.is_var {
             val
         } else {
@@ -876,6 +899,7 @@ fn raise_published_event(
         Some(Value::Codeunit {
             object_name: object_name.to_string(),
             instance: stack.object_instance(object_name),
+            interface: false,
         })
     };
     let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();

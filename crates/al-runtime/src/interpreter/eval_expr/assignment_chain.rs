@@ -182,6 +182,21 @@ pub(super) fn eval_expression_node(
             // width) rather than adopting the RHS's, see `coerce_into_slot`.
             // The message names the variable as the source spells it.
             let written = lhs_node.utf8_text(source).unwrap_or(&lhs_name);
+            // An interface variable holds a codeunit. An enum value that
+            // implements the interface is valid AL and is not run locally.
+            if matches!(
+                slot.value(),
+                Value::Codeunit {
+                    interface: true,
+                    ..
+                }
+            ) && !matches!(new_val, Value::Codeunit { .. })
+            {
+                return crate::interpreter::unsupported_error(format!(
+                    "the assignment of {} to the interface variable '{written}'",
+                    new_val.type_name()
+                ));
+            }
             let stored = Value::coerce_into_slot(slot.value(), new_val, capacity)
                 .and_then(|value| slot.store(&format!("Assignment to '{written}'"), value));
             if let Err(message) = stored {

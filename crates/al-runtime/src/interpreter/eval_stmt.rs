@@ -1001,6 +1001,7 @@ pub(crate) fn eval_call_parts(
             Some(Value::Codeunit {
                 object_name,
                 instance,
+                ..
             }) => {
                 let object_name = object_name.clone();
                 // The variable's instance, given on its first call so its
