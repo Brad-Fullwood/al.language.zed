@@ -309,7 +309,7 @@ pub struct FileIndex {
     /// implementation methods to keep this cache consistent with `files`.
     pub(crate) file_trees: DashMap<PathBuf, std::sync::Arc<(String, tree_sitter::Tree)>>,
     /// File path → cached document symbols (avoids re-extracting for cross-file queries).
-    pub(crate) file_symbols: DashMap<PathBuf, Vec<al_syntax::types::SyntaxDocumentSymbol>>,
+    pub(crate) file_symbols: DashMap<PathBuf, std::sync::Arc<Vec<al_syntax::SyntaxDocumentSymbol>>>,
     /// Lowercase procedure/event name → location (reverse index for O(1) go-to-definition).
     pub procedures: DashMap<String, Vec<CachedProcedureInfo>>,
     /// File path → list of procedure names (for cleanup on file remove/update).
@@ -581,14 +581,24 @@ impl FileIndex {
             .map(|entry| std::sync::Arc::clone(entry.value()))
     }
 
+    /// Symbols from a single indexing pass. As with [`Self::cached_parse_entry`],
+    /// readers can inspect them without holding a map lock or copying the
+    /// nested scopes. A reindex replaces the entry without changing old readers.
+    pub fn cached_symbol_entry(
+        &self,
+        path: &Path,
+    ) -> Option<std::sync::Arc<Vec<al_syntax::SyntaxDocumentSymbol>>> {
+        self.file_symbols
+            .get(path)
+            .map(|entry| std::sync::Arc::clone(entry.value()))
+    }
+
     /// Returns the symbols extracted at index time.
     pub fn get_cached_symbols(
         &self,
         path: &Path,
     ) -> Option<Vec<al_syntax::types::SyntaxDocumentSymbol>> {
-        self.file_symbols
-            .get(path)
-            .map(|entry| entry.value().clone())
+        self.cached_symbol_entry(path).as_deref().cloned()
     }
 
     /// Skips hidden directories, `node_modules`, `.alpackages`, and symlinks.
@@ -1107,7 +1117,8 @@ impl FileIndex {
             self.path_to_procedures.insert(path.clone(), proc_names);
         }
 
-        self.file_symbols.insert(path.clone(), doc_symbols);
+        self.file_symbols
+            .insert(path.clone(), std::sync::Arc::new(doc_symbols));
 
         self.files.insert(path, content);
     }

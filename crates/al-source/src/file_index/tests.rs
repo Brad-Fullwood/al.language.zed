@@ -1,6 +1,27 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn symbol_readers_share_a_snapshot_until_the_file_is_reindexed() {
+    let index = FileIndex::new();
+    let path = PathBuf::from("/ws/Posting.al");
+    let source = "codeunit 50100 Posting { procedure Original() begin end; }";
+    index.add_file(path.clone(), source.into());
+    let original = index.cached_symbol_entry(&path).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &original,
+        &index.cached_symbol_entry(&path).unwrap()
+    ));
+
+    index.add_file(path.clone(), source.replace("Original", "Updated"));
+    let updated = index.cached_symbol_entry(&path).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&original, &updated));
+    index.remove_file(&path);
+    assert!(index.cached_symbol_entry(&path).is_none());
+    assert_eq!(original[0].children.as_ref().unwrap()[0].name, "Original");
+    assert_eq!(updated[0].children.as_ref().unwrap()[0].name, "Updated");
+}
+
 /// A daemon refresh re-indexes a changed file while requests on other
 /// connections read the index. Removing the file's entries before
 /// re-adding them let such a request find the object missing.

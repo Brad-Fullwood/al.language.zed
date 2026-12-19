@@ -39,20 +39,22 @@ enum MatchRank {
 /// `Ü` (`0xC3 0x9C`) alone while lowercasing the query to `ü` (`0xC3 0xBC`), so
 /// searching `MÜNCHEN` found nothing in Nordic and German projects while
 /// `München` did.
-fn match_rank(name: &str, query_lower: &str) -> Option<MatchRank> {
-    if query_lower.is_empty() {
-        return Some(MatchRank::Substring);
-    }
+fn ranked_name(name: &str, query_lower: &str) -> Option<(MatchRank, String)> {
+    // Keep the folded spelling for sorting. Computing it in the comparator
+    // allocated two new strings per comparison for a broad symbol query.
     let folded = name.to_lowercase();
-    if folded == query_lower {
-        Some(MatchRank::Exact)
+    let rank = if query_lower.is_empty() {
+        MatchRank::Substring
+    } else if folded == query_lower {
+        MatchRank::Exact
     } else if folded.starts_with(query_lower) {
-        Some(MatchRank::Prefix)
+        MatchRank::Prefix
     } else if folded.contains(query_lower) {
-        Some(MatchRank::Substring)
+        MatchRank::Substring
     } else {
-        None
-    }
+        return None;
+    };
+    Some((rank, folded))
 }
 
 /// Search workspace .al file objects whose name contains `query` (case-insensitive).
@@ -69,28 +71,26 @@ pub fn workspace_search(
     query: &str,
     limit: usize,
 ) -> Vec<WorkspaceSearchResult> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let query_lower = query.to_lowercase();
-    let mut ranked: Vec<(MatchRank, WorkspaceSearchResult)> = Vec::new();
+    let mut ranked = Vec::new();
 
-    // `object_infos`, not `object_info`: the singular map holds the first
-    // declaration of each file, so the second and later objects of a
-    // multi-object file were not findable by `workspace/symbol` at all.
-    // The iterator holds a shard of the map, so the work runs after it.
-    let rows: Vec<_> = workspace
-        .file_index
-        .object_infos
-        .iter()
-        .map(|entry| (entry.key().clone(), entry.value().clone()))
-        .collect();
-    for (file_path, infos) in rows {
-        for info in &infos {
-            let Some(rank) = match_rank(&info.name, &query_lower) else {
+    // Match every object in multi-object files. While a shard is borrowed,
+    // only inspect this entry, without calling back into the index.
+    for entry in workspace.file_index.object_infos.iter() {
+        if al_project::cancel::cancelled() {
+            return Vec::new();
+        }
+        for info in entry.value() {
+            let Some(rank) = ranked_name(&info.name, &query_lower) else {
                 continue;
             };
             ranked.push((
                 rank,
                 WorkspaceSearchResult {
-                    file_path: file_path.clone(),
+                    file_path: entry.key().clone(),
                     info: info.clone(),
                 },
             ));
@@ -98,20 +98,18 @@ pub fn workspace_search(
     }
 
     ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-        left_rank.cmp(right_rank).then_with(|| {
-            (
-                left.info.name.to_lowercase(),
-                &left.info.name,
-                &left.file_path,
-                left.info.range.start_byte,
-            )
-                .cmp(&(
-                    right.info.name.to_lowercase(),
-                    &right.info.name,
-                    &right.file_path,
-                    right.info.range.start_byte,
-                ))
-        })
+        (
+            left_rank,
+            &left.info.name,
+            &left.file_path,
+            left.info.range.start_byte,
+        )
+            .cmp(&(
+                right_rank,
+                &right.info.name,
+                &right.file_path,
+                right.info.range.start_byte,
+            ))
     });
     ranked.truncate(limit);
     ranked.into_iter().map(|(_, result)| result).collect()
@@ -144,8 +142,11 @@ pub fn workspace_search_children(
     query: &str,
     limit: usize,
 ) -> Vec<WorkspaceChildSearchResult> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let query_lower = query.to_lowercase();
-    let mut ranked: Vec<(MatchRank, WorkspaceChildSearchResult)> = Vec::new();
+    let mut ranked = Vec::new();
 
     let paths: Vec<PathBuf> = workspace
         .file_index
@@ -154,18 +155,15 @@ pub fn workspace_search_children(
         .map(|entry| entry.key().clone())
         .collect();
     for file_path in paths {
-        let doc_symbols: Vec<super::AlDocumentSymbol> =
-            match workspace.file_index.get_cached_symbols(&file_path) {
-                Some(s) => s.into_iter().map(Into::into).collect(),
-                None => continue,
-            };
-        for sym in &doc_symbols {
-            let container_name = sym.name.clone();
-            let Some(children) = &sym.children else {
-                continue;
-            };
-            for child in children {
-                let Some(rank) = match_rank(&child.name, &query_lower) else {
+        if al_project::cancel::cancelled() {
+            return Vec::new();
+        }
+        let Some(symbols) = workspace.file_index.cached_symbol_entry(&file_path) else {
+            continue;
+        };
+        for sym in symbols.iter() {
+            for child in sym.children.iter().flatten() {
+                let Some(rank) = ranked_name(&child.name, &query_lower) else {
                     continue;
                 };
                 ranked.push((
@@ -173,9 +171,9 @@ pub fn workspace_search_children(
                     WorkspaceChildSearchResult {
                         file_path: file_path.clone(),
                         name: child.name.clone(),
-                        kind: child.kind,
-                        range: child.range,
-                        container_name: container_name.clone(),
+                        kind: child.kind.into(),
+                        range: child.range.into(),
+                        container_name: sym.name.clone(),
                     },
                 ));
             }
@@ -183,22 +181,20 @@ pub fn workspace_search_children(
     }
 
     ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-        left_rank.cmp(right_rank).then_with(|| {
-            (
-                left.name.to_lowercase(),
-                &left.name,
-                &left.container_name,
-                &left.file_path,
-                left.range.start.line,
-            )
-                .cmp(&(
-                    right.name.to_lowercase(),
-                    &right.name,
-                    &right.container_name,
-                    &right.file_path,
-                    right.range.start.line,
-                ))
-        })
+        (
+            left_rank,
+            &left.name,
+            &left.container_name,
+            &left.file_path,
+            left.range.start.line,
+        )
+            .cmp(&(
+                right_rank,
+                &right.name,
+                &right.container_name,
+                &right.file_path,
+                right.range.start.line,
+            ))
     });
     ranked.truncate(limit);
     ranked.into_iter().map(|(_, result)| result).collect()
@@ -209,6 +205,35 @@ mod tests {
     use super::*;
     use al_workspace::Workspace;
     use std::path::PathBuf;
+
+    fn match_rank(name: &str, query: &str) -> Option<MatchRank> {
+        ranked_name(name, query).map(|(rank, _)| rank)
+    }
+
+    #[test]
+    fn searches_track_changed_members_and_keep_other_workspaces_separate() {
+        let first = Workspace::new();
+        let second = Workspace::new();
+        let path = PathBuf::from("/ws/Posting.al");
+        let original = "codeunit 50100 Posting { procedure OldName() begin end; }";
+        let changed = "codeunit 50100 Updated {\n procedure NewName() begin end; }";
+        for ws in [&first, &second] {
+            ws.file_index.add_file(path.clone(), original.to_string());
+            assert_eq!(workspace_search_children(ws, "OLDNAME", 1).len(), 1);
+        }
+        first.file_index.add_file(path.clone(), changed.to_string());
+        assert!(workspace_search_children(&first, "oldname", 1).is_empty());
+        assert!(workspace_search(&first, "Posting", 1).is_empty());
+        let found = workspace_search_children(&first, "newname", 1);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].container_name, "Updated");
+        assert_eq!(found[0].range.start.line, 1);
+        assert!(workspace_search_children(&second, "NewName", 1).is_empty());
+        assert_eq!(workspace_search_children(&second, "OldName", 1).len(), 1);
+        first.file_index.remove_file(&path);
+        assert!(workspace_search_children(&first, "", 10).is_empty());
+        assert!(workspace_search(&first, "", 10).is_empty());
+    }
 
     #[test]
     fn match_rank_orders_exact_then_prefix_then_substring() {
@@ -411,6 +436,19 @@ mod tests {
             .to_string(),
         );
         ws
+    }
+
+    #[test]
+    fn cancelling_a_symbol_search_does_not_change_the_next_results() {
+        let ws = ws_with_children();
+        let flag = al_project::cancel::CancelFlag::default();
+        flag.cancel();
+        al_project::cancel::run_with(&flag, || {
+            assert!(workspace_search(&ws, "Math", 10).is_empty());
+            assert!(workspace_search_children(&ws, "Numbers", 10).is_empty());
+        });
+        assert_eq!(workspace_search(&ws, "Math", 10).len(), 1);
+        assert_eq!(workspace_search_children(&ws, "Numbers", 10).len(), 2);
     }
 
     #[test]
