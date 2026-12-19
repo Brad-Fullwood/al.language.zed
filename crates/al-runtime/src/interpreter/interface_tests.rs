@@ -158,8 +158,16 @@ const STATE: &[(&str, &str)] = &[
 "#,
     ),
     (
+        "/ws/Named.al",
+        r#"interface "Named"
+{
+    procedure Kind(): Text;
+}
+"#,
+    ),
+    (
         "/ws/Counter.al",
-        r#"codeunit 50410 "Counter" implements "Counting"
+        r#"codeunit 50410 "Counter" implements "Counting", "Named"
 {
     var
         N: Integer;
@@ -220,6 +228,166 @@ const STATE: &[(&str, &str)] = &[
 {
     var
         G: Interface "Counting";
+
+    procedure PickBoth(): Text
+    var
+        C: Codeunit "Counter";
+        S: Interface "Counting";
+    begin
+        S := C;
+        exit(Pick(S) + '|' + Pick(C));
+    end;
+
+    local procedure Pick(X: Interface "Counting"): Text
+    begin
+        exit('interface');
+    end;
+
+    local procedure Pick(X: Codeunit "Counter"): Text
+    begin
+        exit('codeunit');
+    end;
+
+    local procedure ReversePick(X: Codeunit "Counter"): Text
+    begin
+        exit('codeunit');
+    end;
+
+    local procedure ReversePick(X: Interface "Counting"): Text
+    begin
+        exit('interface');
+    end;
+
+    procedure PickCopies(): Text
+    var
+        C: Codeunit "Counter";
+        S, T: Interface "Counting";
+        Result: Text;
+    begin
+        S := C;
+        T := S;
+        G := T;
+        Result := ReversePick(C) + '|' + ReversePick(T) + '|' + Pick(G);
+        Clear(T);
+        exit(Result + '|' + ReversePick(T));
+    end;
+
+    procedure PickParameters(): Text
+    var
+        C: Codeunit "Counter";
+        D: Codeunit "Other";
+        S: Interface "Counting";
+    begin
+        S := C;
+        exit(Forward(C) + '|' + Forward(S) + '|' + ForwardVar(S) + '|' + Pick(S) + '|' + Pick(D));
+    end;
+
+    local procedure Forward(X: Interface "Counting"): Text
+    begin
+        exit(Pick(X));
+    end;
+
+    local procedure ForwardVar(var X: Interface "Counting"): Text
+    begin
+        exit(ReversePick(X));
+    end;
+
+    procedure PickReturns(): Text
+    begin
+        exit(Pick(AsInterface()) + '|' + ReversePick(AsNamedInterface()) + '|' + Pick(AsCodeunit()));
+    end;
+
+    local procedure AsInterface(): Interface "Counting"
+    var
+        C: Codeunit "Counter";
+    begin
+        exit(C);
+    end;
+
+    local procedure AsNamedInterface() Result: Interface "Counting"
+    var
+        C: Codeunit "Counter";
+    begin
+        Result := C;
+    end;
+
+    local procedure AsCodeunit(): Codeunit "Counter"
+    var
+        C: Codeunit "Counter";
+    begin
+        exit(C);
+    end;
+
+    procedure PickMembers(): Text
+    var
+        C: Codeunit "Counter";
+        S: Interface "Counting";
+        Counters: List of [Codeunit "Counter"];
+        L: List of [Interface "Counting"];
+        D: Dictionary of [Integer, Interface "Counting"];
+        Result: Text;
+    begin
+        L.Add(C);
+        D.Add(1, C);
+        Counters.Add(C);
+        foreach S in Counters do
+            Result := Pick(S);
+        exit(Result + '|' + Pick(L.Get(1)) + '|' + ReversePick(D.Get(1)));
+    end;
+
+    local procedure Which(X: Interface "Named"): Text
+    begin
+        exit('named');
+    end;
+
+    local procedure Which(X: Interface "Counting"): Text
+    begin
+        exit('counting');
+    end;
+
+    procedure PickInterfaces(): Text
+    var
+        C: Codeunit "Counter";
+        S: Interface counting;
+        N: Interface "Named";
+    begin
+        S := C;
+        N := C;
+        exit(Which(S) + '|' + Which(N) + '|' + Which(AsInterface()));
+    end;
+
+    procedure PickConverted()
+    var
+        D: Codeunit "Other";
+    begin
+        Which(D);
+    end;
+
+    procedure PickConvertedUnderAssertError()
+    var
+        D: Codeunit "Other";
+    begin
+        asserterror Which(D);
+    end;
+
+    procedure PickEnumUnderAssertError()
+    begin
+        asserterror Pick(Enum::"Kind"::B);
+    end;
+
+    procedure ListEnumUnderAssertError()
+    var
+        L: List of [Interface "Counting"];
+    begin
+        asserterror L.Add(Enum::"Kind"::A);
+    end;
+
+    procedure DictEnumUnderAssertError()
+    var
+        D: Dictionary of [Integer, Interface "Counting"];
+    begin
+        asserterror D.Set(1, Enum::"Kind"::A);
+    end;
 
     procedure SharedBefore(): Integer
     var
@@ -560,7 +728,7 @@ const STATE: &[(&str, &str)] = &[
     ),
 ];
 
-fn state(procedure: &str) -> Eval {
+fn state_call(procedure: &str, args: Vec<Value>) -> Eval {
     let workspace = Arc::new(Workspace::new());
     for (path, source) in STATE {
         workspace
@@ -568,7 +736,11 @@ fn state(procedure: &str) -> Eval {
             .add_file(std::path::PathBuf::from(path), source.to_string());
     }
     let mut ctx = DispatchCtx::new_with_records(workspace, Default::default());
-    dispatch_call(Some("P"), procedure, vec![], &mut ctx)
+    dispatch_call(Some("P"), procedure, args, &mut ctx)
+}
+
+fn state(procedure: &str) -> Eval {
+    state_call(procedure, vec![])
 }
 
 fn value(procedure: &str) -> Value {
@@ -625,6 +797,53 @@ fn a_codeunit_copied_before_its_first_call_shares_its_instance() {
 }
 
 #[test]
+fn overloads_distinguish_an_interface_from_its_codeunit() {
+    assert_eq!(value("PickBoth"), Value::Text("interface|codeunit".into()));
+}
+
+#[test]
+fn overloads_use_the_declared_type_of_copies_parameters_and_returns() {
+    for (procedure, expected) in [
+        ("PickCopies", "codeunit|interface|interface|interface"),
+        (
+            "PickParameters",
+            "interface|interface|interface|interface|interface",
+        ),
+        ("PickReturns", "interface|interface|codeunit"),
+        ("PickMembers", "interface|interface|interface"),
+        ("PickInterfaces", "counting|named|counting"),
+    ] {
+        assert_eq!(
+            value(procedure),
+            Value::Text(expected.into()),
+            "{procedure}"
+        );
+    }
+}
+
+/// Only Counting accepts Other in alc. Without checking which interfaces a
+/// codeunit implements, the runtime cannot tell which conversion applies.
+#[test]
+fn competing_interface_conversions_are_not_chosen_by_source_order() {
+    for procedure in ["PickConverted", "PickConvertedUnderAssertError"] {
+        let message = gap(procedure);
+        assert!(
+            message.contains("overloads of 'Which'"),
+            "{procedure}: {message}"
+        );
+    }
+    // Counter implements both interfaces. alc rejects Which(C) with
+    // AL0196, so exercise that call without putting invalid AL in STATE.
+    let result = state_call("Which", vec![value("AsCodeunit")]);
+    assert!(
+        matches!(&result, Eval::Error(error)
+        if error.error_type.as_deref() == Some(ERROR_TYPE_UNSUPPORTED)
+            && error.message.contains("overloads of 'Which'")),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn an_interface_parameter_shares_the_instance_and_only_var_rebinds_the_caller() {
     assert_eq!(value("ByValue"), Value::Integer(1));
     assert_eq!(value("ByValueFresh"), Value::Integer(1));
@@ -665,6 +884,10 @@ fn an_enum_assigned_to_an_interface_is_not_run_locally() {
 
 #[test]
 fn an_enum_passed_or_returned_as_an_interface_is_not_run_locally() {
+    assert!(gap("PickEnumUnderAssertError").contains("interface parameter"));
+    for procedure in ["ListEnumUnderAssertError", "DictEnumUnderAssertError"] {
+        assert!(gap(procedure).contains("collection of Interface"));
+    }
     for procedure in [
         "EnumArgument",
         "EnumVariableArgument",

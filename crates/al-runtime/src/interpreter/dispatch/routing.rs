@@ -468,13 +468,13 @@ fn cleared(value: &Value, ctx: &mut DispatchCtx) -> Result<Value, String> {
             interface,
             ..
         } => Value::Codeunit {
-            object_name: if *interface {
+            object_name: if interface.is_some() {
                 String::new()
             } else {
                 object_name.clone()
             },
             instance: None,
-            interface: *interface,
+            interface: interface.clone(),
         },
         Value::Variant(_) => Value::Variant(Box::new(Value::Null)),
         // List and Dictionary are references: the variable gets new empty

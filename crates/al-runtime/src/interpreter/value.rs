@@ -420,22 +420,17 @@ pub enum Value {
     Blob(Vec<u8>),
     /// AL `ErrorInfo` — structured error captured by `asserterror` / `Error`.
     ErrorInfo(Box<ErrorInfo>),
-    /// AL `Codeunit <Subtype>` instance handle. The interpreter is BC-free, so
-    /// a codeunit variable carries only the declared subtype's object name; a
-    /// method call on it (`MyCu.DoStuff(...)`) is dispatched to that workspace
-    /// object's procedure. Added at the end of the enum to preserve the
-    /// variant-ordering stability contract documented above.
+    /// An AL codeunit instance, possibly held through an interface. Method
+    /// calls use the implementation, while overloads use the declared type.
     Codeunit {
-        /// The declared subtype object name (e.g. `"Library - Sales"`).
+        /// The implementing codeunit, empty for an unassigned interface.
         object_name: String,
         /// The instance whose globals this variable's calls see, given on
         /// its first call or when it is first copied. Copies of the
         /// variable share it.
         instance: Option<u64>,
-        /// Whether the variable is declared as an `Interface`. It then holds
-        /// the codeunit assigned to it, and `object_name` is empty until one
-        /// is assigned.
-        interface: bool,
+        /// The declared interface name, or `None` for a codeunit variable.
+        interface: Option<Arc<str>>,
     },
     /// AL `BigInteger` — 64-bit signed. Appended to the enum to preserve the
     /// variant-ordering stability contract; it is treated as the same numeric
@@ -1034,9 +1029,7 @@ impl Value {
                     ordinal: *n,
                 }
             }
-            // An interface variable stays one when a codeunit is assigned
-            // to it, and a codeunit variable takes the codeunit an interface
-            // holds.
+            // A copy shares the instance and keeps the destination's type.
             (
                 Value::Codeunit { interface, .. },
                 Value::Codeunit {
@@ -1047,7 +1040,7 @@ impl Value {
             ) => Value::Codeunit {
                 object_name: object_name.clone(),
                 instance: *instance,
-                interface: *interface,
+                interface: interface.clone(),
             },
             (Value::Integer(_), Value::Char(c)) => Value::Integer(*c as i64),
             (Value::Char(_), Value::Text(s) | Value::Code(s)) => {
@@ -1066,6 +1059,30 @@ impl Value {
             }
             _ => incoming,
         })
+    }
+
+    /// The interface declared for this value, including when it is unassigned.
+    pub(crate) fn declared_interface(&self) -> Option<&Arc<str>> {
+        match self {
+            Value::Codeunit { interface, .. } => interface.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Parameters, explicit returns and collection members take the declared
+    /// interface while keeping the same instance. Report other implementations
+    /// (for example enums) so the caller can tag them as unsupported.
+    pub(crate) fn bind_interface(
+        &mut self,
+        declared: Option<Arc<str>>,
+    ) -> Result<(), &'static str> {
+        if let Some(name) = declared {
+            let Value::Codeunit { interface, .. } = self else {
+                return Err(self.type_name());
+            };
+            *interface = Some(name);
+        }
+        Ok(())
     }
 
     /// Default value for the named AL type. Returns `None` if the type
@@ -1159,6 +1176,9 @@ impl Value {
             Value::Dict(_) => "Dict",
             Value::Blob(_) => "Blob",
             Value::ErrorInfo(_) => "ErrorInfo",
+            Value::Codeunit {
+                interface: Some(_), ..
+            } => "Interface",
             Value::Codeunit { .. } => "Codeunit",
             Value::Range { .. } => "Range",
         }
