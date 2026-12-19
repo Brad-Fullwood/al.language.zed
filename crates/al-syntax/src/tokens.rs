@@ -185,19 +185,22 @@ pub fn extract_semantic_tokens(tree: &Tree, text: &str) -> Vec<SemanticToken> {
     tokens
 }
 
-fn collect_tokens(
-    node: Node,
+fn collect_tokens<'tree>(
+    node: Node<'tree>,
     source: &[u8],
-    type_resolver: &super::type_resolver::TypeResolver<'_>,
+    type_resolver: &super::type_resolver::TypeResolver<'tree>,
     tokens: &mut Vec<(u32, u32, u32, u32)>,
 ) {
     // Pre-build line offsets once so every per-token line lookup is O(1).
     let line_index = crate::SourceLines::new(source);
 
-    let mut stack = Vec::new();
-    stack.push(node);
-
-    while let Some(current) = stack.pop() {
+    // Tree-sitter's Node::parent searches down from the root. Keep the
+    // current path during the walk so a name deep inside a large codeunit
+    // does not search for the same ancestors on each classification rule.
+    let mut ancestors = Vec::new();
+    let mut stack = vec![(node, 0)];
+    while let Some((current, depth)) = stack.pop() {
+        ancestors.truncate(depth);
         let kind = current.kind();
         // The grammar gives a documentation comment (exactly three slashes)
         // its parts as children.
@@ -213,7 +216,14 @@ fn collect_tokens(
                 continue;
             }
         }
-        if let Some(token_type) = classify_node(kind, current, source, &line_index, type_resolver) {
+        if let Some(token_type) = classify_node(
+            kind,
+            current,
+            &ancestors,
+            source,
+            &line_index,
+            type_resolver,
+        ) {
             let start = current.start_position();
             let end = current.end_position();
 
@@ -254,28 +264,29 @@ fn collect_tokens(
             // Don't push children of classified nodes.
             continue;
         }
-        // Push children in reverse order for left-to-right DFS.
-        //
-        // `child(i)` is a linked-list walk in tree-sitter. Collect through a
-        // cursor in O(n), then reverse for the stack push.
+        // The shared walk visits every child. Here a classified node
+        // consumes its subtree, and its siblings still need their parents.
+        ancestors.push(current);
+        let start = stack.len();
         let mut cursor = current.walk();
-        let mut children: Vec<Node> = current.children(&mut cursor).collect();
-        while let Some(child) = children.pop() {
-            // pop() iterates back-to-front, so the first sibling ends up on
-            // top of the stack — same left-to-right DFS as before.
-            stack.push(child);
-        }
+        stack.extend(
+            current
+                .children(&mut cursor)
+                .map(|child| (child, depth + 1)),
+        );
+        stack[start..].reverse();
     }
 }
 
 /// Classify a tree-sitter node kind to a semantic token type.
 /// Returns `None` for nodes that should not be highlighted or should recurse.
-fn classify_node(
+fn classify_node<'tree>(
     kind: &str,
-    node: Node,
+    node: Node<'tree>,
+    ancestors: &[Node<'tree>],
     source: &[u8],
     line_index: &crate::SourceLines<'_>,
-    type_resolver: &super::type_resolver::TypeResolver<'_>,
+    type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> Option<u32> {
     use super::language_data::token_classification;
 
@@ -283,7 +294,11 @@ fn classify_node(
         // control_keyword may appear as a structural name inside parenthesized_block
         // (e.g. `layout(DefaultLayout)`) — check structural context first.
         "control_keyword" => {
-            if let Some(paren) = node.parent().filter(|p| p.kind() == "parenthesized_block") {
+            if let Some(paren) = ancestors
+                .last()
+                .copied()
+                .filter(|p| p.kind() == "parenthesized_block")
+            {
                 if let Some(t) = classify_parenthesized_block_name(node, paren, source) {
                     return Some(t);
                 }
@@ -294,7 +309,7 @@ fn classify_node(
         // property. Anywhere else, the value of a property included
         // (`tabledata` in `Permissions`), it is a keyword.
         "keyword" | "metadata_keyword" | "property_keyword" => {
-            if is_property_name(node) {
+            if is_property_name(node, ancestors) {
                 Some(token_types::PROPERTY)
             } else {
                 Some(token_types::KEYWORD)
@@ -309,7 +324,7 @@ fn classify_node(
         "operator" => Some(token_types::OPERATOR),
 
         "identifier" | "quoted_identifier" | "string" | "name" | "name_or_keyword" => {
-            classify_name_like_node(node, source, line_index, type_resolver)
+            classify_name_like_node(node, ancestors, source, line_index, type_resolver)
         }
         "verbatim_string" => Some(token_types::STRING),
 
@@ -356,13 +371,14 @@ fn is_trigger_variable(text: &str) -> bool {
         .any(|v| v.name.eq_ignore_ascii_case(text))
 }
 
-fn classify_name_like_node(
-    node: Node,
+fn classify_name_like_node<'tree>(
+    node: Node<'tree>,
+    ancestors: &[Node<'tree>],
     source: &[u8],
     line_index: &crate::SourceLines<'_>,
-    type_resolver: &super::type_resolver::TypeResolver<'_>,
+    type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> Option<u32> {
-    let parent = node.parent()?;
+    let (&parent, above) = ancestors.split_last()?;
     match parent.kind() {
         "procedure_declaration" | "event_procedure_declaration" => {
             if parent.child_by_field_name("name").map(|n| n.id()) == Some(node.id()) {
@@ -388,7 +404,7 @@ fn classify_name_like_node(
         "member_call_suffix" | "scope_call_suffix" => {
             if parent.child_by_field_name("member").map(|n| n.id()) == Some(node.id()) {
                 if parent.kind() == "member_call_suffix"
-                    && (is_builtin_record_member(parent, node, source, line_index, type_resolver)
+                    && (is_builtin_record_member(above, node, source, line_index, type_resolver)
                         || has_object_kind_receiver(parent, source)
                         || is_enum_value_method(node, source))
                 {
@@ -402,8 +418,10 @@ fn classify_name_like_node(
         }
         "regular_variable_declaration" => {
             if is_regular_variable_name(node, parent) {
-                if has_ancestor_kind(node, "procedure_declaration")
-                    || has_ancestor_kind(node, "trigger_declaration")
+                if above
+                    .iter()
+                    .rev()
+                    .any(|n| matches!(n.kind(), "procedure_declaration" | "trigger_declaration"))
                 {
                     Some(token_types::LOCAL_VARIABLE)
                 } else {
@@ -475,7 +493,7 @@ fn classify_name_like_node(
         // Qualified names used in namespace/using declarations (e.g. MyCompany.Module).
         // Each `name` segment of the qualified_name should be classified as NAMESPACE_DECL.
         "qualified_name" => {
-            if let Some(grandparent) = parent.parent() {
+            if let Some(grandparent) = above.last() {
                 if grandparent.kind() == "namespace_or_using_declaration" {
                     return Some(token_types::NAMESPACE_DECL);
                 }
@@ -490,7 +508,7 @@ fn classify_name_like_node(
             .or_else(|| {
                 let text = node.utf8_text(source).ok()?;
                 (node.kind() == "identifier"
-                    && is_global_builtin_call(node, text, source)
+                    && is_global_builtin_call(node, ancestors, text, source)
                     && super::language_data::is_builtin_function(text))
                 .then_some(token_types::BUILTIN_FUNCTION)
             }),
@@ -502,30 +520,35 @@ fn classify_name_like_node(
             }
         }
         _ => {
-            if has_ancestor_kind(node, "type_reference") {
+            if ancestors.iter().rev().any(|n| n.kind() == "type_reference") {
                 Some(token_types::TYPE)
             } else if matches!(node.kind(), "string" | "verbatim_string") {
-                if is_subscribed_event_name(node, source) {
+                if is_subscribed_event_name(ancestors, source) {
                     Some(token_types::EVENT_CREATION)
                 } else {
                     Some(token_types::STRING)
                 }
-            } else if let Some(role) = name_role(node, source) {
+            } else if let Some(role) = name_role(node, ancestors, source) {
                 // A name in a scope access or a property value. In code a
                 // name is a field or a variable, which the grammar's
                 // highlighting already colors.
                 role
             } else if matches!(node.kind(), "identifier") {
-                if is_subscribed_event_name(node, source) {
+                if is_subscribed_event_name(ancestors, source) {
                     return Some(token_types::EVENT_CREATION);
                 }
                 if let Ok(text) = node.utf8_text(source) {
-                    if is_global_builtin_call(node, text, source)
+                    if is_global_builtin_call(node, ancestors, text, source)
                         && super::language_data::is_builtin_function(text)
                     {
                         return Some(token_types::BUILTIN_FUNCTION);
                     }
-                    if is_trigger_variable(text) && has_ancestor_kind(node, "trigger_declaration") {
+                    if is_trigger_variable(text)
+                        && ancestors
+                            .iter()
+                            .rev()
+                            .any(|n| n.kind() == "trigger_declaration")
+                    {
                         return Some(token_types::SELF_KEYWORD);
                     }
                 }
@@ -641,10 +664,10 @@ fn doc_comment_parts(comment: &str) -> Vec<(u32, u32, u32)> {
 /// Whether a string or name is the event name in `[EventSubscriber(ObjectType,
 /// Object, 'EventName', …)]`, its third argument, which Microsoft colors as the
 /// event.
-fn is_subscribed_event_name(node: Node<'_>, source: &[u8]) -> bool {
-    let mut current = node;
+fn is_subscribed_event_name(ancestors: &[Node], source: &[u8]) -> bool {
+    let mut parents = ancestors.iter().rev();
     let argument = loop {
-        let Some(parent) = current.parent() else {
+        let Some(parent) = parents.next() else {
             return false;
         };
         if parent.kind() == "attribute_argument" {
@@ -660,13 +683,12 @@ fn is_subscribed_event_name(node: Node<'_>, source: &[u8]) -> bool {
         ) {
             return false;
         }
-        current = parent;
     };
-    let Some(list) = argument.parent() else {
+    let Some(list) = parents.next() else {
         return false;
     };
-    let is_subscriber = list
-        .parent()
+    let is_subscriber = parents
+        .next()
         .filter(|attribute| attribute.kind() == "attribute")
         .and_then(|attribute| attribute.child_by_field_name("name"))
         .and_then(|name| name.utf8_text(source).ok())
@@ -703,8 +725,9 @@ fn data_item_type(node: Node<'_>) -> u32 {
 }
 
 /// Whether `node` is the name of a `property_assignment`.
-fn is_property_name(node: Node<'_>) -> bool {
-    node.parent()
+fn is_property_name(node: Node<'_>, ancestors: &[Node]) -> bool {
+    ancestors
+        .last()
         .filter(|parent| parent.kind() == "property_assignment")
         .and_then(|parent| parent.child_by_field_name("name"))
         .is_some_and(|name| name.id() == node.id())
@@ -747,19 +770,22 @@ const OBJECT_REFERENCE_PROPERTIES: &[&str] = &[
 /// an object, `Some(Some(ENUM_MEMBER))` for an enum value, `Some(None)` for a
 /// name that gets no token (a permission letter), and `None` when the name is
 /// in neither place.
-fn name_role(node: Node<'_>, source: &[u8]) -> Option<Option<u32>> {
+fn name_role(node: Node<'_>, ancestors: &[Node], source: &[u8]) -> Option<Option<u32>> {
     if !matches!(node.kind(), "identifier" | "quoted_identifier") {
         return None;
     }
-    let name = node.parent().filter(|parent| parent.kind() == "name")?;
-    let holder = name.parent()?;
+    let [above @ .., holder, name] = ancestors else {
+        return None;
+    };
+    if name.kind() != "name" {
+        return None;
+    }
     // `TableRelation = Vendor."No."`: the receiver of an expression in a
     // property value is the property's object.
     if holder.kind() == "primary_expression" {
-        let mut up = holder;
-        while let Some(parent) = up.parent() {
+        for parent in above.iter().rev() {
             match parent.kind() {
-                "postfix_expression" | "unary_expression" | "expression" => up = parent,
+                "postfix_expression" | "unary_expression" | "expression" => continue,
                 "property_assignment" => {
                     let property = parent
                         .child_by_field_name("name")
@@ -779,8 +805,8 @@ fn name_role(node: Node<'_>, source: &[u8]) -> Option<Option<u32>> {
         // `TableRelation = Vendor."No."`: the first name is the object, the
         // rest are its fields.
         "qualified_name" => {
-            let property = holder
-                .parent()
+            let property = above
+                .last()
                 .filter(|parent| parent.kind() == "property_assignment")?
                 .child_by_field_name("name")
                 .and_then(|property| property.utf8_text(source).ok())
@@ -848,12 +874,12 @@ fn name_role(node: Node<'_>, source: &[u8]) -> Option<Option<u32>> {
 /// Whether `node` is the name of a call that is not a member call: `Name(…)`
 /// in code, or in a section's arguments, which the grammar keeps as a flat
 /// list, `column(Date; Format(Rec.Date))`.
-fn is_global_builtin_call(node: Node<'_>, text: &str, source: &[u8]) -> bool {
+fn is_global_builtin_call(node: Node<'_>, ancestors: &[Node], text: &str, source: &[u8]) -> bool {
     if text.is_empty() {
         return false;
     }
-    if node
-        .parent()
+    if ancestors
+        .last()
         .is_some_and(|parent| parent.kind() == "parenthesized_block")
     {
         let called = node
@@ -864,21 +890,15 @@ fn is_global_builtin_call(node: Node<'_>, text: &str, source: &[u8]) -> bool {
         });
         return called && !member;
     }
-    let Some(name) = node.parent().filter(|parent| parent.kind() == "name") else {
+    let [.., postfix, primary, name] = ancestors else {
         return false;
     };
-    let Some(primary) = name
-        .parent()
-        .filter(|parent| parent.kind() == "primary_expression")
-    else {
+    if name.kind() != "name"
+        || primary.kind() != "primary_expression"
+        || postfix.kind() != "postfix_expression"
+    {
         return false;
-    };
-    let Some(postfix) = primary
-        .parent()
-        .filter(|parent| parent.kind() == "postfix_expression")
-    else {
-        return false;
-    };
+    }
     (0..postfix.child_count())
         .filter_map(|index| postfix.child(index))
         .any(|child| child.kind() == "call_suffix")
@@ -920,12 +940,12 @@ fn has_object_kind_receiver(suffix: Node<'_>, source: &[u8]) -> bool {
     receiver.is_some_and(|receiver| RECEIVERS.contains(&receiver.as_str()))
 }
 
-fn is_builtin_record_member(
-    suffix: Node<'_>,
+fn is_builtin_record_member<'tree>(
+    above: &[Node<'tree>],
     member: Node<'_>,
     source: &[u8],
     line_index: &crate::SourceLines<'_>,
-    type_resolver: &super::type_resolver::TypeResolver<'_>,
+    type_resolver: &super::type_resolver::TypeResolver<'tree>,
 ) -> bool {
     let Ok(member_name) = member.utf8_text(source) else {
         return false;
@@ -934,8 +954,8 @@ fn is_builtin_record_member(
         return false;
     }
 
-    let Some(postfix) = suffix
-        .parent()
+    let Some(postfix) = above
+        .last()
         .filter(|parent| parent.kind() == "postfix_expression")
     else {
         return false;
@@ -973,9 +993,7 @@ fn is_builtin_record_member(
         line: row as u32,
         character: super::byte_col_to_utf16_col(line, member.start_position().column),
     };
-    type_resolver
-        .resolve_type(&receiver, position)
-        .is_some_and(|declaration| declaration.type_name.eq_ignore_ascii_case("Record"))
+    type_resolver.is_record_receiver(&receiver, position, above)
 }
 
 /// Whether `member` is `AsInteger`, the method every enum value has. No other
@@ -1030,10 +1048,6 @@ fn is_object_name(node: Node, declaration: Node) -> bool {
     }
 
     matches!(node.kind(), "identifier" | "quoted_identifier" | "string")
-}
-
-fn has_ancestor_kind(node: Node, kind: &str) -> bool {
-    super::has_ancestor_kind(node, kind)
 }
 
 /// Classify a `key_declaration` name node based on the keyword child of the declaration.
@@ -1309,6 +1323,36 @@ mod tests {
             .filter(|&(line, col, len, _)| token_text_at(source, line, col, len) == Some(text))
             .map(|(_, _, _, token_type)| token_type)
             .collect()
+    }
+
+    #[test]
+    fn a_local_receiver_stops_shadowing_the_record_in_the_next_procedure() {
+        let src = r#"codeunit 50100 Posting
+{
+    var
+        Entry: Record Customer;
+
+    procedure First()
+    var
+        Entry: Codeunit Worker;
+    begin
+        if Entry.FindFirst() then
+            Message('Found');
+    end;
+
+    procedure Second()
+    begin
+        Entry.FindFirst();
+    end;
+}"#;
+        let parsed = AlParser::parse_quick(src);
+        let tokens = extract_semantic_tokens(&parsed.tree, src);
+        assert_eq!(
+            token_types_for_text(src, &tokens, "FindFirst"),
+            [token_types::FUNCTION, token_types::BUILTIN_FUNCTION],
+        );
+        assert_token_type_for_text(src, &tokens, "Entry", token_types::GLOBAL_VARIABLE);
+        assert_token_type_for_text(src, &tokens, "Entry", token_types::LOCAL_VARIABLE);
     }
 
     /// A quoted name in an expression is a field or a variable. It was sent

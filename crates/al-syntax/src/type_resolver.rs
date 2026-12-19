@@ -200,7 +200,34 @@ impl<'a> TypeResolver<'a> {
     /// object of `position`, so results are cached per (procedure, object)
     /// node-id pair for the lifetime of this resolver.
     fn scoped_variables(&self, position: Position) -> Rc<ScopeVariables> {
-        let proc_node = self.find_enclosing_procedure(position);
+        self.variables_in_procedure(position, self.find_enclosing_procedure(position))
+    }
+
+    /// The token walk already has the entire path to this member. Reuse it
+    /// instead of locating this position in the tree again for each call.
+    pub(crate) fn is_record_receiver(
+        &self,
+        name: &str,
+        position: Position,
+        ancestors: &[Node<'a>],
+    ) -> bool {
+        let procedure = ancestors.iter().rev().copied().find(|node| {
+            matches!(
+                node.kind(),
+                "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
+            )
+        });
+        self.variables_in_procedure(position, procedure)
+            .iter()
+            .find(|variable| variable.name.is_identifier(name))
+            .is_some_and(|variable| variable.type_name.eq_ignore_ascii_case("Record"))
+    }
+
+    fn variables_in_procedure(
+        &self,
+        position: Position,
+        proc_node: Option<Node<'a>>,
+    ) -> Rc<ScopeVariables> {
         let object = self.find_enclosing_object(position);
         let key = (proc_node.map(|n| n.id()), object.map(|n| n.id()));
         if let Some(cached) = self.scope_cache.borrow().get(&key) {
