@@ -424,19 +424,22 @@ pub fn url_for_log(url: &str) -> String {
         }
     }
     // Not a URL with a host: keep the text up to the first `/` or `\` after
-    // the scheme. An `@` anywhere before the query hides everything before it,
-    // as a password with a `/` in it ends the authority early.
+    // the scheme. An `@` after that point can follow a password with a `/` in
+    // it, where the host cannot be told apart, so nothing past the scheme is
+    // kept.
     let (scheme, rest) = match url.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), url),
     };
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (user, rest) = match rest.rfind('@') {
-        Some(at) => ("***@", &rest[at + 1..]),
-        None => ("", rest),
-    };
-    let host = rest.split(['/', '\\']).next().unwrap_or_default();
-    format!("{scheme}{user}{host}")
+    let authority = rest.split(['/', '\\']).next().unwrap_or_default();
+    if rest[authority.len()..].contains('@') {
+        return format!("{scheme}***");
+    }
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}***@{}", &authority[at + 1..]),
+        None => format!("{scheme}{authority}"),
+    }
 }
 
 /// `error` with its URL reduced as [`url_for_log`] reduces it, so neither the
@@ -1131,6 +1134,19 @@ mod tests {
         assert_eq!(url_for_log("https://feed.example"), "https://feed.example");
         assert_eq!(url_for_log("http://h?KEY#F"), "http://h");
         assert_eq!(url_for_log(r"http://h\PATHMARK"), "http://h");
+        assert_eq!(url_for_log("feed.example/a@PATHMARK/b"), "***");
+        assert_eq!(
+            url_for_log("https://feed.example:x/a@PATHMARK"),
+            "https://***"
+        );
+        assert_eq!(
+            url_for_log("https://user:PA/SS@feed.example/p"),
+            "https://***"
+        );
+        assert_eq!(
+            url_for_log("user:PASSMARK@feed.example:x/p"),
+            "***@feed.example:x"
+        );
     }
 
     #[test]
