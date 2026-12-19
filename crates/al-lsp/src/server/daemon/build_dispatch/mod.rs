@@ -8,6 +8,7 @@ mod free_ids;
 mod nuget_release;
 pub(in crate::server::daemon) use nuget_release::dispatch_environment_version;
 mod symbols_auth;
+pub(in crate::server::daemon) use symbols_auth::announce_sign_in;
 mod tests_dispatch;
 mod xliff;
 
