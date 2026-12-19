@@ -339,7 +339,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
 
 /// A daemon answers once, after sign-in. Only a terminal can show a code
 /// while it is still useful. The CLI closes its startup pipe before dispatch.
-fn daemon_sign_in_mode() -> al_symbols::oauth::SignInMode {
+pub(in crate::server::daemon) fn daemon_sign_in_mode() -> al_symbols::oauth::SignInMode {
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
         al_symbols::oauth::SignInMode::Auto

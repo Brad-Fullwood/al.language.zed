@@ -99,8 +99,9 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   case. Other locales and the full SQL collation are unverified. Date filters
   use US English. Filter expressions allow up to 64 nested groups.
 - In the interpreter, an interface variable and its assigned codeunit share the same state.
-  Calls through an empty interface and assignments from enums are unsupported. The test
-  router still sends tests that call through an interface to Business Central.
+  Clearing the interface removes its reference. The interpreter cannot call an empty
+  interface or handle enum implementations, arrays of interfaces or the `is` operator.
+  The test router sends tests that call through an interface to Business Central.
 - Record marks belong to one variable. Copy and TransferFields support one
   argument on the same persistent table. Sharing temporary records and
   mapping fields across different tables are reported as unsupported.

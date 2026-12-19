@@ -406,17 +406,7 @@ pub(super) async fn acquire_bc_token(
     match al_bc::http_auth::access_token_for_tenant(Some(&config.tenant)) {
         Ok(Some(token)) => Ok(token),
         Ok(None) => {
-            // A daemon request that carried no access token (none at all, or
-            // only a username and password) has nobody to answer
-            // a browser or device code prompt: it waited out the CLI's 30 s
-            // deadline. Standard route checked: the OAuth cache
-            // with Auto sign-in. It is kept for the cached token and its
-            // refresh, and sign-in is switched off for this case.
-            let sign_in = if al_bc::http_auth::daemon_request_lacks_access_token() {
-                al_symbols::oauth::SignInMode::CachedOnly
-            } else {
-                al_symbols::oauth::SignInMode::Auto
-            };
+            let sign_in = debug_sign_in_mode();
             let client = reqwest::Client::new();
             let settings = workspace
                 .project
@@ -456,6 +446,17 @@ pub(super) async fn acquire_bc_token(
             error_codes::INVALID_PARAMS,
             format!("Invalid bearer-token environment: {error}"),
         )),
+    }
+}
+
+/// A tokenless CLI request cannot answer a prompt, even if the daemon
+/// has a terminal. Other callers can use the standard daemon sign-in
+/// policy, which allows a prompt only when stderr can show the code.
+fn debug_sign_in_mode() -> al_symbols::oauth::SignInMode {
+    if al_bc::http_auth::daemon_request_lacks_access_token() {
+        al_symbols::oauth::SignInMode::CachedOnly
+    } else {
+        super::build_dispatch::daemon_sign_in_mode()
     }
 }
 
@@ -1438,6 +1439,21 @@ pub(super) async fn dispatch_debug(
 #[cfg(test)]
 mod token_failure_tests {
     use super::token_failure;
+
+    /// Outside the task-local CLI request scope, debugger calls still
+    /// need a terminal to show a device code before the request returns.
+    #[test]
+    fn debugger_sign_in_outside_a_cli_request_needs_a_terminal() {
+        use al_symbols::oauth::SignInMode;
+        use std::io::IsTerminal;
+        assert!(!al_bc::http_auth::daemon_request_lacks_access_token());
+        let expected = if std::io::stderr().is_terminal() {
+            SignInMode::Auto
+        } else {
+            SignInMode::CachedOnly
+        };
+        assert_eq!(super::debug_sign_in_mode(), expected);
+    }
 
     #[test]
     fn only_a_missing_cached_sign_in_reads_as_missing_credentials() {

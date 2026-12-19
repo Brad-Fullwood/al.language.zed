@@ -248,7 +248,8 @@ shows the scheme, host and port of a feed or server URL. It omits user details, 
 and fragments. HTTP errors use the same shortened URL. A sign-in message, which can hold a
 device code, goes to the editor (`window/showMessage`), the `messages` of an `authenticate`
 answer or a terminal on stderr. The log records only that a message was sent. With no terminal, daemon
-login and server symbol downloads use the sign-in cache and can refresh it. If sign-in is needed,
+login, debug requests and server symbol downloads use the sign-in cache and can refresh it.
+If sign-in is needed,
 run `al-explorer authenticate login --ask-tenant` in a terminal and retry the request.
 A daemon request that does not decode
 is logged by the class and position of the error and its numeric id. State that
