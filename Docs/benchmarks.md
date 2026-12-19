@@ -60,7 +60,8 @@ proprietary package download in CI.
 | Benchmark id | Hot path |
 |--------------|----------|
 | `symbols/cold_load_parse_index` | Parse scalable synthetic SymbolReference JSON + index it |
-| `symbols/cold_load_app_archive` | Read and validate a representative NAVX/ZIP `.app`, parse its manifest/symbols, and index it |
+| `symbols/read_small_archive` | Read the 5,231-byte fixture through the package loader, including source indexing, with the disk symbol cache disabled |
+| `symbols/recall_small_archive` | Load the same fixture with a warm disk symbol cache and a fresh in-memory index |
 | `symbols/warm_lookup/get_by_name` | Object lookup by name (hash) |
 | `symbols/warm_lookup/find_by_name` | First-match lookup by name |
 | `symbols/warm_lookup/get_by_id` | Object lookup by `(kind, id)` |

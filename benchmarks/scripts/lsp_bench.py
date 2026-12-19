@@ -352,6 +352,7 @@ class LspClient:
 
     def _read_loop(self):
         f = self.proc.stdout
+        assert f is not None  # Popen uses PIPE for both streams.
         while self._alive:
             headers = {}
             while True:
@@ -412,6 +413,7 @@ class LspClient:
         header = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
         with self._lock:
             try:
+                assert self.proc.stdin is not None
                 self.proc.stdin.write(header + data)
                 self.proc.stdin.flush()
             except (BrokenPipeError, ValueError):
@@ -491,6 +493,7 @@ class LspClient:
             # state, then finishes Server::serve when its framed stdin reaches
             # EOF. Keeping the parent pipe open while waiting for the child is
             # therefore a client/server deadlock, not a slow server shutdown.
+            assert self.proc.stdin is not None
             self.proc.stdin.close()
             result["stdinClosed"] = True
         except Exception as error:
@@ -512,6 +515,72 @@ class LspClient:
             4,
         )
         return result
+
+
+def probe_size(name, result):
+    """Reject empty or malformed replies even when the warmup succeeded."""
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if name == "hover":
+        contents = result.get("contents") if isinstance(result, dict) else None
+        parts = contents if isinstance(contents, list) else [contents]
+        return int(any(text(p.get("value") if isinstance(p, dict) else p) for p in parts))
+    if name == "completion" and isinstance(result, dict):
+        result = result.get("items")
+    values = result if isinstance(result, list) else [result]
+    rows = [row for row in values if isinstance(row, dict) and row]
+    if not rows or len(rows) != len(values):
+        return 0
+    if name == "completion":
+        # Microsoft EditorServices wraps some completion labels with details.
+        for row in rows:
+            label = row.get("label")
+            if not text(label.get("label") if isinstance(label, dict) else label):
+                return 0
+    if name in ("documentSymbol", "workspaceSymbol") and not all(
+        text(row.get("name")) for row in rows
+    ):
+        return 0
+    if name == "definition":
+        for row in rows:
+            target = "targetUri" in row
+            if not text(row.get("targetUri" if target else "uri")):
+                return 0
+            span = row.get("targetRange" if target else "range")
+            if not isinstance(span, dict):
+                return 0
+            positions = []
+            for key in ("start", "end"):
+                pos = span.get(key)
+                if not isinstance(pos, dict):
+                    return 0
+                pair = (pos.get("line"), pos.get("character"))
+                if not all(type(value) is int and value >= 0 for value in pair):
+                    return 0
+                positions.append(pair)
+            if positions[1] < positions[0]:
+                return 0
+    return len(rows)
+
+
+def measure_probe(cli, name, method, params, iterations, timeout):
+    samples = []
+    sizes = []
+    errors = 0
+    for i in range(iterations):
+        reply, ms = cli.request(method, params, timeout=timeout)
+        size = 0
+        if isinstance(reply, dict) and "error" not in reply:
+            size = probe_size(name, reply.get("result"))
+        sizes.append(size)
+        if not size:
+            errors += 1
+        elif i > 0:  # Discard the warmup, including its timing.
+            samples.append(ms)
+    entry = summarize(samples) or {"n": 0}
+    entry.update(method=method, result_size=sizes[0], measured_sizes=sizes[1:], errors=errors)
+    return entry
 
 
 def summarize(samples):
@@ -754,7 +823,7 @@ def main():
         )
         if diag is not None:
             diagnostic_phase = "post_open"
-    if diag is None:
+    if diag is None or diag_ts is None:
         out["first_diagnostic_ms"] = None
         out["notes"].append(f"no publishDiagnostics within {args.diag_timeout}s — GAP")
     else:
@@ -789,12 +858,13 @@ def main():
                     (readiness_evidence_ts - lifecycle_start) * 1000.0,
                     4,
                 )
-                if found
+                if found and readiness_evidence_ts is not None
                 else None
             ),
         }
 
-    if out.get("first_diagnostic_ms") is not None:
+    diagnostic_ms = out.get("first_diagnostic_ms")
+    if diagnostic_ms is not None:
         lifecycle_ready_ms = (lifecycle_ready - lifecycle_start) * 1000.0
         readiness_evidence_ms = (
             (readiness_evidence_ts - lifecycle_start) * 1000.0
@@ -805,7 +875,7 @@ def main():
             out["initialize_ms"]
             + max(
                 lifecycle_ready_ms,
-                out["first_diagnostic_ms"],
+                diagnostic_ms,
                 readiness_evidence_ms,
             ),
             4,
@@ -835,34 +905,8 @@ def main():
 
     loads = []
     for name, method, params in probes:
-        samples = []
-        result_size = None
-        errors = 0
         loads.append(loadavg())
-        for i in range(args.iterations):
-            r, ms = cli.request(method, params, timeout=args.req_timeout)
-            if r is None:
-                errors += 1
-                continue
-            if "error" in r:
-                errors += 1
-                continue
-            if i == 0:
-                res = r.get("result")
-                if isinstance(res, list):
-                    result_size = len(res)
-                elif isinstance(res, dict) and isinstance(res.get("items"), list):
-                    result_size = len(res["items"])
-                elif res is None:
-                    result_size = 0
-                else:
-                    result_size = 1
-            if i > 0:  # discard warmup
-                samples.append(ms)
-        entry = summarize(samples) or {"n": 0}
-        entry["method"] = method
-        entry["result_size"] = result_size
-        entry["errors"] = errors
+        entry = measure_probe(cli, name, method, params, args.iterations, args.req_timeout)
         out["requests"][name] = entry
 
     out["shutdown"] = cli.close()
@@ -912,7 +956,7 @@ def main():
     expected_samples = args.iterations - 1
     for name, entry in out["requests"].items():
         if entry.get("errors") != 0:
-            invalid_reasons.append(f"{name} returned {entry.get('errors')} errors/timeouts")
+            invalid_reasons.append(f"{name} returned {entry.get('errors')} errors, timeouts or empty replies")
         if entry.get("n") != expected_samples:
             invalid_reasons.append(
                 f"{name} recorded {entry.get('n', 0)} measured samples; expected {expected_samples}"

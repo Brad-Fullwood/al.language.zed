@@ -121,10 +121,12 @@ enables the semantic diagnostic trace, and waits for a successful
 `semantic analysis complete` event before probes. Its earlier phase-one
 diagnostic is recorded separately and cannot masquerade as semantic readiness.
 
-**Non-empty probes and honest teardown.** Every request family discards one
-warmup and must produce the requested number of error-free samples with a
-non-empty warmup result. Both legs must complete the standard `shutdown`
-request; the client must then send `exit` and close stdin. Native must log the
+**Probe results and shutdown.** The client checks the warmup and every timed
+reply. It rejects errors, empty results and malformed completion, symbol or
+hover rows. The output records timed result counts in `measured_sizes`. The
+symbol benchmark also checks that each search returns the same number of
+named results as its warmup. Both servers must complete the standard
+`shutdown` request. The client then sends `exit` and closes stdin. Native must log the
 exit notification and exit 0 with no forced kill, warning, error, post-exit
 work, or missing semantic evidence. The Microsoft host currently completes the
 shutdown request but remains alive after the client sends `exit` and EOF; only

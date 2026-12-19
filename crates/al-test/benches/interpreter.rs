@@ -13,53 +13,29 @@ use al_runtime::interpreter::value::{Decimal, Value};
 use al_runtime::mock::record::MockRecord;
 use al_runtime::stubs;
 
-// Tight loop of integer and decimal arithmetic via the dispatch layer's
-// inline builtins: repeated addition, subtraction, and modulo via
-// Value arithmetic.  The 1000-iteration accumulation is done inside
-// a single `b.iter` call so Criterion measures the amortised per-loop cost.
+// Measure the numeric Value operations separately from rendering and
+// dispatch. Keep the input opaque so these fixed-size loops do real work.
 fn bench_arithmetic(c: &mut Criterion) {
-    // Pre-allocate values that will be reused on every iteration.
-    let base_int = Value::Integer(0);
-    let step_int = Value::Integer(7);
-    let base_dec = Value::Decimal(Decimal::ZERO);
-    let step_dec = Value::Decimal(Decimal::new(35, 1));
-
-    c.bench_function("arithmetic/integer_accumulate_1000", |b| {
+    c.bench_function("arithmetic/integer_add_1000", |b| {
+        let step = Value::Integer(7);
         b.iter(|| {
-            let mut acc = base_int.clone();
+            let mut acc = Value::Integer(0);
             for _ in 0..1000 {
-                // Simulate integer addition: call the Format builtin so we
-                // exercise the dispatch table + value rendering hot-path.
-                let result = dispatch_call(
-                    None,
-                    "format",
-                    vec![black_box(acc.clone())],
-                    // Pure-logic ctx without a workspace — Format never needs one.
-                    &mut DispatchCtx::new_pure(al_workspace::Workspace::new().file_index),
-                );
-                if let Value::Integer(n) = &acc {
-                    acc = Value::Integer(
-                        n + if let Value::Integer(s) = &step_int {
-                            *s
-                        } else {
-                            1
-                        },
-                    );
+                if let (Value::Integer(n), Value::Integer(s)) = (&mut acc, black_box(&step)) {
+                    *n += *s;
                 }
-                black_box(result);
             }
             black_box(acc)
         });
     });
 
-    c.bench_function("arithmetic/decimal_accumulate_1000", |b| {
+    c.bench_function("arithmetic/decimal_add_1000", |b| {
+        let step = Value::Decimal(Decimal::new(35, 1));
         b.iter(|| {
-            let mut acc = base_dec.clone();
+            let mut acc = Value::Decimal(Decimal::ZERO);
             for _ in 0..1000 {
-                if let Value::Decimal(n) = &acc {
-                    if let Value::Decimal(s) = &step_dec {
-                        acc = Value::Decimal(*n + *s);
-                    }
+                if let (Value::Decimal(n), Value::Decimal(s)) = (&mut acc, black_box(&step)) {
+                    *n += *s;
                 }
             }
             black_box(acc)
@@ -73,7 +49,18 @@ fn bench_string_ops(c: &mut Criterion) {
     let medium = "The quick brown fox jumps over the lazy dog. ".repeat(10);
     let large = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(100);
 
+    let mut ctx = DispatchCtx::new_pure(al_workspace::Workspace::new().file_index);
     let mut group = c.benchmark_group("string_ops");
+    group.bench_function("Format/integer", |b| {
+        b.iter(|| {
+            black_box(dispatch_call(
+                None,
+                "Format",
+                vec![Value::Integer(black_box(7000))],
+                &mut ctx,
+            ))
+        });
+    });
 
     for (label, s) in [("small", &small), ("medium", &medium), ("large", &large)] {
         let fmt_str = "Result: %1, Again: %2, Third: %3".to_string();
@@ -92,7 +79,6 @@ fn bench_string_ops(c: &mut Criterion) {
                     )
                 },
                 |(fmt, a1, a2, a3)| {
-                    let mut ctx = DispatchCtx::new_pure(al_workspace::Workspace::new().file_index);
                     black_box(dispatch_call(
                         None,
                         "StrSubstNo",
@@ -114,7 +100,6 @@ fn bench_string_ops(c: &mut Criterion) {
             b.iter_batched(
                 || Value::Text(s.clone()),
                 |val| {
-                    let mut ctx = DispatchCtx::new_pure(al_workspace::Workspace::new().file_index);
                     black_box(dispatch_call(
                         None,
                         "CopyStr",
@@ -138,7 +123,6 @@ fn bench_string_ops(c: &mut Criterion) {
             b.iter_batched(
                 || (Value::Text(s.clone()), Value::Text(needle.clone())),
                 |(haystack, n)| {
-                    let mut ctx = DispatchCtx::new_pure(al_workspace::Workspace::new().file_index);
                     black_box(dispatch_call(None, "IndexOf", vec![haystack, n], &mut ctx))
                 },
                 BatchSize::SmallInput,
@@ -150,10 +134,7 @@ fn bench_string_ops(c: &mut Criterion) {
         group.bench_function(format!("Format/{label}"), |b| {
             b.iter_batched(
                 || Value::Text(s.clone()),
-                |val| {
-                    let mut ctx = DispatchCtx::new_pure(al_workspace::Workspace::new().file_index);
-                    black_box(dispatch_call(None, "Format", vec![val], &mut ctx))
-                },
+                |val| black_box(dispatch_call(None, "Format", vec![val], &mut ctx)),
                 BatchSize::SmallInput,
             );
         });

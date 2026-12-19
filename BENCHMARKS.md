@@ -88,8 +88,9 @@ separately rather than compared with that opaque total.
 ## LSP medians
 
 The same stdio JSON-RPC client drove both servers on the 40-file medium project.
-Each request has one discarded warmup and 10 measured, non-empty, error-free
-samples.
+Each request had one discarded warmup and 10 measured samples without a
+protocol error. The July harness recorded the result count only for the
+warmup. It cannot establish whether every timed response contained data.
 
 | Measure | Native `al-lsp` | Microsoft EditorServices |
 |---|---:|---:|
@@ -113,8 +114,8 @@ forced termination.
 
 The native-only symbol benchmark ingested six packages and 11,799 symbols in
 692.546 ms cold; seven fresh-daemon warm recalls had a 483.382 ms median.
-Six measured searches returned non-empty results with medians from 2.924 ms to
-11.488 ms. Microsoft exposes no equivalent isolated index API, so no comparative
+Each query had six measured searches. Medians ranged from 2.924 ms to
+11.488 ms. Only the warmup had a recorded result count. Microsoft exposes no equivalent isolated index API, so no comparative
 ratio is claimed.
 
 Full methodology, qualifications, exact binary/package hashes, samples, and

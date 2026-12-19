@@ -249,6 +249,36 @@ def summarize(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def measure_search(query: str) -> dict[str, Any]:
+    query_samples = []
+    hits = None
+    for index in range(N_QUERY):
+        elapsed_ms, process = run_checked(
+            ["search", query, "--limit", "20", "--json"]
+        )
+        data = parse_json(process, f"search {query!r}")
+        items = data
+        if isinstance(data, dict):
+            if data.get("complete") is False:
+                raise RuntimeError(f"search {query!r} sample {index} returned incomplete results")
+            items = data.get("items", data.get("results"))
+        if not isinstance(items, list) or not items or not all(
+            isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip()
+            for item in items
+        ):
+            raise RuntimeError(f"search {query!r} sample {index} returned no usable rows")
+        if index == 0:
+            hits = len(items)
+        else:
+            if len(items) != hits:
+                raise RuntimeError(f"search {query!r} result count changed from {hits} to {len(items)}")
+            query_samples.append(sample(elapsed_ms))
+    return {
+        **summarize(query_samples),
+        "resultCount": hits,
+    }
+
+
 def main() -> int:
     if N_WARM < 2:
         raise RuntimeError("AL_BENCH_SYMBOL_WARM_RUNS must be at least 2")
@@ -320,26 +350,8 @@ def main() -> int:
             raise RuntimeError("warm search daemon loaded a different package set")
         result["search"] = {}
         for query in QUERIES:
-            query_samples = []
-            hits = None
-            for index in range(N_QUERY):
-                elapsed_ms, process = run_checked(
-                    ["search", query, "--limit", "20", "--json"]
-                )
-                data = parse_json(process, f"search {query!r}")
-                items = data if isinstance(data, list) else data.get("results")
-                if not isinstance(items, list):
-                    raise RuntimeError(
-                        f"search {query!r} returned an unexpected JSON shape: {data!r}"
-                    )
-                if index == 0:
-                    hits = len(items)
-                else:
-                    query_samples.append(sample(elapsed_ms))
-            result["search"][query] = {
-                **summarize(query_samples),
-                "resultCount": hits,
-            }
+            result["search"][query] = measure_search(query)
+            hits = result["search"][query]["resultCount"]
             print(
                 f"  {query!r}: median "
                 f"{result['search'][query]['medianMs']:.1f} ms hits={hits}"

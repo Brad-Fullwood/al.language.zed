@@ -81,7 +81,9 @@ bridge, and receiver-sensitive built-in language services.
 
 `lsp_bench.py` drives both servers through one stdio client, identical source
 and cursor positions, and 11 requests per operation (one discarded warmup and
-10 measured samples). All measured probes were non-empty and error-free.
+10 measured samples). The recorded runs show no request errors. Only the
+warmup recorded a result count, so an empty timed reply would have gone
+undetected.
 
 | Measure | Native `al-lsp` | Microsoft EditorServices |
 |---|---:|---:|
@@ -119,7 +121,8 @@ Raw evidence:
 
 The native diagnostic ingested six packages and 11,799 symbols in 692.546 ms
 cold. Seven fresh-daemon warm recalls ranged from 462.373 to 499.995 ms with a
-483.382 ms median. Six measured runs for each query returned non-empty results:
+483.382 ms median. The medians below use six measured runs per query. The
+result counts come from the discarded warmup.
 
 | Query | Median | Results |
 |---|---:|---:|
