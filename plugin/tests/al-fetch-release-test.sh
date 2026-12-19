@@ -384,6 +384,51 @@ scenario_interrupted_install() {
 	pass "an interrupted install is replaced and cleaned up, and a working install is kept"
 }
 
+# A failed repair must not leave a known-bad executable on the MCP path.
+scenario_failed_repair() {
+	local data="$work/data-damaged" stage="$work/stage-damaged" pin actual status path
+	local AL_PIN_RELEASE_TAG=v1
+	export AL_PIN_RELEASE_TAG
+	serve_release "$stage" intact
+	pin="$(sha256_of "$serve_dir/binary-checksums.txt")"
+	run_fetch "$data" >"$work/initial.out" 2>&1
+	ln -s "$data/bin" "$work/damaged-alias"
+	printf '#!/bin/sh\necho damaged >&2\necho REJECTED\n' >"$data/bin/al-lsp"
+	mv "$serve_dir/binary-checksums.txt" "$work/offline"
+	fetch_path="$work/damaged-alias:$test_path" run_fetch_pinned "$data" "$pin" >"$work/failed-repair.out" 2>&1
+	for path in "$test_path" "$data/bin:$test_path" "$work/damaged-alias:$test_path"; do
+		status=0
+		actual="$(CLAUDE_PLUGIN_DATA="$data" PATH="$path" bash "$bin_script" al-lsp mcp 2>"$work/damaged.err")" || status="$?"
+		if [ "$status" -ne 127 ] || [ -n "$actual" ]; then
+			fail "failed repair ran a rejected MCP executable (exit $status, stdout '$actual')"
+		fi
+		if CLAUDE_PLUGIN_DATA="$data" PATH="$path" bash "$bin_script" --resolve >/dev/null; then
+			fail "failed repair still resolved the rejected tools"
+		fi
+	done
+	mv "$work/offline" "$serve_dir/binary-checksums.txt"
+	run_fetch "$data" >"$work/recovered.out" 2>&1
+	actual="$(CLAUDE_PLUGIN_DATA="$data" PATH="$work/damaged-alias:$test_path" bash "$bin_script" al-lsp mcp)"
+	[ "$actual" = 'lsp intact' ] || fail "retry did not restore the verified MCP executable"
+	# The same protection applies to a damaged older tag when a filesystem
+	# error prevents quarantine by rename.
+	AL_PIN_RELEASE_TAG=v2
+	printf '#!/bin/sh\necho REJECTED\n' >"$data/bin/al-lsp"
+	mkdir -p "$work/no-rename"
+	printf '#!/bin/sh\nexit 1\n' >"$work/no-rename/mv"
+	chmod +x "$work/no-rename/mv"
+	fetch_path="$work/no-rename:$test_path" run_fetch_pinned "$data" "$pin" >"$work/rename-refused.out" 2>&1
+	[ -d "$data/bin/.al-rejected" ] || fail "unmovable cache not disabled"
+	status=0
+	actual="$(CLAUDE_PLUGIN_DATA="$data" PATH="$work/damaged-alias:$test_path" bash "$bin_script" al-lsp mcp 2>"$work/rejected.err")" || status="$?"
+	if [ "$status" -ne 127 ] || [ -n "$actual" ]; then
+		fail "unmovable damaged tools executed"
+	fi
+	run_fetch "$data" >"$work/repaired.out" 2>&1
+	[ "$("$data/bin/al-lsp")" = "lsp intact" ] || fail "could not recover a disabled cache"
+	pass "failed repair blocks rejected tools on PATH and in the managed cache until a verified retry"
+}
+
 scenario_managed_upgrade() {
 	local data="$work/data-upgrade" stage="$work/stage-upgrade" before out shim="$work/shim"
 	local AL_PIN_RELEASE_TAG=v1
@@ -816,6 +861,7 @@ scenario_cargo_target_dir() {
 }
 
 scenario_managed_upgrade
+scenario_failed_repair
 scenario_symlink_member
 scenario_directory_member
 scenario_failed_install_step

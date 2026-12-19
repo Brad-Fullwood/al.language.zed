@@ -50,7 +50,7 @@ esac
 # gives the CLI and the daemon different builds.
 has_pair() {
 	local dir="$1" name
-	[ -n "$dir" ] && [ -d "$dir" ] || return 1
+	[ -n "$dir" ] && [ -d "$dir" ] && [ ! -e "$dir/.al-rejected" ] || return 1
 	for name in al-explorer al-lsp; do
 		if [ ! -x "$dir/$name" ] && [ ! -x "$dir/$name.exe" ]; then
 			return 1

@@ -95,7 +95,7 @@ data_dir="${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/al-bc}"
 bin_dir="$data_dir/bin"
 
 have_pair() {
-	[ -x "$1/al-explorer" ] && [ -x "$1/al-lsp" ]
+	[ ! -e "$1/.al-rejected" ] && [ -x "$1/al-explorer" ] && [ -x "$1/al-lsp" ]
 }
 
 # The install advice puts bin on PATH. Compare directory identity so a
@@ -255,7 +255,7 @@ cache_matches() (
 	cd "$bin_dir" || return 1
 	have_pair . || return 1
 	[ -f .al-checksums ] && [ ! -L .al-checksums ] || return 1
-	[ "$(sha256_of .al-checksums)" = "$AL_PIN_CHECKSUMS_SHA256" ] || return 1
+	[ "$(sha256_of .al-checksums)" = "$1" ] || return 1
 	local unexpected listed actual
 	unexpected="$(find . ! -type f ! -type d)" || return 1
 	[ -z "$unexpected" ] || return 1
@@ -276,16 +276,36 @@ cache_matches() (
 	fi
 )
 
-if [ -f "$bin_dir/.al-pin" ] && [ ! -L "$bin_dir/.al-pin" ] &&
-	IFS=' ' read -r installed_digest installed_tag <"$bin_dir/.al-pin" &&
-	[ "$installed_tag" = "$AL_PIN_RELEASE_TAG" ]; then
-	if [[ "$installed_digest" =~ ^[a-f0-9]{64}$ ]] && [ "$installed_digest" != "$AL_PIN_CHECKSUMS_SHA256" ]; then
-		report "refusing to replace release $installed_tag with a different listing digest for the same tag. Nothing was downloaded"
-		exit 0
-	fi
-	if [ "$installed_digest" = "$AL_PIN_CHECKSUMS_SHA256" ] && cache_matches >/dev/null 2>&1; then
-		log "verified $AL_PIN_RELEASE_TAG in $bin_dir; nothing to download"
-		exit 0
+# Verify even the previous generation before relying on it as a fallback.
+# A release that passed this check stays available through a failed upgrade.
+# The resolver also finds bin via PATH, so move a rejected generation out
+# of that directory under the install lock *before* any network attempt.
+if [ -e "$bin_dir/.al-pin" ] || [ -L "$bin_dir/.al-pin" ] ||
+	[ -e "$bin_dir/.al-checksums" ] || [ -L "$bin_dir/.al-checksums" ]; then
+	if [ -f "$bin_dir/.al-pin" ] && [ ! -L "$bin_dir/.al-pin" ] &&
+		IFS=' ' read -r installed_digest installed_tag <"$bin_dir/.al-pin" &&
+		[[ "$installed_digest" =~ ^[a-f0-9]{64}$ ]] && [ -n "$installed_tag" ] &&
+		cache_matches "$installed_digest" >/dev/null 2>&1; then
+		if [ "$installed_tag" = "$AL_PIN_RELEASE_TAG" ]; then
+			if [ "$installed_digest" != "$AL_PIN_CHECKSUMS_SHA256" ]; then
+				report "refusing to replace release $installed_tag with a different listing digest for the same tag. Nothing was downloaded"
+				exit 0
+			fi
+			log "verified $AL_PIN_RELEASE_TAG in $bin_dir; nothing to download"
+			exit 0
+		fi
+	else
+		if ! rejected="$(mktemp -d "$data_dir/rejected.XXXXXXXX")" ||
+			! mv "$bin_dir" "$rejected/bin"; then
+			# A failed rename must not let the resolver run this pair.
+			if ! mkdir -p "$bin_dir/.al-rejected"; then
+				report "could not isolate or mark damaged tools at $bin_dir. Remove it from PATH and check its permissions"
+				exit 0
+			fi
+			report "disabled damaged tools at $bin_dir. Check its permissions before retrying"
+			exit 0
+		fi
+		log "moved damaged tools to $rejected/bin"
 	fi
 fi
 

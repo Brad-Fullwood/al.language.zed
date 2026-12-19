@@ -323,6 +323,10 @@ the MCP server uses `al-bin.sh`, which only searches locally.
 3. The installer checks the tag and digest in `bin/.al-pin`. It verifies
    `bin/.al-checksums` against the pinned digest and every installed file
    against that listing. A matching cache needs no network access.
+   If verification fails, the installer moves the damaged copy into a
+   `rejected.*` directory before attempting a download. If the move fails,
+   it marks the directory with `.al-rejected` so the launcher skips it.
+   A verified older copy stays available if an upgrade fails.
 4. For a new tag, an unmarked cache or damaged files, the installer fetches
    `binary-checksums.txt` over HTTPS. It checks the listing against the
    pinned SHA-256 before downloading the platform archive. It refuses a
