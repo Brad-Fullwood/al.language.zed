@@ -480,10 +480,10 @@ installer offers.
 
 ### A released version
 
-Use the [v0.5.2 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.2)
+Use the [v0.5.3 release](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.3)
 for both the extension and the command-line tools.
 
-1. Run `git clone --recurse-submodules --branch v0.5.2 https://github.com/Brad-Fullwood/al.language.zed`.
+1. Run `git clone --recurse-submodules --branch v0.5.3 https://github.com/Brad-Fullwood/al.language.zed`.
 2. If you used `make install` before, quit Zed and move the `dev` folder out of the
    extension's work directory. On Linux the default is `~/.local/share/zed/extensions/work/al/dev`.
    On macOS it is `~/Library/Application Support/Zed/extensions/work/al/dev`.
@@ -607,7 +607,7 @@ description, and [examples/zed-settings.jsonc](examples/zed-settings.jsonc) is a
 architecture rules (`AL-NL*`/`AL-NC*`) and the name and member binding errors `AL0118` and `AL0132`, which need no .NET bridge. Type checking and undeclared procedure calls still need `alc` or the bridge. For example, set `"AL-NL005": false` to disable the
 SetLoadFields rule. Microsoft's CodeAnalysis bridge is optional and adds to the native diagnostics.
 
-In v0.5.2 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
+In v0.5.3 no `lsp.al-lsp.settings` key autocompletes or validates as you type. The extension builds against Zed extension API 0.7.0 (`Cargo.toml`), so its settings-schema methods are compiled out. They sit behind the `zed_api_0_8` cfg in `src/lib.rs`, which `build.rs` sets only when `Cargo.lock` resolves the API to 0.8.0 or later. The settings still apply. Copy keys from the template above.
 
 ### Settings that need project trust
 
