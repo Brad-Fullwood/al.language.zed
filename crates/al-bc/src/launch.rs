@@ -402,20 +402,46 @@ pub fn without_user_info(server: &str) -> String {
     }
 }
 
-/// `url` for a log line or an error message: user information replaced by
-/// `***`, and the query and fragment dropped, as either can carry a signature
-/// or a token. The scheme, host, port and path stay.
+/// `url` for a log line or an error message: the scheme, host and port, with
+/// user information as `***`. The path, query and fragment are dropped, as a
+/// feed can carry its key in the path, a dev-packages or sign-in URL carries
+/// the tenant and environment there, and a query can carry a signature.
 #[must_use]
 pub fn url_for_log(url: &str) -> String {
-    let mut text = without_user_info(url);
-    if let Some(end) = text.find(['?', '#']) {
-        text.truncate(end);
+    let url = url.trim();
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let user = if parsed.username().is_empty() && parsed.password().is_none() {
+                ""
+            } else {
+                "***@"
+            };
+            let port = parsed
+                .port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+            return format!("{}://{user}{host}{port}", parsed.scheme());
+        }
     }
-    text
+    // Not a URL with a host: keep the text up to the first `/` or `\` after
+    // the scheme. An `@` anywhere before the query hides everything before it,
+    // as a password with a `/` in it ends the authority early.
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (user, rest) = match rest.rfind('@') {
+        Some(at) => ("***@", &rest[at + 1..]),
+        None => ("", rest),
+    };
+    let host = rest.split(['/', '\\']).next().unwrap_or_default();
+    format!("{scheme}{user}{host}")
 }
 
 /// `error` with its URL reduced as [`url_for_log`] reduces it, so neither the
-/// error's text nor a log line of it carries user information or a query.
+/// error's text nor a log line of it carries user information, a path or a
+/// query.
 #[must_use]
 pub fn reqwest_error_for_log(error: reqwest::Error) -> reqwest::Error {
     let Some(mut url) = error.url().cloned() else {
@@ -425,6 +451,7 @@ pub fn reqwest_error_for_log(error: reqwest::Error) -> reqwest::Error {
         let _ = url.set_password(None);
         let _ = url.set_username("***");
     }
+    url.set_path("");
     url.set_query(None);
     url.set_fragment(None);
     error.with_url(url)
@@ -1089,21 +1116,21 @@ mod tests {
     }
 
     #[test]
-    fn a_url_for_a_log_keeps_its_host_and_path_only() {
-        let mut url = url::Url::parse("https://feed.example/v3/index.json").unwrap();
+    fn a_url_for_a_log_keeps_its_scheme_host_and_port_only() {
+        let mut url = url::Url::parse("https://feed.example/PATHMARK/v3/index.json").unwrap();
         url.set_username("someone").unwrap();
         url.set_password(Some("PASSMARK")).unwrap();
         url.set_query(Some("sig=QUERYMARK"));
         url.set_fragment(Some("FRAGMARK"));
+        assert_eq!(url_for_log(url.as_str()), "https://***@feed.example");
+        assert_eq!(url_for_log("feed.example/a#b"), "feed.example");
         assert_eq!(
-            url_for_log(url.as_str()),
-            "https://***@feed.example/v3/index.json"
+            url_for_log("https://feed.example:8443/a"),
+            "https://feed.example:8443"
         );
-        assert_eq!(url_for_log("feed.example/a#b"), "feed.example/a");
-        assert_eq!(
-            url_for_log("https://feed.example/a"),
-            "https://feed.example/a"
-        );
+        assert_eq!(url_for_log("https://feed.example"), "https://feed.example");
+        assert_eq!(url_for_log("http://h?KEY#F"), "http://h");
+        assert_eq!(url_for_log(r"http://h\PATHMARK"), "http://h");
     }
 
     #[test]

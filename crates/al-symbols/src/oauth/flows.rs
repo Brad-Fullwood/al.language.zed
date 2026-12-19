@@ -670,11 +670,11 @@ mod tests {
         }
     }
 
-    /// A transport failure names the host and path. User information and the
-    /// query of the URL stay out of the log text.
+    /// A transport failure names the host and port. User information, the
+    /// path (which names the tenant) and the query stay out of the log text.
     #[tokio::test]
     async fn the_log_text_of_a_transport_failure_holds_no_url_secret() {
-        let mut url = url::Url::parse("http://127.0.0.1:9/tenant/oauth2/v2.0/token").unwrap();
+        let mut url = url::Url::parse("http://127.0.0.1:9/TENANTMARK/oauth2/v2.0/token").unwrap();
         url.set_username("someone").unwrap();
         url.set_password(Some("PASSMARK")).unwrap();
         url.set_query(Some("code=QUERYMARK"));
@@ -686,11 +686,8 @@ mod tests {
             .unwrap_err()
             .into();
         let text = error.log_text();
-        assert!(
-            text.contains("127.0.0.1:9/tenant/oauth2/v2.0/token"),
-            "{text}"
-        );
-        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK", "someone"] {
+        assert!(text.contains("127.0.0.1:9"), "{text}");
+        for marker in ["PASSMARK", "QUERYMARK", "FRAGMARK", "someone", "TENANTMARK"] {
             assert!(!text.contains(marker), "{marker} in {text}");
         }
     }
