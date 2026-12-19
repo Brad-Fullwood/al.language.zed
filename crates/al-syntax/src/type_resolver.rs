@@ -5,6 +5,7 @@
 //! parameters, and trigger-implicit variables (Rec, xRec, etc.).
 use super::types::SyntaxPosition as Position;
 use crate::IdentifierText;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use tracing::{debug, trace};
 use tree_sitter::{Node, Tree};
 
@@ -80,18 +81,30 @@ pub fn object_kind_to_al_type(kind: &str) -> String {
 /// object node id).
 type ScopeKey = (Option<usize>, Option<usize>);
 
+/// AL resolves locals before the variables shared by all members of an
+/// object. Keeping the two lists separate avoids copying the globals into
+/// every procedure while a document is highlighted.
+struct ScopeVariables {
+    local: Vec<VariableDecl>,
+    shared: Rc<Vec<VariableDecl>>,
+}
+
+impl ScopeVariables {
+    fn iter(&self) -> impl Iterator<Item = &VariableDecl> {
+        self.local.iter().chain(self.shared.iter())
+    }
+}
+
 pub struct TypeResolver<'a> {
     tree: &'a Tree,
     source: &'a [u8],
     /// Byte offset of the start of each line, built lazily so repeated
     /// position→node lookups don't re-scan the file per call.
     line_index: std::cell::OnceCell<crate::SourceLines<'a>>,
-    /// Memo of `variables_at` results keyed by resolution scope. Bulk
-    /// consumers (semantic-token extraction) resolve one receiver per member
-    /// token; without this memo every call re-walks the globals, source
-    /// table, and dataitem scan.
-    scope_cache:
-        std::cell::RefCell<std::collections::HashMap<ScopeKey, std::rc::Rc<Vec<VariableDecl>>>>,
+    scope_cache: RefCell<HashMap<ScopeKey, Rc<ScopeVariables>>>,
+    // Both maps belong to one immutable tree. A node ID identifies an
+    // object within that tree, and None is the file-level fallback.
+    object_cache: RefCell<HashMap<Option<usize>, Rc<Vec<VariableDecl>>>>,
 }
 
 impl<'a> TypeResolver<'a> {
@@ -100,7 +113,8 @@ impl<'a> TypeResolver<'a> {
             tree,
             source: text.as_bytes(),
             line_index: std::cell::OnceCell::new(),
-            scope_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scope_cache: RefCell::default(),
+            object_cache: RefCell::default(),
         }
     }
 
@@ -177,7 +191,7 @@ impl<'a> TypeResolver<'a> {
     /// Includes: local vars in current procedure, parameters,
     /// global vars, and trigger-implicit variables.
     pub fn variables_at(&self, position: Position) -> Vec<VariableDecl> {
-        (*self.scoped_variables(position)).clone()
+        self.scoped_variables(position).iter().cloned().collect()
     }
 
     /// Memoized scope resolution backing [`variables_at`]/[`resolve_type`].
@@ -185,17 +199,15 @@ impl<'a> TypeResolver<'a> {
     /// The visible-variable set only depends on the enclosing procedure and
     /// object of `position`, so results are cached per (procedure, object)
     /// node-id pair for the lifetime of this resolver.
-    fn scoped_variables(&self, position: Position) -> std::rc::Rc<Vec<VariableDecl>> {
+    fn scoped_variables(&self, position: Position) -> Rc<ScopeVariables> {
         let proc_node = self.find_enclosing_procedure(position);
         let object = self.find_enclosing_object(position);
         let key = (proc_node.map(|n| n.id()), object.map(|n| n.id()));
         if let Some(cached) = self.scope_cache.borrow().get(&key) {
-            return std::rc::Rc::clone(cached);
+            return Rc::clone(cached);
         }
-        let vars = std::rc::Rc::new(self.collect_scope_variables(position, proc_node, object));
-        self.scope_cache
-            .borrow_mut()
-            .insert(key, std::rc::Rc::clone(&vars));
+        let vars = Rc::new(self.collect_scope_variables(position, proc_node, object));
+        self.scope_cache.borrow_mut().insert(key, Rc::clone(&vars));
         vars
     }
 
@@ -204,7 +216,7 @@ impl<'a> TypeResolver<'a> {
         position: Position,
         proc_node: Option<Node<'a>>,
         object: Option<Node<'a>>,
-    ) -> Vec<VariableDecl> {
+    ) -> ScopeVariables {
         let mut result = Vec::new();
 
         let root = self.tree.root_node();
@@ -223,6 +235,46 @@ impl<'a> TypeResolver<'a> {
             }
         }
 
+        let mut objects = self.object_cache.borrow_mut();
+        let shared = objects
+            .entry(object.map(|obj| obj.id()))
+            .or_insert_with(|| Rc::new(self.collect_object_variables(object)));
+        let result = ScopeVariables {
+            local: result,
+            shared: Rc::clone(shared),
+        };
+
+        debug!(
+            line = position.line,
+            character = position.character,
+            total = result.local.len() + result.shared.len(),
+            locals = result
+                .iter()
+                .filter(|v| v.scope == VariableScope::Local)
+                .count(),
+            params = result
+                .iter()
+                .filter(|v| v.scope == VariableScope::Parameter)
+                .count(),
+            globals = result
+                .iter()
+                .filter(|v| v.scope == VariableScope::Global)
+                .count(),
+            implicit = result
+                .iter()
+                .filter(|v| matches!(
+                    v.scope,
+                    VariableScope::TriggerImplicit | VariableScope::SelfImplicit
+                ))
+                .count(),
+            "variables_at: collected"
+        );
+        result
+    }
+
+    fn collect_object_variables(&self, object: Option<Node<'a>>) -> Vec<VariableDecl> {
+        let mut result = Vec::new();
+        let root = self.tree.root_node();
         // Rec/xRec are available across table-bound object members, including
         // page/report layout expressions outside procedure bodies. In a
         // multi-object file, the source table (like the globals below) is
@@ -248,31 +300,6 @@ impl<'a> TypeResolver<'a> {
         // enclosing object is known).
         self.collect_dataitem_vars(object, &mut result);
 
-        debug!(
-            line = position.line,
-            character = position.character,
-            total = result.len(),
-            locals = result
-                .iter()
-                .filter(|v| v.scope == VariableScope::Local)
-                .count(),
-            params = result
-                .iter()
-                .filter(|v| v.scope == VariableScope::Parameter)
-                .count(),
-            globals = result
-                .iter()
-                .filter(|v| v.scope == VariableScope::Global)
-                .count(),
-            implicit = result
-                .iter()
-                .filter(|v| matches!(
-                    v.scope,
-                    VariableScope::TriggerImplicit | VariableScope::SelfImplicit
-                ))
-                .count(),
-            "variables_at: collected"
-        );
         result
     }
 
@@ -854,22 +881,6 @@ impl<'a> TypeResolver<'a> {
             Err(_) => return,
         };
 
-        // short-circuit: most AL files don't contain `dataitem`
-        // (only Report and Query objects use it). Skip the line-starts
-        // scan entirely when the keyword isn't present. AL keywords are
-        // case-insensitive, so we scan case-insensitively for `dataitem(` —
-        // this matches every case variation (e.g. `dataItem(`, `Dataitem(`)
-        // without allocating a lowercased copy of the whole file. The
-        // line-level parse below uses the same case-insensitive rule.
-        const DATAITEM: &[u8] = b"dataitem(";
-        if !text
-            .as_bytes()
-            .windows(DATAITEM.len())
-            .any(|w| w.eq_ignore_ascii_case(DATAITEM))
-        {
-            return;
-        }
-
         // `str::lines()` strips newlines, so the synthetic VariableDecl ranges
         // need real byte offsets from the line index.
         let line_index = self.line_index();
@@ -883,13 +894,15 @@ impl<'a> TypeResolver<'a> {
                 }
             }
             let trimmed = line.trim();
-            let trimmed_lower = trimmed.to_ascii_lowercase();
-            if !trimmed_lower.starts_with("dataitem(") {
+            const KEYWORD: &str = "dataitem(";
+            if !trimmed
+                .as_bytes()
+                .get(..KEYWORD.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(KEYWORD.as_bytes()))
+            {
                 continue;
             }
-            // Use the lowercase version to strip the prefix, then index back into
-            // original trimmed to preserve the original casing of the variable name.
-            let prefix_len = "dataitem(".len();
+            let prefix_len = KEYWORD.len();
             let inside_raw = match trimmed[prefix_len..].split(')').next() {
                 Some(s) => s,
                 None => continue,
@@ -913,8 +926,6 @@ impl<'a> TypeResolver<'a> {
                 "collect_dataitem_vars: found dataitem"
             );
             // Column of "dataitem(" within the original (possibly-indented) line.
-            // Since trimmed_lower starts with "dataitem(", the keyword is at the
-            // first non-whitespace character.
             let col = line.len() - line.trim_start().len();
             let line_start = line_index.line_start(line_idx).unwrap_or(0);
             let start_byte = line_start + col;
@@ -1475,6 +1486,56 @@ mod tests {
             .unwrap();
         assert_eq!(rec_decl.type_name, "Record");
         assert_eq!(rec_decl.type_subtype, Some("Customer".to_string()));
+    }
+
+    #[test]
+    fn member_scopes_share_object_variables_without_sharing_locals() {
+        let source = r#"codeunit 50100 Posting
+{
+    var
+        Entry: Record Customer;
+
+    procedure First()
+    var
+        Entry: Integer;
+    begin
+        Entry := 1;
+    end;
+
+    procedure Second()
+    begin
+        Entry.FindFirst();
+    end;
+}"#;
+        let (tree, text) = parse(source);
+        let resolver = TypeResolver::new(&tree, &text);
+        let first = Position {
+            line: 9,
+            character: 8,
+        };
+        let second = Position {
+            line: 14,
+            character: 8,
+        };
+        assert_eq!(
+            resolver.resolve_type("Entry", first).unwrap().type_name,
+            "Integer"
+        );
+        assert_eq!(
+            resolver.resolve_type("Entry", second).unwrap().type_name,
+            "Record"
+        );
+        let a = resolver.scoped_variables(first);
+        let b = resolver.scoped_variables(second);
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(Rc::ptr_eq(&a.shared, &b.shared));
+        let after = source.replace("Record Customer", "Codeunit Posting");
+        let (tree, text) = parse(&after);
+        let next = TypeResolver::new(&tree, &text);
+        assert_eq!(
+            next.resolve_type("Entry", second).unwrap().type_name,
+            "Codeunit"
+        );
     }
 
     #[test]
