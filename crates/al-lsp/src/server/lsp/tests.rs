@@ -496,6 +496,40 @@ mod diagnostics_debounce_tests {
     }
 
     #[tokio::test]
+    async fn five_opens_release_transport_slots_while_diagnostics_are_blocked() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        // A slow client or compiler must not keep a didOpen on the
+        // request executor. Block publication without a timing race.
+        let blocked = server.workspace.diagnostic_publication.lock().await;
+        let mut uris = Vec::new();
+        for id in 50100..50105 {
+            let uri = Url::parse(&format!("file:///project/Example{id}.al")).unwrap();
+            let text = format!("codeunit {id} Example{id} {{}}");
+            let open = server.did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text.clone()),
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(3), open)
+                .await
+                .expect("opening a file waited for diagnostics");
+            assert_eq!(server.workspace.documents.get_text(&uri), Some(text));
+            uris.push(uri);
+        }
+        let mut tasks = server.diag_tasks.lock().await;
+        assert_eq!(tasks.len(), uris.len());
+        assert!(uris.iter().all(|uri| !tasks[uri].is_finished()));
+        let pending: Vec<_> = tasks.drain().map(|(_, task)| task).collect();
+        drop(tasks);
+        drop(blocked);
+        for task in pending {
+            task.await.expect("each file's diagnostics finish");
+        }
+    }
+
+    #[tokio::test]
     async fn scheduling_one_document_does_not_cancel_another() {
         let (service, uris) = server_with_documents(&[
             (

@@ -189,6 +189,13 @@ impl AlLsp {
     /// lock on `diag_tasks` spans abort, spawn and store, so two interleaved
     /// edits cannot both spawn a run.
     pub(crate) async fn schedule_diagnostics(&self, uri: Url) {
+        self.queue_diagnostics(uri, None).await;
+    }
+
+    /// Opens use their exact snapshot immediately. Edits read the settled
+    /// snapshot after the debounce. Both share the same per-file cancellation
+    /// slot, including on close, save and session shutdown.
+    async fn queue_diagnostics(&self, uri: Url, opened: Option<(Arc<String>, i32)>) {
         if crate::server::diagnostics::is_cache_path(&uri) {
             tracing::debug!(uri = %uri, "schedule_diagnostics: skipping cache file");
             return;
@@ -203,17 +210,17 @@ impl AlLsp {
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
         let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
-            tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
-            if server.session.is_cancelled() {
-                return;
-            }
-            // The document may have closed during the debounce. Its close
-            // already cleared it, so publishing now would leave ghosts.
-            let Some((text, version)) =
-                server.workspace.documents.get_text_and_client_version(&uri)
-            else {
-                tracing::debug!(uri = %uri, "debounced diagnostics: document no longer open, skipping publish");
-                return;
+            let (text, version) = match opened {
+                Some(snapshot) => snapshot,
+                None => {
+                    tokio::time::sleep(DIAGNOSTICS_DEBOUNCE).await;
+                    let Some(snapshot) =
+                        server.workspace.documents.get_text_and_client_version(&uri)
+                    else {
+                        return;
+                    };
+                    snapshot
+                }
             };
             diagnostics::publish_diagnostics(&server, &uri, text, version).await;
         }));
@@ -284,12 +291,15 @@ pub struct AlServer {
     pub(crate) session: LspSessionState,
     /// Root URI from initialize params, used in initialized().
     pub(crate) root_uri: RwLock<Option<Url>>,
-    /// Pending debounced diagnostics tasks, keyed by document URI.
+    /// Pending open and edit diagnostics tasks, keyed by document URI.
     ///
     /// The debounce is per document: a keystroke in file B must not cancel the
     /// pending diagnostics run for file A. A single shared slot did exactly
     /// that, leaving A with stale squiggles until its next edit or save.
     pub(crate) diag_tasks: Mutex<std::collections::HashMap<Url, tokio::task::JoinHandle<()>>>,
+    /// The bridge serializes compiler calls. Allow one call to prepare while
+    /// another runs, without queuing a project snapshot per open document.
+    pub(crate) semantic_slots: tokio::sync::Semaphore,
     /// Pending workspace-wide (`diagnosticsScope: "project"`) republish.
     ///
     /// The whole-workspace pass is inherently global, so it keeps a single slot
@@ -421,6 +431,7 @@ impl AlServer {
             session,
             root_uri: RwLock::new(None),
             diag_tasks: Mutex::new(std::collections::HashMap::new()),
+            semantic_slots: tokio::sync::Semaphore::new(2),
             workspace_diag_task: Mutex::new(None),
             project_semantic_task: Mutex::new(None),
             init_task: Mutex::new(None),
@@ -1702,18 +1713,16 @@ impl LanguageServer for AlLsp {
         }
         // The file's last Microsoft diagnostics stay until the pass this open
         // starts replaces them, so they do not blink out on open.
-        let snapshot = self.workspace.documents.get_text_and_client_version(&uri);
-        if let Some((text, _)) = &snapshot {
-            al_workspace::on_document_change(&self.workspace, &uri, text);
-        }
-        drop(generation);
-
-        // Diagnostics carry and revalidate the client version. A didChange can
-        // therefore proceed while semantic analysis runs; stale results are
-        // discarded instead of holding the generation lock for several seconds.
-        if let Some((text, version)) = snapshot {
-            diagnostics::publish_diagnostics(self, &uri, text, version).await;
+        if let Some((text, version)) = self.workspace.documents.get_text_and_client_version(&uri) {
+            al_workspace::on_document_change(&self.workspace, &uri, &text);
+            // tower-lsp has four request slots. Holding one through each
+            // compiler pass delays the fifth open (and unrelated commands).
+            // Register before releasing the generation so a following edit
+            // or close can always cancel this exact snapshot.
+            self.queue_diagnostics(uri, Some((text, version))).await;
+            drop(generation);
         } else {
+            drop(generation);
             tracing::error!(uri = %uri, "did_open document disappeared before diagnostics snapshot");
             self.client
                 .show_message(

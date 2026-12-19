@@ -818,7 +818,17 @@ pub(crate) async fn publish_diagnostics(
 
     schedule_transaction_refresh(server, uri, &text, expected_client_version).await;
 
-    let semantic_diags = run_semantic_analysis(server, uri, &text).await;
+    let semantic_diags = {
+        let Ok(_slot) = server.semantic_slots.acquire().await else {
+            return;
+        };
+        if server.session.is_cancelled()
+            || !document_snapshot_is_current(server, uri, &text, expected_client_version)
+        {
+            return;
+        }
+        run_semantic_analysis(server, uri, &text).await
+    };
     if server.session.is_cancelled() {
         return;
     }
