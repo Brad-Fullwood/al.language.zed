@@ -6,6 +6,7 @@
 //! graph reports an error instead of overflowing the stack.
 
 use crate::interpreter::eval_error;
+use crate::interpreter::records::{default_for_structured, interface_name};
 use crate::interpreter::scope::{CallFrame, Eval, ScopeStack};
 use crate::interpreter::value::{
     ErrorInfo, Value, ERROR_TYPE_CANCELLED, ERROR_TYPE_TIMEOUT, ERROR_TYPE_UNSUPPORTED,
@@ -285,25 +286,14 @@ fn procedure_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> 
     Some(name.unquote_identifier().into_owned())
 }
 
-/// Whether `type_text` declares an `Interface` variable.
-fn is_interface_type(type_text: &str) -> bool {
-    matches!(
-        crate::interpreter::records::default_for_structured(type_text),
-        Some(Value::Codeunit {
-            interface: true,
-            ..
-        })
-    )
-}
-
 /// The index among the same-named `candidates`, in source order, that a
 /// call with `args` runs: its parameter count matches, `check_param_type`
-/// accepts every argument, and a `Record`, `Codeunit` or `Enum` parameter
-/// names the argument's table, object or enum. When several do, the one with
-/// the most arguments of exactly the declared type wins, then the first
-/// declared, so `Amount(1)` runs `Amount(A: Integer)` over
-/// `Amount(A: Decimal)`. A lone candidate is returned as it is, and
-/// `run_declaration` reports its mismatch.
+/// accepts every argument, and structured parameters match their declared
+/// subtypes. The most exact matches win, then the first declaration,
+/// so `Amount(1)` runs `Amount(A: Integer)` over
+/// `Amount(A: Decimal)`. Competing interface conversions require knowledge
+/// of which interfaces each object implements. A lone candidate is returned
+/// as it is, and `run_declaration` reports its mismatch.
 pub(super) fn choose_overload(
     candidates: &[Arc<Signature>],
     procedure: &str,
@@ -313,6 +303,8 @@ pub(super) fn choose_overload(
         return Ok(0);
     }
     let mut chosen: Option<(usize, usize)> = None;
+    let mut viable = 0;
+    let mut interface_conversion = false;
     for (index, candidate) in candidates.iter().enumerate() {
         let params = &candidate.params;
         let takes = params.len() == args.len()
@@ -323,17 +315,31 @@ pub(super) fn choose_overload(
         if !takes {
             continue;
         }
-        let exact = params
-            .iter()
-            .zip(args)
-            .filter(|(param, arg)| {
-                let base = param.type_name.split(['[', ' ']).next().unwrap_or_default();
-                base.eq_ignore_ascii_case(arg.type_name())
-            })
-            .count();
+        let mut exact = 0;
+        for (param, arg) in params.iter().zip(args) {
+            let base = param
+                .type_name
+                .split(|c: char| c == '[' || c.is_whitespace())
+                .next()
+                .unwrap_or_default();
+            if base.eq_ignore_ascii_case(arg.type_name()) {
+                exact += 1;
+            } else if base.eq_ignore_ascii_case("interface") {
+                interface_conversion = true;
+            }
+        }
+        if exact == args.len() {
+            return Ok(index);
+        }
+        viable += 1;
         if chosen.is_none_or(|(best, _)| exact > best) {
             chosen = Some((exact, index));
         }
+    }
+    if viable > 1 && interface_conversion {
+        return Err(crate::interpreter::unsupported_error(format!(
+            "a choice between overloads of '{procedure}' requiring an interface conversion"
+        )));
     }
     chosen.map(|(_, index)| index).ok_or_else(|| {
         let types: Vec<&str> = args.iter().map(Value::type_name).collect();
@@ -558,32 +564,16 @@ fn run_declaration_body(
         // Coerce an integer argument to the parameter's declared width so a
         // `BigInteger` parameter keeps i64 semantics even when passed a small
         // Integer literal and vice versa, matching BC's fixed parameter types.
-        let val = coerce_int_width(val, &param.type_name);
+        let mut val = coerce_int_width(val, &param.type_name);
         // An `Interface` parameter holds the codeunit passed to it. An enum
         // value that implements the interface is valid AL and is not run
         // locally.
-        let val = if is_interface_type(&param.type_name) {
-            match val {
-                Value::Codeunit {
-                    object_name,
-                    instance,
-                    ..
-                } => Value::Codeunit {
-                    object_name,
-                    instance,
-                    interface: true,
-                },
-                other => {
-                    return crate::interpreter::unsupported_error(format!(
-                        "the {} argument of '{procedure}' for the interface parameter '{}'",
-                        other.type_name(),
-                        param.name
-                    ))
-                }
-            }
-        } else {
-            val
-        };
+        if let Err(kind) = val.bind_interface(interface_name(&param.type_name)) {
+            return crate::interpreter::unsupported_error(format!(
+                "the {kind} argument of '{procedure}' for the interface parameter '{}'",
+                param.name
+            ));
+        }
         let val = if param.is_var {
             val
         } else {
@@ -602,19 +592,16 @@ fn run_declaration_body(
     // yields when the body falls off the end or runs a bare `exit`.
     // An `Interface` return type starts as an interface that holds no
     // codeunit, so a named return variable is an interface variable.
-    let returns_interface = return_decl
-        .as_ref()
-        .is_some_and(|r| is_interface_type(&r.type_name));
     let return_default = return_decl
         .as_ref()
         .and_then(|r| {
             default_for_declared_type(&r.type_name).or_else(|| {
-                returns_interface
-                    .then(|| crate::interpreter::records::default_for_structured(&r.type_name))
-                    .flatten()
+                default_for_structured(&r.type_name)
+                    .filter(|slot| matches!(slot, Value::Codeunit { .. }))
             })
         })
         .unwrap_or(Value::Empty);
+    let returned_interface = return_default.declared_interface().cloned();
     if let Some(r) = return_decl {
         if let Some(name) = &r.name {
             frame.bind(name, return_default.clone());
@@ -714,18 +701,17 @@ fn run_declaration_body(
     let return_type = return_decl.as_ref().map_or("", |r| r.type_name.as_str());
     match result {
         Eval::Exit(Value::Empty) => Eval::Normal(fallthrough_value),
-        // `exit(EnumValue)` from a procedure that returns an interface is
-        // valid AL and is not run locally.
-        Eval::Exit(v) if returns_interface && !matches!(v, Value::Codeunit { .. }) => {
-            crate::interpreter::unsupported_error(format!(
-                "the {} value '{procedure}' returns as an interface",
-                v.type_name()
-            ))
+        Eval::Exit(mut v) => {
+            if let Err(kind) = v.bind_interface(returned_interface) {
+                return crate::interpreter::unsupported_error(format!(
+                    "the {kind} value '{procedure}' returns as an interface"
+                ));
+            }
+            match coerce_code_value(return_type, v) {
+                Ok(v) => Eval::Normal(v),
+                Err(message) => eval_error(message),
+            }
         }
-        Eval::Exit(v) => match coerce_code_value(return_type, v) {
-            Ok(v) => Eval::Normal(v),
-            Err(message) => eval_error(message),
-        },
         Eval::Normal(_) => Eval::Normal(fallthrough_value),
         Eval::Break => eval_error("break statement not inside a loop"),
         Eval::Continue => eval_error("continue statement not inside a loop"),
@@ -931,7 +917,7 @@ fn raise_published_event(
         Some(Value::Codeunit {
             object_name: object_name.to_string(),
             instance: stack.object_instance(object_name),
-            interface: false,
+            interface: None,
         })
     };
     let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();

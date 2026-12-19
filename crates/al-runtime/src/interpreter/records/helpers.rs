@@ -36,21 +36,19 @@ pub(crate) fn default_for_structured(type_text: &str) -> Option<Value> {
                 return Some(Value::Codeunit {
                     object_name,
                     instance: None,
-                    interface: false,
+                    interface: None,
                 });
             }
         }
     }
     // An interface variable holds the codeunit assigned to it, and calls
     // through it run that codeunit's methods. It starts with no codeunit.
-    if let Some(rest) = lower.strip_prefix("interface") {
-        if rest.starts_with(char::is_whitespace) {
-            return Some(Value::Codeunit {
-                object_name: String::new(),
-                instance: None,
-                interface: true,
-            });
-        }
+    if let Some(name) = interface_name(trimmed) {
+        return Some(Value::Codeunit {
+            object_name: String::new(),
+            instance: None,
+            interface: Some(name),
+        });
     }
     if lower.starts_with("list of") {
         let arguments = type_arguments(&trimmed["list of".len()..]);
@@ -73,6 +71,12 @@ pub(crate) fn default_for_structured(type_text: &str) -> Option<Value> {
         return Some(array);
     }
     crate::interpreter::enums::default_enum_value(trimmed)
+}
+
+pub(crate) fn interface_name(type_text: &str) -> Option<std::sync::Arc<str>> {
+    let rest = strip_keyword(type_text.trim(), "interface")?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.unquote_identifier().into())
 }
 
 /// `array[N] of T` with a scalar `T`: `N` default elements. Several

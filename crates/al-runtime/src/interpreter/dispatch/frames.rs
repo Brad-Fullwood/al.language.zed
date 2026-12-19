@@ -439,13 +439,26 @@ pub(super) fn check_param_type(arg: &Value, type_name: &str) -> Option<String> {
 /// Whether `arg` is of the subtype `type_name` declares, when both name one:
 /// a `Record <Table>` parameter takes a record of that table, a
 /// `Codeunit <Object>` parameter a codeunit of that object and an
-/// `Enum <Type>` parameter a value of that enum, compared without regard to
-/// case. Any other pairing, and a side with no subtype, is left to
-/// `check_param_type`.
+/// `Enum <Type>` parameter a value of that enum. Interface arguments match
+/// their declared interface even when the implementation is known.
 pub(super) fn subtype_matches(arg: &Value, type_name: &str) -> bool {
+    if let Some(given) = arg.declared_interface() {
+        return records::interface_name(type_name)
+            .is_some_and(|declared| declared.is_identifier(given));
+    }
     let (declared, given) = match (records::default_for_structured(type_name), arg) {
         (Some(Value::Record(declared)), Value::Record(record)) => {
             (declared.table_name, record.table_name.as_str())
+        }
+        (
+            Some(Value::Codeunit {
+                interface: Some(_), ..
+            }),
+            value,
+        ) => {
+            // A codeunit or enum can implement an interface. Competing
+            // conversions need symbol information, and binding rejects enums.
+            return matches!(value, Value::Codeunit { .. } | Value::Option { .. });
         }
         (
             Some(Value::Codeunit {
@@ -453,7 +466,8 @@ pub(super) fn subtype_matches(arg: &Value, type_name: &str) -> bool {
                 ..
             }),
             Value::Codeunit { object_name, .. },
-        ) => (declared, object_name.as_str()),
+        ) => return declared.is_identifier(object_name),
+        (Some(Value::Codeunit { .. }), _) => return false,
         (
             Some(Value::Option {
                 type_name: declared,

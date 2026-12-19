@@ -444,7 +444,7 @@ fn eval_foreach(
     };
 
     let mut broke = false;
-    for item in items {
+    for mut item in items {
         ctx.cov_record_decision(node, true);
         if ctx.is_cancelled() {
             return Eval::Error(ErrorInfo {
@@ -459,6 +459,13 @@ fn eval_foreach(
             });
         }
         if let Some(mut slot) = stack.lookup_slot_mut(&var_name) {
+            // The loop variable can be an interface even when the List
+            // declares concrete codeunits.
+            if let Err(kind) = item.bind_interface(slot.value().declared_interface().cloned()) {
+                return crate::interpreter::unsupported_error(format!(
+                    "a {kind} value for the interface loop variable '{var_name}'"
+                ));
+            }
             if let Err(message) = slot.store(&format!("The foreach variable '{var_name}'"), item) {
                 return Eval::Error(error_info(message));
             }

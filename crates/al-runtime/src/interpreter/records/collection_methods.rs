@@ -68,7 +68,7 @@ pub(crate) fn dispatch_list_method(
         _ => args,
     };
     if let Err(error) = declared_elements(&lower, &mut args, list.member_type()) {
-        return eval_error(error);
+        return error;
     }
     // Comparing with the list itself would lock it twice.
     if args
@@ -958,7 +958,7 @@ fn declared_elements(
     method: &str,
     args: &mut [Value],
     element_type: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), Eval> {
     let elements = match method {
         "add" | "contains" | "indexof" | "lastindexof" | "remove" => args.get_mut(..1),
         "insert" | "set" => args.get_mut(1..2),
@@ -966,7 +966,23 @@ fn declared_elements(
         _ => None,
     };
     for element in elements.unwrap_or_default() {
-        *element = declared_member(element, element_type)?;
+        *element = declared_member(element, element_type).map_err(eval_error)?;
+        bind_interface_member(element, element_type)?;
+    }
+    Ok(())
+}
+
+/// `Pick(L.Get(1))` and `Pick(D.Get(Key))` use the collection's declared
+/// interface even when the value was added as a concrete codeunit.
+fn bind_interface_member(value: &mut Value, declared: Option<&str>) -> Result<(), Eval> {
+    if let Some(declared) = declared {
+        value
+            .bind_interface(super::helpers::interface_name(declared))
+            .map_err(|kind| {
+                crate::interpreter::unsupported_error(format!(
+                    "a {kind} value in a collection of {declared}"
+                ))
+            })?;
     }
     Ok(())
 }
@@ -1027,6 +1043,11 @@ pub(crate) fn dispatch_dict_method(
     }
     let mut entries = dict.lock();
     if matches!(lower.as_str(), "add" | "set") {
+        if let Some(value) = args.get_mut(1) {
+            if let Err(error) = bind_interface_member(value, dict.value_type()) {
+                return error;
+            }
+        }
         if let Err(error) = check_collection_len(
             &format!("Dictionary.{method}"),
             entries.len().saturating_add(1),

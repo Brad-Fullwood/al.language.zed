@@ -68,4 +68,4 @@ pub use collection_methods::{
     DICTIONARY_METHODS, LIST_METHODS, TEXTBUILDER_METHODS, TEXT_METHODS,
 };
 
-pub(crate) use helpers::default_for_structured;
+pub(crate) use helpers::{default_for_structured, interface_name};
