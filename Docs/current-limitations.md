@@ -319,15 +319,15 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   It checks the extracted `al-lsp`, `al-explorer` and every file under
   `bridge/` against the release's `binary-checksums.txt` instead, before either
   program is marked executable. A listing with no `bridge/` entry is refused.
-  The archive is extracted into `al-lsp-<tag>.partial` and renamed to
+  Each install uses its own `al-lsp-<tag>.partial-<nonce>` directory and renames it to
   `al-lsp-<tag>` only after every check passes.
   `checksums.txt` still covers the archives for a manual `sha256sum -c` of a
   hand-downloaded asset.
-- The check runs once, when the release is downloaded. A later start uses the
-  `al-lsp-<tag>` directory on disk as it is, without checking it again. Assets
-  uploaded again under the same tag are not picked up. Delete that directory to
-  make the extension download the release again. A fix is released under a new
-  version.
+- The first launch in a session checks the files against the saved listing.
+  Later launches in that session repeat the check if the listing, file names,
+  sizes or modification times change. A process that can replace both the
+  files and the local listing can defeat this check. A fresh download requires
+  network access. Releases keep their original assets and fixes get a new tag.
 - That check shows a download arrived intact. It does not show who produced it.
   The digests are fetched over the same TLS connection to the same GitHub
   release as the archive, and the extension holds no key. It catches a

@@ -324,15 +324,11 @@ The Zed extension resolves `al-lsp` in this order:
    writes `dev/al-lsp` together with `dev/al-explorer`, `dev/bridge` and `dev/BUILD`, which
    holds the `al-lsp --version` line of the copy.
 2. The GitHub release tagged with the extension's own version (`v` plus the
-   version in `extension.toml`, never the latest release). The extension uses the
-   download already on disk if there is one, deletes the directories of other
-   versions, and otherwise downloads the asset for the current platform. The files
-   are checked against `binary-checksums.txt` once, when they are downloaded. A
-   download on disk is used as it is. Delete the `al-lsp-v<version>` directory in
-   the extension's work directory to make the extension download it again. When the
-   release is missing or the download fails it reports one error that names the
-   version and both routes: `make install` from the repository, or a release that
-   matches.
+   version in `extension.toml`). At the first launch in a session the extension
+   checks the downloaded files against the saved `binary-checksums.txt` for
+   this platform. A complete copy works offline. If a file is missing or
+   damaged, the extension downloads and verifies a replacement before moving
+   it into place. It removes old versions after a successful check.
 
 `al-lsp` on `PATH` is not consulted. Every launch the extension builds (language
 server, debug adapter, AL Tools) passes `--extension-build <version>+git.<commit>`.
@@ -488,18 +484,21 @@ Use the [v0.5.2 release](https://github.com/Brad-Fullwood/al.language.zed/releas
 for both the extension and the command-line tools.
 
 1. Run `git clone --recurse-submodules --branch v0.5.2 https://github.com/Brad-Fullwood/al.language.zed`.
-2. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
-   When the first AL file opens, the extension downloads `al-lsp` for the platform from the release
-   of the cloned tag and checks every file against the release's `binary-checksums.txt` before it
-   runs it.
-3. For tasks and the run buttons beside tests, download the platform archive and
+2. If you used `make install` before, quit Zed and move the `dev` folder out of the
+   extension's work directory. On Linux the default is `~/.local/share/zed/extensions/work/al/dev`.
+   On macOS it is `~/Library/Application Support/Zed/extensions/work/al/dev`.
+   Keep the folder as a backup. A copy in `dev` takes priority over the download.
+3. In Zed, run `zed: install dev extension` from the command palette and choose the clone's directory.
+   Open an AL file. Zed downloads the tools for the cloned tag and checks every file
+   against the release's `binary-checksums.txt`.
+4. For tasks and the run buttons beside tests, download the platform archive and
    `checksums.txt` from that release into an empty directory. On Linux, run
    `sha256sum -c --ignore-missing checksums.txt` there. On macOS, run
    `grep -F "  <archive>" checksums.txt | shasum -a 256 -c` with the downloaded filename
    in place of `<archive>`. On Windows, compare `Get-FileHash <archive> -Algorithm SHA256`
    with the entry for that filename. Check that the archive itself passed before extracting it.
    `gh attestation verify <archive> --repo Brad-Fullwood/al.language.zed` checks its origin.
-4. Extract the entire archive into a new directory, add that directory to `PATH` and restart
+5. Extract the entire archive into a new directory, add that directory to `PATH` and restart
    Zed. Keep `al-explorer`, `al-lsp` and `bridge/` together. The CLI starts its own daemon
    and cannot use Zed's private download. Run `al-explorer version` to check the version and
    **AL: Doctor** in an AL file to check Zed's path.

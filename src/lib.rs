@@ -42,7 +42,7 @@ const BINARY_CHECKSUMS_ASSET: &str = "binary-checksums.txt";
 const RELEASE_DIR_PREFIX: &str = "al-lsp-";
 
 struct AlExtension {
-    cached_binary_path: Option<String>,
+    cached_release: Option<CachedRelease>,
     cached_dotnet_path: Option<(u64, String)>,
 }
 
@@ -258,7 +258,18 @@ fn check_listed_files(
 /// of the file it points at says nothing about what the archive holds. Each
 /// file is hashed in blocks, so a large member is never held in memory whole.
 pub fn read_stage_digests(dir: &str) -> std::result::Result<Vec<(String, String)>, String> {
+    release_files(dir, sha256_file)
+}
+
+// Walk the same relative names for the digest check and the in-session cache.
+fn release_files<T>(
+    dir: &str,
+    inspect: impl Fn(&std::path::Path) -> Result<T>,
+) -> Result<Vec<(String, T)>> {
     let base = std::path::Path::new(dir);
+    if !fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{dir} is not a release directory"));
+    }
     let mut files = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     while let Some(directory) = stack.pop() {
@@ -289,7 +300,7 @@ pub fn read_stage_digests(dir: &str) -> std::result::Result<Vec<(String, String)
             if relative == BINARY_CHECKSUMS_ASSET {
                 continue;
             }
-            files.push((relative, sha256_file(&path)?));
+            files.push((relative, inspect(&path)?));
         }
     }
     Ok(files)
@@ -482,6 +493,9 @@ const MAX_CHECKSUM_LISTING_BYTES: u64 = 1024 * 1024;
 /// The text of the downloaded checksum listing at `path`, read up to `cap`
 /// bytes from one open of a regular file.
 fn read_checksum_listing(path: &str, cap: u64) -> Result<String> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(format!("verify release: {path} is not a regular file"));
+    }
     let file = fs::File::open(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
     let is_file = file
         .metadata()
@@ -526,19 +540,80 @@ fn checksums_asset(release: &zed::GithubRelease) -> Result<&zed::GithubReleaseAs
         })
 }
 
+fn binary_names(os: zed::Os) -> (&'static str, &'static str) {
+    match os {
+        zed::Os::Windows => ("al-lsp.exe", "al-explorer.exe"),
+        _ => ("al-lsp", "al-explorer"),
+    }
+}
+
+// Apply the same minimum contents to a fresh archive and a saved release.
+// A truncated listing must not turn missing bridge files into an optional feature.
+fn require_release_files(dir: &str, server: &str, explorer: &str) -> Result<()> {
+    for member in [
+        server,
+        explorer,
+        "bridge/AlBridge.dll",
+        "bridge/AlBridge.runtimeconfig.json",
+    ] {
+        let path = format!("{dir}/{member}");
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!(
+                "Release requires a nonempty regular file at {path}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Zed may ask for the language server, MCP and debugger in one session.
+// Hash once per session. If any file changes, repeat the full offline check.
+#[derive(PartialEq)]
+struct CachedRelease {
+    dir: String,
+    listing: String,
+    files: Vec<(String, (u64, std::time::SystemTime))>,
+}
+
+impl CachedRelease {
+    fn snapshot(dir: &str) -> Option<Self> {
+        let mut files = release_files(dir, |path| {
+            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+        })
+        .ok()?;
+        files.sort_unstable();
+        let listing = read_checksum_listing(
+            &format!("{dir}/{BINARY_CHECKSUMS_ASSET}"),
+            MAX_CHECKSUM_LISTING_BYTES,
+        )
+        .ok()?;
+        Some(Self {
+            dir: dir.to_owned(),
+            listing,
+            files,
+        })
+    }
+
+    fn unchanged_path(&self, os: zed::Os) -> Option<String> {
+        (Self::snapshot(&self.dir)? == *self)
+            .then(|| format!("{}/{}", self.dir, binary_names(os).0))
+    }
+}
+
 impl AlExtension {
-    /// The already downloaded binary of release directory `version_dir`, if
-    /// both sidecars are on disk. No network.
-    fn downloaded_release(version_dir: &str, os: zed::Os) -> Option<String> {
-        let (binary_name, explorer_name) = match os {
-            zed::Os::Windows => ("al-lsp.exe", "al-explorer.exe"),
-            _ => ("al-lsp", "al-explorer"),
-        };
-        let binary_path = format!("{version_dir}/{binary_name}");
-        let explorer_path = format!("{version_dir}/{explorer_name}");
-        (fs::metadata(&binary_path).is_ok_and(|m| m.is_file())
-            && fs::metadata(&explorer_path).is_ok_and(|m| m.is_file()))
-        .then_some(binary_path)
+    /// Check a previous install against the saved listing for this platform.
+    /// A damaged cache follows the same staged repair path as a missing file.
+    fn downloaded_release(version_dir: &str, os: zed::Os, asset_name: &str) -> Option<String> {
+        let (server, explorer) = binary_names(os);
+        let listing = read_checksum_listing(
+            &format!("{version_dir}/{BINARY_CHECKSUMS_ASSET}"),
+            MAX_CHECKSUM_LISTING_BYTES,
+        )
+        .ok()?;
+        require_release_files(version_dir, server, explorer).ok()?;
+        check_stage_files(&listing, asset_name, &read_stage_digests(version_dir).ok()?).ok()?;
+        Some(format!("{version_dir}/{server}"))
     }
 
     /// Remove obsolete release directories from the work directory.
@@ -615,14 +690,6 @@ impl AlExtension {
             return Ok(path.to_string());
         }
 
-        if self
-            .cached_binary_path
-            .as_ref()
-            .is_some_and(|path| !fs::metadata(path).is_ok_and(|m| m.is_file()))
-        {
-            self.cached_binary_path = None;
-        }
-
         let _ = fs::remove_file(LEGACY_PATH_RECORD);
 
         // Order: the managed copy `make install` writes to dev/, then the
@@ -639,11 +706,14 @@ impl AlExtension {
         {
             eprintln!("{note}");
         }
-        if let Some(path) = dev_binary::known_binary(dev.as_ref(), self.cached_binary_path.clone())
-        {
-            self.cached_binary_path = Some(path.clone());
+        let cached = self
+            .cached_release
+            .as_ref()
+            .and_then(|cache| cache.unchanged_path(os));
+        if let Some(path) = dev_binary::known_binary(dev.as_ref(), cached) {
             return Ok(path);
         }
+        self.cached_release = None;
 
         self.download_matching_release(status_id, os, arch)
     }
@@ -669,26 +739,8 @@ impl AlExtension {
                 windows,
             ));
         }
-        let version = tag.clone();
         let unavailable = |why: &str| release_unavailable_message(&tag, why, windows);
-
-        if let Some(binary_path) =
-            Self::downloaded_release(&format!("{RELEASE_DIR_PREFIX}{version}"), os)
-        {
-            Self::prune_release_dirs(&format!("{RELEASE_DIR_PREFIX}{version}"));
-            self.cached_binary_path = Some(binary_path.clone());
-            return Ok(binary_path);
-        }
-
-        if let Some(id) = status_id {
-            zed::set_language_server_installation_status(
-                id,
-                &zed::LanguageServerInstallationStatus::CheckingForUpdate,
-            );
-        }
-        let release = zed::github_release_by_tag_name(GITHUB_REPO, &tag)
-            .map_err(|error| unavailable(&error))?;
-
+        let version_dir = format!("{RELEASE_DIR_PREFIX}{tag}");
         let arch_name = match arch {
             zed::Architecture::Aarch64 => "aarch64",
             #[cfg(not(zed_api_0_8))]
@@ -710,18 +762,28 @@ impl AlExtension {
             ),
         };
 
+        if let Some(binary_path) = Self::downloaded_release(&version_dir, os, &asset_name) {
+            Self::prune_release_dirs(&version_dir);
+            self.cached_release = CachedRelease::snapshot(&version_dir);
+            return Ok(binary_path);
+        }
+
+        if let Some(id) = status_id {
+            zed::set_language_server_installation_status(
+                id,
+                &zed::LanguageServerInstallationStatus::CheckingForUpdate,
+            );
+        }
+        let release = zed::github_release_by_tag_name(GITHUB_REPO, &tag)
+            .map_err(|error| unavailable(&error))?;
+
         let asset = release
             .assets
             .iter()
             .find(|a| a.name == asset_name)
             .ok_or_else(|| unavailable(&format!("the release has no asset {asset_name}")))?;
 
-        // `is_safe_version` accepted the tag, so it is safe to interpolate here.
-        let version_dir = format!("{RELEASE_DIR_PREFIX}{version}");
-        let (binary_name, explorer_name) = match os {
-            zed::Os::Windows => ("al-lsp.exe", "al-explorer.exe"),
-            _ => ("al-lsp", "al-explorer"),
-        };
+        let (binary_name, explorer_name) = binary_names(os);
         // zed_extension_api 0.7 has no atomic install. The archive is extracted
         // into a staging directory of this attempt, and only a fully verified
         // one is renamed to `version_dir`, so rejected bytes never sit where
@@ -740,17 +802,7 @@ impl AlExtension {
             zed::download_file(&asset.download_url, staging_dir, archive_type)
                 .map_err(|e| unavailable(&format!("download failed: {e}")))?;
 
-            for (tool, path) in [
-                ("al-lsp", &staged_binary),
-                ("al-explorer", &staged_explorer),
-            ] {
-                if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-                    return Err(format!(
-                        "Downloaded release archive does not contain the required {tool} \
-                         sidecar at {path}"
-                    ));
-                }
-            }
+            require_release_files(staging_dir, binary_name, explorer_name)?;
 
             // Verify before anything becomes executable.
             let extracted = [
@@ -771,7 +823,7 @@ impl AlExtension {
         install_release(
             &version_dir,
             stage,
-            |dir| Self::downloaded_release(dir, os).is_some(),
+            |dir| Self::downloaded_release(dir, os, &asset_name).is_some(),
             |staging, winner| {
                 // Use our own verified listing, never the other writer's copy.
                 let listing = read_checksum_listing(
@@ -785,7 +837,7 @@ impl AlExtension {
         let binary_path = format!("{version_dir}/{binary_name}");
         Self::prune_release_dirs(&version_dir);
 
-        self.cached_binary_path = Some(binary_path.clone());
+        self.cached_release = CachedRelease::snapshot(&version_dir);
         Ok(binary_path)
     }
 }
@@ -793,7 +845,7 @@ impl AlExtension {
 impl zed::Extension for AlExtension {
     fn new() -> Self {
         Self {
-            cached_binary_path: None,
+            cached_release: None,
             cached_dotnet_path: None,
         }
     }

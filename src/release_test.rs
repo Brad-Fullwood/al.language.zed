@@ -1,8 +1,7 @@
 //! Unit tests for the release-selection and checksum logic in `lib.rs`.
 //!
 //! These cover the part of `find_or_download_binary` that decides *what* to
-//! run, split out as pure functions so it can be tested without a filesystem,
-//! a network or a Zed host.
+//! run, using synthetic files without a network or a Zed host.
 
 use crate::{
     check_bridge_files, check_stage_files, checksums_asset, commit_release_dir, expected_sha256,
@@ -287,6 +286,116 @@ fn scratch_dir(name: &str) -> String {
         fs::remove_dir_all(&dir).expect("the scratch directory can be removed");
     }
     dir.to_string_lossy().into_owned()
+}
+
+fn cached_release(name: &str) -> String {
+    let root = scratch_dir(name);
+    fs::create_dir_all(format!("{root}/bridge")).unwrap();
+    for (path, body) in [
+        ("al-lsp", "server"),
+        ("al-explorer", "explorer"),
+        ("bridge/AlBridge.dll", "bridge"),
+        ("bridge/AlBridge.runtimeconfig.json", "config"),
+        ("LICENSE", "license"),
+    ] {
+        fs::write(format!("{root}/{path}"), body).unwrap();
+    }
+    let listing = format!(
+        "{}{}  al-linux-x86_64.tar.gz/bridge/AlBridge.runtimeconfig.json\n",
+        stage_listing(),
+        digest(b"config")
+    );
+    fs::write(format!("{root}/binary-checksums.txt"), listing).unwrap();
+    root
+}
+
+fn reusable(dir: &str) -> bool {
+    crate::AlExtension::downloaded_release(dir, zed::Os::Linux, "al-linux-x86_64.tar.gz").is_some()
+}
+
+#[test]
+fn a_cache_with_a_truncated_binary_is_repaired_even_with_both_programs_present() {
+    let root = cached_release("truncated-program");
+    assert!(reusable(&root));
+    fs::write(format!("{root}/al-lsp"), b"").unwrap();
+    assert!(!reusable(&root));
+    fs::write(format!("{root}/al-lsp"), b"serv").unwrap();
+    assert!(!reusable(&root));
+    fs::write(format!("{root}/al-lsp"), b"server").unwrap();
+    fs::write(format!("{root}/al-explorer"), b"tampered").unwrap();
+    assert!(!reusable(&root));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_cache_needs_the_verified_bridge_and_listing() {
+    let root = cached_release("missing-bridge");
+    assert!(reusable(&root));
+    fs::remove_file(format!("{root}/bridge/AlBridge.dll")).unwrap();
+    assert!(!reusable(&root));
+    fs::write(format!("{root}/bridge/AlBridge.dll"), b"bridge").unwrap();
+    fs::remove_file(format!("{root}/binary-checksums.txt")).unwrap();
+    assert!(!reusable(&root));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_session_rechecks_the_cache_when_another_tool_or_the_listing_changes() {
+    let root = cached_release("session-cache");
+    let cached = crate::CachedRelease::snapshot(&root).unwrap();
+    assert_eq!(
+        cached.unchanged_path(zed::Os::Linux),
+        Some(format!("{root}/al-lsp"))
+    );
+    assert!(crate::AlExtension::downloaded_release(
+        &root,
+        zed::Os::Linux,
+        "al-linux-aarch64.tar.gz"
+    )
+    .is_none());
+    fs::write(format!("{root}/al-explorer"), b"x").unwrap();
+    assert!(cached.unchanged_path(zed::Os::Linux).is_none());
+    fs::write(format!("{root}/al-explorer"), b"explorer").unwrap();
+    let cached = crate::CachedRelease::snapshot(&root).unwrap();
+    fs::write(format!("{root}/binary-checksums.txt"), b"partial").unwrap();
+    assert!(cached.unchanged_path(zed::Os::Linux).is_none());
+    assert!(!reusable(&root));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_repair_keeps_the_old_directory_until_a_verified_copy_can_replace_it() {
+    let root = cached_release("cache-repair");
+    let binary = format!("{root}/al-lsp");
+    fs::write(&binary, b"damaged").unwrap();
+    let offline = install_release(
+        &root,
+        |_| Err("offline".into()),
+        reusable,
+        |_, _| unreachable!(),
+    );
+    assert_eq!(offline.unwrap_err(), "offline");
+    assert_eq!(fs::read(&binary).unwrap(), b"damaged");
+
+    let fresh = cached_release("cache-repair-source");
+    install_release(
+        &root,
+        |stage| {
+            for entry in fs::read_dir(&fresh).unwrap() {
+                let entry = entry.unwrap();
+                fs::rename(entry.path(), Path::new(stage).join(entry.file_name())).unwrap();
+            }
+            assert!(reusable(stage));
+            Ok(())
+        },
+        reusable,
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    assert!(reusable(&root));
+    fs::remove_dir_all(format!("{root}.partial-repair")).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir(fresh).unwrap();
 }
 
 /// A release directory is complete when it holds both programs.

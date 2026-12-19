@@ -223,9 +223,11 @@ The Zed extension resolves `al-lsp` in this order:
    CPU of a release build. Uninstalling the extension in Zed clears `extensions/work/al/`
    (including `dev/al-lsp`), so run `zed: install dev extension` (or **Rebuild** in Zed's
    Extensions panel) before `make install`, or run `make install-files` afterward if already built.
-2. The GitHub release tagged `v<extension version>`. It is never "latest". Directories of other versions
-   are deleted. A missing release or a failed download gives one error naming the version and both
-   routes.
+2. The GitHub release tagged `v<extension version>`. The first launch in each session
+   checks the cached binaries, bridge and other archive files against the saved release
+   listing. It downloads a replacement only if the local copy fails the check or is
+   missing. A working cache starts offline. To switch from `make install` to this route,
+   quit Zed and move `dev/` out of the work directory first.
 
 `al-lsp` on `PATH` is not consulted. The extension passes `--extension-build
 <version>+git.<commit>[.dirty]` on every launch. `al-lsp` (`crates/al-lsp/src/extension_build.rs`)
