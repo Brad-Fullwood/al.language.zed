@@ -748,6 +748,18 @@ mod two_processes {
             .path()
             .with_file_name(format!(".trusted-projects.json.{}.1.tmp", child.id()));
         std::os::unix::fs::symlink(&backup, &link).unwrap();
+        let sibling = |name: String| store.path().with_file_name(name);
+        let other_pid = sibling(format!(
+            ".trusted-projects.json.{}.0.tmp",
+            child.id().wrapping_add(1)
+        ));
+        std::fs::write(&other_pid, "other").unwrap();
+        let padded = sibling(format!(".trusted-projects.json.{}.00.tmp", child.id()));
+        std::fs::write(&padded, "padded").unwrap();
+        let folder = sibling(format!(".trusted-projects.json.{}.2.tmp", child.id()));
+        std::fs::create_dir(&folder).unwrap();
+        let other_store = sibling(format!(".other.json.{}.0.tmp", child.id()));
+        std::fs::write(&other_store, "other store").unwrap();
         store.release();
 
         assert!(wait(child));
@@ -755,6 +767,10 @@ mod two_processes {
         assert!(!leftover.exists());
         assert_eq!(std::fs::read_to_string(backup).unwrap(), "keep");
         assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(other_pid).unwrap(), "other");
+        assert_eq!(std::fs::read_to_string(padded).unwrap(), "padded");
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read_to_string(other_store).unwrap(), "other store");
     }
 
     #[test]
