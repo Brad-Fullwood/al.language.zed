@@ -12,11 +12,11 @@
                 "properties": {
                     "id": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "\\S"
                     },
                     "description": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "\\S"
                     },
                     "kind": {
                         "type": "string",
@@ -34,6 +34,7 @@
                     },
                     "values": {
                         "type": "array",
+                        "description": "Use one regular expression for namingConvention, one or more forbiddenPattern strings, one inclusive object ID range for requiredProperty or one positive threshold for maxComplexity.",
                         "items": {
                             "type": "string",
                             "minLength": 1
@@ -86,7 +87,7 @@
                         "if": {
                             "properties": {
                                 "kind": {
-                                    "enum": ["requiredProperty", "maxComplexity"]
+                                    "const": "requiredProperty"
                                 }
                             }
                         },
@@ -94,6 +95,33 @@
                             "required": ["values"],
                             "properties": {
                                 "values": {
+                                    "description": "Allowed object IDs, inclusive. Use one range such as 50100-50199.",
+                                    "items": { "pattern": "^[+]?[0-9]+-[+]?[0-9]+$" },
+                                    "examples": [["50100-50199"]],
+                                    "minItems": 1,
+                                    "maxItems": 1
+                                },
+                                "regex": {
+                                    "const": false
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "kind": {
+                                    "const": "maxComplexity"
+                                }
+                            }
+                        },
+                        "then": {
+                            "required": ["values"],
+                            "properties": {
+                                "values": {
+                                    "description": "Maximum cyclomatic complexity of a procedure. Use one positive integer as a string.",
+                                    "items": { "pattern": "^[+]?0*[1-9][0-9]*$" },
+                                    "examples": [["10"]],
                                     "minItems": 1,
                                     "maxItems": 1
                                 },

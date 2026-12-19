@@ -1,4 +1,4 @@
-// Run with Node and Ajv 8: node --test crates/al-test-harness/tests/app_schema.cjs
+// Run with Node and Ajv 8: node --test crates/al-test-harness/tests/project_schemas.cjs
 // Exercise the draft-07 schema Zed associates with app.json. The native writer
 // and the compiler comparison use the same manifest cases.
 const assert = require("node:assert/strict")
@@ -51,4 +51,12 @@ test("each dependency or friend names its app, including the legacy spelling", (
             assert.equal(validate({ ...base, [key]: [{ ...dep, [field]: "broken" }] }), false, key)
         }
     }
+})
+
+test("architecture rule values agree with arch-lint", () => {
+    const schema = require("../../../schemas/alarch.json")
+    const validate = new Ajv({ allErrors: true, strict: false }).compile(schema)
+    const cases = require("./cli_smoke/arch_rules.json")
+    const wrong = cases.filter(({ valid, rule }) => validate({ rules: [rule] }) !== valid)
+    assert.deepEqual(wrong.map(({ rule }) => rule.description), [])
 })

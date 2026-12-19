@@ -1,0 +1,14 @@
+[
+  { "valid": true, "rule": { "id": "Range", "description": "ID range", "kind": "requiredProperty", "values": ["50000-59999"] } },
+  { "valid": true, "rule": { "id": "Flow", "description": "Keep it simple", "kind": "maxComplexity", "values": ["10"] } },
+  { "valid": true, "rule": { "id": "Prefix", "description": "Use a prefix", "kind": "namingConvention", "values": ["^Example"] } },
+  { "valid": true, "rule": { "id": "Debug", "description": "Avoid messages", "kind": "forbiddenPattern", "values": ["Message("] } },
+  { "valid": false, "rule": { "id": "   ", "description": "Blank ID", "kind": "namingConvention", "values": ["^ABC"] } },
+  { "valid": false, "rule": { "id": "Blank", "description": "  ", "kind": "forbiddenPattern", "values": ["FindSet"] } },
+  { "valid": false, "rule": { "id": "Property", "description": "Use captions", "kind": "requiredProperty", "values": ["Caption"] } },
+  { "valid": false, "rule": { "id": "Range", "description": "No upper bound", "kind": "requiredProperty", "values": ["50000-"] } },
+  { "valid": false, "rule": { "id": "Range", "description": "Too many bounds", "kind": "requiredProperty", "values": ["1-2-3"] } },
+  { "valid": false, "rule": { "id": "Flow", "description": "Non-numeric", "kind": "maxComplexity", "values": ["ten"] } },
+  { "valid": false, "rule": { "id": "Flow", "description": "Zero limit", "kind": "maxComplexity", "values": ["0"] } },
+  { "valid": false, "rule": { "id": "Flow", "description": "Negative limit", "kind": "maxComplexity", "values": ["-1"] } }
+]
