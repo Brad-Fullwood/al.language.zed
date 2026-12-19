@@ -72,19 +72,22 @@ pub fn is_workspace_package(package: &str) -> bool {
 /// loaders warm the source-index cache before publishing entries so ordinary
 /// search, browse, and package-summary requests stay bounded.
 pub fn classify(entry: &SymbolEntry, app_path: Option<&Path>) -> SourceAvailability {
+    let index = app_path.and_then(source_index::get_cached);
+    classify_with_index(entry, index.as_deref())
+}
+
+/// Classify while the package is being read. The process-wide source cache
+/// is bounded, so a later lookup can miss even for a loaded package.
+pub(crate) fn classify_with_index(
+    entry: &SymbolEntry,
+    index: Option<&source_index::AppSourceIndex>,
+) -> SourceAvailability {
     if is_workspace_package(&entry.package) {
         return SourceAvailability::WorkspaceSource;
     }
-
-    if let Some(path) = app_path {
-        if source_index::get_cached(path)
-            .and_then(|index| index.source_path_for_entry(entry).map(str::to_owned))
-            .is_some()
-        {
-            return SourceAvailability::EmbeddedSource;
-        }
+    if index.is_some_and(|index| index.source_path_for_entry(entry).is_some()) {
+        return SourceAvailability::EmbeddedSource;
     }
-
     classify_metadata(entry)
 }
 

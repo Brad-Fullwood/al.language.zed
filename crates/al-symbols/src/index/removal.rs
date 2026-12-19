@@ -1,7 +1,7 @@
 //! Removing packages and entries, and the cache invalidation each removal
 //! forces.
 
-use super::{fold_name, package_identity_key, SymbolIndex};
+use super::{fold_name, package_identity_key, AppPathRecord, SymbolIndex};
 use super::{read_derived_cache, write_derived_cache};
 use crate::model::SymbolEntry;
 use al_syntax::IdentifierText;
@@ -73,7 +73,7 @@ impl SymbolIndex {
         if package_names.is_empty() {
             return;
         }
-        self.drop_source_indexes(|record| package_names.contains(&record.1));
+        self.drop_source_indexes(|_, record| package_names.contains(&record.name_key));
         let to_remove: Vec<(usize, Arc<SymbolEntry>)> = self
             .all
             .iter()
@@ -97,10 +97,20 @@ impl SymbolIndex {
     /// identity keys, plus the matching path/source caches. Same-named
     /// packages with different app GUIDs are untouched.
     pub(super) fn remove_package_identities(&self, identities: &std::collections::HashSet<String>) {
+        self.retire_packages(identities, |_| false);
+    }
+
+    /// A freshly loaded archive at the same path was already checked and
+    /// prewarmed by the loader. Only evict archives leaving the generation.
+    pub(super) fn retire_packages(
+        &self,
+        identities: &std::collections::HashSet<String>,
+        reloaded: impl Fn(&std::path::Path) -> bool,
+    ) {
         if identities.is_empty() {
             return;
         }
-        self.drop_source_indexes(|record| identities.contains(&record.0));
+        self.drop_source_indexes(|key, record| identities.contains(key) && !reloaded(&record.path));
         let to_remove: Vec<(usize, Arc<SymbolEntry>)> = self
             .all
             .iter()
@@ -139,11 +149,11 @@ impl SymbolIndex {
     /// Release the process-global `.app` source index of every package this
     /// removal drops. Without this the index outlives the symbols it belongs
     /// to for the life of the process.
-    pub(super) fn drop_source_indexes(&self, selected: impl Fn(&(String, String)) -> bool) {
+    fn drop_source_indexes(&self, selected: impl Fn(&str, &AppPathRecord) -> bool) {
         let paths: Vec<std::path::PathBuf> = self
             .app_paths
             .iter()
-            .filter(|record| selected(&(record.key().clone(), record.value().name_key.clone())))
+            .filter(|record| selected(record.key(), record.value()))
             .map(|record| record.value().path.clone())
             .collect();
         for path in paths {

@@ -3,11 +3,17 @@
 use super::{fold_name, IndexedEntry, SymbolIndex};
 use super::{package_identity_key, read_derived_cache, write_derived_cache};
 use crate::model::SymbolEntry;
+use crate::source_availability::{self, SourceAvailability};
 use al_syntax::IdentifierText;
 use std::sync::Arc;
 
 impl SymbolIndex {
-    pub(super) fn add_arc(&self, arc: Arc<SymbolEntry>, package_key: String) -> Arc<SymbolEntry> {
+    pub(super) fn add_arc(
+        &self,
+        arc: Arc<SymbolEntry>,
+        package_key: String,
+        availability: SourceAvailability,
+    ) -> Arc<SymbolEntry> {
         let name_lower = fold_name(&arc.name);
         let seq = self
             .next_id
@@ -18,6 +24,7 @@ impl SymbolIndex {
                 arc: Arc::clone(&arc),
                 name_key: name_lower.clone(),
                 package_key,
+                availability,
             },
         );
         self.by_address.insert(Arc::as_ptr(&arc) as usize, seq);
@@ -70,6 +77,16 @@ impl SymbolIndex {
         entries: Vec<SymbolEntry>,
         package_key: Option<String>,
     ) {
+        self.add_classified_entries(entries, package_key, None);
+    }
+
+    pub(super) fn add_classified_entries(
+        &self,
+        entries: Vec<SymbolEntry>,
+        package_key: Option<String>,
+        availability: Option<&[SourceAvailability]>,
+    ) {
+        debug_assert!(availability.is_none_or(|sources| sources.len() == entries.len()));
         self.invalidate_composed_for_entries(entries.iter());
         let update_sorted_names = entries.len() <= 64
             && read_derived_cache(&self.sorted_names, "sorted_names")
@@ -77,11 +94,16 @@ impl SymbolIndex {
                 .is_some();
         let new_arcs: Vec<Arc<SymbolEntry>> = entries
             .into_iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(i, entry)| {
                 let key = package_key
                     .clone()
                     .unwrap_or_else(|| package_identity_key("", &entry.package));
-                self.add_arc(Arc::new(entry), key)
+                let source = availability.map_or_else(
+                    || source_availability::classify_with_index(&entry, None),
+                    |sources| sources[i],
+                );
+                self.add_arc(Arc::new(entry), key, source)
             })
             .collect();
         self.update_sorted_names_after_add(&new_arcs, update_sorted_names);

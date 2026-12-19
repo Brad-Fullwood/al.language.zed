@@ -6,6 +6,8 @@ use super::{fold_name, package_identity_key, AppPathRecord, IndexedEntry, Symbol
 use super::{PackageLoadError, PackageLoadFailure};
 use crate::app_reader;
 use crate::model::{ObjectKind, SymbolEntry, SymbolPackage};
+use crate::source_availability::{classify_with_index, SourceAvailability};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -75,8 +77,46 @@ pub(super) fn newest_per_identity<T>(
     kept.into_iter().flatten().collect()
 }
 
-/// One `.app` parsed through the disk cache: `(path, package, from_cache)`.
-type CachedPackageLoad = Result<(PathBuf, SymbolPackage, bool), PackageLoadFailure>;
+/// Keep each symbol's source classification, not an unbounded collection
+/// of archive indexes. A batch can exceed the source cache capacity before
+/// the first package is published.
+struct PreparedPackage {
+    path: Option<PathBuf>,
+    package: SymbolPackage,
+    from_cache: bool,
+    availability: Vec<SourceAvailability>,
+}
+
+impl PreparedPackage {
+    fn new(path: Option<&Path>, package: SymbolPackage, from_cache: bool) -> Self {
+        let source = path.and_then(|path| {
+            crate::source_index::get_or_build(path)
+                .inspect_err(|error| {
+                    debug!(path = %path.display(), %error,
+                    "Package has no usable embedded-source index")
+                })
+                .ok()
+        });
+        let availability = package
+            .objects
+            .iter()
+            .map(|entry| classify_with_index(entry, source.as_deref()))
+            .collect();
+        Self {
+            path: path
+                .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            package,
+            from_cache,
+            availability,
+        }
+    }
+
+    fn identity(&self) -> String {
+        package_identity_key(&self.package.app_id, &self.package.name)
+    }
+}
+
+type CachedPackageLoad = Result<PreparedPackage, PackageLoadFailure>;
 
 /// Load one `.app`, preferring the on-disk symbol cache and repopulating it on
 /// a miss.
@@ -87,13 +127,9 @@ type CachedPackageLoad = Result<(PathBuf, SymbolPackage, bool), PackageLoadFailu
 /// body and differed only in what they do with the failures afterwards. Keep
 /// the caching/prewarm policy in exactly one place so the three paths cannot
 /// drift apart.
-pub(super) fn load_package_via_cache(
-    path: &Path,
-    cache: &crate::cache::SymbolCache,
-) -> CachedPackageLoad {
+fn load_package_via_cache(path: &Path, cache: &crate::cache::SymbolCache) -> CachedPackageLoad {
     if let Some(pkg) = cache.load(path) {
-        prewarm_source_index(path);
-        return Ok((path.to_path_buf(), pkg, true));
+        return Ok(PreparedPackage::new(Some(path), pkg, true));
     }
 
     // The fingerprint saved with the symbols is taken before the read, so a
@@ -101,7 +137,6 @@ pub(super) fn load_package_via_cache(
     let before = std::fs::metadata(path);
     match app_reader::read_app_file(path) {
         Ok(pkg) => {
-            prewarm_source_index(path);
             debug!(
                 name = %pkg.name,
                 objects = pkg.objects.len(),
@@ -115,7 +150,7 @@ pub(super) fn load_package_via_cache(
             if let Err(error) = saved {
                 warn!(path = %path.display(), %error, "Failed to save to cache");
             }
-            Ok((path.to_path_buf(), pkg, false))
+            Ok(PreparedPackage::new(Some(path), pkg, false))
         }
         Err(error) => Err(PackageLoadFailure {
             path: path.to_path_buf(),
@@ -129,7 +164,7 @@ pub(super) fn load_package_via_cache(
 /// ZIP/JSON decoding is the expensive part and is embarrassingly parallel;
 /// callers apply the results to the shared indexes sequentially, in input
 /// order, so indexing stays deterministic.
-pub(super) fn load_package_batch_via_cache(
+fn load_package_batch_via_cache(
     paths: &[impl AsRef<Path> + Sync],
     cache: &crate::cache::SymbolCache,
 ) -> Vec<CachedPackageLoad> {
@@ -141,16 +176,6 @@ pub(super) fn load_package_batch_via_cache(
     match crate::index_pool::index_pool() {
         Some(pool) => pool.install(|| paths.par_iter().map(work).collect()),
         None => paths.iter().map(work).collect(),
-    }
-}
-
-pub(super) fn prewarm_source_index(path: &Path) {
-    if let Err(error) = crate::source_index::get_or_build(path) {
-        debug!(
-            path = %path.display(),
-            %error,
-            "Package has no usable embedded-source index"
-        );
     }
 }
 
@@ -196,7 +221,7 @@ impl SymbolIndex {
 
         let arcs: Vec<Arc<SymbolEntry>> = entries
             .into_iter()
-            .map(|(_, entry)| self.add_arc(entry.arc, entry.package_key))
+            .map(|(_, entry)| self.add_arc(entry.arc, entry.package_key, entry.availability))
             .collect();
         self.update_sorted_names_after_add(&arcs, false);
         // A view composed between the clear above and the inserts lacks them.
@@ -231,10 +256,7 @@ impl SymbolIndex {
         let work = |path| {
             let path = AsRef::<Path>::as_ref(path);
             match app_reader::read_app_file(path) {
-                Ok(pkg) => {
-                    prewarm_source_index(path);
-                    Ok((path.to_path_buf(), pkg))
-                }
+                Ok(pkg) => Ok(PreparedPackage::new(Some(path), pkg, false)),
                 Err(error) => Err(PackageLoadFailure {
                     path: path.to_path_buf(),
                     message: error.to_string(),
@@ -245,13 +267,7 @@ impl SymbolIndex {
             Some(pool) => pool.install(|| paths.par_iter().map(work).collect()),
             None => paths.iter().map(work).collect(),
         };
-        let parsed = newest_per_identity(complete_package_batch(parsed)?, |(_, pkg)| pkg);
-
-        let mut results = Vec::with_capacity(parsed.len());
-        for (path, pkg) in parsed {
-            results.push(self.index_loaded_package(pkg, Some(&path), false));
-        }
-        Ok(results)
+        Ok(self.index_loaded_batch(complete_package_batch(parsed)?, false))
     }
 
     /// Load and index .app files with disk caching.
@@ -265,16 +281,8 @@ impl SymbolIndex {
         cache: &crate::cache::SymbolCache,
     ) -> Result<Vec<SymbolPackage>, PackageLoadError> {
         cache.gc_once();
-        let parsed = newest_per_identity(
-            complete_package_batch(load_package_batch_via_cache(paths, cache))?,
-            |(_, pkg, _)| pkg,
-        );
-
-        let mut results = Vec::with_capacity(parsed.len());
-        for (path, pkg, from_cache) in parsed {
-            results.push(self.index_loaded_package(pkg, Some(&path), from_cache));
-        }
-        Ok(results)
+        let loaded = complete_package_batch(load_package_batch_via_cache(paths, cache))?;
+        Ok(self.index_loaded_batch(loaded, false))
     }
 
     /// Like [`Self::load_packages_cached`], but degrades per package instead
@@ -297,11 +305,7 @@ impl SymbolIndex {
             }
         }
 
-        let results = newest_per_identity(loaded, |(_, pkg, _)| pkg)
-            .into_iter()
-            .map(|(path, pkg, from_cache)| self.index_loaded_package(pkg, Some(&path), from_cache))
-            .collect();
-        (results, failures)
+        (self.index_loaded_batch(loaded, false), failures)
     }
 
     /// Replace every file-backed package currently in the index with `paths`.
@@ -315,66 +319,72 @@ impl SymbolIndex {
         cache: &crate::cache::SymbolCache,
     ) -> Result<Vec<SymbolPackage>, PackageLoadError> {
         cache.gc_once();
-        let parsed = newest_per_identity(
-            complete_package_batch(load_package_batch_via_cache(paths, cache))?,
-            |(_, pkg, _)| pkg,
-        );
-
-        self.clear_loaded_packages();
-        let mut results = Vec::with_capacity(parsed.len());
-        for (path, pkg, from_cache) in parsed {
-            results.push(self.index_loaded_package(pkg, Some(&path), from_cache));
-        }
-        Ok(results)
+        let loaded = complete_package_batch(load_package_batch_via_cache(paths, cache))?;
+        Ok(self.index_loaded_batch(loaded, true))
     }
 
+    /// Evict overwritten generations together. Removing each app separately
+    /// rescanned every symbol already inserted, even on an empty index.
+    fn index_loaded_batch(
+        &self,
+        loaded: Vec<PreparedPackage>,
+        replace: bool,
+    ) -> Vec<SymbolPackage> {
+        let loaded = newest_per_identity(loaded, |item| &item.package);
+        let mut retire: HashSet<_> = loaded.iter().map(PreparedPackage::identity).collect();
+        // One path can hold only one app. A rewrite or a symlink alias can
+        // change its identity. Preserve the last path owner in input order.
+        let mut owner = HashMap::new();
+        for (position, item) in loaded.iter().enumerate() {
+            if let Some(path) = &item.path {
+                owner.insert(path.clone(), position);
+            }
+        }
+        for record in self.app_paths.iter() {
+            if replace || owner.contains_key(&record.path) {
+                retire.insert(record.key().clone());
+            }
+        }
+        self.retire_packages(&retire, |path| owner.contains_key(path));
+        let mut results = Vec::with_capacity(loaded.len());
+        for (position, item) in loaded.into_iter().enumerate() {
+            let identity = item.identity();
+            let PreparedPackage {
+                path,
+                mut package,
+                from_cache,
+                availability,
+            } = item;
+            let objects = std::mem::take(&mut package.objects);
+            if let Some(path) = path {
+                if owner.get(&path) != Some(&position) {
+                    results.push(package);
+                    continue;
+                }
+                self.app_paths.insert(
+                    identity.clone(),
+                    AppPathRecord {
+                        name_key: fold_name(&package.name),
+                        path,
+                    },
+                );
+            }
+            debug!(name = %package.name, app_id = %package.app_id,
+                objects = objects.len(), from_cache, "Indexing package");
+            self.add_classified_entries(objects, Some(identity), Some(&availability));
+            results.push(package);
+        }
+        results
+    }
+
+    #[cfg(test)]
     pub(super) fn index_loaded_package(
         &self,
-        mut pkg: SymbolPackage,
+        package: SymbolPackage,
         path: Option<&Path>,
         from_cache: bool,
-    ) -> SymbolPackage {
-        // Re-loading a downloaded or changed package replaces its old symbols
-        // rather than duplicating every object in all secondary indexes.
-        // Replacement is keyed by the canonical package identity (app GUID,
-        // display name as fallback), so two distinct apps that merely share a
-        // display name never evict each other's generation.
-        let identity = package_identity_key(&pkg.app_id, &pkg.name);
-        self.remove_package_identities(&std::collections::HashSet::from([identity.clone()]));
-        if let Some(path) = path {
-            // The source-index cache canonicalizes package paths before
-            // warming them. Publish the same identity so cache-only user
-            // queries work through symlinks and macOS `/var` aliases.
-            let indexed_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            // A path holds exactly one package. If a manifest rewrite changed
-            // the identity stored for this same file, drop the stale
-            // generation so it cannot linger under the old key.
-            let stale: std::collections::HashSet<String> = self
-                .app_paths
-                .iter()
-                .filter(|record| record.value().path == indexed_path && record.key() != &identity)
-                .map(|record| record.key().clone())
-                .collect();
-            if !stale.is_empty() {
-                self.remove_package_identities(&stale);
-            }
-            self.app_paths.insert(
-                identity.clone(),
-                AppPathRecord {
-                    name_key: fold_name(&pkg.name),
-                    path: indexed_path,
-                },
-            );
-        }
-        debug!(
-            name = %pkg.name,
-            app_id = %pkg.app_id,
-            objects = pkg.objects.len(),
-            from_cache,
-            "Indexing package"
-        );
-        self.add_entries_owned_with_key(std::mem::take(&mut pkg.objects), Some(identity));
-        pkg
+    ) {
+        self.index_loaded_batch(vec![PreparedPackage::new(path, package, from_cache)], false);
     }
 
     pub fn load_package_bytes(
@@ -707,6 +717,10 @@ mod tests {
             1
         );
 
+        // The second load must not evict the same index it just warmed.
+        index
+            .load_packages(std::slice::from_ref(&alias_app_path))
+            .unwrap();
         let indexed_path = index.app_path("Aliased").unwrap();
         assert_eq!(
             indexed_path,

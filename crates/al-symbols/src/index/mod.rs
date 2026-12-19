@@ -53,6 +53,8 @@ struct IndexedEntry {
     arc: Arc<SymbolEntry>,
     name_key: String,
     package_key: String,
+    // One compact classification, without retaining the archive's source index.
+    availability: crate::source_availability::SourceAvailability,
 }
 
 /// A file-backed package path published under its canonical identity key,
@@ -94,7 +96,7 @@ pub struct SymbolIndex {
     /// `mutation` moves after the invalidation, so it cannot serve here.
     composed_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic counter bumped on every entry addition/removal; used to
-    /// invalidate derived caches (currently the event catalog) cheaply.
+    /// invalidate the event catalog and package summaries cheaply.
     mutation: std::sync::atomic::AtomicU64,
     /// Monotonic counter bumped when entries of a package other than the
     /// workspace are added, removed or replaced. See
@@ -103,6 +105,7 @@ pub struct SymbolIndex {
     /// Cached publisher/subscriber catalog rebuilt lazily when `mutation`
     /// advances, so repeated event queries avoid a full-index scan.
     event_catalog: std::sync::RwLock<Option<events::EventCatalogCache>>,
+    package_summaries: std::sync::RwLock<Option<caches::PackageSummaries>>,
 }
 
 impl Default for SymbolIndex {
@@ -182,6 +185,7 @@ impl SymbolIndex {
             mutation: std::sync::atomic::AtomicU64::new(0),
             package_mutation: std::sync::atomic::AtomicU64::new(0),
             event_catalog: std::sync::RwLock::new(None),
+            package_summaries: std::sync::RwLock::new(None),
         }
     }
 

@@ -9,6 +9,12 @@ use crate::source_availability::{self, SourceAvailability, SourceAvailabilitySum
 use al_syntax::IdentifierText;
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(super) struct PackageSummaries {
+    generation: u64,
+    by_identity: std::collections::HashMap<String, SourceAvailabilitySummary>,
+}
+
 impl SymbolIndex {
     /// Shared, lazily rebuilt event catalog for the current entry generation.
     pub(crate) fn event_catalog(&self) -> Arc<events::EventCatalog> {
@@ -199,6 +205,15 @@ impl SymbolIndex {
     /// indexed object. Source indexes are cached per package path, so repeated
     /// calls do not rescan archives.
     pub fn source_availability(&self, entry: &SymbolEntry) -> SourceAvailability {
+        let seq = self
+            .by_address
+            .get(&(std::ptr::from_ref(entry) as usize))
+            .map(|idx| *idx);
+        if let Some(indexed) = seq.and_then(|seq| self.all.get(&seq)) {
+            if std::ptr::eq(indexed.arc.as_ref(), entry) {
+                return indexed.availability;
+            }
+        }
         let app_path = self.app_path_for_entry(entry);
         source_availability::classify(entry, app_path.as_deref())
     }
@@ -217,8 +232,7 @@ impl SymbolIndex {
             .map(|entries| entries.value().clone())
             .unwrap_or_default();
         for symbol in entries.iter().filter(|symbol| !symbol.synthetic) {
-            let app_path = self.app_path_for_entry(symbol);
-            summary.record(source_availability::classify(symbol, app_path.as_deref()));
+            summary.record(self.source_availability(symbol));
         }
         summary
     }
@@ -235,21 +249,39 @@ impl SymbolIndex {
         name: &str,
     ) -> SourceAvailabilitySummary {
         let identity = package_identity_key(app_id, name);
-        let app_path = self
-            .app_paths
-            .get(&identity)
-            .map(|record| record.value().path.clone());
-        let mut summary = SourceAvailabilitySummary::default();
-        for entry in self.all.iter() {
-            let indexed = entry.value();
-            if indexed.package_key == identity && !indexed.arc.synthetic {
-                summary.record(source_availability::classify(
-                    &indexed.arc,
-                    app_path.as_deref(),
-                ));
+        let generation = self.mutation.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let (cache, _) = read_derived_cache(&self.package_summaries, "package_summaries");
+            if let Some(cached) = cache.as_ref().filter(|c| c.generation == generation) {
+                return cached
+                    .by_identity
+                    .get(&identity)
+                    .copied()
+                    .unwrap_or_default();
             }
         }
-        summary
+        // The packages command asks once per app. Summarise all identities
+        // together and reuse the result until the symbol set changes.
+        let mut by_identity = std::collections::HashMap::<String, SourceAvailabilitySummary>::new();
+        for entry in self.all.iter() {
+            let indexed = entry.value();
+            if !indexed.arc.synthetic {
+                let summary = match by_identity.get_mut(&indexed.package_key) {
+                    Some(summary) => summary,
+                    None => by_identity.entry(indexed.package_key.clone()).or_default(),
+                };
+                summary.record(indexed.availability);
+            }
+        }
+        let result = by_identity.get(&identity).copied().unwrap_or_default();
+        let (mut cache, _) = write_derived_cache(&self.package_summaries, "package_summaries");
+        if generation == self.mutation.load(std::sync::atomic::Ordering::Acquire) {
+            *cache = Some(PackageSummaries {
+                generation,
+                by_identity,
+            });
+        }
+        result
     }
 
     pub fn is_package_indexed(&self, package: &str) -> bool {
