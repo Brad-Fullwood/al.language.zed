@@ -285,6 +285,17 @@ fn procedure_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> 
     Some(name.unquote_identifier().into_owned())
 }
 
+/// Whether `type_text` declares an `Interface` variable.
+fn is_interface_type(type_text: &str) -> bool {
+    matches!(
+        crate::interpreter::records::default_for_structured(type_text),
+        Some(Value::Codeunit {
+            interface: true,
+            ..
+        })
+    )
+}
+
 /// The index among the same-named `candidates`, in source order, that a
 /// call with `args` runs: its parameter count matches, `check_param_type`
 /// accepts every argument, and a `Record`, `Codeunit` or `Enum` parameter
@@ -548,28 +559,30 @@ fn run_declaration_body(
         // `BigInteger` parameter keeps i64 semantics even when passed a small
         // Integer literal and vice versa, matching BC's fixed parameter types.
         let val = coerce_int_width(val, &param.type_name);
-        // A codeunit passed to an `Interface` parameter is held by an
-        // interface variable in the callee.
-        let val = match val {
-            Value::Codeunit {
-                object_name,
-                instance,
-                interface: false,
-            } if matches!(
-                crate::interpreter::records::default_for_structured(&param.type_name),
-                Some(Value::Codeunit {
-                    interface: true,
-                    ..
-                })
-            ) =>
-            {
+        // An `Interface` parameter holds the codeunit passed to it. An enum
+        // value that implements the interface is valid AL and is not run
+        // locally.
+        let val = if is_interface_type(&param.type_name) {
+            match val {
                 Value::Codeunit {
                     object_name,
                     instance,
+                    ..
+                } => Value::Codeunit {
+                    object_name,
+                    instance,
                     interface: true,
+                },
+                other => {
+                    return crate::interpreter::unsupported_error(format!(
+                        "the {} argument of '{procedure}' for the interface parameter '{}'",
+                        other.type_name(),
+                        param.name
+                    ))
                 }
             }
-            val => val,
+        } else {
+            val
         };
         let val = if param.is_var {
             val
@@ -587,9 +600,20 @@ fn run_declaration_body(
     // A named return value (`procedure F() Result: Integer`) is an ordinary
     // local initialised to the return type's default. It is what the call
     // yields when the body falls off the end or runs a bare `exit`.
+    // An `Interface` return type starts as an interface that holds no
+    // codeunit, so a named return variable is an interface variable.
+    let returns_interface = return_decl
+        .as_ref()
+        .is_some_and(|r| is_interface_type(&r.type_name));
     let return_default = return_decl
         .as_ref()
-        .and_then(|r| default_for_declared_type(&r.type_name))
+        .and_then(|r| {
+            default_for_declared_type(&r.type_name).or_else(|| {
+                returns_interface
+                    .then(|| crate::interpreter::records::default_for_structured(&r.type_name))
+                    .flatten()
+            })
+        })
         .unwrap_or(Value::Empty);
     if let Some(r) = return_decl {
         if let Some(name) = &r.name {
@@ -690,6 +714,14 @@ fn run_declaration_body(
     let return_type = return_decl.as_ref().map_or("", |r| r.type_name.as_str());
     match result {
         Eval::Exit(Value::Empty) => Eval::Normal(fallthrough_value),
+        // `exit(EnumValue)` from a procedure that returns an interface is
+        // valid AL and is not run locally.
+        Eval::Exit(v) if returns_interface && !matches!(v, Value::Codeunit { .. }) => {
+            crate::interpreter::unsupported_error(format!(
+                "the {} value '{procedure}' returns as an interface",
+                v.type_name()
+            ))
+        }
         Eval::Exit(v) => match coerce_code_value(return_type, v) {
             Ok(v) => Eval::Normal(v),
             Err(message) => eval_error(message),
