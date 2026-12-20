@@ -75,7 +75,9 @@ pub(super) async fn format_file(server: &AlServer, arguments: &[serde_json::Valu
             insert_spaces: true,
             ..Default::default()
         },
-    ) else {
+    )
+    .await
+    else {
         return;
     };
     apply_edits(server, uri, edits, version, "Format").await;

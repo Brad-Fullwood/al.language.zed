@@ -2965,3 +2965,293 @@ mod trust_cache_tests {
         assert_eq!(before, after, "the first server read its gate again");
     }
 }
+
+/// Requests that arrive while a settings update holds the configuration
+/// writer. Each test holds the writer the way `did_change_configuration`
+/// holds it during a publication and then sends the request.
+#[cfg(test)]
+mod settings_race_tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+
+    const SORT_SOURCE: &str = "codeunit 50100 \"Sort\"\n{\n    procedure Zebra()\n    begin\n    end;\n\n    procedure Apple()\n    begin\n    end;\n}\n";
+
+    fn ready_server_with(
+        source: &str,
+        path: &str,
+    ) -> (LspService<AlLsp>, tower_lsp::ClientSocket, Url) {
+        let (service, socket) = LspService::new(AlLsp::new);
+        let uri = Url::parse(path).unwrap();
+        {
+            let server = service.inner();
+            server
+                .workspace_init_state
+                .send_replace(WorkspaceInitState::Ready);
+            server
+                .workspace
+                .documents
+                .open_with_client_version(uri.clone(), source.to_string(), 1)
+                .unwrap();
+        }
+        (service, socket, uri)
+    }
+
+    /// A service past `initialize`, so the client half may send requests
+    /// such as `workspace/applyEdit`.
+    async fn initialized_service() -> (LspService<AlLsp>, tower_lsp::ClientSocket) {
+        use tower_service::Service;
+        let (mut service, socket) = LspService::new(AlLsp::new);
+        let initialize = tower_lsp::jsonrpc::Request::build("initialize")
+            .id(1)
+            .params(serde_json::json!({ "capabilities": {} }))
+            .finish();
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        service.call(initialize).await.unwrap();
+        service
+            .inner()
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        (service, socket)
+    }
+
+    fn code_action_params(uri: &Url) -> CodeActionParams {
+        CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+            context: CodeActionContext::default(),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        }
+    }
+
+    fn inlay_params(uri: &Url) -> InlayHintParams {
+        InlayHintParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+            range: Range::new(Position::new(0, 0), Position::new(20, 0)),
+            work_done_progress_params: Default::default(),
+        }
+    }
+
+    /// With code actions turned off, a settings update that changes another
+    /// value must not make a code action request offer actions. The request
+    /// used to read the setting with `try_read` and treat a held writer as
+    /// "enabled".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_code_actions_stay_off_while_another_setting_is_published() {
+        let (service, _socket, uri) =
+            ready_server_with(SORT_SOURCE, "file:///tmp/settings_race/Sort.al");
+        let server = service.inner();
+        server.workspace.config.write().await.enable_code_actions = false;
+        assert!(
+            server
+                .code_action(code_action_params(&uri))
+                .await
+                .unwrap()
+                .is_none(),
+            "code actions are off before the update"
+        );
+
+        let mut writer = server.workspace.config.write().await;
+        let request = server.code_action(code_action_params(&uri));
+        tokio::pin!(request);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut request).await;
+        if let Ok(result) = early {
+            assert!(
+                result.unwrap().is_none(),
+                "a request during the update offered actions although they are off"
+            );
+            return;
+        }
+        writer.inlay_hints.return_types = !writer.inlay_hints.return_types;
+        drop(writer);
+        assert!(request.await.unwrap().is_none());
+    }
+
+    /// `al.formatFile` used to read the formatting settings with `try_read`
+    /// and return without formatting when an update held the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn format_file_command_waits_for_settings_and_formats() {
+        let (service, mut socket) = initialized_service().await;
+        let server = service.inner();
+        let uri = Url::parse("file:///tmp/settings_race/Fmt.al").unwrap();
+        server
+            .workspace
+            .documents
+            .open_with_client_version(
+                uri.clone(),
+                "codeunit 50100 Fmt {procedure A() begin end;}".into(),
+                1,
+            )
+            .unwrap();
+        let edits = Arc::new(std::sync::Mutex::new(0usize));
+        let seen = Arc::clone(&edits);
+        tokio::spawn(async move {
+            while let Some(message) = socket.next().await {
+                if message.method() == "workspace/applyEdit" {
+                    *seen.lock().unwrap() += 1;
+                    if let Some(id) = message.id().cloned() {
+                        let reply = tower_lsp::jsonrpc::Response::from_ok(
+                            id,
+                            serde_json::json!({ "applied": true }),
+                        );
+                        let _ = socket.send(reply).await;
+                    }
+                }
+            }
+        });
+
+        let writer = server.workspace.config.write().await;
+        let request = server.execute_command(ExecuteCommandParams {
+            command: "al.formatFile".into(),
+            arguments: vec![serde_json::json!(uri.as_str())],
+            work_done_progress_params: Default::default(),
+        });
+        tokio::pin!(request);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut request).await;
+        drop(writer);
+        if early.is_err() {
+            tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("the command finishes once the update is published")
+                .unwrap();
+        }
+        assert_eq!(
+            *edits.lock().unwrap(),
+            1,
+            "the format command sent no edit for an unformatted file"
+        );
+    }
+
+    /// A client cancel reaches a request that waits for the configuration
+    /// writer, and neither the cancelled request nor the writer is stuck.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_request_waiting_for_settings_releases_cleanly() {
+        use tower_lsp::jsonrpc::{ErrorCode, Id, Request};
+        use tower_service::Service;
+
+        let (mut service, mut socket) = initialized_service().await;
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let uri = Url::parse("file:///tmp/settings_race/Add.al").unwrap();
+        {
+            let server = service.inner();
+            server
+                .workspace
+                .documents
+                .open(
+                    uri.clone(),
+                    "codeunit 50100 Test { procedure Add(First: Integer) begin end; procedure Run() begin Add(1); end; }".into(),
+                )
+                .unwrap();
+        }
+        let config = Arc::clone(&service.inner().workspace);
+        let writer = config.config.write().await;
+
+        let hint = Request::build("textDocument/inlayHint")
+            .id(2)
+            .params(serde_json::to_value(inlay_params(&uri)).unwrap())
+            .finish();
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let pending = tokio::spawn(service.call(hint));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!pending.is_finished(), "the request waits for the writer");
+
+        let cancel = Request::build("$/cancelRequest")
+            .params(serde_json::json!({ "id": 2 }))
+            .finish();
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        service.call(cancel).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .expect("the cancel ends the waiting request")
+            .unwrap()
+            .unwrap()
+            .expect("a cancelled request still gets a response");
+        assert_eq!(response.id(), &Id::Number(2));
+        assert_eq!(
+            response.error().map(|error| error.code),
+            Some(ErrorCode::RequestCancelled)
+        );
+
+        drop(writer);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), config.config.write())
+                .await
+                .expect("a later writer is not blocked by the cancelled reader"),
+        );
+        let hint = Request::build("textDocument/inlayHint")
+            .id(3)
+            .params(serde_json::to_value(inlay_params(&uri)).unwrap())
+            .finish();
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), service.call(hint))
+            .await
+            .expect("a later request is answered")
+            .unwrap()
+            .unwrap();
+        assert!(response.error().is_none(), "{response:?}");
+    }
+
+    /// Shutdown finishes while a request waits for a configuration writer
+    /// that does not let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_finishes_while_a_request_waits_for_settings() {
+        let (service, mut socket, uri) = ready_server_with(
+            "codeunit 50100 Test { procedure Add(First: Integer) begin end; procedure Run() begin Add(1); end; }",
+            "file:///tmp/settings_race/Shutdown.al",
+        );
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        let _stuck = server.workspace.config.write().await;
+        let hint = server.inlay_hint(inlay_params(&uri));
+        tokio::pin!(hint);
+        assert!(futures::poll!(&mut hint).is_pending());
+        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
+            .await
+            .expect("shutdown does not wait for the settings writer")
+            .unwrap();
+    }
+
+    /// Requests that read no settings are answered while a settings writer
+    /// is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_without_settings_are_answered_while_settings_are_held() {
+        let (service, _socket, uri) =
+            ready_server_with(SORT_SOURCE, "file:///tmp/settings_race/Unrelated.al");
+        let server = service.inner();
+        let _held = server.workspace.config.write().await;
+        let within = Duration::from_secs(5);
+        let symbols = tokio::time::timeout(
+            within,
+            server.document_symbol(DocumentSymbolParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }),
+        )
+        .await
+        .expect("documentSymbol does not wait for the settings writer")
+        .unwrap();
+        assert!(symbols.is_some());
+        let folds = tokio::time::timeout(
+            within,
+            server.folding_range(FoldingRangeParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }),
+        )
+        .await
+        .expect("foldingRange does not wait for the settings writer")
+        .unwrap();
+        assert!(folds.is_some_and(|folds| !folds.is_empty()));
+    }
+}
