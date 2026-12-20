@@ -14,6 +14,9 @@ use al_test_harness::{al_explorer_binary, test_project_dir};
 
 static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 
+#[path = "cli_smoke/task_outcomes.rs"]
+mod task_outcomes;
+
 fn run_al_in_with_runtime(
     project: &std::path::Path,
     args: &[&str],
@@ -1186,6 +1189,27 @@ fn an_accented_call_in_the_other_letter_case_is_the_same_procedure() {
     assert!(results[3].1.contains("\"passed\":1"), "{}", results[3].1);
 }
 
+fn exported_codeunits(path: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let app = std::fs::read(path).unwrap();
+    // The ZIP archive follows the 40 bytes of the NAVX header.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
+    let mut text = String::new();
+    archive
+        .by_name("SymbolReference.json")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    let symbols: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+    symbols["Codeunits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|codeunit| codeunit["Name"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// The daemon builds natively when the official compiler is off. An edit of
 /// `preprocessorSymbols` takes effect on the next build of the same daemon.
 #[test]
@@ -1216,25 +1240,9 @@ fn a_daemon_native_build_follows_an_edit_of_the_preprocessor_symbols() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let app = std::fs::read(project.path().join("Pub_Symbols_1.0.0.0.app")).unwrap();
-        // The ZIP archive follows the 40 bytes of the NAVX header.
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&app[40..])).unwrap();
-        let mut text = String::new();
-        std::io::Read::read_to_string(
-            &mut archive.by_name("SymbolReference.json").unwrap(),
-            &mut text,
-        )
-        .unwrap();
-        let symbols: serde_json::Value =
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
-        exported.push(
-            symbols["Codeunits"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|codeunit| codeunit["Name"].as_str().unwrap().to_string())
-                .collect::<Vec<_>>(),
-        );
+        exported.push(exported_codeunits(
+            &project.path().join("Pub_Symbols_1.0.0.0.app"),
+        ));
     }
     let _ = run_al_in(project.path(), &["daemon-shutdown"]);
     assert_eq!(exported, [["Ordinary"], ["Other"]]);

@@ -28,6 +28,10 @@ struct Tui {
 
 impl Tui {
     fn start(project: &Path) -> Self {
+        Self::start_with_args(project, &[])
+    }
+
+    fn start_with_args(project: &Path, args: &[&str]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -38,6 +42,7 @@ impl Tui {
             .expect("openpty");
 
         let mut cmd = CommandBuilder::new(al_explorer_binary());
+        cmd.args(args);
         cmd.cwd(project);
         cmd.env("TERM", "xterm-256color");
         let child = pair
@@ -108,9 +113,104 @@ impl Tui {
     }
 }
 
+/// The shipped comparison tasks have no path argument. Run the task in a
+/// terminal, give it a real package and check that it detects a removed object.
+#[cfg(unix)]
+#[test]
+fn comparison_tasks_accept_a_baseline_in_the_terminal() {
+    let project = tempfile::Builder::new()
+        .prefix("AL app ")
+        .tempdir()
+        .unwrap();
+    let root = project.path();
+    std::fs::copy(test_project_dir().join("app.json"), root.join("app.json")).unwrap();
+    let source = root.join("Public API.al");
+    std::fs::write(&source, r#"codeunit 50100 "Earlier API" {}"#).unwrap();
+    let baseline = "Earlier build.app";
+    let packed = std::process::Command::new(al_explorer_binary())
+        .args(["pack-native", "--out", baseline])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{packed:?}");
+    std::fs::write(&source, r#"codeunit 50101 "Current API" {}"#).unwrap();
+    track_project_daemon(root);
+
+    let tasks: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../languages/al/tasks.json")).unwrap();
+    for (label, answer) in [
+        ("AL: Breaking API Changes", baseline.to_owned()),
+        ("AL: Upgrade Analysis Report", format!(r#""{baseline}""#)),
+    ] {
+        let task = tasks.iter().find(|t| t["label"] == label).unwrap();
+        assert_eq!(task["command"], "al-explorer");
+        let args: Vec<_> = task["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let noninteractive = std::process::Command::new(al_explorer_binary())
+            .args(&args)
+            .arg("--json")
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(noninteractive.status.code(), Some(1), "{noninteractive:?}");
+        let value: serde_json::Value = serde_json::from_slice(&noninteractive.stdout).unwrap();
+        assert_eq!(value["evaluated"], false, "{value}");
+
+        let paged = std::process::Command::new(al_explorer_binary())
+            .args(&args)
+            .args(["--baseline-app", baseline, "--limit", "0", "--compact"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(paged.status.code(), Some(1), "{paged:?}");
+        let page: serde_json::Value = serde_json::from_slice(&paged.stdout).unwrap();
+        assert_eq!(page["total"], 1, "{page}");
+        assert_eq!(page["items"], serde_json::json!([]), "{page}");
+
+        let mut tty = Tui::start_with_args(root, &args);
+        let prompt = tty.poll(
+            &|text| text.contains(".app") || text.contains("Not evaluated"),
+            Duration::from_secs(10),
+        );
+        assert!(prompt.contains(".app"), "{label}: {prompt}");
+        tty.send(format!("{answer}\n").as_bytes());
+        let screen = tty.poll(
+            &|text| text.contains("Earlier API") || text.contains("Error:"),
+            Duration::from_secs(30),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = tty.child.try_wait().unwrap() {
+                break Some(status.exit_code());
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        tty.finish();
+        assert!(screen.contains("Earlier API"), "{label}: {screen}");
+        assert_eq!(status, Some(1), "{label}: {screen}");
+    }
+}
+
 #[test]
 fn tui_object_browser_lists_fixture_objects() {
-    let mut tui = Tui::start(&test_project_dir());
+    assert_browser_lists_objects(&test_project_dir());
+}
+
+#[test]
+fn object_browser_resolves_the_app_above_a_source_directory() {
+    let root = test_project_dir();
+    assert_browser_lists_objects(&root.join("src"));
+}
+
+fn assert_browser_lists_objects(start: &Path) {
+    let mut tui = Tui::start(start);
 
     // A fresh daemon labels the local package `(workspace)`, while a daemon
     // reused by the full suite can expose it as `workspace`. Runtime sorts
