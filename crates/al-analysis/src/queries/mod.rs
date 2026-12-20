@@ -86,6 +86,46 @@ pub fn node_clean_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
     al_syntax::node_text_clean(node, source)
 }
 
+/// A cheap rejection test before inspecting a project's files. The regex
+/// crate can search for one ASCII literal in many buffers without copying
+/// or lowercasing them. AL compares non-ASCII names with its own case rules
+/// and doubles embedded quotes differently in identifiers and event strings.
+/// Leave those names to the existing binding and caller checks.
+fn identifier_prefilter(
+    workspace: &al_workspace::Workspace,
+    name: &str,
+) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+    if !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty() {
+        return None;
+    }
+    // A prefix suffices to rule out a file. Bound compilation even when
+    // the editor is on a very long string or an unfinished declaration.
+    let pattern = regex::escape(&name[..name.len().min(32)]);
+    // A cursor movement often asks about the same procedure again. Keep
+    // one matcher per workspace, with no file hits or misses to invalidate.
+    let cache = diagnostics::native_pass_cache(workspace);
+    let last = || {
+        cache
+            .identifier_filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(previous) = last()
+        .as_ref()
+        .filter(|re| re.as_str().eq_ignore_ascii_case(&pattern))
+    {
+        return Some(std::sync::Arc::clone(previous));
+    }
+    let compiled = regex::bytes::RegexBuilder::new(&pattern)
+        .unicode(false)
+        .case_insensitive(true)
+        .build()
+        .ok()?;
+    let compiled = std::sync::Arc::new(compiled);
+    *last() = Some(std::sync::Arc::clone(&compiled));
+    Some(compiled)
+}
+
 /// Parse a procedure detail string such as `"(var SalesHeader: Record; Preview: Boolean): Boolean"`
 /// into a list of `(raw_label, name, type_string)` triples using paren-depth-aware splitting.
 ///

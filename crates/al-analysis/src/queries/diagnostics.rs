@@ -514,6 +514,9 @@ type BindingInputs = (
 #[derive(Default)]
 pub(super) struct NativePassCache {
     entries: std::sync::Mutex<Vec<(NativePassKey, NativePassCell)>>,
+    /// The last literal compiled for a caller or reference search. Its only
+    /// input is the identifier. Each request still checks current file text.
+    pub(super) identifier_filter: std::sync::Mutex<Option<std::sync::Arc<regex::bytes::Regex>>>,
     /// The file each key's single-file computation was for, and its result
     /// once computed. A repeat for that file reads the result. A request for a
     /// second file under the same key runs the workspace-wide pass instead.

@@ -51,7 +51,6 @@ fn references_with(
     // Event-subscriber string-literal references are kept when they name this
     // event's publisher (see `event_publisher`).
     let cursor_decl = super::binding::decl_loc(workspace, uri, position)?;
-    let publisher = super::rename::event_publisher(workspace, &cursor_decl, clean_name);
 
     let mut locations = Vec::new();
     // Memoize binder lookups: without it every occurrence in every workspace
@@ -67,19 +66,22 @@ fn references_with(
     } else {
         None
     };
+    let publisher = if local_scope.is_none() {
+        super::rename::event_publisher(workspace, &cursor_decl, clean_name)
+    } else {
+        None
+    };
     let mut collect_from = |file_uri: &Url,
                             ftext: &str,
                             ftree: &tree_sitter::Tree|
      -> Result<(), WorkspaceStateError> {
         super::pass_rows::note(workspace, super::pass_rows::Work::References, 1);
         let bytes = ftext.as_bytes();
-        for r in al_syntax::find_variable_references(ftree, ftext, clean_name) {
-            if local_scope
-                .as_ref()
-                .is_some_and(|scope| !scope.contains(&r.start_byte))
-            {
-                continue;
-            }
+        let root = match local_scope {
+            Some(scope) => scope,
+            None => ftree.root_node(),
+        };
+        for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
             let range: Range = al_syntax::ts_range_to_syntax(&r, bytes).into();
             if binder.decl_loc_for_reference(workspace, file_uri, ftext, ftree, &r)? == cursor_decl
             {
@@ -88,6 +90,10 @@ fn references_with(
                     range,
                 });
             }
+        }
+        if local_scope.is_some() {
+            // Only procedures can be named by a test's handler list.
+            return Ok(());
         }
         for r in super::rename::handler_list_uses(
             file_uri,
@@ -142,6 +148,11 @@ fn references_with(
             .collect()
     };
 
+    let filter = if file_paths.is_empty() {
+        None
+    } else {
+        super::identifier_prefilter(workspace, clean_name)
+    };
     for file_path in file_paths {
         // A cancelled request reads no result, so the walk stops between
         // files.
@@ -151,10 +162,16 @@ fn references_with(
         if current_path.as_ref() == Some(&file_path) {
             continue;
         }
-        let Ok(file_uri) = Url::from_file_path(&file_path) else {
+        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
             continue;
         };
-        let Some(entry) = workspace.file_index.cached_parse_entry(&file_path) else {
+        if filter
+            .as_ref()
+            .is_some_and(|f| !f.is_match(entry.0.as_bytes()))
+        {
+            continue;
+        }
+        let Ok(file_uri) = Url::from_file_path(&file_path) else {
             continue;
         };
         let (file_text, file_tree) = (entry.0.as_str(), &entry.1);
@@ -181,19 +198,19 @@ fn references_with(
     Ok(locations)
 }
 
-/// The byte range of the procedure or trigger that `decl` is a parameter,
+/// The procedure or trigger that `decl` is a parameter,
 /// named return value or local variable of, when `decl` is in the file of
 /// `uri`. `None` for every other declaration, an object variable included.
 ///
 /// A parameter of a procedure with an event attribute stays on the project
 /// wide search, as subscribers in other files declare parameters that
 /// correspond to it.
-fn local_scope(
-    tree: &tree_sitter::Tree,
+fn local_scope<'tree>(
+    tree: &'tree tree_sitter::Tree,
     text: &str,
     uri: &Url,
     decl: &super::binding::BindKey,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<tree_sitter::Node<'tree>> {
     if decl.0 != uri.as_str() {
         return None;
     }
@@ -229,7 +246,7 @@ fn local_scope(
                     Some(_) => in_var_section,
                     None => n.child_by_field_name("return_var").is_some_and(covers),
                 };
-                return local.then(|| n.byte_range());
+                return local.then_some(n);
             }
             "object_var_section" | "object_declaration" => return None,
             _ => {}
@@ -700,6 +717,41 @@ mod tests {
             "subscriber string-literal reference on the EventSubscriber line must be found; got {:?}",
             locs.iter().map(|l| l.range.start.line).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_member_search_only_walks_candidates_and_sees_a_new_subscriber() {
+        use crate::queries::pass_rows::pass_work;
+        let uri = Url::parse("file:///test/Posting.al").unwrap();
+        let src = "codeunit 50100 Posting\n{\n    [IntegrationEvent(false, false)]\n    procedure OnAfterPost()\n    begin\n    end;\n}";
+        let ws = ws_with_doc(&uri, src);
+        ws.file_index
+            .add_file(uri.to_file_path().unwrap(), src.to_string());
+        for n in 0..20 {
+            ws.file_index.add_file(
+                PathBuf::from(format!("/test/Other{n}.al")),
+                format!("codeunit {} Other{n} {{ }}", 50101 + n),
+            );
+        }
+        let pos = Position {
+            line: 3,
+            character: 15,
+        };
+        let search = |include, walked| {
+            let before = pass_work(&ws).references;
+            let hits = references(&ws, &uri, pos, include);
+            assert_eq!(pass_work(&ws).references - before, walked);
+            hits
+        };
+        assert_eq!(search(true, 1).len(), 1);
+        let caller = PathBuf::from("/test/Other0.al");
+        ws.file_index.add_file(caller.clone(), "codeunit 50101 Other0\n{\n    [EventSubscriber(ObjectType::Codeunit, Codeunit::Posting, 'onAFTERpost', '', false, false)]\n    local procedure Handle()\n    begin\n    end;\n}".to_string());
+        let hits = search(false, 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uri.to_file_path().unwrap(), caller);
+        assert_eq!(hits[0].range.start.line, 2);
+        ws.file_index.remove_file(&caller);
+        assert!(search(false, 1).is_empty());
     }
 
     #[test]

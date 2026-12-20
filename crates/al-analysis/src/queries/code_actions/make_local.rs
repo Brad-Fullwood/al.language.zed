@@ -41,10 +41,13 @@ fn external_caller_exists(
 ) -> bool {
     let current_path = current_uri.to_file_path().ok();
     let needle = proc_name.as_bytes();
+    let filter = crate::queries::identifier_prefilter(workspace, proc_name);
+    let contains_caller = |text: &str| {
+        filter.as_ref().is_none_or(|f| f.is_match(text.as_bytes()))
+            && contains_identifier_ignore_ascii_case(text.as_bytes(), needle)
+    };
     for text in open.values() {
-        if al_project::cancel::cancelled()
-            || contains_identifier_ignore_ascii_case(text.as_bytes(), needle)
-        {
+        if al_project::cancel::cancelled() || contains_caller(text) {
             return true;
         }
     }
@@ -58,7 +61,7 @@ fn external_caller_exists(
         {
             continue;
         }
-        if contains_identifier_ignore_ascii_case(entry.value().as_bytes(), needle) {
+        if contains_caller(entry.value()) {
             return true;
         }
     }
@@ -541,6 +544,37 @@ mod tests {
             !actions.iter().any(|a| a.title == "Make procedure local"),
             "external caller in another file must suppress the action"
         );
+    }
+
+    #[test]
+    fn repeated_requests_share_only_the_matcher_for_the_current_workspace_and_name() {
+        use crate::queries::identifier_prefilter;
+        let ws = Workspace::new();
+        let first = identifier_prefilter(&ws, "ComputeInvoiceTotal").unwrap();
+        let same = identifier_prefilter(&ws, "computeINVOICEtotal").unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let other = identifier_prefilter(&Workspace::new(), "ComputeInvoiceTotal").unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        let next = identifier_prefilter(&ws, "PostInvoice").unwrap();
+        assert!(next.is_match(b"posting.POSTinvoice();"));
+        assert!(!next.is_match(b"ComputeInvoiceTotal();"));
+        assert!(first.is_match(b"ComputeInvoiceTotal();"));
+    }
+
+    #[test]
+    fn the_caller_filter_preserves_case_boundaries_and_name_escapes() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///test/Current.al").unwrap();
+        let other = std::path::PathBuf::from("/test/Other.al");
+        let has_caller = |name, source: &str| {
+            ws.file_index.add_file(other.clone(), source.to_string());
+            external_caller_exists(&ws, &uri, &HashMap::new(), name)
+        };
+        assert!(!has_caller("Post", "Posting(); Post_2(); TryPost();"));
+        assert!(has_caller("Post", "Posting.pOsT;"));
+        assert!(has_caller("Übersicht", "Other.übersicht();"));
+        assert!(has_caller("Post [A+B]", "Other.\"POST [a+b]\"();"));
+        assert!(has_caller("Don't Post", "Other.\"DON'T post\"();"));
     }
 
     /// The scan replaced a lowercase-the-whole-file pass; it has to answer the

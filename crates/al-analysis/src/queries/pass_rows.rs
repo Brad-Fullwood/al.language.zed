@@ -195,7 +195,7 @@ pub struct PassWork {
     pub lens_declarations: usize,
     /// Files whose call sites the code lens counts read.
     pub lens_sites: usize,
-    /// Files a reference search read.
+    /// Syntax trees walked by a reference search after its text filter.
     pub references: usize,
 }
 
