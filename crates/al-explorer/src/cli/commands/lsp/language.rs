@@ -24,7 +24,7 @@ pub fn cmd_lint(files: &[String], json: bool) -> ExitCode {
                 if json {
                     rows.push(serde_json::json!({ "file": file, "error": error }));
                 } else {
-                    report_error(&error, false);
+                    let _ = report_error(&error, false);
                 }
                 continue;
             }
