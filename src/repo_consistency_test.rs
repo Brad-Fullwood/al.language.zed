@@ -1241,3 +1241,104 @@ fn release_ci_wait_outlasts_every_ci_job() {
         "release-preflight limit {preflight_minutes} min must outlast the CI wait ({wait_seconds} s)"
     );
 }
+
+/// The release status file of the current version records the live BC
+/// contract's step counts, or lists the contract as not run on the tag.
+/// `scripts/check-release-hygiene.sh` runs the same check.
+#[test]
+fn the_release_status_records_the_live_contract_result() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("scripts/check-live-contract-evidence.sh");
+    let check = |file: &Path, version: &str| {
+        let output = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(file)
+            .arg(version)
+            .output()
+            .expect("bash runs the check");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text)
+    };
+
+    let version = env!("CARGO_PKG_VERSION");
+    let findings = root.join("Docs/campaign/findings");
+    let suffix = format!("-v{version}.json");
+    let current: Vec<_> = std::fs::read_dir(&findings)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("release-status-") && name.ends_with(&suffix))
+        })
+        .collect();
+    for file in &current {
+        let (passed, text) = check(file, version);
+        assert!(passed, "{}: {text}", file.display());
+    }
+
+    let scratch =
+        std::env::temp_dir().join(format!("live-contract-evidence-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (name, published, expected) in [
+        (
+            "counts",
+            r#"{"tag":"v9.9.9","liveContract":{"passed":3,"skipped":1,"failed":0}}"#,
+            Some("3 passed, 1 skipped, 0 failed"),
+        ),
+        (
+            "unverified",
+            r#"{"tag":"v9.9.9","unverifiedOnTag":["liveContract"]}"#,
+            Some("not run on the tag"),
+        ),
+        (
+            "neither",
+            r#"{"tag":"v9.9.9","unverifiedOnTag":["galleryLifecycle"]}"#,
+            None,
+        ),
+        (
+            "both",
+            r#"{"tag":"v9.9.9","liveContract":{"passed":3,"skipped":0,"failed":0},"unverifiedOnTag":["liveContract"]}"#,
+            None,
+        ),
+        (
+            "text count",
+            r#"{"tag":"v9.9.9","liveContract":{"passed":"3","skipped":0,"failed":0}}"#,
+            None,
+        ),
+        (
+            "missing count",
+            r#"{"tag":"v9.9.9","liveContract":{"passed":3,"failed":0}}"#,
+            None,
+        ),
+        (
+            "other tag",
+            r#"{"tag":"v9.9.8","liveContract":{"passed":3,"skipped":0,"failed":0}}"#,
+            None,
+        ),
+    ] {
+        let file = scratch.join(format!("{}.json", name.replace(' ', "-")));
+        std::fs::write(
+            &file,
+            format!(r#"{{"asOf":"2026-12-20","published":{published}}}"#),
+        )
+        .unwrap();
+        let (passed, text) = check(&file, "9.9.9");
+        match expected {
+            Some(line) => assert!(passed && text.contains(line), "{name}: {text}"),
+            None => assert!(!passed, "{name} passed: {text}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let hygiene = include_str!("../scripts/check-release-hygiene.sh");
+    assert!(
+        hygiene.contains("\ncheck_live_contract_evidence\n"),
+        "check-release-hygiene.sh does not run check_live_contract_evidence"
+    );
+}
