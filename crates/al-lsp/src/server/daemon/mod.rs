@@ -1775,7 +1775,7 @@ dispatch_table! {
         "documentSymbols" [read] => lsp_dispatch::dispatch_document_symbols(workspace, id, &params),
         "foldingRanges" [read] => lsp_dispatch::dispatch_folding_ranges(workspace, id, &params),
         "semanticTokens" [read] => lsp_dispatch::dispatch_semantic_tokens(workspace, id, &params),
-        "inlayHints" [read] => lsp_dispatch::dispatch_inlay_hints(workspace, id, &params),
+        "inlayHints" [read] => lsp_dispatch::dispatch_inlay_hints(workspace, id, &params).await,
         "codeActions" [read] => lsp_dispatch::dispatch_code_actions(workspace, id, &params).await,
         "search" [] => lsp_dispatch::dispatch_search(workspace, id, &params),
         "object" [] => {
@@ -1799,7 +1799,7 @@ dispatch_table! {
             offload(id, "composed", move || lsp_dispatch::dispatch_composed(&ws, id, &args)).await
         },
         "packages" [] => lsp_dispatch::dispatch_packages(workspace, id),
-        "deps" [] => lsp_dispatch::dispatch_deps(workspace, id),
+        "deps" [] => lsp_dispatch::dispatch_deps(workspace, id).await,
         "lint" [read] => build_dispatch::dispatch_lint(workspace, id, &params).await,
         "format" [write] => build_dispatch::dispatch_format(workspace, id, &params).await,
         "fix" [write] => {
@@ -2308,6 +2308,17 @@ pub(crate) fn serialized_response<T: serde::Serialize>(
 /// handful of milliseconds; a `try_read` raced against one of those turned a
 /// perfectly healthy workspace into "No project loaded".
 pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// Wait up to [`LOCK_WAIT`] for a read guard. A trust refresh or a symbol
+/// download holds these writers briefly, and a request that overlapped one
+/// used to fail with "initializing".
+pub(crate) async fn read_with_wait<T>(
+    lock: &tokio::sync::RwLock<T>,
+) -> Result<tokio::sync::RwLockReadGuard<'_, T>, ()> {
+    tokio::time::timeout(LOCK_WAIT, lock.read())
+        .await
+        .map_err(|_| ())
+}
 
 // Err is a ready-to-send JSON-RPC `Response` (cold path). Boxing it would only
 // scatter `*` derefs across every caller.

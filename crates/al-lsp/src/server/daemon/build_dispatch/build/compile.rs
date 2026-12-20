@@ -6,6 +6,7 @@ use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_workspace::Workspace;
 
 use crate::server::daemon::build_dispatch::{ERR_INITIALIZING, ERR_NO_PROJECT};
+use crate::server::daemon::read_with_wait;
 
 fn diagnostics_json(diagnostics: &[al_compile::CompileDiagnostic]) -> Vec<serde_json::Value> {
     diagnostics
@@ -108,7 +109,7 @@ pub(in crate::server::daemon) async fn dispatch_compile(
     workspace: &Workspace,
     id: u64,
 ) -> Response {
-    let project = match workspace.project.try_read() {
+    let project = match read_with_wait(&workspace.project).await {
         Ok(guard) => guard,
         Err(_) => {
             return Response {
@@ -150,7 +151,7 @@ pub(in crate::server::daemon) async fn dispatch_compile(
     // otherwise (the fallback is named in the result). `true` forces alc and
     // errors without a toolchain, `false` forces native.
     let config_snapshot = workspace.config.read().await.clone();
-    let tc = match workspace.toolchain.try_read() {
+    let tc = match read_with_wait(&workspace.toolchain).await {
         Ok(guard) => guard.clone(),
         Err(_) => {
             return Response {
@@ -271,7 +272,7 @@ pub(in crate::server::daemon) async fn dispatch_package(
     workspace: &Workspace,
     id: u64,
 ) -> Response {
-    let project = match workspace.project.try_read() {
+    let project = match read_with_wait(&workspace.project).await {
         // Recover from RwLock poison.
         Ok(guard) => guard.clone(),
         Err(_) => {
@@ -308,7 +309,7 @@ pub(in crate::server::daemon) async fn dispatch_package(
 
     // Same backend policy as `dispatch_compile`.
     let config_snapshot = workspace.config.read().await.clone();
-    let found_toolchain = match workspace.toolchain.try_read() {
+    let found_toolchain = match read_with_wait(&workspace.toolchain).await {
         // Recover from RwLock poison.
         Ok(guard) => guard.clone(),
         Err(_) => {
