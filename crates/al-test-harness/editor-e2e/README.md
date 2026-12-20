@@ -153,6 +153,8 @@ It finds the compiler the way `al-explorer` does and writes into folders it made
 | `JOURNEY_DATA_HOME` | `$XDG_CACHE_HOME/al-journey` or `~/.cache/al-journey` | Parent of the source index cache for stages 3 and 4 |
 | `JOURNEY_LOG` | `journey.log` in the output folder | Progress log |
 | `JOURNEY_TARGET_DIR` | `CARGO_TARGET_DIR`, then `target/` | Cargo output folder, as `--target-dir` |
+| `DOTNET_ROOT`, `AL_TOOL_PATH` | none | A portable .NET runtime and the folder of `alc.dll`. With both and symbol packages in the project, stage 3 runs Zed with `drive.sh --toolchain --symbols` |
+| `JOURNEY_PREBUILT` | `0` | `1` passes `--prebuilt` to `drive.sh`, so Zed loads `extension.wasm` and `grammars/al.wasm` as they are |
 
 The run clears its output folder (`--out`) and one folder under `JOURNEY_DATA_HOME`, named after the user
 and the checkout. Both hold a file `.al-journey` that says who made them. A folder without that file, with
