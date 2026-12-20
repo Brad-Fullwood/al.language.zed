@@ -481,16 +481,10 @@ fn exercise_live_test_run(contract: &LiveContract) -> AnyResult<()> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let run = |codeunit: i32, method: &str, live: bool, exit: i32| {
         let codeunit = codeunit.to_string();
-        let mut args = vec![
-            "test-run",
-            &codeunit,
-            "--method",
-            method,
-            "--config",
-            &contract.config_name,
-        ];
+        let mut args = vec!["test-run", &codeunit, "--method", method];
+        // The CLI accepts --config only together with --live.
         if live {
-            args.push("--live");
+            args.extend(["--config", &contract.config_name, "--live"]);
         }
         cli_json_with_exit(contract, &args, exit)
     };
