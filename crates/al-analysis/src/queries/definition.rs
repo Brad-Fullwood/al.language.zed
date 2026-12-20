@@ -123,8 +123,13 @@ pub fn definition(
                 range,
             }]));
         }
+        // A pseudo-enum the loader made from an Option field is no declared
+        // object. A field or variable of that name is found further down.
         let pkg_entries = workspace.symbols.get_by_name(clean_name);
-        if let Some(entry) = pkg_entries.into_iter().find(|e| !e.kind.is_extension()) {
+        if let Some(entry) = pkg_entries
+            .into_iter()
+            .find(|e| !e.kind.is_extension() && !e.synthetic)
+        {
             if let Some((file_uri, range)) =
                 super::get_or_create_virtual_file(workspace, &entry, None)
             {
@@ -158,6 +163,20 @@ pub fn definition(
     if let Some(object) = enclosing_record_object(node) {
         if let Some((_, def_range)) = resolution::find_field_under(&text, object, clean_name) {
             if def_range.start != position {
+                return Ok(Some(vec![Location {
+                    uri: uri.clone(),
+                    range: def_range,
+                }]));
+            }
+        }
+    }
+
+    // The cursor on a field's own name in its header is that field. The
+    // name-only stages below would otherwise reach a pseudo-enum the loader
+    // made from a package Option field of the same name.
+    if let Some(object) = ancestor_of_kind(node, "object_declaration") {
+        if let Some((_, def_range)) = resolution::find_field_under(&text, object, clean_name) {
+            if range_contains(def_range, position) {
                 return Ok(Some(vec![Location {
                     uri: uri.clone(),
                     range: def_range,
@@ -300,6 +319,20 @@ fn enclosing_record_object(node: tree_sitter::Node<'_>) -> Option<tree_sitter::N
                 return matches!(kind, "kw_table" | "kw_tableextension").then_some(n);
             }
             _ => {}
+        }
+        current = n.parent();
+    }
+    None
+}
+
+fn ancestor_of_kind<'tree>(
+    node: tree_sitter::Node<'tree>,
+    kind: &str,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut current = node.parent();
+    while let Some(n) = current {
+        if n.kind() == kind {
+            return Some(n);
         }
         current = n.parent();
     }

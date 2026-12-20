@@ -561,3 +561,74 @@ fn a_call_from_another_object_skips_local_overloads_of_the_same_size() {
     let found = definition(&ws, &caller, at(text, "CalcHash('")).unwrap();
     assert_eq!(found.unwrap()[0].range.start, at(&source, "CalcHash(Data"));
 }
+
+/// The loader turns package Option fields into pseudo-enums named after the
+/// field. Inside a table, `"Account Type"::"Bank Account"` names the table's
+/// own field, which has no such type, so the pseudo-enum must not take it.
+#[test]
+fn a_field_qualifier_binds_to_the_field_before_a_pseudo_enum_of_its_name() {
+    use crate::resolution::test_support::enum_entry;
+    let ws = Workspace::new();
+    let mut pseudo = enum_entry(
+        -1,
+        "Account Type",
+        vec![al_symbols::EnumValueSymbol {
+            ordinal: 0,
+            name: "Bank Account".to_string(),
+        }],
+    );
+    pseudo.synthetic = true;
+    ws.symbols.add_entries(&[pseudo]);
+    open(
+        &ws,
+        "AccountType",
+        "enum 50100 \"Gen. Journal Account Type\" { value(0; Customer) { } value(1; \"Bank Account\") { } }",
+    );
+    let source = "table 50100 \"Deposit Line\"
+{
+    fields
+    {
+        field(3; \"Account Type\"; Enum \"Gen. Journal Account Type\") { }
+    }
+    procedure Show()
+    begin
+        if \"Account Type\" = \"Account Type\"::Customer then
+            exit;
+        case \"Account Type\" of
+            \"Account Type\"::\"Bank Account\":
+                exit;
+        end;
+    end;
+}";
+    let uri = open(&ws, "DepositLine", source);
+    let declaration = at(source, "\"Account Type\";");
+    let qualifier = at(source, "\"Account Type\"::\"Bank");
+    let found = definition(&ws, &uri, qualifier)
+        .unwrap()
+        .expect("qualifier binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let inside_header = Position {
+        character: declaration.character + 3,
+        ..declaration
+    };
+    let found = definition(&ws, &uri, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let mut expected: Vec<_> = source
+        .match_indices("\"Account Type\"")
+        .map(|(index, _)| at(source, &source[index..]))
+        .collect();
+    expected.sort_by_key(|p| (p.line, p.character));
+    for from in [declaration, qualifier] {
+        let mut uses: Vec<_> = references(&ws, &uri, from, true)
+            .unwrap()
+            .into_iter()
+            .map(|location| location.range.start)
+            .collect();
+        uses.sort_by_key(|p| (p.line, p.character));
+        assert_eq!(uses, expected, "from {from:?}");
+    }
+}
