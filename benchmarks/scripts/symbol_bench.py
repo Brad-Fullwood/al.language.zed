@@ -251,6 +251,7 @@ def summarize(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
 def measure_search(query: str) -> dict[str, Any]:
     query_samples = []
+    expected = None
     hits = None
     for index in range(N_QUERY):
         elapsed_ms, process = run_checked(
@@ -267,11 +268,16 @@ def measure_search(query: str) -> dict[str, Any]:
             for item in items
         ):
             raise RuntimeError(f"search {query!r} sample {index} returned no usable rows")
+        identity = sorted(
+            json.dumps([item.get("kind"), item.get("id"), item["name"], item.get("package")])
+            for item in items
+        )
         if index == 0:
             hits = len(items)
+            expected = identity
         else:
-            if len(items) != hits:
-                raise RuntimeError(f"search {query!r} result count changed from {hits} to {len(items)}")
+            if identity != expected:
+                raise RuntimeError(f"search {query!r} sample {index} returned different symbols")
             query_samples.append(sample(elapsed_ms))
     return {
         **summarize(query_samples),

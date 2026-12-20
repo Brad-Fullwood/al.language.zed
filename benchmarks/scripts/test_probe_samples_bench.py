@@ -66,6 +66,17 @@ class TimedReplies(unittest.TestCase):
         self.assertEqual(sample["n"], 2)
         self.assertEqual(sample["resultCount"], 1)
 
+    def test_a_different_hit_with_the_same_count_is_rejected(self):
+        first = [{"name": "Customer", "kind": "Table", "id": 18}]
+        changed = [{"name": "Vendor", "kind": "Table", "id": 23}]
+        with self.assertRaises(RuntimeError):
+            self.search(first, changed)
+        sample = self.probe([first, changed], "workspaceSymbol")
+        self.assertEqual((sample["n"], sample["errors"]), (0, 1))
+        # A tie reorder alone is fine.
+        sample = self.probe([first + changed, changed + first], "workspaceSymbol")
+        self.assertEqual((sample["n"], sample["errors"]), (1, 0))
+
     def test_each_timed_search_must_have_hits(self):
         rows = [{"name": "Customer", "kind": "Table", "id": 18}]
         for bad in ([], [None], [{}], {"results": []}, {"items": rows, "complete": False}):

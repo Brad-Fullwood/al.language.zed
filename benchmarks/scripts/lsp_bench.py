@@ -564,7 +564,29 @@ def probe_size(name, result):
     return len(rows)
 
 
+def probe_identity(name, result):
+    """Compare the same targets, even if tied rows arrive in another order."""
+    if name == "hover":
+        return result["contents"]
+    if name == "completion" and isinstance(result, dict):
+        result = result["items"]
+    rows = result if isinstance(result, list) else [result]
+
+    def target(row):
+        if name == "completion":
+            label = row["label"]
+            return label["label"] if isinstance(label, dict) else label
+        if name == "definition":
+            return json.dumps([row.get("targetUri", row.get("uri")),
+                               row.get("targetRange", row.get("range"))], sort_keys=True)
+        return json.dumps([row["name"], row.get("kind"), row.get("location"),
+                           row.get("range")], sort_keys=True)
+
+    return sorted(target(row) for row in rows)
+
+
 def measure_probe(cli, name, method, params, iterations, timeout):
+    expected = None
     samples = []
     sizes = []
     errors = 0
@@ -572,7 +594,14 @@ def measure_probe(cli, name, method, params, iterations, timeout):
         reply, ms = cli.request(method, params, timeout=timeout)
         size = 0
         if isinstance(reply, dict) and "error" not in reply:
-            size = probe_size(name, reply.get("result"))
+            result = reply.get("result")
+            size = probe_size(name, result)
+            if size:
+                identity = probe_identity(name, result)
+                if i == 0:
+                    expected = identity
+                elif identity != expected:
+                    size = 0
         sizes.append(size)
         if not size:
             errors += 1
@@ -956,7 +985,7 @@ def main():
     expected_samples = args.iterations - 1
     for name, entry in out["requests"].items():
         if entry.get("errors") != 0:
-            invalid_reasons.append(f"{name} returned {entry.get('errors')} errors, timeouts or empty replies")
+            invalid_reasons.append(f"{name} returned {entry.get('errors')} errors, timeouts, empty or inconsistent replies")
         if entry.get("n") != expected_samples:
             invalid_reasons.append(
                 f"{name} recorded {entry.get('n', 0)} measured samples; expected {expected_samples}"
