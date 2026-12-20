@@ -95,12 +95,34 @@ fn identifier_prefilter(
     workspace: &al_workspace::Workspace,
     name: &str,
 ) -> Option<std::sync::Arc<regex::bytes::Regex>> {
-    if !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty() {
+    identifier_set_prefilter(workspace, &[name])
+}
+
+/// Search for any of the names in one pass over each file. A code lens
+/// request needs every procedure in the document, including overloads.
+fn identifier_set_prefilter(
+    workspace: &al_workspace::Workspace,
+    names: &[&str],
+) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+    const MAX_PATTERN_BYTES: usize = 8 * 1024;
+    let mut pattern = String::new();
+    for name in names {
+        if !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty() {
+            return None;
+        }
+        // A prefix suffices to rule out a file. Bound compilation for long
+        // names and generated files with thousands of declarations.
+        if !pattern.is_empty() {
+            pattern.push('|');
+        }
+        pattern.push_str(&regex::escape(&name[..name.len().min(32)]));
+        if pattern.len() > MAX_PATTERN_BYTES {
+            return None;
+        }
+    }
+    if pattern.is_empty() {
         return None;
     }
-    // A prefix suffices to rule out a file. Bound compilation even when
-    // the editor is on a very long string or an unfinished declaration.
-    let pattern = regex::escape(&name[..name.len().min(32)]);
     // A cursor movement often asks about the same procedure again. Keep
     // one matcher per workspace, with no file hits or misses to invalidate.
     let cache = diagnostics::native_pass_cache(workspace);

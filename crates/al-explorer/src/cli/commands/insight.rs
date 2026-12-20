@@ -225,7 +225,7 @@ pub fn cmd_dead_code(json: bool) -> ExitCode {
         "confidence",
         json,
         |result| {
-            let unused = list_rows(&result).as_array().map(|v| &v[..]).unwrap_or(&[]);
+            let unused = list_rows(result).as_array().map(|v| &v[..]).unwrap_or(&[]);
             if unused.is_empty() {
                 println!("No dead code found.");
             } else {

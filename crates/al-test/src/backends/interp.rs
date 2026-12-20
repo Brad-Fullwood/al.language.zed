@@ -14,6 +14,8 @@
 //! receiver of the events is gone.
 
 use al_syntax::IdentifierText;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
@@ -23,13 +25,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::warn;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use crate::error::TestRunnerError;
 use crate::result::{TestCodeunitResult, TestFailureKind, TestMethodResult, TestStatus};
 use crate::selection::{undeclared_method, SelectedCodeunit, TestSelection};
-use crate::session::{ActiveUnits, RunOptions, TestEvent, TestSession};
-use al_analysis::queries::tests::TestCodeunit;
+use crate::session::{ActiveUnits, RunOptions, TestEvent, TestId, TestSession};
+use al_analysis::queries::tests::{TestCodeunit, TestProcedure};
 use al_runtime::interpreter::coverage::{Coverage, DynamicCoverageReport};
 use al_runtime::interpreter::dispatch::{DispatchCtx, DispatchMode, TestHandlers};
 use al_runtime::interpreter::eval_stmt::eval_stmt;
@@ -257,6 +259,9 @@ fn run_codeunit_interp(
     // declared name, which the selection carries.
     let codeunit_name = codeunit.codeunit_name.as_str();
 
+    // Each watched thread owns the index until it returns. A timed-out or
+    // panicking thread cannot block the next method from building a fresh one.
+    let mut cached = None;
     for id in codeunit.targets() {
         // A codeunit the workspace does not declare has no method list, and
         // its one failure carries the codeunit's name.
@@ -274,27 +279,31 @@ fn run_codeunit_interp(
         let body = {
             let workspace = Arc::clone(workspace);
             let cu = codeunit.discovered.clone();
-            let codeunit_name = codeunit_name.to_string();
-            let proc_name = proc_name.clone();
+            let target = id.clone();
+            let mut index = cached.take();
             move |cancel| {
-                run_procedure_interp(
+                let outcome = run_procedure_interp(
                     &workspace,
                     cu.as_deref(),
-                    &codeunit_name,
-                    &proc_name,
+                    &target,
+                    &mut index,
                     Limits {
                         timeout: timeout_dur,
                         cancel,
                     },
                     dispatch_mode,
                     collect_coverage,
-                )
+                );
+                (outcome, index)
             }
         };
         let (result, test_coverage) =
             match run_watched(timeout_dur + DEADLINE_GRACE, || tx.is_closed(), body)? {
                 Watched::Abandoned => return Err(channel_closed(())),
-                Watched::Finished(outcome) => outcome,
+                Watched::Finished((outcome, index)) => {
+                    cached = index;
+                    outcome
+                }
                 // A panic fails this test and the run goes on with the next one,
                 // so the results of the tests before it are kept.
                 Watched::Panicked(panic) => (
@@ -497,12 +506,14 @@ struct Limits {
 fn run_procedure_interp(
     workspace: &Workspace,
     cu: Option<&TestCodeunit>,
-    codeunit_name: &str,
-    proc_name: &str,
+    target: &TestId,
+    cached: &mut Option<CodeunitIndex>,
     limits: Limits,
     dispatch_mode: DispatchMode,
     collect_coverage: bool,
 ) -> (Eval, Option<Coverage>) {
+    let codeunit_name = target.codeunit_name.as_str();
+    let proc_name = target.method_name.as_deref().unwrap_or(codeunit_name);
     #[cfg(test)]
     if proc_name == PANICKING_TEST_PROCEDURE {
         panic!("the runner test hook panicked");
@@ -523,7 +534,7 @@ fn run_procedure_interp(
     };
 
     let path = std::path::Path::new(&cu.file);
-    let Some((text, tree)) = workspace.file_index.get_cached_parse(path) else {
+    let Some(parse) = workspace.file_index.cached_parse_entry(path) else {
         return (
             Eval::Error(al_runtime::interpreter::value::ErrorInfo {
                 message: format!("could not parse file for codeunit '{codeunit_name}'"),
@@ -535,16 +546,11 @@ fn run_procedure_interp(
         );
     };
 
-    let source = text.as_bytes();
-    // The codeunit's own declaration: the file may declare other objects
-    // (a table first), whose globals and procedures are not the codeunit's.
-    let root = al_runtime::interpreter::dispatch::object_declaration_named(
-        tree.root_node(),
-        source,
-        codeunit_name,
-    )
-    .unwrap_or_else(|| tree.root_node());
-    let test_handlers = match configured_handlers(cu, root, source, proc_name, codeunit_name) {
+    let index = match cached {
+        Some(index) if Arc::ptr_eq(&index.parse, &parse) => index,
+        _ => cached.insert(CodeunitIndex::read(cu, parse)),
+    };
+    let (test, test_handlers) = match configured_handlers(cu, index, proc_name) {
         Ok(handlers) => handlers,
         Err(message) => {
             return (
@@ -584,13 +590,12 @@ fn run_procedure_interp(
     // failing initializer or test body.
     let mut stack = ScopeStack::new();
     let mut globals = CallFrame::new(codeunit_name, "<globals>");
-    al_runtime::interpreter::dispatch::bind_object_globals(root, source, &mut globals);
+    index.bind_globals(&mut globals);
     stack.push(globals);
     let mut result = Eval::Normal(al_runtime::interpreter::value::Value::Null);
     for initializer in &cu.test_initializers {
         let lifecycle = eval_named_procedure(
-            root,
-            source,
+            index,
             codeunit_name,
             &initializer.name,
             &mut stack,
@@ -602,12 +607,12 @@ fn run_procedure_interp(
         }
     }
     if eval_succeeded(&result) {
-        result = eval_named_procedure(root, source, codeunit_name, proc_name, &mut stack, &mut ctx);
+        result = eval_named_procedure(index, codeunit_name, proc_name, &mut stack, &mut ctx);
     }
     // BC fails a test whose `[HandlerFunctions]` handler never ran. A body that
     // already failed keeps its own error.
     if eval_succeeded(&result) {
-        let missing = unexecuted_handlers(cu, proc_name, &ctx.handlers_called);
+        let missing = unexecuted_handlers(test, &ctx.handlers_called);
         if !missing.is_empty() {
             result = Eval::Error(al_runtime::interpreter::value::ErrorInfo {
                 message: format!(
@@ -621,14 +626,8 @@ fn run_procedure_interp(
         }
     }
     for cleanup in &cu.test_cleanups {
-        let lifecycle = eval_named_procedure(
-            root,
-            source,
-            codeunit_name,
-            &cleanup.name,
-            &mut stack,
-            &mut ctx,
-        );
+        let lifecycle =
+            eval_named_procedure(index, codeunit_name, &cleanup.name, &mut stack, &mut ctx);
         if eval_succeeded(&result) && !eval_succeeded(&lifecycle) {
             result = lifecycle;
         }
@@ -642,18 +641,7 @@ fn eval_succeeded(result: &Eval) -> bool {
 
 /// The `[HandlerFunctions]` names of the test that never ran, in declaration
 /// order. `called` holds lowercased names.
-fn unexecuted_handlers(
-    cu: &TestCodeunit,
-    proc_name: &str,
-    called: &std::collections::HashSet<String>,
-) -> Vec<String> {
-    let Some(test) = cu
-        .tests
-        .iter()
-        .find(|test| test.name.is_identifier(proc_name))
-    else {
-        return Vec::new();
-    };
+fn unexecuted_handlers(test: &TestProcedure, called: &HashSet<String>) -> Vec<String> {
     test.handler_functions
         .iter()
         .filter(|name| !called.contains(&name.identifier_key()))
@@ -661,49 +649,23 @@ fn unexecuted_handlers(
         .collect()
 }
 
-fn configured_handlers(
-    cu: &TestCodeunit,
-    root: Node<'_>,
-    source: &[u8],
+fn configured_handlers<'a>(
+    cu: &'a TestCodeunit,
+    index: &CodeunitIndex,
     proc_name: &str,
-    codeunit_name: &str,
-) -> Result<TestHandlers, String> {
+) -> Result<(&'a TestProcedure, TestHandlers), String> {
+    let codeunit_name = &cu.name;
     let mut handlers = TestHandlers::default();
-    let Some(test) = cu
-        .tests
-        .iter()
-        .find(|test| test.name.is_identifier(proc_name))
-    else {
+    let Some(&position) = index.tests.get(&proc_name.identifier_key()) else {
         return Err(undeclared_method(proc_name, codeunit_name));
     };
+    let test = &cu.tests[position];
     for handler_name in &test.handler_functions {
-        let Some(handler) = find_procedure_node(root, source, handler_name) else {
+        let Some(matched) = index.handler_kinds.get(&handler_name.identifier_key()) else {
             return Err(format!(
                 "configured handler procedure '{handler_name}' was not found in '{codeunit_name}'"
             ));
         };
-        let kinds = [
-            (
-                "MessageHandler",
-                procedure_has_attribute(handler, source, "MessageHandler"),
-            ),
-            (
-                "ConfirmHandler",
-                procedure_has_attribute(handler, source, "ConfirmHandler"),
-            ),
-            (
-                "StrMenuHandler",
-                procedure_has_attribute(handler, source, "StrMenuHandler"),
-            ),
-            (
-                "HyperlinkHandler",
-                procedure_has_attribute(handler, source, "HyperlinkHandler"),
-            ),
-        ];
-        let matched: Vec<_> = kinds
-            .into_iter()
-            .filter_map(|(kind, present)| present.then_some(kind))
-            .collect();
         let [kind] = matched.as_slice() else {
             return Err(format!(
                 "configured handler '{handler_name}' in '{codeunit_name}' must declare exactly one supported local handler attribute; found {}",
@@ -724,7 +686,7 @@ fn configured_handlers(
         }
         *target = Some((codeunit_name.to_string(), handler_name.clone()));
     }
-    Ok(handlers)
+    Ok((test, handlers))
 }
 
 fn procedure_has_attribute(node: Node<'_>, source: &[u8], wanted: &str) -> bool {
@@ -760,14 +722,14 @@ fn procedure_has_attribute(node: Node<'_>, source: &[u8], wanted: &str) -> bool 
 }
 
 fn eval_named_procedure(
-    root: Node<'_>,
-    source: &[u8],
+    index: &CodeunitIndex,
     codeunit_name: &str,
     proc_name: &str,
     stack: &mut ScopeStack,
     ctx: &mut DispatchCtx,
 ) -> Eval {
-    let Some(proc_node) = find_procedure_node(root, source, proc_name) else {
+    let source = index.parse.0.as_bytes();
+    let Some(proc_node) = index.procedure(proc_name) else {
         return Eval::Error(al_runtime::interpreter::value::ErrorInfo {
             message: format!("procedure '{proc_name}' not found in '{codeunit_name}'"),
             error_type: None,
@@ -791,47 +753,111 @@ fn eval_named_procedure(
     result
 }
 
-/// Locate the `begin_end_block` (body) of a named procedure.
-///
-/// Uses an iterative walk (no recursion). Returns the first matching
-/// `begin_end_block` whose enclosing `procedure_declaration` has the given name.
-/// Find the `procedure_declaration` node for `proc_name`. Returns the whole
-/// declaration (not just its body) so the caller can both bind the procedure's
-/// locals and locate its `begin_end_block` via [`procedure_body`].
-fn find_procedure_node<'a>(root: Node<'a>, source: &[u8], proc_name: &str) -> Option<Node<'a>> {
-    let mut stack_nodes = vec![root];
-    while let Some(current) = stack_nodes.pop() {
-        if current.kind() == "procedure_declaration" {
-            if let Some(name_node) = current.child_by_field_name("name") {
-                let name = name_node
-                    .utf8_text(source)
-                    .unwrap_or("")
-                    .unquote_identifier();
-                if name.is_identifier(proc_name) {
-                    return Some(current);
-                }
-            }
-            let mut cursor = current.walk();
-            for child in current.named_children(&mut cursor) {
-                if matches!(child.kind(), "identifier" | "quoted_identifier") {
-                    let name = child.utf8_text(source).unwrap_or("").unquote_identifier();
-                    if name.is_identifier(proc_name) {
-                        return Some(current);
+/// Byte ranges refer to the immutable parse kept with them. Test positions
+/// refer to the selection's fixed list for this codeunit run.
+struct CodeunitIndex {
+    parse: Arc<(String, Tree)>,
+    tests: HashMap<String, usize>,
+    procedures: HashMap<String, Range<usize>>,
+    globals: Vec<Range<usize>>,
+    handler_kinds: HashMap<String, Vec<&'static str>>,
+}
+
+impl CodeunitIndex {
+    fn read(cu: &TestCodeunit, parse: Arc<(String, Tree)>) -> Self {
+        let source = parse.0.as_bytes();
+        let root = parse.1.root_node();
+        let object =
+            al_runtime::interpreter::dispatch::object_declaration_named(root, source, &cu.name)
+                .unwrap_or(root);
+        let mut tests = HashMap::with_capacity(cu.tests.len());
+        let mut handler_names = HashSet::new();
+        for (position, test) in cu.tests.iter().enumerate() {
+            tests.entry(test.name.identifier_key()).or_insert(position);
+            handler_names.extend(
+                test.handler_functions
+                    .iter()
+                    .map(|name| name.identifier_key()),
+            );
+        }
+
+        // The general syntax walker also visits procedure bodies. We only need
+        // declarations, in the same last-to-first order as the old lookup.
+        let mut procedures = HashMap::with_capacity(cu.tests.len());
+        let mut globals = Vec::new();
+        let mut handler_kinds = HashMap::new();
+        let mut pending = vec![object];
+        while let Some(node) = pending.pop() {
+            let mut cursor = node.walk();
+            match node.kind() {
+                "procedure_declaration" => {
+                    let name = node.child_by_field_name("name").or_else(|| {
+                        node.named_children(&mut cursor).find(|child| {
+                            matches!(child.kind(), "identifier" | "quoted_identifier")
+                        })
+                    });
+                    if let Some(name) = name.and_then(|n| n.utf8_text(source).ok()) {
+                        let key = name.unquote_identifier().identifier_key();
+                        if handler_names.remove(&key) {
+                            let kinds = [
+                                "MessageHandler",
+                                "ConfirmHandler",
+                                "StrMenuHandler",
+                                "HyperlinkHandler",
+                            ]
+                            .into_iter()
+                            .filter(|kind| procedure_has_attribute(node, source, kind))
+                            .collect();
+                            handler_kinds.insert(key.clone(), kinds);
+                        }
+                        procedures.entry(key).or_insert_with(|| node.byte_range());
                     }
                 }
-                if !matches!(
-                    child.kind(),
-                    "identifier" | "quoted_identifier" | "attribute" | "attribute_list" | "comment"
-                ) {
-                    stack_nodes.push(child);
-                }
+                "object_var_section" => globals.push(node.byte_range()),
+                "trigger_declaration" => {}
+                _ => pending.extend(node.named_children(&mut cursor)),
             }
-            continue;
         }
-        let mut cursor = current.walk();
-        stack_nodes.extend(current.named_children(&mut cursor));
+        Self {
+            parse,
+            tests,
+            procedures,
+            globals,
+            handler_kinds,
+        }
     }
-    None
+
+    fn declaration(&self, range: &Range<usize>, kind: &str) -> Option<Node<'_>> {
+        let mut node = self
+            .parse
+            .1
+            .root_node()
+            .named_descendant_for_byte_range(range.start, range.end)?;
+        while node.kind() != kind {
+            node = node.parent()?;
+        }
+        Some(node)
+    }
+
+    fn procedure(&self, name: &str) -> Option<Node<'_>> {
+        self.declaration(
+            self.procedures.get(&name.identifier_key())?,
+            "procedure_declaration",
+        )
+    }
+
+    fn bind_globals(&self, frame: &mut CallFrame) {
+        // A cloned frame could share a mutable List or Dictionary between tests.
+        for range in &self.globals {
+            if let Some(section) = self.declaration(range, "object_var_section") {
+                al_runtime::interpreter::dispatch::bind_object_globals(
+                    section,
+                    self.parse.0.as_bytes(),
+                    frame,
+                );
+            }
+        }
+    }
 }
 
 /// The `begin_end_block` body of a `procedure_declaration`, if present.
@@ -859,7 +885,6 @@ fn channel_closed<T>(_: T) -> TestRunnerError {
 mod tests {
     use super::*;
     use crate::session::RunOptions;
-    use crate::session::TestId;
     use tokio::sync::mpsc;
 
     fn make_session() -> InterpMode {
@@ -1533,6 +1558,121 @@ mod tests {
             });
         }
         (Arc::new(workspace), tests)
+    }
+
+    #[tokio::test]
+    async fn codeunit_tests_share_syntax_but_start_with_fresh_globals() {
+        let session = make_session();
+        let source = r#"codeunit 50200 "Unit 50200"
+{
+    Subtype = Test;
+    var
+        Numbers: List of [Integer];
+
+    [TestInitialize]
+    procedure Setup()
+    begin
+        if Numbers.Count() <> 0 then Error('previous test leaked its list');
+        Numbers.Add(1);
+    end;
+
+    [Test]
+    procedure "First ""case"""() begin Numbers.Add(2); end;
+
+    [Test]
+    procedure Second() begin Numbers.Add(3); end;
+
+    [TestCleanup]
+    procedure Cleanup()
+    begin
+        if Numbers.Count() <> 2 then Error('missing initialized or test value');
+    end;
+}"#;
+        let index = &session.workspace.file_index;
+        index.add_file("/tmp/FreshGlobals.al".into(), source.to_string());
+        let unit = TestId {
+            codeunit_id: 50200,
+            codeunit_name: "Unit 50200".to_string(),
+            method_name: None,
+        };
+        let selected = select(&session, &[unit], None);
+        let before = index.text_copies();
+        let events = collect_selected_events(&session, selected, RunOptions::default()).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(TestEvent::SessionComplete {
+                    total: 2,
+                    passed: 2,
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(index.text_copies() - before, 0);
+    }
+
+    #[tokio::test]
+    async fn an_edit_between_tests_replaces_the_procedure_and_handler_ranges() {
+        let session = InterpMode::with_coverage(Arc::new(Workspace::new()));
+        let path = std::path::PathBuf::from("/tmp/EditedTests.al");
+        let source = r#"codeunit 50201 "Edited Tests"
+{
+    Subtype = Test;
+    [Test] procedure First() begin end;
+    [Test] procedure Middle() begin end;
+    [Test]
+    [HandlerFunctions('showmessage')]
+    procedure LastCase() begin Error('old body'); end;
+
+    [ConfirmHandler]
+    procedure ShowMessage(Msg: Text[1024]) begin end;
+}
+codeunit 50202 Other
+{
+    procedure LastCase() begin Error('wrong object'); end;
+}"#;
+        let edited = format!("// shifted ranges\n{source}")
+            .replace("Error('old body')", "Message('edited body')")
+            .replace("[ConfirmHandler]", "[MessageHandler]");
+        let edited_line = line_of(&edited, "Message('edited body')");
+        let index = &session.workspace.file_index;
+        index.add_file(path.clone(), source.to_string());
+        let unit = TestId {
+            codeunit_id: 50201,
+            codeunit_name: "Edited Tests".to_string(),
+            method_name: None,
+        };
+        let selected = select(&session, &[unit], None);
+        // With one slot, Middle cannot send both its events and start LastCase
+        // until we read again after the edit.
+        let (tx, mut rx) = mpsc::channel(1);
+        let run = session.run(selected, RunOptions::default(), tx);
+        let observe = async {
+            let mut results = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let TestEvent::CaseResult { result, .. } = event {
+                    if result.name == "First" {
+                        index.add_file(path.clone(), edited.clone());
+                    }
+                    results.push(result);
+                }
+            }
+            results
+        };
+        let (outcome, results) = tokio::join!(run, observe);
+        outcome.expect("run");
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(
+            results.iter().all(|r| r.status == TestStatus::Pass),
+            "{results:?}"
+        );
+        let report = session.coverage_report().expect("coverage");
+        assert_eq!(report.files.len(), 1);
+        assert!(
+            report.files[0].executed_lines.contains(&edited_line),
+            "{report:?}"
+        );
     }
 
     /// Long enough that the runs of all permitted codeunits overlap.

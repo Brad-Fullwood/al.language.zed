@@ -949,7 +949,6 @@ impl FileIndex {
             .get(&path)
             .map(|names| names.value().clone())
             .unwrap_or_default();
-        let old_procedures = self.procedures_snapshot(&path);
         self.index_from_result(path.clone(), content, tree, declarations);
         let new_objects = self
             .path_to_object
@@ -961,13 +960,6 @@ impl FileIndex {
             .filter(|name| !new_objects.contains(name))
         {
             self.remove_owned_object_mapping(name, &path);
-        }
-        let new_procedures = self.procedures_snapshot(&path);
-        for name in old_procedures
-            .iter()
-            .filter(|name| !new_procedures.contains(name))
-        {
-            self.remove_owned_procedure(name, &path);
         }
     }
 
@@ -1078,7 +1070,11 @@ impl FileIndex {
         // upward dependency from file_index (core infrastructure) into the
         // queries module (higher-level LSP feature code).
         let doc_symbols = declarations.symbols;
-        let mut by_name: Vec<(String, Vec<CachedProcedureInfo>)> = Vec::new();
+        // Keep first declaration order for snapshots, and source order within
+        // each overload group. Re-scanning every preceding name for each
+        // declaration made an edit quadratic in the number of procedures.
+        let mut by_name = std::collections::HashMap::<String, Vec<CachedProcedureInfo>>::new();
+        let mut proc_names = Vec::new();
         for sym in &doc_symbols {
             if let Some(children) = &sym.children {
                 for child in children {
@@ -1094,27 +1090,38 @@ impl FileIndex {
                             file: path.clone(),
                             selection_range: child.selection_range,
                         };
-                        match by_name.iter_mut().find(|(name, _)| *name == proc_key) {
-                            Some((_, infos)) => infos.push(info),
-                            None => by_name.push((proc_key, vec![info])),
-                        }
+                        by_name
+                            .entry(proc_key.clone())
+                            .or_insert_with(|| {
+                                proc_names.push(proc_key);
+                                Vec::new()
+                            })
+                            .push(info);
                     }
                 }
             }
         }
         // Swapped per name like the objects above.
-        let mut proc_names = Vec::with_capacity(by_name.len());
-        for (proc_key, infos) in by_name {
+        for (proc_key, infos) in &mut by_name {
             let mut entries = self.procedures.entry(proc_key.clone()).or_default();
             entries.retain(|e| e.file != path);
-            entries.extend(infos);
-            drop(entries);
-            proc_names.push(proc_key);
+            entries.append(infos);
         }
-        if proc_names.is_empty() {
-            self.path_to_procedures.remove(&path);
+        let previous = if proc_names.is_empty() {
+            self.path_to_procedures
+                .remove(&path)
+                .map(|(_, names)| names)
         } else {
-            self.path_to_procedures.insert(path.clone(), proc_names);
+            self.path_to_procedures.insert(path.clone(), proc_names)
+        };
+        // The map still holds every current key. Only drop this file from
+        // names that no longer appear, keeping other files' entries intact.
+        if let Some(names) = previous {
+            for name in names {
+                if !by_name.contains_key(&name) {
+                    self.remove_owned_procedure(&name, &path);
+                }
+            }
         }
 
         self.file_symbols

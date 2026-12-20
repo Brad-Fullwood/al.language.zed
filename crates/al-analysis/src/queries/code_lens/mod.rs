@@ -11,6 +11,8 @@ use super::Range;
 use al_workspace::Workspace;
 
 mod call_site;
+#[cfg(test)]
+mod indexed_tests;
 pub(crate) mod references;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,23 +98,26 @@ pub struct TestTarget {
 ///   workspace; display self-time and hit count for the procedure
 ///   (e.g. `"⏱ 42ms · 3 samples"`).
 pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>, String> {
+    // The request runs without the generation lock. A concurrent edit must
+    // never tag counts filtered by the old names with the new revision.
+    let generation = workspace.generation_revision();
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(vec![]);
     };
 
     let symbols = al_syntax::extract_document_symbols(&tree, &text);
 
-    let mut proc_names: Vec<String> = Vec::new();
+    let mut proc_names = Vec::new();
     for sym in &symbols {
         if let Some(children) = &sym.children {
             for child in children {
                 if super::is_procedure_symbol(child.kind.into()) {
-                    proc_names.push(child.name.unquote_identifier().identifier_key());
+                    proc_names.push(child.name.as_str());
                 }
             }
         }
         if super::is_procedure_symbol(sym.kind.into()) {
-            proc_names.push(sym.name.unquote_identifier().identifier_key());
+            proc_names.push(sym.name.as_str());
         }
     }
 
@@ -122,11 +127,7 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
 
     let test_lens_ctx = build_test_lens_context(workspace, uri, &text, &tree)?;
 
-    // Build a workspace-wide reference count map in a single pass over all
-    // files: O(F + P) instead of O(P * F).
-    //
-    // Key: canonical declaration binding. Value: distinct call-site count.
-    let ref_counts = reference_counts(workspace, uri)?;
+    let ref_counts = reference_counts(workspace, uri, &proc_names, generation)?;
 
     let mut lenses = Vec::new();
     for sym in &symbols {
@@ -428,8 +429,12 @@ fn reference_count_for_declaration(
 fn reference_counts(
     workspace: &Workspace,
     current_uri: &Url,
+    proc_names: &[&str],
+    generation: u64,
 ) -> Result<Arc<HashMap<super::binding::BindKey, usize>>, String> {
-    let generation = workspace.generation_revision();
+    if al_project::cancel::cancelled() {
+        return Err(references::CANCELLED.to_string());
+    }
     let document = current_uri.to_string();
     if let Ok(cached) = workspace.code_lens_reference_counts.read() {
         if let Some(entry) = cached.as_ref() {
@@ -439,12 +444,18 @@ fn reference_counts(
         }
     }
 
-    let counts = match references::reference_counts_per_file(workspace, current_uri)? {
+    let counts = match references::reference_counts_per_file(workspace, current_uri, proc_names)? {
         Some(counts) => counts,
         None => references::build_reference_counts(workspace, current_uri)?,
     };
+    if al_project::cancel::cancelled() {
+        return Err(references::CANCELLED.to_string());
+    }
     let counts = Arc::new(counts);
     if let Ok(mut slot) = workspace.code_lens_reference_counts.write() {
+        if workspace.generation_revision() != generation {
+            return Ok(counts);
+        }
         *slot = Some(al_workspace::CodeLensReferenceCounts {
             generation,
             document,
@@ -849,15 +860,16 @@ codeunit 50101 "Second CU"
             "codeunit 50100 \"Cached\"\n{\n    procedure Post()\n    begin\n    end;\n}",
         );
 
-        let first = reference_counts(&ws, &uri).unwrap();
-        let second = reference_counts(&ws, &uri).unwrap();
+        let counts = || reference_counts(&ws, &uri, &["Post"], ws.generation_revision()).unwrap();
+        let first = counts();
+        let second = counts();
         assert!(
             Arc::ptr_eq(&first, &second),
             "an unchanged workspace must reuse the counts"
         );
 
         ws.mark_generation_changed();
-        let third = reference_counts(&ws, &uri).unwrap();
+        let third = counts();
         assert!(
             !Arc::ptr_eq(&second, &third),
             "a changed workspace must rebuild the counts"
