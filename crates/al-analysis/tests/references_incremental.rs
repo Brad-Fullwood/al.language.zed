@@ -306,43 +306,6 @@ fn locate(model: &BTreeMap<PathBuf, String>, probe: (Kind, &str)) -> Option<(Pat
     None
 }
 
-/// True when a `procedure` line of `text` does not parse as a procedure of
-/// an object, for example after the line with the object's `{` is deleted.
-fn has_orphan_procedure(text: &str) -> bool {
-    let tree = al_syntax::AlParser::new().parse(text).tree;
-    let mut inside = 0;
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "procedure_declaration" {
-            let mut up = node.parent();
-            while let Some(parent) = up {
-                if parent.kind() == "object_declaration" {
-                    inside += 1;
-                    break;
-                }
-                up = parent.parent();
-            }
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-    }
-    let lines = text
-        .lines()
-        .filter(|line| line.trim_start().starts_with("procedure "))
-        .count();
-    inside < lines
-}
-
-/// True when two files declare a codeunit with the same header line, which
-/// a rename followed by a new file at the old path produces.
-fn has_duplicate_object(model: &BTreeMap<PathBuf, String>) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
-    model
-        .values()
-        .flat_map(|text| text.lines().filter(|line| line.starts_with("codeunit ")))
-        .any(|line| !seen.insert(line.to_string()))
-}
-
 type Key = (String, u32, u32, u32, u32);
 
 /// Sorted plain tuples, since `Location` has no `Ord` or `PartialEq`.
@@ -371,16 +334,6 @@ fn check(
     let Some((p, position)) = locate(model, probe) else {
         return Ok(());
     };
-    // references_outside_any_object_do_not_depend_on_index_order covers a
-    // workspace where a procedure sits outside any object.
-    if model.values().any(|text| has_orphan_procedure(text)) {
-        return Ok(());
-    }
-    // references_to_a_duplicate_object_do_not_depend_on_index_order covers
-    // two files that declare the same object.
-    if has_duplicate_object(model) {
-        return Ok(());
-    }
     let uri = Url::from_file_path(&p).expect("absolute path");
     let incremental = references(ws, &uri, position, true);
     prop_assert!(
@@ -481,7 +434,6 @@ fn fixture_references_have_exact_counts() {
 /// other files. That order follows the order the files were indexed in, so the
 /// answer depends on edit history.
 #[test]
-#[ignore = "known bug: references on a procedure outside any object depend on index order"]
 fn references_outside_any_object_do_not_depend_on_index_order() {
     let orphan = render(0, 8, 0).replacen("codeunit 50100 Cu0\n", "", 1);
     let files = [
@@ -514,7 +466,6 @@ fn references_outside_any_object_do_not_depend_on_index_order() {
 /// file calls `Peer.Post()` on a `Codeunit Cu0` variable. Whether that call
 /// counts as a reference to `Post` depends on which Cu0 was indexed first.
 #[test]
-#[ignore = "known bug: references through a duplicate object depend on index order"]
 fn references_to_a_duplicate_object_do_not_depend_on_index_order() {
     let files = [
         (path(1, 0), render(0, 4, 0)),
@@ -540,4 +491,60 @@ fn references_to_a_duplicate_object_do_not_depend_on_index_order() {
         })
         .collect();
     assert_eq!(answers[0], answers[1]);
+}
+
+/// Both files declare codeunit Cu0 with `Post`, and a third file calls
+/// `Peer.Post()`. References from either declaration list the call and both
+/// declarations, in every index order.
+#[test]
+fn references_through_a_duplicate_object_list_both_declarations() {
+    let files = [
+        (path(1, 0), render(0, 4, 0)),
+        (path(1, 1), render(0, 4, 0)),
+        (path(1, 2), render(2, 1, 0)),
+    ];
+    let indexed_in = |order: &[usize]| {
+        let ws = Workspace::new();
+        for &i in order {
+            set_file(&ws, &files[i].0, &files[i].1);
+        }
+        ws
+    };
+    let position = Position {
+        line: 7,
+        character: 14,
+    };
+    let call = (
+        Url::from_file_path(path(1, 2))
+            .expect("absolute path")
+            .to_string(),
+        12,
+        13,
+        12,
+        17,
+    );
+    let mut answers = Vec::new();
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let ws = indexed_in(&order);
+        for file in [0, 1] {
+            let uri = Url::from_file_path(path(1, file)).expect("absolute path");
+            answers.push(normalize(
+                references(&ws, &uri, position, true).expect("query succeeds"),
+            ));
+        }
+    }
+    assert!(answers[0].contains(&call), "{:?}", answers[0]);
+    for file in [0, 1] {
+        let uri = Url::from_file_path(path(1, file)).expect("absolute path");
+        assert!(
+            answers[0]
+                .iter()
+                .any(|key| key.0 == uri.to_string() && key.1 == 7),
+            "declaration in f{file} missing: {:?}",
+            answers[0]
+        );
+    }
+    for answer in &answers[1..] {
+        assert_eq!(answer, &answers[0]);
+    }
 }
