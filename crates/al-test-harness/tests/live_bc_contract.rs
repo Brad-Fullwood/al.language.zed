@@ -417,12 +417,32 @@ fn expect_total(shown: &str, expected: i64) -> AnyResult<()> {
 fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop<reqwest::Result<reqwest::StatusCode>> {
     let request = api.get(url);
     AbortOnDrop(tokio::spawn(async move {
+        trace_time("GET sent");
         let response = request.send().await?;
         let status = response.status();
         // Read the body so the server finishes the request.
         response.bytes().await?;
+        trace_time(&format!("GET answered {status}"));
         Ok(status)
     }))
+}
+
+/// With `AL_TEST_DAP_LOG` set, print `label` with the UTC time in
+/// milliseconds, to line up with the adapter log.
+fn trace_time(label: &str) {
+    if std::env::var_os("AL_TEST_DAP_LOG").is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ms = now.as_millis() % 86_400_000;
+        println!(
+            "trace {:02}:{:02}:{:02}.{:03}Z {label}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        );
+    }
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -1594,6 +1614,53 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
         .collect();
     if !failed.is_empty() {
         return Err(failure(format!("live contract steps failed: {}", failed.join(", "))).into());
+    }
+    Ok(())
+}
+
+/// The web service attach of the contract, repeated `AL_LIVE_BC_DAP_RUNS`
+/// times (10 when unset). Each run prints its result and duration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit live Business Central inputs"]
+async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
+    let contract = LiveContract::from_env()?;
+    let runs: usize = std::env::var("AL_LIVE_BC_DAP_RUNS")
+        .ok()
+        .map(|runs| runs.parse())
+        .transpose()?
+        .unwrap_or(10);
+    // `symbols`, `publish` or both, comma separated: steps of the contract to
+    // run before each attach, as the full contract does.
+    let before = std::env::var("AL_LIVE_BC_DAP_BEFORE").unwrap_or_default();
+    let mut failed = 0;
+    for run in 1..=runs {
+        for step in before.split(',').filter(|step| !step.is_empty()) {
+            trace_time(&format!("step {step}"));
+            let result = match step {
+                "symbols" => step_symbols(&contract),
+                "publish" => step_publish(&contract).await,
+                other => Err(failure(format!("unknown step {other}")).into()),
+            };
+            println!(
+                "run {run} {step}: {:?}",
+                result.map_err(|error| error.to_string())
+            );
+        }
+        trace_time("attach step");
+        let start = Instant::now();
+        let result = exercise_native_dap(&contract).await;
+        let seconds = start.elapsed().as_secs_f64();
+        match result {
+            Ok(()) => println!("dap attach run {run}: PASS in {seconds:.1} s"),
+            Err(error) => {
+                failed += 1;
+                println!("dap attach run {run}: FAIL in {seconds:.1} s: {error}");
+            }
+        }
+    }
+    println!("dap attach: {} of {runs} passed", runs - failed);
+    if failed > 0 {
+        return Err(failure(format!("{failed} of {runs} attach runs failed")).into());
     }
     Ok(())
 }
