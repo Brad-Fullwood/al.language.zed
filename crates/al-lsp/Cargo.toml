@@ -72,6 +72,7 @@ bin = ["dep:tracing-subscriber"]
 semantic = ["al-semantic/semantic"]
 
 [dev-dependencies]
+proptest = "1"
 al-bc = { path = "../al-bc", version = "0.1.0", features = ["test-support"] }
 al-dap = { path = "../al-dap", version = "0.1.0", features = ["test-support"] }
 serial_test = "3"
