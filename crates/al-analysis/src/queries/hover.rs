@@ -4,7 +4,7 @@ use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Position, Range};
-use crate::resolution::{self, ResolvedMemberKind};
+use crate::resolution::{self, calls::ProcedureLookup, ResolvedMemberKind};
 use al_workspace::{Workspace, WorkspaceStateError};
 
 /// Why a hover query failed.
@@ -60,9 +60,13 @@ pub fn hover_native(
         "hover: looking up symbol"
     );
     let node_range: Range = al_syntax::ts_range_to_syntax(&node.range(), source).into();
+    if resolution::calls::is_recovered_call(node) {
+        return Ok(None);
+    }
+    let arguments = resolution::calls::argument_count(node);
 
     if let Some(access) = resolution::access_path_at(&tree, &text, position) {
-        tracing::debug!(receiver = %access.receiver, member = %access.member, "hover: access path found");
+        tracing::debug!(receiver = %access.receiver, member = %access.member, kind = ?access.kind, "hover: access path found");
         if let Some(receiver) = resolution::resolve_expression_type(
             workspace,
             uri,
@@ -71,9 +75,13 @@ pub fn hover_native(
             &access.receiver,
             position,
         )? {
-            if let Some(member) =
-                resolution::resolve_member(workspace, uri, &receiver, &access.member)?
-            {
+            if let Some(member) = resolution::resolve_member_at(
+                workspace,
+                uri,
+                &receiver,
+                &access.member,
+                ProcedureLookup::Call(arguments),
+            )? {
                 let value = match member.kind {
                     ResolvedMemberKind::Variable { scope, .. } => {
                         let Some(type_info) = member.type_info.as_ref() else {
@@ -174,11 +182,18 @@ pub fn hover_native(
                     range: Some(node_range),
                 }));
             }
+            // A known receiver's ambiguous call must not show a local
+            // procedure that happens to share the member name.
+            if receiver.type_subtype.is_some()
+                && super::definition::is_object_type(&receiver.type_name)
+            {
+                return Ok(None);
+            }
         }
     }
 
     if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, position.into()) {
-        if proc_info.name.is_identifier(clean_name) {
+        if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
             let mut content = format_procedure_hover(&proc_info);
             if let Some(doc) =
                 resolution::extract_doc_comment(&text, proc_info.range.start_point.row)
@@ -253,8 +268,12 @@ pub fn hover_native(
     // An unqualified call to another procedure of the same object:
     // `SetLoyaltyTier(Cust, 'GOLD');`. Only the enclosing procedure was
     // compared, so the call showed nothing while `definition` found it.
-    if let Some(decl) = super::definition::find_same_file_procedure_decl(&tree, source, clean_name)
-    {
+    let Ok(local) = super::definition::find_same_file_procedure_decl(
+        &tree, source, clean_name, node, arguments,
+    ) else {
+        return Ok(None);
+    };
+    if let Some(decl) = local {
         let at: Position = al_syntax::ts_range_to_syntax(&decl, source).start.into();
         if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, at.into()) {
             let mut content = format_procedure_hover(&proc_info);

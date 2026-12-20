@@ -15,6 +15,7 @@ use al_workspace::Workspace;
 
 use crate::queries::{AlSymbolKind, Position, Range};
 
+use super::calls::{select_overload, Ambiguous, ProcedureLookup};
 use super::fields::find_workspace_field;
 use super::type_text::{extract_doc_comment, extract_return_type, parse_type_expr};
 use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
@@ -178,16 +179,19 @@ pub(super) fn workspace_extension_member(
     receiver_type: &str,
     base: &str,
     member_name: &str,
-) -> Option<ResolvedMember> {
+    lookup: ProcedureLookup,
+) -> Result<Option<ResolvedMember>, Ambiguous> {
     for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base) {
-        if let Some(member) = workspace_member(workspace, &path, member_name) {
+        if let Some(member) = workspace_member(workspace, &path, member_name, lookup, |object| {
+            object.range.start.line as usize == object_range.start_point.row
+        })? {
             let lines = object_range.start_point.row..=object_range.end_point.row;
             if member_line(&member).is_some_and(|line| lines.contains(&line)) {
-                return Some(member);
+                return Ok(Some(member));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// The workspace extension objects of `base`, as their file and range, in
@@ -265,77 +269,70 @@ pub(super) fn workspace_member(
     workspace: &Workspace,
     path: &Path,
     member_name: &str,
-) -> Option<ResolvedMember> {
-    tracing::debug!(
-        path = %path.display(),
-        member = %member_name,
-        "workspace_member: searching"
-    );
-    let (content, tree) = workspace.file_index.get_cached_parse(path)?;
+    lookup: ProcedureLookup,
+    in_object: impl Fn(&al_syntax::SyntaxDocumentSymbol) -> bool,
+) -> Result<Option<ResolvedMember>, Ambiguous> {
+    let Some(entry) = workspace.file_index.cached_parse_entry(path) else {
+        return Ok(None);
+    };
+    let (content, tree) = entry.as_ref();
+    let Some(symbols) = workspace.file_index.cached_symbol_entry(path) else {
+        return Ok(None);
+    };
 
-    for symbol in al_syntax::extract_document_symbols(&tree, &content) {
-        if let Some(children) = symbol.children {
-            for child in children {
-                if crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind))
-                    && child.name.is_identifier(member_name)
-                {
-                    tracing::debug!(
-                        member = %member_name,
-                        found = "procedure",
-                        name = %child.name,
-                        "workspace_member: found procedure"
-                    );
-                    return Some(ResolvedMember {
-                        name: child.name.clone(),
-                        type_info: child
-                            .detail
-                            .as_deref()
-                            .and_then(extract_return_type)
-                            .map(parse_type_expr),
-
-                        uri: Url::from_file_path(path).ok(),
-                        kind: ResolvedMemberKind::Procedure {
-                            range: Some(child.selection_range.into()),
-                            signature: child
-                                .detail
-                                .clone()
-                                .map(|d| format!("{}{}", child.name, d))
-                                .unwrap_or_else(|| child.name.clone()),
-                            documentation: extract_doc_comment(
-                                &content,
-                                child.selection_range.start.line as usize,
-                            ),
-                        },
-                    });
-                }
-
-                if AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember
-                    && child.name.is_identifier(member_name)
-                {
-                    tracing::debug!(
-                        member = %member_name,
-                        found = "enum_member",
-                        name = %child.name,
-                        "workspace_member: found enum member"
-                    );
-                    return Some(ResolvedMember {
-                        name: child.name.clone(),
-                        type_info: Some(ResolvedType {
-                            type_name: "Enum".to_string(),
-                            type_subtype: Some(symbol.name.clone()),
-                        }),
-
-                        uri: Url::from_file_path(path).ok(),
-                        kind: ResolvedMemberKind::EnumValue {
-                            range: Some(child.selection_range.into()),
-                        },
-                    });
-                }
-            }
+    for symbol in symbols.iter().filter(|object| in_object(object)) {
+        let children = symbol.children.as_deref().unwrap_or_default();
+        let mut named = children
+            .iter()
+            .filter(|child| child.name.is_identifier(member_name));
+        let procedures = named
+            .clone()
+            .filter(|child| crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)));
+        if let Some(child) = select_overload(procedures, lookup, |child| {
+            let name =
+                al_syntax::find_node_at_position(tree, content, child.selection_range.start)?;
+            al_syntax::binding::outermost_name(name).parent()
+        })? {
+            return Ok(Some(ResolvedMember {
+                name: child.name.clone(),
+                type_info: child
+                    .detail
+                    .as_deref()
+                    .and_then(extract_return_type)
+                    .map(parse_type_expr),
+                uri: Url::from_file_path(path).ok(),
+                kind: ResolvedMemberKind::Procedure {
+                    range: Some(child.selection_range.into()),
+                    signature: format!(
+                        "{}{}",
+                        child.name,
+                        child.detail.as_deref().unwrap_or_default()
+                    ),
+                    documentation: extract_doc_comment(
+                        content,
+                        child.selection_range.start.line as usize,
+                    ),
+                },
+            }));
+        }
+        if let Some(child) =
+            named.find(|child| AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember)
+        {
+            return Ok(Some(ResolvedMember {
+                name: child.name.clone(),
+                type_info: Some(ResolvedType {
+                    type_name: "Enum".to_string(),
+                    type_subtype: Some(symbol.name.clone()),
+                }),
+                uri: Url::from_file_path(path).ok(),
+                kind: ResolvedMemberKind::EnumValue {
+                    range: Some(child.selection_range.into()),
+                },
+            }));
         }
     }
 
-    let resolver = al_syntax::TypeResolver::new(&tree, &content);
+    let resolver = al_syntax::TypeResolver::new(tree, content);
     for var in resolver.variables_at(Position::default().into()) {
         if var.scope == al_syntax::VariableScope::Global && var.name.is_identifier(member_name) {
             tracing::debug!(
@@ -345,7 +342,7 @@ pub(super) fn workspace_member(
                 type_name = %var.type_name,
                 "workspace_member: found global variable"
             );
-            return Some(ResolvedMember {
+            return Ok(Some(ResolvedMember {
                 name: var.name.clone(),
                 type_info: Some(ResolvedType {
                     type_name: var.type_name.clone(),
@@ -360,12 +357,12 @@ pub(super) fn workspace_member(
                     ),
                     scope: "global variable",
                 },
-            });
+            }));
         }
     }
 
     let result =
-        find_workspace_field(&content, &tree, member_name).map(|(field_type, field_range)| {
+        find_workspace_field(content, tree, member_name).map(|(field_type, field_range)| {
             ResolvedMember {
                 name: member_name.to_string(),
                 type_info: Some(field_type),
@@ -389,7 +386,7 @@ pub(super) fn workspace_member(
             "workspace_member: nothing found"
         ),
     }
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -431,18 +428,44 @@ codeunit 50103 Helper
             .to_string(),
         );
 
-        let from_page = workspace_extension_member(&ws, "Page", "Customer", "Refresh")
-            .expect("the page extension declares Refresh");
+        let from_page =
+            workspace_extension_member(&ws, "Page", "Customer", "Refresh", ProcedureLookup::ByName)
+                .unwrap()
+                .expect("the page extension declares Refresh");
         assert_eq!(from_page.uri, Url::from_file_path(&page_path).ok());
         assert!(
-            workspace_extension_member(&ws, "Record", "Customer", "Refresh").is_none(),
+            workspace_extension_member(
+                &ws,
+                "Record",
+                "Customer",
+                "Refresh",
+                ProcedureLookup::ByName
+            )
+            .unwrap()
+            .is_none(),
             "a record receiver is not answered by a page extension"
         );
         assert!(
-            workspace_extension_member(&ws, "Record", "Customer", "Recalculate").is_none(),
+            workspace_extension_member(
+                &ws,
+                "Record",
+                "Customer",
+                "Recalculate",
+                ProcedureLookup::ByName
+            )
+            .unwrap()
+            .is_none(),
             "a codeunit sharing the table extension's file is not the extension"
         );
-        assert!(workspace_extension_member(&ws, "Codeunit", "Customer", "Refresh").is_none());
+        assert!(workspace_extension_member(
+            &ws,
+            "Codeunit",
+            "Customer",
+            "Refresh",
+            ProcedureLookup::ByName
+        )
+        .unwrap()
+        .is_none());
     }
 
     /// The referring file declares the object itself, as its second object.

@@ -5,6 +5,7 @@ use al_syntax::IdentifierText;
 use url::Url;
 
 use super::{Location, Position, Range};
+use crate::resolution::calls::{argument_count, select_overload, Ambiguous, ProcedureLookup};
 use crate::resolution::{self, ResolvedMemberKind};
 use al_workspace::{Workspace, WorkspaceStateError};
 
@@ -34,6 +35,10 @@ pub fn definition(
         return Ok(None);
     };
     let clean_name = clean_name.as_str();
+    if resolution::calls::is_recovered_call(node) {
+        return Ok(None);
+    }
+    let arguments = argument_count(node);
 
     if let Some(access) = resolution::access_path_at(&tree, &text, position) {
         if let Some(receiver) = resolution::resolve_expression_type(
@@ -44,9 +49,13 @@ pub fn definition(
             &access.receiver,
             position,
         )? {
-            if let Some(member) =
-                resolution::resolve_member(workspace, uri, &receiver, &access.member)?
-            {
+            if let Some(member) = resolution::resolve_member_at(
+                workspace,
+                uri,
+                &receiver,
+                &access.member,
+                ProcedureLookup::Call(arguments),
+            )? {
                 match member.kind {
                     ResolvedMemberKind::Variable {
                         range: Some(range), ..
@@ -157,7 +166,11 @@ pub fn definition(
         }
     }
 
-    if let Some(decl_range) = find_same_file_procedure_decl(&tree, source, clean_name) {
+    let Ok(local) = find_same_file_procedure_decl(&tree, source, clean_name, node, arguments)
+    else {
+        return Ok(None);
+    };
+    if let Some(decl_range) = local {
         let def_range: Range = al_syntax::ts_range_to_syntax(&decl_range, source).into();
         if def_range.start != position {
             return Ok(Some(vec![Location {
@@ -246,7 +259,7 @@ pub fn definition(
 
 /// Whether `type_name` (`Record`, `Codeunit`, ...) is a type whose subtype
 /// names an AL object with its own members.
-fn is_object_type(type_name: &str) -> bool {
+pub(super) fn is_object_type(type_name: &str) -> bool {
     [
         "record",
         "codeunit",
@@ -356,31 +369,40 @@ pub(super) fn type_reference_subtype_keyword(
     Some(kw)
 }
 
-pub(super) fn find_same_file_procedure_decl(
-    tree: &tree_sitter::Tree,
+pub(super) fn find_same_file_procedure_decl<'tree>(
+    tree: &'tree tree_sitter::Tree,
     source: &[u8],
     target: &str,
-) -> Option<tree_sitter::Range> {
-    let mut cursor = tree.walk();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
+    at: tree_sitter::Node<'tree>,
+    arguments: Option<usize>,
+) -> Result<Option<tree_sitter::Range>, Ambiguous> {
+    // A source file may declare several objects. Only the enclosing one
+    // contributes overloads to a bare call.
+    let root = al_syntax::find_ancestor(at, |n| n.kind() == "object_declaration")
+        .unwrap_or_else(|| tree.root_node());
+    let mut named = Vec::new();
+    al_syntax::traversal::walk_with_ancestors(root, |node, _| {
         match node.kind() {
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    if let Ok(name_text) = name_node.utf8_text(source) {
-                        if al_syntax::clean_identifier(name_text).is_identifier(target) {
-                            return Some(name_node.range());
-                        }
+                if let Some(name) = node.child_by_field_name("name") {
+                    if al_syntax::node_text_clean(name, source)
+                        .is_some_and(|s| s.is_identifier(target))
+                    {
+                        named.push(name);
                     }
                 }
             }
+            "begin_end_block" | "parameter_list" => return false,
             _ => {}
         }
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    None
+        true
+    });
+    Ok(select_overload(
+        named.into_iter(),
+        ProcedureLookup::Call(arguments),
+        |name| name.parent(),
+    )?
+    .map(|name| name.range()))
 }
 
 /// True when `node` is the target of an `extends`/`implements` clause, e.g. the

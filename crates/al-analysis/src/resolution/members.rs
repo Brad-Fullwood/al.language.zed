@@ -13,6 +13,7 @@ use al_workspace::{Workspace, WorkspaceStateError};
 
 use crate::queries::Position;
 
+use super::calls::ProcedureLookup;
 use super::type_text::{
     format_builtin_signature, format_method_signature, parse_type_expr, split_last, strip_length,
 };
@@ -86,8 +87,8 @@ pub(crate) fn resolve_expression_type(
         };
         // A call step (`AsValue()`) resolves by its name to its return type.
         let rhs = rhs.split_once('(').map_or(rhs, |(name, _)| name).trim();
-        let result =
-            resolve_member(workspace, uri, &receiver, rhs)?.and_then(|member| member.type_info);
+        let result = resolve_member(workspace, uri, &receiver, &rhs.unquote_identifier())?
+            .and_then(|member| member.type_info);
         tracing::debug!(
             expr = %expr,
             result = ?result.as_ref().map(|r| format!("{}({})", r.type_name, r.type_subtype.as_deref().unwrap_or(""))),
@@ -278,13 +279,30 @@ pub(crate) fn resolve_member(
     receiver: &ResolvedType,
     member_name: &str,
 ) -> Result<Option<ResolvedMember>, WorkspaceStateError> {
+    resolve_member_at(
+        workspace,
+        uri,
+        receiver,
+        member_name,
+        ProcedureLookup::ByName,
+    )
+}
+
+/// `target_name` is decoded by the access path. A quote at either end is
+/// part of the name, even when it is the last character of a method name.
+pub(crate) fn resolve_member_at(
+    workspace: &Workspace,
+    uri: &Url,
+    receiver: &ResolvedType,
+    target_name: &str,
+    lookup: ProcedureLookup,
+) -> Result<Option<ResolvedMember>, WorkspaceStateError> {
     let cache = workspace
         .semantic_cache
         .read()
         .map_err(|_| WorkspaceStateError::Poisoned {
             component: "semantic_cache",
         })?;
-    let target_name = member_name.unquote_identifier();
     let result = (|| {
         tracing::debug!(
             receiver = %receiver.type_name,
@@ -297,7 +315,12 @@ pub(crate) fn resolve_member(
             if let Some(path) =
                 resolve_object_path(workspace, Some(uri), subtype, Some(&receiver.type_name))
             {
-                if let Some(member) = workspace_member(workspace, &path, &target_name) {
+                if let Some(member) =
+                    workspace_member(workspace, &path, target_name, lookup, |object| {
+                        object.name.is_identifier(subtype)
+                    })
+                    .ok()?
+                {
                     tracing::debug!(
                         member = %target_name,
                         result = "workspace_member",
@@ -308,8 +331,14 @@ pub(crate) fn resolve_member(
                 }
             }
 
-            if let Some(member) =
-                workspace_extension_member(workspace, &receiver.type_name, subtype, &target_name)
+            if let Some(member) = workspace_extension_member(
+                workspace,
+                &receiver.type_name,
+                subtype,
+                target_name,
+                lookup,
+            )
+            .ok()?
             {
                 tracing::debug!(
                     member = %target_name,
@@ -328,7 +357,7 @@ pub(crate) fn resolve_member(
                     enum_values,
                 } = &members;
                 for method in methods {
-                    if method.name.is_identifier(&target_name) {
+                    if method.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "Procedure",
@@ -355,7 +384,7 @@ pub(crate) fn resolve_member(
                 }
 
                 for field in fields {
-                    if field.name.is_identifier(&target_name) {
+                    if field.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "Field",
@@ -374,7 +403,7 @@ pub(crate) fn resolve_member(
                 }
 
                 for value in enum_values {
-                    if value.name.is_identifier(&target_name) {
+                    if value.name.is_identifier(target_name) {
                         tracing::debug!(
                             member = %target_name,
                             result = "EnumValue",
@@ -397,7 +426,7 @@ pub(crate) fn resolve_member(
             }
         }
 
-        if let Some(field) = record_system_field(receiver, &target_name) {
+        if let Some(field) = record_system_field(receiver, target_name) {
             tracing::debug!(
                 member = %target_name,
                 result = "Field",
@@ -409,7 +438,7 @@ pub(crate) fn resolve_member(
 
         if let Some(builtin) = builtin_for(&cache, receiver) {
             for method in &builtin.methods {
-                if method.name.is_identifier(&target_name) {
+                if method.name.is_identifier(target_name) {
                     tracing::debug!(
                         member = %target_name,
                         result = "BuiltinMethod",

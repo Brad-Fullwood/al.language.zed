@@ -49,7 +49,9 @@ pub fn prepare_rename_checked(
         return Ok(None);
     }
     let range: Range = al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes()).into();
-    let decl = decl_loc(workspace, uri, range.start)?;
+    let Some(decl) = binding::cursor_decl_loc(workspace, uri, range.start, node)? else {
+        return Ok(None);
+    };
     if !declared_in_workspace_source(workspace, &decl) {
         return Ok(None);
     }
@@ -179,6 +181,10 @@ fn rename_edits(
 
     let mut changes: Vec<(Url, Vec<TextEdit>)> = Vec::new();
     let source_bytes = text.as_bytes();
+    let at = al_syntax::ts_range_to_syntax(&node.range(), source_bytes).start;
+    let Some(cursor_decl) = binding::cursor_decl_loc(workspace, uri, at.into(), node)? else {
+        return Ok(None);
+    };
 
     // Procedure-local bindings must not enter the workspace-wide rename path.
     // A member after `.` or `::` is a field or procedure, never a local, even
@@ -241,7 +247,6 @@ fn rename_edits(
             // Keep only the occurrences that bind to the local under the cursor.
             // A `Name` after `Customer.` is a record member, and a same-named
             // local must not rewrite it.
-            let cursor_decl = node_decl_loc(workspace, uri, node, source_bytes)?;
             let mut binder = binding::DeclLocCache::new();
             let file = capture::File::new(workspace, uri, &text, &tree);
             if let Some(scope) = tree
@@ -291,7 +296,6 @@ fn rename_edits(
     // longer rewrites the other (or unrelated same-named fields/locals). The
     // binder is the go-to-definition query: two positions bind to the same
     // symbol iff they resolve to the same declaration location.
-    let cursor_decl = node_decl_loc(workspace, uri, node, source_bytes)?;
     // A symbol declared in a package is not renamed: its declaration is read
     // only, so renaming the uses would break the build.
     if !declared_in_workspace_source(workspace, &cursor_decl) {
@@ -410,7 +414,7 @@ fn rename_edits(
     Ok(Some(WorkspaceEdit { changes }))
 }
 
-use super::binding::{self, decl_loc, BindKey};
+use super::binding::{self, BindKey};
 
 mod capture;
 mod handler_list;
@@ -424,16 +428,6 @@ pub(crate) use new_name::needs_quoting;
 use new_name::RenameName;
 
 pub(in crate::queries) mod interface_family;
-
-fn node_decl_loc(
-    workspace: &Workspace,
-    uri: &Url,
-    node: tree_sitter::Node,
-    source: &[u8],
-) -> Result<BindKey, WorkspaceStateError> {
-    let range: Range = al_syntax::ts_range_to_syntax(&node.range(), source).into();
-    decl_loc(workspace, uri, range.start)
-}
 
 /// Which `[EventSubscriber]` argument a rename has to rewrite, and the
 /// publisher the subscriber must name for the rewrite to apply.
