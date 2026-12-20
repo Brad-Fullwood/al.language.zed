@@ -4,6 +4,7 @@
 
 use al_syntax::IdentifierText;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use al_workspace::Workspace;
@@ -11,6 +12,7 @@ use url::Url;
 
 use super::call_site;
 use crate::queries::binding::{BindKey, DeclLocCache};
+use crate::queries::pass_rows::Same;
 
 /// `(object kind, object name, member name)`, all folded to lowercase.
 type MemberKey = (String, String, String);
@@ -104,33 +106,39 @@ pub(crate) enum Target {
 /// The sites of one file, distinct, as `(target, line, character)`.
 pub(crate) type FileSites = Vec<(Target, u32, u32)>;
 
-/// What every file's sites read besides the file itself: the package and
-/// workspace symbol generations, the workspace paths in order, and the
-/// declarations of each file.
-pub(crate) type SiteInputs = (
-    u64,
-    u64,
-    Vec<std::path::PathBuf>,
-    Vec<Arc<FileDeclarations>>,
-);
+/// A file without a call can still declare a receiver or change its type.
+/// Keep the parse itself as an invalidation key for files whose declarations
+/// we did not read. A changed parse always forces those bindings to be redone.
+type SkippedFile = (PathBuf, Same<(String, tree_sitter::Tree)>);
+
+#[derive(PartialEq)]
+pub(crate) struct SiteInputs {
+    packages: u64,
+    symbols: u64,
+    pattern: Option<String>,
+    paths: Vec<PathBuf>,
+    declarations: Vec<Arc<FileDeclarations>>,
+    skipped: Vec<SkippedFile>,
+}
 
 /// [`build_reference_counts`] from results kept per file. `None` when the
 /// open document's text is not the indexed one, which the full walk then
 /// counts.
 ///
 /// A file's declarations read the file alone, so they are kept per parse.
-/// A file's sites read the file, the declarations of every file and the
-/// packages: they are kept per parse while the [`SiteInputs`] compare equal.
-/// A body edit keeps the declarations of every file equal, so only the
+/// A file's sites are kept per parse while the [`SiteInputs`] compare equal.
+/// A body edit in the open document keeps the declarations equal, so only the
 /// edited file is read again, and the sites of the others name their
 /// targets by place, which the edit does not move.
 pub(super) fn reference_counts_per_file(
     workspace: &Workspace,
     current_uri: &Url,
+    proc_names: &[&str],
 ) -> Result<Option<HashMap<BindKey, usize>>, String> {
-    let files = crate::workspace_sources::coherent_entries(workspace).map_err(|e| e.to_string())?;
+    let entries =
+        crate::workspace_sources::coherent_entries(workspace).map_err(|e| e.to_string())?;
     let current_path = current_uri.to_file_path().ok();
-    let indexed = files
+    let indexed = entries
         .iter()
         .find(|file| Some(&file.path) == current_path.as_ref());
     let open = workspace.documents.get_text_and_version(current_uri);
@@ -142,6 +150,26 @@ pub(super) fn reference_counts_per_file(
         return Ok(None);
     }
 
+    // Both calls and subscriber literals must spell a name from this
+    // document. Reject impossible files before either tree walk, but leave
+    // all files in the workspace for the normal declaration resolver.
+    let filter = crate::queries::identifier_set_prefilter(workspace, proc_names);
+    let mut skipped = Vec::new();
+    let mut files = Vec::new();
+    for file in entries {
+        if al_project::cancel::cancelled() {
+            return Err(CANCELLED.to_string());
+        }
+        if current_path.as_ref() != Some(&file.path)
+            && filter
+                .as_ref()
+                .is_some_and(|re| !re.is_match(file.entry.0.as_bytes()))
+        {
+            skipped.push((file.path, Same(file.entry)));
+        } else {
+            files.push(file);
+        }
+    }
     let cache = crate::queries::diagnostics::native_pass_cache(workspace);
     let declarations =
         crate::queries::pass_rows::per_file(&cache.lens_declarations, (), &files, |file| {
@@ -168,12 +196,14 @@ pub(super) fn reference_counts_per_file(
             members.insert(member.clone(), Target::Declared(file_at, at));
         }
     }
-    let inputs: SiteInputs = (
-        workspace.symbols.package_generation(),
-        workspace.symbols.generation(),
-        files.iter().map(|file| file.path.clone()).collect(),
-        declarations.clone(),
-    );
+    let inputs = SiteInputs {
+        packages: workspace.symbols.package_generation(),
+        symbols: workspace.symbols.generation(),
+        pattern: filter.as_ref().map(|re| re.as_str().to_owned()),
+        paths: files.iter().map(|file| file.path.clone()).collect(),
+        declarations: declarations.clone(),
+        skipped,
+    };
     let sites = crate::queries::pass_rows::per_file(&cache.lens_sites, inputs, &files, |file| {
         if al_project::cancel::cancelled() {
             return Err(CANCELLED.to_string());
@@ -182,20 +212,33 @@ pub(super) fn reference_counts_per_file(
         let uri = Url::from_file_path(&file.path)
             .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
         let mut binder = DeclLocCache::new();
+        let (text, tree) = &*file.entry;
         let mut sites = sites_of(
-            workspace,
-            &uri,
-            &file.entry.0,
-            &file.entry.1,
-            &mut binder,
+            text,
+            tree,
             |member| members.get(member).cloned(),
-            // A binding into a workspace file that is not one of its listed
-            // declarations is never a lens's own: it is left out, so no
-            // line it named can move under it.
-            |key| match targets.get(&key) {
-                Some(target) => Some(target.clone()),
-                None if workspace_uris.contains(&key.0) => None,
-                None => Some(Target::Other(key)),
+            |range| {
+                // A file can mention the name in a comment or contain many
+                // unrelated calls. Only the binder can decide actual hits.
+                if let Some(re) = &filter {
+                    if text
+                        .as_bytes()
+                        .get(range.start_byte..range.end_byte)
+                        .is_some_and(|name| !re.is_match(name))
+                    {
+                        return Ok(None);
+                    }
+                }
+                let key = binder
+                    .decl_loc_for_reference(workspace, &uri, text, tree, range)
+                    .map_err(|error| error.to_string())?;
+                // Omit non-declaration positions in a candidate file so
+                // their line numbers cannot go stale after a body edit.
+                Ok(match targets.get(&key) {
+                    Some(target) => Some(target.clone()),
+                    None if workspace_uris.contains(&key.0) => None,
+                    None => Some(Target::Other(key)),
+                })
             },
         )?;
         let mut distinct = HashSet::new();
@@ -262,6 +305,9 @@ fn for_each_source(
         .map(|entry| entry.key().clone())
         .collect();
     for file_path in file_paths {
+        if al_project::cancel::cancelled() {
+            return Err(CANCELLED.to_string());
+        }
         if current_path.as_ref() == Some(&file_path) {
             continue;
         }
@@ -371,13 +417,15 @@ fn record_file(
 ) -> Result<(), String> {
     let uri_str = file_uri.to_string();
     let sites = sites_of(
-        workspace,
-        file_uri,
         text,
         tree,
-        binder,
         |member| member_bindings.get(member).cloned(),
-        Some,
+        |range| {
+            binder
+                .decl_loc_for_reference(workspace, file_uri, text, tree, range)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        },
     )?;
     for (declaration, line, character) in sites {
         seen.entry(declaration)
@@ -389,16 +437,13 @@ fn record_file(
 
 /// The call sites and `[EventSubscriber]` arguments of one file, each with
 /// what it binds to, as `(target, line, character)`. `member` maps a
-/// subscriber's `(kind, object, event)` and `bind` a call's binding to the
+/// subscriber's `(kind, object, event)` and `bind` a call's name range to the
 /// target. Sites they map to `None` are left out.
 fn sites_of<T>(
-    workspace: &Workspace,
-    file_uri: &Url,
     text: &str,
     tree: &tree_sitter::Tree,
-    binder: &mut DeclLocCache,
     member: impl Fn(&MemberKey) -> Option<T>,
-    bind: impl Fn(BindKey) -> Option<T>,
+    mut bind: impl FnMut(&tree_sitter::Range) -> Result<Option<T>, String>,
 ) -> Result<Vec<(T, u32, u32)>, String> {
     let source_bytes = text.as_bytes();
     let mut sites = Vec::new();
@@ -419,11 +464,8 @@ fn sites_of<T>(
         if al_project::cancel::cancelled() {
             return Err(CANCELLED.to_string());
         }
-        let lsp_range = al_syntax::ts_range_to_syntax(&ts_range, source_bytes);
-        let declaration = binder
-            .decl_loc_for_reference(workspace, file_uri, text, tree, &ts_range)
-            .map_err(|error| error.to_string())?;
-        if let Some(target) = bind(declaration) {
+        if let Some(target) = bind(&ts_range)? {
+            let lsp_range = al_syntax::ts_range_to_syntax(&ts_range, source_bytes);
             sites.push((target, lsp_range.start.line, lsp_range.start.character));
         }
     }
