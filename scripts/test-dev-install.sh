@@ -256,6 +256,29 @@ else
   fail "install-status: link to another clone" "exit $rc: $status"
 fi
 
+# Zed compares the installed directory's mtime with its index at startup.
+# Editing the target of an existing dev link leaves that directory unchanged.
+check_dev_rescan() {
+  local clone=$1 expected=$2 rc=0 out
+  reset_tree
+  mkdir -p "$ext_dir"
+  ln -s "$clone" "$ext_dir/al"
+  printf 'sentinel' > "$t/index.json"
+  touch -t 200101010000 "$ext_dir"
+  touch -t 200201010000 "$t/index.json"
+  out=$(run_make "$repo" -s install-files 2>&1) || rc=$?
+  local refreshed=no
+  if [ "$ext_dir" -nt "$t/index.json" ]; then refreshed=yes; fi
+  if [ "$rc" -eq 0 ] && [ "$refreshed" = "$expected" ] \
+      && [ "$(readlink "$ext_dir/al")" = "$clone" ] && [ "$(cat "$t/index.json")" = sentinel ]; then
+    pass "install-files: request Zed rescan for $clone ($expected)"
+  else
+    fail "install-files: Zed rescan for $clone" "expected $expected, got $refreshed, exit $rc: $out"
+  fi
+}
+check_dev_rescan "$repo" yes
+check_dev_rescan "$t/other-clone" no
+
 # The dev link is a symlink to this clone under another path. Both sides are
 # compared as canonical paths, so the status names this clone.
 reset_tree

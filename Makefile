@@ -124,6 +124,8 @@ install-lsp:
 # `bridge` is replaced only when it is a folder that holds AlBridge.dll (an
 # earlier install) or an empty folder. Any other `bridge` (a folder with other
 # content, a file, a link) stops the install before anything is copied.
+# Zed decides whether to refresh index.json from the installed directory's
+# mtime. Pulling a newer manifest through a dev link leaves that mtime alone.
 install-files:
 	@case "$(UNAME_S)" in MINGW*|MSYS*|CYGWIN*) echo "ERROR: $(WINDOWS_INSTALL_MESSAGE)"; exit 1;; esac
 	@set -e; \
@@ -201,7 +203,12 @@ install-files:
 	   echo "ERROR: installed al-lsp reports '$$managed', expected '$$stamp'"; exit 1; fi; \
 	 if [ "$$built" != "$$stamp" ]; then \
 	   echo "ERROR: $$lsp reports '$$built' but the copy reports '$$stamp'"; exit 1; fi; \
-	 printf '%s\n' "$$stamp" > "$(ZED_WORK_DIR)/dev/BUILD"
+	 printf '%s\n' "$$stamp" > "$(ZED_WORK_DIR)/dev/BUILD"; \
+	 index="$(ZED_EXT_DIR)/../index.json"; \
+	 if [ -L "$(ZED_EXT_DIR)/al" ] && [ "$(ZED_EXT_DIR)/al" -ef "$(ROOT)" ] \
+	    && [ -f "$$index" ] && [ "$(ROOT)/extension.toml" -nt "$$index" ]; then \
+	   touch -m "$(ZED_EXT_DIR)"; \
+	 fi
 
 # The extension work directory, for the banner of scripts/dev-watch.sh.
 print-zed-work-dir:
