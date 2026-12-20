@@ -1,0 +1,120 @@
+//! Pick a workspace overload only when the argument count identifies it.
+
+use al_syntax::binding::{ancestors, outermost_name};
+use tree_sitter::Node;
+
+/// The arguments of this name's call. Nested calls have their own expression
+/// lists. A comment can come before the list or between the name and `(`.
+pub(crate) fn argument_count(node: Node<'_>) -> Option<usize> {
+    let name = outermost_name(node);
+    let parent = name.parent()?;
+    let call = match parent.kind() {
+        "member_call_suffix" | "scope_call_suffix"
+            if parent.child_by_field_name("member") == Some(name) =>
+        {
+            parent
+        }
+        "primary_expression" => match next_sibling(parent) {
+            Some(suffix) if suffix.kind() == "call_suffix" => suffix,
+            None => return implicit_call(parent),
+            _ => return None,
+        },
+        "member_suffix" | "scope_suffix" => return implicit_call(parent),
+        _ => return None,
+    };
+    let arguments = call.child_by_field_name("call")?;
+    if arguments.has_error() {
+        return None;
+    }
+    let mut cursor = arguments.walk();
+    let list = arguments
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "expression_list");
+    Some(list.map_or(0, |list| {
+        list.children_by_field_name("argument", &mut list.walk())
+            .count()
+    }))
+}
+
+fn next_sibling(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.next_sibling(), |n| n.next_sibling()).find(|n| n.kind() != "comment")
+}
+
+/// With no closing parenthesis or semicolon, recovery can put the opening
+/// parenthesis directly under ERROR and lose the receiver's scope entirely.
+/// A name-only workspace search would then pick the first matching procedure.
+pub(crate) fn is_recovered_call(node: Node<'_>) -> bool {
+    let name = outermost_name(node);
+    let callee = name
+        .parent()
+        .filter(|n| n.kind() == "primary_expression")
+        .unwrap_or(name);
+    callee.parent().is_some_and(|parent| parent.is_error())
+        && next_sibling(callee).is_some_and(|next| next.kind() == "(")
+}
+
+/// AL allows `Post;` and `P.Post;`. During recovery the parser can also
+/// put the opening parenthesis of `P.Post(;` in an adjacent error node.
+fn implicit_call(callee: Node<'_>) -> Option<usize> {
+    let postfix = callee.parent()?;
+    if postfix.kind() != "postfix_expression" || postfix.end_byte() != callee.end_byte() {
+        return None;
+    }
+    let next = ancestors(callee)
+        .take_while(|parent| parent.end_byte() == callee.end_byte())
+        .find_map(next_sibling)?;
+    matches!(next.kind(), "semicolon" | "kw_end").then_some(0)
+}
+
+/// A same-name group exists, but choosing a declaration would require
+/// guessing argument types or completing a broken call. Stop name-only
+/// fallbacks from reporting an unrelated declaration.
+#[derive(Debug)]
+pub(crate) struct Ambiguous;
+
+/// Rename's collision check asks whether a name exists, even when several
+/// overloads share it. A navigation query needs a unique declaration.
+#[derive(Clone, Copy)]
+pub(crate) enum ProcedureLookup {
+    ByName,
+    Call(Option<usize>),
+}
+
+/// Keep the common single-declaration lookup independent of the parse of
+/// the call. Only overloads need a second look at their parameter lists.
+pub(crate) fn select_overload<'tree, T>(
+    mut candidates: impl Iterator<Item = T>,
+    lookup: ProcedureLookup,
+    declaration: impl Fn(&T) -> Option<Node<'tree>>,
+) -> Result<Option<T>, Ambiguous> {
+    let Some(first) = candidates.next() else {
+        return Ok(None);
+    };
+    let ProcedureLookup::Call(arguments) = lookup else {
+        return Ok(Some(first));
+    };
+    let Some(second) = candidates.next() else {
+        return Ok(Some(first));
+    };
+    let count = arguments.ok_or(Ambiguous)?;
+    let mut selected = None;
+    for candidate in [first, second].into_iter().chain(candidates) {
+        let list = declaration(&candidate)
+            .and_then(|node| node.child_by_field_name("parameters"))
+            .filter(|list| !list.has_error())
+            .ok_or(Ambiguous)?;
+        let mut cursor = list.walk();
+        let mut parameters = list
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "parameter");
+        if parameters.by_ref().take(count).count() == count
+            && parameters.all(|p| p.child_by_field_name("default").is_some())
+        {
+            if selected.is_some() {
+                return Err(Ambiguous);
+            }
+            selected = Some(candidate);
+        }
+    }
+    selected.map(Some).ok_or(Ambiguous)
+}

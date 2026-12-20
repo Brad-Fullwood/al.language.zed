@@ -2,10 +2,8 @@
 //!
 //! Two paths reach the same answer. The tree path walks the parsed member
 //! access node. The text path scans the raw line, which is what an incomplete
-//! edit such as `Cust.` leaves behind, and is guarded against comments and
-//! string literals by [`position_is_in_comment_or_literal`].
+//! edit or a flat token list can leave behind.
 
-use al_syntax::IdentifierText;
 use tree_sitter::Tree;
 
 use crate::queries::Position;
@@ -13,84 +11,45 @@ use crate::queries::Position;
 use super::{utf16_col_to_byte_offset, AccessKind, AccessPath};
 
 pub(crate) fn access_path_at(tree: &Tree, text: &str, position: Position) -> Option<AccessPath> {
-    // The text shortcut below works on the raw line and knows nothing of
-    // comments or literals, so `// Update Cust.Name before posting` and
-    // `Error('Cust.Name is required')` both produced a member access and a
-    // tooltip. The tree branch cannot fire inside either, so only the shortcut
-    // needs the guard.
-    if position_is_in_comment_or_literal(tree, text, position) {
+    let node = al_syntax::find_node_at_position(tree, text, position.into())?;
+    if matches!(
+        node.kind(),
+        "comment" | "string" | "verbatim_string" | "inactive_code"
+    ) {
         return None;
     }
-    if let Some(path) = access_path_from_text(text, position) {
-        tracing::debug!(
-            receiver = %path.receiver,
-            member = %path.member,
-            kind = ?path.kind,
-            source = "text",
-            "access_path_at: found via text-based parsing"
-        );
-        return Some(path);
-    }
 
-    let Some(node) = al_syntax::find_node_at_position(tree, text, position.into()) else {
-        tracing::debug!(
-            line = position.line,
-            character = position.character,
-            "access_path_at: no tree-sitter node at position"
-        );
+    // The parser gives the entire member, including spaces and doubled
+    // quotes, for every position inside a quoted identifier.
+    let name = al_syntax::binding::outermost_name(node);
+    if let Some(receiver) = member_receiver(name, text) {
+        return Some(AccessPath {
+            receiver: receiver.to_string(),
+            member: al_syntax::node_text_clean(name, text.as_bytes())?,
+            kind: if name.parent()?.kind().starts_with("scope") {
+                AccessKind::Scope
+            } else {
+                AccessKind::Member
+            },
+        });
+    }
+    access_path_from_text(text, position)
+}
+
+/// A comment can separate an access from its receiver or its member.
+/// The binding cache needs the same receiver that navigation uses.
+pub(crate) fn member_receiver<'a>(name: tree_sitter::Node, text: &'a str) -> Option<&'a str> {
+    if !al_syntax::binding::is_member_access(name) {
         return None;
-    };
-    let mut current = node;
-
-    loop {
-        match current.kind() {
-            "member_call_suffix" | "member_suffix" | "scope_call_suffix" | "scope_suffix" => {
-                let member_node = current.child_by_field_name("member")?;
-                if member_node.start_byte() <= node.start_byte()
-                    && member_node.end_byte() >= node.end_byte()
-                {
-                    let postfix = current.parent()?;
-                    if postfix.kind() != "postfix_expression" {
-                        tracing::debug!(
-                            parent_kind = postfix.kind(),
-                            "access_path_at: parent is not postfix_expression"
-                        );
-                        return None;
-                    }
-                    let receiver = text[postfix.start_byte()..current.start_byte()]
-                        .trim()
-                        .to_string();
-                    // Non-UTF8 member node text is not a valid identifier
-                    let member = member_node
-                        .utf8_text(text.as_bytes())
-                        .unwrap_or("")
-                        .unquote_identifier()
-                        .to_string();
-                    let kind = if current.kind().starts_with("scope") {
-                        AccessKind::Scope
-                    } else {
-                        AccessKind::Member
-                    };
-                    tracing::debug!(
-                        receiver = %receiver,
-                        member = %member,
-                        kind = ?kind,
-                        source = "tree",
-                        node_kind = current.kind(),
-                        "access_path_at: found via tree-sitter"
-                    );
-                    return Some(AccessPath {
-                        receiver,
-                        member,
-                        kind,
-                    });
-                }
-            }
-            _ => {}
-        }
-
-        current = current.parent()?;
     }
+    let suffix = name.parent()?;
+    let postfix = suffix.parent()?;
+    if postfix.kind() != "postfix_expression" {
+        return None;
+    }
+    let receiver = std::iter::successors(suffix.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| n.kind() != "comment")?;
+    Some(text.get(postfix.start_byte()..receiver.end_byte())?.trim())
 }
 
 pub(crate) fn receiver_chain_before(
@@ -129,71 +88,17 @@ pub(crate) fn receiver_chain_before(
 
 fn access_path_from_text(text: &str, position: Position) -> Option<AccessPath> {
     let line = text.lines().nth(position.line as usize)?;
-    let bytes = line.as_bytes();
-    if bytes.is_empty() {
-        tracing::trace!("access_path_from_text: empty line");
-        return None;
+    let column = utf16_col_to_byte_offset(line, position.character as usize);
+    let (start, end) =
+        token_span_at(line, column).or_else(|| token_span_ending_at(line, column))?;
+    let (kind, mut receiver_start, receiver_end) = previous_access_part(line, start)?;
+    while let Some((_, previous, _)) = previous_access_part(line, receiver_start) {
+        receiver_start = previous;
     }
-
-    let byte_col = utf16_col_to_byte_offset(line, position.character as usize);
-    let mut idx = byte_col.min(bytes.len().saturating_sub(1));
-    if !is_access_char(bytes[idx]) {
-        if idx > 0 && is_access_char(bytes[idx - 1]) {
-            idx -= 1;
-        } else {
-            tracing::trace!(
-                line = position.line,
-                character = position.character,
-                "access_path_from_text: not on access char"
-            );
-            return None;
-        }
-    }
-
-    let (token_start, token_end) = token_span_at(line, idx)?;
-    let mut parts = vec![(token_start, token_end)];
-    let mut separators = Vec::new();
-
-    let mut left_cursor = token_start;
-    while let Some((kind, prev_start, prev_end)) = previous_access_part(line, left_cursor) {
-        parts.insert(0, (prev_start, prev_end));
-        separators.insert(0, kind);
-        left_cursor = prev_start;
-    }
-
-    let mut right_cursor = token_end;
-    while let Some((kind, next_start, next_end)) = next_access_part(line, right_cursor) {
-        separators.push(kind);
-        parts.push((next_start, next_end));
-        right_cursor = next_end;
-    }
-
-    let part_index = parts
-        .iter()
-        .position(|(start, end)| idx >= *start && idx < *end)?;
-
-    tracing::debug!(
-        parts = parts.len(),
-        separators = separators.len(),
-        part_index = part_index,
-        "access_path_from_text: parsed chain"
-    );
-
-    if part_index == 0 {
-        tracing::debug!(
-            "access_path_from_text: cursor on part 0 (receiver position), returning None"
-        );
-        return None;
-    }
-
-    let receiver_start = parts.first()?.0;
-    let receiver_end = parts[part_index - 1].1;
-    let member = clean_access_text(&line[parts[part_index].0..parts[part_index].1]);
-
     Some(AccessPath {
         receiver: line[receiver_start..receiver_end].trim().to_string(),
-        member,
-        kind: separators[part_index - 1],
+        member: al_syntax::clean_identifier_text(&line[start..end])?,
+        kind,
     })
 }
 
@@ -236,25 +141,11 @@ fn previous_access_part(line: &str, current_start: usize) -> Option<(AccessKind,
     Some((kind, prev_start, prev_end))
 }
 
-fn next_access_part(line: &str, current_end: usize) -> Option<(AccessKind, usize, usize)> {
-    let bytes = line.as_bytes();
-    let (kind, next_start) = if bytes.get(current_end) == Some(&b'.') {
-        (AccessKind::Member, current_end + 1)
-    } else if bytes.get(current_end) == Some(&b':') && bytes.get(current_end + 1) == Some(&b':') {
-        (AccessKind::Scope, current_end + 2)
-    } else {
-        return None;
-    };
-
-    let (_, next_end) = token_span_at(line, next_start)?;
-    Some((kind, next_start, next_end))
-}
-
 fn token_span_at(line: &str, idx: usize) -> Option<(usize, usize)> {
     let bytes = line.as_bytes();
     let ch = *bytes.get(idx)?;
-    if ch == b'"' || inside_quoted_identifier(line, idx) {
-        return quoted_span_at(line, idx);
+    if let Some(span) = quoted_span_at(line, idx) {
+        return Some(span);
     }
     if !is_identifier_char(ch) {
         return None;
@@ -282,67 +173,45 @@ fn token_span_ending_at(line: &str, end: usize) -> Option<(usize, usize)> {
     token_span_at(line, idx).filter(|(_, token_end)| *token_end == end)
 }
 
+/// Flat grammar blocks and incomplete edits do not always have a member
+/// suffix. A doubled quote inside an AL identifier is one literal quote.
 fn quoted_span_at(line: &str, idx: usize) -> Option<(usize, usize)> {
-    let bytes = line.as_bytes();
-    let mut start = idx;
-    while start > 0 {
-        start -= 1;
-        if bytes[start] == b'"' {
+    let mut quotes = line.match_indices('"').map(|(at, _)| at).peekable();
+    while let Some(start) = quotes.next() {
+        if start > idx {
+            break;
+        }
+        while let Some(end) = quotes.next() {
+            if quotes.next_if_eq(&(end + 1)).is_some() {
+                continue;
+            }
+            if idx <= end {
+                return Some((start, end + 1));
+            }
             break;
         }
     }
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-
-    let mut end = start + 1;
-    while end < bytes.len() {
-        if bytes[end] == b'"' {
-            return Some((start, end + 1));
-        }
-        end += 1;
-    }
-
     None
-}
-
-fn inside_quoted_identifier(line: &str, idx: usize) -> bool {
-    let bytes = line.as_bytes();
-    let mut quote_count = 0usize;
-    for ch in &bytes[..idx] {
-        if *ch == b'"' {
-            quote_count += 1;
-        }
-    }
-    quote_count % 2 == 1
-}
-
-fn is_access_char(ch: u8) -> bool {
-    is_identifier_char(ch) || ch == b'"'
 }
 
 fn is_identifier_char(ch: u8) -> bool {
     ch.is_ascii_alphanumeric() || ch == b'_' || ch >= 0x80
 }
 
-fn clean_access_text(value: &str) -> String {
-    value.unquote_identifier().into_owned()
-}
-
-/// Whether `position` sits inside a comment or a string literal.
-fn position_is_in_comment_or_literal(tree: &Tree, text: &str, position: Position) -> bool {
-    al_syntax::find_node_at_position(tree, text, position.into()).is_some_and(|node| {
-        matches!(
-            node.kind(),
-            "comment" | "string" | "verbatim_string" | "inactive_code"
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use al_syntax::AlParser;
+
+    #[test]
+    fn the_text_fallback_keeps_doubled_quotes_across_the_whole_token() {
+        let source = r#"Q."Say ""Yes"""()"#;
+        for character in 2..15 {
+            let path = access_path_from_text(source, Position { line: 0, character }).unwrap();
+            assert_eq!(path.receiver, "Q");
+            assert_eq!(path.member, r#"Say "Yes""#);
+        }
+    }
 
     #[test]
     fn access_path_detects_flat_member_chain() {

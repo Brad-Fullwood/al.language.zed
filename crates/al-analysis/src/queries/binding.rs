@@ -8,6 +8,8 @@
 //! declaration-name cursor as its own canonical site and only deferring to
 //! go-to-definition for genuine usages.
 
+use std::collections::hash_map::Entry;
+
 use al_syntax::IdentifierText;
 use url::Url;
 
@@ -33,19 +35,52 @@ pub(crate) fn decl_loc(
     uri: &Url,
     pos: Position,
 ) -> Result<BindKey, WorkspaceStateError> {
-    if let Some(key) = enclosing_declaration_name(workspace, uri, pos) {
-        return Ok(key);
-    }
-    if let Some(loc) =
-        super::definition::definition(workspace, uri, pos)?.and_then(|locs| locs.into_iter().next())
+    Ok(resolved_decl_loc(workspace, uri, pos)?
+        .unwrap_or_else(|| (uri.to_string(), pos.line, pos.character)))
+}
+
+/// A call with no unique overload cannot start a rename or reference search.
+/// Retain the isolated location for other names (e.g. an unused enum value)
+/// and for subscriber strings that the caller binds to their publisher.
+pub(super) fn cursor_decl_loc(
+    workspace: &Workspace,
+    uri: &Url,
+    pos: Position,
+    node: tree_sitter::Node<'_>,
+) -> Result<Option<BindKey>, WorkspaceStateError> {
+    use al_syntax::binding::{is_call, is_member_access, is_name_node, outermost_name};
+    let name = outermost_name(node);
+    if is_name_node(name)
+        && (is_member_access(name)
+            || is_call(name)
+            || crate::resolution::calls::is_recovered_call(name)
+            || name
+                .parent()
+                .is_some_and(|parent| parent.kind() == "primary_expression"))
     {
-        return Ok((
-            loc.uri.to_string(),
-            loc.range.start.line,
-            loc.range.start.character,
-        ));
+        resolved_decl_loc(workspace, uri, pos)
+    } else {
+        decl_loc(workspace, uri, pos).map(Some)
     }
-    Ok((uri.to_string(), pos.line, pos.character))
+}
+
+fn resolved_decl_loc(
+    workspace: &Workspace,
+    uri: &Url,
+    pos: Position,
+) -> Result<Option<BindKey>, WorkspaceStateError> {
+    if let Some(key) = enclosing_declaration_name(workspace, uri, pos) {
+        return Ok(Some(key));
+    }
+    Ok(super::definition::definition(workspace, uri, pos)?
+        .and_then(|locs| locs.into_iter().next())
+        .map(|loc| {
+            (
+                loc.uri.to_string(),
+                loc.range.start.line,
+                loc.range.start.character,
+            )
+        }))
 }
 
 /// Per-query memo for [`decl_loc`].
@@ -54,7 +89,8 @@ pub(crate) fn decl_loc(
 /// candidate occurrence in every workspace file, which makes them
 /// O(occurrences × definition-query) on a common identifier. Within one file,
 /// two occurrences that share (enclosing declaration, syntactic role,
-/// qualifier or type keyword, spelling) necessarily bind to the same declaration — AL has no
+/// qualifier or type keyword, spelling, argument count) bind to the same
+/// declaration when the overload is unambiguous. AL has no
 /// shadowing inside a procedure body — so the binder only has to run once per
 /// distinct group.
 ///
@@ -64,11 +100,11 @@ pub(crate) fn decl_loc(
 /// type name are both `Customer` in the same scope but bind differently.
 #[derive(Default)]
 pub(crate) struct DeclLocCache {
-    entries: std::collections::HashMap<CacheKey, BindKey>,
+    entries: std::collections::HashMap<CacheKey, Option<BindKey>>,
 }
 
-/// `(uri, enclosing declaration start byte, syntactic role, qualifier, name)`.
-type CacheKey = (String, usize, String, String, String);
+/// URI, enclosing declaration, syntactic role, qualifier, name and call arity.
+type CacheKey = (String, usize, String, String, String, Option<usize>);
 
 impl DeclLocCache {
     pub(crate) fn new() -> Self {
@@ -86,34 +122,40 @@ impl DeclLocCache {
     ) -> Result<BindKey, WorkspaceStateError> {
         let range: Range = al_syntax::ts_range_to_syntax(reference, text.as_bytes()).into();
         let position: Position = range.start;
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(reference.start_byte, reference.end_byte);
+        let name = node.map(al_syntax::binding::outermost_name);
         let key = (
             uri.to_string(),
-            enclosing_declaration_start(tree, reference.start_byte),
-            occurrence_role(tree, reference.start_byte, reference.end_byte),
-            tree.root_node()
-                .descendant_for_byte_range(reference.start_byte, reference.end_byte)
-                .and_then(|node| {
-                    super::definition::type_reference_subtype_keyword(node, text.as_bytes())
+            enclosing_declaration_start(node),
+            node.map(occurrence_role).unwrap_or_default(),
+            name.and_then(|name| crate::resolution::access_path::member_receiver(name, text))
+                .map(IdentifierText::identifier_key)
+                .or_else(|| {
+                    super::definition::type_reference_subtype_keyword(node?, text.as_bytes())
+                        .map(|keyword| keyword.to_ascii_lowercase())
                 })
-                .map(|keyword| keyword.to_ascii_lowercase())
                 .unwrap_or_else(|| qualifier_before(text, reference.start_byte)),
             text.get(reference.start_byte..reference.end_byte)
                 .unwrap_or_default()
                 .identifier_key(),
+            name.and_then(crate::resolution::calls::argument_count),
         );
-        if let Some(cached) = self.entries.get(&key) {
-            return Ok(cached.clone());
-        }
-        let resolved = decl_loc(workspace, uri, position)?;
-        self.entries.insert(key, resolved.clone());
-        Ok(resolved)
+        let binding = match self.entries.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(resolved_decl_loc(workspace, uri, position)?),
+        };
+        // In particular, two ambiguous calls do not bind to one another.
+        Ok(binding
+            .clone()
+            .unwrap_or_else(|| (uri.to_string(), position.line, position.character)))
     }
 }
 
-/// Start byte of the procedure/trigger that contains `byte`, or of the object
+/// Start byte of the procedure/trigger that contains `node`, or of the object
 /// for object-level positions.
-fn enclosing_declaration_start(tree: &tree_sitter::Tree, byte: usize) -> usize {
-    let mut node = tree.root_node().descendant_for_byte_range(byte, byte);
+fn enclosing_declaration_start(mut node: Option<tree_sitter::Node>) -> usize {
     while let Some(current) = node {
         if matches!(
             current.kind(),
@@ -129,11 +171,8 @@ fn enclosing_declaration_start(tree: &tree_sitter::Tree, byte: usize) -> usize {
     usize::MAX
 }
 
-/// `parent_kind/field_name` for the node spanning `start..end`.
-fn occurrence_role(tree: &tree_sitter::Tree, start: usize, end: usize) -> String {
-    let Some(node) = tree.root_node().descendant_for_byte_range(start, end) else {
-        return String::new();
-    };
+/// The node kind, parent kind and field name distinguish a declaration from a use.
+fn occurrence_role(node: tree_sitter::Node) -> String {
     let Some(parent) = node.parent() else {
         return node.kind().to_string();
     };
@@ -449,3 +488,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod navigation_tests;

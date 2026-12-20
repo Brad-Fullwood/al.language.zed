@@ -50,7 +50,9 @@ fn references_with(
     // callers. This applies the same binding awareness used by rename.
     // Event-subscriber string-literal references are kept when they name this
     // event's publisher (see `event_publisher`).
-    let cursor_decl = super::binding::decl_loc(workspace, uri, position)?;
+    let Some(cursor_decl) = super::binding::cursor_decl_loc(workspace, uri, position, node)? else {
+        return Ok(Vec::new());
+    };
 
     let mut locations = Vec::new();
     // Memoize binder lookups: without it every occurrence in every workspace

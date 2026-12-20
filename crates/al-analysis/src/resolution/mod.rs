@@ -8,6 +8,7 @@
 //! text, and `xml_doc` renders XML doc comments for display.
 
 pub(crate) mod access_path;
+pub(crate) mod calls;
 pub(crate) mod completion;
 pub(crate) mod fields;
 pub(crate) mod members;
@@ -30,7 +31,9 @@ pub(crate) use completion::{
     CompletionCandidateKind,
 };
 pub(crate) use fields::find_field_under;
-pub(crate) use members::{resolve_builtin_overloads, resolve_expression_type, resolve_member};
+pub(crate) use members::{
+    resolve_builtin_overloads, resolve_expression_type, resolve_member, resolve_member_at,
+};
 pub(crate) use type_text::{extract_doc_comment, format_builtin_signature, format_type_detail};
 pub(crate) use workspace_objects::resolve_workspace_object_definition_of_type;
 pub(crate) use xml_doc::format_xml_doc;
