@@ -2996,3 +2996,89 @@ fn warm_routing_matches_a_fresh_workspace_across_edits() {
         assert_eq!(classify_all(&workspace).unwrap(), fresh);
     }
 }
+
+/// Edits to an event publisher or subscriber change which tests reach a
+/// subscriber body. The warm routing after each edit must equal the routing
+/// of a fresh workspace holding the same sources.
+#[test]
+fn warm_routing_matches_a_fresh_workspace_across_event_edits() {
+    let workspace = Workspace::new();
+    let publisher = "codeunit 50170 Publisher { procedure Post(var Total: Integer) begin OnBeforePost(Total); end; [IntegrationEvent(false, false)] local procedure OnBeforePost(var Total: Integer) begin end; [IntegrationEvent(false, false)] local procedure OnAfterPost(var Total: Integer) begin end; }";
+    let subscriber = "codeunit 50171 Subscriber { [EventSubscriber(ObjectType::Codeunit, Codeunit::Publisher, 'OnBeforePost', '', false, false)] local procedure AddTen(var Total: Integer) begin Total += 10; end; }";
+    let test = "codeunit 50172 PubTests { Subtype = Test; [Test] procedure SubscriberAdds() var P: Codeunit Publisher; Total: Integer; begin P.Post(Total); end; }";
+    let mut files = vec![
+        ("Pub.al".to_string(), publisher.to_string()),
+        ("Sub.al".to_string(), subscriber.to_string()),
+        ("PubTests.al".to_string(), test.to_string()),
+    ];
+    for id in 50173..50190 {
+        files.push((format!("C{id}.al"), format!("codeunit {id} C{id} {{ }}")));
+    }
+    let root = std::env::temp_dir().join("routing-event-fixture");
+    let fill = |ws: &Workspace, files: &[(String, String)]| {
+        for (name, text) in files {
+            ws.file_index.add_file(root.join(name), text.clone());
+        }
+    };
+    fill(&workspace, &files);
+    assert_eq!(
+        classify_all(&workspace).unwrap()[0].decision,
+        RoutingDecision::Interp
+    );
+
+    let committing = subscriber.replace("Total += 10;", "Commit();");
+    for (index, source, expected) in [
+        // A subscriber body edit promotes the test.
+        (1, committing.clone(), RoutingDecision::LiveBc),
+        // The subscriber moves to an event the test does not raise.
+        (
+            1,
+            committing.replace("'OnBeforePost'", "'OnAfterPost'"),
+            RoutingDecision::Interp,
+        ),
+        // The publisher now raises the event the subscriber listens to.
+        (
+            0,
+            publisher.replace("OnBeforePost(Total); end;", "OnAfterPost(Total); end;"),
+            RoutingDecision::LiveBc,
+        ),
+        // The publisher stops raising any event.
+        (
+            0,
+            publisher.replace("OnBeforePost(Total); end;", "end;"),
+            RoutingDecision::Interp,
+        ),
+        // The publisher raises the event again.
+        (
+            0,
+            publisher.replace("OnBeforePost(Total); end;", "OnAfterPost(Total); end;"),
+            RoutingDecision::LiveBc,
+        ),
+        // The subscriber listens to an object that does not exist.
+        (
+            1,
+            committing
+                .replace("'OnBeforePost'", "'OnAfterPost'")
+                .replace("Codeunit::Publisher", "Codeunit::C50173"),
+            RoutingDecision::Interp,
+        ),
+    ] {
+        files[index].1 = source;
+        let (name, text) = &files[index];
+        al_workspace::on_document_change(
+            &workspace,
+            &url::Url::from_file_path(root.join(name)).unwrap(),
+            text,
+        );
+        let cold = Workspace::new();
+        fill(&cold, &files);
+        let fresh = classify_all(&cold).unwrap();
+        assert_eq!(fresh[0].decision, expected, "{text}: {fresh:?}");
+        assert_eq!(classify_all(&workspace).unwrap(), fresh, "after {text}");
+        assert_eq!(
+            classify_all(&workspace).unwrap(),
+            fresh,
+            "again after {text}"
+        );
+    }
+}

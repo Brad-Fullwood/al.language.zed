@@ -949,6 +949,12 @@ pub(in crate::server::daemon) async fn dispatch_arch_lint(
     workspace: &Workspace,
     id: u64,
 ) -> Response {
+    dispatch_arch_lint_capped(workspace, id, MAX_ARCH_RULES_BYTES).await
+}
+
+/// [`dispatch_arch_lint`] with the size cap of the rules file passed in, so a
+/// test can use a small one.
+async fn dispatch_arch_lint_capped(workspace: &Workspace, id: u64, cap: u64) -> Response {
     let root = workspace
         .project
         .read()
@@ -958,11 +964,7 @@ pub(in crate::server::daemon) async fn dispatch_arch_lint(
     let config = if let Some(root) = root {
         let path = root.join(".alarch.json");
         let read = crate::server::daemon::blocking(|| {
-            al_types::regular_file::read_regular_text_capped(
-                &path,
-                MAX_ARCH_RULES_BYTES,
-                "read architecture rules",
-            )
+            al_types::regular_file::read_regular_text_capped(&path, cap, "read architecture rules")
         });
         match read {
             Ok(json) => match al_analysis::queries::arch_lint::ArchConfig::from_json(&json) {
@@ -1138,6 +1140,77 @@ mod tests {
             launch_config_error: None,
         });
         workspace
+    }
+
+    /// What the architecture lint gives for each way its rules file meets a
+    /// 32 byte cap. The growth case links the file to `/proc/self/status`, a
+    /// regular file whose size reads as 0 and whose text is longer than the
+    /// cap, so only the limit on the read itself refuses it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn arch_lint_keeps_its_rules_read_to_a_small_cap() {
+        enum Shape {
+            Bytes(u64),
+            GrowsAfterOpen,
+            Fifo,
+        }
+        const CAP: u64 = 32;
+        let rules = r#"{"rules":[]}"#;
+        let cases = [
+            ("under the cap", Shape::Bytes(CAP - 1), None),
+            ("at the cap", Shape::Bytes(CAP), None),
+            (
+                "one over",
+                Shape::Bytes(CAP + 1),
+                Some("larger than the limit of 32 bytes"),
+            ),
+            (
+                "growth after open",
+                Shape::GrowsAfterOpen,
+                Some("larger than the limit of 32 bytes"),
+            ),
+            ("a FIFO", Shape::Fifo, Some("is not a regular file")),
+        ];
+        for (label, shape, refusal) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(".alarch.json");
+            match shape {
+                Shape::Bytes(length) => {
+                    let spaces = " ".repeat(length as usize - rules.len());
+                    std::fs::write(&path, format!("{rules}{spaces}")).unwrap();
+                }
+                Shape::GrowsAfterOpen => {
+                    std::os::unix::fs::symlink("/proc/self/status", &path).unwrap();
+                }
+                Shape::Fifo => assert!(std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()),
+            }
+            let workspace = arch_lint_workspace(tmp.path()).await;
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                super::dispatch_arch_lint_capped(&workspace, 4, CAP),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: the read waited"));
+            match refusal {
+                None => assert!(response.error.is_none(), "{label}: {:?}", response.error),
+                Some(reason) => {
+                    let error = response
+                        .error
+                        .unwrap_or_else(|| panic!("{label}: the rules were read"));
+                    assert_eq!(error.code, error_codes::INVALID_PARAMS, "{label}");
+                    assert!(
+                        error.message.contains("read architecture rules"),
+                        "{label}: {}",
+                        error.message
+                    );
+                    assert!(error.message.contains(reason), "{label}: {}", error.message);
+                }
+            }
+        }
     }
 
     #[tokio::test]

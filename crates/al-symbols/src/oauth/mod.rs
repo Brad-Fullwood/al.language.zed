@@ -94,9 +94,35 @@ impl OAuthError {
                 None => format!("OAuth error: an unknown code of {} bytes", error.len()),
             },
             Self::Json(error) => json_error_position(error),
+            Self::Other(_) | Self::Io(_) => reason_for_log(&self.to_string()),
             other => other.to_string(),
         }
     }
+}
+
+/// A free text reason for a log line. Each URL keeps only its scheme, host
+/// and port, through `url_for_log`, and `sanitize_error_body` cuts the text
+/// to its byte limit and blanks inline credentials. An `Other` reason can
+/// quote a launch file endpoint or a tenant of any length, and an `Io` error
+/// can carry a path or URL.
+fn reason_for_log(text: &str) -> String {
+    let stripped: Vec<String> = text
+        .split(' ')
+        .map(|word| match word.find("://") {
+            Some(at) => {
+                let start = word[..at]
+                    .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+                    .map_or(0, |i| i + 1);
+                format!(
+                    "{}{}",
+                    &word[..start],
+                    al_bc::launch::url_for_log(&word[start..])
+                )
+            }
+            None => word.to_string(),
+        })
+        .collect();
+    al_bc::bc_client::sanitize_error_body(&stripped.join(" "))
 }
 
 /// The error codes of RFC 6749, RFC 8628 and OpenID Connect, and `unknown`,
@@ -160,6 +186,34 @@ mod log_text_tests {
         let text = OAuthError::Json(parse).log_text();
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("line 1"), "{text}");
+    }
+
+    #[test]
+    fn log_text_cuts_and_strips_a_long_or_url_bearing_reason() {
+        let url = OAuthError::Other(
+            "entraIdAuthentication.endpoint 'https://user:pw@login.example.com/tenant/path?sig=SECRET' is not allowed"
+                .to_string(),
+        );
+        let text = url.log_text();
+        for leak in ["SECRET", "pw@", "/tenant/path"] {
+            assert!(!text.contains(leak), "{leak} reached the log: {text}");
+        }
+        assert!(text.contains("login.example.com"), "{text}");
+        assert!(text.contains("is not allowed"), "{text}");
+
+        let long = OAuthError::Other(format!("Invalid tenant '{}'", "t".repeat(5000)));
+        let text = long.log_text();
+        assert!(text.len() < 600, "{} bytes reached the log", text.len());
+        assert!(text.starts_with("Invalid tenant"), "{text}");
+
+        let io = OAuthError::Io(std::io::Error::other(format!(
+            "open https://cache.example.com/x?sig=SECRET {}",
+            "y".repeat(5000)
+        )));
+        let text = io.log_text();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("cache.example.com"), "{text}");
+        assert!(text.len() < 600, "{} bytes reached the log", text.len());
     }
 }
 

@@ -161,8 +161,14 @@ impl AppJson {
     /// read: no such file, a file [`read_regular_text_file`] refuses, or text
     /// that is not JSON.
     pub fn load(project_root: &Path) -> Result<(Self, Vec<Problem>), String> {
+        Self::load_capped(project_root, MAX_APP_JSON_BYTES)
+    }
+
+    /// [`AppJson::load`] with the size cap passed in, so a test can use a
+    /// small one.
+    fn load_capped(project_root: &Path, cap: u64) -> Result<(Self, Vec<Problem>), String> {
         let path = project_root.join("app.json");
-        let text = read_regular_text_file(&path, MAX_APP_JSON_BYTES)
+        let text = read_regular_text_file(&path, cap)
             .and_then(|text| text.ok_or_else(|| "file not found".to_string()))
             .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
         let value: Value = serde_json::from_str(&text)
@@ -1278,5 +1284,80 @@ mod tests {
         assert!(problems
             .iter()
             .any(|p| p.path == "runtime" && p.kind == ProblemKind::Warning));
+    }
+
+    /// What a manifest read gives for each way a file meets a 96 byte cap.
+    /// The growth case links `app.json` to `/proc/self/status`, a regular
+    /// file whose size reads as 0 and whose text is longer than the cap, so
+    /// only the limit on the read itself refuses it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_manifest_read_keeps_to_a_small_cap() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        enum Shape {
+            Bytes(u64),
+            GrowsAfterOpen,
+            Fifo,
+        }
+        const CAP: u64 = 96;
+        let manifest = r#"{"id":"x","name":"Capped","publisher":"P","version":"1.0.0.0"}"#;
+        let cases = [
+            ("under the cap", Shape::Bytes(CAP - 1), None),
+            ("at the cap", Shape::Bytes(CAP), None),
+            (
+                "one over",
+                Shape::Bytes(CAP + 1),
+                Some("larger than 96 bytes"),
+            ),
+            (
+                "growth after open",
+                Shape::GrowsAfterOpen,
+                Some("larger than 96 bytes"),
+            ),
+            ("a FIFO", Shape::Fifo, Some("not a regular file")),
+        ];
+        for (label, shape, refusal) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.json");
+            match shape {
+                Shape::Bytes(length) => {
+                    let spaces = " ".repeat(length as usize - manifest.len());
+                    std::fs::write(&path, format!("{manifest}{spaces}")).unwrap();
+                }
+                Shape::GrowsAfterOpen => {
+                    std::os::unix::fs::symlink("/proc/self/status", &path).unwrap();
+                }
+                Shape::Fifo => {
+                    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                    // Safety: `name` is a NUL terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                }
+            }
+            let root = dir.path().to_path_buf();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(AppJson::load_capped(&root, CAP));
+            });
+            let result = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label}: the read waited"));
+            match refusal {
+                None => {
+                    let (app, _) = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert_eq!(app.name, "Capped", "{label}");
+                }
+                Some(reason) => {
+                    let error = result.err().unwrap_or_else(|| panic!("{label}: loaded"));
+                    assert!(error.contains(reason), "{label}: {error}");
+                    assert!(error.contains("Failed to read"), "{label}: {error}");
+                    assert!(
+                        error.contains(&path.display().to_string()),
+                        "{label}: {error}"
+                    );
+                }
+            }
+        }
     }
 }
