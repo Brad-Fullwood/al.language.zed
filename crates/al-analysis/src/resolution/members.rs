@@ -322,6 +322,8 @@ pub(crate) fn resolve_member_at(
         .map_err(|_| WorkspaceStateError::Poisoned {
             component: "semantic_cache",
         })?;
+    let caller = uri.to_file_path().ok();
+    let caller = caller.as_deref();
     let result = (|| {
         tracing::debug!(
             receiver = %receiver.type_name,
@@ -335,7 +337,7 @@ pub(crate) fn resolve_member_at(
                 receiver_object(workspace, Some(uri), subtype, &receiver.type_name)
             {
                 if let Some(member) =
-                    workspace_member(workspace, &path, target_name, lookup, |object| {
+                    workspace_member(workspace, &path, target_name, lookup, caller, |object| {
                         object.name.is_identifier(&object_name)
                     })
                     .ok()?
@@ -356,6 +358,7 @@ pub(crate) fn resolve_member_at(
                 subtype,
                 target_name,
                 lookup,
+                caller,
             )
             .ok()?
             {

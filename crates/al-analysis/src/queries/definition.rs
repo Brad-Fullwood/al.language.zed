@@ -379,6 +379,7 @@ pub(super) fn find_same_file_procedure_decl<'tree>(
     Ok(select_overload(
         procedure_names_in_scope(tree, source, target, at).into_iter(),
         ProcedureLookup::Call(arguments),
+        false,
         |name| name.parent(),
     )?
     .map(|name| name.range()))

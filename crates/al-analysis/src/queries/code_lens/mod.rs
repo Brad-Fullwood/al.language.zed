@@ -2,6 +2,7 @@
 
 use al_syntax::IdentifierText;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -170,7 +171,7 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
 /// The binder cannot count a call that could refer to either overload.
 /// A zero on either declaration would be indistinguishable from unused code.
 fn overlaps(tree: &tree_sitter::Tree, text: &str, sym: &al_syntax::SyntaxDocumentSymbol) -> bool {
-    use crate::resolution::calls::parameter_counts;
+    use crate::resolution::calls::{is_local, parameter_counts};
     let Some(node) = al_syntax::find_node_at_position(tree, text, sym.selection_range.start) else {
         return true;
     };
@@ -178,15 +179,51 @@ fn overlaps(tree: &tree_sitter::Tree, text: &str, sym: &al_syntax::SyntaxDocumen
     let Some(arity) = name.parent().and_then(parameter_counts) else {
         return true;
     };
+    let local = name.parent().is_some_and(is_local);
     super::definition::procedure_names_in_scope(tree, text.as_bytes(), &sym.name, node)
         .into_iter()
         .filter(|n| *n != name)
         .any(|other| {
-            other
-                .parent()
-                .and_then(parameter_counts)
-                .is_none_or(|r| r.start() <= arity.end() && arity.start() <= r.end())
+            let Some(declaration) = other.parent() else {
+                return true;
+            };
+            let Some(theirs) = parameter_counts(declaration) else {
+                return true;
+            };
+            let shared = *theirs.start().max(arity.start())..=*theirs.end().min(arity.end());
+            if shared.is_empty() {
+                return false;
+            }
+            // Calls from other objects cannot reach a local overload and
+            // bind to the visible one. Only calls inside the object stay open.
+            !(local || is_local(declaration)) || own_calls_fit(text, name, &shared)
         })
+}
+
+/// Whether the object declaring `name` calls that name with an argument
+/// count in `counts`, or with a count the parse cannot give.
+fn own_calls_fit(text: &str, name: tree_sitter::Node<'_>, counts: &RangeInclusive<usize>) -> bool {
+    use crate::resolution::calls::argument_count;
+    let Some(object) = al_syntax::find_ancestor(name, |n| n.kind() == "object_declaration") else {
+        return true;
+    };
+    let Ok(target) = name.utf8_text(text.as_bytes()) else {
+        return true;
+    };
+    al_syntax::find_variable_references_under(object, text, target)
+        .into_iter()
+        .filter_map(|range| object.descendant_for_byte_range(range.start_byte, range.end_byte))
+        .map(al_syntax::binding::outermost_name)
+        .filter(|node| {
+            !node.parent().is_some_and(|parent| {
+                parent.child_by_field_name("name") == Some(*node)
+                    && matches!(
+                        parent.kind(),
+                        "procedure_declaration" | "event_procedure_declaration"
+                    )
+            })
+        })
+        .any(|node| argument_count(node).is_none_or(|count| counts.contains(&count)))
 }
 
 /// A lens on each event publisher with its subscriber count, and on each

@@ -518,3 +518,46 @@ fn parameterless_expression_calls_bind_and_count_without_parentheses() {
         }
     }
 }
+
+#[test]
+fn a_call_from_another_object_skips_local_overloads_of_the_same_size() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 Hash
+{
+    local procedure CalcHash(Media: Record Customer): Integer begin end;
+    local procedure CalcHash(Stream: InStream; Length: Integer): Integer begin end;
+    internal procedure CalcHash(Data: Text): Integer begin end;
+}";
+    let owner = open(&ws, "Hash", source);
+    let text = "codeunit 50101 Caller
+{
+    procedure Run()
+    var H: Codeunit Hash;
+    begin
+        H.CalcHash('https://example.com');
+    end;
+}";
+    let caller = open(&ws, "Caller", text);
+    // Caller cannot reach the local overloads, so only the Text one fits.
+    assert_eq!(counts(&ws, &owner), [0, 0, 1]);
+    assert_call(
+        &ws,
+        (&owner, at(source, "CalcHash(Data")),
+        (&caller, at(text, "CalcHash('")),
+        "CalcHash(Data: Text)",
+    );
+
+    // A call inside Hash can still reach both one-parameter overloads, so
+    // the zero on the Record overload is uncertain and hidden. The outside
+    // call stays bound to the Text overload.
+    let ws = Workspace::new();
+    let source = source.replace(
+        "internal procedure CalcHash(Data: Text): Integer begin end;",
+        "internal procedure CalcHash(Data: Text): Integer begin end;\n    procedure Own(C: Record Customer) begin CalcHash(C); end;",
+    );
+    let owner = open(&ws, "Hash", &source);
+    let caller = open(&ws, "Caller", text);
+    assert_eq!(counts(&ws, &owner), [0, 1, 0]);
+    let found = definition(&ws, &caller, at(text, "CalcHash('")).unwrap();
+    assert_eq!(found.unwrap()[0].range.start, at(&source, "CalcHash(Data"));
+}
