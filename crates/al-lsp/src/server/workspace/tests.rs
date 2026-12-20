@@ -1188,6 +1188,52 @@ async fn a_cancelled_watched_batch_cannot_publish_and_a_retry_updates_diagnostic
     assert!(!reports().await);
 }
 
+/// One batch with several events for the same path reads each path once and
+/// applies the last event for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_batch_reads_each_path_once_and_keeps_its_last_event() {
+    use crate::server::cancel::test_pause::pause_workspace;
+    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::LanguageServer;
+
+    let (_directory, root, service) = watched_project(3).await;
+    let server = service.inner();
+    let saved = root.join("C0.al");
+    let removed = root.join("C1.al");
+    let back = root.join("C2.al");
+    std::fs::write(&saved, watched_source(0, "SaveOne")).unwrap();
+    std::fs::write(&saved, watched_source(0, "SaveTwo")).unwrap();
+    std::fs::remove_file(&removed).unwrap();
+    std::fs::write(&back, watched_source(2, "Back")).unwrap();
+    let event =
+        |path: &std::path::Path, typ| FileEvent::new(Url::from_file_path(path).unwrap(), typ);
+    let params = DidChangeWatchedFilesParams {
+        changes: vec![
+            event(&saved, FileChangeType::CHANGED),
+            event(&removed, FileChangeType::CREATED),
+            event(&back, FileChangeType::DELETED),
+            event(&saved, FileChangeType::CHANGED),
+            event(&removed, FileChangeType::DELETED),
+            event(&back, FileChangeType::CHANGED),
+        ],
+    };
+
+    let pause = pause_workspace(&server.workspace);
+    let steps = async {
+        arrived(&pause, 1).await;
+        let staged = pause.noted();
+        drop(pause);
+        staged
+    };
+    let (staged, ()) = tokio::join!(steps, server.did_change_watched_files(params));
+
+    assert_eq!(staged, 3, "six events for three paths");
+    assert!(indexed_text(server, &saved).unwrap().contains("SaveTwo"));
+    assert_eq!(indexed_text(server, &removed), None);
+    assert!(indexed_text(server, &back).unwrap().contains("Back"));
+    assert!(server.watched.lock().unwrap().1.is_empty());
+}
+
 /// Two saves of one file, a delete and recreate, and an open during the
 /// batch: the newest disk text or the buffer is what the index holds.
 #[tokio::test(flavor = "multi_thread")]

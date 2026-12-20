@@ -80,6 +80,8 @@ pub(crate) mod test_pause {
         released: Mutex<bool>,
         wake: Condvar,
         arrived: AtomicUsize,
+        /// What the paused work counted, for a test to read.
+        noted: AtomicUsize,
     }
 
     static PAUSES: Mutex<Vec<Arc<Pause>>> = Mutex::new(Vec::new());
@@ -91,6 +93,11 @@ pub(crate) mod test_pause {
         /// How many closures have stopped at the pause.
         pub(crate) fn arrived(&self) -> usize {
             self.0.arrived.load(Ordering::SeqCst)
+        }
+
+        /// The sum of what the paused closures passed to [`Pause::note`].
+        pub(crate) fn noted(&self) -> usize {
+            self.0.noted.load(Ordering::SeqCst)
         }
     }
 
@@ -111,6 +118,7 @@ pub(crate) mod test_pause {
             released: Mutex::new(false),
             wake: Condvar::new(),
             arrived: AtomicUsize::new(0),
+            noted: AtomicUsize::new(0),
         });
         PAUSES.lock().unwrap().push(Arc::clone(&pause));
         PauseGuard(pause)
@@ -157,6 +165,11 @@ pub(crate) mod test_pause {
     }
 
     impl Pause {
+        /// Add `count` to what the test reads with [`PauseGuard::noted`].
+        pub(crate) fn note(&self, count: usize) {
+            self.noted.fetch_add(count, Ordering::SeqCst);
+        }
+
         pub(crate) fn wait(&self) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
             let released = self.released.lock().unwrap();

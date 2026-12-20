@@ -1575,6 +1575,7 @@ impl LanguageServer for AlLsp {
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
+                pause.note(staged.len());
                 pause.wait();
             }
             staged
