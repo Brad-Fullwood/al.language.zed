@@ -11,6 +11,32 @@ use tokio::time::timeout;
 
 use al_test_harness::{al_lsp_binary, test_project_dir};
 
+// A sibling test can fork between opening its pipes and exec. Close-on-exec
+// still leaves that child with a short-lived copy of this test's stdout
+// reader. A single ping can then write successfully and wait for more input.
+// Synchronize just the spawn and close, never an async read or a full session.
+static PIPE_HANDOFF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_piped(command: &mut Command) -> tokio::process::Child {
+    let _handoff = PIPE_HANDOFF.lock().unwrap();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn MCP server")
+}
+
+fn spawn_mcp(project: impl AsRef<std::path::Path>) -> tokio::process::Child {
+    spawn_piped(
+        Command::new(al_lsp_binary())
+            .arg("mcp")
+            .arg("--project")
+            .arg(project.as_ref()),
+    )
+}
+
 async fn send(stdin: &mut ChildStdin, v: Value) {
     stdin.write_all(format!("{v}\n").as_bytes()).await.unwrap();
     stdin.flush().await.unwrap();
@@ -76,20 +102,14 @@ async fn mcp_exits_when_the_client_stops_reading() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                "params": {"name": "al_freeids", "arguments": {}}}),
     ] {
-        let mut child = Command::new(al_lsp_binary())
-            .arg("mcp")
-            .arg("--project")
-            .arg(test_project_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn `al-lsp mcp`");
+        let mut child = spawn_mcp(test_project_dir());
         let mut stdin = child.stdin.take().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
         initialize_session(&mut stdin, &mut reader).await;
-        drop(reader);
+        {
+            let _handoff = PIPE_HANDOFF.lock().unwrap();
+            drop(reader);
+        }
         send(&mut stdin, request.clone()).await;
         let status = timeout(Duration::from_secs(30), child.wait())
             .await
@@ -102,15 +122,7 @@ async fn mcp_exits_when_the_client_stops_reading() {
 
 #[tokio::test]
 async fn mcp_initialize_and_list_tools() {
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(test_project_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(test_project_dir());
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -193,15 +205,7 @@ async fn mcp_initialize_and_list_tools() {
 /// entry. Exercise a method that intentionally has no named MCP alias.
 #[tokio::test]
 async fn mcp_al_call_reaches_the_complete_dispatcher() {
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(test_project_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(test_project_dir());
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -228,15 +232,7 @@ async fn mcp_al_call_reaches_the_complete_dispatcher() {
 /// An agent that spells a selection key wrong got the result of a wider run.
 #[tokio::test]
 async fn mcp_al_call_refuses_an_unread_selection_key_and_a_missing_codeunit() {
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(test_project_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(test_project_dir());
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
     let _ = initialize_session(&mut stdin, &mut reader).await;
@@ -310,16 +306,13 @@ async fn mcp_test_run_keeps_both_reports_when_the_second_does_not_fit_on_the_dis
     }
 
     // The signal of the limit is ignored, so the write returns an error.
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg("trap '' XFSZ; ulimit -f 100; exec \"$0\" mcp --project \"$1\"")
-        .arg(al_lsp_binary())
-        .arg(project.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp` with a file size limit");
+    let mut child = spawn_piped(
+        Command::new("sh")
+            .arg("-c")
+            .arg("trap '' XFSZ; ulimit -f 100; exec \"$0\" mcp --project \"$1\"")
+            .arg(al_lsp_binary())
+            .arg(project.path()),
+    );
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
     let _ = initialize_session(&mut stdin, &mut reader).await;
@@ -372,15 +365,7 @@ async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
         "codeunit 50122 S\n{\n    procedure Z() begin end;\n    procedure A() begin end; }\n";
     std::fs::write(&shared, refused).unwrap();
 
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(project.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(project.path());
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
     let _ = initialize_session(&mut stdin, &mut reader).await;
@@ -420,15 +405,7 @@ async fn mcp_sort_members_writes_a_checked_result_or_gives_the_reason() {
 /// the live operations use this same tool and retained Workspace session.
 #[tokio::test]
 async fn mcp_al_debug_reaches_the_debug_control_plane() {
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(test_project_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(test_project_dir());
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -469,15 +446,7 @@ fn decision_runs_locally(decision: &str) -> bool {
 /// method must classify as locally runnable.
 #[tokio::test]
 async fn mcp_testclassify_reports_local_vs_bc_routing() {
-    let mut child = Command::new(al_lsp_binary())
-        .arg("mcp")
-        .arg("--project")
-        .arg(test_project_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn `al-lsp mcp`");
+    let mut child = spawn_mcp(test_project_dir());
 
     let mut stdin = child.stdin.take().unwrap();
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
