@@ -94,7 +94,7 @@ via `json.schemas`, see [`examples/zed-settings.jsonc`](../../examples/zed-setti
 | Schema | Validates | Highlights |
 | --- | --- | --- |
 | `app.json` | the app manifest | required id/name/publisher/version. Runtime, target, dependencies, features, idRanges, resourceExposurePolicy, launch, marketplace metadata |
-| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.5.3: the extension builds against Zed extension API 0.7 |
+| `settings.json` | `al.*` LSP settings | every setting. No in-editor autocomplete in v0.5.4: the extension builds against Zed extension API 0.7 |
 | `ruleset.json` | `*.ruleset.json` | per-code severity overrides (Error/Warning/Hidden/Info/None) |
 | `alarch.json` | `.alarch.json` | native architecture lint rules, object-kind scopes, and literal/regex matching |
 | `appsourcecop.json` | `AppSourceCop.json` | AppSourceCop severity + per-rule config |
