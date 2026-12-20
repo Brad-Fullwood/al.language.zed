@@ -192,6 +192,25 @@ pub fn hover_native(
         }
     }
 
+    // An enum value's own header shows the value, before the object-name
+    // stage reaches a page or table of the same name.
+    if let Some((name, object)) = super::definition::enum_value_header_at(node) {
+        let object_name = object
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source).ok())
+            .map(|n| al_syntax::clean_identifier(n).as_str().to_owned())
+            .unwrap_or_else(|| "Enum".to_owned());
+        let value_name = al_syntax::clean_identifier(name.utf8_text(source).unwrap_or(""));
+        return Ok(Some(HoverResult {
+            contents: format!(
+                "```al\n{}\n```\n*(enum value of {})*",
+                value_name.as_str(),
+                object_name
+            ),
+            range: Some(node_range),
+        }));
+    }
+
     if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, position.into()) {
         if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
             let mut content = format_procedure_hover(&proc_info);

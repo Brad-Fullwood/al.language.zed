@@ -632,3 +632,72 @@ fn a_field_qualifier_binds_to_the_field_before_a_pseudo_enum_of_its_name() {
         assert_eq!(uses, expected, "from {from:?}");
     }
 }
+
+#[test]
+fn an_enum_extension_value_header_binds_to_the_value_before_a_page_of_its_name() {
+    let ws = Workspace::new();
+    let base = open(
+        &ws,
+        "TemplateType",
+        "enum 50100 \"Template Type\"
+{
+    Extensible = true;
+    value(0; General) { }
+}",
+    );
+    let page = open(
+        &ws,
+        "BankDepositsPage",
+        "page 50102 \"Bank Deposits\"
+{
+}",
+    );
+    let extension_source = "enumextension 50101 \"Template Type Ext\" extends \"Template Type\"
+{
+    value(15; \"Bank Deposits\")
+    {
+    }
+}";
+    let extension = open(&ws, "TemplateTypeExt", extension_source);
+    let user_source = "codeunit 50103 Setup
+{
+    procedure Run()
+    var
+        T: Enum \"Template Type\";
+    begin
+        T := \"Template Type\"::\"Bank Deposits\";
+        Page.Run(Page::\"Bank Deposits\");
+    end;
+}";
+    let user = open(&ws, "Setup", user_source);
+    let _ = (&base, &page);
+    let header = at(extension_source, "\"Bank Deposits\")");
+    let inside_header = Position {
+        character: header.character + 3,
+        ..header
+    };
+    let found = definition(&ws, &extension, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&extension, header));
+    let hover = hover_native(&ws, &extension, inside_header).unwrap();
+    let hover = hover.map(|h| h.contents).unwrap_or_default();
+    assert!(
+        hover.contains("Bank Deposits") && hover.contains("enum value"),
+        "{hover}"
+    );
+    assert!(!hover.to_lowercase().contains("page"), "{hover}");
+    let mut uses: Vec<_> = references(&ws, &extension, inside_header, true)
+        .unwrap()
+        .into_iter()
+        .map(|location| (location.uri, location.range.start))
+        .collect();
+    uses.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    let mut expected = vec![
+        (extension.clone(), header),
+        (user.clone(), at(user_source, "\"Bank Deposits\";")),
+    ];
+    expected.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    assert_eq!(uses, expected);
+}

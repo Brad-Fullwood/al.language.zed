@@ -106,6 +106,16 @@ pub fn definition(
     // below miss it; detect the type-subtype position explicitly and carry the
     // leading type keyword so the object resolves kind-correctly.
     // `Codeunit::Foo` and `Database::Foo` carry it before the `::`.
+    // An enum value's own name in its header is that value. The object-name
+    // stage below would bind `value(15; "Bank Deposits")` to a page of the
+    // same name.
+    if let Some((name, _)) = enum_value_header_at(node) {
+        return Ok(Some(vec![Location {
+            uri: uri.clone(),
+            range: al_syntax::ts_range_to_syntax(&name.range(), source).into(),
+        }]));
+    }
+
     let type_subtype_kw = type_reference_subtype_keyword(node, source)
         .or_else(|| object_scope_keyword(&text, node.start_byte()));
     let looks_like_object_name = node.kind() == "quoted_identifier"
@@ -323,6 +333,19 @@ fn enclosing_record_object(node: tree_sitter::Node<'_>) -> Option<tree_sitter::N
         current = n.parent();
     }
     None
+}
+
+/// The name node of the enum value whose header holds `node`, with the
+/// enclosing enum or enum extension declaration.
+pub(super) fn enum_value_header_at(
+    node: tree_sitter::Node<'_>,
+) -> Option<(tree_sitter::Node<'_>, tree_sitter::Node<'_>)> {
+    let value = ancestor_of_kind(node, "enum_value_declaration")?;
+    let name = value.child_by_field_name("name")?;
+    if node.start_byte() < name.start_byte() || name.end_byte() < node.end_byte() {
+        return None;
+    }
+    Some((name, ancestor_of_kind(value, "object_declaration")?))
 }
 
 fn ancestor_of_kind<'tree>(
