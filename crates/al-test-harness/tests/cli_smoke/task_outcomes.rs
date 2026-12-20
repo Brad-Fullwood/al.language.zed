@@ -662,7 +662,7 @@ fn shell_expansion_preserves_a_quoted_method_and_reports_missing_tools() {
         "{text}"
     );
     assert!(!text.contains("Selected failure"), "{text}");
-    let setup = shell_task("AL: Setup Toolchain");
+    let setup = shell_task("AL: Check Toolchain");
     assert_eq!(setup.status.code(), Some(1), "{setup:?}");
     let message = String::from_utf8(setup.stdout).unwrap();
     assert!(
