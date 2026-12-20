@@ -18,7 +18,7 @@ use super::type_text::{
     format_builtin_signature, format_method_signature, parse_type_expr, split_last, strip_length,
 };
 use super::workspace_objects::{
-    resolve_object_path, workspace_extension_member, workspace_member, workspace_object_type,
+    receiver_object, workspace_extension_member, workspace_member, workspace_object_type,
 };
 use super::xml_doc::format_xml_doc;
 use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
@@ -97,6 +97,10 @@ pub(crate) fn resolve_expression_type(
         return Ok(result);
     }
 
+    // Access paths retain the source spelling. TypeResolver compares the
+    // decoded AL names, including any doubled quotes inside the receiver.
+    let decoded = expr.unquote_identifier();
+    let expr = decoded.as_ref();
     let resolver = al_syntax::TypeResolver::new(tree, text);
     if let Some(decl) = resolver.resolve_type(expr, position.into()) {
         tracing::debug!(
@@ -107,7 +111,22 @@ pub(crate) fn resolve_expression_type(
         );
         return Ok(Some(ResolvedType {
             type_name: decl.type_name,
-            type_subtype: decl.type_subtype,
+            type_subtype: decl.type_subtype.or_else(|| {
+                // TypeResolver reads simple subtypes. A namespace-qualified
+                // subtype has a separate grammar node under the type.
+                let name = tree
+                    .root_node()
+                    .descendant_for_byte_range(decl.range.start_byte, decl.range.end_byte)?;
+                let declaration = al_syntax::binding::outermost_name(name).parent()?;
+                let ty = declaration
+                    .child_by_field_name("type")
+                    .or_else(|| declaration.child_by_field_name("return_type"))?;
+                let mut cursor = ty.walk();
+                let qualified = ty
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "qualified_name")?;
+                Some(qualified.utf8_text(text.as_bytes()).ok()?.to_string())
+            }),
         }));
     }
 
@@ -312,12 +331,12 @@ pub(crate) fn resolve_member_at(
         );
 
         if let Some(subtype) = receiver.type_subtype.as_deref() {
-            if let Some(path) =
-                resolve_object_path(workspace, Some(uri), subtype, Some(&receiver.type_name))
+            if let Some((path, object_name)) =
+                receiver_object(workspace, Some(uri), subtype, &receiver.type_name)
             {
                 if let Some(member) =
                     workspace_member(workspace, &path, target_name, lookup, |object| {
-                        object.name.is_identifier(subtype)
+                        object.name.is_identifier(&object_name)
                     })
                     .ok()?
                 {

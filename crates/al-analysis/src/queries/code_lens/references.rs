@@ -17,6 +17,22 @@ use crate::queries::pass_rows::Same;
 /// `(object kind, object name, member name)`, all folded to lowercase.
 type MemberKey = (String, String, String);
 
+/// A bare value in an expression can be a field, variable or parameterless
+/// procedure. Only ask the binder about names of procedures in this pass.
+struct Members<'a, T> {
+    by_key: &'a HashMap<MemberKey, T>,
+    names: HashSet<&'a str>,
+}
+
+impl<'a, T> Members<'a, T> {
+    fn new(by_key: &'a HashMap<MemberKey, T>) -> Self {
+        Self {
+            by_key,
+            names: by_key.keys().map(|key| key.2.as_str()).collect(),
+        }
+    }
+}
+
 /// Canonical declaration → the distinct `(uri, line, column)` sites naming it.
 type Occurrences = HashMap<BindKey, HashSet<(String, u32, u32)>>;
 
@@ -57,17 +73,10 @@ pub(super) fn build_reference_counts(
             &mut member_bindings,
         )
     })?;
+    let members = Members::new(&member_bindings);
     for_each_source(workspace, current_uri, |uri, text, tree| {
         crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
-        record_file(
-            workspace,
-            uri,
-            text,
-            tree,
-            &mut binder,
-            &member_bindings,
-            &mut seen,
-        )
+        record_file(workspace, uri, text, tree, &mut binder, &members, &mut seen)
     })?;
 
     Ok(seen.into_iter().map(|(k, v)| (k, v.len())).collect())
@@ -85,11 +94,17 @@ pub(crate) struct FileDeclarations {
     members: Vec<MemberKey>,
     keys: Vec<BindKey>,
     signature: Vec<u8>,
+    // The call graph fingerprint omits namespaces and parameter defaults.
+    namespace: Option<String>,
+    arities: Vec<Option<std::ops::RangeInclusive<usize>>>,
 }
 
 impl PartialEq for FileDeclarations {
     fn eq(&self, other: &Self) -> bool {
-        self.members == other.members && self.signature == other.signature
+        self.members == other.members
+            && self.signature == other.signature
+            && self.namespace == other.namespace
+            && self.arities == other.arities
     }
 }
 
@@ -196,6 +211,7 @@ pub(super) fn reference_counts_per_file(
             members.insert(member.clone(), Target::Declared(file_at, at));
         }
     }
+    let members = Members::new(&members);
     let inputs = SiteInputs {
         packages: workspace.symbols.package_generation(),
         symbols: workspace.symbols.generation(),
@@ -213,34 +229,29 @@ pub(super) fn reference_counts_per_file(
             .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
         let mut binder = DeclLocCache::new();
         let (text, tree) = &*file.entry;
-        let mut sites = sites_of(
-            text,
-            tree,
-            |member| members.get(member).cloned(),
-            |range| {
-                // A file can mention the name in a comment or contain many
-                // unrelated calls. Only the binder can decide actual hits.
-                if let Some(re) = &filter {
-                    if text
-                        .as_bytes()
-                        .get(range.start_byte..range.end_byte)
-                        .is_some_and(|name| !re.is_match(name))
-                    {
-                        return Ok(None);
-                    }
+        let mut sites = sites_of(text, tree, &members, |range| {
+            // A file can mention the name in a comment or contain many
+            // unrelated calls. Only the binder can decide actual hits.
+            if let Some(re) = &filter {
+                if text
+                    .as_bytes()
+                    .get(range.start_byte..range.end_byte)
+                    .is_some_and(|name| !re.is_match(name))
+                {
+                    return Ok(None);
                 }
-                let key = binder
-                    .decl_loc_for_reference(workspace, &uri, text, tree, range)
-                    .map_err(|error| error.to_string())?;
-                // Omit non-declaration positions in a candidate file so
-                // their line numbers cannot go stale after a body edit.
-                Ok(match targets.get(&key) {
-                    Some(target) => Some(target.clone()),
-                    None if workspace_uris.contains(&key.0) => None,
-                    None => Some(Target::Other(key)),
-                })
-            },
-        )?;
+            }
+            let key = binder
+                .decl_loc_for_reference(workspace, &uri, text, tree, range)
+                .map_err(|error| error.to_string())?;
+            // Omit non-declaration positions in a candidate file so
+            // their line numbers cannot go stale after a body edit.
+            Ok(match targets.get(&key) {
+                Some(target) => Some(target.clone()),
+                None if workspace_uris.contains(&key.0) => None,
+                None => Some(Target::Other(key)),
+            })
+        })?;
         let mut distinct = HashSet::new();
         sites.retain(|site| distinct.insert(site.clone()));
         Ok::<FileSites, String>(sites)
@@ -271,19 +282,20 @@ fn file_declarations(
     let uri = Url::from_file_path(&file.path)
         .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
     let mut binder = DeclLocCache::new();
-    let (members, keys) =
-        declarations_of(workspace, &uri, &file.entry.0, &file.entry.1, &mut binder)?
-            .into_iter()
-            .unzip();
-    let signature =
+    let mut declarations =
+        declarations_of(workspace, &uri, &file.entry.0, &file.entry.1, &mut binder)?;
+    declarations.signature =
         al_insight::calls::collect_workspace_objects_in(&workspace.file_index, &file.path)
             .map(|objects| al_insight::calls::workspace_objects_fingerprint(&objects))
             .unwrap_or_default();
-    Ok(FileDeclarations {
-        members,
-        keys,
-        signature,
-    })
+    declarations.namespace = workspace
+        .file_index
+        .cached_symbol_entry(&file.path)
+        .and_then(|syms| {
+            crate::resolution::workspace_objects::declared_namespace(&syms)
+                .map(IdentifierText::identifier_key)
+        });
+    Ok(declarations)
 }
 
 /// Visit the open document at `current_uri` (its unsaved text), then every
@@ -330,7 +342,8 @@ fn record_member_bindings(
     binder: &mut DeclLocCache,
     member_bindings: &mut HashMap<MemberKey, BindKey>,
 ) -> Result<(), String> {
-    member_bindings.extend(declarations_of(workspace, file_uri, text, tree, binder)?);
+    let found = declarations_of(workspace, file_uri, text, tree, binder)?;
+    member_bindings.extend(found.members.into_iter().zip(found.keys));
     Ok(())
 }
 
@@ -343,13 +356,14 @@ fn declarations_of(
     text: &str,
     tree: &tree_sitter::Tree,
     binder: &mut DeclLocCache,
-) -> Result<Vec<(MemberKey, BindKey)>, String> {
+) -> Result<FileDeclarations, String> {
+    let mut found = FileDeclarations::default();
     let objects = al_syntax::find_object_declarations(tree, text);
     if objects.is_empty() {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     let source = text.as_bytes();
-    let mut declarations: Vec<(tree_sitter::Range, String)> = Vec::new();
+    let mut declarations = Vec::new();
     al_syntax::walk_tree(tree.root_node(), &mut |node| {
         if !matches!(
             node.kind(),
@@ -359,12 +373,15 @@ fn declarations_of(
         }
         if let Some(name_node) = node.child_by_field_name("name") {
             if let Ok(name) = name_node.utf8_text(source) {
-                declarations.push((name_node.range(), name.to_string()));
+                declarations.push((
+                    name_node.range(),
+                    name,
+                    crate::resolution::calls::parameter_counts(node),
+                ));
             }
         }
     });
-    let mut found = Vec::new();
-    for (name_range, name) in declarations {
+    for (name_range, name, arities) in declarations {
         // Attribute the member to the object whose range contains it: a
         // file declaring a table then its card page has members in both.
         let start = name_range.start_byte;
@@ -377,14 +394,13 @@ fn declarations_of(
         let declaration = binder
             .decl_loc_for_reference(workspace, file_uri, text, tree, &name_range)
             .map_err(|error| error.to_string())?;
-        found.push((
-            (
-                object.kind.to_lowercase(),
-                object.name.identifier_key(),
-                al_syntax::clean_identifier(&name).identifier_key(),
-            ),
-            declaration,
+        found.members.push((
+            object.kind.to_lowercase(),
+            object.name.identifier_key(),
+            al_syntax::clean_identifier(name).identifier_key(),
         ));
+        found.keys.push(declaration);
+        found.arities.push(arities);
     }
     Ok(found)
 }
@@ -412,21 +428,16 @@ fn record_file(
     text: &str,
     tree: &tree_sitter::Tree,
     binder: &mut DeclLocCache,
-    member_bindings: &HashMap<MemberKey, BindKey>,
+    member_bindings: &Members<'_, BindKey>,
     seen: &mut Occurrences,
 ) -> Result<(), String> {
     let uri_str = file_uri.to_string();
-    let sites = sites_of(
-        text,
-        tree,
-        |member| member_bindings.get(member).cloned(),
-        |range| {
-            binder
-                .decl_loc_for_reference(workspace, file_uri, text, tree, range)
-                .map(Some)
-                .map_err(|error| error.to_string())
-        },
-    )?;
+    let sites = sites_of(text, tree, member_bindings, |range| {
+        binder
+            .decl_loc_for_reference(workspace, file_uri, text, tree, range)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })?;
     for (declaration, line, character) in sites {
         seen.entry(declaration)
             .or_default()
@@ -439,10 +450,10 @@ fn record_file(
 /// what it binds to, as `(target, line, character)`. `member` maps a
 /// subscriber's `(kind, object, event)` and `bind` a call's name range to the
 /// target. Sites they map to `None` are left out.
-fn sites_of<T>(
+fn sites_of<T: Clone>(
     text: &str,
     tree: &tree_sitter::Tree,
-    member: impl Fn(&MemberKey) -> Option<T>,
+    members: &Members<'_, T>,
     mut bind: impl FnMut(&tree_sitter::Range) -> Result<Option<T>, String>,
 ) -> Result<Vec<(T, u32, u32)>, String> {
     let source_bytes = text.as_bytes();
@@ -451,11 +462,16 @@ fn sites_of<T>(
     al_syntax::traversal::walk_with_ancestors(tree.root_node(), |node, ancestors| {
         if node.kind() == "attribute" {
             if let Some((key, line, character)) = event_subscriber_reference(node, source_bytes) {
-                if let Some(target) = member(&key) {
-                    sites.push((target, line, character));
+                if let Some(target) = members.by_key.get(&key) {
+                    sites.push((target.clone(), line, character));
                 }
             }
-        } else if call_site::is_call_site(node, ancestors) {
+        } else if call_site::is_call_site(node, ancestors)
+            || (call_site::is_value(node, ancestors)
+                && al_syntax::node_text_clean(node, source_bytes)
+                    .is_some_and(|name| members.names.contains(name.identifier_key().as_str()))
+                && crate::resolution::calls::argument_count(node) == Some(0))
+        {
             call_sites.push(node.range());
         }
         true
