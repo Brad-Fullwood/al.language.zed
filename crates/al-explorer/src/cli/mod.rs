@@ -24,22 +24,24 @@ use clap_complete::generate;
 use commands::{build, debug, insight, lsp};
 
 pub fn run(cli: Cli) -> ExitCode {
-    if let Some(millis) = cli.timeout_ms {
+    if let Some(millis) = cli.request_timeout_ms() {
         commands::set_request_timeout_override(millis);
     }
     commands::set_compact_json(cli.compact);
+    let fields = cli.projection_fields();
+    commands::set_projection_override(cli.limit, cli.offset, fields, cli.scope.as_deref());
+    let use_json = cli.json || cli.compact || !fields.is_empty();
     let (tenant, purpose) = if cli.ask_tenant {
         commands::tenant_prompt::fill_in(cli.tenant, cli.purpose)
     } else {
         (cli.tenant, cli.purpose)
     };
     commands::set_caller_tenant(tenant.clone(), purpose.clone());
-    commands::set_projection_override(cli.limit, cli.offset, &cli.fields, cli.scope.as_deref());
     // `--compact` is about how JSON is rendered, so asking for it is asking
     // for JSON. `--fields` too: the text tables have a column for every field
     // and printed `?` in each one the projection had dropped.
     let cli = Cli {
-        json: cli.json || cli.compact || !cli.fields.is_empty(),
+        json: use_json,
         tenant,
         purpose,
         ..cli
@@ -168,22 +170,7 @@ pub fn run(cli: Cli) -> ExitCode {
                 );
             }
             let targets = commands::resolve_lint_targets(&file);
-            match targets.as_slice() {
-                [] => lsp::cmd_lint(lsp::LintTarget::Project, cli.json),
-                [only] => lsp::cmd_lint(lsp::LintTarget::Path(only), cli.json),
-                many => {
-                    // Multiple distinct files: lint each in turn and fail the
-                    // whole invocation if any file reports findings or errors.
-                    let mut overall = ExitCode::SUCCESS;
-                    for target in many {
-                        let code = lsp::cmd_lint(lsp::LintTarget::Path(target), cli.json);
-                        if code != ExitCode::SUCCESS {
-                            overall = ExitCode::FAILURE;
-                        }
-                    }
-                    overall
-                }
-            }
+            lsp::cmd_lint(&targets, cli.json)
         }
         Commands::Format {
             file,
@@ -280,7 +267,7 @@ pub fn run(cli: Cli) -> ExitCode {
             },
             cli.json,
         ),
-        Commands::InitDebug => match commands::project_root(None) {
+        Commands::InitDebug => match commands::task_project_root() {
             Ok(root) => lsp::cmd_init_debug(&root, cli.json),
             Err(error) => commands::report_error(&error, cli.json),
         },
@@ -345,6 +332,7 @@ pub fn run(cli: Cli) -> ExitCode {
             files,
             parallel,
             timeout_ms,
+            ..
         } => lsp::cmd_test_mutate(&files, parallel, timeout_ms, cli.json),
         Commands::TestRunAll {
             parallel,
@@ -355,6 +343,7 @@ pub fn run(cli: Cli) -> ExitCode {
             coverage,
             config,
             live,
+            ..
         } => lsp::cmd_test_run_all(
             parallel,
             timeout_ms,

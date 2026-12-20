@@ -86,15 +86,17 @@ pub fn kind_has_numeric_id(kind: &str) -> bool {
 ///
 /// Disambiguate by checking the filesystem: a single argument is always one
 /// file; for two or more, only treat them as fragments of one space-split
-/// path when that reconstructed path actually exists on disk, otherwise
-/// treat each argument as its own file.
+/// path when that reconstructed path exists and the arguments do not all
+/// name real files. Two explicitly named files take precedence.
 pub fn resolve_lint_targets(file: &[String]) -> Vec<String> {
     match file.len() {
         0 => Vec::new(),
         1 => vec![file[0].clone()],
         _ => {
             let joined = file.join(" ");
-            if std::path::Path::new(&joined).exists() {
+            if std::path::Path::new(&joined).exists()
+                && !file.iter().all(|path| std::path::Path::new(path).exists())
+            {
                 vec![joined]
             } else {
                 file.to_vec()
@@ -129,6 +131,38 @@ pub fn project_root(project_arg: Option<&str>) -> Result<PathBuf, String> {
         None => std::env::current_dir()
             .map_err(|error| format!("cannot resolve current project directory: {error}")),
     }
+}
+
+/// Resolve a task's working directory before collecting or writing files.
+/// Project discovery can take the first child app. A task that writes files
+/// must not guess between sibling apps, and init-debug also works before
+/// there is a manifest. Avoid scanning package caches just to locate the app.
+pub(crate) fn task_project_root() -> Result<PathBuf, String> {
+    let cwd = project_root(None)?;
+    if let Some(root) = cwd.ancestors().find(|dir| dir.join("app.json").is_file()) {
+        return Ok(root.to_path_buf());
+    }
+    let describe = |error| format!("Cannot inspect {}: {error}", cwd.display());
+    let mut selected = None;
+    for entry in std::fs::read_dir(&cwd).map_err(describe)? {
+        let entry = entry.map_err(describe)?;
+        if !entry.file_type().map_err(describe)?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("node_modules") {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("app.json").is_file() && selected.replace(path).is_some() {
+            return Err(format!(
+                "Multiple AL projects in {}. Run this command from the intended app directory.",
+                cwd.display()
+            ));
+        }
+    }
+    Ok(selected.unwrap_or(cwd))
 }
 
 /// Convert a file path to a file:// URI string.
@@ -211,8 +245,22 @@ fn print_warning_once(warning: &str) {
     }
 }
 
+/// Project-local CLI commands resolve a source folder to the owning app.
+/// The daemon itself requires the directory containing app.json. Explicit
+/// project arguments, tenant operations and cache maintenance retain their
+/// original targeting rules.
+pub(crate) fn connect_local(project_dir: Option<&str>) -> Result<DaemonClient, String> {
+    match project_dir {
+        Some(_) => connect(project_dir),
+        None => connect_root(task_project_root()?),
+    }
+}
+
 pub fn connect(project_dir: Option<&str>) -> Result<DaemonClient, String> {
-    let root = project_root(project_dir)?;
+    connect_root(project_root(project_dir)?)
+}
+
+fn connect_root(root: PathBuf) -> Result<DaemonClient, String> {
     let connected = match REQUEST_TIMEOUT_OVERRIDE.get() {
         Some(limit) => DaemonClient::connect_within(&root, Some(*limit)),
         None => DaemonClient::connect(&root),
@@ -332,18 +380,8 @@ fn collect_al_files_for_extension(
     extension: &str,
 ) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    let mut visited = std::collections::HashSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current_dir) = stack.pop() {
-        let canonical = current_dir.canonicalize().map_err(|error| {
-            format!(
-                "cannot resolve source directory '{}': {error}",
-                current_dir.display()
-            )
-        })?;
-        if !visited.insert(canonical) {
-            continue;
-        }
         let entries = std::fs::read_dir(&current_dir).map_err(|error| {
             format!(
                 "cannot read source directory '{}': {error}",
@@ -361,18 +399,9 @@ fn collect_al_files_for_extension(
             let file_type = entry.file_type().map_err(|error| {
                 format!("cannot inspect source path '{}': {error}", path.display())
             })?;
-            let metadata = if file_type.is_symlink() {
-                Some(std::fs::metadata(&path).map_err(|error| {
-                    format!("cannot follow source path '{}': {error}", path.display())
-                })?)
-            } else {
-                None
-            };
-            let is_dir =
-                file_type.is_dir() || metadata.as_ref().is_some_and(std::fs::Metadata::is_dir);
-            let is_file =
-                file_type.is_file() || metadata.as_ref().is_some_and(std::fs::Metadata::is_file);
-            if is_dir {
+            // Match the workspace file index. Following links can reformat a
+            // file twice, leave this project or fail on a dangling shortcut.
+            if file_type.is_dir() {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -386,7 +415,7 @@ fn collect_al_files_for_extension(
                     continue;
                 }
                 stack.push(path);
-            } else if is_file
+            } else if file_type.is_file()
                 && path
                     .extension()
                     .is_some_and(|value| value.eq_ignore_ascii_case(extension))
@@ -536,17 +565,83 @@ where
     F: FnOnce(&serde_json::Value),
     G: FnOnce(&serde_json::Value) -> ExitCode,
 {
-    let mut client = match connect(project_dir) {
+    run_report(method, params, json, project_dir, format_fn, |_, result| {
+        Ok(exit_fn(result))
+    })
+}
+
+/// Every row is a finding, including rows outside the requested page.
+pub(crate) fn array_findings_exit_code(result: &serde_json::Value) -> ExitCode {
+    if result["total"].as_u64().is_some_and(|n| n > 0)
+        || list_rows(result)
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// When a report has both blocking and advisory rows, the total alone
+/// cannot determine the exit status. Reuse the displayed rows whenever they
+/// settle it. For an inconclusive page, ask the same daemon for just the
+/// deciding column, with the same scope and without changing user output.
+pub(crate) fn run_classified_report(
+    method: &str,
+    column: &str,
+    json: bool,
+    format_fn: impl FnOnce(&serde_json::Value),
+    exit_fn: impl Fn(&serde_json::Value) -> ExitCode,
+) -> ExitCode {
+    run_report(method, None, json, None, format_fn, |client, result| {
+        let Some(total) = result["total"].as_u64() else {
+            return Ok(exit_fn(result));
+        };
+        let rows = list_rows(result)
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if rows.iter().all(|row| row.get(column).is_some()) {
+            let code = exit_fn(result);
+            if rows.len() as u64 == total || code != ExitCode::SUCCESS {
+                return Ok(code);
+            }
+        }
+        let params = serde_json::json!({"fields": [column], "limit": usize::MAX, "offset": 0});
+        let full = request_checked(client, method, Some(params))?;
+        Ok(exit_fn(&full))
+    })
+}
+
+fn run_report(
+    method: &str,
+    params: Option<serde_json::Value>,
+    json: bool,
+    project_dir: Option<&str>,
+    format_fn: impl FnOnce(&serde_json::Value),
+    verdict: impl FnOnce(&mut DaemonClient, &serde_json::Value) -> Result<ExitCode, String>,
+) -> ExitCode {
+    let mut client = match connect_local(project_dir) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
     match request_checked(&mut client, method, params) {
         Ok(result) => {
-            let exit_code = exit_fn(&result);
+            let exit_code = match verdict(&mut client, &result) {
+                Ok(code) => code,
+                Err(error) => return report_error(&error, json),
+            };
             if json {
                 print_json(&result);
             } else {
-                format_fn(&result);
+                // An empty page is different from an empty report. A formatter
+                // receiving [] would incorrectly print "No ... found".
+                if !(list_rows(&result).as_array().is_some_and(Vec::is_empty)
+                    && result["total"].as_u64().is_some_and(|n| n > 0))
+                {
+                    format_fn(&result);
+                }
                 print_page_footer(&result);
             }
             exit_code
@@ -558,9 +653,6 @@ where
 /// Under `--limit`, the text formatters count the rows they were given, so
 /// `Entry points (3 found)` hid 27,070 more. Say what the page is.
 pub(crate) fn print_page_footer(result: &serde_json::Value) {
-    if result.get("truncated").and_then(serde_json::Value::as_bool) != Some(true) {
-        return;
-    }
     let (Some(total), Some(returned)) = (
         result.get("total").and_then(serde_json::Value::as_u64),
         result.get("returned").and_then(serde_json::Value::as_u64),
@@ -571,12 +663,21 @@ pub(crate) fn print_page_footer(result: &serde_json::Value) {
         .get("offset")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    println!(
-        "\n(showing {} to {} of {total}; --offset {} for the next page)",
-        offset + 1,
-        offset + returned,
-        offset + returned
-    );
+    if returned == 0 {
+        if total > 0 {
+            println!(
+                "No rows on this page ({total} total). Use --offset 0 and a positive --limit."
+            );
+        }
+        return;
+    }
+    let end = offset.saturating_add(returned);
+    let start = offset.saturating_add(1);
+    if result["truncated"].as_bool() == Some(true) {
+        println!("\n(showing {start} to {end} of {total}; --offset {end} for the next page)");
+    } else if offset > 0 {
+        println!("\n(showing {start} to {end} of {total})");
+    }
 }
 
 /// The global `--limit`, `--offset`, `--fields` and `--scope` for this
@@ -857,9 +958,10 @@ pub fn request_checked(
                 // wrapped around them. `--fields` removes the very keys they
                 // check, and a caller who asked for a subset is not owed an
                 // error for getting one.
-                if !asked_for_fields(sent.as_ref()) {
-                    let checked = list_rows(&result).clone();
-                    response_contract::validate(method, sent.as_ref(), &checked)?;
+                // snapshot show filters fields inside a record, without
+                // removing keys from the command response.
+                if method == "snapshot" || !asked_for_fields(sent.as_ref()) {
+                    response_contract::validate(method, sent.as_ref(), list_rows(&result))?;
                 }
                 warn_if_not_projected(method, sent.as_ref(), &result);
                 if let Some(absent) = result.get("absentFields").and_then(|v| v.as_array()) {

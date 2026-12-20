@@ -6,6 +6,14 @@ use std::process::ExitCode;
 use crate::cli::LiveArgs;
 use crate::cli::commands::*;
 
+fn test_client(live: &LiveArgs) -> Result<DaemonClient, String> {
+    if live.live {
+        connect(None)
+    } else {
+        connect_local(None)
+    }
+}
+
 pub fn cmd_tests_discover(json: bool) -> ExitCode {
     run_command(
         "tests.discover",
@@ -101,7 +109,7 @@ pub fn cmd_test_run(
     debug_context: Option<&str>,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match test_client(live) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -175,20 +183,25 @@ fn test_run_text(run: &serde_json::Value) -> String {
     );
     if let Some(methods) = run.get("methods").and_then(|v| v.as_array()) {
         for m in methods {
-            let mname = text_field(m, "name", "?");
-            let icon = match m.get("status").and_then(|v| v.as_str()).unwrap_or("?") {
-                "pass" => "✓",
-                "fail" => "✗",
-                _ => "~",
-            };
-            let _ = write!(out, "  {icon} {mname}");
-            if let Some(err) = m.get("error").and_then(|v| v.as_str()) {
-                let _ = write!(out, " -- {}", terminal_text(err));
-            }
-            let _ = writeln!(out);
+            write_test_method(&mut out, m);
         }
     }
     out
+}
+
+/// Keep the failing method and its reason visible in the task terminal.
+fn write_test_method(out: &mut String, method: &serde_json::Value) {
+    let name = text_field(method, "name", "?");
+    let icon = match method["status"].as_str() {
+        Some("pass") => "✓",
+        Some("fail") => "✗",
+        _ => "~",
+    };
+    let _ = write!(out, "  {icon} {name}");
+    if let Some(error) = method["error"].as_str() {
+        let _ = write!(out, " -- {}", terminal_text(error));
+    }
+    let _ = writeln!(out);
 }
 
 /// The exit code of a `test-run` that selected tests and ran none of them,
@@ -266,21 +279,18 @@ fn no_test_ran_reason(run: &serde_json::Value) -> Option<String> {
     if count("passed") + count("failed") > 0 {
         return None;
     }
-    let first_skip = run
-        .get("methods")
-        .and_then(|v| v.as_array())
-        .and_then(|methods| {
-            methods
-                .iter()
-                .find(|m| m.get("status").and_then(|v| v.as_str()) == Some("skip"))
-        })
-        .map(|m| {
-            m.get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("the test was skipped")
-                .to_string()
-        });
-    Some(first_skip.unwrap_or_else(|| "the codeunit declares no [Test] procedure".to_string()))
+    let methods = run["methods"].as_array().into_iter().flatten();
+    Some(
+        first_skip(methods)
+            .unwrap_or("the codeunit declares no [Test] procedure")
+            .to_owned(),
+    )
+}
+
+fn first_skip<'a>(mut methods: impl Iterator<Item = &'a serde_json::Value>) -> Option<&'a str> {
+    methods
+        .find(|method| method["status"] == "skip")
+        .map(|method| method["error"].as_str().unwrap_or("the test was skipped"))
 }
 
 /// The stderr line of a run where no test ran.
@@ -289,7 +299,7 @@ fn no_test_ran_line(reason: &str) -> String {
 }
 
 /// Add `noTestRan`, and `noTestRanReason` when no test ran, to the JSON
-/// answer of `test-run`.
+/// answer of `test-run` or `test-run-all`.
 fn mark_no_test_ran(result: &mut serde_json::Value, reason: Option<&str>) {
     if let Some(map) = result.as_object_mut() {
         map.insert(
@@ -347,7 +357,7 @@ pub fn cmd_test_results(codeunit: Option<i64>, method: Option<&str>, json: bool)
         params["codeunitId"] = serde_json::Value::from(id);
     }
     if let Some(m) = method {
-        params["methodName"] = serde_json::Value::String(m.to_string());
+        params["methodName"] = method_argument(m).into();
     }
     run_command("tests.last_results", Some(params), json, None, |result| {
         if let Some(last) = result.get("lastResult") {
@@ -487,7 +497,7 @@ fn classifications_text(classifications: &[serde_json::Value]) -> String {
 /// Runs every discovered test codeunit through the daemon's `tests.run_auto`
 /// endpoint. One blocking request runs the whole suite, then a per-codeunit
 /// summary and a final totals line are printed. Exits non-zero if any test
-/// failed.
+/// failed or none ran.
 ///
 /// `--coverage` collects *dynamic* executed-line coverage on
 /// interpreter-routed tests: the daemon returns a `coverage` object and, when
@@ -508,11 +518,15 @@ pub fn cmd_test_run_all(
     if let Some(ms) = timeout_ms {
         params["timeoutMs"] = serde_json::Value::from(ms);
     }
-    if let Some(p) = junit_out {
-        params["junitOut"] = serde_json::Value::String(p.to_string());
-    }
-    if let Some(p) = cobertura_out {
-        params["coberturaOut"] = serde_json::Value::String(p.to_string());
+    // The daemon resolves relative paths from its project root. The CLI
+    // caller may be running inside a source folder of that project.
+    for (key, path) in [("junitOut", junit_out), ("coberturaOut", cobertura_out)] {
+        if let Some(path) = path {
+            params[key] = match absolutize_path(path) {
+                Ok(path) => path.into(),
+                Err(error) => return report_error(&error, json),
+            };
+        }
     }
     if let Some(p) = filter {
         params["filter"] = serde_json::Value::String(p.to_string());
@@ -524,7 +538,7 @@ pub fn cmd_test_run_all(
         params["config"] = serde_json::Value::String(name.to_string());
     }
 
-    let mut client = match connect(None) {
+    let mut client = match test_client(live) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -538,57 +552,68 @@ pub fn cmd_test_run_all(
     set_command_timeout(&mut client, deadline);
 
     match request_checked(&mut client, "tests.run_auto", Some(params)) {
-        Ok(result) => {
-            let methods = result["summaries"]
+        Ok(mut result) => {
+            let summaries = result["summaries"]
                 .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|codeunit| codeunit["methods"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let methods = summaries
+                .iter()
+                .filter_map(|cu| cu["methods"].as_array())
                 .flatten();
-            let exit_code = if result["totals"]["failed"].as_u64().unwrap_or(0) > 0 {
+            let totals = &result["totals"];
+            let passed = totals["passed"].as_u64().unwrap_or(0);
+            let failed = totals["failed"].as_u64().unwrap_or(0);
+            let mut no_test_ran = None;
+            let exit_code = if failed > 0 {
                 ExitCode::from(failure_exit_code(methods))
+            } else if passed == 0 {
+                let reason = match (first_skip(methods), filter) {
+                    (Some(skip), _) => skip.to_owned(),
+                    (None, Some(filter)) => {
+                        format!("no [Test] procedure matched --filter '{filter}'")
+                    }
+                    (None, None) => "no [Test] procedures were discovered".to_owned(),
+                };
+                eprintln!("{}", no_test_ran_line(&reason));
+                no_test_ran = Some(reason);
+                ExitCode::from(NO_TEST_RAN_EXIT)
             } else {
                 ExitCode::SUCCESS
             };
             if json {
+                mark_no_test_ran(&mut result, no_test_ran.as_deref());
                 print_json(&result);
                 return exit_code;
             }
 
-            let summaries = result
-                .get("summaries")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for cu in &summaries {
+            for cu in summaries {
                 let cu_name = text_field(cu, "name", "?");
-                let total = cu.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-                let passed = cu.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let failed = cu.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let skipped = cu.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
-                let icon = if failed > 0 { "✗" } else { "✓" };
+                let total = cu["total"].as_u64().unwrap_or(0);
+                let passed = cu["passed"].as_u64().unwrap_or(0);
+                let failed = cu["failed"].as_u64().unwrap_or(0);
+                let skipped = cu["skipped"].as_u64().unwrap_or(0);
+                let icon = if failed > 0 {
+                    "✗"
+                } else if passed > 0 {
+                    "✓"
+                } else {
+                    "~"
+                };
                 println!(
                     "{icon} {cu_name}: {passed}/{total} passed, {failed} failed, {skipped} skipped"
                 );
+                let mut details = String::new();
+                for method in cu["methods"].as_array().into_iter().flatten() {
+                    if method["status"] != "pass" {
+                        write_test_method(&mut details, method);
+                    }
+                }
+                print!("{details}");
             }
 
-            let totals = result.get("totals");
-            let total = totals
-                .and_then(|t| t.get("total"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let passed = totals
-                .and_then(|t| t.get("passed"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let failed = totals
-                .and_then(|t| t.get("failed"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let skipped = totals
-                .and_then(|t| t.get("skipped"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let total = totals["total"].as_u64().unwrap_or(0);
+            let skipped = totals["skipped"].as_u64().unwrap_or(0);
             eprintln!("\nTotal: {passed}/{total} passed, {failed} failed, {skipped} skipped");
             if let Some(kinds) = failure_kinds_text(&result) {
                 eprintln!("{kinds}");

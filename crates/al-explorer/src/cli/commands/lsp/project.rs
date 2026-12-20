@@ -41,7 +41,7 @@ fn rules_table_text(rules: &[serde_json::Value]) -> String {
 }
 
 pub fn cmd_permissions(format: &str, name: &str, id: i64, role_id: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -186,7 +186,7 @@ fn builtins_text(types: &[serde_json::Value]) -> String {
 }
 
 pub fn cmd_parse(file: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -265,7 +265,7 @@ pub fn cmd_hints(
     end_line: Option<u32>,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -319,7 +319,7 @@ pub fn cmd_fix(file: Option<&str>, dry_run: bool, rule: Option<&str>, json: bool
     if let Some(Err(error)) = file.map(|file| super::language::refuse_directory("fix", file)) {
         return report_error(&error, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -623,6 +623,9 @@ pub fn cmd_init_debug(project_root: &std::path::Path, json: bool) -> ExitCode {
         }
     }
     if debug_path.exists() {
+        if !debug_path.is_file() {
+            return report_error(&format!("{debug_path_display} is not a regular file"), json);
+        }
         if json {
             print_json(&serde_json::json!({"status": "exists", "path": debug_path_display}));
         } else {

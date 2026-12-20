@@ -6,8 +6,9 @@ use serde_json::Value;
 use super::super::XlfCommands;
 
 use super::{
-    connect, print_json, project_root, report_error, request_checked, run_command,
-    run_command_with_exit, set_command_timeout, terminal_lines, terminal_text, text_field,
+    absolutize_path, connect, connect_local, print_json, report_error, request_checked,
+    run_command, run_command_with_exit, set_command_timeout, task_project_root, terminal_lines,
+    terminal_text, text_field,
 };
 
 /// Print a build/package result in human-readable form and return the exit code.
@@ -103,7 +104,7 @@ fn diagnostic_line(
 const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub fn cmd_compile(project_dir: Option<&str>, json: bool) -> ExitCode {
-    let mut client = match connect(project_dir) {
+    let mut client = match connect_local(project_dir) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -207,7 +208,7 @@ fn publish_diagnostics_text(result: &Value) -> String {
 }
 
 pub fn cmd_package(json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -230,14 +231,9 @@ pub fn cmd_pack_native(
 ) -> ExitCode {
     let dir = match project_dir {
         Some(d) => std::path::PathBuf::from(d),
-        None => match std::env::current_dir() {
+        None => match task_project_root() {
             Ok(dir) => dir,
-            Err(error) => {
-                return report_error(
-                    &format!("Cannot determine the current project directory: {error}"),
-                    json,
-                );
-            }
+            Err(error) => return report_error(&error, json),
         },
     };
 
@@ -893,11 +889,17 @@ pub(crate) fn xlf_generated_path(result: &serde_json::Value) -> Option<&str> {
 pub fn cmd_xlf(subcmd: &XlfCommands, json: bool) -> ExitCode {
     match subcmd {
         XlfCommands::Generate { project } => {
-            let proj_root = match project_root(project.as_deref()) {
+            // Resolve relative paths once in the caller. The daemon checks
+            // the project parameter relative to the app it already loaded.
+            let root = match project {
+                Some(dir) => absolutize_path(dir),
+                None => task_project_root().map(|dir| dir.to_string_lossy().into_owned()),
+            };
+            let root = match root {
                 Ok(root) => root,
                 Err(error) => return report_error(&error, json),
             };
-            let params = serde_json::json!({ "project": proj_root.to_string_lossy().as_ref() });
+            let params = serde_json::json!({ "project": root });
             // Writing no `.g.xlf` is a failed gate, not a success: the project
             // asked for a translation file and did not get one. `path` is null
             // when the daemon found nothing translatable.
@@ -905,7 +907,7 @@ pub fn cmd_xlf(subcmd: &XlfCommands, json: bool) -> ExitCode {
                 "xlf.generate",
                 Some(params),
                 json,
-                project.as_deref(),
+                Some(&root),
                 |result| {
                     let path = xlf_generated_path(result);
                     let units = result.get("units").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -914,7 +916,7 @@ pub fn cmd_xlf(subcmd: &XlfCommands, json: bool) -> ExitCode {
                             println!("Generated: {}  ({units} units)", terminal_text(path));
                         }
                         None => eprintln!(
-                            "No translatable texts found (check features.TranslationFile in app.json)"
+                            "No translatable texts found. Add a translatable caption or label to the app."
                         ),
                     }
                 },

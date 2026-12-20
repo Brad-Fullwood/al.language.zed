@@ -184,29 +184,28 @@ fn usage_error(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> std::process::ExitCode {
     use clap::error::ErrorKind;
-    let printed_by_clap = matches!(
+    if matches!(
         error.kind(),
-        ErrorKind::DisplayHelp
-            | ErrorKind::DisplayVersion
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-    );
-    if printed_by_clap || !json_requested(args) {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
         error.exit();
     }
+    // Parsing failed before cli::run could select the output format. An
+    // omitted subcommand is a usage error even when clap includes its help.
+    let mut json = false;
+    let mut compact = false;
+    for arg in args.into_iter().skip(1).take_while(|arg| arg != "--") {
+        let arg = arg.to_string_lossy();
+        compact |= arg == "--compact";
+        json |= matches!(&*arg, "--json" | "--fields") || arg.starts_with("--fields=");
+    }
+    if !json && !compact {
+        error.exit();
+    }
+    cli::commands::set_compact_json(compact);
     let message = error.render().to_string();
     cli::commands::print_json(&serde_json::json!({ "error": message.trim() }));
     std::process::ExitCode::from(USAGE_EXIT)
-}
-
-/// Whether a flag that selects JSON output appears before a `--`.
-fn json_requested(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    args.into_iter()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| {
-            let arg = arg.to_string_lossy();
-            matches!(&*arg, "--json" | "--compact" | "--fields") || arg.starts_with("--fields=")
-        })
 }
 
 /// The TUI has left the alternate screen when this runs, so the error is visible on stderr.

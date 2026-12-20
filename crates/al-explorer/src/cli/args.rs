@@ -72,6 +72,7 @@ pub struct Cli {
     pub json: bool,
 
     /// Per-request deadline in milliseconds. Overrides AL_REQUEST_TIMEOUT_MS.
+    /// For test-run-all and test-mutate use --request-timeout-ms instead.
     /// A request blocked on the dependency source index keeps waiting while
     /// that index makes progress, whatever this is set to.
     #[arg(long, global = true, value_name = "MS")]
@@ -123,7 +124,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Check/install ALTool, verify .NET SDK
+    /// Check ALTool and the .NET SDK and show installation guidance
     Setup,
     /// Diagnose issues (green/red checklist)
     Doctor,
@@ -277,9 +278,8 @@ Examples:
   al-explorer lint --all
   al-explorer lint src/Sales.al --json")]
     Lint {
-        /// File or directory to lint. A directory covers the .al files below it.
-        /// Accepts multiple path parts joined with spaces (handles $ZED_FILE expansion
-        /// in Zed tasks where paths with spaces get split across multiple arguments).
+        /// Files or directories to lint. Directories include the .al files below them.
+        /// With several inputs, --json returns one array of per-file diagnostics or errors.
         #[arg(
             num_args = 0..,
             conflicts_with = "all",
@@ -574,7 +574,7 @@ Examples:
     /// Export insight graph
     Graph {
         /// Export format: "json" (the full graph), "dot", or "summary" (default: node and edge counts)
-        #[arg(short, long, default_value = "summary")]
+        #[arg(short, long, default_value = "summary", value_parser = ["summary", "json", "dot"])]
         format: String,
     },
     /// Show insight graph statistics
@@ -680,7 +680,7 @@ Examples:
         #[arg(long)]
         method: Option<String>,
         /// Named launch config of a live run (defaults to first)
-        #[arg(long)]
+        #[arg(long, requires = "live")]
         config: Option<String>,
         #[command(flatten)]
         live: LiveArgs,
@@ -700,7 +700,7 @@ Examples:
     #[command(name = "test-mutate")]
     TestMutate {
         /// Restrict to these files (optional; default: files reachable from tests)
-        #[arg(long, num_args = 0..)]
+        #[arg(long, num_args = 1..)]
         files: Vec<String>,
         /// Enable parallel variant execution (advisory)
         #[arg(long)]
@@ -708,6 +708,9 @@ Examples:
         /// Per-variant timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Deadline for the entire request, including project loading
+        #[arg(long, value_name = "MS")]
+        request_timeout_ms: Option<u64>,
     },
     /// Show which tests are affected by a set of changed files
     #[command(name = "test-affected")]
@@ -738,7 +741,8 @@ Examples:
         method: Option<String>,
     },
     /// Run all discovered tests, optionally writing JUnit/Cobertura output.
-    /// Tests that need Business Central are skipped without --live
+    /// Tests that need Business Central are skipped without --live.
+    /// Exits 4 if every selected test was skipped. An unmatched filter is an error.
     #[command(name = "test-run-all")]
     TestRunAll {
         /// Run codeunits in parallel
@@ -747,13 +751,16 @@ Examples:
         /// Per-test timeout in milliseconds (default 30_000, live tests 120_000)
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Deadline for the entire request, including project loading
+        #[arg(long, value_name = "MS")]
+        request_timeout_ms: Option<u64>,
         /// Path to write JUnit XML report
         #[arg(long)]
         junit_out: Option<String>,
         /// Path to write Cobertura XML coverage report
         #[arg(long)]
         cobertura_out: Option<String>,
-        /// Optional method-name filter
+        /// Filter by method name (case-insensitive, * matches any text)
         #[arg(long)]
         filter: Option<String>,
         /// Collect dynamic (executed-line) coverage on interpreter-routed tests.
@@ -762,7 +769,7 @@ Examples:
         #[arg(long)]
         coverage: bool,
         /// Named launch config of a live run (defaults to first)
-        #[arg(long)]
+        #[arg(long, requires = "live")]
         config: Option<String>,
         #[command(flatten)]
         live: LiveArgs,
@@ -808,9 +815,8 @@ Examples:
         #[arg(short, long, default_value = "json")]
         format: String,
     },
-    /// Detect breaking API changes against a baseline. Without --baseline-app,
-    /// there is nothing to compare against and the result says so explicitly
-    /// rather than printing a misleadingly clean "no changes".
+    /// Detect breaking API changes against an earlier .app.
+    /// Prompts in a terminal. Scripts and JSON output require --baseline-app.
     Breaking {
         /// Previous published `.app` to diff the current workspace against.
         #[arg(long)]
@@ -892,10 +898,8 @@ Examples:
         #[arg(long, default_value = "0.8")]
         min_similarity: f32,
     },
-    /// Generate an upgrade analysis report against a baseline. Without
-    /// --baseline-app, there is nothing to compare against and the result
-    /// says so explicitly rather than printing a misleadingly clean "no
-    /// issues".
+    /// Generate an upgrade analysis report against an earlier .app.
+    /// Prompts in a terminal. Scripts and JSON output require --baseline-app.
     Upgrade {
         /// Previous published `.app` to diff the current workspace against.
         #[arg(long)]
@@ -976,6 +980,32 @@ See Docs/features/project-trust.md.")]
     },
 }
 
+impl Cli {
+    // Clap propagates a global value to every level with that argument ID,
+    // including a local option of the same name. These commands use it for
+    // something else. Do not also apply it to the entire request or output.
+    pub(super) fn request_timeout_ms(&self) -> Option<u64> {
+        match &self.command {
+            Commands::TestMutate {
+                request_timeout_ms, ..
+            }
+            | Commands::TestRunAll {
+                request_timeout_ms, ..
+            } => *request_timeout_ms,
+            _ => self.timeout_ms,
+        }
+    }
+
+    pub(super) fn projection_fields(&self) -> &[String] {
+        match &self.command {
+            Commands::Snapshot {
+                subcmd: SnapshotCommands::Show { .. },
+            } => &[],
+            _ => &self.fields,
+        }
+    }
+}
+
 #[cfg(test)]
 mod clap_wiring_tests {
     use super::{Cli, Commands};
@@ -989,6 +1019,50 @@ mod clap_wiring_tests {
         let mut full = vec!["al-explorer"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full)
+    }
+
+    #[test]
+    fn request_deadlines_are_independent_of_each_test_or_variant() {
+        for command in ["test-run-all", "test-mutate"] {
+            let local = parse(&[command, "--timeout-ms", "10"]).unwrap();
+            assert_eq!(local.request_timeout_ms(), None);
+            let both = parse(&[
+                command,
+                "--timeout-ms",
+                "10",
+                "--request-timeout-ms",
+                "5000",
+            ])
+            .unwrap();
+            assert_eq!(both.request_timeout_ms(), Some(5000));
+            assert!(matches!(
+                both.command,
+                Commands::TestRunAll {
+                    timeout_ms: Some(10),
+                    ..
+                } | Commands::TestMutate {
+                    timeout_ms: Some(10),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            parse(&["diag", "--timeout-ms", "42"])
+                .unwrap()
+                .request_timeout_ms(),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn test_selections_are_explicit() {
+        assert!(parse(&["test-mutate"]).is_ok());
+        assert!(parse(&["test-mutate", "--files"]).is_err());
+        assert!(parse(&["test-mutate", "--files", "Sales Order.al"]).is_ok());
+        for command in [&["test-run", "50101"][..], &["test-run-all"]] {
+            assert!(parse(&[command, &["--config", "Sandbox"]].concat()).is_err());
+            assert!(parse(&[command, &["--config", "Sandbox", "--live"]].concat()).is_ok());
+        }
     }
 
     #[test]
@@ -1166,7 +1240,7 @@ mod clap_wiring_tests {
         assert!(
             matches!(cli.command, Commands::Snapshot { subcmd: S::Show { zip, vars, fields, stop } }
             if zip == "a.zip" && vars.as_deref() == Some("Rec,Cust")
-                && fields.as_deref() == Some("No.,Lot No.") && stop == Some(2))
+                && fields == ["No.", "Lot No."] && stop == Some(2))
         );
     }
 

@@ -5,15 +5,15 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use super::{
-    connect, list_rows, print_json, report_error, request_checked, run_command, terminal_lines,
-    terminal_text, text_field,
+    connect_local, list_rows, print_json, report_error, request_checked, run_classified_report,
+    run_command, terminal_lines, terminal_text, text_field,
 };
 
 pub fn cmd_trace(event: &str, depth: usize, tree: bool, json: bool) -> ExitCode {
     if tree {
         return cmd_trace_chain(event, depth, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -134,7 +134,7 @@ fn graph_cap_counts(message: &str) -> Option<(u64, u64)> {
 }
 
 pub fn cmd_graph(format: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -161,12 +161,12 @@ pub fn cmd_graph(format: &str, json: bool) -> ExitCode {
     }
     match outcome {
         Ok(result) => {
-            if format == "dot" {
+            if json || format == "json" {
+                print_json(&result);
+            } else if format == "dot" {
                 if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
                     println!("{}", terminal_lines(content));
                 }
-            } else if json || format == "json" {
-                print_json(&result);
             } else {
                 let node_count = result
                     .get("nodes")
@@ -220,53 +220,45 @@ pub(crate) fn dead_code_exit_code(result: &serde_json::Value) -> ExitCode {
 }
 
 pub fn cmd_dead_code(json: bool) -> ExitCode {
-    let mut client = match connect(None) {
-        Ok(c) => c,
-        Err(e) => return report_error(&e, json),
-    };
-
-    match request_checked(&mut client, "deadCode", None) {
-        Ok(result) => {
-            let exit = dead_code_exit_code(&result);
-            if json {
-                print_json(&result);
+    run_classified_report(
+        "deadCode",
+        "confidence",
+        json,
+        |result| {
+            let unused = list_rows(&result).as_array().map(|v| &v[..]).unwrap_or(&[]);
+            if unused.is_empty() {
+                println!("No dead code found.");
             } else {
-                let unused = list_rows(&result).as_array().map(|v| &v[..]).unwrap_or(&[]);
-                if unused.is_empty() {
-                    println!("No dead code found.");
-                } else {
-                    // group by confidence so provably-dead findings
-                    // are not mixed with "no references found, but could be
-                    // used through channels static analysis can't see".
-                    let level = |item: &&serde_json::Value| {
-                        item.get("confidence")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("high")
-                            .to_ascii_lowercase()
-                    };
-                    let (high, rest): (Vec<_>, Vec<_>) =
-                        unused.iter().partition(|item| level(item) == "high");
-                    let (low, medium): (Vec<_>, Vec<_>) =
-                        rest.into_iter().partition(|item| level(item) == "low");
-                    let (unknown, low): (Vec<_>, Vec<_>) = low
-                        .into_iter()
-                        .partition(|item| text_field(item, "reason", "") == "publisherUnknown");
-                    print!("{}", dead_code_text(&high, &medium, &low, &unknown));
-                    eprintln!(
-                        "\n{} findings ({} high, {} possibly-unused, {} reflective access, \
+                // group by confidence so provably-dead findings
+                // are not mixed with "no references found, but could be
+                // used through channels static analysis can't see".
+                let level = |item: &&serde_json::Value| {
+                    item.get("confidence")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("high")
+                        .to_ascii_lowercase()
+                };
+                let (high, rest): (Vec<_>, Vec<_>) =
+                    unused.iter().partition(|item| level(item) == "high");
+                let (low, medium): (Vec<_>, Vec<_>) =
+                    rest.into_iter().partition(|item| level(item) == "low");
+                let (unknown, low): (Vec<_>, Vec<_>) = low
+                    .into_iter()
+                    .partition(|item| text_field(item, "reason", "") == "publisherUnknown");
+                print!("{}", dead_code_text(&high, &medium, &low, &unknown));
+                eprintln!(
+                    "\n{} findings ({} high, {} possibly-unused, {} reflective access, \
                          {} publisher unknown)",
-                        unused.len(),
-                        high.len(),
-                        medium.len(),
-                        low.len(),
-                        unknown.len()
-                    );
-                }
+                    unused.len(),
+                    high.len(),
+                    medium.len(),
+                    low.len(),
+                    unknown.len()
+                );
             }
-            exit
-        }
-        Err(e) => report_error(&e, json),
-    }
+        },
+        dead_code_exit_code,
+    )
 }
 
 /// The tables `dead-code` prints, high confidence findings first.
@@ -371,7 +363,7 @@ pub fn cmd_impact(symbol: &str, table: bool, json: bool) -> ExitCode {
     if table {
         return cmd_table_impact(symbol, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -448,7 +440,7 @@ fn impact_text(symbol: &str, result: &serde_json::Value, impacted: &[serde_json:
 }
 
 fn cmd_table_impact(table: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -513,7 +505,7 @@ fn table_impact_text(table: &str, result: &serde_json::Value) -> String {
 }
 
 fn cmd_trace_chain(event: &str, depth: usize, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -588,7 +580,7 @@ fn chain_node_text(out: &mut String, node: &serde_json::Value, indent: usize) {
 }
 
 pub fn cmd_intercept(json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -793,7 +785,7 @@ pub fn cmd_suggest_event(
     }
     let query = serde_json::Value::Object(query_map);
 
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };

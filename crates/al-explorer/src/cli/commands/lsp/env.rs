@@ -111,7 +111,7 @@ pub fn cmd_clear_cache(json: bool) -> ExitCode {
 const SHUTDOWN_ENDPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub fn cmd_daemon_shutdown(json: bool) -> ExitCode {
-    let root = match project_root(None) {
+    let root = match task_project_root() {
         Ok(root) => root,
         Err(error) => return report_error(&error, json),
     };
@@ -188,7 +188,7 @@ fn cache_clear_exit_code(existed: bool, deleted: bool, has_error: bool) -> ExitC
 }
 
 fn fetch_setup_result(json: bool) -> Result<serde_json::Value, ExitCode> {
-    let mut client = connect(None).map_err(|e| report_error(&e, json))?;
+    let mut client = connect_local(None).map_err(|e| report_error(&e, json))?;
     request_checked(&mut client, "setup", None).map_err(|e| report_error(&e, json))
 }
 

@@ -15,7 +15,7 @@ const SEARCH_INCOMPLETE_NOTE: &str = "The symbol index stopped its scan for name
 /// symbol in Base Application before the page is cut.
 pub fn cmd_search(query: &str, limit: Option<usize>, json: bool) -> ExitCode {
     const DEFAULT_SEARCH_LIMIT: usize = 20;
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -111,7 +111,7 @@ pub fn cmd_source(
     list_procedures: bool,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(client) => client,
         Err(error) => return report_error(&error, json),
     };
@@ -205,7 +205,7 @@ fn source_code_text(result: &serde_json::Value) -> String {
 /// The method had no CLI subcommand and no MCP tool, so agents asked for a
 /// whole object's source and read the path off it, or fell back to `find`.
 pub fn cmd_location(name: &str, kind: Option<&str>, package: Option<&str>, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(client) => client,
         Err(error) => return report_error(&error, json),
     };
@@ -252,7 +252,7 @@ fn location_text(result: &serde_json::Value) -> String {
 }
 
 pub fn cmd_events(name: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -361,7 +361,7 @@ fn workspace_subscribers_text(subscribers: &[&serde_json::Value]) -> String {
 }
 
 pub fn cmd_subscribers(event: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -418,7 +418,7 @@ pub fn cmd_event_source(file: &str, line: u32, json: bool) -> ExitCode {
         Ok(path) => path,
         Err(error) => return report_error(&error, json),
     };
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -488,7 +488,7 @@ fn event_source_exit_code(result: &serde_json::Value) -> ExitCode {
 }
 
 pub fn cmd_composed(kind_or_name: &str, name: Option<&str>, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -539,7 +539,7 @@ fn composed_text(result: &serde_json::Value) -> String {
 }
 
 pub fn cmd_packages(json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };

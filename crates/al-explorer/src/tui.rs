@@ -64,6 +64,7 @@ pub(crate) fn run_tui() -> Result<(), Box<dyn Error>> {
             .into());
     }
 
+    let mut app = App::new(crate::cli::commands::task_project_root()?);
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -82,7 +83,6 @@ pub(crate) fn run_tui() -> Result<(), Box<dyn Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new();
     // Non-blocking: the first frame renders immediately with a
     // "Loading workspace…" status while the daemon starts and indexes
     // in the background.

@@ -6,86 +6,93 @@ use std::process::ExitCode;
 use super::workspace_edit::apply_rename;
 use crate::cli::commands::*;
 
-/// What one `lint` invocation covers.
-#[derive(Clone, Copy)]
-pub enum LintTarget<'a> {
-    /// One file, or every `.al` file below one directory.
-    Path(&'a str),
-    Project,
+/// A single file keeps its diagnostics-only response. Several arguments
+/// share one connection and produce one array in the directory response
+/// format, with an error row for a path that could not be linted.
+pub fn cmd_lint(files: &[String], json: bool) -> ExitCode {
+    let mut client = None;
+    let mut rows = Vec::new();
+    let mut overall = ExitCode::SUCCESS;
+    let multiple = files.len() > 1;
+    // With --all there is one project request and no positional file.
+    for index in 0..files.len().max(1) {
+        let file = files.get(index).map(String::as_str);
+        let (result, many, count) = match lint_input(&mut client, file) {
+            Ok(reply) => reply,
+            Err(error) if multiple => {
+                overall = ExitCode::FAILURE;
+                if json {
+                    rows.push(serde_json::json!({ "file": file, "error": error }));
+                } else {
+                    report_error(&error, false);
+                }
+                continue;
+            }
+            Err(error) => return report_error(&error, json),
+        };
+        if count > 0 {
+            overall = ExitCode::FAILURE;
+        }
+        if !json {
+            print_lint_result(file, &result, many, count);
+        } else if !multiple {
+            print_json(&result);
+        } else if many {
+            if let serde_json::Value::Array(files) = result {
+                rows.extend(files);
+            }
+        } else {
+            let mut row = serde_json::json!({ "file": file });
+            row["diagnostics"] = result;
+            rows.push(row);
+        }
+    }
+    if json && multiple {
+        print_json(&rows);
+    }
+    overall
 }
 
-pub fn cmd_lint(target: LintTarget<'_>, json: bool) -> ExitCode {
-    // `many` is the response with one row per file, where a single file answers
-    // with its diagnostics alone.
-    let (params, file, many) = match target {
-        LintTarget::Project => (serde_json::json!({ "all": true }), None, true),
-        LintTarget::Path(path) => {
-            let uri = match file_to_uri(path) {
-                Ok(uri) => uri,
-                Err(error) => return report_error(&error, json),
-            };
+fn lint_input(
+    client: &mut Option<DaemonClient>,
+    file: Option<&str>,
+) -> Result<(serde_json::Value, bool, usize), String> {
+    let (params, many) = match file {
+        None => (serde_json::json!({ "all": true }), true),
+        Some(path) => {
+            let uri = file_to_uri(path)?;
             let directory = std::path::Path::new(path).is_dir();
             let key = if directory { "directory" } else { "uri" };
-            (serde_json::json!({ key: uri }), Some(path), directory)
+            (serde_json::json!({ key: uri }), directory)
         }
     };
-    let mut client = match connect(None) {
-        Ok(c) => c,
-        Err(e) => return report_error(&e, json),
+    // Do not start a daemon just to report a bad path.
+    let client = match client {
+        Some(client) => client,
+        None => client.insert(connect_local(None)?),
     };
-    match request_checked(&mut client, "lint", Some(params)) {
-        Ok(result) => {
-            let diagnostic_count: usize = match lint_diagnostic_count(&result, many) {
-                Ok(count) => count,
-                Err(error) => return report_error(&error, json),
-            };
-            if json {
-                print_json(&result);
-                return if diagnostic_count > 0 {
-                    ExitCode::FAILURE
-                } else {
-                    ExitCode::SUCCESS
-                };
-            }
-            if many {
-                if let Some(files) = list_rows(&result).as_array() {
-                    for file_result in files {
-                        let fname = file_result
-                            .get("file")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("?");
-                        if let Some(diags) =
-                            file_result.get("diagnostics").and_then(|v| v.as_array())
-                        {
-                            for d in diags {
-                                print_lint_diag(Some(fname), d);
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "\n{} diagnostics across {} files",
-                        diagnostic_count,
-                        files.len()
-                    );
-                }
-            } else {
-                let diagnostics = list_rows(&result).as_array().cloned().unwrap_or_default();
-                if diagnostics.is_empty() {
-                    eprintln!("No issues found");
-                } else {
-                    for d in &diagnostics {
-                        print_lint_diag(file, d);
-                    }
-                    eprintln!("\n{}", count_text(diagnostics.len(), "diagnostic"));
-                }
-            }
-            if diagnostic_count > 0 {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
+    let result = request_checked(client, "lint", Some(params))?;
+    let count = lint_diagnostic_count(&result, many)?;
+    Ok((result, many, count))
+}
+
+fn print_lint_result(file: Option<&str>, result: &serde_json::Value, many: bool, count: usize) {
+    let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
+    if many {
+        for row in rows {
+            let name = row["file"].as_str().unwrap_or("?");
+            for diagnostic in row["diagnostics"].as_array().into_iter().flatten() {
+                print_lint_diag(Some(name), diagnostic);
             }
         }
-        Err(e) => report_error(&e, json),
+        eprintln!("\n{count} diagnostics across {} files", rows.len());
+    } else if rows.is_empty() {
+        eprintln!("No issues found");
+    } else {
+        for diagnostic in rows {
+            print_lint_diag(file, diagnostic);
+        }
+        eprintln!("\n{}", count_text(count, "diagnostic"));
     }
 }
 
@@ -136,7 +143,7 @@ pub fn cmd_format(file: Option<&str>, check: bool, stdin: bool, all: bool, json:
         return report_error(&error, json);
     }
 
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -181,7 +188,7 @@ fn cmd_format_stdin(check: bool, json: bool) -> ExitCode {
     if std::io::stdin().read_to_string(&mut content).is_err() {
         return report_error("Failed to read from stdin", json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -219,17 +226,19 @@ fn cmd_format_stdin(check: bool, json: bool) -> ExitCode {
 }
 
 fn cmd_format_all(check: bool, json: bool) -> ExitCode {
-    let root = match project_root(None) {
+    let root = match task_project_root() {
         Ok(root) => root,
         Err(error) => return report_error(&error, json),
+    };
+    // Resolve the project before walking it, including when the task was
+    // launched from a source folder or from above a single app.
+    let mut client = match connect_root(root.clone()) {
+        Ok(c) => c,
+        Err(e) => return report_error(&e, json),
     };
     let al_files = match collect_al_files(&root) {
         Ok(files) => files,
         Err(error) => return report_error(&error, json),
-    };
-    let mut client = match connect(None) {
-        Ok(c) => c,
-        Err(e) => return report_error(&e, json),
     };
     let mut changed_count = 0;
     let mut error_count = 0;
@@ -308,7 +317,7 @@ fn cmd_format_all(check: bool, json: bool) -> ExitCode {
 }
 
 pub fn cmd_hover(file: &str, line: u32, col: u32, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -351,7 +360,7 @@ pub fn cmd_hover(file: &str, line: u32, col: u32, json: bool) -> ExitCode {
 }
 
 pub fn cmd_position_query(method: &str, file: &str, line: u32, col: u32, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -501,7 +510,7 @@ pub fn cmd_symbols(file: &str, json: bool) -> ExitCode {
     if json {
         return cmd_file_query("documentSymbols", file, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -562,7 +571,7 @@ pub fn cmd_folding(file: &str, json: bool) -> ExitCode {
     if json {
         return cmd_file_query("foldingRanges", file, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -603,7 +612,7 @@ pub fn cmd_tokens(file: &str, json: bool) -> ExitCode {
 }
 
 fn cmd_file_query(method: &str, file: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -633,7 +642,7 @@ pub fn cmd_rename(
     dry_run: bool,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };

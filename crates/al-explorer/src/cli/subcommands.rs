@@ -199,9 +199,9 @@ pub enum SnapshotCommands {
         /// Variables to print, comma separated (default: all)
         #[arg(long)]
         vars: Option<String>,
-        /// Record fields to print, comma separated (for example "No.,Lot No.")
-        #[arg(long)]
-        fields: Option<String>,
+        /// Record fields to print in text mode, comma separated (for example "No.,Lot No.")
+        #[arg(long, value_delimiter = ',')]
+        fields: Vec<String>,
         /// Print only this stop (1-based)
         #[arg(long)]
         stop: Option<u32>,

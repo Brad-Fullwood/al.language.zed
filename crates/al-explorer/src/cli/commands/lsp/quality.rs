@@ -12,7 +12,7 @@ pub fn cmd_metrics(
     threshold_cognitive: u32,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -118,24 +118,18 @@ pub fn cmd_sql_scan(json: bool) -> ExitCode {
         json,
         None,
         |result| {
-            let violations = list_rows(result).as_array().cloned().unwrap_or_default();
+            let violations = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if violations.is_empty() {
                 eprintln!("No SQL anti-patterns found");
             } else {
-                print!("{}", sql_scan_text(&violations));
+                print!("{}", sql_scan_text(violations));
                 eprintln!("\n{} SQL anti-pattern(s) found", violations.len());
             }
         },
-        |result| {
-            if result
-                .as_array()
-                .is_some_and(|violations| !violations.is_empty())
-            {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        },
+        array_findings_exit_code,
     )
 }
 
@@ -162,7 +156,7 @@ fn sql_scan_text(violations: &[serde_json::Value]) -> String {
 }
 
 pub fn cmd_add_application_area(value: &str, dry_run: bool, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -195,7 +189,7 @@ pub fn cmd_add_application_area(value: &str, dry_run: bool, json: bool) -> ExitC
 }
 
 pub fn cmd_add_tooltips(from_table: &str, dry_run: bool, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -222,7 +216,7 @@ pub fn cmd_add_tooltips(from_table: &str, dry_run: bool, json: bool) -> ExitCode
 }
 
 pub fn cmd_add_data_classification(value: &str, dry_run: bool, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };

@@ -91,10 +91,6 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new() -> App {
-        Self::new_in(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
-    }
-
     /// An app for a test. Its project root is a directory with no `app.json`,
     /// so no code path it reaches can start an `al-lsp daemon`: the client
     /// refuses such a directory. Tests used the working directory, which
@@ -102,10 +98,10 @@ impl App {
     /// daemons running there.
     #[cfg(test)]
     pub(crate) fn for_test() -> App {
-        Self::new_in(std::env::temp_dir().join(format!("al-explorer-test-{}", std::process::id())))
+        Self::new(std::env::temp_dir().join(format!("al-explorer-test-{}", std::process::id())))
     }
 
-    fn new_in(project_root: std::path::PathBuf) -> App {
+    pub(crate) fn new(project_root: std::path::PathBuf) -> App {
         App {
             view_mode: ViewMode::ObjectBrowser,
             active_pane: ActivePane::Search,

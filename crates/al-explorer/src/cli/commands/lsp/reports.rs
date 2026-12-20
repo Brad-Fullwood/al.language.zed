@@ -1,6 +1,7 @@
 //! Workspace analysis & generation: object generate, obsolete/audit/permission reports, dependency graph, breaking-change/arch lint, and duplicate detection.
 
 use std::fmt::Write as _;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use crate::cli::commands::*;
@@ -14,7 +15,7 @@ pub fn cmd_generate(
     subject: Option<&str>,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -193,18 +194,20 @@ fn package_diff_changes_text(result: &serde_json::Value) -> String {
 }
 
 pub fn cmd_audit_data_classification(json: bool) -> ExitCode {
-    run_command_with_exit(
+    run_classified_report(
         "audit.dataClassification",
-        Some(serde_json::json!({})),
+        "risk",
         json,
-        None,
         |result| {
-            let entries = list_rows(result).as_array().cloned().unwrap_or_default();
+            let entries = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if entries.is_empty() {
                 println!("No table fields found to audit.");
             } else {
                 let mut unclassified = 0usize;
-                for e in &entries {
+                for e in entries {
                     let table = text_field(e, "table", "?");
                     let field = text_field(e, "field", "?");
                     let classification = text_field(e, "classification", "?");
@@ -356,7 +359,7 @@ pub fn cmd_permission_audit(json: bool) -> ExitCode {
 }
 
 pub fn cmd_deps_graph(format: &str, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -389,8 +392,8 @@ pub fn cmd_deps_graph(format: &str, json: bool) -> ExitCode {
 fn baseline_params_from_app(baseline_app: &str) -> Result<serde_json::Value, String> {
     let pkg = al_symbols::app_reader::read_app_file(std::path::Path::new(baseline_app))
         .map_err(|e| format!("reading baseline .app {baseline_app}: {e}"))?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    if let Ok(manifest) = al_project::project::load_app_manifest(&cwd)
+    let root = task_project_root()?;
+    if let Ok(manifest) = al_project::project::load_app_manifest(&root)
         && let Some(warning) = different_app_warning(&pkg.app_id, &pkg.name, &manifest)
     {
         eprintln!("warning: {}", terminal_text(&warning));
@@ -423,8 +426,34 @@ fn different_app_warning(
     ))
 }
 
+/// The Zed tasks run in a terminal and have no baseline argument. Never
+/// choose an arbitrary package or wait for input in a script or JSON mode.
+fn comparison_baseline(baseline: Option<&str>, json: bool) -> Result<Option<String>, String> {
+    if baseline.is_some()
+        || json
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        return Ok(baseline.map(str::to_owned));
+    }
+    let answer = terminal::ask("Earlier .app path (Enter to cancel): ").map_err(|error| {
+        format!("Cannot read the baseline path: {error}. Supply --baseline-app <path>.")
+    })?;
+    // File managers and shells often put quotes around a path with spaces.
+    let path = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| answer.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(&answer);
+    Ok((!path.is_empty()).then(|| path.to_owned()))
+}
+
 pub fn cmd_breaking_changes(baseline_app: Option<&str>, json: bool) -> ExitCode {
-    let Some(baseline_app) = baseline_app else {
+    let baseline = match comparison_baseline(baseline_app, json) {
+        Ok(baseline) => baseline,
+        Err(error) => return report_error(&error, json),
+    };
+    let Some(baseline_app) = baseline.as_deref() else {
         let reason = "No --baseline-app supplied; breaking-change analysis was not evaluated";
         if json {
             print_json(&serde_json::json!({
@@ -448,14 +477,17 @@ pub fn cmd_breaking_changes(baseline_app: Option<&str>, json: bool) -> ExitCode 
         json,
         None,
         |result| {
-            let changes = list_rows(result).as_array().cloned().unwrap_or_default();
+            let changes = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if changes.is_empty() {
                 println!(
                     "No breaking changes detected (against {}).",
                     terminal_text(baseline_app)
                 );
             } else {
-                for c in &changes {
+                for c in changes {
                     let kind = text_field(c, "kind", "?");
                     let object = text_field(c, "object", "?");
                     let description = text_field(c, "description", "?");
@@ -475,11 +507,14 @@ pub fn cmd_arch_lint(json: bool) -> ExitCode {
         json,
         None,
         |result| {
-            let violations = list_rows(result).as_array().cloned().unwrap_or_default();
+            let violations = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if violations.is_empty() {
                 println!("No architecture violations found.");
             } else {
-                for v in &violations {
+                for v in violations {
                     let rule = text_field(v, "ruleId", "?");
                     let object = text_field(v, "object", "?");
                     let message = text_field(v, "message", "?");
@@ -493,17 +528,19 @@ pub fn cmd_arch_lint(json: bool) -> ExitCode {
 }
 
 pub fn cmd_native_check(json: bool) -> ExitCode {
-    run_command_with_exit(
+    run_classified_report(
         "nativeCheck",
-        Some(serde_json::json!({})),
+        "severity",
         json,
-        None,
         |result| {
-            let findings = list_rows(result).as_array().cloned().unwrap_or_default();
+            let findings = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if findings.is_empty() {
                 println!("No native semantic issues found.");
             } else {
-                print!("{}", native_check_text(&findings));
+                print!("{}", native_check_text(findings));
                 eprintln!("\n{} native semantic finding(s)", findings.len());
             }
         },
@@ -554,50 +591,41 @@ fn block_location_text(loc: Option<&serde_json::Value>) -> String {
 }
 
 pub fn cmd_duplicates(min_tokens: usize, min_similarity: f32, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
-        Ok(c) => c,
-        Err(e) => return report_error(&e, json),
-    };
-    match request_checked(
-        &mut client,
+    run_command_with_exit(
         "duplicates",
         Some(serde_json::json!({
             "minTokens": min_tokens,
             "minSimilarity": min_similarity,
         })),
-    ) {
-        Ok(result) => {
-            let has_duplicates = result
+        json,
+        None,
+        |result| {
+            let dups = list_rows(result)
                 .as_array()
-                .is_some_and(|duplicates| !duplicates.is_empty());
-            if json {
-                print_json(&result);
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if dups.is_empty() {
+                println!("No duplicate code blocks found.");
             } else {
-                let dups = list_rows(&result).as_array().cloned().unwrap_or_default();
-                if dups.is_empty() {
-                    println!("No duplicate code blocks found.");
-                } else {
-                    for d in &dups {
-                        let sim = d.get("similarity").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let loc1 = block_location_text(d.get("first"));
-                        let loc2 = block_location_text(d.get("second"));
-                        println!("{:.0}% similarity: {} ~ {}", sim * 100.0, loc1, loc2);
-                    }
-                    eprintln!("\n{} duplicate block(s)", dups.len());
+                for d in dups {
+                    let sim = d.get("similarity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let loc1 = block_location_text(d.get("first"));
+                    let loc2 = block_location_text(d.get("second"));
+                    println!("{:.0}% similarity: {} ~ {}", sim * 100.0, loc1, loc2);
                 }
+                eprintln!("\n{} duplicate block(s)", dups.len());
             }
-            if has_duplicates {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(e) => report_error(&e, json),
-    }
+        },
+        array_findings_exit_code,
+    )
 }
 
 pub fn cmd_upgrade_report(baseline_app: Option<&str>, json: bool) -> ExitCode {
-    let Some(baseline_app) = baseline_app else {
+    let baseline = match comparison_baseline(baseline_app, json) {
+        Ok(baseline) => baseline,
+        Err(error) => return report_error(&error, json),
+    };
+    let Some(baseline_app) = baseline.as_deref() else {
         let reason = "No --baseline-app supplied; upgrade analysis was not evaluated";
         if json {
             print_json(&serde_json::json!({
@@ -621,14 +649,17 @@ pub fn cmd_upgrade_report(baseline_app: Option<&str>, json: bool) -> ExitCode {
         json,
         None,
         |result| {
-            let issues = list_rows(result).as_array().cloned().unwrap_or_default();
+            let issues = list_rows(result)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if issues.is_empty() {
                 println!(
                     "No upgrade issues found (against {}).",
                     terminal_text(baseline_app)
                 );
             } else {
-                for i in &issues {
+                for i in issues {
                     let kind = text_field(i, "kind", "?");
                     let object = text_field(i, "object", "?");
                     let description = text_field(i, "description", "?");
@@ -643,17 +674,6 @@ pub fn cmd_upgrade_report(baseline_app: Option<&str>, json: bool) -> ExitCode {
         },
         array_findings_exit_code,
     )
-}
-
-fn array_findings_exit_code(result: &serde_json::Value) -> ExitCode {
-    if result
-        .as_array()
-        .is_some_and(|findings| !findings.is_empty())
-    {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
 }
 
 #[cfg(test)]

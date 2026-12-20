@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use crate::cli::commands::*;
 
 pub fn cmd_profiler_hints(hotspots: &[String], json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -53,7 +53,7 @@ pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool
     {
         return report_error(&error, json);
     }
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -130,7 +130,7 @@ pub fn cmd_sort_members(file: Option<&str>, all: bool, dry_run: bool, json: bool
 }
 
 pub fn cmd_organize_files(dry_run: bool, json: bool) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -335,7 +335,7 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
                     return report_error(&format!("Cannot resolve path '{path}': {error}"), json);
                 }
             };
-            let mut client = match connect(None) {
+            let mut client = match connect_local(None) {
                 Ok(client) => client,
                 Err(error) => return report_error(&error, json),
             };
@@ -419,7 +419,7 @@ pub fn cmd_test_snapshot(subcmd: &crate::cli::TestSnapshotCommands, json: bool) 
                     return report_error(&format!("Cannot resolve path '{b}': {e}"), json);
                 }
             };
-            let mut client = match connect(None) {
+            let mut client = match connect_local(None) {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
@@ -440,19 +440,21 @@ pub fn cmd_test_mutate(
     timeout_ms: Option<u64>,
     json: bool,
 ) -> ExitCode {
-    let mut client = match connect(None) {
+    let mut client = match connect_local(None) {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
 
     let mut params = serde_json::json!({ "parallel": parallel });
     if !files.is_empty() {
-        params["files"] = serde_json::Value::Array(
-            files
-                .iter()
-                .map(|f| serde_json::Value::String(f.clone()))
-                .collect(),
-        );
+        let paths = files
+            .iter()
+            .map(|file| absolutize_path(file))
+            .collect::<Result<Vec<_>, _>>();
+        params["files"] = match paths {
+            Ok(paths) => serde_json::json!(paths),
+            Err(error) => return report_error(&error, json),
+        };
     }
     if let Some(ms) = timeout_ms {
         params["timeoutMs"] = serde_json::Value::Number(serde_json::Number::from(ms));

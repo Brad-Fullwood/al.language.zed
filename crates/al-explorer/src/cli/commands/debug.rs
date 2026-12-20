@@ -9,8 +9,8 @@ use serde_json::Value;
 use super::super::{DebugCommands, ProfileCommands, SnapshotCommands};
 
 use super::{
-    absolutize_path, command_timeout, connect, file_to_uri, print_json, report_error,
-    request_checked, set_command_timeout, terminal_lines, terminal_text, text_field,
+    absolutize_path, command_timeout, connect, connect_local, file_to_uri, print_json,
+    report_error, request_checked, set_command_timeout, terminal_lines, terminal_text, text_field,
 };
 
 pub fn cmd_debug(subcmd: &DebugCommands, json: bool) -> ExitCode {
@@ -583,7 +583,10 @@ fn snapshot_request(subcmd: &SnapshotCommands) -> Result<Value, String> {
             vec![
                 ("path", Some(serde_json::json!(absolutize_path(zip)?))),
                 ("vars", vars.as_ref().map(|v| serde_json::json!(v))),
-                ("fields", fields.as_ref().map(|f| serde_json::json!(f))),
+                (
+                    "fields",
+                    (!fields.is_empty()).then(|| serde_json::json!(fields)),
+                ),
                 ("stop", stop.map(|n| serde_json::json!(n))),
             ],
         ),
@@ -636,7 +639,11 @@ pub fn cmd_snapshot(subcmd: &SnapshotCommands, json: bool) -> ExitCode {
             params["json"] = serde_json::json!(true);
         }
     }
-    let mut client = match connect(None) {
+    let connection = match subcmd {
+        SnapshotCommands::Show { .. } => connect_local(None),
+        _ => connect(None),
+    };
+    let mut client = match connection {
         Ok(c) => c,
         Err(e) => return report_error(&e, json),
     };
@@ -878,7 +885,7 @@ pub fn cmd_profile(subcmd: &ProfileCommands, json: bool) -> ExitCode {
         }
 
         ProfileCommands::Analyze { path, top } => {
-            let mut client = match connect(None) {
+            let mut client = match connect_local(None) {
                 Ok(c) => c,
                 Err(e) => return report_error(&e, json),
             };
