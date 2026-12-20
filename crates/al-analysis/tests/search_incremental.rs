@@ -15,7 +15,7 @@
 //!
 //! Case count follows `PROPTEST_CASES` (default 64).
 
-use al_analysis::queries::search::workspace_search;
+use al_analysis::queries::search::{workspace_search, workspace_search_children};
 use al_workspace::Workspace;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -341,6 +341,24 @@ fn results(ws: &Workspace, query: &str, limit: usize) -> Vec<(PathBuf, String)> 
         .collect()
 }
 
+/// The full ordered member result list. Members come from the symbol
+/// snapshot each indexed file keeps.
+fn child_results(ws: &Workspace, query: &str, limit: usize) -> Vec<String> {
+    workspace_search_children(ws, query, limit)
+        .into_iter()
+        .map(|hit| {
+            format!(
+                "{} {} {:?} {:?} {}",
+                hit.file_path.display(),
+                hit.name,
+                hit.kind,
+                hit.range,
+                hit.container_name
+            )
+        })
+        .collect()
+}
+
 fn check(
     live: &Workspace,
     built: &Workspace,
@@ -352,6 +370,14 @@ fn check(
         results(live, query, limit),
         results(built, query, limit),
         "workspace {} query {:?} limit {}",
+        label,
+        query,
+        limit
+    );
+    prop_assert_eq!(
+        child_results(live, query, limit),
+        child_results(built, query, limit),
+        "members, workspace {} query {:?} limit {}",
         label,
         query,
         limit

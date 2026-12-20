@@ -258,9 +258,35 @@ impl Project {
     }
 }
 
+/// Whether the warm workspace should reuse its kept call graph build after
+/// `op`. `None` where the op adds or removes a local variable section or
+/// breaks a procedure, which this test does not pin down.
+fn reuse_expected(project: &Project, op: &Op) -> Option<bool> {
+    let plain = |body: &Body| !matches!(body, Body::Call { .. });
+    match op {
+        Op::Comment { .. } => Some(true),
+        Op::SetTestBody { test, body } => {
+            let old = &project.tests[test % project.tests.len()];
+            (plain(old) && plain(body)).then_some(true)
+        }
+        Op::SetBody { slot, proc, body } => {
+            let mut copy = project.clone();
+            let old = copy.proc_mut(*slot, *proc)?.body.clone();
+            (plain(&old) && plain(body)).then_some(true)
+        }
+        Op::AddProc { .. }
+        | Op::RemoveProc { .. }
+        | Op::ChangeParams { .. }
+        | Op::AddUnit { .. }
+        | Op::DeleteUnit { .. } => Some(false),
+        Op::Break { .. } | Op::Repair { .. } => None,
+    }
+}
+
 /// Writes the files that differ from `written`, which holds the text last
-/// written for each file name.
-fn sync(root: &Path, project: &Project, written: &mut BTreeMap<String, String>) {
+/// written for each file name. True when a file was written or removed.
+fn sync(root: &Path, project: &Project, written: &mut BTreeMap<String, String>) -> bool {
+    let mut changed = false;
     let mut desired = BTreeMap::new();
     desired.insert("Checks.al".to_string(), checks_text(&project.tests));
     for (slot, unit) in project.units.iter().enumerate() {
@@ -276,13 +302,16 @@ fn sync(root: &Path, project: &Project, written: &mut BTreeMap<String, String>) 
     for name in stale {
         std::fs::remove_file(root.join(&name)).expect("remove codeunit file");
         written.remove(&name);
+        changed = true;
     }
     for (name, text) in desired {
         if written.get(&name) != Some(&text) {
             std::fs::write(root.join(&name), &text).expect("write codeunit file");
             written.insert(name, text);
+            changed = true;
         }
     }
+    changed
 }
 
 async fn open(root: &Path) -> Arc<Workspace> {
@@ -323,9 +352,19 @@ async fn run_case(mut project: Project, ops: Vec<Op>) -> Result<(), TestCaseErro
     let warm = open(root).await;
     assert_matches_cold(&warm, root, "the initial files").await?;
     for op in &ops {
+        let expected = reuse_expected(&project, op);
+        let before = warm.call_graph_reuse_counts().0;
         project.apply(op);
-        sync(root, &project, &mut written);
+        let changed = sync(root, &project, &mut written);
         assert_matches_cold(&warm, root, &format!("{op:?}")).await?;
+        if let (true, Some(expected)) = (changed, expected) {
+            prop_assert_eq!(
+                warm.call_graph_reuse_counts().0 - before,
+                u64::from(expected),
+                "call graph reuse after {:?}",
+                op
+            );
+        }
     }
     Ok(())
 }
