@@ -367,6 +367,9 @@ pub struct AlServer {
     /// Whether the client shows `$/progress` work-done progress
     /// (`window.workDoneProgress`).
     pub(crate) work_done_progress: AtomicBool,
+    /// Whether the client re-requests inlay hints on
+    /// `workspace/inlayHint/refresh` (`workspace.inlayHint.refreshSupport`).
+    pub(crate) inlay_hint_refresh: AtomicBool,
     /// Whether the client applies `documentChanges` in a `WorkspaceEdit`
     /// (`workspace.workspaceEdit.documentChanges`). When set, edits carry the
     /// buffer version they were computed on, so the client refuses an edit
@@ -451,6 +454,7 @@ impl AlServer {
             watched_files_registration: AtomicBool::new(false),
             document_symbol_hierarchical: AtomicBool::new(false),
             work_done_progress: AtomicBool::new(false),
+            inlay_hint_refresh: AtomicBool::new(false),
             versioned_edits: AtomicBool::new(false),
             workspace_diagnostic_uris: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semantic_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -700,6 +704,22 @@ impl AlServer {
     /// lock, then open-file semantic work runs against versioned snapshots
     /// without blocking edits. Project scope finishes with a bridge-free native
     /// generation that merges only still-current semantic cache entries.
+    /// A settings change such as `al.inlayHints.parameterNames` changes the
+    /// hints of every open file, and the client keeps the hints it holds until
+    /// it is asked to request them again. The request runs on its own task so
+    /// the configuration handler does not wait for the client's answer.
+    fn request_inlay_hint_refresh(&self) {
+        if !self.inlay_hint_refresh.load(Ordering::Relaxed) {
+            return;
+        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.inlay_hint_refresh().await {
+                tracing::debug!(%error, "workspace/inlayHint/refresh failed");
+            }
+        });
+    }
+
     async fn refresh_diagnostics_after_configuration(&self) {
         // The generation read lock and `diagnostic_publication` are held through
         // the clears, so a project pass cannot send between them.
@@ -1194,6 +1214,15 @@ impl LanguageServer for AlLsp {
             .unwrap_or(false);
         self.work_done_progress
             .store(work_done_progress, Ordering::Relaxed);
+        let inlay_hint_refresh = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.inlay_hint.as_ref())
+            .and_then(|hints| hints.refresh_support)
+            .unwrap_or(false);
+        self.inlay_hint_refresh
+            .store(inlay_hint_refresh, Ordering::Relaxed);
         let versioned_edits = params
             .capabilities
             .workspace
@@ -2115,6 +2144,7 @@ impl LanguageServer for AlLsp {
                 drop(publication);
                 tracing::info!("Configuration updated");
                 self.refresh_diagnostics_after_configuration().await;
+                self.request_inlay_hint_refresh();
                 self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                     .await;
                 return;
@@ -2156,6 +2186,7 @@ impl LanguageServer for AlLsp {
                 al_symbols::index_pool::set_index_threads(staged_config.index_threads);
                 tracing::info!("Configuration updated (no active AL project)");
                 self.refresh_diagnostics_after_configuration().await;
+                self.request_inlay_hint_refresh();
                 self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                     .await;
                 return;
@@ -2260,6 +2291,7 @@ impl LanguageServer for AlLsp {
                 "Configuration and symbol generation updated"
             );
             self.refresh_diagnostics_after_configuration().await;
+            self.request_inlay_hint_refresh();
             self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                 .await;
             return;
