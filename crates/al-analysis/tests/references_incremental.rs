@@ -430,6 +430,37 @@ fn fixture_references_find_the_call_site() {
     assert_eq!(normalize(found).len(), 2, "declaration and one call");
 }
 
+/// Exact answers for code both workspaces share, which the comparison with a
+/// fresh build does not check: the per-workspace file matcher after a query
+/// for another name, a call spelled in another case in a file without the
+/// first name, every use of a local in its procedure body, and the cursor
+/// file counted once.
+#[test]
+fn fixture_references_have_exact_counts() {
+    let ws = Workspace::new();
+    let a = path(0, 0);
+    let b = path(0, 1);
+    set_file(
+        &ws,
+        &a,
+        "codeunit 50100 Cu0\n{\n    procedure Run()\n    begin\n    end;\n\n    procedure Post()\n    var\n        Counter: Integer;\n    begin\n        Counter := 1;\n        Counter := Counter + 1;\n    end;\n}\n",
+    );
+    set_file(
+        &ws,
+        &b,
+        "codeunit 50101 Cu1\n{\n    var\n        Peer: Codeunit Cu0;\n\n    procedure Go()\n    begin\n        Peer.RUN();\n    end;\n}\n",
+    );
+    let uri = Url::from_file_path(&a).expect("absolute path");
+    let count = |line, character| {
+        references(&ws, &uri, Position { line, character }, true)
+            .expect("query succeeds")
+            .len()
+    };
+    assert_eq!(count(6, 14), 1, "Post: declaration only");
+    assert_eq!(count(2, 14), 2, "Run: declaration and the RUN call in Cu1");
+    assert_eq!(count(8, 8), 4, "Counter: declaration and three uses");
+}
+
 /// A procedure in a file that lost its `codeunit` line binds through
 /// go-to-definition, which takes the first of the same-named declarations in
 /// other files. That order follows the order the files were indexed in, so the

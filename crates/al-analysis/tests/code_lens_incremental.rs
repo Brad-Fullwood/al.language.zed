@@ -327,3 +327,24 @@ proptest! {
         }
     }
 }
+
+/// Exact counts for the prefilter that both workspaces share: a caller file
+/// that names Post twice counts 2, and Run, which it does not call, counts 0.
+#[test]
+fn fixture_code_lens_counts_the_caller() {
+    let ws = Workspace::new();
+    let state = State {
+        overloads: vec![(0, 0), (2, 0)],
+        callers: BTreeMap::from([(
+            0,
+            Caller {
+                id: CALLER_BASE,
+                calls: vec![4, 5],
+            },
+        )]),
+        broken: BTreeSet::new(),
+    };
+    let mut synced = Synced::default();
+    sync(&ws, &mut synced, &state);
+    assert_eq!(counts(&ws, &target_uri()).unwrap(), vec![(2, 0), (5, 2)]);
+}

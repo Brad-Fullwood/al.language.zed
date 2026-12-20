@@ -410,6 +410,15 @@ proptest! {
             for ws in order {
                 check(&live[ws], &built[ws], labels[ws], query, limit)?;
             }
+            // Search reads symbol snapshots by path, so a snapshot left for
+            // a removed file is not visible in results. Check it directly.
+            for (p, _) in PATHS.iter().enumerate() {
+                prop_assert_eq!(
+                    live[step.ws].file_index.cached_symbol_entry(&path(p)).is_some(),
+                    files[step.ws].contains_key(&p),
+                    "symbol snapshot for {}", PATHS[p]
+                );
+            }
         }
         for ws in 0..2 {
             let built = fresh(&files[ws]);
@@ -420,4 +429,24 @@ proptest! {
             }
         }
     }
+}
+
+/// Exact answers for code both workspaces share: an upper case query finds a
+/// mixed case object and procedure.
+#[test]
+fn fixture_search_ignores_query_case() {
+    let ws = Workspace::new();
+    let mut files = BTreeMap::new();
+    put(
+        &ws,
+        &mut files,
+        0,
+        "codeunit 50100 PostCu\n{\n    procedure PostLine()\n    begin\n    end;\n}\n".to_string(),
+    );
+    assert_eq!(results(&ws, "POSTCU", 10).len(), 1, "object PostCu");
+    assert_eq!(
+        child_results(&ws, "POSTLINE", 10).len(),
+        1,
+        "procedure PostLine"
+    );
 }
