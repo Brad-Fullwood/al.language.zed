@@ -2956,6 +2956,8 @@ pub(crate) async fn initialize_daemon_workspace(
     Ok(())
 }
 
+#[cfg(test)]
+mod call_graph_reuse_props;
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;
