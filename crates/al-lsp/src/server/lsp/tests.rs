@@ -2965,3 +2965,68 @@ mod trust_cache_tests {
         assert_eq!(before, after, "the first server read its gate again");
     }
 }
+
+mod inlay_hint_refresh_tests {
+    use super::*;
+
+    /// Turning `al.inlayHints.parameterNames` off in the editor settings left
+    /// the hints on screen until the file was edited, because the server did
+    /// not ask the client to request them again.
+    #[tokio::test]
+    async fn a_configuration_change_asks_the_client_for_new_inlay_hints() {
+        use futures::StreamExt;
+        use tower_service::Service;
+        let (mut service, mut socket) = LspService::new(AlLsp::new);
+        let (found_tx, found_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut found_tx = Some(found_tx);
+            while let Some(message) = socket.next().await {
+                if message.method() == "workspace/inlayHint/refresh" {
+                    if let Some(tx) = found_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+        // The client takes requests from the server only after `initialize`,
+        // and the capability comes from it.
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({
+                "capabilities": {"workspace": {"inlayHint": {"refreshSupport": true}}}
+            }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+
+        server
+            .did_change_configuration(DidChangeConfigurationParams {
+                settings: serde_json::json!({
+                    "al": {"inlayHints": {"parameterNames": false}}
+                }),
+            })
+            .await;
+
+        assert!(
+            !server
+                .workspace
+                .config
+                .read()
+                .await
+                .inlay_hints
+                .parameter_names,
+            "the setting is applied"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), found_rx)
+            .await
+            .expect("the client is asked to refresh its inlay hints")
+            .unwrap();
+    }
+}
