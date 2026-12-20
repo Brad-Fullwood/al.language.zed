@@ -1884,6 +1884,9 @@ impl LanguageServer for AlLsp {
         let uri = params.text_document.uri;
         tracing::debug!(uri = %uri, "did_close");
         let generation = self.workspace.generation_lock.write().await;
+        // The buffer as the last project pass could have read it. Version 0
+        // means no edit arrived after didOpen.
+        let closed_text = self.workspace.documents.get_text_and_version(&uri);
         if !self.workspace.documents.close(&uri) {
             drop(generation);
             tracing::warn!(uri = %uri, "did_close received for a document that is not open");
@@ -1956,8 +1959,15 @@ impl LanguageServer for AlLsp {
                 return;
             }
 
+            // A buffer opened with the saved text and never edited gave every
+            // project pass the same text as the disk, so closing it changes
+            // nothing the project pass reports.
+            let mut same_as_disk = false;
             let error_message = match disk_source {
                 Ok(Ok(Some(source))) => {
+                    same_as_disk = closed_text.as_ref().is_some_and(|(text, version)| {
+                        *version == 0 && text.as_str() == source.text.as_str()
+                    });
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.
@@ -2004,8 +2014,10 @@ impl LanguageServer for AlLsp {
                 diagnostics::publish_workspace_diagnostics(self).await;
                 // A close drops unsaved text, so the file's findings come from
                 // disk again.
-                self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
-                    .await;
+                if !same_as_disk {
+                    self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+                        .await;
+                }
             }
         } else {
             drop(generation);
