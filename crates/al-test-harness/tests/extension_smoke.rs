@@ -660,19 +660,29 @@ fn zed_tasks_map_to_real_subcommands() {
 
 #[test]
 fn contributor_dependency_graph_task_executes_end_to_end() {
-    let path = zed_tasks_path();
+    let body = dependency_graph_task(&zed_tasks_path(), "AL: Dependency graph (JSON)");
+    let graph: Value = serde_json::from_str(&body).expect("dependency graph JSON");
+    assert!(graph.get("rootApp").is_some(), "{body}");
+}
+
+#[test]
+fn installed_dependency_graph_task_prints_a_dot_graph() {
+    let path = workspace_root().join("languages/al/tasks.json");
+    let body = dependency_graph_task(&path, "AL: Dependency Graph");
+    assert!(body.starts_with("digraph "), "{body}");
+    assert!(body.contains(" -> "), "missing dependency edges: {body}");
+    assert!(body.trim_end().ends_with('}'), "{body}");
+}
+
+fn dependency_graph_task(path: &Path, label: &str) -> String {
     let raw =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let tasks: Vec<Value> = serde_json::from_str(&raw)
         .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", path.display()));
     let task = tasks
         .iter()
-        .find(|task| {
-            task["label"]
-                .as_str()
-                .is_some_and(|label| label == "AL: Dependency graph (JSON)")
-        })
-        .expect("dependency graph contributor task must exist");
+        .find(|task| task["label"] == label)
+        .unwrap_or_else(|| panic!("missing task {label}"));
     assert_eq!(task["command"], "al-explorer");
     let args = task["args"]
         .as_array()
@@ -685,20 +695,9 @@ fn contributor_dependency_graph_task_executes_end_to_end() {
         .args(args)
         .current_dir(test_project_dir())
         .output()
-        .expect("execute contributor dependency graph task");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.status.success(),
-        "contributor dependency graph task failed:\n{combined}"
-    );
-    assert!(
-        combined.contains("\"rootApp\""),
-        "dependency graph task returned no graph payload:\n{combined}"
-    );
+        .expect("execute dependency graph task");
+    assert!(output.status.success(), "{label} failed: {output:?}");
+    String::from_utf8(output.stdout).expect("dependency graph output")
 }
 
 /// Every `(#set! tag "...")` a runnable query emits.
@@ -822,6 +821,10 @@ fn every_al_test_task_runs_the_test_beside_the_button() {
         .collect();
     assert!(!al_test.is_empty(), "no task is tagged al-test");
     for task in al_test {
+        assert_eq!(
+            task["cwd"], "$ZED_DIRNAME",
+            "the selected test can belong to any of several apps in the worktree"
+        );
         let args: Vec<&str> = task
             .get("args")
             .and_then(Value::as_array)

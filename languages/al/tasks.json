@@ -72,7 +72,7 @@
     "tags": ["al-doctor"]
   },
   {
-    "label": "AL: Setup Toolchain",
+    "label": "AL: Check Toolchain",
     "command": "al-explorer",
     "args": ["setup"],
     "tags": ["al-setup"]
@@ -119,7 +119,7 @@
   {
     "label": "AL: Dependency Graph",
     "command": "al-explorer",
-    "args": ["deps"],
+    "args": ["deps-graph", "--format", "dot"],
     "tags": ["al-deps"],
     "reveal": "always"
   },
@@ -240,6 +240,7 @@
     "label": "AL: Run Test $ZED_CUSTOM_method",
     "command": "al-explorer",
     "args": ["test-run", "$ZED_CUSTOM_codeunit", "--method", "$ZED_CUSTOM_method"],
+    "cwd": "$ZED_DIRNAME",
     "tags": ["al-test"],
     "reveal": "always"
   },

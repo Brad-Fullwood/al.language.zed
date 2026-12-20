@@ -33,6 +33,16 @@ files, snippets, themes, and JSON schemas for project files.
 | `tasks.json` | the AL task list Zed's task picker shows: compile, package, download symbols, authenticate, project-wide lint and format, dependency queries, project analysis reports, workspace fixups and test runs, all `al-explorer` subcommands. The tasks that connect to a cloud tenant ask for its GUID in their terminal (`--ask-tenant`). Work on the symbol or line under the cursor (subscribers of an event, the source of a subscriber, composed objects, impact, suggested events, sorting members) is a code lens or code action on that line instead, so it cannot run in the wrong place |
 | `runnables.scm` | one inline run button next to each procedure of a codeunit that has a `[Test]` attribute, with the attribute name in any case, tagged `al-test`. Other attributes on the same procedure, such as `[HandlerFunctions]` or `[TestPermissions]`, add no second button. The button runs the task `AL: Run Test <procedure name>` (`AL: Run Test $ZED_CUSTOM_method` in `tasks.json`), which passes the codeunit id and the procedure name (`$ZED_CUSTOM_codeunit`, `$ZED_CUSTOM_method`) to `al-explorer test-run --method`. The button appears only when the procedure name holds letters with their combining marks, digits, spaces, `_`, `-` and `.`, inside the double quotes of a quoted name, and does not start with `-`. A name with any other character gets no button. Zed runs the task as one command line through the user's shell, which reads the name, so the name rule keeps shell syntax out of that line, and a name that starts with `-` would read as an option of `al-explorer` |
 
+### Choosing the app and reading the output
+
+The inline test button starts in the [open file's directory](https://zed.dev/docs/tasks#variables).
+The CLI looks for the nearest parent with an `app.json`. This lets you run a single test in a
+worktree with several apps, even if two apps use the same codeunit ID.
+
+**AL: Dependency Graph** prints Graphviz DOT with an edge for each dependency. Use
+`al-explorer deps` for a list of direct dependencies. **AL: Check Toolchain** reports missing
+tools and prints the commands to install them.
+
 ### `al-explorer` must be on `PATH`
 
 `tasks.json` and `runnables.scm` are a pair: the runnable queries emit the `al-test` tag that task
