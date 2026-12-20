@@ -350,6 +350,21 @@ Run `make plugin-validate`. The local fixture checks upgrades, reuse,
 damaged and incomplete archives, bad pins, rollback, interrupted installs,
 concurrent sessions, external installations and the resolver search order.
 
+### Release v0.5.4, 20 December 2026
+
+Use plugin 0.1.3 to download v0.5.4 automatically. The tag itself predates
+the [checksum list](https://github.com/Brad-Fullwood/al.language.zed/releases/download/v0.5.4/binary-checksums.txt)
+and needs an existing installation or an explicit digest.
+
+GitHub attestations tied all eight listed assets to `release.yml` at
+`cc7df614`. The nine downloads matched GitHub's digests. All 30 files
+in the five archives matched the checksum list.
+
+On Linux x86_64, the installer handled an empty cache and two v0.5.3
+caches, one with a version marker and one without. All three ended
+with the same six files as the release archive. Each reused its verified
+copy when the download host was unreachable.
+
 ### Release v0.5.3, 20 December 2026
 
 Plugin 0.1.2 pins the [published checksum list](https://github.com/Brad-Fullwood/al.language.zed/releases/download/v0.5.3/binary-checksums.txt).
@@ -363,8 +378,7 @@ v0.5.2 cache and a v0.5.2 cache without a marker. All three ended with
 the same six files as the published archive. A second start reused each
 verified copy with the download host unreachable.
 
-Use plugin 0.1.2 for automatic downloads. The v0.5.3 tag predates the
-checksum pin. It requires an existing installation or an explicit digest.
+Plugin 0.1.2 added automatic downloads for v0.5.3 after the tag was cut.
 
 ### Release v0.5.2, 16 December 2026
 

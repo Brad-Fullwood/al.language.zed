@@ -32,7 +32,7 @@ This table records the completion run at `a4e7d5fe` on 29 July 2026 and
 subsequent fixture updates. Its verdicts apply to that run. The live test
 capture and replay results date from 16 December, after v0.5.1. See the
 [Corrections from the review of 12 December 2026](#corrections-from-the-review-of-12-december-2026).
-See [v0.5.3](#release-v053) for current installation results. Earlier results are in
+See [v0.5.4](#release-v054) for current installation results. Earlier results are in
 [Release v0.5.1 and the next candidate](#release-v051-and-the-next-candidate).
 
 | Area | Historical completion evidence | State at the time |
@@ -81,6 +81,47 @@ fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
 - **Clean release hygiene and publication.** `make release-dryrun` now has 22
   stages and CI on a push has ten jobs. The 13-stage run and the six-job CI
   run above are results for `a4e7d5fe` only.
+
+## Release v0.5.4
+
+[GitHub released v0.5.4](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.4)
+at `cc7df614` on 20 December 2026. All [10 CI jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/50582329878)
+and [13 release jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/50585050905)
+passed. The clean checkout passed all 22 release checks and 36 Microsoft
+toolchain tests.
+
+- On Linux x86_64, Zed installed the tag, downloaded the tools and reopened
+  offline. A separate profile refused a damaged bridge offline and repaired
+  it online. Both the language server and AL Tools in the local editor
+  matched the downloaded binaries.
+- The first hover over an ambiguous call took two seconds and returned
+  nothing on both versions. On the next five requests, v0.5.3 displayed
+  `None` each time and v0.5.4 left the hover empty. Zed still showed
+  `PostEntry(N: Integer)` on a known call and refused the ambiguous rename.
+  Parameter hints followed all 20 changes to the setting.
+- Zed resolved Customer table 18 and reported AL0132 on a missing method.
+  The corrected project compiled. An inline test ran in the selected app
+  when two apps used the same codeunit ID.
+- Native build flagged 14 of 14 defects and rejected 13. The missing
+  return produced a warning. Editor diagnostics caught five initially
+  and 13 after analysis settled. The clean control passed.
+
+### Indexing repeated procedure names
+
+With 10,000 files that each declared `Work`, the median time to index all
+files fell from 9.45 seconds on v0.5.3 to 1.22 seconds on v0.5.4. With
+a different four-character procedure name in each file, the medians
+were 1.32 and 1.42 seconds respectively.
+
+The test used the Linux x86_64 downloads, four CPU cores and three new
+daemon processes per version and project. It checked status every 200 ms
+until the server reported all 10,000 files and objects. The projects
+differed only in procedure names. The [release record](./campaign/findings/release-status-2026-12-20-v0.5.4.json)
+includes the individual timings. The [plugin tests](../plugin/TESTING.md#release-v054-20-december-2026)
+cover the download pin.
+
+Live Business Central tests, interactive debugging and the Zed gallery
+lifecycle were outside this patch check.
 
 ## Release v0.5.3
 
