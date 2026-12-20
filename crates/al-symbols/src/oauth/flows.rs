@@ -245,14 +245,26 @@ pub(super) async fn interactive_sign_in(
         Ok(tok) => return Ok(tok),
         Err(e) => {
             debug!(error = %e.log_text(), "Browser auth flow failed, trying device code");
-            on_message(&format!(
-                "Browser sign-in failed ({}), falling back to device code...",
-                e.log_text()
-            ));
+            on_message(&browser_fallback_message(&e));
         }
     }
 
     device_code_flow(client, tenant, auth, true, on_message).await
+}
+
+/// What the user reads when the browser sign-in fails and the device code
+/// sign-in follows.
+fn browser_fallback_message(error: &OAuthError) -> String {
+    match error {
+        OAuthError::NoBrowser(_) => format!(
+            "Browser sign-in is not possible: {}. Sign in with a device code instead: open the address below on any device and enter the code.",
+            error.log_text()
+        ),
+        other => format!(
+            "Browser sign-in failed ({}), falling back to device code...",
+            other.log_text()
+        ),
+    }
 }
 
 pub(super) async fn browser_auth_flow(
@@ -283,10 +295,7 @@ pub(super) async fn browser_auth_flow(
 
     on_message("Opening browser for BC sign-in...");
     if let Err(error) = open_browser(&auth_url) {
-        return Err(OAuthError::Protocol {
-            error: "no_browser".into(),
-            description: error.to_string(),
-        });
+        return Err(OAuthError::NoBrowser(error));
     }
 
     let code = tokio::time::timeout(
@@ -571,6 +580,24 @@ async fn read_device_code_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_browser_names_the_cause_and_the_device_code_step() {
+        let message =
+            browser_fallback_message(&OAuthError::NoBrowser(al_types::OpenUrlError::NoDisplay));
+        assert!(!message.contains("unknown code"), "{message}");
+        assert!(
+            message.contains("no web browser could be opened"),
+            "{message}"
+        );
+        assert!(
+            message.contains("DISPLAY and WAYLAND_DISPLAY are both unset"),
+            "{message}"
+        );
+        assert!(message.contains("device code"), "{message}");
+        let other = browser_fallback_message(&OAuthError::Expired);
+        assert!(other.starts_with("Browser sign-in failed ("), "{other}");
+    }
 
     /// Collects everything a `tracing_subscriber::fmt` subscriber writes.
     #[derive(Clone, Default)]
