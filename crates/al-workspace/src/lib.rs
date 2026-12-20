@@ -1795,6 +1795,29 @@ fn virtual_file_symbols(workspace: &Workspace, path: &Path) -> Option<Arc<[Strin
     found
 }
 
+/// The last parse of an open buffer, captured while the caller holds the
+/// generation write guard. Applying the edit clears the document's tree.
+pub struct PreviousParse {
+    text: Arc<String>,
+    tree: tree_sitter::Tree,
+    symbols: Arc<[String]>,
+}
+
+impl PreviousParse {
+    pub fn capture(workspace: &Workspace, uri: &url::Url) -> Option<Self> {
+        let (text, version) = workspace.documents.get_text_and_version(uri)?;
+        let tree = workspace
+            .documents
+            .get_cached_tree_at_version(uri, version)?;
+        let symbols = workspace.documents.preprocessor_symbols(uri);
+        Some(Self {
+            text,
+            tree,
+            symbols,
+        })
+    }
+}
+
 /// Update workspace index and document cache when a file is opened or changed.
 ///
 /// Parses the text exactly once, warms the document cache with the resulting
@@ -1805,6 +1828,17 @@ fn virtual_file_symbols(workspace: &Workspace, path: &Path) -> Option<Arc<[Strin
 /// If `uri` is not a `file://` URI, the full composed symbol cache is invalidated
 /// as a safe fallback.
 pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
+    on_document_edit(workspace, uri, text, None);
+}
+
+/// Publish an edit with a parse captured before the document store changed.
+/// Keep the generation write guard from capture through publication.
+pub fn on_document_edit(
+    workspace: &Workspace,
+    uri: &url::Url,
+    text: &str,
+    previous: Option<PreviousParse>,
+) {
     let symbols = uri
         .to_file_path()
         .map(|path| {
@@ -1815,12 +1849,17 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
     workspace
         .documents
         .set_preprocessor_symbols(uri, symbols.clone());
-    let result = al_syntax::AlParser::parse_quick_with_symbols(text, &symbols);
+    // The external scanner does not store app.json symbols in the tree.
+    let previous = previous.filter(|old| old.symbols == symbols);
+    let tree = match previous {
+        Some(old) => {
+            al_syntax::AlParser::parse_editor_tree(text, &symbols, Some((&old.text, old.tree)))
+        }
+        None => al_syntax::AlParser::parse_editor_tree(text, &symbols, None),
+    };
 
     let version = workspace.documents.get_version(uri).unwrap_or(0);
-    workspace
-        .documents
-        .cache_tree(uri, version, result.tree.clone());
+    workspace.documents.cache_tree(uri, version, tree.clone());
 
     // Capture procedure names before re-indexing to distinguish topology
     // changes from body-only edits.
@@ -1840,7 +1879,7 @@ pub fn on_document_change(workspace: &Workspace, uri: &url::Url, text: &str) {
 
         workspace
             .file_index
-            .add_file_with_tree(path.clone(), text.to_string(), result.tree);
+            .add_file_with_tree(path.clone(), text.to_string(), tree);
 
         let new_identity = file_object_identities(workspace, &path);
         for (_, _, name) in previous_identity.iter().chain(&new_identity) {

@@ -1,6 +1,6 @@
 //! Tree-sitter parser wrapper for AL.
 
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{InputEdit, Language, Parser, Point, Tree};
 
 /// The AL grammar, from the canonical `tree-sitter-al` binding crate.
 pub fn language() -> Language {
@@ -67,6 +67,7 @@ pub const ALC_MISSING_SEMICOLON_MESSAGE: &str =
 pub const ALC_EXPECTED_TOKEN_CODE: &str = "AL0104";
 
 thread_local! {
+    static PARSER: std::cell::RefCell<AlParser> = std::cell::RefCell::new(AlParser::new());
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -86,23 +87,44 @@ impl AlParser {
         Self { parser }
     }
 
+    fn parse_tree(&mut self, text: &str, previous: Option<&Tree>) -> Tree {
+        if previous.is_none() {
+            PARSES.with(|parses| parses.set(parses.get() + 1));
+        }
+        self.parser
+            .parse(text, previous)
+            .expect("tree-sitter parse must succeed without timeout or cancellation")
+    }
+
     pub fn parse(&mut self, text: &str) -> ParseResult {
-        PARSES.with(|parses| parses.set(parses.get() + 1));
-        let tree = self
-            .parser
-            .parse(text, None)
-            .expect("tree-sitter parse must succeed without timeout or cancellation");
+        let tree = self.parse_tree(text, None);
         let errors = collect_errors(&tree, text.as_bytes());
         ParseResult { tree, errors }
     }
 
     pub fn parse_incremental(&mut self, text: &str, old_tree: &Tree) -> ParseResult {
-        let tree = self
-            .parser
-            .parse(text, Some(old_tree))
-            .expect("tree-sitter incremental parse must succeed without timeout or cancellation");
+        let tree = self.parse_tree(text, Some(old_tree));
         let errors = collect_errors(&tree, text.as_bytes());
         ParseResult { tree, errors }
+    }
+
+    /// Parse only the tree needed to update the index. Diagnostics read errors
+    /// from the cached tree later, after their debounce.
+    ///
+    /// `previous` is the preceding source and its tree, parsed with the same
+    /// preprocessor symbols. A different symbol set requires a fresh parse.
+    pub fn parse_editor_tree<S: AsRef<str>>(
+        text: &str,
+        symbols: &[S],
+        previous: Option<(&str, Tree)>,
+    ) -> Tree {
+        let edited = previous.map(|(old, mut tree)| {
+            tree.edit(&changed_span(old, text));
+            tree
+        });
+        tree_sitter_al::with_preprocessor_symbols(symbols, || {
+            PARSER.with_borrow_mut(|parser| parser.parse_tree(text, edited.as_ref()))
+        })
     }
 
     /// Parse with `symbols` defined, such as the `preprocessorSymbols` of the
@@ -139,16 +161,48 @@ impl AlParser {
     /// Preferred over `AlParser::new()` + `parse()` in hot paths where the parser
     /// is used once and discarded.
     pub fn parse_quick(text: &str) -> ParseResult {
-        thread_local! {
-            static PARSER: std::cell::RefCell<AlParser> = std::cell::RefCell::new(AlParser::new());
-        }
-        PARSER.with(|p| p.borrow_mut().parse(text))
+        PARSER.with_borrow_mut(|parser| parser.parse(text))
     }
 
     /// [`Self::parse_quick`] with `symbols` defined, see
     /// [`Self::parse_with_symbols`].
     pub fn parse_quick_with_symbols<S: AsRef<str>>(text: &str, symbols: &[S]) -> ParseResult {
         tree_sitter_al::with_preprocessor_symbols(symbols, || Self::parse_quick(text))
+    }
+}
+
+// LSP ranges address the rope in UTF-16 and a batch can span several
+// intermediate versions. Tree-sitter takes one byte range in the old and
+// final normalized sources. Cover the entire changed span with one edit.
+fn changed_span(old: &str, new: &str) -> InputEdit {
+    fn advance(start: Point, text: &str) -> Point {
+        match text.rsplit_once('\n') {
+            Some((_, tail)) => Point::new(start.row + text.matches('\n').count(), tail.len()),
+            None => Point::new(start.row, start.column + text.len()),
+        }
+    }
+    let prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start_byte = old.floor_char_boundary(prefix);
+    let suffix = old[start_byte..]
+        .bytes()
+        .rev()
+        .zip(new[start_byte..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end_byte = old.ceil_char_boundary(old.len() - suffix);
+    let new_end_byte = new.len() - (old.len() - old_end_byte);
+    let start_position = advance(Point::new(0, 0), &old[..start_byte]);
+    InputEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_position,
+        old_end_position: advance(start_position, &old[start_byte..old_end_byte]),
+        new_end_position: advance(start_position, &new[start_byte..new_end_byte]),
     }
 }
 
@@ -507,6 +561,47 @@ pub fn missing_semicolon_insert_byte_at(tree: &Tree, error_start_byte: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_edits_match_a_fresh_tree_including_byte_positions_and_recovery() {
+        let symbols = ["ACTIVE"];
+        let mut source = "codeunit 50100 Posting\r\n{\r\n#if ACTIVE\r\n    procedure Work()\r\n    begin\r\n        Message('😀 café');\r\n    end;\r\n#endif\r\n}\r\n".to_string();
+        let mut tree = AlParser::parse_editor_tree(&source, &symbols, None);
+        for (old, replacement) in [
+            ("😀 café", "😃 CAFÉ"),
+            ("CAFÉ", "CAFE\r\n// extra"),
+            ("CAFE\r\n// extra", "café"),
+            ("');", "')"),
+            ("')", "');"),
+            ("#if ACTIVE", "#if UNKNOWN"),
+            ("Work", "Calculate"),
+            ("#if UNKNOWN", "#if ACTIVE"),
+            ("codeunit", "// preface\ncodeunit"),
+            ("// preface\n", ""),
+            ("}\r\n", "}"),
+            ("}", "}\n// tail"),
+        ] {
+            assert!(source.contains(old));
+            let next = source.replacen(old, replacement, 1);
+            let edited = AlParser::parse_editor_tree(&next, &symbols, Some((&source, tree)));
+            let fresh = AlParser::parse_quick_with_symbols(&next, &symbols);
+            let nodes = |tree: &Tree| {
+                let mut rows = Vec::new();
+                crate::walk_tree(tree.root_node(), &mut |node| {
+                    rows.push((node.kind_id(), node.range(), node.is_missing()));
+                });
+                rows
+            };
+            assert_eq!(nodes(&edited), nodes(&fresh.tree), "{next}");
+            let errors = AlParser::errors_from_tree(&edited, next.as_bytes());
+            assert!(errors
+                .iter()
+                .map(|e| (&e.message, e.range, e.code))
+                .eq(fresh.errors.iter().map(|e| (&e.message, e.range, e.code))));
+            tree = edited;
+            source = next;
+        }
+    }
 
     #[test]
     fn test_parse_empty_string() {

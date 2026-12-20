@@ -223,6 +223,78 @@ mod workspace_lifecycle_tests {
     }
 
     #[test]
+    fn editor_reuses_only_the_previous_document_tree_with_matching_symbols() {
+        use al_source::documents::TextChange;
+        use al_syntax::parser::parses_on_this_thread;
+        let workspace = make_workspace();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Posting.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        let source = "codeunit 50100 Posting\n{\n#if ACTIVE\n    procedure ActiveOnly() begin end;\n#endif\n    procedure BeforeEdit() begin end;\n}";
+        let docs = &workspace.documents;
+        docs.open_with_client_version(uri.clone(), source.into(), 1)
+            .unwrap();
+        assert!(PreviousParse::capture(&workspace, &uri).is_none());
+        on_document_change(&workspace, &uri, source);
+
+        let replace = |version, text: &str| {
+            docs.apply_versioned_changes_and_get(
+                &uri,
+                version,
+                &[TextChange {
+                    range: None,
+                    text: text.into(),
+                }],
+            )
+            .unwrap()
+            .0
+        };
+        let previous = PreviousParse::capture(&workspace, &uri).unwrap();
+        let edited = replace(2, &source.replace("BeforeEdit", "AfterEdit"));
+        let before = parses_on_this_thread();
+        on_document_edit(&workspace, &uri, &edited, Some(previous));
+        assert_eq!(parses_on_this_thread(), before);
+        assert!(workspace
+            .file_index
+            .lookup_procedures("BeforeEdit")
+            .is_none());
+        assert!(workspace
+            .file_index
+            .lookup_procedures("AfterEdit")
+            .is_some());
+        assert_eq!(
+            workspace.file_index.cached_parse_entry(&path).unwrap().0,
+            *edited
+        );
+
+        // An older tree from the same document version can describe the
+        // other preprocessor branch. The manifest now defines no symbols.
+        let old_symbols: Arc<[String]> = vec!["ACTIVE".into()].into();
+        docs.set_preprocessor_symbols(&uri, Arc::clone(&old_symbols));
+        let tree = al_syntax::AlParser::parse_quick_with_symbols(&edited, &old_symbols).tree;
+        docs.cache_tree(&uri, docs.get_version(&uri).unwrap(), tree);
+        let previous = PreviousParse::capture(&workspace, &uri).unwrap();
+        let current = replace(3, &format!("{edited}\n// next"));
+        let before = parses_on_this_thread();
+        on_document_edit(&workspace, &uri, &current, Some(previous));
+        assert_eq!(parses_on_this_thread(), before + 1);
+        assert!(docs.preprocessor_symbols(&uri).is_empty());
+        let fresh = al_syntax::AlParser::parse_quick(&current).tree;
+        let cached = docs.get_cached_tree(&uri).unwrap();
+        assert_eq!(cached.root_node().to_sexp(), fresh.root_node().to_sexp());
+        assert_eq!(
+            workspace
+                .file_index
+                .cached_parse_entry(&path)
+                .unwrap()
+                .1
+                .root_node()
+                .to_sexp(),
+            fresh.root_node().to_sexp()
+        );
+    }
+
+    #[test]
     fn object_identity_change_invalidates_old_and_new_composition_and_graph() {
         let workspace = make_workspace();
         workspace.symbols.add_entries(&[

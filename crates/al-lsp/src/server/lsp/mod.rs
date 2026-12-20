@@ -1760,6 +1760,7 @@ impl LanguageServer for AlLsp {
         // interleave handlers under load) applies a later keystroke between the
         // mutation and the read, feeding a version-skewed snapshot into the
         // debounced diagnostics task.
+        let previous = al_workspace::PreviousParse::capture(&self.workspace, &uri);
         match self.workspace.documents.apply_versioned_changes_and_get(
             &uri,
             client_version,
@@ -1769,7 +1770,7 @@ impl LanguageServer for AlLsp {
                 // The file's last Microsoft diagnostics stay until the
                 // debounced pass replaces them, so they do not blink out on
                 // every keystroke.
-                // `on_document_change` reparses the document, clones its text
+                // `on_document_edit` reparses the document, clones its text
                 // and rebuilds this file's index entries. On a 10k-line AL file
                 // that is milliseconds of CPU per keystroke, and running it
                 // here occupied the tokio worker that also drives every other
@@ -1780,10 +1781,11 @@ impl LanguageServer for AlLsp {
                 let reindex_uri = uri.clone();
                 let reindex_text = Arc::clone(&text_arc);
                 if let Err(error) = tokio::task::spawn_blocking(move || {
-                    al_workspace::on_document_change(
+                    al_workspace::on_document_edit(
                         &reindex_workspace,
                         &reindex_uri,
                         &reindex_text,
+                        previous,
                     );
                 })
                 .await
