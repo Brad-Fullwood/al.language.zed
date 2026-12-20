@@ -1,14 +1,16 @@
 # AL editor and test performance, 20 December 2026
 
-On a synthetic 2,500-file project, finding two references to a procedure took
-9.3 ms at the median, down from 507 ms. Repeated catalog queries also got
-faster because the daemon can answer them without reading every AL file.
+In the editor profile on a 2,500-file fixture, finding two references took
+9.3 ms at the median, down from 507 ms. The daemon answered repeated
+catalog queries faster in a separate debug build because those queries
+no longer read every AL file.
 Requests that need current source still pay for finding edits on disk.
 
 These are development comparisons on a shared Linux machine. Each experiment
 isolates a different change. Times are wall-clock milliseconds unless marked
 CPU. The editor tests use native stdio without the Microsoft bridge. They
-exclude Zed rendering, network calls and Business Central.
+exclude Zed rendering, network calls and Business Central. With ten samples,
+the nearest-rank p95 is the slowest observation.
 
 ## Editing in a running server
 
@@ -32,7 +34,10 @@ mixed results. In 12 files the median hover time rose from 1.26 to 1.35 ms.
 All 82 additional hover pairs matched. In a single-core repeat, the median
 time after an edit near the end rose from 125 to 146 ms, while CPU time
 fell from 90 to 70 ms. Two runs on four cores favored the newer build.
-Thread scheduling accounts for some of the difference.
+A separate run on four cores measured time waiting for a CPU. In the
+slowest edit, the new build took 643 ms of wall time and 132 ms of process
+CPU time. Its busiest thread waited 391 ms to run. The original trials had
+no scheduler counters, so we cannot attribute each slow response to a cause.
 
 In a separate 320-local-procedure fixture, an edit near the end let the
 parser reuse only two of 321 unchanged procedures. The grammar has two ways
@@ -63,7 +68,23 @@ A separate change in `425b856a` corrected that resolver. In the same sequence
 of 143 lenses, 37 counts changed as expected and the other 106 stayed the
 same. Two calls to overloads with zero and one argument now count once each.
 Navigation also found the declaration at all 13 cursor positions in a name
-with an escaped quote, up from zero.
+with an escaped quote, up from zero. A later safety check in `8df8c530`
+stops a rename that could leave an unresolved caller behind. CodeLens
+omits a zero when calls to those overloads cannot be counted reliably.
+
+### When every file mentions the name
+
+A second fixture put the same name in all 400 files. There were 199 external
+callers, one local call and 200 tables with the name in a comment. The server
+had to check every file. Both builds returned counts of 200 and zero on all
+24 paired requests. In two runs with launch order reversed, the first query
+took 443 and 711 ms before the change, and 415 and 234 ms after it.
+
+The ten warm queries had a median of 1.62 ms before and 0.61 ms after.
+Ten queries after an edit had a median of 10.47 ms before and 8.41 ms after.
+The slowest edit rose from 18.05 to 23.80 ms, and median process CPU time
+after edits rose from 5.42 to 5.87 ms. The name filter saves little work
+when every file is a candidate.
 
 ### Replacing the procedure index
 
@@ -151,6 +172,13 @@ The five Microsoft packages in the BC 29.1 check contain different amounts
 of source. Both builds resolved Customer table 18. Initial loading from the
 disk cache fell from 2,743 to 787 ms. Refreshing an already populated index
 rose from 792 to 936 ms, including a CPU increase from 421 to 493 ms.
+
+A longer check used the same five packages. Each run loaded all 11,460
+symbols, refreshed the index three times and read its inventory twice
+after each pass. Across six runs per build, the median total fell from
+8.73 to 1.83 seconds. Median process CPU time fell from 8.11 to 1.66
+seconds. Both builds resolved Customer table 18 after every load.
+
 The separate 65-package test verifies that eviction from the 64-entry
 source cache cannot change the reported availability of embedded source.
 

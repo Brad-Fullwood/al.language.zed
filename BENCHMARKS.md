@@ -3,6 +3,9 @@
 See the [20 December development measurements](Docs/campaign/findings/performance-2026-12-20.md)
 for editor latency, test runs and package loading. Each comparison isolates a
 change during development. The figures below refer to the versions shown.
+The July LSP and symbol runs checked their warmup replies. They predate
+validation of each timed reply, so the recorded times alone cannot show
+that every query returned the expected result.
 
 The 2026-07-26 benchmark set is a clean-commit, release-binary comparison
 against the Microsoft AL toolchain shipped in `ms-dynamics-smb.al`
