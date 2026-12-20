@@ -247,10 +247,15 @@ carries `pid=<id>` after the timestamp, so the lines of one process can be picke
 shows the scheme, host and port of a feed or server URL. It omits user details, paths, queries
 and fragments. HTTP errors use the same shortened URL. A sign-in message, which can hold a
 device code, goes to the editor (`window/showMessage`), the `messages` of an `authenticate`
-answer or a terminal on stderr. The log records only that a message was sent. With no terminal, daemon
-login, debug requests and server symbol downloads use the sign-in cache and can refresh it.
-If sign-in is needed,
-run `al-explorer authenticate login --ask-tenant` in a terminal and retry the request.
+answer or a terminal on stderr. The log records only that a message was sent.
+
+The daemon uses a supplied token or a cached sign-in for debugging, snapshots,
+live tests and environment version checks. It can refresh the cache during
+those requests. It never opens a login prompt for them. Daemon login and
+server symbol downloads also use the cache when the daemon has no terminal.
+If sign-in is needed, run `al-explorer authenticate login --ask-tenant` in a terminal
+and retry the request.
+
 A daemon request that does not decode
 is logged by the class and position of the error and its numeric id. State that
 belongs to one project, such as `test-results.json`, lives in `$XDG_DATA_HOME/al-lsp/<hash of the

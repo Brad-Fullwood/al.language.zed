@@ -406,7 +406,6 @@ pub(super) async fn acquire_bc_token(
     match al_bc::http_auth::access_token_for_tenant(Some(&config.tenant)) {
         Ok(Some(token)) => Ok(token),
         Ok(None) => {
-            let sign_in = debug_sign_in_mode();
             let client = reqwest::Client::new();
             let settings = workspace
                 .project
@@ -433,11 +432,10 @@ pub(super) async fn acquire_bc_token(
                 &client,
                 &config.tenant,
                 &settings,
-                sign_in,
-                // The text can hold a sign-in code or the Entra error. It
-                // goes to stderr only when that is a terminal, and the log
-                // records only that there was one.
-                crate::server::daemon::build_dispatch::announce_sign_in,
+                // CLI and MCP callers receive one response after this operation.
+                // Neither can answer a sign-in prompt during a debug request.
+                al_symbols::oauth::SignInMode::CachedOnly,
+                super::build_dispatch::announce_sign_in,
             )
             .await
             .map_err(token_failure)
@@ -449,30 +447,21 @@ pub(super) async fn acquire_bc_token(
     }
 }
 
-/// A tokenless CLI request cannot answer a prompt, even if the daemon
-/// has a terminal. Other callers can use the standard daemon sign-in
-/// policy, which allows a prompt only when stderr can show the code.
-fn debug_sign_in_mode() -> al_symbols::oauth::SignInMode {
-    if al_bc::http_auth::daemon_request_lacks_access_token() {
-        al_symbols::oauth::SignInMode::CachedOnly
-    } else {
-        super::build_dispatch::daemon_sign_in_mode()
-    }
-}
-
-/// The answer for a failed token request. Only "no cached sign-in" becomes
-/// MissingCredentials, which tells the caller to pass credentials. A failed
-/// refresh or a configuration error keeps its own text.
+/// A cache miss needs an interactive login. A failed refresh or
+/// configuration error keeps its own explanation.
 fn token_failure(error: al_symbols::oauth::OAuthError) -> (i32, String) {
     use al_protocol::jsonrpc::error_codes;
     match error {
         al_symbols::oauth::OAuthError::SignInRequired => (
             error_codes::INVALID_PARAMS,
-            al_bc::bc_client::BcClientError::MissingCredentials.to_string(),
+            super::build_dispatch::sign_in_failure(&error),
         ),
         error => (
             error_codes::INTERNAL_ERROR,
-            format!("Business Central authentication failed: {error}"),
+            format!(
+                "Business Central authentication failed: {}",
+                error.log_text()
+            ),
         ),
     }
 }
@@ -1440,33 +1429,22 @@ pub(super) async fn dispatch_debug(
 mod token_failure_tests {
     use super::token_failure;
 
-    /// Outside the task-local CLI request scope, debugger calls still
-    /// need a terminal to show a device code before the request returns.
     #[test]
-    fn debugger_sign_in_outside_a_cli_request_needs_a_terminal() {
-        use al_symbols::oauth::SignInMode;
-        use std::io::IsTerminal;
-        assert!(!al_bc::http_auth::daemon_request_lacks_access_token());
-        let expected = if std::io::stderr().is_terminal() {
-            SignInMode::Auto
-        } else {
-            SignInMode::CachedOnly
-        };
-        assert_eq!(super::debug_sign_in_mode(), expected);
-    }
-
-    #[test]
-    fn only_a_missing_cached_sign_in_reads_as_missing_credentials() {
+    fn only_a_missing_cached_sign_in_requests_interactive_login() {
         use al_protocol::jsonrpc::error_codes;
         use al_symbols::oauth::OAuthError;
 
-        assert_eq!(
-            token_failure(OAuthError::SignInRequired),
-            (
-                error_codes::INVALID_PARAMS,
-                al_bc::bc_client::BcClientError::MissingCredentials.to_string()
-            )
+        let (code, message) = token_failure(OAuthError::SignInRequired);
+        assert_eq!(code, error_codes::INVALID_PARAMS);
+        assert!(
+            message.contains("no cached Business Central sign-in"),
+            "{message}"
         );
+        assert!(
+            message.contains("al-explorer authenticate login --ask-tenant"),
+            "{message}"
+        );
+        assert!(!message.contains("daemon-shutdown"), "{message}");
 
         let (code, message) = token_failure(OAuthError::Other(
             "BC_CLIENT_ID must be a well-formed GUID".to_string(),
@@ -1862,9 +1840,8 @@ mod acquire_bc_token_tests {
     }
 
     /// A daemon request with no credentials, no environment token and no cached
-    /// sign-in is answered with MissingCredentials at once. It used to start a
-    /// browser sign-in nobody could answer and ran into the CLI's 30 s deadline
-    ///.
+    /// sign-in must tell the caller how to log in without starting a browser
+    /// flow that the caller cannot answer.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_request_without_credentials_and_without_a_cached_sign_in_fails_at_once() {
@@ -1918,8 +1895,11 @@ mod acquire_bc_token_tests {
             .await
             .expect_err("no credential anywhere");
         assert_eq!(code, al_protocol::jsonrpc::error_codes::INVALID_PARAMS);
-        assert!(message.contains("Missing credentials"), "{message}");
-        assert!(message.contains("daemon-shutdown"), "{message}");
+        assert!(
+            message.contains("al-explorer authenticate login --ask-tenant"),
+            "{message}"
+        );
+        assert!(!message.contains("daemon-shutdown"), "{message}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
