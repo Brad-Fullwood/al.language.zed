@@ -32,7 +32,7 @@ This table records the completion run at `a4e7d5fe` on 29 July 2026 and
 subsequent fixture updates. Its verdicts apply to that run. The live test
 capture and replay results date from 16 December, after v0.5.1. See the
 [Corrections from the review of 12 December 2026](#corrections-from-the-review-of-12-december-2026).
-See [v0.5.2](#release-v052) for current installation results. Earlier results are in
+See [v0.5.3](#release-v053) for current installation results. Earlier results are in
 [Release v0.5.1 and the next candidate](#release-v051-and-the-next-candidate).
 
 | Area | Historical completion evidence | State at the time |
@@ -81,6 +81,40 @@ fixes are in [review-2026-12-12.md](./campaign/findings/review-2026-12-12.md).
 - **Clean release hygiene and publication.** `make release-dryrun` now has 22
   stages and CI on a push has ten jobs. The 13-stage run and the six-job CI
   run above are results for `a4e7d5fe` only.
+
+## Release v0.5.3
+
+[GitHub released v0.5.3](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.3)
+at `ea563a23` on 20 December 2026. All [10 CI jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/50571515677)
+and [13 release jobs](https://github.com/Brad-Fullwood/al.language.zed/actions/runs/50573333368)
+passed. The workflow ran the packaged tools on each of the five platforms.
+All 22 local release stages and 36 Microsoft toolchain checks passed.
+After an interruption during the WebAssembly build, checks resumed at
+stage 18 on the same clean revision.
+
+1. On Linux x86_64, Zed installed the tagged checkout, downloaded its
+   tools and reopened offline. In a separate profile, changing one byte
+   of the bridge prevented offline startup. With network access, Zed
+   repaired the cache and launched the server. All six files matched the
+   release archive.
+2. With five Microsoft packages and compiler 18.1.43.24897, Zed showed
+   Customer table 18 and AL0132 on a missing method. The corrected
+   project compiled. The inline test ran in the selected app when two
+   apps used the same codeunit ID.
+3. On the accuracy fixture with six packages and compiler 18.0.43.1464,
+   native build flagged all 14 defects and rejected 13. The missing return
+   produced a warning. The editor flagged five on its first response and
+   13 after analysis settled. The compiler rejected 13. The clean control
+   passed. The narrower native check flagged two.
+
+[Release status](./campaign/findings/release-status-2026-12-20.json)
+records the counts. See [plugin verification](../plugin/TESTING.md#release-v053-20-december-2026)
+and [measurements on the published binaries](./campaign/findings/performance-2026-12-20.md#published-linux-binaries).
+
+If two overloads take the same number of arguments, rename can refuse
+the operation and the compiler bridge can show `None` on hover. This
+release did not repeat the live Business Central or interactive debug
+checks. The gallery lifecycle remains open in [issue 40](https://github.com/Brad-Fullwood/al.language.zed/issues/40).
 
 ## Release v0.5.2
 

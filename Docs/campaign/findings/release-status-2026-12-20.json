@@ -1,0 +1,81 @@
+{
+  "asOf": "2026-12-20",
+  "published": {
+    "tag": "v0.5.3",
+    "revision": "ea563a2381443406c10f047a9fda4ca4a91b872a",
+    "ciRun": 50571515677,
+    "ciJobsPassed": 10,
+    "releaseRun": 50573333368,
+    "releaseJobsPassed": 13,
+    "verifiedAssetDigests": 9,
+    "verifiedAttestations": 8,
+    "verifiedExtractedFiles": 30,
+    "testedArchives": 5,
+    "localChecks": {
+      "releaseDryRunStages": 22,
+      "resumedAtStage": 18,
+      "microsoftContractsPassed": 36
+    },
+    "zedLinuxX86_64": {
+      "cleanTagInstall": "passed",
+      "offlineRestart": "passed",
+      "damagedCacheOffline": "refused",
+      "onlineRepair": "passed",
+      "customerHover": "Table 18",
+      "compilerDiagnostic": "AL0132",
+      "correctedProjectCompiled": true,
+      "inlineTest": "passed",
+      "compiler": "18.1.43.24897",
+      "microsoftPackages": 5
+    },
+    "pluginPinVersion": "0.1.2",
+    "binaryChecksumsSha256": "e713c962ba5fa5cb464362f11a0146de272dd6eb8bddf00b548853735f63df6b",
+    "accuracy": {
+      "compiler": "18.0.43.1464",
+      "microsoftPackages": 6,
+      "invalidCases": 14,
+      "validControls": 1,
+      "totals": {
+        "alc": {
+          "caught": 13,
+          "total": 14,
+          "false_positive": false,
+          "warning_only": 0,
+          "rejected": 13
+        },
+        "al_lsp": {
+          "caught": 13,
+          "total": 14,
+          "false_positive": false,
+          "warning_only": 0,
+          "rejected": null,
+          "first_caught": 5,
+          "first_false_positive": false
+        },
+        "native_build": {
+          "caught": 14,
+          "total": 14,
+          "false_positive": false,
+          "warning_only": 1,
+          "rejected": 13
+        },
+        "native_check": {
+          "caught": 2,
+          "total": 14,
+          "false_positive": false,
+          "warning_only": 1,
+          "rejected": null
+        }
+      }
+    },
+    "unverifiedOnTag": [
+      "liveContract",
+      "interactiveDebugging",
+      "galleryLifecycle"
+    ],
+    "knownLimits": [
+      "sameArityOverloadHover",
+      "largeWorkspaceColdReadiness"
+    ]
+  }
+}

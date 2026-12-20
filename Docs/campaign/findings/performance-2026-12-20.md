@@ -195,3 +195,59 @@ and consistent targets. The integer benchmark measures arithmetic separately
 from formatting. The archive benchmark covers initial reads and repeated
 access through the source cache. The [July data](../../../BENCHMARKS.md)
 predates these checks.
+
+## Published Linux binaries
+
+The comparison below uses the Linux x86_64 downloads from
+[v0.5.2](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.2)
+and [v0.5.3](https://github.com/Brad-Fullwood/al.language.zed/releases/tag/v0.5.3).
+Repeated requests and local test routing improved. The first complete
+index of the 10,000-file project took longer.
+
+### Daemon and test routing
+
+Both versions ran on the same four logical CPUs. The project contained
+one package and one small codeunit per file. Each of four launches per
+version used fresh application caches. The table reports median wall time
+in milliseconds. For rules and packages it gives the median of four runs
+of 20 sequential requests each.
+
+| Operation | 400 files, v0.5.2 | 400 files, v0.5.3 | 10,000 files, v0.5.2 | 10,000 files, v0.5.3 |
+|---|---:|---:|---:|---:|
+| Start to first complete package list | 56.42 | 52.70 | 4,557 | 5,525 |
+| List rules again | 2.46 | 0.10 | 72.02 | 0.14 |
+| List packages again | 2.31 | 0.12 | 72.80 | 0.14 |
+| First test classification | 46.36 | 26.66 | 1,285 | 778 |
+| Classify after an unrelated comment | 33.48 | 13.38 | 932 | 380 |
+| Classify after adding `Commit()` | 33.43 | 12.62 | 925 | 377 |
+| Classify after removing `Commit()` | 33.08 | 13.26 | 926 | 376 |
+
+At 10,000 files, median resident memory at the first package reply fell
+from 235,320 to 160,446 KiB. The routing rows come from two separate
+launches per version with five edit cycles each. The first classification
+has two observations. Each edit row has ten. The slowest comment edit
+took 961 ms on v0.5.2 and 392 ms on v0.5.3. Both builds chose local
+execution after a comment, Business Central after `Commit()` and local
+execution after removal. The decisions and reasons matched. No test ran
+against a tenant.
+
+Three more starts per version measured when `status` reported all 10,000
+files. The first reply arrived in about 12 ms on both versions and listed
+zero files. The median time to the complete count rose from 5.17 to 6.72
+seconds. Linux directory events showed the earlier build opening the
+source root on all 60 rule requests and all 60 package requests. The new
+build opened it on none of those requests. Both opened it for every
+`status` request. Median warm `status` time was 74.6 and 76.8 ms respectively.
+
+### Editor and cache
+
+On 400 files with 199 external callers, both servers counted 200
+references including the local call. The two first CodeLens requests
+took 159 and 163 ms on v0.5.2, then 83 and 84 ms on v0.5.3. Across ten
+edits the median was 3.42 and 3.53 ms respectively. Each version ran
+first once. These requests used native stdio.
+
+With networking disabled and a populated cache, the median interval
+from launching Zed to starting the verified server was 610 ms on v0.5.2
+and 520 ms on v0.5.3 across three launches per build. This includes
+editor startup. It does not measure checksum time separately.

@@ -350,6 +350,22 @@ Run `make plugin-validate`. The local fixture checks upgrades, reuse,
 damaged and incomplete archives, bad pins, rollback, interrupted installs,
 concurrent sessions, external installations and the resolver search order.
 
+### Release v0.5.3, 20 December 2026
+
+Plugin 0.1.2 pins the [published checksum list](https://github.com/Brad-Fullwood/al.language.zed/releases/download/v0.5.3/binary-checksums.txt).
+The SHA-256 digest, GitHub asset metadata and entry in `checksums.txt`
+agreed. GitHub attestations linked all eight listed assets to
+`release.yml` at `v0.5.3`, commit `ea563a23`. All 30 files in the five
+archives matched the list.
+
+On Linux x86_64, the installer started from an empty cache, a managed
+v0.5.2 cache and a v0.5.2 cache without a marker. All three ended with
+the same six files as the published archive. A second start reused each
+verified copy with the download host unreachable.
+
+Use plugin 0.1.2 for automatic downloads. The v0.5.3 tag predates the
+checksum pin. It requires an existing installation or an explicit digest.
+
 ### Release v0.5.2, 16 December 2026
 
 Plugin 0.1.1 pins the SHA-256 of the published `binary-checksums.txt`.

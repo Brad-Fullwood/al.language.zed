@@ -61,12 +61,12 @@ AL_PIN_RELEASE_TAG="${AL_PIN_RELEASE_TAG:-$AL_RELEASE_TAG}"
 #
 # The attestation step checks that the file came out of release.yml, which
 # attests every name in checksums.txt, binary-checksums.txt included. The
-# v0.5.2 listing below was checked that way: its attestation names
-# release.yml at refs/tags/v0.5.2 and commit 1440f47b. Set
+# v0.5.3 listing below was checked that way: its attestation names
+# release.yml at refs/tags/v0.5.3 and commit ea563a23. Set
 # AL_PIN_RELEASE_TAG and AL_PIN_CHECKSUMS_SHA256 together to trust another
 # release: a tag override needs the digest of that tag's listing.
-AL_SHIPPED_PIN_TAG="v0.5.2"
-AL_SHIPPED_PIN_SHA256="e45dd151aee243fa4acd1ceedaf4023c196747ef57b625b71c7251ee6df46297"
+AL_SHIPPED_PIN_TAG="v0.5.3"
+AL_SHIPPED_PIN_SHA256="e713c962ba5fa5cb464362f11a0146de272dd6eb8bddf00b548853735f63df6b"
 if [ -z "${AL_PIN_CHECKSUMS_SHA256:-}" ]; then
 	if [ "$AL_PIN_RELEASE_TAG" = "$AL_SHIPPED_PIN_TAG" ]; then
 		AL_PIN_CHECKSUMS_SHA256="$AL_SHIPPED_PIN_SHA256"
