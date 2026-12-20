@@ -61,6 +61,7 @@ pub struct LiveArgs {
 #[derive(Parser)]
 #[command(
     name = "al-explorer",
+    version,
     about = "AL development toolkit for Business Central"
 )]
 pub struct Cli {

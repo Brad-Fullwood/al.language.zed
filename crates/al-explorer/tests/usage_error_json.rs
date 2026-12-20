@@ -17,6 +17,19 @@ fn al_explorer(args: &[&str]) -> Output {
 }
 
 #[test]
+fn version_flags_identify_the_installed_cli_without_a_project() {
+    for flag in ["--version", "-V"] {
+        let output = al_explorer(&[flag]);
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            concat!("al-explorer ", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(output.stderr.is_empty(), "{flag}: {:?}", output.stderr);
+    }
+}
+
+#[test]
 fn a_usage_error_in_json_mode_prints_the_json_error() {
     for args in [
         &["--json", "no-such-command"][..],
