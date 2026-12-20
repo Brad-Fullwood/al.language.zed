@@ -120,6 +120,28 @@ async fn live_bridge_satisfies_its_public_contracts() {
         "an out-of-range column must not spill into a later line"
     );
 
+    // A procedure without a return value has no expression type. CodeAnalysis
+    // can supply its internal None type here, which is not a useful hover.
+    for call in ["WriteValue(1);", "WriteValue(1, );"] {
+        let text = format!(
+            "codeunit 50000 Probe {{\n    procedure WriteValue(N: Integer) begin end;\n    procedure WriteValue(S: Text) begin end;\n    procedure Invoke() begin {call} end;\n}}"
+        );
+        let info = bridge
+            .type_at_with_package_cache(
+                PathBuf::from("Probe.al").as_path(),
+                (3, 32),
+                Some(&text),
+                package_cache_opt,
+                None,
+            )
+            .await
+            .expect("typeAt should tolerate a call without a result");
+        assert!(
+            info.is_none(),
+            "{call} returned a placeholder type: {info:?}"
+        );
+    }
+
     let completion_source = source.replace("value := 'x';", "value.");
     let completions = bridge
         .completions_at_with_package_cache(

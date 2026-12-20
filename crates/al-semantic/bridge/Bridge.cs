@@ -893,7 +893,9 @@ internal class CodeAnalysisBridge
             ?? throw new MissingMemberException("CodeAnalysis does not expose a semantic model.");
         var node = tt.GetProperty("Parent", BindingFlags.Instance | BindingFlags.Public)?.GetValue(token);
         var (typeName, typeKind, doc) = ExtractFromSemanticModel(sm, node);
-        if (string.IsNullOrEmpty(typeName)) return null;
+        // The SDK uses the None kind when an expression has no type, including
+        // a call with no return value. The name alone may be a real AL identifier.
+        if (string.IsNullOrEmpty(typeName) || typeKind == "None") return null;
         return new { name = typeName, kind = typeKind, documentation = doc };
     }
 
