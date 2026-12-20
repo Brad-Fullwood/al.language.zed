@@ -648,3 +648,112 @@ fn a_checksum_listing_that_grows_after_it_was_opened_is_refused() {
     assert!(error.contains("limit of 16 bytes"), "{error}");
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// A release host that serves the fixture release from memory. The archive
+/// download writes the five stage files and then waits until both instances
+/// are inside it, so the two installs overlap.
+struct OverlappingHost {
+    archives: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::ReleaseHost for OverlappingHost {
+    fn release_by_tag(&self, _repo: &str, tag: &str) -> zed::Result<zed::GithubRelease> {
+        Ok(zed::GithubRelease {
+            version: tag.to_string(),
+            assets: ["al-linux-x86_64.tar.gz", "binary-checksums.txt"]
+                .into_iter()
+                .map(|name| zed::GithubReleaseAsset {
+                    name: name.to_string(),
+                    download_url: format!("fixture:{name}"),
+                })
+                .collect(),
+        })
+    }
+
+    fn download_file(
+        &self,
+        url: &str,
+        path: &str,
+        _kind: zed::DownloadedFileType,
+    ) -> zed::Result<()> {
+        use std::sync::atomic::Ordering;
+        if url == "fixture:binary-checksums.txt" {
+            let listing = format!(
+                "{}{}  al-linux-x86_64.tar.gz/bridge/AlBridge.runtimeconfig.json\n",
+                stage_listing(),
+                digest(b"config")
+            );
+            return fs::write(path, listing).map_err(|e| e.to_string());
+        }
+        fs::create_dir_all(format!("{path}/bridge")).map_err(|e| e.to_string())?;
+        for (file, body) in [
+            ("al-lsp", "server"),
+            ("al-explorer", "explorer"),
+            ("bridge/AlBridge.dll", "bridge"),
+            ("bridge/AlBridge.runtimeconfig.json", "config"),
+            ("LICENSE", "license"),
+        ] {
+            fs::write(format!("{path}/{file}"), body).map_err(|e| e.to_string())?;
+        }
+        self.archives.fetch_add(1, Ordering::SeqCst);
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.archives.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn make_file_executable(&self, _path: &str) -> zed::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn two_extensions_downloading_the_same_release_both_get_the_whole_release() {
+    let root = scratch_dir("download-race");
+    fs::create_dir_all(&root).unwrap();
+    let work_dir = format!("{root}/");
+    let archives = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let installs: Vec<_> = (0..2)
+        .map(|_| {
+            let work_dir = work_dir.clone();
+            let host = OverlappingHost {
+                archives: archives.clone(),
+            };
+            std::thread::spawn(move || {
+                let mut extension = crate::AlExtension {
+                    cached_release: None,
+                    cached_dotnet_path: None,
+                };
+                extension.download_matching_release(
+                    &host,
+                    &work_dir,
+                    None,
+                    zed::Os::Linux,
+                    zed::Architecture::X8664,
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = installs.into_iter().map(|t| t.join().unwrap()).collect();
+
+    let version_name = format!("al-lsp-{}", release_tag(crate::dev_binary::EXTENSION_BUILD));
+    let expected = format!("{work_dir}{version_name}/al-lsp");
+    assert_eq!(
+        archives.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both instances downloaded the archive"
+    );
+    for result in &results {
+        assert_eq!(result.as_deref(), Ok(expected.as_str()));
+    }
+    assert_eq!(fs::read_to_string(&expected).unwrap(), "server");
+    assert!(reusable(&format!("{work_dir}{version_name}")));
+    let mut left: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, vec![version_name], "no staging directory is left");
+    let _ = fs::remove_dir_all(&root);
+}

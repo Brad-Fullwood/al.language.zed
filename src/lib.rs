@@ -601,6 +601,31 @@ impl CachedRelease {
     }
 }
 
+/// The Zed host calls the release route makes. The `zed::` imports run only
+/// in the wasm build, so a host test passes a fake that serves local files.
+trait ReleaseHost {
+    fn release_by_tag(&self, repo: &str, tag: &str) -> Result<zed::GithubRelease>;
+    fn download_file(&self, url: &str, path: &str, kind: zed::DownloadedFileType) -> Result<()>;
+    fn make_file_executable(&self, path: &str) -> Result<()>;
+}
+
+/// [`ReleaseHost`] through the Zed extension API.
+struct ZedHost;
+
+impl ReleaseHost for ZedHost {
+    fn release_by_tag(&self, repo: &str, tag: &str) -> Result<zed::GithubRelease> {
+        zed::github_release_by_tag_name(repo, tag)
+    }
+
+    fn download_file(&self, url: &str, path: &str, kind: zed::DownloadedFileType) -> Result<()> {
+        zed::download_file(url, path, kind)
+    }
+
+    fn make_file_executable(&self, path: &str) -> Result<()> {
+        zed::make_file_executable(path)
+    }
+}
+
 impl AlExtension {
     /// Check a previous install against the saved listing for this platform.
     /// A damaged cache follows the same staged repair path as a missing file.
@@ -614,11 +639,6 @@ impl AlExtension {
         require_release_files(version_dir, server, explorer).ok()?;
         check_stage_files(&listing, asset_name, &read_stage_digests(version_dir).ok()?).ok()?;
         Some(format!("{version_dir}/{server}"))
-    }
-
-    /// Remove obsolete release directories from the work directory.
-    fn prune_release_dirs(keep: &str) {
-        prune_release_dirs_in(".", keep);
     }
 
     /// Compare every extracted file against the release's published digests
@@ -635,6 +655,7 @@ impl AlExtension {
     /// comes from the GitHub API rather than the asset CDN, so its absence is not
     /// something a tampered download can fake.
     fn verify_extracted_binaries(
+        host: &impl ReleaseHost,
         release: &zed::GithubRelease,
         asset_name: &str,
         extracted: &[(&str, &str)],
@@ -643,7 +664,7 @@ impl AlExtension {
         let asset = checksums_asset(release)?;
 
         let listing_path = format!("{version_dir}/{BINARY_CHECKSUMS_ASSET}");
-        zed::download_file(
+        host.download_file(
             &asset.download_url,
             &listing_path,
             zed::DownloadedFileType::Uncompressed,
@@ -715,7 +736,7 @@ impl AlExtension {
         }
         self.cached_release = None;
 
-        self.download_matching_release(status_id, os, arch)
+        self.download_matching_release(&ZedHost, "", status_id, os, arch)
     }
 
     /// The release route, kept apart so it can be removed on its own: the
@@ -724,8 +745,13 @@ impl AlExtension {
     /// without a network call. Any other version's directory is deleted. When
     /// the release is missing or the download fails, one error names the
     /// version and both routes (see `release_unavailable_message`).
+    ///
+    /// `work_dir` is put before the release folder name. Zed runs the
+    /// extension in its work folder, so it passes "".
     fn download_matching_release(
         &mut self,
+        host: &impl ReleaseHost,
+        work_dir: &str,
         status_id: Option<&zed::LanguageServerId>,
         os: zed::Os,
         arch: zed::Architecture,
@@ -740,7 +766,14 @@ impl AlExtension {
             ));
         }
         let unavailable = |why: &str| release_unavailable_message(&tag, why, windows);
-        let version_dir = format!("{RELEASE_DIR_PREFIX}{tag}");
+        let version_name = format!("{RELEASE_DIR_PREFIX}{tag}");
+        let version_dir = format!("{work_dir}{version_name}");
+        let prune = || {
+            prune_release_dirs_in(
+                if work_dir.is_empty() { "." } else { work_dir },
+                &version_name,
+            )
+        };
         let arch_name = match arch {
             zed::Architecture::Aarch64 => "aarch64",
             #[cfg(not(zed_api_0_8))]
@@ -763,7 +796,7 @@ impl AlExtension {
         };
 
         if let Some(binary_path) = Self::downloaded_release(&version_dir, os, &asset_name) {
-            Self::prune_release_dirs(&version_dir);
+            prune();
             self.cached_release = CachedRelease::snapshot(&version_dir);
             return Ok(binary_path);
         }
@@ -774,7 +807,8 @@ impl AlExtension {
                 &zed::LanguageServerInstallationStatus::CheckingForUpdate,
             );
         }
-        let release = zed::github_release_by_tag_name(GITHUB_REPO, &tag)
+        let release = host
+            .release_by_tag(GITHUB_REPO, &tag)
             .map_err(|error| unavailable(&error))?;
 
         let asset = release
@@ -799,7 +833,7 @@ impl AlExtension {
         let stage = |staging_dir: &str| -> Result<()> {
             let staged_binary = format!("{staging_dir}/{binary_name}");
             let staged_explorer = format!("{staging_dir}/{explorer_name}");
-            zed::download_file(&asset.download_url, staging_dir, archive_type)
+            host.download_file(&asset.download_url, staging_dir, archive_type)
                 .map_err(|e| unavailable(&format!("download failed: {e}")))?;
 
             require_release_files(staging_dir, binary_name, explorer_name)?;
@@ -809,13 +843,13 @@ impl AlExtension {
                 (binary_name, staged_binary.as_str()),
                 (explorer_name, staged_explorer.as_str()),
             ];
-            Self::verify_extracted_binaries(&release, &asset_name, &extracted, staging_dir)?;
+            Self::verify_extracted_binaries(host, &release, &asset_name, &extracted, staging_dir)?;
 
             for (tool, path) in [
                 ("al-lsp", &staged_binary),
                 ("al-explorer", &staged_explorer),
             ] {
-                zed::make_file_executable(path)
+                host.make_file_executable(path)
                     .map_err(|e| format!("Failed to make {tool} executable: {e}"))?;
             }
             Ok(())
@@ -835,7 +869,7 @@ impl AlExtension {
         )?;
 
         let binary_path = format!("{version_dir}/{binary_name}");
-        Self::prune_release_dirs(&version_dir);
+        prune();
 
         self.cached_release = CachedRelease::snapshot(&version_dir);
         Ok(binary_path)

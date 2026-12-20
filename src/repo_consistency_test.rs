@@ -980,7 +980,7 @@ fn binaries_are_verified_before_they_are_made_executable() {
         .find("Self::verify_extracted_binaries(")
         .expect("find_or_download_binary must verify the extracted binaries");
     let make_executable = lib
-        .find("zed::make_file_executable(path)")
+        .find("host.make_file_executable(path)")
         .expect("find_or_download_binary must make the binaries executable");
     assert!(
         verify < make_executable,
@@ -1000,7 +1000,7 @@ fn the_release_is_committed_after_it_is_made_executable() {
     let (stage, install) = stage
         .split_once("install_release(")
         .expect("download_matching_release must install the staged release");
-    assert!(stage.contains("zed::make_file_executable(path)"));
+    assert!(stage.contains("host.make_file_executable(path)"));
     assert!(install.trim_start().starts_with("&version_dir,"));
     assert!(install
         .split(',')
