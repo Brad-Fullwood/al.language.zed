@@ -92,6 +92,70 @@ fn re_indexing_drops_what_the_file_no_longer_declares() {
 }
 
 #[test]
+fn new_files_with_a_common_procedure_do_not_scan_previous_owners() {
+    let index = FileIndex::new();
+    let owners = 256;
+    for id in 0..owners {
+        index.add_file(
+            PathBuf::from(format!("/ws/C{id}.al")),
+            format!(
+                "codeunit {} C{id} {{ procedure Run() begin end; procedure Run(N: Integer) begin end; }}",
+                50100 + id
+            ),
+        );
+    }
+    assert_eq!(index.lookup_procedures("run").unwrap().len(), owners * 2);
+    let checks = || {
+        index
+            .procedure_owner_checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(checks(), 0, "new files cannot already own a declaration");
+
+    let path = PathBuf::from("/ws/C0.al");
+    let one = "codeunit 50100 C0 { procedure Run() begin end; }";
+    index.add_file(path.clone(), one.into());
+    let after_edit = checks();
+    assert!(after_edit <= owners * 2);
+    assert_eq!(
+        index.lookup_procedures("run").unwrap().len(),
+        owners * 2 - 1
+    );
+    index.add_file(path.clone(), "codeunit 50100 C0 { }".into());
+    assert!(index.procedures_snapshot(&path).is_empty());
+    assert_eq!(
+        index.lookup_procedures("run").unwrap().len(),
+        owners * 2 - 2
+    );
+    index.add_file(path.clone(), one.into());
+    assert_eq!(checks(), after_edit);
+    let entries = index.lookup_procedures("run").unwrap();
+    assert_eq!(entries.iter().filter(|p| p.file == path).count(), 1);
+    assert_eq!(entries.len(), owners * 2 - 1);
+}
+
+#[test]
+fn simultaneous_first_publications_do_not_duplicate_procedure_owners() {
+    let index = FileIndex::new();
+    let writers = 8;
+    let start = std::sync::Barrier::new(writers);
+    let path = PathBuf::from("/ws/Shared.al");
+    std::thread::scope(|scope| {
+        for _ in 0..writers {
+            scope.spawn(|| {
+                start.wait();
+                index.add_file(path.clone(),
+                    "codeunit 50100 Shared { procedure Post() begin end; procedure Post(N: Integer) begin end; }".into());
+            });
+        }
+    });
+    assert_eq!(index.procedures_snapshot(&path), ["post"]);
+    assert_eq!(index.lookup_procedures("post").unwrap().len(), 2);
+    index.remove_file(&path);
+    assert!(index.lookup_procedures("post").is_none());
+}
+
+#[test]
 fn reindex_keeps_overloads_in_source_order_and_preserves_other_owners() {
     let index = FileIndex::new();
     let path = PathBuf::from("/ws/Sales.al");

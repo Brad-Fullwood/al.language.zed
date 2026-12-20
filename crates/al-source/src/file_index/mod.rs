@@ -322,6 +322,9 @@ pub struct FileIndex {
     /// Source texts copied out of this index by the readers that return an
     /// owned `String`. See [`Self::text_copies`].
     text_copies: std::sync::atomic::AtomicUsize,
+    /// Existing locations inspected when a procedure is published.
+    #[cfg(test)]
+    procedure_owner_checks: std::sync::atomic::AtomicUsize,
     /// Source files the index does not hold, with the reason.
     file_gaps: DashMap<PathBuf, IndexGap>,
     /// Why the last scan failed, when it did. The entries are those of the
@@ -359,6 +362,8 @@ impl FileIndex {
             dir_app_root: DashMap::new(),
             apps: DashMap::new(),
             text_copies: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            procedure_owner_checks: std::sync::atomic::AtomicUsize::new(0),
             file_gaps: DashMap::new(),
             scan_failure: std::sync::RwLock::new(None),
             utf16: dashmap::DashSet::new(),
@@ -1101,27 +1106,30 @@ impl FileIndex {
                 }
             }
         }
-        // Swapped per name like the objects above.
-        for (proc_key, infos) in &mut by_name {
-            let mut entries = self.procedures.entry(proc_key.clone()).or_default();
-            entries.retain(|e| e.file != path);
-            entries.append(infos);
-        }
-        let previous = if proc_names.is_empty() {
-            self.path_to_procedures
-                .remove(&path)
-                .map(|(_, names)| names)
+        if proc_names.is_empty() {
+            self.remove_procedures_for_file(&path);
         } else {
-            self.path_to_procedures.insert(path.clone(), proc_names)
-        };
-        // The map still holds every current key. Only drop this file from
-        // names that no longer appear, keeping other files' entries intact.
-        if let Some(names) = previous {
-            for name in names {
-                if !by_name.contains_key(&name) {
-                    self.remove_owned_procedure(&name, &path);
+            // Lock the path before any name, including for removal. Two
+            // writers of a new file must not both append its declarations.
+            let mut previous = self.path_to_procedures.entry(path.clone()).or_default();
+            for (proc_key, infos) in &mut by_name {
+                let mut entries = self.procedures.entry(proc_key.clone()).or_default();
+                // A first publication cannot replace an owner. Scanning all
+                // the other files here was quadratic for common names like Run.
+                if !previous.is_empty() {
+                    #[cfg(test)]
+                    self.procedure_owner_checks
+                        .fetch_add(entries.len(), std::sync::atomic::Ordering::Relaxed);
+                    entries.retain(|e| e.file != path);
+                }
+                entries.append(infos);
+            }
+            for name in previous.iter() {
+                if !by_name.contains_key(name) {
+                    self.remove_owned_procedure(name, &path);
                 }
             }
+            *previous = proc_names;
         }
 
         self.file_symbols
@@ -1316,10 +1324,12 @@ impl FileIndex {
     }
 
     fn remove_procedures_for_file(&self, path: &Path) {
-        if let Some((_, old_proc_names)) = self.path_to_procedures.remove(path) {
-            for proc_name in old_proc_names {
-                self.remove_owned_procedure(&proc_name, path);
+        use dashmap::mapref::entry::Entry;
+        if let Entry::Occupied(previous) = self.path_to_procedures.entry(path.to_path_buf()) {
+            for proc_name in previous.get() {
+                self.remove_owned_procedure(proc_name, path);
             }
+            previous.remove();
         }
     }
 
