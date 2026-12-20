@@ -264,3 +264,72 @@ async fn an_untrusted_project_gets_no_connection() {
     refusal(run(&ws, &request).await, "trust");
     assert!(hub.seen.calls("negotiate").is_empty());
 }
+
+/// The tests a live run sends to the server are the ones the router
+/// classifies as live BC, the same classification `test-classify` prints.
+/// The local test of the project is not sent, and every live method is.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_tests_sent_to_the_server_are_the_ones_classified_live() {
+    let _config = ScratchConfig::new();
+    let hub = MockHub::start(&[
+        ("Adds", Outcome::Pass),
+        ("Fails", Outcome::Fail("Expected 42, got 41.")),
+        ("Hangs", Outcome::Hang),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = project(&dir, on_premises(hub.port)).await;
+    al_project::trust::grant(dir.path()).unwrap();
+
+    let mut classified_live = std::collections::BTreeSet::new();
+    let mut classified_local = std::collections::BTreeSet::new();
+    for result in al_test::router::classify_all(&ws).unwrap() {
+        let key = (result.codeunit_id, result.method_name.to_lowercase());
+        if result.decision == al_test::router::RoutingDecision::LiveBc {
+            classified_live.insert(key);
+        } else {
+            classified_local.insert(key);
+        }
+    }
+    assert_eq!(classified_live.len(), 3, "{classified_live:?}");
+    assert_eq!(classified_local.len(), 1, "{classified_local:?}");
+
+    let request = json!({
+        "codeunitIds": [CODEUNIT, CODEUNIT, CODEUNIT, 50101],
+        "methodNames": ["Adds", "Fails", "Hangs", "Local"],
+        "timeoutMs": 300,
+        "live": true,
+    });
+    let result = answer(run(&ws, &request).await);
+
+    let mut sent = std::collections::BTreeSet::new();
+    for call in hub.seen.calls("RunTests") {
+        let codeunit = i32::try_from(call[0].as_i64().unwrap()).unwrap();
+        for method in call[1].as_array().unwrap() {
+            sent.insert((codeunit, method.as_str().unwrap().to_lowercase()));
+        }
+    }
+    assert_eq!(sent, classified_live, "{result}");
+    let reported_live: std::collections::BTreeSet<_> = result["routing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["runsLocally"] == false)
+        .map(|route| {
+            let codeunit = i32::try_from(route["codeunitId"].as_i64().unwrap()).unwrap();
+            (
+                codeunit,
+                route["methodName"].as_str().unwrap().to_lowercase(),
+            )
+        })
+        .collect();
+    assert_eq!(reported_live, classified_live, "{result}");
+    let local = result["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|summary| summary["id"] == 50101)
+        .unwrap_or_else(|| panic!("no local summary in {result}"));
+    assert_eq!(local["methods"][0]["status"], "pass", "{result}");
+}
