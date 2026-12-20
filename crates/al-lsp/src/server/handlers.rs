@@ -490,13 +490,19 @@ fn core_action_to_lsp(
     })
 }
 
-pub(crate) fn handle_inlay_hint(
+pub(crate) async fn handle_inlay_hint(
     server: &AlServer,
     uri: &Url,
     range: Range,
 ) -> Result<Option<Vec<InlayHint>>, String> {
-    al_analysis::queries::inlay_hints::inlay_hints(&server.workspace, uri, range.into())
-        .map(|hints| hints.map(|items| items.into_iter().map(Into::into).collect()))
+    let config = server.workspace.config.read().await.inlay_hints.clone();
+    al_analysis::queries::inlay_hints::inlay_hints_with_config(
+        &server.workspace,
+        uri,
+        range.into(),
+        &config,
+    )
+    .map(|hints| hints.map(|items| items.into_iter().map(Into::into).collect()))
 }
 
 #[cfg(test)]

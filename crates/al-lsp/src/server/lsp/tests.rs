@@ -2483,6 +2483,61 @@ mod did_change_offload_tests {
 mod lock_order_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn inlay_hints_wait_for_settings_and_use_the_published_values() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        let uri = Url::parse("file:///proj/Add.Codeunit.al").unwrap();
+        server.workspace.documents.open(
+            uri.clone(),
+            "codeunit 50100 Test { procedure Add(First: Integer; Second: Integer) begin end; procedure Run() begin Add(1, 2); end; }".into(),
+        ).unwrap();
+        // A cold built-in lookup reads the configuration first and masks the
+        // race. A running editor normally has its catalog already.
+        *server.workspace.builtins.write().unwrap() = Arc::new(vec![al_semantic::BuiltinType {
+            name: "Integer".into(),
+            methods: Vec::new(),
+            enum_values: Vec::new(),
+        }]);
+        for enabled in [false, true] {
+            let mut writer = server.workspace.config.write().await;
+            let request = server.inlay_hint(InlayHintParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                range: Range::new(Position::new(0, 0), Position::new(1, 0)),
+                work_done_progress_params: Default::default(),
+            });
+            tokio::pin!(request);
+            let first = futures::poll!(&mut request);
+            assert!(
+                first.is_pending(),
+                "settings are still being published: {first:?}"
+            );
+            writer.inlay_hints.parameter_names = enabled;
+            drop(writer);
+            let hints = request
+                .await
+                .expect("settings update should not fail the request")
+                .unwrap_or_default();
+            let names: Vec<_> = hints
+                .into_iter()
+                .map(|hint| match hint.label {
+                    InlayHintLabel::String(label) => label,
+                    InlayHintLabel::LabelParts(parts) => {
+                        panic!("expected parameter names, got {parts:?}")
+                    }
+                })
+                .collect();
+            if enabled {
+                assert_eq!(names, ["First:", "Second:"]);
+            } else {
+                assert!(names.is_empty(), "the new settings disable parameter names");
+            }
+        }
+    }
+
     /// Stand in for `did_change_configuration` publishing a symbol generation:
     /// it holds the project write guard and then waits for the config write
     /// guard. Returns whether the config guard was granted.

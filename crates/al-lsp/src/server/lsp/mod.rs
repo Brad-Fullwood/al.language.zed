@@ -2779,7 +2779,9 @@ impl LanguageServer for AlLsp {
         let _snapshot = self.snapshot_after_ready(uri).await?;
         self.ensure_builtins_loaded().await?;
         let start = std::time::Instant::now();
-        let result = handlers::handle_inlay_hint(self, uri, range).map_err(internal_error)?;
+        let result = handlers::handle_inlay_hint(self, uri, range)
+            .await
+            .map_err(internal_error)?;
         let elapsed = start.elapsed();
         let count = result.as_ref().map(|v| v.len()).unwrap_or(0);
         tracing::debug!(uri = %uri, hints = count, elapsed_us = elapsed.as_micros() as u64, "inlay_hint");

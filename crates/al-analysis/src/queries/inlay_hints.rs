@@ -18,6 +18,25 @@ pub fn inlay_hints(
     uri: &Url,
     range: Range,
 ) -> Result<Option<Vec<AlInlayHint>>, String> {
+    let config = match workspace.config.try_read() {
+        Ok(config) => config.inlay_hints.clone(),
+        Err(_) if !workspace.documents.contains(uri) => return Ok(None),
+        Err(_) => return Err("workspace configuration is currently unavailable".into()),
+    };
+    inlay_hints_with_config(workspace, uri, range, &config)
+}
+
+/// Use a single settings snapshot for the request. Async callers can wait for
+/// an update without holding a configuration lock while analyzing the file.
+pub fn inlay_hints_with_config(
+    workspace: &Workspace,
+    uri: &Url,
+    range: Range,
+    config: &al_project::config::InlayHintConfig,
+) -> Result<Option<Vec<AlInlayHint>>, String> {
+    if !config.parameter_names && !config.return_types {
+        return Ok(None);
+    }
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(None);
     };
@@ -28,17 +47,7 @@ pub fn inlay_hints(
     let lines = al_syntax::SourceLines::new(source);
     let mut hints = Vec::new();
 
-    let config = workspace
-        .config
-        .try_read()
-        .map_err(|_| "workspace configuration is currently unavailable".to_string())?;
-    let (param_hints, return_hints) = (
-        config.inlay_hints.parameter_names,
-        config.inlay_hints.return_types,
-    );
-    drop(config);
-
-    if param_hints {
+    if config.parameter_names {
         // Prefer the cached symbols already populated by the file index to
         // avoid re-extracting on every keystroke. Fall back to a fresh
         // extraction only when the cache is empty (e.g., a virtual document
@@ -68,7 +77,7 @@ pub fn inlay_hints(
         .map_err(|error| error.to_string())?;
     }
 
-    if return_hints {
+    if config.return_types {
         collect_return_type_hints(root, source, &lines, &range, &mut hints);
     }
 
