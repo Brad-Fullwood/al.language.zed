@@ -2,6 +2,24 @@
 
 use tree_sitter::Node;
 
+/// Only the final name of an expression could be an implicit call to a
+/// parameterless procedure. Its binding separates it from a variable or field.
+pub(super) fn is_value<'tree>(node: Node<'tree>, ancestors: &[Node<'tree>]) -> bool {
+    if !matches!(node.kind(), "identifier" | "quoted_identifier") {
+        return false;
+    }
+    let [.., postfix, outer, name] = ancestors else {
+        return false;
+    };
+    name.kind() == "name"
+        && matches!(
+            outer.kind(),
+            "primary_expression" | "member_suffix" | "scope_suffix"
+        )
+        && postfix.kind() == "postfix_expression"
+        && node.end_byte() == postfix.end_byte()
+}
+
 /// Whether `node` is the name of a call, with an argument list or as a
 /// whole statement such as `MyProc;` or `CurrPage.Update;`. In a larger
 /// expression `Rec.Amount` is read as a field.

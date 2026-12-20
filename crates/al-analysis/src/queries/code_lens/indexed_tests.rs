@@ -247,3 +247,37 @@ fn cancelled_first_request_publishes_no_counts() {
     assert_eq!(pass_work(&ws).lens_declarations, 0);
     assert_eq!(counts(&ws, &doc), [1]);
 }
+
+#[test]
+fn changing_defaults_or_namespace_rebinds_untouched_callers() {
+    let ws = Workspace::new();
+    let doc = uri("Posting");
+    let posting = "namespace Sample.Tools;
+        codeunit 50100 Posting {
+            procedure SendInvoice() begin end;
+            procedure SendInvoice(N: Integer) begin end;
+        }";
+    open_and_index(&ws, &doc, posting);
+    index(
+        &ws,
+        "Caller",
+        "codeunit 50101 Caller {
+        procedure Invoke() var P: Codeunit Sample.Tools.Posting;
+        begin P.SendInvoice(); end;
+    }",
+    );
+    assert_eq!(counts(&ws, &doc), [1, 0]);
+    open_and_index(&ws, &doc, &posting.replace("N: Integer", "N: Integer := 1"));
+    assert!(
+        counts(&ws, &doc).is_empty(),
+        "the call now matches both overloads"
+    );
+    open_and_index(&ws, &doc, posting);
+    assert_eq!(counts(&ws, &doc), [1, 0]);
+    open_and_index(
+        &ws,
+        &doc,
+        &posting.replace("Sample.Tools", "Another.Namespace"),
+    );
+    assert_eq!(counts(&ws, &doc), [0, 0]);
+}

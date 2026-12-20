@@ -18,7 +18,7 @@ use super::members::{builtin_for, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
     extract_doc_comment, format_builtin_signature, format_method_signature, format_type_detail,
 };
-use super::workspace_objects::{resolve_object_path, workspace_extensions_of};
+use super::workspace_objects::{receiver_object, workspace_extensions_of};
 use super::xml_doc::format_xml_doc;
 use super::ResolvedType;
 
@@ -192,7 +192,7 @@ fn proc_doc(docs: &[ProcDocs], name: &str) -> Option<String> {
 /// Deliberately kept here, not in `queries/`: it is a peer of
 /// `resolve_expression_type`, returns the resolution-owned (already
 /// transport-agnostic) [`CompletionCandidate`], and depends on six private
-/// resolution helpers (`resolve_object_path`, `composed_members_for`,
+/// resolution helpers (`receiver_object`, `composed_members_for`,
 /// `format_type_detail`/`format_method_signature`/`format_builtin_signature`,
 /// `workspace_field_items`). Moving it would force those internals to `pub(crate)`
 /// and split two tightly-coupled resolution calls across the layer boundary —
@@ -215,8 +215,7 @@ pub(crate) fn completion_items_for_receiver(
     let mut builtin_methods = 0usize;
 
     if let Some(subtype) = receiver.type_subtype.as_deref() {
-        if let Some(path) = resolve_object_path(workspace, None, subtype, Some(&receiver.type_name))
-        {
+        if let Some((path, _)) = receiver_object(workspace, None, subtype, &receiver.type_name) {
             if let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) {
                 let resolver = al_syntax::TypeResolver::new(&tree, &file_text);
                 for var in resolver.variables_at(Position::default().into()) {

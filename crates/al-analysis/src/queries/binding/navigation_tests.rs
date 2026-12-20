@@ -417,3 +417,104 @@ fn an_incomplete_call_blocks_rename_only_on_its_receiver() {
         );
     }
 }
+
+#[test]
+fn qualified_and_escaped_receivers_keep_their_own_overloads() {
+    for (owner_name, receiver, subtype, decoy) in [
+        ("Posting", "P", "Sample.Tools.Posting", "Posting"),
+        ("Posting", r#""Escaped ""P""""#, "Posting", "Other"),
+        (
+            r#""Post. ""A""""#,
+            "P",
+            r#"Sample.Tools."Post. ""A""""#,
+            "Other",
+        ),
+        (r#""Post. ""A""""#, "P", r#""Post. ""A""""#, "Other"),
+    ] {
+        let ws = Workspace::new();
+        let methods = "procedure PostEntry() begin end; procedure PostEntry(N: Integer) begin end;";
+        let source =
+            format!("namespace Sample.Tools;\ncodeunit 50100 {owner_name} {{ {methods} }}");
+        let owner = open(&ws, "Owner", &source);
+        let other = open(
+            &ws,
+            "Other",
+            &format!("namespace Decoy.Tools;\ncodeunit 50102 {decoy} {{ {methods} }}"),
+        );
+        let usage = format!(
+            "codeunit 50101 Caller {{
+            procedure Invoke() var {receiver}: Codeunit {subtype};
+            begin {receiver}.PostEntry(1); end;
+        }}"
+        );
+        let caller = open(&ws, "Caller", &usage);
+        assert_eq!(counts(&ws, &owner), [0, 1], "{usage}");
+        assert_eq!(counts(&ws, &other), [0, 0], "{usage}");
+        assert_call(
+            &ws,
+            (&owner, at(&source, "PostEntry(N")),
+            (&caller, at(&usage, "PostEntry(1)")),
+            "PostEntry(N: Integer)",
+        );
+    }
+}
+
+#[test]
+fn parameterless_expression_calls_bind_and_count_without_parentheses() {
+    for receiver in ["P.", ""] {
+        let ws = Workspace::new();
+        let declarations = "procedure Amount(): Integer begin exit(1); end;
+            procedure Amount(N: Integer): Integer begin exit(N); end;";
+        let body = format!(
+            "procedure Invoke() var P: Codeunit Posting; N: Integer;
+            begin
+                N := {receiver}Amount;
+                N := {receiver}Amount + 1;
+                Message('%1', {receiver}Amount);
+                if {receiver}Amount > 0 then N := 1;
+                N := {receiver}Amount(3);
+            end;"
+        );
+        let local = receiver.is_empty();
+        let source = format!(
+            "codeunit 50100 Posting {{ {declarations} {} }}",
+            if local { body.as_str() } else { "" }
+        );
+        let owner = open(&ws, "Owner", &source);
+        let usage = format!("codeunit 50101 Caller {{ {body} }}");
+        let (caller, text) = if local {
+            (owner.clone(), source.as_str())
+        } else {
+            (open(&ws, "Caller", &usage), usage.as_str())
+        };
+        let zero = at(&source, "Amount()");
+        let one = at(&source, "Amount(N");
+        assert_eq!(&counts(&ws, &owner)[..2], &[4, 1], "{text}");
+        assert_call(
+            &ws,
+            (&owner, one),
+            (&caller, at(text, "Amount(3)")),
+            "Amount(N: Integer)",
+        );
+        for needle in ["Amount;", "Amount +", "Amount);", "Amount >"] {
+            let site = at(text, needle);
+            let locs = definition(&ws, &caller, site).unwrap().unwrap();
+            assert_eq!((&locs[0].uri, locs[0].range.start), (&owner, zero));
+            assert!(hover_native(&ws, &caller, site)
+                .unwrap()
+                .unwrap()
+                .contents
+                .contains("Amount()"));
+            assert_eq!(references(&ws, &caller, site, false).unwrap().len(), 4);
+            let edits = rename(&ws, &caller, site, "TotalAmount").unwrap().unwrap();
+            assert_eq!(
+                edits
+                    .changes
+                    .iter()
+                    .map(|(_, edits)| edits.len())
+                    .sum::<usize>(),
+                5
+            );
+        }
+    }
+}

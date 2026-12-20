@@ -54,8 +54,9 @@ pub(crate) fn is_recovered_call(node: Node<'_>) -> bool {
         && next_sibling(callee).is_some_and(|next| next.kind() == "(")
 }
 
-/// AL allows `Post;` and `P.Post;`. During recovery the parser can also
-/// put the opening parenthesis of `P.Post(;` in an adjacent error node.
+/// AL allows `Post;`, `P.Post;` and values such as `P.Amount + 1`. Require
+/// an expression boundary. Recovery can leave the opening parenthesis of
+/// `P.Post(;` in an adjacent error node.
 fn implicit_call(callee: Node<'_>) -> Option<usize> {
     let postfix = callee.parent()?;
     if postfix.kind() != "postfix_expression" || postfix.end_byte() != callee.end_byte() {
@@ -64,7 +65,22 @@ fn implicit_call(callee: Node<'_>) -> Option<usize> {
     let next = ancestors(callee)
         .take_while(|parent| parent.end_byte() == callee.end_byte())
         .find_map(next_sibling)?;
-    matches!(next.kind(), "semicolon" | "kw_end").then_some(0)
+    matches!(
+        next.kind(),
+        "semicolon"
+            | "kw_end"
+            | "kw_then"
+            | "kw_else"
+            | "kw_do"
+            | "kw_until"
+            | "kw_to"
+            | "kw_downto"
+            | "kw_of"
+            | "binary_operator"
+            | "comma"
+            | ")"
+    )
+    .then_some(0)
 }
 
 /// A same-name group exists, but choosing a declaration would require

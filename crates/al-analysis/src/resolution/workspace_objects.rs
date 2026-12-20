@@ -7,6 +7,7 @@
 //! kind matches.
 
 use al_syntax::IdentifierText;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -19,6 +20,60 @@ use super::calls::{select_overload, Ambiguous, ProcedureLookup};
 use super::fields::find_workspace_field;
 use super::type_text::{extract_doc_comment, extract_return_type, parse_type_expr};
 use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
+
+/// The symbol index also labels `using` directives as namespaces.
+pub(crate) fn declared_namespace(symbols: &[al_syntax::SyntaxDocumentSymbol]) -> Option<&str> {
+    symbols
+        .iter()
+        .find(|sym| {
+            sym.kind == al_syntax::SyntaxSymbolKind::Namespace
+                && sym
+                    .detail
+                    .as_deref()
+                    .is_some_and(|kw| kw.eq_ignore_ascii_case("namespace"))
+        })
+        .map(|sym| sym.name.as_str())
+}
+
+/// A receiver's declared type and the name to look up in its source file.
+/// The ordinary index uses unqualified names, including names containing
+/// literal dots. A qualified type must match the declaring namespace too.
+pub(super) fn receiver_object<'a>(
+    workspace: &Workspace,
+    current_uri: Option<&Url>,
+    subtype: &'a str,
+    al_type: &str,
+) -> Option<(PathBuf, Cow<'a, str>)> {
+    if let Some(path) = resolve_object_path(workspace, current_uri, subtype, Some(al_type)) {
+        return Some((path, Cow::Borrowed(subtype)));
+    }
+    let (namespace, name) = super::type_text::split_last(subtype, ".")?;
+    let name = name.unquote_identifier();
+    let mut owners = workspace
+        .file_index
+        .object_paths(&name)
+        .into_iter()
+        .filter(|path| {
+            workspace
+                .file_index
+                .object_infos_in(path)
+                .iter()
+                .any(|info| {
+                    info.name.is_identifier(&name)
+                        && al_syntax::object_kind_to_al_type(&info.kind)
+                            .eq_ignore_ascii_case(al_type)
+                })
+                && workspace
+                    .file_index
+                    .cached_symbol_entry(path)
+                    .is_some_and(|symbols| {
+                        declared_namespace(&symbols)
+                            .is_some_and(|ns| ns.is_identifier(namespace.trim()))
+                    })
+        });
+    let path = owners.next()?;
+    owners.next().is_none().then_some((path, name))
+}
 
 /// Resolve a workspace object reference to its definition, kind-correctly.
 ///
