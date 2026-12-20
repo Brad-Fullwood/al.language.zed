@@ -1,5 +1,9 @@
 # Published benchmark evidence
 
+See the [20 December development measurements](Docs/campaign/findings/performance-2026-12-20.md)
+for editor latency, test runs and package loading. Each comparison isolates a
+change during development. The figures below refer to the versions shown.
+
 The 2026-07-26 benchmark set is a clean-commit, release-binary comparison
 against the Microsoft AL toolchain shipped in `ms-dynamics-smb.al`
 17.0.2273547 (`alc` 17.0.34.45391). The raw JSON and server logs are committed
