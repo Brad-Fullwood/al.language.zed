@@ -6,7 +6,10 @@
 //! declarations and sites are keyed by declaration signature, namespace,
 //! arities, matcher pattern and skipped parse, and the whole result is cached
 //! per workspace generation. The operations below change the target overloads
-//! and the caller files (bodies, add, remove, rename, syntax break and repair),
+//! (parameter lists, including a type change at the same count, and the
+//! `local` modifier, which decides the binding of a call from another object
+//! when two overloads take the same count) and the caller files (bodies, add,
+//! remove, rename, syntax break and repair),
 //! and the counts are compared after every operation, twice, so a warm cache
 //! is also read.
 //!
@@ -34,7 +37,7 @@ const CALLER_BASE: u32 = 50101;
 const CALLER_IDS: std::ops::Range<u32> = 50101..50106;
 const SLOTS: usize = 5;
 const NAMES: [&str; 4] = ["Run", "RUN", "Post", "\"Calc Total\""];
-const PARAMS: [&str; 3] = ["", "X: Integer", "X: Integer; Y: Text"];
+const PARAMS: [&str; 4] = ["", "X: Integer", "X: Integer; Y: Text", "X: Text"];
 const CALLS: [&str; 8] = [
     "T.Run();",
     "T.Run(1);",
@@ -84,8 +87,8 @@ struct Caller {
 
 #[derive(Debug, Clone, PartialEq)]
 struct State {
-    /// Target overloads as (name index, parameter index).
-    overloads: Vec<(usize, usize)>,
+    /// Target overloads as (name index, parameter index, local).
+    overloads: Vec<(usize, usize, bool)>,
     /// Caller files by path slot. Each caller keeps its object id on rename.
     callers: BTreeMap<usize, Caller>,
     /// Path slots whose caller has an unclosed block comment.
@@ -97,10 +100,12 @@ impl State {
         let procs: String = self
             .overloads
             .iter()
-            .map(|&(name, params)| {
+            .map(|&(name, params, local)| {
                 format!(
-                    "    procedure {}({})\n    begin\n    end;\n",
-                    NAMES[name], PARAMS[params]
+                    "    {}procedure {}({})\n    begin\n    end;\n",
+                    if local { "local " } else { "" },
+                    NAMES[name],
+                    PARAMS[params]
                 )
             })
             .collect();
@@ -141,6 +146,8 @@ enum Op {
     SetParams(usize, usize),
     AddOverload(usize, usize),
     RemoveOverload(usize),
+    /// Add or remove the `local` modifier of one target overload.
+    ToggleLocal(usize),
 }
 
 impl State {
@@ -194,8 +201,13 @@ impl State {
             Op::AddOverload(name, params) => {
                 if self.overloads.len() < 4 {
                     self.overloads
-                        .push((name % NAMES.len(), params % PARAMS.len()));
+                        .push((name % NAMES.len(), params % PARAMS.len(), false));
                 }
+            }
+            Op::ToggleLocal(index) => {
+                let len = self.overloads.len();
+                let overload = &mut self.overloads[index % len];
+                overload.2 = !overload.2;
             }
             Op::RemoveOverload(index) => {
                 let len = self.overloads.len();
@@ -272,7 +284,7 @@ fn arb_caller_calls() -> impl Strategy<Value = Vec<usize>> {
 
 fn arb_state() -> impl Strategy<Value = State> {
     (
-        prop::collection::vec((0..NAMES.len(), 0..PARAMS.len()), 2..=4),
+        prop::collection::vec((0..NAMES.len(), 0..PARAMS.len(), any::<bool>()), 2..=4),
         prop::collection::btree_map(0..SLOTS, arb_caller_calls(), 1..=4),
     )
         .prop_map(|(overloads, callers)| State {
@@ -304,6 +316,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => (0..4usize, 0..PARAMS.len()).prop_map(|(index, params)| Op::SetParams(index, params)),
         1 => (0..NAMES.len(), 0..PARAMS.len()).prop_map(|(name, params)| Op::AddOverload(name, params)),
         1 => (0..4usize).prop_map(Op::RemoveOverload),
+        2 => (0..4usize).prop_map(Op::ToggleLocal),
     ]
 }
 
@@ -334,7 +347,7 @@ proptest! {
 fn fixture_code_lens_counts_the_caller() {
     let ws = Workspace::new();
     let state = State {
-        overloads: vec![(0, 0), (2, 0)],
+        overloads: vec![(0, 0, false), (2, 0, false)],
         callers: BTreeMap::from([(
             0,
             Caller {
@@ -347,4 +360,39 @@ fn fixture_code_lens_counts_the_caller() {
     let mut synced = Synced::default();
     sync(&ws, &mut synced, &state);
     assert_eq!(counts(&ws, &target_uri()).unwrap(), vec![(2, 0), (5, 2)]);
+}
+
+/// Two one-parameter overloads, one local: the call from Caller binds to the
+/// visible one. Removing `local` or changing only a parameter type keeps the
+/// names and parameter counts of the target, so only the signature of its
+/// objects tells the per-file cache that the bindings changed.
+#[test]
+fn same_count_edits_of_the_target_refresh_the_counts() {
+    let ws = Workspace::new();
+    let mut state = State {
+        overloads: vec![(0, 1, false), (0, 3, true)],
+        callers: BTreeMap::from([(
+            0,
+            Caller {
+                id: CALLER_BASE,
+                calls: vec![1],
+            },
+        )]),
+        broken: BTreeSet::new(),
+    };
+    let mut synced = Synced::default();
+    sync(&ws, &mut synced, &state);
+    assert_eq!(counts(&ws, &target_uri()).unwrap(), vec![(2, 1), (5, 0)]);
+    let steps = [
+        (Op::ToggleLocal(1), vec![]),
+        (Op::ToggleLocal(0), vec![(2, 0), (5, 1)]),
+        (Op::SetParams(1, 1), vec![(2, 0), (5, 1)]),
+        (Op::ToggleLocal(1), vec![(2, 0), (5, 0)]),
+    ];
+    for (op, expected) in steps {
+        state.apply(&op);
+        sync(&ws, &mut synced, &state);
+        assert_eq!(counts(&ws, &target_uri()).unwrap(), expected, "{op:?}");
+        check(&ws, &state, &format!("{op:?}")).unwrap();
+    }
 }
