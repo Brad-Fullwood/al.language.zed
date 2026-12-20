@@ -361,7 +361,7 @@ results of another language.
 
 ```
 al-explorer tests
-al-explorer test-run <id> [--method <m>] [--config <name>]
+al-explorer test-run <id> [--method <m>] [--live --tenant <guid> [--config <name>]]
 al-explorer test-run-all [--parallel] [--timeout-ms N] [--coverage]
     [--junit-out P] [--cobertura-out P] [--filter G]
 al-explorer test-coverage        al-explorer test-classify    al-explorer test-results

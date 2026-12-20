@@ -547,6 +547,31 @@ fn a_comparison_passes_when_both_editors_show_the_file() {
 }
 
 #[test]
+fn env_passes_a_variable_name_to_the_container_and_refuses_an_assignment() {
+    let editors = Editors::new();
+    let output = editors.compare(r#"printf 'PODMAN_ARG %s\n' "$@""#);
+    let said = text(&output);
+    assert!(!said.contains("PODMAN_ARG BC_ACCESS_TOKEN"), "{said}");
+
+    let output = editors.drive(
+        &["--compare", "--env", "BC_ACCESS_TOKEN"],
+        r#"printf 'PODMAN_ARG %s\n' "$@""#,
+    );
+    let said = text(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        said.contains("PODMAN_ARG -e\nPODMAN_ARG BC_ACCESS_TOKEN\n"),
+        "{said}"
+    );
+
+    let output = editors.drive(&["--compare", "--env", "BC_ACCESS_TOKEN=x"], "");
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(2), "{said}");
+    assert!(said.contains("--env takes a variable name"), "{said}");
+    assert!(!said.contains("PICTURE:"), "{said}");
+}
+
+#[test]
 fn a_picture_of_an_earlier_run_does_not_pass() {
     let editors = Editors::new();
     fs::create_dir_all(editors.shot("")).unwrap();

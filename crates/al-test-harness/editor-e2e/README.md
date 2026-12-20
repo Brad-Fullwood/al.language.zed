@@ -99,6 +99,7 @@ crates/al-test-harness/editor-e2e/drive.sh --no-settings-prompt  # pre-create al
 crates/al-test-harness/editor-e2e/drive.sh --source-index DIR  # copy a primed source-index store into the container
 crates/al-test-harness/editor-e2e/drive.sh --symbols DIR   # .app symbol packages for the project in both editors
 crates/al-test-harness/editor-e2e/drive.sh --line TEXT     # a line of the file that must be readable in the picture
+crates/al-test-harness/editor-e2e/drive.sh --env BC_ACCESS_TOKEN  # pass a host variable to the editor, repeatable
 crates/al-test-harness/editor-e2e/gallery.sh --symbols DIR # one comparison per AL object kind
 ```
 

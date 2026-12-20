@@ -319,8 +319,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DapClient<R, W> {
     }
 
     /// Wait for the next stop and read where it is.
+    /// Wait for `stopped`. A `terminated` event read first fails at once, since
+    /// no stop follows it.
     pub async fn stopped(&mut self) -> AnyResult<Stop> {
-        let event = self.event("stopped").await?;
+        let event = self
+            .take("the stopped event", |message| {
+                message["type"] == "event"
+                    && (message["event"] == "stopped" || message["event"] == "terminated")
+            })
+            .await?;
+        if event["event"] == "terminated" {
+            return Err(failure(
+                "the session ended (terminated) before a stopped event",
+            ));
+        }
         let thread = event["body"]["threadId"]
             .as_i64()
             .ok_or_else(|| failure(format!("the stopped event has no threadId: {event}")))?;
@@ -421,6 +433,19 @@ impl Drop for AdapterProcess {
     }
 }
 
+/// The adapter's stderr: appended at debug level for al-dap to the file named
+/// by `AL_TEST_DAP_LOG`, or dropped when it is not set.
+fn adapter_log() -> std::io::Result<Stdio> {
+    match std::env::var_os("AL_TEST_DAP_LOG") {
+        Some(path) => Ok(std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .into()),
+        None => Ok(Stdio::null()),
+    }
+}
+
 impl AdapterProcess {
     pub fn spawn(al_lsp: &Path, project: &Path, budget: Duration) -> AnyResult<Self> {
         Self::start(Command::new(al_lsp), project, budget)
@@ -428,12 +453,15 @@ impl AdapterProcess {
 
     /// Start the adapter from `command`, which names al-lsp and its environment.
     pub fn start(mut command: Command, project: &Path, budget: Duration) -> AnyResult<Self> {
+        if std::env::var_os("AL_TEST_DAP_LOG").is_some() {
+            command.env("RUST_LOG", "info,al_dap=debug");
+        }
         let mut child = command
             .arg("--dap")
             .current_dir(project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(adapter_log()?)
             .spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
