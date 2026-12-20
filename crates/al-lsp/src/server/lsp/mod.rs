@@ -2548,6 +2548,11 @@ impl LanguageServer for AlLsp {
         // holding the guard across it made a `didChange` wait for the scan and
         // every later request wait behind that writer.
         drop(self.await_ready().await?);
+        // Read the switch here, where the request can wait for a settings
+        // update. The worker's `try_read` treats a held writer as "enabled".
+        if !self.workspace.config.read().await.enable_code_actions {
+            return Ok(None);
+        }
         let CodeActionParams {
             text_document,
             range,

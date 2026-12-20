@@ -2,6 +2,7 @@
 
 use super::super::rpc_error;
 use super::{ERR_INITIALIZING, ERR_NO_PROJECT};
+use crate::server::daemon::read_with_wait;
 use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_workspace::Workspace;
 use std::path::PathBuf;
@@ -109,7 +110,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         "status" => {
             // An optional `tenant` names one tenant. The match ignores case. A
             // tenant the project does not configure gets one unconfigured entry.
-            let tenants = get_project_tenants(workspace);
+            let tenants = get_project_tenants(workspace).await;
             let selected: Vec<String> = match filter {
                 Some(wanted) => tenants
                     .into_iter()
@@ -177,7 +178,7 @@ pub(in crate::server::daemon) async fn dispatch_authenticate(
         }
         "clear" => {
             // With no `tenant`, every tenant the project lists is cleared.
-            let tenants = get_project_tenants(workspace);
+            let tenants = get_project_tenants(workspace).await;
             let tenant_filter = filter;
             let mut cleared = 0;
             let mut matched = false;
@@ -395,9 +396,9 @@ fn announce_sign_in_to(out: &mut impl std::io::Write, terminal: bool, msg: &str)
     }
 }
 
-pub(in crate::server::daemon) fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
+pub(in crate::server::daemon) async fn get_project_tenants(workspace: &Workspace) -> Vec<String> {
     let mut tenants = Vec::new();
-    if let Ok(guard) = workspace.project.try_read() {
+    if let Ok(guard) = read_with_wait(&workspace.project).await {
         if let Some(project) = guard.as_ref() {
             for cfg in &project.server_configs {
                 if let Some(t) = &cfg.tenant {
@@ -687,7 +688,7 @@ pub(in crate::server::daemon) async fn dispatch_download_symbols(
     // a package has been downloaded, so every successful download waited on
     // its own guard forever and the caller never got a response.
     let (project_root, all_deps, dest, project_configs, configured_packages) = {
-        let project = match workspace.project.try_read() {
+        let project = match read_with_wait(&workspace.project).await {
             Ok(guard) => guard,
             Err(_) => {
                 return Response {

@@ -603,8 +603,8 @@ fn dispatch_by_id_unknown_id_still_errors() {
     assert!(resp.error.is_some(), "unknown id must keep erroring");
 }
 
-#[test]
-fn dispatch_inlay_hints_rejects_overflow_start_line() {
+#[tokio::test]
+async fn dispatch_inlay_hints_rejects_overflow_start_line() {
     let ws = al_workspace::Workspace::new();
     let resp = dispatch_inlay_hints(
         &ws,
@@ -614,7 +614,8 @@ fn dispatch_inlay_hints_rejects_overflow_start_line() {
             "startLine": (u32::MAX as u64) + 1,
             "endLine": 10
         }),
-    );
+    )
+    .await;
     let err = resp
         .error
         .expect("expected INVALID_PARAMS for overflow start");
@@ -622,8 +623,8 @@ fn dispatch_inlay_hints_rejects_overflow_start_line() {
     assert!(resp.result.is_none());
 }
 
-#[test]
-fn dispatch_inlay_hints_rejects_overflow_end_line() {
+#[tokio::test]
+async fn dispatch_inlay_hints_rejects_overflow_end_line() {
     let ws = al_workspace::Workspace::new();
     let resp = dispatch_inlay_hints(
         &ws,
@@ -633,7 +634,8 @@ fn dispatch_inlay_hints_rejects_overflow_end_line() {
             "startLine": 0,
             "endLine": (u32::MAX as u64) + 5
         }),
-    );
+    )
+    .await;
     let err = resp
         .error
         .expect("expected INVALID_PARAMS for overflow end");
@@ -641,14 +643,14 @@ fn dispatch_inlay_hints_rejects_overflow_end_line() {
     assert!(resp.result.is_none());
 }
 
-#[test]
-fn dispatch_inlay_hints_defaults_lines_when_absent() {
+#[tokio::test]
+async fn dispatch_inlay_hints_defaults_lines_when_absent() {
     let ws = al_workspace::Workspace::new();
     let uri = url::Url::parse("file:///tmp/x.al").unwrap();
     ws.documents
         .open(uri.clone(), r#"codeunit 50100 "Hints" { }"#.to_string())
         .unwrap();
-    let resp = dispatch_inlay_hints(&ws, 9, &serde_json::json!({ "uri": uri.as_str() }));
+    let resp = dispatch_inlay_hints(&ws, 9, &serde_json::json!({ "uri": uri.as_str() })).await;
     assert!(
         resp.error.is_none(),
         "absent lines must default, not error: {:?}",
@@ -657,8 +659,8 @@ fn dispatch_inlay_hints_defaults_lines_when_absent() {
     assert_eq!(resp.result, Some(serde_json::json!([])));
 }
 
-#[test]
-fn document_queries_do_not_turn_missing_files_into_empty_results() {
+#[tokio::test]
+async fn document_queries_do_not_turn_missing_files_into_empty_results() {
     let ws = al_workspace::Workspace::new();
     let uri = "file:///definitely/not/existing/al-language-zed-missing.al";
     for response in [
@@ -667,7 +669,7 @@ fn document_queries_do_not_turn_missing_files_into_empty_results() {
             10,
             &serde_json::json!({ "uri": uri, "line": 0, "character": 0 }),
         ),
-        dispatch_inlay_hints(&ws, 10, &serde_json::json!({ "uri": uri })),
+        dispatch_inlay_hints(&ws, 10, &serde_json::json!({ "uri": uri })).await,
         dispatch_document_symbols(&ws, 10, &serde_json::json!({ "uri": uri })),
     ] {
         assert!(
@@ -1207,10 +1209,10 @@ fn dispatch_packages_summarizes_outline_and_metadata_only_objects() {
     assert_eq!(result[0]["source_availability"]["metadata_only"], 1);
 }
 
-#[test]
-fn dispatch_deps_no_project_returns_internal_error() {
+#[tokio::test]
+async fn dispatch_deps_no_project_returns_internal_error() {
     let ws = al_workspace::Workspace::new();
-    let resp = dispatch_deps(&ws, 25);
+    let resp = dispatch_deps(&ws, 25).await;
     assert!(resp.result.is_none());
     let err = resp.error.expect("no project must be an error");
     assert_eq!(err.code, error_codes::INTERNAL_ERROR);
