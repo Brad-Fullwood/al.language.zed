@@ -91,6 +91,51 @@ fn re_indexing_drops_what_the_file_no_longer_declares() {
     assert_eq!(index.procedures_snapshot(&path), vec!["stays".to_string()]);
 }
 
+#[test]
+fn reindex_keeps_overloads_in_source_order_and_preserves_other_owners() {
+    let index = FileIndex::new();
+    let path = PathBuf::from("/ws/Sales.al");
+    let other = PathBuf::from("/ws/Purchase.al");
+    index.add_file(
+        other.clone(),
+        "codeunit 50101 Purchase { procedure Post() begin end; }".into(),
+    );
+    let source = "codeunit 50100 Sales
+{
+    procedure ValidateOrder() begin end;
+    procedure Post() begin end;
+    procedure Preview() begin end;
+    procedure Post(Amount: Integer) begin end;
+}";
+    // A second publication must replace the overloads, including their
+    // selection ranges, rather than appending them to the previous list.
+    for offset in [0, 1] {
+        index.add_file(path.clone(), format!("{}{source}", "\n".repeat(offset)));
+        assert_eq!(
+            index.procedures_snapshot(&path),
+            ["validateorder", "post", "preview"]
+        );
+        let posts = index.lookup_procedures("POST").unwrap();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts.iter().filter(|p| p.file == other).count(), 1);
+        let lines: Vec<_> = posts
+            .iter()
+            .filter(|p| p.file == path)
+            .map(|p| p.selection_range.start.line as usize)
+            .collect();
+        assert_eq!(lines, [3 + offset, 5 + offset]);
+    }
+
+    index.add_file(path.clone(), "codeunit 50100 Sales {}".into());
+    assert!(index.procedures_snapshot(&path).is_empty());
+    assert!(index.lookup_procedures("Preview").is_none());
+    let remaining = index.lookup_procedures("Post").unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].file, other);
+    index.remove_file(&other);
+    assert!(index.lookup_procedures("Post").is_none());
+}
+
 /// A same-length rewrite that keeps the mtime (a coarse filesystem clock,
 /// or two writes inside one tick) must still be picked up.
 #[test]
