@@ -909,3 +909,85 @@ pub(in crate::server::daemon) async fn dispatch_tests_snapshot_diff(
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod read_cap_tests {
+    /// What the snapshot read gives for each way a file meets a 32 byte cap,
+    /// under each operation name its callers pass. The growth case links the
+    /// file to `/proc/self/status`, a regular file whose size reads as 0 and
+    /// whose text is longer than the cap, so only the limit on the read
+    /// itself refuses it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_snapshot_read_keeps_to_a_small_cap() {
+        enum Shape {
+            Bytes(u64),
+            GrowsAfterOpen,
+            Fifo,
+        }
+        const CAP: u64 = 32;
+        let cases = [
+            ("under the cap", Shape::Bytes(CAP - 1), None),
+            ("at the cap", Shape::Bytes(CAP), None),
+            (
+                "one over",
+                Shape::Bytes(CAP + 1),
+                Some("larger than the limit of 32 bytes"),
+            ),
+            (
+                "growth after open",
+                Shape::GrowsAfterOpen,
+                Some("larger than the limit of 32 bytes"),
+            ),
+            ("a FIFO", Shape::Fifo, Some("is not a regular file")),
+        ];
+        for operation in [
+            "read snapshot",
+            "read baseline snapshot",
+            "read replay snapshot",
+        ] {
+            for (label, shape, refusal) in &cases {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("run.snapshot");
+                match shape {
+                    Shape::Bytes(length) => {
+                        std::fs::write(&path, vec![b'x'; *length as usize]).unwrap();
+                    }
+                    Shape::GrowsAfterOpen => {
+                        std::os::unix::fs::symlink("/proc/self/status", &path).unwrap();
+                    }
+                    Shape::Fifo => assert!(std::process::Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()),
+                }
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    super::read_capped(&path, CAP, operation),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{operation}, {label}: the read waited"));
+                match (refusal, result) {
+                    (None, Ok(bytes)) => {
+                        let Shape::Bytes(length) = shape else {
+                            unreachable!()
+                        };
+                        assert_eq!(bytes.len() as u64, *length, "{operation}, {label}");
+                    }
+                    (None, Err(error)) => panic!("{operation}, {label}: {error}"),
+                    (Some(_), Ok(bytes)) => {
+                        panic!("{operation}, {label}: read {} bytes", bytes.len())
+                    }
+                    (Some(reason), Err(error)) => {
+                        assert!(
+                            error.starts_with(&format!("{operation}: ")),
+                            "{operation}, {label}: {error}"
+                        );
+                        assert!(error.contains(reason), "{operation}, {label}: {error}");
+                    }
+                }
+            }
+        }
+    }
+}

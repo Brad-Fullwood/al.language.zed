@@ -607,6 +607,67 @@ mod tests {
         }
     }
 
+    /// What a profile read gives for each way a file meets a 64 byte cap.
+    /// The growth case reads `/proc/self/status`, a regular file whose size
+    /// reads as 0 and whose text is longer than the cap, so only the limit on
+    /// the read itself refuses it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_profile_read_keeps_to_a_small_cap() {
+        enum Shape {
+            Bytes(u64),
+            GrowsAfterOpen,
+            Fifo,
+        }
+        const CAP: u64 = 64;
+        let profile = r#"{"nodes":[],"startTime":0,"endTime":0}"#;
+        let cases = [
+            ("under the cap", Shape::Bytes(CAP - 1), None),
+            ("at the cap", Shape::Bytes(CAP), None),
+            ("one over", Shape::Bytes(CAP + 1), Some("limit")),
+            ("growth after open", Shape::GrowsAfterOpen, Some("limit")),
+            ("a FIFO", Shape::Fifo, Some("not a regular file")),
+        ];
+        for (label, shape, refusal) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut path = dir.path().join("run.alcpuprofile");
+            match shape {
+                Shape::Bytes(length) => {
+                    let spaces = " ".repeat(length as usize - profile.len());
+                    std::fs::write(&path, format!("{profile}{spaces}")).unwrap();
+                }
+                Shape::GrowsAfterOpen => path = std::path::PathBuf::from("/proc/self/status"),
+                Shape::Fifo => assert!(std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()),
+            }
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                analyze_profile_file_capped(&path, 10, CAP),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: the read waited"));
+            match (refusal, result) {
+                (None, Ok(result)) => {
+                    assert_eq!(
+                        result.profile_path.as_deref(),
+                        Some(path.as_path()),
+                        "{label}"
+                    )
+                }
+                (None, Err(error)) => panic!("{label}: {error:?}"),
+                (Some(_), Ok(_)) => panic!("{label}: the profile was read"),
+                (Some(reason), Err(ProfilingError::ParseError(message))) => {
+                    assert!(message.starts_with("read profile: "), "{label}: {message}");
+                    assert!(message.contains(reason), "{label}: {message}");
+                }
+                (Some(_), Err(other)) => panic!("{label}: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn analyze_profile_file_reads_up_to_a_small_limit() {
         let dir = tempfile::tempdir().unwrap();
