@@ -376,6 +376,20 @@ pub(super) fn find_same_file_procedure_decl<'tree>(
     at: tree_sitter::Node<'tree>,
     arguments: Option<usize>,
 ) -> Result<Option<tree_sitter::Range>, Ambiguous> {
+    Ok(select_overload(
+        procedure_names_in_scope(tree, source, target, at).into_iter(),
+        ProcedureLookup::Call(arguments),
+        |name| name.parent(),
+    )?
+    .map(|name| name.range()))
+}
+
+pub(super) fn procedure_names_in_scope<'tree>(
+    tree: &'tree tree_sitter::Tree,
+    source: &[u8],
+    target: &str,
+    at: tree_sitter::Node<'tree>,
+) -> Vec<tree_sitter::Node<'tree>> {
     // A source file may declare several objects. Only the enclosing one
     // contributes overloads to a bare call.
     let root = al_syntax::find_ancestor(at, |n| n.kind() == "object_declaration")
@@ -397,12 +411,7 @@ pub(super) fn find_same_file_procedure_decl<'tree>(
         }
         true
     });
-    Ok(select_overload(
-        named.into_iter(),
-        ProcedureLookup::Call(arguments),
-        |name| name.parent(),
-    )?
-    .map(|name| name.range()))
+    named
 }
 
 /// True when `node` is the target of an `extends`/`implements` clause, e.g. the

@@ -107,91 +107,57 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
 
     let symbols = al_syntax::extract_document_symbols(&tree, &text);
 
-    let mut proc_names = Vec::new();
-    for sym in &symbols {
-        if let Some(children) = &sym.children {
-            for child in children {
-                if super::is_procedure_symbol(child.kind.into()) {
-                    proc_names.push(child.name.as_str());
-                }
-            }
-        }
-        if super::is_procedure_symbol(sym.kind.into()) {
-            proc_names.push(sym.name.as_str());
-        }
-    }
-
+    let procedures = symbols
+        .iter()
+        .flat_map(|sym| sym.children.iter().flatten().chain(std::iter::once(sym)))
+        .filter(|sym| super::is_procedure_symbol(sym.kind.into()));
+    let proc_names: Vec<_> = procedures.clone().map(|sym| sym.name.as_str()).collect();
     if proc_names.is_empty() {
         return profiler_lenses(workspace, uri, &text, &tree);
     }
 
     let test_lens_ctx = build_test_lens_context(workspace, uri, &text, &tree)?;
-
     let ref_counts = reference_counts(workspace, uri, &proc_names, generation)?;
+    let mut seen = std::collections::HashSet::new();
+    let repeated: std::collections::HashSet<_> = proc_names
+        .iter()
+        .map(|name| name.identifier_key())
+        .filter(|name| !seen.insert(name.clone()))
+        .collect();
 
     let mut lenses = Vec::new();
-    for sym in &symbols {
-        if let Some(children) = &sym.children {
-            for child in children {
-                if super::is_procedure_symbol(child.kind.into()) {
-                    let name_raw = child.name.unquote_identifier();
-                    let count = reference_count_for_declaration(
-                        workspace,
-                        uri,
-                        child.selection_range.start.into(),
-                        &ref_counts,
-                    )?;
-                    lenses.push(CodeLensEntry {
-                        range: child.selection_range.into(),
-                        title: reference_label(count),
-                        kind: CodeLensKind::Reference(count),
-                        test_target: None,
-                    });
-                    if let Some(ref ctx) = test_lens_ctx {
-                        if let Some(status) = ctx.status_for(&name_raw) {
-                            let title = test_lens_title(&status);
-                            lenses.push(CodeLensEntry {
-                                range: child.selection_range.into(),
-                                title,
-                                kind: CodeLensKind::Test(status),
-                                test_target: Some(TestTarget {
-                                    codeunit_id: ctx.codeunit_id,
-                                    method_name: name_raw.to_string(),
-                                }),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if super::is_procedure_symbol(sym.kind.into()) {
-            let name_raw = sym.name.unquote_identifier();
-            let count = reference_count_for_declaration(
-                workspace,
-                uri,
-                sym.selection_range.start.into(),
-                &ref_counts,
-            )?;
+    for sym in procedures {
+        let name_raw = sym.name.unquote_identifier();
+        let count = reference_count_for_declaration(
+            workspace,
+            uri,
+            sym.selection_range.start.into(),
+            &ref_counts,
+        )?;
+        if count != 0
+            || !repeated.contains(&sym.name.identifier_key())
+            || !overlaps(&tree, &text, sym)
+        {
             lenses.push(CodeLensEntry {
                 range: sym.selection_range.into(),
                 title: reference_label(count),
                 kind: CodeLensKind::Reference(count),
                 test_target: None,
             });
-            if let Some(ref ctx) = test_lens_ctx {
-                if let Some(status) = ctx.status_for(&name_raw) {
-                    let title = test_lens_title(&status);
-                    lenses.push(CodeLensEntry {
-                        range: sym.selection_range.into(),
-                        title,
-                        kind: CodeLensKind::Test(status),
-                        test_target: Some(TestTarget {
-                            codeunit_id: ctx.codeunit_id,
-                            method_name: name_raw.to_string(),
-                        }),
-                    });
-                }
-            }
+        }
+        if let Some((ctx, status)) = test_lens_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.status_for(&name_raw).map(|status| (ctx, status)))
+        {
+            lenses.push(CodeLensEntry {
+                range: sym.selection_range.into(),
+                title: test_lens_title(&status),
+                kind: CodeLensKind::Test(status),
+                test_target: Some(TestTarget {
+                    codeunit_id: ctx.codeunit_id,
+                    method_name: name_raw.to_string(),
+                }),
+            });
         }
     }
 
@@ -199,6 +165,28 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
     lenses.extend(profiler_lenses(workspace, uri, &text, &tree)?);
 
     Ok(lenses)
+}
+
+/// The binder cannot count a call that could refer to either overload.
+/// A zero on either declaration would be indistinguishable from unused code.
+fn overlaps(tree: &tree_sitter::Tree, text: &str, sym: &al_syntax::SyntaxDocumentSymbol) -> bool {
+    use crate::resolution::calls::parameter_counts;
+    let Some(node) = al_syntax::find_node_at_position(tree, text, sym.selection_range.start) else {
+        return true;
+    };
+    let name = al_syntax::binding::outermost_name(node);
+    let Some(arity) = name.parent().and_then(parameter_counts) else {
+        return true;
+    };
+    super::definition::procedure_names_in_scope(tree, text.as_bytes(), &sym.name, node)
+        .into_iter()
+        .filter(|n| *n != name)
+        .any(|other| {
+            other
+                .parent()
+                .and_then(parameter_counts)
+                .is_none_or(|r| r.start() <= arity.end() && arity.start() <= r.end())
+        })
 }
 
 /// A lens on each event publisher with its subscriber count, and on each

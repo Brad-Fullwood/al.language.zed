@@ -55,7 +55,8 @@ pub fn prepare_rename_checked(
     if !declared_in_workspace_source(workspace, &decl) {
         return Ok(None);
     }
-    interface_family::interface_family(workspace, &decl)?;
+    let targets = interface_family::interface_family(workspace, &decl)?;
+    overloads::check(workspace, &targets, &clean_name)?;
     Ok(Some((range, clean_name)))
 }
 
@@ -87,6 +88,14 @@ pub enum RenameError {
     /// Microsoft's compiler would refuse the new name.
     #[error("cannot rename to '{new_name}': {rule}")]
     InvalidName { new_name: String, rule: String },
+    /// A call could bind to the declaration being renamed, but the caller's
+    /// argument list does not select a unique overload.
+    #[error("cannot rename '{procedure}' safely. The call at {path}:{line} cannot be matched to one overload. Complete the call or give the overloads distinct argument counts and retry")]
+    UnresolvedCall {
+        procedure: String,
+        path: String,
+        line: u32,
+    },
     /// The new name is already declared where the renamed symbol is visible.
     #[error("'{new_name}' is already a {what} in '{scope}'; renaming '{old_name}' to it would declare it twice")]
     Collision {
@@ -304,6 +313,7 @@ fn rename_edits(
     // A procedure that declares or implements an interface method of the
     // workspace is renamed with every other declaration of that method.
     let targets = interface_family::interface_family(workspace, &cursor_decl)?;
+    overloads::check(workspace, &targets, clean_name)?;
     new_name.check_object_name(workspace, &cursor_decl)?;
     interface_family::check_collisions(
         workspace,
@@ -421,6 +431,7 @@ mod handler_list;
 #[cfg(test)]
 mod letter_case_tests;
 mod new_name;
+mod overloads;
 #[cfg(test)]
 mod test_support;
 pub(crate) use handler_list::handler_list_uses;
