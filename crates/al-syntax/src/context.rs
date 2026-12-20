@@ -17,6 +17,37 @@ pub enum CompletionContext {
     Default,
 }
 
+/// The text up to the `.` or `::` when `prefix` ends in a member name being
+/// typed, such as `Cust.Na` or `Cust."Na`, else `prefix` unchanged. Completion
+/// invoked by hand sends no trigger character, so the access has to be found
+/// behind the partial name. A number before the `.` (`1.5`) is a decimal
+/// literal and stays as it is.
+pub fn before_partial_member(prefix: &str) -> &str {
+    let open_quote = prefix.matches('"').count() % 2 == 1;
+    let stripped = if open_quote {
+        prefix.rfind('"').map_or(prefix, |at| &prefix[..at])
+    } else {
+        prefix.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+    };
+    if stripped.len() == prefix.len() {
+        return prefix;
+    }
+    if stripped.ends_with("::") {
+        return stripped;
+    }
+    let Some(receiver) = stripped.strip_suffix('.') else {
+        return prefix;
+    };
+    let last_token = receiver
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if !last_token.is_empty() && last_token.chars().all(|c| c.is_ascii_digit()) {
+        return prefix;
+    }
+    stripped
+}
+
 pub fn detect_context(text: &str, position: Position) -> CompletionContext {
     let line_idx = position.line as usize;
     let col = position.character as usize;
@@ -31,7 +62,7 @@ pub fn detect_context(text: &str, position: Position) -> CompletionContext {
         let byte_col = super::utf16_col_to_byte_offset(line, col);
         let prefix = &line[..byte_col];
 
-        let trimmed = prefix.trim_end();
+        let trimmed = before_partial_member(prefix.trim_end());
 
         if trimmed.ends_with("::") {
             return CompletionContext::EnumAccess;
@@ -449,7 +480,7 @@ mod tests {
         let text = "            Status::Posting:\n";
         let pos = Position {
             line: 0,
-            character: 27,
+            character: 28,
         };
         let ctx = detect_context(text, pos);
         assert_ne!(

@@ -1327,4 +1327,51 @@ mod tests {
                 .collect();
         assert_eq!(names, vec!["New Table".to_string()]);
     }
+
+    /// Ctrl-space after `Customer.Na` sends no trigger character, so the
+    /// context has to come from the `.` before the partial name. It listed
+    /// global functions in place of the record's fields.
+    #[test]
+    fn invoked_completion_after_a_partial_member_name_lists_the_members() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let ws = workspace_with(vec![table_entry(
+            18,
+            "Customer",
+            vec![field(1, "No.", "Code"), field(2, "Name", "Text")],
+        )]);
+        let uri = test_uri();
+        let source = "codeunit 50100 P\n{\n    procedure Run()\n    var\n        Cust: Record Customer;\n    begin\n        Cust.Na\n        Cust.\"Na\n        Cust.SetR\n    end;\n}\n";
+        ws.documents.open(uri.clone(), source.to_string()).unwrap();
+        let labels = |line: u32, character: u32| -> Vec<String> {
+            completions(&ws, &uri, Position { line, character })
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        let partial = labels(6, 15);
+        assert!(partial.iter().any(|l| l == "Name"), "got {partial:?}");
+        assert!(
+            !partial.iter().any(|l| l == "CompanyName"),
+            "got {partial:?}"
+        );
+        let quoted = labels(7, 16);
+        assert!(quoted.iter().any(|l| l == "Name"), "got {quoted:?}");
+        let method = labels(8, 17);
+        assert!(method.iter().any(|l| l == "SetRange"), "got {method:?}");
+    }
+
+    /// A decimal literal is not a member access.
+    #[test]
+    fn invoked_completion_after_a_decimal_literal_is_not_member_completion() {
+        assert_eq!(
+            detect_context(
+                "    X := 1.5",
+                al_syntax::SyntaxPosition {
+                    line: 0,
+                    character: 12
+                }
+            ),
+            CompletionContext::Default
+        );
+    }
 }
