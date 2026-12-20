@@ -1,61 +1,42 @@
 //! Whether an identifier sits in a call position, for the reference lens.
 
+use tree_sitter::Node;
+
 /// Whether `node` is the name of a call, with an argument list or as a
 /// whole statement such as `MyProc;` or `CurrPage.Update;`. In a larger
 /// expression `Rec.Amount` is read as a field.
-pub(super) fn is_call_site(node: tree_sitter::Node<'_>) -> bool {
-    if al_syntax::is_call_reference(node) {
+pub(super) fn is_call_site<'tree>(node: Node<'tree>, ancestors: &[Node<'tree>]) -> bool {
+    if al_syntax::navigation::is_call_reference_with_parents(node, ancestors.iter().rev().copied())
+    {
         return true;
     }
     if !matches!(node.kind(), "identifier" | "quoted_identifier") {
         return false;
     }
-    let callee = match node.parent() {
-        Some(parent) if parent.kind() == "name" => parent,
-        _ => node,
+    let (callee, parents) = match ancestors.split_last() {
+        Some((&name, above)) if name.kind() == "name" => (name, above),
+        _ => (node, ancestors),
     };
-    let Some(outer) = callee.parent() else {
+    // `MyProc;` is the whole expression statement. An assignment target
+    // (`V := 5;`) has the same ancestors but the expression has three children.
+    let [.., statement, expression, unary, postfix, outer] = parents else {
         return false;
     };
-    let Some(postfix) = outer.parent() else {
+    if unary.kind() != "unary_expression"
+        || expression.kind() != "expression"
+        || expression.named_child_count() != 1
+        || statement.kind() != "expression_statement"
+    {
         return false;
-    };
+    }
     match outer.kind() {
-        "primary_expression" => {
-            postfix.kind() == "postfix_expression" && is_bare_statement_expression(postfix)
-        }
+        "primary_expression" => postfix.kind() == "postfix_expression",
         "member_suffix" => {
             outer.child_by_field_name("member") == Some(callee)
-                && postfix.child(postfix.child_count().saturating_sub(1)) == Some(outer)
-                && is_bare_statement_expression(postfix)
+                && postfix.child(postfix.child_count().saturating_sub(1)) == Some(*outer)
         }
         _ => false,
     }
-}
-
-/// True when `postfix` is the whole of an expression statement.
-///
-/// `MyProc;` parses as
-/// `statement > expression_statement > expression > unary_expression >
-/// postfix_expression`, with the `expression` holding that one child. An
-/// assignment target (`V := 5;`) sits in the same shape but under an
-/// `expression` with three children, so the single-child test keeps it out.
-fn is_bare_statement_expression(postfix: tree_sitter::Node<'_>) -> bool {
-    let Some(unary) = postfix.parent() else {
-        return false;
-    };
-    if unary.kind() != "unary_expression" {
-        return false;
-    }
-    let Some(expression) = unary.parent() else {
-        return false;
-    };
-    if expression.kind() != "expression" || expression.named_child_count() != 1 {
-        return false;
-    }
-    expression
-        .parent()
-        .is_some_and(|parent| parent.kind() == "expression_statement")
 }
 
 #[cfg(test)]
@@ -72,12 +53,13 @@ mod tests {
         let parsed = AlParser::new().parse(&source);
         assert!(parsed.errors.is_empty(), "{source}: {:?}", parsed.errors);
         let mut found = Vec::new();
-        al_syntax::walk_tree(parsed.tree.root_node(), &mut |node| {
+        al_syntax::traversal::walk_with_ancestors(parsed.tree.root_node(), |node, ancestors| {
             if matches!(node.kind(), "identifier" | "quoted_identifier")
                 && node.utf8_text(source.as_bytes()) == Ok(name)
             {
-                found.push(is_call_site(node));
+                found.push(is_call_site(node, ancestors));
             }
+            true
         });
         assert!(!found.is_empty(), "no identifier {name} in {source}");
         found

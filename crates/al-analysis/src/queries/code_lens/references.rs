@@ -403,18 +403,17 @@ fn sites_of<T>(
     let source_bytes = text.as_bytes();
     let mut sites = Vec::new();
     let mut call_sites = Vec::new();
-    al_syntax::walk_tree(tree.root_node(), &mut |node| {
+    al_syntax::traversal::walk_with_ancestors(tree.root_node(), |node, ancestors| {
         if node.kind() == "attribute" {
             if let Some((key, line, character)) = event_subscriber_reference(node, source_bytes) {
                 if let Some(target) = member(&key) {
                     sites.push((target, line, character));
                 }
             }
-            return;
-        }
-        if call_site::is_call_site(node) {
+        } else if call_site::is_call_site(node, ancestors) {
             call_sites.push(node.range());
         }
+        true
     });
     for ts_range in call_sites {
         if al_project::cancel::cancelled() {

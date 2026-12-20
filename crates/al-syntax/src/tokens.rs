@@ -194,13 +194,7 @@ fn collect_tokens<'tree>(
     // Pre-build line offsets once so every per-token line lookup is O(1).
     let line_index = crate::SourceLines::new(source);
 
-    // Tree-sitter's Node::parent searches down from the root. Keep the
-    // current path during the walk so a name deep inside a large codeunit
-    // does not search for the same ancestors on each classification rule.
-    let mut ancestors = Vec::new();
-    let mut stack = vec![(node, 0)];
-    while let Some((current, depth)) = stack.pop() {
-        ancestors.truncate(depth);
+    crate::traversal::walk_with_ancestors(node, |current, ancestors| {
         let kind = current.kind();
         // The grammar gives a documentation comment (exactly three slashes)
         // its parts as children.
@@ -213,17 +207,12 @@ fn collect_tokens<'tree>(
                 for (offset, len, token_type) in doc_comment_parts(comment) {
                     tokens.push((start.row as u32, utf16_col + offset, len, token_type));
                 }
-                continue;
+                return false;
             }
         }
-        if let Some(token_type) = classify_node(
-            kind,
-            current,
-            &ancestors,
-            source,
-            &line_index,
-            type_resolver,
-        ) {
+        if let Some(token_type) =
+            classify_node(kind, current, ancestors, source, &line_index, type_resolver)
+        {
             let start = current.start_position();
             let end = current.end_position();
 
@@ -262,20 +251,10 @@ fn collect_tokens<'tree>(
                 }
             }
             // Don't push children of classified nodes.
-            continue;
+            return false;
         }
-        // The shared walk visits every child. Here a classified node
-        // consumes its subtree, and its siblings still need their parents.
-        ancestors.push(current);
-        let start = stack.len();
-        let mut cursor = current.walk();
-        stack.extend(
-            current
-                .children(&mut cursor)
-                .map(|child| (child, depth + 1)),
-        );
-        stack[start..].reverse();
-    }
+        true
+    });
 }
 
 /// Classify a tree-sitter node kind to a semantic token type.

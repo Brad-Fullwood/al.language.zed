@@ -615,18 +615,38 @@ fn is_callee_name(node: Node) -> bool {
 /// `Recv.Foo()` or `T::Foo()`. A field access such as `Rec.Name` and the
 /// name in a declaration are not calls.
 pub fn is_call_reference(node: Node) -> bool {
+    let mut current = node;
+    is_call_reference_with_parents(
+        node,
+        std::iter::from_fn(|| {
+            current = current.parent()?;
+            Some(current)
+        }),
+    )
+}
+
+/// [`is_call_reference`] for a walk that already knows the parents, from
+/// the immediate parent to the root.
+pub fn is_call_reference_with_parents<'tree>(
+    node: Node<'tree>,
+    mut parents: impl Iterator<Item = Node<'tree>>,
+) -> bool {
     if !is_callee_name(node) {
         return false;
     }
-    let callee = match node.parent() {
-        Some(parent) if parent.kind() == "name" => parent,
-        _ => node,
-    };
-    let Some(parent) = callee.parent() else {
+    let Some(parent) = parents.next() else {
         return false;
     };
+    let (callee, parent) = if parent.kind() == "name" {
+        let Some(outer) = parents.next() else {
+            return false;
+        };
+        (parent, outer)
+    } else {
+        (node, parent)
+    };
     match parent.kind() {
-        "primary_expression" => parent.parent().is_some_and(|postfix| {
+        "primary_expression" => parents.next().is_some_and(|postfix| {
             let mut cursor = postfix.walk();
             let called = postfix
                 .children(&mut cursor)
@@ -642,7 +662,7 @@ pub fn is_call_reference(node: Node) -> bool {
         "parenthesized_block" | "bracketed_block" => {
             node.next_sibling()
                 .is_some_and(|next| next.kind() == "parenthesized_block")
-                && holds_expressions(parent)
+                && holds_expressions(parent, parents)
         }
         _ => false,
     }
@@ -651,9 +671,12 @@ pub fn is_call_reference(node: Node) -> bool {
 /// True when `block` is the head of an `object_section` such as a page
 /// `field(...)` or a report `column(...)`, an index or a list in code,
 /// possibly through nested blocks.
-fn holds_expressions(block: Node) -> bool {
+fn holds_expressions<'tree>(
+    block: Node<'tree>,
+    parents: impl Iterator<Item = Node<'tree>>,
+) -> bool {
     let mut current = block;
-    while let Some(parent) = current.parent() {
+    for parent in parents {
         match parent.kind() {
             "parenthesized_block" | "bracketed_block" => current = parent,
             "object_section" => return current.kind() == "parenthesized_block",
