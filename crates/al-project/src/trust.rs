@@ -2679,9 +2679,11 @@ fn update_store<R>(
     };
     let parent = private_parent(&path).map_err(failed)?;
     let _lock = lock_store(&path).map_err(failed)?;
+    #[cfg(test)]
+    test_pause("lock");
     let mut store = read_store_for_update(&path)?;
     #[cfg(test)]
-    pause_after_read();
+    test_pause("read");
     let (result, changed) = change(&mut store);
     if changed {
         remove_stale_temp_files(&path);
@@ -2791,16 +2793,21 @@ fn sync_directory(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// In a child process of the two-process store tests: say the store has been
-/// read, then wait for the parent's go-ahead, so a second writer can run in
-/// between.
+/// In a child process of the two-process store tests: at the stage named by
+/// `AL_TRUST_TEST_PAUSE_AT` (`lock` after taking the lock, `read` after the
+/// read, the default), create a file of that name in the pause folder, then
+/// wait for the parent's go-ahead, so a second writer can run in between.
 #[cfg(test)]
-fn pause_after_read() {
+fn test_pause(stage: &str) {
     let Some(dir) = std::env::var_os("AL_TRUST_TEST_PAUSE_DIR") else {
         return;
     };
+    let wanted = std::env::var("AL_TRUST_TEST_PAUSE_AT").unwrap_or_else(|_| "read".to_string());
+    if wanted != stage {
+        return;
+    }
     let dir = PathBuf::from(dir);
-    std::fs::write(dir.join("read"), b"").expect("signal the read");
+    std::fs::write(dir.join(stage), b"").expect("signal the pause");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !dir.join("go").exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
