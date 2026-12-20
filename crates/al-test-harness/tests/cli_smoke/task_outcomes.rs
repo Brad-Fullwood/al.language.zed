@@ -185,7 +185,15 @@ fn xlf_generation_writes_the_selected_app_from_a_parent_or_source_directory() {
         0,
     );
     let file = Path::new(result["path"].as_str().unwrap());
-    assert!(file.starts_with(root.join("Translations")), "{result}");
+    // Windows can return a verbatim path, and macOS temp paths can use
+    // a symlink. Compare the actual output file, including its name.
+    let expected = root.join("Translations").join("Task Example.g.xlf");
+    assert_eq!(
+        file.canonicalize().unwrap(),
+        expected.canonicalize().unwrap(),
+        "{result}"
+    );
+    assert_eq!(result["units"], 2, "{result}");
     assert!(std::fs::read_to_string(file)
         .unwrap()
         .contains("Order caption"));
