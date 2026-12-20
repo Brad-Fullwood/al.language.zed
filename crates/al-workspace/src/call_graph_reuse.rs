@@ -75,9 +75,15 @@ impl Default for CallGraphReuse {
 
 impl CallGraphReuse {
     pub(crate) fn note_edit(&self, path: &Path) {
+        self.note_edits([path]);
+    }
+
+    /// Record an entire disk generation under one lock. A build either
+    /// observes the complete batch or leaves it for the next revision.
+    pub(crate) fn note_edits<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
         let mut edited = self.edited.lock().unwrap_or_else(PoisonError::into_inner);
-        if let EditedFiles::Known(paths) = &mut *edited {
-            paths.insert(path.to_path_buf());
+        if let EditedFiles::Known(known) = &mut *edited {
+            known.extend(paths.into_iter().map(Path::to_path_buf));
         }
     }
 

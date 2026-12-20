@@ -1965,7 +1965,13 @@ pub fn refresh_workspace_files(
     if delta.topology_changed {
         workspace.invalidate_insight_graph();
     } else {
-        workspace.invalidate_call_graph_only();
+        // Disk refresh knows every changed path, just as didChange does.
+        // Reuse checks each file's declarations against the last full build
+        // and still resolves calls from the new text before routing a test.
+        workspace
+            .call_graph_reuse
+            .note_edits(delta.changed.iter().map(|path| path.as_path()));
+        workspace.invalidate_call_graph_revision();
     }
     workspace.mark_generation_changed();
     Ok(delta)

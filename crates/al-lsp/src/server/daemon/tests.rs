@@ -2291,6 +2291,69 @@ end;
         assert_eq!(classify().await, promoted);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_routes_after_body_edits_reuse_the_graph_and_match_cold_decisions() {
+        async fn open(root: &std::path::Path) -> std::sync::Arc<al_workspace::Workspace> {
+            let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+            super::initialize_daemon_workspace(&ws, root).await.unwrap();
+            ws
+        }
+
+        async fn classify(ws: &std::sync::Arc<al_workspace::Workspace>) -> serde_json::Value {
+            dispatch_request(ws, Request::new(1, "tests.classify", None), &Notify::new())
+                .await
+                .result
+                .expect("test classification")["classifications"][0]
+                .clone()
+        }
+
+        let dir = ranged_project();
+        let checks = dir.path().join("Checks.al");
+        let other = dir.path().join("Other.al");
+        let test = "codeunit 50100 Checks { Subtype = Test; [Test] procedure Sample() begin END; }";
+        std::fs::write(&checks, test).unwrap();
+        std::fs::write(&other, "codeunit 50101 Other {}").unwrap();
+        let ws = open(dir.path()).await;
+        let first = classify(&ws).await;
+        assert_eq!(first["decision"], "interp", "{first}");
+        for (i, (body, decision)) in [("", "interp"), ("Commit();", "liveBc"), ("", "interp")]
+            .into_iter()
+            .enumerate()
+        {
+            let before = ws.call_graph_reuse_counts().0;
+            std::fs::write(
+                &other,
+                format!("codeunit 50101 Other {{}} // {i}{}", "x".repeat(i)),
+            )
+            .unwrap();
+            if i != 0 {
+                std::fs::write(&checks, test.replace("END;", &format!("{body} END;"))).unwrap();
+            }
+            let warm = classify(&ws).await;
+            assert_eq!(warm["decision"], decision, "{warm}");
+            assert_eq!(ws.call_graph_reuse_counts().0, before + 1);
+            assert_eq!(
+                warm,
+                classify(&open(dir.path()).await).await,
+                "cold and warm routing differ"
+            );
+            if i == 1 {
+                assert!(warm["reasons"].to_string().contains("Commit"), "{warm}");
+            } else {
+                assert_eq!(warm, first);
+            }
+        }
+        // Adding a declaration must invalidate the kept build.
+        let before = ws.call_graph_reuse_counts().0;
+        std::fs::write(
+            &other,
+            "codeunit 50101 Other { procedure Added() begin end; }",
+        )
+        .unwrap();
+        assert_eq!(classify(&ws).await, first);
+        assert_eq!(ws.call_graph_reuse_counts().0, before);
+    }
+
     /// Listing a catalog must not walk a large source tree. The next
     /// source-dependent request still has to see every intervening disk edit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
