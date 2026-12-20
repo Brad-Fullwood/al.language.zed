@@ -30,11 +30,13 @@ stage_09() {
   type journey_write_sources > /dev/null 2>&1 && journey_write_sources
   # Daemons read BC_ACCESS_TOKEN from their own environment: start a fresh one that has it.
   run_step "$s" daemon-restart 60 env -C "$PROJ" "$ALX" daemon-shutdown --json > /dev/null 2>&1
-  local attach="Attach: CDX Sandbox" bpfile=src/JourneyMgt.Codeunit.al
+  # `debug start` runs a launch that waits for the next Web client session and refuses an attach
+  # configuration, so it gets the launch entry. Snapshot and profile take the attach entry.
+  local launch="Publish: CDX Sandbox" attach="Attach: CDX Sandbox" bpfile=src/JourneyMgt.Codeunit.al
   # Line 19 is the SetRange statement in CountForCustomer (stage05), line 21 is its end;.
 
-  # --- debugger: attach, breakpoint, state, history, stop ---
-  if journey_try "$s" debug-start 60 debug start --config "$attach" --tenant "$CDX_TENANT"; then
+  # --- debugger: start, breakpoint, state, history, stop ---
+  if journey_try "$s" debug-start 60 debug start --config "$launch" --tenant "$CDX_TENANT"; then
     journey_try "$s" debug-breakpoint 60 debug breakpoint "$bpfile" 19 --tenant "$CDX_TENANT" || true
     # Stage 8 leaves its app installed until journey_cleanup runs before stage 10. A run of
     # stage 9 alone has no app on the server, so an unverified breakpoint is expected there.
