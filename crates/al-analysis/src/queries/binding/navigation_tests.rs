@@ -518,3 +518,186 @@ fn parameterless_expression_calls_bind_and_count_without_parentheses() {
         }
     }
 }
+
+#[test]
+fn a_call_from_another_object_skips_local_overloads_of_the_same_size() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 Hash
+{
+    local procedure CalcHash(Media: Record Customer): Integer begin end;
+    local procedure CalcHash(Stream: InStream; Length: Integer): Integer begin end;
+    internal procedure CalcHash(Data: Text): Integer begin end;
+}";
+    let owner = open(&ws, "Hash", source);
+    let text = "codeunit 50101 Caller
+{
+    procedure Run()
+    var H: Codeunit Hash;
+    begin
+        H.CalcHash('https://example.com');
+    end;
+}";
+    let caller = open(&ws, "Caller", text);
+    // Caller cannot reach the local overloads, so only the Text one fits.
+    assert_eq!(counts(&ws, &owner), [0, 0, 1]);
+    assert_call(
+        &ws,
+        (&owner, at(source, "CalcHash(Data")),
+        (&caller, at(text, "CalcHash('")),
+        "CalcHash(Data: Text)",
+    );
+
+    // A call inside Hash can still reach both one-parameter overloads, so
+    // the zero on the Record overload is uncertain and hidden. The outside
+    // call stays bound to the Text overload.
+    let ws = Workspace::new();
+    let source = source.replace(
+        "internal procedure CalcHash(Data: Text): Integer begin end;",
+        "internal procedure CalcHash(Data: Text): Integer begin end;\n    procedure Own(C: Record Customer) begin CalcHash(C); end;",
+    );
+    let owner = open(&ws, "Hash", &source);
+    let caller = open(&ws, "Caller", text);
+    assert_eq!(counts(&ws, &owner), [0, 1, 0]);
+    let found = definition(&ws, &caller, at(text, "CalcHash('")).unwrap();
+    assert_eq!(found.unwrap()[0].range.start, at(&source, "CalcHash(Data"));
+}
+
+/// The loader turns package Option fields into pseudo-enums named after the
+/// field. Inside a table, `"Account Type"::"Bank Account"` names the table's
+/// own field, which has no such type, so the pseudo-enum must not take it.
+#[test]
+fn a_field_qualifier_binds_to_the_field_before_a_pseudo_enum_of_its_name() {
+    use crate::resolution::test_support::enum_entry;
+    let ws = Workspace::new();
+    let mut pseudo = enum_entry(
+        -1,
+        "Account Type",
+        vec![al_symbols::EnumValueSymbol {
+            ordinal: 0,
+            name: "Bank Account".to_string(),
+        }],
+    );
+    pseudo.synthetic = true;
+    ws.symbols.add_entries(&[pseudo]);
+    open(
+        &ws,
+        "AccountType",
+        "enum 50100 \"Gen. Journal Account Type\" { value(0; Customer) { } value(1; \"Bank Account\") { } }",
+    );
+    let source = "table 50100 \"Deposit Line\"
+{
+    fields
+    {
+        field(3; \"Account Type\"; Enum \"Gen. Journal Account Type\") { }
+    }
+    procedure Show()
+    begin
+        if \"Account Type\" = \"Account Type\"::Customer then
+            exit;
+        case \"Account Type\" of
+            \"Account Type\"::\"Bank Account\":
+                exit;
+        end;
+    end;
+}";
+    let uri = open(&ws, "DepositLine", source);
+    let declaration = at(source, "\"Account Type\";");
+    let qualifier = at(source, "\"Account Type\"::\"Bank");
+    let found = definition(&ws, &uri, qualifier)
+        .unwrap()
+        .expect("qualifier binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let inside_header = Position {
+        character: declaration.character + 3,
+        ..declaration
+    };
+    let found = definition(&ws, &uri, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let mut expected: Vec<_> = source
+        .match_indices("\"Account Type\"")
+        .map(|(index, _)| at(source, &source[index..]))
+        .collect();
+    expected.sort_by_key(|p| (p.line, p.character));
+    for from in [declaration, qualifier] {
+        let mut uses: Vec<_> = references(&ws, &uri, from, true)
+            .unwrap()
+            .into_iter()
+            .map(|location| location.range.start)
+            .collect();
+        uses.sort_by_key(|p| (p.line, p.character));
+        assert_eq!(uses, expected, "from {from:?}");
+    }
+}
+
+#[test]
+fn an_enum_extension_value_header_binds_to_the_value_before_a_page_of_its_name() {
+    let ws = Workspace::new();
+    let base = open(
+        &ws,
+        "TemplateType",
+        "enum 50100 \"Template Type\"
+{
+    Extensible = true;
+    value(0; General) { }
+}",
+    );
+    let page = open(
+        &ws,
+        "BankDepositsPage",
+        "page 50102 \"Bank Deposits\"
+{
+}",
+    );
+    let extension_source = "enumextension 50101 \"Template Type Ext\" extends \"Template Type\"
+{
+    value(15; \"Bank Deposits\")
+    {
+    }
+}";
+    let extension = open(&ws, "TemplateTypeExt", extension_source);
+    let user_source = "codeunit 50103 Setup
+{
+    procedure Run()
+    var
+        T: Enum \"Template Type\";
+    begin
+        T := \"Template Type\"::\"Bank Deposits\";
+        Page.Run(Page::\"Bank Deposits\");
+    end;
+}";
+    let user = open(&ws, "Setup", user_source);
+    let _ = (&base, &page);
+    let header = at(extension_source, "\"Bank Deposits\")");
+    let inside_header = Position {
+        character: header.character + 3,
+        ..header
+    };
+    let found = definition(&ws, &extension, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&extension, header));
+    let hover = hover_native(&ws, &extension, inside_header).unwrap();
+    let hover = hover.map(|h| h.contents).unwrap_or_default();
+    assert!(
+        hover.contains("Bank Deposits") && hover.contains("enum value"),
+        "{hover}"
+    );
+    assert!(!hover.to_lowercase().contains("page"), "{hover}");
+    let mut uses: Vec<_> = references(&ws, &extension, inside_header, true)
+        .unwrap()
+        .into_iter()
+        .map(|location| (location.uri, location.range.start))
+        .collect();
+    uses.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    let mut expected = vec![
+        (extension.clone(), header),
+        (user.clone(), at(user_source, "\"Bank Deposits\";")),
+    ];
+    expected.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    assert_eq!(uses, expected);
+}

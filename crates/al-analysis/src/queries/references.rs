@@ -54,6 +54,7 @@ fn references_with(
         return Ok(Vec::new());
     };
 
+    let targets = super::binding::duplicate_member_keys(workspace, &cursor_decl);
     let mut locations = Vec::new();
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
@@ -85,8 +86,8 @@ fn references_with(
         };
         for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
             let range: Range = al_syntax::ts_range_to_syntax(&r, bytes).into();
-            if binder.decl_loc_for_reference(workspace, file_uri, ftext, ftree, &r)? == cursor_decl
-            {
+            let decl = binder.decl_loc_for_reference(workspace, file_uri, ftext, ftree, &r)?;
+            if targets.contains(&decl) {
                 locations.push(Location {
                     uri: file_uri.clone(),
                     range,
@@ -97,13 +98,7 @@ fn references_with(
             // Only procedures can be named by a test's handler list.
             return Ok(());
         }
-        for r in super::rename::handler_list_uses(
-            file_uri,
-            ftext,
-            ftree,
-            std::slice::from_ref(&cursor_decl),
-            clean_name,
-        ) {
+        for r in super::rename::handler_list_uses(file_uri, ftext, ftree, &targets, clean_name) {
             locations.push(Location {
                 uri: file_uri.clone(),
                 range: al_syntax::ts_range_to_syntax(&r, bytes).into(),
@@ -189,11 +184,12 @@ fn references_with(
     // declaration-name cursor as its own site, so the exclusion is correct
     // whether the cursor sits on the declaration or on a usage.
     if !include_declaration {
-        let (decl_uri, decl_line, decl_char) = &cursor_decl;
         locations.retain(|loc| {
-            &loc.uri.to_string() != decl_uri
-                || loc.range.start.line != *decl_line
-                || loc.range.start.character != *decl_char
+            !targets.iter().any(|(decl_uri, decl_line, decl_char)| {
+                &loc.uri.to_string() == decl_uri
+                    && loc.range.start.line == *decl_line
+                    && loc.range.start.character == *decl_char
+            })
         });
     }
 

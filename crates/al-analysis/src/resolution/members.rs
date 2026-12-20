@@ -322,6 +322,8 @@ pub(crate) fn resolve_member_at(
         .map_err(|_| WorkspaceStateError::Poisoned {
             component: "semantic_cache",
         })?;
+    let caller = uri.to_file_path().ok();
+    let caller = caller.as_deref();
     let result = (|| {
         tracing::debug!(
             receiver = %receiver.type_name,
@@ -334,19 +336,28 @@ pub(crate) fn resolve_member_at(
             if let Some((path, object_name)) =
                 receiver_object(workspace, Some(uri), subtype, &receiver.type_name)
             {
-                if let Some(member) =
-                    workspace_member(workspace, &path, target_name, lookup, |object| {
-                        object.name.is_identifier(&object_name)
-                    })
-                    .ok()?
-                {
-                    tracing::debug!(
-                        member = %target_name,
-                        result = "workspace_member",
-                        found = %member.name,
-                        "resolve_member: found in workspace file"
-                    );
-                    return Some(member);
+                // An object declared in two files gets the first of them, by
+                // path, that has the member.
+                for path in super::workspace_objects::duplicate_declarations(
+                    workspace,
+                    &path,
+                    &object_name,
+                    &receiver.type_name,
+                ) {
+                    if let Some(member) =
+                        workspace_member(workspace, &path, target_name, lookup, caller, |object| {
+                            object.name.is_identifier(&object_name)
+                        })
+                        .ok()?
+                    {
+                        tracing::debug!(
+                            member = %target_name,
+                            result = "workspace_member",
+                            found = %member.name,
+                            "resolve_member: found in workspace file"
+                        );
+                        return Some(member);
+                    }
                 }
             }
 
@@ -356,6 +367,7 @@ pub(crate) fn resolve_member_at(
                 subtype,
                 target_name,
                 lookup,
+                caller,
             )
             .ok()?
             {

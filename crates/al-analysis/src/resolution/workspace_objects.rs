@@ -75,6 +75,49 @@ pub(super) fn receiver_object<'a>(
     owners.next().is_none().then_some((path, name))
 }
 
+/// Every file of `path`'s app and namespace that declares an object `name`
+/// of `al_type`, sorted by path. Two files that declare one object are a
+/// compile error, and the order the index met them in must not pick a winner.
+pub(crate) fn duplicate_declarations(
+    workspace: &Workspace,
+    path: &Path,
+    name: &str,
+    al_type: &str,
+) -> Vec<PathBuf> {
+    let app = workspace.file_index.app_root_for(path);
+    let namespace_of = |file: &Path| {
+        workspace
+            .file_index
+            .cached_symbol_entry(file)
+            .and_then(|symbols| declared_namespace(&symbols).map(|ns| ns.identifier_key()))
+    };
+    let namespace = namespace_of(path);
+    let mut paths: Vec<PathBuf> = workspace
+        .file_index
+        .object_paths(name)
+        .into_iter()
+        .filter(|other| {
+            workspace.file_index.app_root_for(other) == app
+                && namespace_of(other) == namespace
+                && workspace
+                    .file_index
+                    .object_infos_in(other)
+                    .iter()
+                    .any(|info| {
+                        info.name.is_identifier(name)
+                            && al_syntax::object_kind_to_al_type(&info.kind)
+                                .eq_ignore_ascii_case(al_type)
+                    })
+        })
+        .collect();
+    if !paths.iter().any(|other| other == path) {
+        paths.push(path.to_path_buf());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Resolve a workspace object reference to its definition, kind-correctly.
 ///
 /// The plain [`resolve_workspace_object_definition`] goes through
@@ -235,11 +278,14 @@ pub(super) fn workspace_extension_member(
     base: &str,
     member_name: &str,
     lookup: ProcedureLookup,
+    caller: Option<&Path>,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
     for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base) {
-        if let Some(member) = workspace_member(workspace, &path, member_name, lookup, |object| {
-            object.range.start.line as usize == object_range.start_point.row
-        })? {
+        if let Some(member) =
+            workspace_member(workspace, &path, member_name, lookup, caller, |object| {
+                object.range.start.line as usize == object_range.start_point.row
+            })?
+        {
             let lines = object_range.start_point.row..=object_range.end_point.row;
             if member_line(&member).is_some_and(|line| lines.contains(&line)) {
                 return Ok(Some(member));
@@ -325,8 +371,10 @@ pub(super) fn workspace_member(
     path: &Path,
     member_name: &str,
     lookup: ProcedureLookup,
+    caller: Option<&Path>,
     in_object: impl Fn(&al_syntax::SyntaxDocumentSymbol) -> bool,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
+    let from_another_file = caller.is_some_and(|caller| caller != path);
     let Some(entry) = workspace.file_index.cached_parse_entry(path) else {
         return Ok(None);
     };
@@ -343,7 +391,7 @@ pub(super) fn workspace_member(
         let procedures = named
             .clone()
             .filter(|child| crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)));
-        if let Some(child) = select_overload(procedures, lookup, |child| {
+        if let Some(child) = select_overload(procedures, lookup, from_another_file, |child| {
             let name =
                 al_syntax::find_node_at_position(tree, content, child.selection_range.start)?;
             al_syntax::binding::outermost_name(name).parent()
@@ -483,10 +531,16 @@ codeunit 50103 Helper
             .to_string(),
         );
 
-        let from_page =
-            workspace_extension_member(&ws, "Page", "Customer", "Refresh", ProcedureLookup::ByName)
-                .unwrap()
-                .expect("the page extension declares Refresh");
+        let from_page = workspace_extension_member(
+            &ws,
+            "Page",
+            "Customer",
+            "Refresh",
+            ProcedureLookup::ByName,
+            None,
+        )
+        .unwrap()
+        .expect("the page extension declares Refresh");
         assert_eq!(from_page.uri, Url::from_file_path(&page_path).ok());
         assert!(
             workspace_extension_member(
@@ -494,7 +548,8 @@ codeunit 50103 Helper
                 "Record",
                 "Customer",
                 "Refresh",
-                ProcedureLookup::ByName
+                ProcedureLookup::ByName,
+                None
             )
             .unwrap()
             .is_none(),
@@ -506,7 +561,8 @@ codeunit 50103 Helper
                 "Record",
                 "Customer",
                 "Recalculate",
-                ProcedureLookup::ByName
+                ProcedureLookup::ByName,
+                None
             )
             .unwrap()
             .is_none(),
@@ -517,7 +573,8 @@ codeunit 50103 Helper
             "Codeunit",
             "Customer",
             "Refresh",
-            ProcedureLookup::ByName
+            ProcedureLookup::ByName,
+            None
         )
         .unwrap()
         .is_none());
