@@ -13,6 +13,13 @@ pub(super) fn current() -> Option<Instant> {
     END.try_with(|end| *end).ok()
 }
 
+/// Run `work` with `end` as the command clock, without the timeout [`run`]
+/// adds, so a test can reach a deadline check inside the work.
+#[cfg(test)]
+pub(super) async fn with_end<F: std::future::Future>(end: Instant, work: F) -> F::Output {
+    END.scope(end, work).await
+}
+
 pub(super) fn for_request(request: &Request) -> Option<Instant> {
     let limit = match request.method.as_str() {
         "downloadSymbols" => al_symbols::DOWNLOAD_LIMIT,
