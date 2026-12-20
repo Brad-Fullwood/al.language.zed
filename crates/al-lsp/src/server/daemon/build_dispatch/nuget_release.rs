@@ -183,9 +183,19 @@ pub(in crate::server::daemon) async fn dispatch_environment_version(
             }
         }
     };
-    let configs = match workspace.project.try_read() {
+    let configs = match crate::server::daemon::read_with_wait(&workspace.project).await {
         Ok(guard) => guard.as_ref().map(|p| p.server_configs.clone()),
-        Err(_) => None,
+        Err(()) => {
+            return Response {
+                id,
+                result: None,
+                error: Some(RpcError {
+                    code: error_codes::INTERNAL_ERROR,
+                    message: super::ERR_INITIALIZING.to_string(),
+                }),
+                ..Default::default()
+            }
+        }
     };
     let Some(configs) = configs else {
         return Response {

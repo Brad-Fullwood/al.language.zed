@@ -3018,6 +3018,24 @@ end;
         assert_eq!(tenants[0]["tenant"], "tenant-id", "got {tenants}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn environment_version_waits_for_a_brief_project_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(untrusted_project_with_a_launch_file(dir.path()));
+        hold_briefly(&ws, false).await;
+        let response = crate::server::daemon::build_dispatch::dispatch_environment_version(
+            &ws,
+            1,
+            &serde_json::json!({}),
+        )
+        .await;
+        let text = serde_json::to_string(&response).unwrap();
+        let result = response
+            .result
+            .unwrap_or_else(|| panic!("expected a skipped lookup, got {text}"));
+        assert!(result["reason"].is_string(), "got {text}");
+    }
+
     /// The daemon handler awaits the config for its diagnostics before the
     /// query's `try_read` of the switch, so a held writer delays the answer
     /// and the switch is honoured.
