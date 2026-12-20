@@ -8,7 +8,7 @@ use crate::queries::{
     definition::definition,
     hover::hover_native,
     references::references,
-    rename::{prepare_rename, rename},
+    rename::{prepare_rename, prepare_rename_checked, rename, RenameError},
     Position,
 };
 
@@ -178,6 +178,38 @@ fn escaped_member_keeps_its_last_quote_at_every_caret_position() {
 }
 
 #[test]
+fn rename_never_leaves_a_call_bound_to_a_different_overload() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 Posting {
+        procedure PostEntry(N: Integer) begin end;
+        procedure PostEntry(D: Decimal) begin end;
+    }";
+    let owner = open(&ws, "Posting", source);
+    let usage = "codeunit 50101 Caller {
+        procedure Invoke() var P: Codeunit Posting;
+        begin P.PostEntry(1); end;
+    }";
+    open(&ws, "Caller", usage);
+    for signature in ["PostEntry(N", "PostEntry(D"] {
+        let decl = at(source, signature);
+        let err = rename(&ws, &owner, decl, "SendNow").unwrap_err();
+        let reason = err.to_string();
+        assert!(matches!(err, RenameError::UnresolvedCall { line: 3, .. }));
+        assert!(
+            reason.contains("PostEntry") && reason.contains("Caller.al:3"),
+            "{reason}"
+        );
+        assert_eq!(
+            prepare_rename_checked(&ws, &owner, decl)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
+    }
+    assert!(counts(&ws, &owner).is_empty());
+}
+
+#[test]
 fn incomplete_and_equally_sized_overloads_do_not_pick_a_declaration() {
     let source = "codeunit 50100 Posting { procedure PostEntry() begin end;\nprocedure PostEntry(N: Integer) begin end;\nprocedure PostEntry(S: Text) begin end;\nprocedure PostEntry(X: Integer; Y: Integer) begin end; }";
     for call in [
@@ -195,7 +227,7 @@ fn incomplete_and_equally_sized_overloads_do_not_pick_a_declaration() {
         let text = format!("codeunit 50101 Caller {{ procedure Invoke() var P: Codeunit Posting; begin P.{call} end; }}");
         let caller = open(&ws, "Caller", &text);
         let site = at(&text, call);
-        assert_eq!(counts(&ws, &owner), [0, 0, 0, 0], "{call}");
+        assert_eq!(counts(&ws, &owner), [0, 0], "{call}");
         assert!(definition(&ws, &caller, site).unwrap().is_none(), "{call}");
         assert!(
             hover_native(&ws, &caller, site).unwrap().is_none(),
@@ -216,9 +248,17 @@ fn incomplete_and_equally_sized_overloads_do_not_pick_a_declaration() {
                 references(&ws, &owner, decl, false).unwrap().is_empty(),
                 "{call}"
             );
-            let change = rename(&ws, &owner, decl, "SendNow").unwrap().unwrap();
-            assert_eq!(change.changes.len(), 1, "{call}");
-            assert_eq!(change.changes[0].0, owner);
+            let change = rename(&ws, &owner, decl, "SendNow");
+            if call == "PostEntry(1);" && matches!(signature, "PostEntry()" | "PostEntry(X") {
+                let change = change.unwrap().unwrap();
+                assert_eq!(change.changes.len(), 1, "{call}");
+                assert_eq!(change.changes[0].0, owner);
+            } else {
+                assert!(
+                    matches!(change, Err(RenameError::UnresolvedCall { .. })),
+                    "{call} {signature}: {change:?}"
+                );
+            }
         }
     }
 }
@@ -311,10 +351,69 @@ fn a_bare_call_with_two_viable_signatures_stays_unbound() {
     }";
     let uri = open(&ws, "Posting", source);
     let site = at(source, "PostEntry(1);");
-    assert_eq!(counts(&ws, &uri), [0, 1, 0]);
+    assert_eq!(counts(&ws, &uri), [1, 0]);
     assert!(definition(&ws, &uri, site).unwrap().is_none());
     assert!(hover_native(&ws, &uri, site).unwrap().is_none());
     assert!(references(&ws, &uri, site, true).unwrap().is_empty());
     assert!(prepare_rename(&ws, &uri, site).is_none());
     assert!(rename(&ws, &uri, site, "SendNow").unwrap().is_none());
+    for needle in [
+        "PostEntry(N: Integer)",
+        "PostEntry(N: Integer;",
+        "PostEntry(1, 2)",
+    ] {
+        let start = at(source, needle);
+        assert!(
+            matches!(
+                rename(&ws, &uri, start, "SendNow"),
+                Err(RenameError::UnresolvedCall { .. })
+            ),
+            "{needle}"
+        );
+        assert!(
+            matches!(
+                prepare_rename_checked(&ws, &uri, start),
+                Err(RenameError::UnresolvedCall { .. })
+            ),
+            "{needle}"
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_call_blocks_rename_only_on_its_receiver() {
+    for broken in ["PostEntry(;", "PostEntry(1,", "PostEntry("] {
+        let ws = Workspace::new();
+        let owner_text = "codeunit 50100 Posting {
+            procedure PostEntry() begin end;
+            procedure PostEntry(N: Integer) begin end;
+        }";
+        let owner = open(&ws, "Posting", owner_text);
+        let other_text = owner_text.replace("50100 Posting", "50102 Other");
+        let other = open(&ws, "Other", &other_text);
+        let usage = format!(
+            "codeunit 50101 Caller {{
+            procedure Invoke() var P: Codeunit Posting; Q: Codeunit Other;
+            begin P.PostEntry(1); Q.PostEntry(2); end;
+            procedure Editing() var P: Codeunit Posting; begin P.{broken} end;
+        }}"
+        );
+        let caller = open(&ws, "Caller", &usage);
+        for (uri, pos) in [
+            (&owner, at(owner_text, "PostEntry(N")),
+            (&caller, at(&usage, "PostEntry(1)")),
+        ] {
+            let result = rename(&ws, uri, pos, "SendNow");
+            assert!(
+                matches!(result, Err(RenameError::UnresolvedCall { line: 4, .. })),
+                "{broken}: {result:?}"
+            );
+        }
+        assert_call(
+            &ws,
+            (&other, at(&other_text, "PostEntry(N")),
+            (&caller, at(&usage, "PostEntry(2)")),
+            "PostEntry(N: Integer)",
+        );
+    }
 }

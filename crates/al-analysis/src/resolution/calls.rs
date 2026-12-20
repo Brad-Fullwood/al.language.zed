@@ -1,6 +1,7 @@
 //! Pick a workspace overload only when the argument count identifies it.
 
 use al_syntax::binding::{ancestors, outermost_name};
+use std::ops::RangeInclusive;
 use tree_sitter::Node;
 
 /// The arguments of this name's call. Nested calls have their own expression
@@ -80,6 +81,26 @@ pub(crate) enum ProcedureLookup {
     Call(Option<usize>),
 }
 
+/// Only trailing parameters with defaults can be omitted. Keep the same
+/// arities for navigation, rename safety and reference lenses.
+pub(crate) fn parameter_counts(declaration: Node<'_>) -> Option<RangeInclusive<usize>> {
+    let list = declaration.child_by_field_name("parameters")?;
+    if list.has_error() {
+        return None;
+    }
+    let (mut required, mut total) = (0, 0);
+    for parameter in list
+        .named_children(&mut list.walk())
+        .filter(|n| n.kind() == "parameter")
+    {
+        total += 1;
+        if parameter.child_by_field_name("default").is_none() {
+            required = total;
+        }
+    }
+    Some(required..=total)
+}
+
 /// Keep the common single-declaration lookup independent of the parse of
 /// the call. Only overloads need a second look at their parameter lists.
 pub(crate) fn select_overload<'tree, T>(
@@ -99,17 +120,10 @@ pub(crate) fn select_overload<'tree, T>(
     let count = arguments.ok_or(Ambiguous)?;
     let mut selected = None;
     for candidate in [first, second].into_iter().chain(candidates) {
-        let list = declaration(&candidate)
-            .and_then(|node| node.child_by_field_name("parameters"))
-            .filter(|list| !list.has_error())
+        let arities = declaration(&candidate)
+            .and_then(parameter_counts)
             .ok_or(Ambiguous)?;
-        let mut cursor = list.walk();
-        let mut parameters = list
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() == "parameter");
-        if parameters.by_ref().take(count).count() == count
-            && parameters.all(|p| p.child_by_field_name("default").is_some())
-        {
+        if arities.contains(&count) {
             if selected.is_some() {
                 return Err(Ambiguous);
             }
