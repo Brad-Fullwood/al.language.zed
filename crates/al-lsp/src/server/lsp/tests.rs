@@ -332,6 +332,52 @@ mod document_close_generation_tests {
     }
 }
 
+mod project_semantic_schedule_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn pending_flag(server: &AlLsp) -> Arc<AtomicBool> {
+        let slot = server.project_semantic_task.lock().await;
+        Arc::clone(&slot.as_ref().expect("a pass is scheduled").1)
+    }
+
+    /// A pass that was scheduled while another ran started beside it once its
+    /// delay passed, so closes a few seconds apart ran up to 9 passes at once
+    /// on a 500 file project. Now a request waits for the running pass, and a
+    /// newer request replaces it while it waits.
+    #[tokio::test]
+    async fn a_project_analysis_request_waits_for_the_running_pass_and_a_newer_one_replaces_it() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let running = server.project_semantic_running.lock().await;
+        let short = std::time::Duration::from_millis(1);
+        let settle = std::time::Duration::from_millis(50);
+
+        server.schedule_project_semantic(short).await;
+        let first = pending_flag(server).await;
+        tokio::time::sleep(settle).await;
+        assert!(
+            !first.load(Ordering::Acquire),
+            "a pass started while another pass was running"
+        );
+
+        server.schedule_project_semantic(short).await;
+        let second = pending_flag(server).await;
+        tokio::time::sleep(settle).await;
+        drop(running);
+        tokio::time::sleep(settle).await;
+
+        assert!(
+            !first.load(Ordering::Acquire),
+            "the replaced request still started"
+        );
+        assert!(
+            second.load(Ordering::Acquire),
+            "the newest request did not start after the running pass ended"
+        );
+    }
+}
+
 mod runnables_tests {
     use super::*;
     use al_analysis::queries::tests::{TestCodeunit, TestProcedure};

@@ -231,9 +231,10 @@ impl AlLsp {
 
 impl AlLsp {
     /// Run the whole-project compiler and analyzer pass after `delay` of
-    /// quiet. A newer request replaces one that is still waiting. One that
-    /// has started runs to the end, since the bridge would finish the call
-    /// anyway, and the new one runs after it.
+    /// quiet. A newer request replaces one that is still waiting, also one
+    /// waiting for a running pass to end. One that has started runs to the
+    /// end, since the bridge would finish the call anyway, and the new one
+    /// runs after it. So at most one pass runs and one waits.
     pub(crate) async fn schedule_project_semantic(&self, delay: std::time::Duration) {
         let mut slot = self.project_semantic_task.lock().await;
         if let Some((previous, started)) = slot.take() {
@@ -244,8 +245,10 @@ impl AlLsp {
         let server = Arc::clone(&self.0);
         let started = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&started);
+        let running = Arc::clone(&self.project_semantic_running);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            let _running = running.lock().await;
             if server.session.is_cancelled() {
                 return;
             }
@@ -308,6 +311,9 @@ pub struct AlServer {
     pub(crate) workspace_diag_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The pending or running whole-project compiler and analyzer pass.
     pub(crate) project_semantic_task: Mutex<Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
+    /// Held while a whole-project pass runs. A scheduled pass waits for it
+    /// before it counts as started.
+    pub(crate) project_semantic_running: Arc<Mutex<()>>,
     /// Handle to the background workspace initialisation task.
     /// workspace init runs async so initialized() returns promptly.
     pub(crate) init_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -437,6 +443,7 @@ impl AlServer {
             semantic_slots: tokio::sync::Semaphore::new(2),
             workspace_diag_task: Mutex::new(None),
             project_semantic_task: Mutex::new(None),
+            project_semantic_running: Arc::new(Mutex::new(())),
             init_task: Mutex::new(None),
             reindex_task: Mutex::new(None),
             init_done: AtomicBool::new(false),
@@ -1397,7 +1404,10 @@ impl LanguageServer for AlLsp {
             {
                 // The project's compiler and analyzer findings, for every
                 // file, once the workspace is up.
-                Ok(()) => diagnostics::run_project_semantic_analysis(&server).await,
+                Ok(()) => {
+                    let _running = server.project_semantic_running.lock().await;
+                    diagnostics::run_project_semantic_analysis(&server).await;
+                }
                 Err(error) => {
                     tracing::error!(%error, "workspace initialization failed");
                     init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
