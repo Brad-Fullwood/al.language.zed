@@ -99,7 +99,10 @@ and maintenance invariants in [ROADMAP.md](../ROADMAP.md).
   case. Other locales and the full SQL collation are unverified. Date filters
   use US English. Filter expressions allow up to 64 nested groups.
 - In the interpreter, an interface variable and its assigned codeunit share the same state.
-  Clearing the interface removes its reference. The interpreter cannot call an empty
+  Clearing the interface removes its reference. Overload selection uses the declared
+  type of the argument, including interface parameters and return values. Competing
+  implicit interface conversions can be ambiguous. The interpreter reports those as
+  unsupported instead of guessing. The interpreter cannot call an empty
   interface or handle enum implementations, arrays of interfaces or the `is` operator.
   The test router sends tests that call through an interface to Business Central.
 - Record marks belong to one variable. Copy and TransferFields support one
