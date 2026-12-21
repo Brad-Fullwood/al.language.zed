@@ -325,4 +325,32 @@ mod tests {
             "no note after a stop: {events:?}"
         );
     }
+
+    /// The user pressed Stop with a breakpoint armed and no break yet, and BC
+    /// answers the stop with OnDetachedFromConnection(true). The user ended
+    /// the session, so the client gets no note about a missed break.
+    #[tokio::test]
+    async fn a_session_the_user_stopped_ends_without_the_note() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (state, fake) = armed_state(tx).await;
+        state.spawn_event_forwarder();
+        fake.push_callback("OnAttachedToConnection", serde_json::Value::Null);
+        fake.reply_never("StopDebugging");
+
+        let mut out = Vec::new();
+        let disconnect = state.handle_disconnect(&mut out, 1, "disconnect");
+        let events = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            fake.push_callback("OnDetachedFromConnection", serde_json::json!([true]));
+            events_until_terminated(&mut rx).await
+        };
+        let events = tokio::select! {
+            _ = disconnect => panic!("the stop was not answered"),
+            events = events => events,
+        };
+        assert!(
+            !events.iter().any(|e| e["event"] == "output"),
+            "no note after a stop the user chose: {events:?}"
+        );
+    }
 }

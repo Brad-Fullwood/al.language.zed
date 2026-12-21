@@ -407,6 +407,12 @@ pub(super) async fn dispatch_code_actions(
         Err(response) => return response,
     };
     let range = al_analysis::queries::Range { start, end };
+    // Read the switch here, where the request can wait for a settings
+    // update. The producers' `try_read` treats a held writer as "enabled".
+    let config = workspace.config.read().await.clone();
+    if !config.enable_code_actions {
+        return serialized_response(id, &Vec::<()>::new(), "textDocument/codeAction");
+    }
     // The actions carry no document version, so a client would apply them to
     // whatever text it has. Refuse when the document changed while they were
     // computed.
@@ -423,7 +429,6 @@ pub(super) async fn dispatch_code_actions(
 
     let mut actions = Vec::new();
     if let Some(text) = workspace.documents.get_text(&uri) {
-        let config = workspace.config.read().await.clone();
         let diagnostics =
             al_analysis::queries::diagnostics::syntax_diagnostics(workspace, &uri, &config);
         for diagnostic in diagnostics.into_iter().filter(|diagnostic| {

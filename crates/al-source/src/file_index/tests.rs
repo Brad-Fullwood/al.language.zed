@@ -2082,3 +2082,58 @@ fn a_scan_stopped_by_an_inspect_error_keeps_the_owner_change_for_the_next_scan()
     assert_eq!(delta.changed, std::slice::from_ref(&file));
     assert_eq!(index.app_root_for(&file), Some(sub));
 }
+
+/// Two apps declare `codeunit Install` and the referring file belongs to
+/// neither, so both owners rank the same. The answer is the first by path in
+/// either index order.
+#[test]
+fn owners_that_rank_the_same_resolve_by_path_in_any_index_order() {
+    let (_root, app_file, test_file) = two_app_workspace();
+    let from = test_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("loose")
+        .join("Caller.Codeunit.al");
+    let expected = std::cmp::min(app_file.clone(), test_file.clone());
+    for test_first in [false, true] {
+        let index = FileIndex::new();
+        let source = r#"codeunit 50100 "Install" { }"#.to_string();
+        if test_first {
+            index.add_file(test_file.clone(), source.clone());
+            index.add_file(app_file.clone(), source);
+        } else {
+            index.add_file(app_file.clone(), source.clone());
+            index.add_file(test_file.clone(), source);
+        }
+        assert_eq!(
+            index.object_path_near("install", &from).as_deref(),
+            Some(expected.as_path()),
+            "test app indexed first: {test_first}"
+        );
+    }
+}
+
+/// A table extension may share its name with a table. A lookup that accepts
+/// both kinds finds the table, whatever the paths.
+#[test]
+fn an_object_wins_a_rank_tie_over_an_extension_of_its_name() {
+    let index = FileIndex::new();
+    index.add_file(
+        PathBuf::from("/project/b_table.al"),
+        "table 50100 Foo { }".to_string(),
+    );
+    index.add_file(
+        PathBuf::from("/project/a_extension.al"),
+        "tableextension 50101 Foo extends Customer { }".to_string(),
+    );
+    assert_eq!(
+        index
+            .object_path_where("Foo", None, |kind| kind
+                .to_ascii_lowercase()
+                .starts_with("table"))
+            .as_deref(),
+        Some(Path::new("/project/b_table.al"))
+    );
+}

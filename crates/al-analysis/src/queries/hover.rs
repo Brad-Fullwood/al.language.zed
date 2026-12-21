@@ -81,6 +81,7 @@ pub fn hover_native(
                 &receiver,
                 &access.member,
                 ProcedureLookup::Call(arguments),
+                Some(position.line),
             )? {
                 let value = match member.kind {
                     ResolvedMemberKind::Variable { scope, .. } => {

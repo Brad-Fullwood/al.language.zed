@@ -59,7 +59,7 @@ pub(crate) fn receiver_chain_before(
     let line = text.lines().nth(position.line as usize)?;
     let byte_off = utf16_col_to_byte_offset(line, position.character as usize);
     let prefix = &line[..byte_off];
-    let trimmed = al_syntax::context::before_partial_member(prefix.trim_end());
+    let trimmed = al_syntax::context::before_partial_member(prefix).trim_end();
 
     let (kind, end) = if trimmed.ends_with("::") {
         (AccessKind::Scope, trimmed.len().saturating_sub(2))

@@ -55,6 +55,7 @@ pub fn definition(
                 &receiver,
                 &access.member,
                 ProcedureLookup::Call(arguments),
+                Some(position.line),
             )? {
                 match member.kind {
                     ResolvedMemberKind::Variable {

@@ -3221,6 +3221,81 @@ end;
         assert!(result["reason"].is_string(), "got {text}");
     }
 
+    /// Settings updates that leave code actions off run while code action
+    /// requests arrive. The producers' `try_read` treated a held writer as
+    /// "enabled", so a request that met an update between its own config
+    /// read and the producers offered actions although they are off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_code_actions_stay_off_during_repeated_settings_writes() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        let params = serde_json::json!({
+            "file": "/tmp/daemon_race/Repeat.Table.al",
+            "text": "table 50141 \"Repeat Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20])\n        {\n        }\n    }\n}\n",
+            "line": 4,
+            "character": 0,
+            "endLine": 6,
+            "endCharacter": 9,
+        });
+        ws.config.write().await.enable_code_actions = false;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::sync::Arc::clone(&ws);
+        let stopped = std::sync::Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut guard = holder.config.write().await;
+                guard.inlay_hints.return_types = !guard.inlay_hints.return_types;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                drop(guard);
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut offered = 0;
+        for request in 0..200 {
+            let response =
+                crate::server::daemon::lsp_dispatch::dispatch_code_actions(&ws, request, &params)
+                    .await;
+            if response.result != Some(serde_json::json!([])) {
+                offered += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert_eq!(
+            offered, 0,
+            "{offered} of 200 requests offered actions while they were off"
+        );
+    }
+
+    /// The daemon opens a file from disk before it reads the config, so the
+    /// query's "not open" answer was not reached through the daemon: a held
+    /// writer gave an error before the bounded wait as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_opens_an_inlay_hint_file_before_the_config_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Disk.Codeunit.al");
+        std::fs::write(&path, "codeunit 50100 Disk { }\n").unwrap();
+        let ws = al_workspace::Workspace::new();
+        let uri = url::Url::from_file_path(&path).unwrap();
+        assert!(!ws.documents.contains(&uri));
+        super::ensure_document(&ws, &uri, 1).unwrap();
+        assert!(ws.documents.contains(&uri));
+        let _writer = ws.config.write().await;
+        let range = al_analysis::queries::Range {
+            start: al_analysis::queries::Position {
+                line: 0,
+                character: 0,
+            },
+            end: al_analysis::queries::Position {
+                line: 1,
+                character: 0,
+            },
+        };
+        assert!(
+            al_analysis::queries::inlay_hints::inlay_hints(&ws, &uri, range).is_err(),
+            "the query before the bounded wait answered an open file with an error"
+        );
+    }
+
     /// The daemon handler awaits the config for its diagnostics before the
     /// query's `try_read` of the switch, so a held writer delays the answer
     /// and the switch is honoured.

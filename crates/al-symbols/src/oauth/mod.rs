@@ -103,6 +103,9 @@ impl OAuthError {
     }
 }
 
+/// Most bytes of a free text reason in a log line.
+const LOG_TEXT_MAX: usize = 600;
+
 /// A free text reason for a log line. Each URL keeps only its scheme, host
 /// and port, through `url_for_log`, and `sanitize_error_body` cuts the text
 /// to its byte limit and blanks inline credentials. An `Other` reason can
@@ -113,19 +116,38 @@ fn reason_for_log(text: &str) -> String {
         .split(' ')
         .map(|word| match word.find("://") {
             Some(at) => {
+                // The scheme starts after the last character that cannot be
+                // part of one. That character can be more than one byte long.
                 let start = word[..at]
-                    .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
-                    .map_or(0, |i| i + 1);
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 format!(
                     "{}{}",
                     &word[..start],
                     al_bc::launch::url_for_log(&word[start..])
                 )
             }
-            None => word.to_string(),
+            // A URL without a scheme, or a bare `?code=...`, can still carry
+            // a signature or a code in its query or fragment.
+            None => match word.find(['?', '#']) {
+                Some(at) => word[..at].to_string(),
+                None => word.to_string(),
+            },
         })
         .collect();
-    al_bc::bc_client::sanitize_error_body(&stripped.join(" "))
+    // Redaction writes a marker longer than a short value, so the text is
+    // cut again after it.
+    let mut out = al_bc::bc_client::sanitize_error_body(&stripped.join(" "));
+    if out.len() > LOG_TEXT_MAX {
+        let mut cut = LOG_TEXT_MAX;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
 }
 
 /// The error codes of RFC 6749, RFC 8628 and OpenID Connect, and `unknown`,
@@ -217,6 +239,68 @@ mod log_text_tests {
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("cache.example.com"), "{text}");
         assert!(text.len() < 600, "{} bytes reached the log", text.len());
+    }
+
+    #[test]
+    fn log_text_takes_a_non_ascii_character_before_the_scheme() {
+        for reason in [
+            "endpoint \u{201c}https://user:pw@login.example.com/x?sig=SECRET\u{201d}",
+            "caf\u{e9}://host/path?code=SECRET",
+        ] {
+            let text = OAuthError::Other(reason.to_string()).log_text();
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(!text.contains("pw@"), "{text}");
+        }
+    }
+
+    #[test]
+    fn log_text_drops_the_query_of_a_url_without_a_scheme() {
+        for reason in [
+            "login.example.com/t?sig=SECRET failed",
+            "redirect ?code=SECRET&state=x was refused",
+        ] {
+            let text = OAuthError::Other(reason.to_string()).log_text();
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        // Each empty value grows to the redaction marker.
+        let text = OAuthError::Other("pwd= ".repeat(120)).log_text();
+        assert!(text.len() <= super::LOG_TEXT_MAX, "{} bytes", text.len());
+    }
+
+    const MARK: &str = "Qz7MARK";
+
+    fn url_with_marks() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        (
+            "[a-z][a-z0-9+.-]{0,6}",
+            proptest::option::of("[a-z]{0,4}"),
+            "[a-z0-9]{1,8}(\\.[a-z0-9]{1,8}){0,2}",
+            "(/[a-zA-Z0-9._-]{0,6}){0,3}",
+            "[a-z]{1,5}",
+        )
+            .prop_map(|(scheme, user, host, path, key)| {
+                let userinfo = user.map_or(String::new(), |user| format!("{user}{MARK}:{MARK}@"));
+                format!("{scheme}://{userinfo}{host}{path}?{key}={MARK}&x={MARK}#{MARK}")
+            })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn log_text_of_any_text_is_capped_and_holds_no_url_secret(
+            before in "\\PC{0,40}",
+            url in url_with_marks(),
+            after in "( \\PC{0,40})?",
+            long in proptest::prelude::any::<String>(),
+        ) {
+            proptest::prop_assume!(!before.contains(MARK) && !after.contains(MARK));
+            let text = OAuthError::Other(format!("{before}{url}{after}")).log_text();
+            proptest::prop_assert!(!text.contains(MARK), "{}", text);
+            proptest::prop_assert!(text.len() <= super::LOG_TEXT_MAX, "{} bytes", text.len());
+            let io = OAuthError::Io(std::io::Error::other(long.repeat(8))).log_text();
+            proptest::prop_assert!(io.len() <= super::LOG_TEXT_MAX, "{} bytes", io.len());
+        }
     }
 }
 

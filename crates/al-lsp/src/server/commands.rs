@@ -65,9 +65,12 @@ pub(super) async fn format_file(server: &AlServer, arguments: &[serde_json::Valu
             return;
         }
     };
-    // Read before the formatter reads the text, see `object_actions`.
+    // The settings wait comes first: an edit typed during it must be in
+    // both the version and the text. The version is read before the
+    // formatter reads the text, see `object_actions`.
+    let config = server.workspace.config.read().await.formatting.clone();
     let version = server.workspace.documents.get_client_version(&uri);
-    let Some(edits) = formatting::handle_formatting(
+    let Some(edits) = formatting::handle_formatting_with_config(
         server,
         &uri,
         &FormattingOptions {
@@ -75,9 +78,8 @@ pub(super) async fn format_file(server: &AlServer, arguments: &[serde_json::Valu
             insert_spaces: true,
             ..Default::default()
         },
-    )
-    .await
-    else {
+        &config,
+    ) else {
         return;
     };
     apply_edits(server, uri, edits, version, "Format").await;

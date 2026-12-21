@@ -381,6 +381,10 @@ pub struct AlServer {
     /// buffer version they were computed on, so the client refuses an edit
     /// made for an older buffer.
     pub(crate) versioned_edits: AtomicBool,
+    /// Open documents whose didOpen text differed from the text the index
+    /// held for the file. The last project pass read the index's text, so
+    /// closing such a buffer needs a new pass even when it was not edited.
+    opened_unlike_index: std::sync::Mutex<std::collections::HashSet<Url>>,
     /// URIs that received non-empty project-scope diagnostics in the previous
     /// complete publication. The next generation clears only entries that
     /// became clean instead of sending empty arrays for every indexed file.
@@ -463,6 +467,7 @@ impl AlServer {
             work_done_progress: AtomicBool::new(false),
             inlay_hint_refresh: AtomicBool::new(false),
             versioned_edits: AtomicBool::new(false),
+            opened_unlike_index: std::sync::Mutex::new(std::collections::HashSet::new()),
             workspace_diagnostic_uris: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semantic_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             transaction_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1730,6 +1735,25 @@ impl LanguageServer for AlLsp {
         let client_version = params.text_document.version;
         tracing::debug!(uri = %uri, len = params.text_document.text.len(), "did_open");
 
+        // The disk can change before the watcher batch reaches the index,
+        // and a client without file watching sends no batch at all.
+        let unlike_index = uri.to_file_path().map_or(true, |path| {
+            self.workspace
+                .file_index
+                .cached_parse_entry(&path)
+                .is_none_or(|entry| entry.0 != params.text_document.text)
+        });
+        {
+            let mut opened = self
+                .opened_unlike_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unlike_index {
+                opened.insert(uri.clone());
+            } else {
+                opened.remove(&uri);
+            }
+        }
         if let Err(error) = self.workspace.documents.open_with_client_version(
             uri.clone(),
             params.text_document.text,
@@ -1897,6 +1921,11 @@ impl LanguageServer for AlLsp {
         // The buffer as the last project pass could have read it. Version 0
         // means no edit arrived after didOpen.
         let closed_text = self.workspace.documents.get_text_and_version(&uri);
+        let opened_unlike_index = self
+            .opened_unlike_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uri);
         if !self.workspace.documents.close(&uri) {
             drop(generation);
             tracing::warn!(uri = %uri, "did_close received for a document that is not open");
@@ -1975,9 +2004,10 @@ impl LanguageServer for AlLsp {
             let mut same_as_disk = false;
             let error_message = match disk_source {
                 Ok(Ok(Some(source))) => {
-                    same_as_disk = closed_text.as_ref().is_some_and(|(text, version)| {
-                        *version == 0 && text.as_str() == source.text.as_str()
-                    });
+                    same_as_disk = !opened_unlike_index
+                        && closed_text.as_ref().is_some_and(|(text, version)| {
+                            *version == 0 && text.as_str() == source.text.as_str()
+                        });
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.

@@ -28,15 +28,6 @@ fn format_options(
     }
 }
 
-pub(crate) async fn handle_formatting(
-    server: &AlServer,
-    uri: &Url,
-    options: &FormattingOptions,
-) -> Option<Vec<TextEdit>> {
-    let config = server.workspace.config.read().await.formatting.clone();
-    handle_formatting_with_config(server, uri, options, &config)
-}
-
 pub(crate) fn handle_formatting_with_config(
     server: &AlServer,
     uri: &Url,

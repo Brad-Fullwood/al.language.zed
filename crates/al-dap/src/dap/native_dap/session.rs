@@ -426,6 +426,9 @@ where
     ) -> Result<()> {
         // Clone Arc, drop guard, then stop (don't hold mutex across await).
         let session_arc = self.session.lock().await.clone();
+        // The event forwarder explains a session that ends before a break
+        // only for a configured session. The user ended this one.
+        *self.configured.lock().await = false;
         if let Some(s) = session_arc {
             // The adapter exits after `disconnect`, so a retry is not possible.
             // The user is told instead.

@@ -1306,7 +1306,8 @@ impl FileIndex {
     }
 
     /// Like [`object_path`], but resolved from the perspective of `from`: an
-    /// owner in the same app wins, then one in an app that app depends on.
+    /// owner in the same app wins, then one in an app that app depends on,
+    /// then an object before an extension of its name, then the first by path.
     ///
     /// [`object_path`]: Self::object_path
     pub fn object_path_near(&self, name: &str, from: &Path) -> Option<PathBuf> {
@@ -1328,8 +1329,15 @@ impl FileIndex {
         owners
             .iter()
             .filter(|e| kind_matches(&e.kind))
-            .min_by_key(|e| self.owner_rank(e, from_app.as_ref()))
-            .map(|e| e.path.clone())
+            .map(|e| {
+                let extension = e.kind.to_ascii_lowercase().ends_with("extension");
+                (self.owner_rank(e, from_app.as_ref()), extension, &e.path)
+            })
+            // Among owners that rank the same, an object comes before an
+            // extension that shares its name, then the first path wins, so
+            // index order does not pick one.
+            .min()
+            .map(|(_, _, path)| path.clone())
     }
 
     /// Every file that declares an object named `name` (all kinds).
