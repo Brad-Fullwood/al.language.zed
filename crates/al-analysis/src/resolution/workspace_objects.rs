@@ -92,6 +92,22 @@ pub(crate) fn duplicate_declarations(
             .and_then(|symbols| declared_namespace(&symbols).map(|ns| ns.identifier_key()))
     };
     let namespace = namespace_of(path);
+    // A table and a table extension share the Record type but are different
+    // objects, so the set holds only files that declare `path`'s exact kind.
+    // The object itself wins over an extension of the same name in `path`.
+    let Some(kind) = workspace
+        .file_index
+        .object_infos_in(path)
+        .into_iter()
+        .filter(|info| {
+            info.name.is_identifier(name)
+                && al_syntax::object_kind_to_al_type(&info.kind).eq_ignore_ascii_case(al_type)
+        })
+        .min_by_key(|info| info.kind.to_ascii_lowercase().ends_with("extension"))
+        .map(|info| info.kind)
+    else {
+        return vec![path.to_path_buf()];
+    };
     let mut paths: Vec<PathBuf> = workspace
         .file_index
         .object_paths(name)
@@ -104,9 +120,7 @@ pub(crate) fn duplicate_declarations(
                     .object_infos_in(other)
                     .iter()
                     .any(|info| {
-                        info.name.is_identifier(name)
-                            && al_syntax::object_kind_to_al_type(&info.kind)
-                                .eq_ignore_ascii_case(al_type)
+                        info.name.is_identifier(name) && info.kind.eq_ignore_ascii_case(&kind)
                     })
         })
         .collect();
@@ -278,7 +292,7 @@ pub(super) fn workspace_extension_member(
     base: &str,
     member_name: &str,
     lookup: ProcedureLookup,
-    caller: Option<&Path>,
+    caller: Option<Caller<'_>>,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
     for (path, object_range) in workspace_extensions_of(workspace, receiver_type, base) {
         if let Some(member) =
@@ -366,15 +380,33 @@ fn member_line(member: &ResolvedMember) -> Option<usize> {
     Some(range.start.line as usize)
 }
 
+/// Where a member access sits: its file and, when known, its line.
+#[derive(Clone, Copy)]
+pub(super) struct Caller<'a> {
+    pub(super) path: &'a Path,
+    pub(super) line: Option<u32>,
+}
+
+impl Caller<'_> {
+    /// Whether the access sits outside `object`, which `path` declares. A
+    /// file can declare several objects, so with a line the object's range
+    /// decides. Without one, only another file counts as outside.
+    fn outside(&self, path: &Path, object: &al_syntax::SyntaxDocumentSymbol) -> bool {
+        self.path != path
+            || self
+                .line
+                .is_some_and(|line| line < object.range.start.line || line > object.range.end.line)
+    }
+}
+
 pub(super) fn workspace_member(
     workspace: &Workspace,
     path: &Path,
     member_name: &str,
     lookup: ProcedureLookup,
-    caller: Option<&Path>,
+    caller: Option<Caller<'_>>,
     in_object: impl Fn(&al_syntax::SyntaxDocumentSymbol) -> bool,
 ) -> Result<Option<ResolvedMember>, Ambiguous> {
-    let from_another_file = caller.is_some_and(|caller| caller != path);
     let Some(entry) = workspace.file_index.cached_parse_entry(path) else {
         return Ok(None);
     };
@@ -391,7 +423,8 @@ pub(super) fn workspace_member(
         let procedures = named
             .clone()
             .filter(|child| crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)));
-        if let Some(child) = select_overload(procedures, lookup, from_another_file, |child| {
+        let from_another_object = caller.is_some_and(|caller| caller.outside(path, symbol));
+        if let Some(child) = select_overload(procedures, lookup, from_another_object, |child| {
             let name =
                 al_syntax::find_node_at_position(tree, content, child.selection_range.start)?;
             al_syntax::binding::outermost_name(name).parent()

@@ -701,3 +701,142 @@ fn an_enum_extension_value_header_binds_to_the_value_before_a_page_of_its_name()
     expected.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
     assert_eq!(uses, expected);
 }
+
+/// Both files declare `codeunit Dup`, a compile error. The call in the second
+/// file goes to the member of the object it sits in.
+#[test]
+fn a_duplicate_object_resolves_to_the_caller_s_own_declaration() {
+    let ws = Workspace::new();
+    let first = "codeunit 50100 Dup
+{
+    procedure Ping() begin end;
+}";
+    let second = "codeunit 50100 Dup
+{
+    procedure Ping() begin end;
+
+    procedure Run()
+    var D: Codeunit Dup;
+    begin
+        D.Ping();
+    end;
+}";
+    let _first = open(&ws, "dup_own_a", first);
+    let caller = open(&ws, "dup_own_b", second);
+    let found = definition(&ws, &caller, at(second, "Ping();"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (&found[0].uri, found[0].range.start),
+        (&caller, at(second, "Ping() begin"))
+    );
+}
+
+/// A table extension may share its name with a table it does not extend. It
+/// is a different object, so it does not join the table's duplicate set.
+#[test]
+fn a_table_extension_with_a_table_s_name_is_not_a_duplicate_of_it() {
+    let ws = Workspace::new();
+    let table = "table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let extension = "tableextension 50101 Foo extends Customer
+{
+    procedure Ping() begin end;
+}";
+    let text = "codeunit 50102 Caller
+{
+    procedure Run()
+    var R: Record Foo;
+    begin
+        R.Ping();
+    end;
+}";
+    let owner = open(&ws, "dup_ext_z", table);
+    let _extension = open(&ws, "dup_ext_a", extension);
+    let caller = open(&ws, "dup_ext_c", text);
+    let found = definition(&ws, &caller, at(text, "Ping();"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (&found[0].uri, found[0].range.start),
+        (&owner, at(table, "Ping()"))
+    );
+}
+
+/// The second file declares a page and a table named Foo, and the table is a
+/// duplicate of the first file's. The call binds to the first table, and the
+/// references of the second table's procedure still list it.
+#[test]
+fn references_of_a_duplicate_table_next_to_a_page_of_its_name_list_the_twin_s_uses() {
+    let ws = Workspace::new();
+    let twin = "table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let mixed = "page 50100 Foo
+{
+    procedure Ping() begin end;
+}
+
+table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let text = "codeunit 50102 Caller
+{
+    procedure Run()
+    var R: Record Foo;
+    begin
+        R.Ping();
+    end;
+}";
+    let _twin = open(&ws, "dup_kind_a", twin);
+    let mixed_uri = open(&ws, "dup_kind_b", mixed);
+    let caller = open(&ws, "dup_kind_c", text);
+    let (_, table_part) = mixed.split_once("table 50100").unwrap();
+    let table_ping = at(mixed, &format!("table 50100{table_part}"));
+    let table_ping = Position {
+        line: table_ping.line + 3,
+        character: at(mixed, "Ping()").character,
+    };
+    let uses = references(&ws, &mixed_uri, table_ping, false).unwrap();
+    let uses: Vec<_> = uses
+        .iter()
+        .map(|location| (&location.uri, location.range.start))
+        .collect();
+    assert_eq!(uses, [(&caller, at(text, "Ping();"))]);
+}
+
+/// Two codeunits in one file are two objects: B cannot call A's local
+/// procedure, so only the public overload fits `A.P(1)`.
+#[test]
+fn a_call_from_another_object_in_the_same_file_skips_local_overloads() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 A
+{
+    local procedure P(a: Integer) begin end;
+    procedure P(b: Text) begin end;
+}
+
+codeunit 50101 B
+{
+    procedure Run()
+    var X: Codeunit A;
+    begin
+        X.P(1);
+    end;
+}";
+    let uri = open(&ws, "two_objects", source);
+    let found = definition(&ws, &uri, at(source, "P(1)"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].range.start, at(source, "P(b: Text)"));
+}

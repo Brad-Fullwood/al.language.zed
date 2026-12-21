@@ -270,9 +270,16 @@ pub(crate) fn duplicate_member_keys(workspace: &Workspace, key: &BindKey) -> Vec
     }) else {
         return keys;
     };
+    // A table and a page may share a name in one file, so the object is the
+    // one whose declaration holds the member.
+    let holds = |info: &al_source::file_index::CachedObjectInfo, line: u32| {
+        (info.range.start_point.row..=info.range.end_point.row).contains(&(line as usize))
+    };
     let Some(info) = workspace
         .file_index
-        .object_info_named(&path, &object.name, None)
+        .object_infos_in(&path)
+        .into_iter()
+        .find(|info| info.name.is_identifier(&object.name) && holds(info, key.1))
     else {
         return keys;
     };
@@ -292,9 +299,17 @@ pub(crate) fn duplicate_member_keys(workspace: &Workspace, key: &BindKey) -> Vec
         ) else {
             continue;
         };
+        let twins = workspace.file_index.object_infos_in(&other);
         for twin in symbols
             .iter()
-            .filter(|twin| twin.name.is_identifier(&object.name))
+            .filter(|twin| {
+                twin.name.is_identifier(&object.name)
+                    && twins.iter().any(|twin_info| {
+                        twin_info.name.is_identifier(&object.name)
+                            && twin_info.kind.eq_ignore_ascii_case(&info.kind)
+                            && holds(twin_info, twin.selection_range.start.line)
+                    })
+            })
             .flat_map(|twin| twin.children.as_deref().unwrap_or_default())
             .filter(|child| {
                 child.kind == member.kind
