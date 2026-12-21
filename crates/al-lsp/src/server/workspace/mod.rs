@@ -516,6 +516,9 @@ pub(crate) async fn initialize_workspace(
             return Ok(());
         }
         diagnostic_state.semantic_cache.lock().await.clear();
+        if let Some(start) = &diagnostic_state.project_pass_start {
+            start.send_replace(Some(true));
+        }
         if workspace.config.read().await.diagnostics_scope
             == al_project::config::DiagnosticsScope::Project
         {

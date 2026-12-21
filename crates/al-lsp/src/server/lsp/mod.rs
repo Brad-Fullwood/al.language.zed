@@ -493,6 +493,7 @@ impl AlServer {
             semantic_cache: Arc::clone(&self.semantic_diagnostic_cache),
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
+            project_pass_start: None,
         }
     }
 
@@ -1392,32 +1393,53 @@ impl LanguageServer for AlLsp {
         let ws = Arc::clone(&self.workspace);
         let client = self.client.clone();
         let init_state = self.workspace_init_state.clone();
-        let diagnostic_state = self.diagnostic_publication_state();
+        let mut diagnostic_state = self.diagnostic_publication_state();
+        let (start_pass, mut pass_may_start) = watch::channel(None);
+        let start_pass = Arc::new(start_pass);
+        diagnostic_state.project_pass_start = Some(Arc::clone(&start_pass));
         let server = Arc::clone(&self.0);
         let handle = tokio::spawn(async move {
             // Publish Ready as soon as a complete pre-download generation
             // exists. A fatal pre-ready error is retained for every request.
-            match workspace::initialize_workspace(
-                ws,
-                client,
-                root_uri,
-                Some(init_state.clone()),
-                Some(diagnostic_state),
-                &server.init_controls,
-            )
-            .await
-            {
-                // The project's compiler and analyzer findings, for every
-                // file, once the workspace is up.
-                Ok(()) => {
-                    let _running = server.project_semantic_running.lock().await;
-                    diagnostics::run_project_semantic_analysis(&server).await;
-                }
-                Err(error) => {
+            let init = async {
+                let result = workspace::initialize_workspace(
+                    ws,
+                    client,
+                    root_uri,
+                    Some(init_state.clone()),
+                    Some(diagnostic_state),
+                    &server.init_controls,
+                )
+                .await;
+                if let Err(error) = &result {
                     tracing::error!(%error, "workspace initialization failed");
                     init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
                 }
-            }
+                // An init that returned before it reset the semantic cache
+                // (no project, a cancelled session) starts the pass here.
+                start_pass.send_if_modified(|start| {
+                    let unset = start.is_none();
+                    if unset {
+                        *start = Some(result.is_ok());
+                    }
+                    unset
+                });
+            };
+            // The project's compiler and analyzer findings, for every file.
+            // The pass starts once the workspace is up and runs while the
+            // native project publish computes, so neither waits for the
+            // other. Both run in this task, so aborting it stops both.
+            let pass = async {
+                let run = pass_may_start
+                    .wait_for(Option::is_some)
+                    .await
+                    .is_ok_and(|start| *start == Some(true));
+                if run {
+                    let _running = server.project_semantic_running.lock().await;
+                    diagnostics::run_project_semantic_analysis(&server).await;
+                }
+            };
+            tokio::join!(init, pass);
         });
         *self.init_task.lock().await = Some(handle);
 
