@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 mod call_graph_reuse;
 mod call_rows;
-mod compiler_results;
 mod dependency_sources;
 mod doctor;
 mod project_pass_cache;
@@ -20,9 +19,6 @@ mod test_results;
 mod virtual_documents;
 
 pub use call_rows::IndexedFile;
-pub use compiler_results::{
-    load_compiler_results, save_compiler_results, CompilerPassInputs, CompilerPassSettings,
-};
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };

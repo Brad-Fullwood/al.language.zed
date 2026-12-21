@@ -440,7 +440,7 @@ fn decode(bytes: &[u8], key: &PackageKey) -> Result<PackageSourceSummary, String
 /// directory is held to the same rule, except that a root-owned path passes
 /// there and not here.
 #[cfg(unix)]
-pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
+fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot be inspected")?;
@@ -461,7 +461,7 @@ pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &
 }
 
 #[cfg(not(unix))]
-pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
+fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot be inspected")?;
     if metadata.file_type().is_symlink() {
         return Err("is a symbolic link");
@@ -473,7 +473,7 @@ pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &
 }
 
 #[cfg(unix)]
-pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     fs::DirBuilder::new()
@@ -489,12 +489,12 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)
 }
 
 #[cfg(unix)]
-pub(crate) fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     fs::OpenOptions::new()
@@ -505,7 +505,7 @@ pub(crate) fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)

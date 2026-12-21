@@ -194,7 +194,7 @@ pub(crate) fn project_data_dir_under(
 /// The file in a project data directory that names the project it belongs
 /// to. The directory name is a one-way hash of the project root, so without
 /// it nothing can tell whether the project still exists.
-pub(crate) const PROJECT_ROOT_MARKER: &str = "project-root";
+const PROJECT_ROOT_MARKER: &str = "project-root";
 
 /// Holds the Unix time, in seconds, when the project root of a data directory
 /// was first found missing. Removed at the next start that finds the root.
