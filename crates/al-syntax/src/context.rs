@@ -21,13 +21,16 @@ pub enum CompletionContext {
 /// typed, such as `Cust.Na` or `Cust."Na`, else `prefix` unchanged. Completion
 /// invoked by hand sends no trigger character, so the access has to be found
 /// behind the partial name. A number before the `.` (`1.5`) is a decimal
-/// literal and stays as it is.
+/// literal and stays as it is. A prefix that ends in whitespace has no partial
+/// name, and a name inside a string literal or a comment is text.
 pub fn before_partial_member(prefix: &str) -> &str {
-    let open_quote = prefix.matches('"').count() % 2 == 1;
-    let stripped = if open_quote {
-        prefix.rfind('"').map_or(prefix, |at| &prefix[..at])
-    } else {
-        prefix.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+    if prefix.ends_with(char::is_whitespace) {
+        return prefix;
+    }
+    let stripped = match open_lexeme(prefix) {
+        OpenLexeme::Code => prefix.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_'),
+        OpenLexeme::QuotedIdentifier(start) => &prefix[..start],
+        OpenLexeme::Text => return prefix,
     };
     if stripped.len() == prefix.len() {
         return prefix;
@@ -48,6 +51,42 @@ pub fn before_partial_member(prefix: &str) -> &str {
     stripped
 }
 
+/// What the end of a line prefix is inside of.
+enum OpenLexeme {
+    Code,
+    /// A `"` quoted identifier still open, with the offset of its quote.
+    QuotedIdentifier(usize),
+    /// A string literal or a comment still open.
+    Text,
+}
+
+/// Scan `line` from its start for string literals, quoted identifiers and
+/// comments. A doubled quote closes and reopens, which is the escape. A block
+/// comment opened on an earlier line is not seen.
+fn open_lexeme(line: &str) -> OpenLexeme {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => match line[index + 1..].find('\'') {
+                Some(at) => index += at + 2,
+                None => return OpenLexeme::Text,
+            },
+            b'"' => match line[index + 1..].find('"') {
+                Some(at) => index += at + 2,
+                None => return OpenLexeme::QuotedIdentifier(index),
+            },
+            b'/' if bytes.get(index + 1) == Some(&b'/') => return OpenLexeme::Text,
+            b'/' if bytes.get(index + 1) == Some(&b'*') => match line[index + 2..].find("*/") {
+                Some(at) => index += at + 4,
+                None => return OpenLexeme::Text,
+            },
+            _ => index += 1,
+        }
+    }
+    OpenLexeme::Code
+}
+
 pub fn detect_context(text: &str, position: Position) -> CompletionContext {
     let line_idx = position.line as usize;
     let col = position.character as usize;
@@ -62,7 +101,7 @@ pub fn detect_context(text: &str, position: Position) -> CompletionContext {
         let byte_col = super::utf16_col_to_byte_offset(line, col);
         let prefix = &line[..byte_col];
 
-        let trimmed = before_partial_member(prefix.trim_end());
+        let trimmed = before_partial_member(prefix).trim_end();
 
         if trimmed.ends_with("::") {
             return CompletionContext::EnumAccess;
