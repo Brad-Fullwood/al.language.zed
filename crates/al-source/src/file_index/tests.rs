@@ -2114,3 +2114,26 @@ fn owners_that_rank_the_same_resolve_by_path_in_any_index_order() {
         );
     }
 }
+
+/// A table extension may share its name with a table. A lookup that accepts
+/// both kinds finds the table, whatever the paths.
+#[test]
+fn an_object_wins_a_rank_tie_over_an_extension_of_its_name() {
+    let index = FileIndex::new();
+    index.add_file(
+        PathBuf::from("/project/b_table.al"),
+        "table 50100 Foo { }".to_string(),
+    );
+    index.add_file(
+        PathBuf::from("/project/a_extension.al"),
+        "tableextension 50101 Foo extends Customer { }".to_string(),
+    );
+    assert_eq!(
+        index
+            .object_path_where("Foo", None, |kind| kind
+                .to_ascii_lowercase()
+                .starts_with("table"))
+            .as_deref(),
+        Some(Path::new("/project/b_table.al"))
+    );
+}
