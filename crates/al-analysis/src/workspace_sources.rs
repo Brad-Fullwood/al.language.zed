@@ -224,13 +224,18 @@ pub(crate) fn coherent_entries(
         .collect::<Vec<_>>();
     paths.sort_unstable();
     paths.dedup();
+    #[cfg(test)]
+    tests::remove_file_during_read(workspace);
 
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
-        let entry = workspace
-            .file_index
-            .cached_parse_entry(&path)
-            .ok_or_else(|| WorkspaceSourceError::MissingCachedParse { path: path.clone() })?;
+        let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
+            // A file removed after the listing is a change like any other.
+            if workspace.generation_revision() != revision {
+                return Err(WorkspaceSourceError::GenerationChanged);
+            }
+            return Err(WorkspaceSourceError::MissingCachedParse { path });
+        };
         entries.push(al_workspace::IndexedFile {
             path,
             entry,
@@ -253,14 +258,19 @@ const COHERENT_READ_ATTEMPTS: usize = 3;
 
 /// [`coherent_entries`], read again when the workspace changed during the
 /// read. A didOpen or didClose bumps the generation, and an editor asks for
-/// code lenses right after one, so a single read failed those requests.
+/// code lenses right after one, so a single read failed those requests. A
+/// parse missing for a listed file is read again too: a writer that removed
+/// the file may not have bumped the generation yet.
 pub(crate) fn coherent_entries_retrying(
     workspace: &Workspace,
 ) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
     let mut attempt = 1;
     loop {
         match coherent_entries(workspace) {
-            Err(WorkspaceSourceError::GenerationChanged) if attempt < COHERENT_READ_ATTEMPTS => {
+            Err(
+                WorkspaceSourceError::GenerationChanged
+                | WorkspaceSourceError::MissingCachedParse { .. },
+            ) if attempt < COHERENT_READ_ATTEMPTS => {
                 attempt += 1;
             }
             result => return result,
@@ -378,6 +388,51 @@ mod tests {
 
     thread_local! {
         static CHANGES_DURING_READ: Cell<usize> = const { Cell::new(0) };
+        /// A file to remove after [`coherent_entries`] lists the paths, and
+        /// whether the remover bumps the generation before the read ends.
+        static REMOVE_DURING_READ: std::cell::RefCell<Option<(PathBuf, bool)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Stands in for a watcher batch or didClose that removes a file after
+    /// [`coherent_entries`] listed it.
+    pub(super) fn remove_file_during_read(workspace: &Workspace) {
+        if let Some((path, bump)) = REMOVE_DURING_READ.with(|slot| slot.borrow_mut().take()) {
+            workspace.file_index.remove_file(&path);
+            if bump {
+                workspace.mark_generation_changed();
+            }
+        }
+    }
+
+    fn two_file_workspace() -> Workspace {
+        let workspace = one_file_workspace();
+        workspace.file_index.add_file(
+            PathBuf::from("/project/Gone.al"),
+            "codeunit 50102 Gone { procedure Run() begin end; }".to_string(),
+        );
+        workspace
+    }
+
+    /// A file removed between listing the paths and reading its parse made
+    /// the read fail with `MissingCachedParse`, which was not read again, so
+    /// code lens failed in the case the retry was written for.
+    #[test]
+    fn a_file_removed_during_a_read_is_read_again() {
+        for bump in [true, false] {
+            let workspace = two_file_workspace();
+            REMOVE_DURING_READ.with(|slot| {
+                *slot.borrow_mut() = Some((PathBuf::from("/project/Gone.al"), bump));
+            });
+            let entries = coherent_entries_retrying(&workspace)
+                .unwrap_or_else(|error| panic!("bump {bump}: {error:?}"));
+            let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![PathBuf::from("/project/Good.al")],
+                "bump {bump}"
+            );
+        }
     }
 
     /// Stands in for a didOpen or didClose that lands while
