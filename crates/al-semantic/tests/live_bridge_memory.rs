@@ -123,3 +123,104 @@ async fn live_bridge_analyses_in_a_row_keep_one_analysis_alive() {
         heap(&last) - heap(&second)
     );
 }
+
+/// A codeunit with findings of other rules than [`codeunit`]: an unused
+/// variable, a call without parentheses and a lowercase keyword.
+fn other_codeunit(id: u32) -> String {
+    format!(
+        "codeunit {id} \"Other {id}\"\n{{\n    procedure Run()\n    var\n        Unused: Integer;\n        Name: Text;\n    begin\n        Name := Format(Today);\n        if Name = '' then\n            exit;\n        Message(Name);\n    end;\n}}\n"
+    )
+}
+
+/// Write a project of `files` codeunits made by `make` into a new folder.
+fn project(files: u32, make: fn(u32) -> String) -> tempfile::TempDir {
+    let project = tempfile::tempdir().expect("temp project");
+    std::fs::write(project.path().join("app.json"), APP_JSON).unwrap();
+    for n in 0..files {
+        std::fs::write(
+            project.path().join(format!("Probe{n}.Codeunit.al")),
+            make(50000 + n),
+        )
+        .unwrap();
+    }
+    project
+}
+
+/// The analyzer instances live as long as the bridge, so state an analyzer
+/// keeps from one compilation must not change what it reports on the next.
+/// One bridge analyzes project A, then project B, then A again, and each
+/// answer must equal what a new bridge reports for that project.
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and the Microsoft AL toolchain; run with --ignored"]
+async fn live_bridge_reused_analyzers_report_what_new_ones_report_on_other_projects() {
+    let dir = PathBuf::from(std::env::var_os("AL_TOOL_PATH").expect("AL_TOOL_PATH"));
+    let dll = dir.join("Microsoft.Dynamics.Nav.CodeAnalysis.dll");
+    let package_cache =
+        PathBuf::from(std::env::var_os("AL_PACKAGE_CACHE_PATH").expect("AL_PACKAGE_CACHE_PATH"));
+    let a = project(8, codeunit);
+    let b = project(8, other_codeunit);
+    let request = |root: &std::path::Path| AnalyzeProjectRequest {
+        project_root: root.to_path_buf(),
+        package_cache: package_cache.clone(),
+        analyzers: vec!["CodeCop".to_string(), "UICop".to_string()],
+        open_documents: Vec::new(),
+    };
+    // Paths differ between the two folders, so compare by file name.
+    let findings = |root: &std::path::Path, entries: Vec<al_semantic::bridge::DiagnosticEntry>| {
+        let root = root.display().to_string();
+        let mut lines: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{e:?}").replace(&root, "<root>"))
+            .collect();
+        lines.sort();
+        lines
+    };
+
+    let reused = SemanticBridge::new(&dll, "live-reuse").expect("the bridge initializes");
+    let reused_a1 = findings(
+        a.path(),
+        reused.analyze_project(request(a.path())).await.unwrap(),
+    );
+    let reused_b = findings(
+        b.path(),
+        reused.analyze_project(request(b.path())).await.unwrap(),
+    );
+    let reused_a2 = findings(
+        a.path(),
+        reused.analyze_project(request(a.path())).await.unwrap(),
+    );
+    drop(reused);
+
+    let fresh = SemanticBridge::new(&dll, "live-fresh-a").expect("the bridge initializes");
+    let fresh_a = findings(
+        a.path(),
+        fresh.analyze_project(request(a.path())).await.unwrap(),
+    );
+    drop(fresh);
+    let fresh = SemanticBridge::new(&dll, "live-fresh-b").expect("the bridge initializes");
+    let fresh_b = findings(
+        b.path(),
+        fresh.analyze_project(request(b.path())).await.unwrap(),
+    );
+    drop(fresh);
+
+    eprintln!(
+        "findings: A {} then B {} then A {}, new bridges A {} B {}",
+        reused_a1.len(),
+        reused_b.len(),
+        reused_a2.len(),
+        fresh_a.len(),
+        fresh_b.len()
+    );
+    assert!(
+        !fresh_a.is_empty() && !fresh_b.is_empty(),
+        "both projects have findings"
+    );
+    assert_ne!(
+        fresh_a, fresh_b,
+        "the two projects report different findings"
+    );
+    assert_eq!(reused_a1, fresh_a, "first analysis of A");
+    assert_eq!(reused_b, fresh_b, "B after A on the same bridge");
+    assert_eq!(reused_a2, fresh_a, "A after B on the same bridge");
+}
