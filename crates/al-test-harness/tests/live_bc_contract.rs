@@ -284,6 +284,31 @@ const DAP_CLEANUP: Duration = Duration::from_secs(30);
 /// Attach is the request that binds to another client's session. Launch binds
 /// to the browser session whose URL it opens.
 async fn exercise_native_dap(contract: &LiveContract) -> AnyResult<()> {
+    let mut attempt = 1;
+    loop {
+        match attach_once(contract).await {
+            // After a publish, Business Central binds the first request that
+            // runs the new app on the debugger's server instance and ends it
+            // without a Break. The adapter says so and the next attach stops.
+            // On the CDX Sandbox the second attach also ended this way in 2 of
+            // 10 runs, so the test attaches up to three times.
+            Err(error) if attempt < ATTACH_ATTEMPTS && error.to_string().contains(NO_STOP_NOTE) => {
+                eprintln!("attached session {attempt} ended without a stop, attaching again");
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Attaches per run when each ends with the adapter's no-stop note.
+const ATTACH_ATTEMPTS: usize = 3;
+
+/// Part of the note the adapter prints when the debugged session ended
+/// before Business Central stopped at a breakpoint.
+const NO_STOP_NOTE: &str = "the session ended before Business Central stopped at a breakpoint";
+
+async fn attach_once(contract: &LiveContract) -> AnyResult<()> {
     let end = Instant::now() + contract.operation_timeout;
     // The company lookup is a web service request too, so it is done before
     // the debugger waits for the next one.
