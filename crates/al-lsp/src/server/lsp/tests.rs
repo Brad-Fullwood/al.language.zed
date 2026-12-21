@@ -2312,6 +2312,7 @@ mod project_diagnostics_close_tests {
             uri.clone(),
             diagnostics::CachedSemanticDiagnostics {
                 diagnostics: vec![compiler_finding()],
+                from_disk: false,
             },
         );
         server.workspace.documents.get_text_arc(uri).unwrap()

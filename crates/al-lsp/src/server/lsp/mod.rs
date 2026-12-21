@@ -253,7 +253,11 @@ impl AlLsp {
                 return;
             }
             flag.store(true, Ordering::Release);
-            diagnostics::run_project_semantic_analysis(&server).await;
+            diagnostics::run_project_semantic_analysis(
+                &server,
+                diagnostics::ProjectPassStart::Later,
+            )
+            .await;
         });
         *slot = Some((handle, started));
     }
@@ -332,6 +336,10 @@ pub struct AlServer {
     /// Settings-prompt flag and build lock for this server's initialization.
     /// Kept per server so two servers in one process do not share them.
     pub(crate) init_controls: Arc<workspace::InitControls>,
+    /// The user data directory the project pass stores its results under.
+    /// `None` in unit tests unless a test sets one, so they write nothing to
+    /// the user's data directory.
+    pub(crate) compiler_results_data: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// The trust fingerprint this server's configuration was gated at, and
     /// the probing stamp and analyzers its semantic passes reuse.
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
@@ -453,6 +461,11 @@ impl AlServer {
             init_done: AtomicBool::new(false),
             workspace_init_state,
             init_controls: Arc::new(workspace::InitControls::default()),
+            compiler_results_data: std::sync::Mutex::new(if cfg!(test) {
+                None
+            } else {
+                al_project::project::user_data_dir()
+            }),
             trust_cache: Arc::default(),
             watched: std::sync::Mutex::default(),
             code_action_cancels: std::sync::Mutex::default(),
@@ -1436,7 +1449,11 @@ impl LanguageServer for AlLsp {
                     .is_ok_and(|start| *start == Some(true));
                 if run {
                     let _running = server.project_semantic_running.lock().await;
-                    diagnostics::run_project_semantic_analysis(&server).await;
+                    diagnostics::run_project_semantic_analysis(
+                        &server,
+                        diagnostics::ProjectPassStart::Startup,
+                    )
+                    .await;
                 }
             };
             tokio::join!(init, pass);
@@ -2212,8 +2229,7 @@ impl LanguageServer for AlLsp {
                     // ones the server already has. The parsed settings are
                     // compared, so a notification that changes nothing keeps
                     // the published lists and starts no project pass.
-                    let unchanged = serde_json::to_value(&*config).ok()
-                        == serde_json::to_value(&staged_config).ok();
+                    let unchanged = same_settings(&config, &staged_config);
                     *config = staged_config.clone();
                     unchanged
                 };
@@ -3320,6 +3336,22 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
 mod code_lens_tests;
 #[cfg(test)]
 mod review_a2_tests;
+/// Whether two parsed configurations hold the same settings.
+///
+/// `AlConfig` has no `PartialEq`, so the serialized forms are compared.
+/// `code_analyzers_set` is not serialized and is compared on its own: it tells
+/// an explicit empty analyzer list from an unset one.
+pub(crate) fn same_settings(
+    a: &al_project::config::AlConfig,
+    b: &al_project::config::AlConfig,
+) -> bool {
+    a.code_analyzers_set == b.code_analyzers_set
+        && matches!(
+            (serde_json::to_value(a), serde_json::to_value(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 #[cfg(test)]
 mod startup_diagnostics_tests;
 #[cfg(test)]

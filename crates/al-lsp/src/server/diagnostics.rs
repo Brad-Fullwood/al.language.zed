@@ -18,6 +18,9 @@ use super::AlServer;
 /// for the file can include them.
 pub(crate) struct CachedSemanticDiagnostics {
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Read from the results the last session's pass wrote to disk. The
+    /// startup pass replaces or drops every such entry when it ends.
+    pub(crate) from_disk: bool,
 }
 
 #[derive(Clone)]
@@ -927,6 +930,7 @@ pub(crate) async fn publish_diagnostics(
         uri.clone(),
         CachedSemanticDiagnostics {
             diagnostics: semantic_diags.clone(),
+            from_disk: false,
         },
     );
     // The native pass can run before the toolchain is found, when no native
@@ -1406,7 +1410,52 @@ impl ProjectProgress {
 /// the findings a build reports, as the Problems list of VS Code shows them.
 /// It runs only with `diagnosticsScope: "project"`. An open file whose text
 /// changed after the pass read it keeps its own newer findings.
-pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
+/// Which project pass runs: the first one of a session, which may show the
+/// results the last session wrote to disk while it runs, or a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectPassStart {
+    Startup,
+    Later,
+}
+
+/// The compiler results of one pass as stored on disk, by file.
+type StoredCompilerResults = std::collections::BTreeMap<PathBuf, Vec<Diagnostic>>;
+
+pub(crate) async fn run_project_semantic_analysis(server: &AlServer, start: ProjectPassStart) {
+    let from_disk = std::sync::Mutex::new(Vec::new());
+    run_project_semantic_pass(server, start, &from_disk).await;
+    let loaded = std::mem::take(&mut *from_disk.lock().unwrap_or_else(|e| e.into_inner()));
+    drop_unreplaced_disk_results(server, loaded).await;
+}
+
+/// Results read from disk that the pass did not replace (it failed, was
+/// stopped, or a file changed while it ran) are not shown any longer.
+async fn drop_unreplaced_disk_results(server: &AlServer, loaded: Vec<Url>) {
+    if loaded.is_empty() {
+        return;
+    }
+    let dropped = {
+        let mut cache = server.semantic_diagnostic_cache.lock().await;
+        let mut dropped = 0usize;
+        for uri in loaded {
+            if cache.get(&uri).is_some_and(|entry| entry.from_disk) {
+                cache.remove(&uri);
+                dropped += 1;
+            }
+        }
+        dropped
+    };
+    if dropped > 0 {
+        tracing::info!(files = dropped, "compiler results from disk dropped");
+        publish_workspace_diagnostics(server).await;
+    }
+}
+
+async fn run_project_semantic_pass(
+    server: &AlServer,
+    start: ProjectPassStart,
+    from_disk: &std::sync::Mutex<Vec<Url>>,
+) {
     server.refresh_trust().await;
     let (scope, enabled, analyzer_config, assembly_probing_paths, configured_package_cache) = {
         let cfg = server.workspace.config.read().await;
@@ -1434,6 +1483,7 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
     let configured_analyzers = analyzer_config.effective_code_analyzers(&root);
     let package_cache = configured_package_cache.unwrap_or_else(|| project.packages_dir.clone());
     let analyzer_root = root.clone();
+    let package_cache_for_inputs = package_cache.clone();
     let analyzers = match server
         .resolve_analyzers(
             configured_analyzers,
@@ -1463,7 +1513,48 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
         versions.insert(uri, version);
         open.push((path, text));
     }
+    let open_texts: std::collections::HashMap<PathBuf, Arc<String>> =
+        open.iter().cloned().collect();
     let open_documents = al_workspace::project_open_documents(open, &root, Path::new(""));
+
+    // What the pass reads, to store its results under and to check the
+    // results of the last session against.
+    let pass_files: Vec<PathBuf> = server
+        .workspace
+        .file_index
+        .files
+        .iter()
+        .map(|entry| entry.key().clone())
+        .filter(|path| path.starts_with(&root))
+        .filter(|path| Url::from_file_path(path).is_ok_and(|uri| !is_cache_path(&uri)))
+        .collect();
+    let inputs = {
+        let root = root.clone();
+        let analyzers = analyzers.clone();
+        let toolchain = toolchain.clone();
+        let config = analyzer_config.clone();
+        tokio::task::spawn_blocking(move || {
+            al_workspace::CompilerPassInputs::read(
+                &root,
+                &al_workspace::CompilerPassSettings {
+                    config: &config,
+                    analyzers: &analyzers,
+                    package_cache: &package_cache_for_inputs,
+                    toolchain: &toolchain,
+                },
+                &pass_files,
+                &open_texts,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    if start == ProjectPassStart::Startup {
+        if let Some(inputs) = &inputs {
+            show_stored_compiler_results(server, inputs, from_disk).await;
+        }
+    }
 
     let started = std::time::Instant::now();
     let progress = ProjectProgress::begin(server).await;
@@ -1569,10 +1660,146 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
                 continue;
             }
             let diagnostics = by_file.get(&uri).cloned().unwrap_or_default();
-            cache.insert(uri, CachedSemanticDiagnostics { diagnostics });
+            cache.insert(
+                uri,
+                CachedSemanticDiagnostics {
+                    diagnostics,
+                    from_disk: false,
+                },
+            );
         }
     }
     publish_workspace_diagnostics(server).await;
+
+    if let (Some(inputs), Some(data_dir)) = (inputs, compiler_results_data(server)) {
+        let stored: StoredCompilerResults = by_file
+            .into_iter()
+            .filter_map(|(uri, diagnostics)| Some((uri.to_file_path().ok()?, diagnostics)))
+            .collect();
+        let saved = tokio::task::spawn_blocking(move || {
+            al_workspace::save_compiler_results(&data_dir, &inputs, &stored)
+        })
+        .await;
+        match saved {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cannot store compiler results"),
+            Err(error) => tracing::warn!(%error, "cannot store compiler results"),
+        }
+    }
+}
+
+fn compiler_results_data(server: &AlServer) -> Option<PathBuf> {
+    server
+        .compiler_results_data
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Show the results the last session's pass stored, when they were computed
+/// from the same inputs as this pass, until this pass replaces them.
+async fn show_stored_compiler_results(
+    server: &AlServer,
+    inputs: &al_workspace::CompilerPassInputs,
+    from_disk: &std::sync::Mutex<Vec<Url>>,
+) {
+    let Some(data_dir) = compiler_results_data(server) else {
+        return;
+    };
+    let read = {
+        let inputs = inputs.clone();
+        tokio::task::spawn_blocking(move || {
+            al_workspace::load_compiler_results::<StoredCompilerResults>(&data_dir, &inputs)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(stored) = read else {
+        return;
+    };
+    let mut loaded = Vec::new();
+    let mut early = Vec::new();
+    let mut findings = 0usize;
+    {
+        let mut cache = server.semantic_diagnostic_cache.lock().await;
+        for (path, diagnostics) in stored {
+            let Ok(uri) = Url::from_file_path(&path) else {
+                continue;
+            };
+            // A result the per file pass has already computed is newer.
+            if cache.contains_key(&uri) {
+                continue;
+            }
+            findings += diagnostics.len();
+            if !diagnostics.is_empty() {
+                early.push((uri.clone(), diagnostics.clone()));
+            }
+            cache.insert(
+                uri.clone(),
+                CachedSemanticDiagnostics {
+                    diagnostics,
+                    from_disk: true,
+                },
+            );
+            loaded.push(uri);
+        }
+    }
+    tracing::info!(
+        files = loaded.len(),
+        findings,
+        "compiler results read from disk"
+    );
+    if loaded.is_empty() {
+        return;
+    }
+    from_disk
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(loaded);
+    // A file the client has no list for yet gets the stored findings now,
+    // before the native project pass ends. Its list only grows when that
+    // pass adds the native findings. Open files and files that have a list
+    // already wait for that pass, which sends both kinds together.
+    let workspace = &server.workspace;
+    for (uri, diagnostics) in early {
+        if server.session.is_cancelled() {
+            return;
+        }
+        let mut sent = workspace.diagnostic_publication.lock().await;
+        if !project_scope(workspace).await {
+            return;
+        }
+        if workspace.documents.get_client_version(&uri).is_some()
+            || server.workspace_diagnostic_uris.lock().await.contains(&uri)
+        {
+            continue;
+        }
+        server
+            .client
+            .publish_diagnostics(uri.clone(), diagnostics, None)
+            .await;
+        sent.forget(uri.as_str());
+        server.workspace_diagnostic_uris.lock().await.insert(uri);
+    }
+    // The project publish of the startup may have sent its lists already. This
+    // one shares its native pass and sends only the lists that changed.
+    let workspace = Arc::clone(&server.workspace);
+    let client = server.client.clone();
+    let semantic_cache = Arc::clone(&server.semantic_diagnostic_cache);
+    let published_uris = Arc::clone(&server.workspace_diagnostic_uris);
+    let session = server.session.clone();
+    tokio::spawn(async move {
+        publish_workspace_diagnostics_parts(
+            workspace,
+            client,
+            semantic_cache,
+            published_uris,
+            None,
+            &session,
+        )
+        .await;
+    });
 }
 
 /// Whether a project pass result for a URI may be cached: its open state and
@@ -2964,5 +3191,109 @@ mod tests {
             .lock()
             .await
             .contains(&uris[0]));
+    }
+
+    /// The results the last session stored show until the startup pass
+    /// replaces them. A result the pass did not replace is dropped when the
+    /// pass ends, so a failed or stopped pass leaves no old findings behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_compiler_results_show_until_the_pass_ends() {
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        use tower_service::Service;
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        let mut sent = SentNotifications::start(socket, server.client.clone());
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.json"), "{}").unwrap();
+        let first = root.join("First.Codeunit.al");
+        let second = root.join("Second.Codeunit.al");
+        std::fs::write(&first, "codeunit 50150 First { }").unwrap();
+        std::fs::write(&second, "codeunit 50151 Second { }").unwrap();
+        let first_uri = Url::from_file_path(&first).unwrap();
+        let second_uri = Url::from_file_path(&second).unwrap();
+        let missing = root.join("missing.dll");
+        let toolchain = al_project::toolchain::AlToolchain {
+            alc: missing.clone(),
+            aldoc: None,
+            code_analysis: missing.clone(),
+            analyzers: al_project::toolchain::AnalyzerPaths {
+                code_cop: missing.clone(),
+                app_source_cop: missing.clone(),
+                ui_cop: missing.clone(),
+                per_tenant_cop: missing.clone(),
+                common: missing.clone(),
+                custom: Vec::new(),
+            },
+            dotnet_root: root.clone(),
+            version: "test".to_string(),
+        };
+        let config = al_project::config::AlConfig::default();
+        let inputs = al_workspace::CompilerPassInputs::read(
+            &root,
+            &al_workspace::CompilerPassSettings {
+                config: &config,
+                analyzers: &[],
+                package_cache: &root.join(".alpackages"),
+                toolchain: &toolchain,
+            },
+            &[first.clone(), second.clone()],
+            &std::collections::HashMap::<PathBuf, String>::new(),
+        )
+        .unwrap();
+        let data = dir.path().join("data");
+        *server.compiler_results_data.lock().unwrap() = Some(data.clone());
+        let finding = Diagnostic {
+            severity: Some(DiagnosticSeverity::WARNING),
+            source: Some("al-analyzer".to_string()),
+            message: "stored finding".to_string(),
+            ..Diagnostic::default()
+        };
+        let stored: StoredCompilerResults = std::collections::BTreeMap::from([
+            (first.clone(), vec![finding.clone()]),
+            (second.clone(), vec![finding.clone()]),
+        ]);
+        al_workspace::save_compiler_results(&data, &inputs, &stored).unwrap();
+
+        // The per file pass has already sent a newer result for the second file.
+        server.semantic_diagnostic_cache.lock().await.insert(
+            second_uri.clone(),
+            CachedSemanticDiagnostics {
+                diagnostics: Vec::new(),
+                from_disk: false,
+            },
+        );
+        let from_disk = std::sync::Mutex::new(Vec::new());
+        show_stored_compiler_results(server, &inputs, &from_disk).await;
+        {
+            let cache = server.semantic_diagnostic_cache.lock().await;
+            let first_entry = cache.get(&first_uri).expect("the stored result is shown");
+            assert!(first_entry.from_disk);
+            assert_eq!(first_entry.diagnostics, [finding.clone()]);
+            assert!(cache[&second_uri].diagnostics.is_empty());
+        }
+        let loaded = std::mem::take(&mut *from_disk.lock().unwrap());
+        assert_eq!(loaded, [first_uri.clone()]);
+        // The client had no list for the first file, so it gets the stored
+        // finding before any native pass ran.
+        let early = sent.sent().await;
+        assert_eq!(early.first(), Some(&(first_uri.clone(), 1)), "{early:?}");
+
+        // The pass ended without a result for the first file.
+        drop_unreplaced_disk_results(server, loaded).await;
+        let cache = server.semantic_diagnostic_cache.lock().await;
+        assert!(!cache.contains_key(&first_uri));
+        assert!(cache.contains_key(&second_uri));
     }
 }

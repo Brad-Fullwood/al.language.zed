@@ -34,6 +34,7 @@ async fn unchanged_configuration_keeps_results_and_schedules_no_pass() {
         uri.clone(),
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
+            from_disk: false,
         },
     );
     let revision = server.workspace.generation_revision();
@@ -67,6 +68,7 @@ async fn changed_configuration_drops_results_and_schedules_a_pass() {
         uri.clone(),
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
+            from_disk: false,
         },
     );
 
@@ -82,4 +84,15 @@ async fn changed_configuration_drops_results_and_schedules_a_pass() {
         .await
         .contains_key(&uri));
     assert!(server.project_semantic_task.lock().await.is_some());
+}
+
+#[test]
+fn an_explicit_empty_analyzer_list_is_a_change_from_an_unset_one() {
+    let unset = al_project::config::AlConfig::default();
+    let empty = al_project::config::AlConfig {
+        code_analyzers_set: true,
+        ..unset.clone()
+    };
+    assert!(super::same_settings(&unset, &unset.clone()));
+    assert!(!super::same_settings(&unset, &empty));
 }
