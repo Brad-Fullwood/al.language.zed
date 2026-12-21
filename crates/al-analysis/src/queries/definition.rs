@@ -185,14 +185,14 @@ pub fn definition(
     // The cursor on a field's own name in its header is that field. The
     // name-only stages below would otherwise reach a pseudo-enum the loader
     // made from a package Option field of the same name.
-    if let Some(object) = ancestor_of_kind(node, "object_declaration") {
-        if let Some((_, def_range)) = resolution::find_field_under(&text, object, clean_name) {
-            if range_contains(def_range, position) {
-                return Ok(Some(vec![Location {
-                    uri: uri.clone(),
-                    range: def_range,
-                }]));
-            }
+    if let Some((name, def_range)) = resolution::field_name_at(&text, node) {
+        if al_syntax::clean_identifier(name).is_identifier(clean_name)
+            && range_contains(def_range, position)
+        {
+            return Ok(Some(vec![Location {
+                uri: uri.clone(),
+                range: def_range,
+            }]));
         }
     }
 
