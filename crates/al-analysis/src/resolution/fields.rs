@@ -117,6 +117,41 @@ pub(super) fn find_workspace_field(
     find_field_under(content, tree.root_node(), field_name)
 }
 
+/// The name and name range of the field declaration that holds `node`.
+/// Walks up from `node` only, where [`find_field_under`] walks the whole
+/// object, so a caller that asks about the cursor's own field pays for the
+/// tree depth instead of the object size.
+pub(crate) fn field_name_at<'a>(
+    content: &'a str,
+    node: tree_sitter::Node<'_>,
+) -> Option<(&'a str, Range)> {
+    let src = content.as_bytes();
+    let is_field = |n: &tree_sitter::Node<'_>| {
+        n.utf8_text(src)
+            .is_ok_and(|t| t.trim_start().starts_with("field("))
+    };
+    // field_decl_nodes_under takes the outermost node whose text starts with
+    // `field(`, so climb past every such ancestor.
+    let mut field = None;
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if is_field(&n) {
+            field = Some(n);
+        } else if field.is_some() {
+            break;
+        }
+        current = n.parent();
+    }
+    let (name, _, start, end) = parse_field_node(field?, content)?;
+    Some((
+        name,
+        Range {
+            start: byte_to_position(content, start),
+            end: byte_to_position(content, end),
+        },
+    ))
+}
+
 /// [`find_workspace_field`] restricted to one object declaration.
 pub(crate) fn find_field_under(
     content: &str,
