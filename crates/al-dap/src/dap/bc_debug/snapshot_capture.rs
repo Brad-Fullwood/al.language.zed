@@ -622,6 +622,10 @@ fn gone_error(
     }
     let reason = if record.started_at.is_some() {
         "The session was seen as Started, so the captured request ended first and its capture is lost"
+    } else if record.session_id == -1 {
+        "The session was not seen as Started. Either nothing attached in time, or a request attached and ended between two status calls. \
+A capture armed for the next session binds the first request of its client type, also one that does not reach a snappoint, \
+and Business Central ends the capture with that request"
     } else {
         "The session was not seen as Started. Either nothing attached in time, or a request attached and ended between two status calls"
     };
@@ -2073,6 +2077,10 @@ mod tests {
         let (outcome, record, sent) = capture_web_service(statuses, 60_000, 60_000, 0).await;
         let error = outcome.err().unwrap().to_string();
         assert!(error.contains("not seen as Started"), "{error}");
+        assert!(
+            error.contains("also one that does not reach a snappoint"),
+            "{error}"
+        );
         assert_eq!(sent, ["status", "status"]);
         assert!(record.finished_at.is_some());
     }

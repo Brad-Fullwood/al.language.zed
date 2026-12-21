@@ -18,6 +18,8 @@
 #                                         #   wtype and `grim /out/shot-NAME.png` (copied next to --out)
 #   drive.sh --proj-rw                    # mount the --proj-dir project read-write at /extproj (default is read-only)
 #   drive.sh --mount HOST:CONT            # extra read-only mount (e.g. a dotnet runtime), repeatable
+#   drive.sh --env NAME                   # pass the host's value of NAME into the container (e.g. BC_ACCESS_TOKEN
+#                                         #   for a debug session), repeatable, the value stays off the command line
 #   drive.sh --source-index DIR           # a prebuilt al-lsp source-index store (host dir) linked as the container's <data dir>/al-lsp/source-index
 #   drive.sh --no-settings-prompt         # pre-create al-lsp's .settings-prompt-shown file in the container
 #   drive.sh --toolchain                  # read-only DOTNET_ROOT and AL_TOOL_PATH, requires --symbols
@@ -66,6 +68,8 @@ while [[ $# -gt 0 ]]; do
     --keys-file)   KEYS_FILE="$2"; shift 2 ;;
     --proj-rw)     PROJ_MODE="rw"; shift ;;
     --mount)       MOUNTS+=(-v "$2:ro"); shift 2 ;;
+    --env)         [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "--env takes a variable name"; exit 2; }
+                   EXTRA_ENV_FLAGS+=(-e "$2"); shift 2 ;;
     --zed-settings) ZED_SETTINGS="$2"; shift 2 ;;
     --symbols)     SYMBOLS="$(cd "$2" && pwd)" || exit 2; shift 2 ;;
     --line)        LINE="$2"; shift 2 ;;

@@ -10,6 +10,17 @@ use crate::dap::bc_debug::BcEvent;
 
 use super::{make_event, NativeDapState, ResolvedObject};
 
+/// Shown when BC ends the debugged session before it stopped at a breakpoint.
+/// On the CDX Sandbox the first web service request after a publish that runs
+/// the new app on the debugger's server instance binds, gets
+/// `OnDetachedFromConnection(true)` about 40 ms after configurationDone and
+/// completes without a Break. The next attach stops.
+pub(super) const NO_STOP_NOTE: &str =
+    "The debugger attached to a session, but the session ended before \
+Business Central stopped at a breakpoint. If the app was published just before, \
+Business Central does not stop in the first request that runs the new version: \
+start the debugger again and repeat the request.\r\n";
+
 impl<F, Fut, R, P, C, CompileFut, A> NativeDapState<F, R, P, C, A>
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
@@ -37,11 +48,14 @@ where
         let session_clone = self.session.clone();
         let event_tx_clone = self.dap_event_tx.clone();
         let seq_clone = self.seq.clone();
+        let configured_clone = self.configured.clone();
+        let breakpoints_clone = self.breakpoints.clone();
         tokio::spawn(async move {
             // Snapshot the generation we were spawned in.
             // If cancel_rx_clone sees a newer value, the task exits.
             let my_generation = generation;
             let mut initialized_sent = false;
+            let mut stopped_once = false;
             loop {
                 if *cancel_rx_clone.borrow() != my_generation {
                     return;
@@ -81,6 +95,7 @@ where
                             text,
                             ..
                         } => {
+                            stopped_once = true;
                             let mut body = serde_json::json!({
                                 "reason": reason,
                                 "threadId": thread_id,
@@ -96,6 +111,24 @@ where
                         }
                         BcEvent::Detached { terminate } => {
                             if *terminate {
+                                let armed = breakpoints_clone
+                                    .lock()
+                                    .await
+                                    .values()
+                                    .any(|ids| !ids.is_empty());
+                                if !stopped_once && armed && *configured_clone.lock().await {
+                                    let note = make_event(
+                                        &seq_clone,
+                                        "output",
+                                        Some(serde_json::json!({
+                                            "category": "console",
+                                            "output": NO_STOP_NOTE,
+                                        })),
+                                    );
+                                    if let Ok(body) = serde_json::to_vec(&note) {
+                                        let _ = event_tx_clone.try_send(body);
+                                    }
+                                }
                                 make_event(&seq_clone, "terminated", None)
                             } else {
                                 continue;
@@ -199,5 +232,125 @@ mod tests {
             .expect("channel open");
         let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(event["event"], "initialized");
+    }
+
+    /// Collects the events the forwarder sends until `terminated`.
+    async fn events_until_terminated(
+        rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Vec<serde_json::Value> {
+        let mut events = Vec::new();
+        loop {
+            let body = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an event arrives")
+                .expect("channel open");
+            let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let done = event["event"] == "terminated";
+            events.push(event);
+            if done {
+                return events;
+            }
+        }
+    }
+
+    /// A configured session with one breakpoint armed on BC, as after
+    /// AddBreakpoint and DebugAdapterConfigurationDone were accepted.
+    async fn armed_state(
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> (
+        super::super::test_support::TestState,
+        crate::dap::bc_debug::fake::FakeBc,
+    ) {
+        let mut state = test_state();
+        state.dap_event_tx = tx;
+        let (session, fake) = crate::dap::bc_debug::fake::FakeBc::start("conn-1");
+        *state.session.lock().await = Some(Arc::new(session));
+        *state.configured.lock().await = true;
+        state
+            .breakpoints
+            .lock()
+            .await
+            .insert("LiveContractApi.Page.al".into(), vec![7626021249331757058]);
+        (state, fake)
+    }
+
+    /// Hub trace recorded on the CDX Sandbox (2026-12-20) for the first attach
+    /// after a publish: OnAttachedToConnection, AddBreakpoint and
+    /// configurationDone accepted, then OnDetachedFromConnection(true) 43 ms
+    /// later with no Break. The client is told why it did not stop.
+    #[tokio::test]
+    async fn a_session_that_ends_without_a_break_tells_the_client_why() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (state, fake) = armed_state(tx).await;
+        state.spawn_event_forwarder();
+        fake.push_callback("OnAttachedToConnection", serde_json::Value::Null);
+        fake.push_callback("OnDetachedFromConnection", serde_json::json!([true]));
+
+        let events = events_until_terminated(&mut rx).await;
+        let outputs: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["event"] == "output").collect();
+        assert_eq!(outputs.len(), 1, "one note before terminated: {events:?}");
+        assert_eq!(outputs[0]["body"]["output"], super::NO_STOP_NOTE);
+    }
+
+    /// Hub trace recorded on the same Sandbox with no publish before the
+    /// attach: Break, then OnDetachedFromConnection(true) after continue.
+    /// A session that stopped gets no note.
+    #[tokio::test]
+    async fn a_session_that_stopped_ends_without_the_note() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (state, fake) = armed_state(tx).await;
+        state.spawn_event_forwarder();
+        fake.push_callback("OnAttachedToConnection", serde_json::Value::Null);
+        fake.push_callback(
+            "Break",
+            serde_json::Value::Array(crate::dap::bc_debug::test_fixtures::break_args(
+                vec![crate::dap::bc_debug::test_fixtures::stack_frame(
+                    "OnAfterGetRecord",
+                    (56, 0),
+                    (56, 10),
+                )],
+                "",
+            )),
+        );
+        fake.push_callback("OnDetachedFromConnection", serde_json::json!([true]));
+
+        let events = events_until_terminated(&mut rx).await;
+        assert!(
+            events.iter().any(|e| e["event"] == "stopped"),
+            "the Break arrives: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e["event"] == "output"),
+            "no note after a stop: {events:?}"
+        );
+    }
+
+    /// The user pressed Stop with a breakpoint armed and no break yet, and BC
+    /// answers the stop with OnDetachedFromConnection(true). The user ended
+    /// the session, so the client gets no note about a missed break.
+    #[tokio::test]
+    async fn a_session_the_user_stopped_ends_without_the_note() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (state, fake) = armed_state(tx).await;
+        state.spawn_event_forwarder();
+        fake.push_callback("OnAttachedToConnection", serde_json::Value::Null);
+        fake.reply_never("StopDebugging");
+
+        let mut out = Vec::new();
+        let disconnect = state.handle_disconnect(&mut out, 1, "disconnect");
+        let events = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            fake.push_callback("OnDetachedFromConnection", serde_json::json!([true]));
+            events_until_terminated(&mut rx).await
+        };
+        let events = tokio::select! {
+            _ = disconnect => panic!("the stop was not answered"),
+            events = events => events,
+        };
+        assert!(
+            !events.iter().any(|e| e["event"] == "output"),
+            "no note after a stop the user chose: {events:?}"
+        );
     }
 }

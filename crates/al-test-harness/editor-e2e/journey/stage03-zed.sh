@@ -63,6 +63,14 @@ JSON
   else
     record 04 zed.source-index-prime NIGGLE "could not prime the dependency source index on the host, the container builds it from nothing (see $(step_log 04 prime-source-index))"
   fi
+  # Microsoft's compiler inside the container: drive.sh mounts DOTNET_ROOT and AL_TOOL_PATH read-only
+  # when the host names a portable runtime and an alc.dll and the project has its symbol packages.
+  if [[ -x "${DOTNET_ROOT:-}/dotnet" && -f "${AL_TOOL_PATH:-}/alc.dll" ]] && compgen -G "$PROJ/.alpackages/*.app" > /dev/null; then
+    mount_args+=(--toolchain --symbols "$PROJ/.alpackages")
+    echo "container toolchain: DOTNET_ROOT=$DOTNET_ROOT AL_TOOL_PATH=$AL_TOOL_PATH" > "$OUT/03/toolchain.txt"
+  fi
+  # JOURNEY_PREBUILT=1 takes extension.wasm and grammars/al.wasm as they are, for a check of released files.
+  [[ "${JOURNEY_PREBUILT:-0}" == 1 ]] && mount_args+=(--prebuilt)
   # cage (the headless compositor) sometimes segfaults on a loaded machine: retry the boot.
   local attempt rc=1
   for attempt in 1 2 3; do

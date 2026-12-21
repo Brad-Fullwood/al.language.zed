@@ -99,6 +99,7 @@ crates/al-test-harness/editor-e2e/drive.sh --no-settings-prompt  # pre-create al
 crates/al-test-harness/editor-e2e/drive.sh --source-index DIR  # copy a primed source-index store into the container
 crates/al-test-harness/editor-e2e/drive.sh --symbols DIR   # .app symbol packages for the project in both editors
 crates/al-test-harness/editor-e2e/drive.sh --line TEXT     # a line of the file that must be readable in the picture
+crates/al-test-harness/editor-e2e/drive.sh --env BC_ACCESS_TOKEN  # pass a host variable to the editor, repeatable
 crates/al-test-harness/editor-e2e/gallery.sh --symbols DIR # one comparison per AL object kind
 ```
 
@@ -153,6 +154,8 @@ It finds the compiler the way `al-explorer` does and writes into folders it made
 | `JOURNEY_DATA_HOME` | `$XDG_CACHE_HOME/al-journey` or `~/.cache/al-journey` | Parent of the source index cache for stages 3 and 4 |
 | `JOURNEY_LOG` | `journey.log` in the output folder | Progress log |
 | `JOURNEY_TARGET_DIR` | `CARGO_TARGET_DIR`, then `target/` | Cargo output folder, as `--target-dir` |
+| `DOTNET_ROOT`, `AL_TOOL_PATH` | none | A portable .NET runtime and the folder of `alc.dll`. With both and symbol packages in the project, stage 3 runs Zed with `drive.sh --toolchain --symbols` |
+| `JOURNEY_PREBUILT` | `0` | `1` passes `--prebuilt` to `drive.sh`, so Zed loads `extension.wasm` and `grammars/al.wasm` as they are |
 
 The run clears its output folder (`--out`) and one folder under `JOURNEY_DATA_HOME`, named after the user
 and the checkout. Both hold a file `.al-journey` that says who made them. A folder without that file, with

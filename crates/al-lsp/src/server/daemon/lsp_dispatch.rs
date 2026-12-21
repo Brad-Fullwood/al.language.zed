@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::{
     extract_position, invalid_params, offload, optional_bool_param, optional_bounded_usize_param,
-    read_document_from_params, rpc_error, serialized_response,
+    read_document_from_params, read_with_wait, rpc_error, serialized_response,
 };
 
 /// Sentinel package name for workspace-local objects (not from .app packages).
@@ -299,7 +299,7 @@ pub(super) fn dispatch_semantic_tokens(
     ok_response_opt(id, tokens, "textDocument/semanticTokens/full")
 }
 
-pub(super) fn dispatch_inlay_hints(
+pub(super) async fn dispatch_inlay_hints(
     workspace: &Workspace,
     id: u64,
     params: &serde_json::Value,
@@ -336,7 +336,24 @@ pub(super) fn dispatch_inlay_hints(
             character: u32::MAX,
         },
     };
-    let hints = match al_analysis::queries::inlay_hints::inlay_hints(workspace, &uri, range) {
+    // `inlay_hints` reads the config with try_read and fails on contention.
+    // Wait for the config here instead, then pass the copy to the query.
+    let inlay_config = match read_with_wait(&workspace.config).await {
+        Ok(config) => config.inlay_hints.clone(),
+        Err(()) => {
+            return rpc_error(
+                id,
+                error_codes::INTERNAL_ERROR,
+                "Workspace configuration is busy; retry the request",
+            );
+        }
+    };
+    let hints = match al_analysis::queries::inlay_hints::inlay_hints_with_config(
+        workspace,
+        &uri,
+        range,
+        &inlay_config,
+    ) {
         Ok(Some(hints)) => hints,
         Ok(None) => Vec::new(),
         Err(error) => {
@@ -390,6 +407,12 @@ pub(super) async fn dispatch_code_actions(
         Err(response) => return response,
     };
     let range = al_analysis::queries::Range { start, end };
+    // Read the switch here, where the request can wait for a settings
+    // update. The producers' `try_read` treats a held writer as "enabled".
+    let config = workspace.config.read().await.clone();
+    if !config.enable_code_actions {
+        return serialized_response(id, &Vec::<()>::new(), "textDocument/codeAction");
+    }
     // The actions carry no document version, so a client would apply them to
     // whatever text it has. Refuse when the document changed while they were
     // computed.
@@ -406,7 +429,6 @@ pub(super) async fn dispatch_code_actions(
 
     let mut actions = Vec::new();
     if let Some(text) = workspace.documents.get_text(&uri) {
-        let config = workspace.config.read().await.clone();
         let diagnostics =
             al_analysis::queries::diagnostics::syntax_diagnostics(workspace, &uri, &config);
         for diagnostic in diagnostics.into_iter().filter(|diagnostic| {
@@ -1466,8 +1488,8 @@ pub(super) fn dispatch_packages(workspace: &Workspace, id: u64) -> Response {
     }
 }
 
-pub(super) fn dispatch_deps(workspace: &Workspace, id: u64) -> Response {
-    let project = match workspace.project.try_read() {
+pub(super) async fn dispatch_deps(workspace: &Workspace, id: u64) -> Response {
+    let project = match read_with_wait(&workspace.project).await {
         Ok(guard) => guard,
         Err(_) => {
             return Response {

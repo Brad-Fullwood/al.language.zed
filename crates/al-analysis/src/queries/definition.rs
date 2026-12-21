@@ -55,6 +55,7 @@ pub fn definition(
                 &receiver,
                 &access.member,
                 ProcedureLookup::Call(arguments),
+                Some(position.line),
             )? {
                 match member.kind {
                     ResolvedMemberKind::Variable {
@@ -106,6 +107,16 @@ pub fn definition(
     // below miss it; detect the type-subtype position explicitly and carry the
     // leading type keyword so the object resolves kind-correctly.
     // `Codeunit::Foo` and `Database::Foo` carry it before the `::`.
+    // An enum value's own name in its header is that value. The object-name
+    // stage below would bind `value(15; "Bank Deposits")` to a page of the
+    // same name.
+    if let Some((name, _)) = enum_value_header_at(node) {
+        return Ok(Some(vec![Location {
+            uri: uri.clone(),
+            range: al_syntax::ts_range_to_syntax(&name.range(), source).into(),
+        }]));
+    }
+
     let type_subtype_kw = type_reference_subtype_keyword(node, source)
         .or_else(|| object_scope_keyword(&text, node.start_byte()));
     let looks_like_object_name = node.kind() == "quoted_identifier"
@@ -123,8 +134,13 @@ pub fn definition(
                 range,
             }]));
         }
+        // A pseudo-enum the loader made from an Option field is no declared
+        // object. A field or variable of that name is found further down.
         let pkg_entries = workspace.symbols.get_by_name(clean_name);
-        if let Some(entry) = pkg_entries.into_iter().find(|e| !e.kind.is_extension()) {
+        if let Some(entry) = pkg_entries
+            .into_iter()
+            .find(|e| !e.kind.is_extension() && !e.synthetic)
+        {
             if let Some((file_uri, range)) =
                 super::get_or_create_virtual_file(workspace, &entry, None)
             {
@@ -163,6 +179,20 @@ pub fn definition(
                     range: def_range,
                 }]));
             }
+        }
+    }
+
+    // The cursor on a field's own name in its header is that field. The
+    // name-only stages below would otherwise reach a pseudo-enum the loader
+    // made from a package Option field of the same name.
+    if let Some((name, def_range)) = resolution::field_name_at(&text, node) {
+        if al_syntax::clean_identifier(name).is_identifier(clean_name)
+            && range_contains(def_range, position)
+        {
+            return Ok(Some(vec![Location {
+                uri: uri.clone(),
+                range: def_range,
+            }]));
         }
     }
 
@@ -306,6 +336,33 @@ fn enclosing_record_object(node: tree_sitter::Node<'_>) -> Option<tree_sitter::N
     None
 }
 
+/// The name node of the enum value whose header holds `node`, with the
+/// enclosing enum or enum extension declaration.
+pub(super) fn enum_value_header_at(
+    node: tree_sitter::Node<'_>,
+) -> Option<(tree_sitter::Node<'_>, tree_sitter::Node<'_>)> {
+    let value = ancestor_of_kind(node, "enum_value_declaration")?;
+    let name = value.child_by_field_name("name")?;
+    if node.start_byte() < name.start_byte() || name.end_byte() < node.end_byte() {
+        return None;
+    }
+    Some((name, ancestor_of_kind(value, "object_declaration")?))
+}
+
+fn ancestor_of_kind<'tree>(
+    node: tree_sitter::Node<'tree>,
+    kind: &str,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut current = node.parent();
+    while let Some(n) = current {
+        if n.kind() == kind {
+            return Some(n);
+        }
+        current = n.parent();
+    }
+    None
+}
+
 /// True when `position` falls inside `range` (inclusive of start, exclusive of
 /// end on the same line; multi-line ranges compare by line then column).
 fn range_contains(range: Range, position: Position) -> bool {
@@ -379,6 +436,7 @@ pub(super) fn find_same_file_procedure_decl<'tree>(
     Ok(select_overload(
         procedure_names_in_scope(tree, source, target, at).into_iter(),
         ProcedureLookup::Call(arguments),
+        false,
         |name| name.parent(),
     )?
     .map(|name| name.range()))

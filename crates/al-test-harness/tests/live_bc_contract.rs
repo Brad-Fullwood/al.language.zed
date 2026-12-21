@@ -284,6 +284,31 @@ const DAP_CLEANUP: Duration = Duration::from_secs(30);
 /// Attach is the request that binds to another client's session. Launch binds
 /// to the browser session whose URL it opens.
 async fn exercise_native_dap(contract: &LiveContract) -> AnyResult<()> {
+    let mut attempt = 1;
+    loop {
+        match attach_once(contract).await {
+            // After a publish, Business Central binds the first request that
+            // runs the new app on the debugger's server instance and ends it
+            // without a Break. The adapter says so and the next attach stops.
+            // On the CDX Sandbox the second attach also ended this way in 2 of
+            // 10 runs, so the test attaches up to three times.
+            Err(error) if attempt < ATTACH_ATTEMPTS && error.to_string().contains(NO_STOP_NOTE) => {
+                eprintln!("attached session {attempt} ended without a stop, attaching again");
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Attaches per run when each ends with the adapter's no-stop note.
+const ATTACH_ATTEMPTS: usize = 3;
+
+/// Part of the note the adapter prints when the debugged session ended
+/// before Business Central stopped at a breakpoint.
+const NO_STOP_NOTE: &str = "the session ended before Business Central stopped at a breakpoint";
+
+async fn attach_once(contract: &LiveContract) -> AnyResult<()> {
     let end = Instant::now() + contract.operation_timeout;
     // The company lookup is a web service request too, so it is done before
     // the debugger waits for the next one.
@@ -417,12 +442,32 @@ fn expect_total(shown: &str, expected: i64) -> AnyResult<()> {
 fn spawn_get(api: &ApiClient, url: &str) -> AbortOnDrop<reqwest::Result<reqwest::StatusCode>> {
     let request = api.get(url);
     AbortOnDrop(tokio::spawn(async move {
+        trace_time("GET sent");
         let response = request.send().await?;
         let status = response.status();
         // Read the body so the server finishes the request.
         response.bytes().await?;
+        trace_time(&format!("GET answered {status}"));
         Ok(status)
     }))
+}
+
+/// With `AL_TEST_DAP_LOG` set, print `label` with the UTC time in
+/// milliseconds, to line up with the adapter log.
+fn trace_time(label: &str) {
+    if std::env::var_os("AL_TEST_DAP_LOG").is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ms = now.as_millis() % 86_400_000;
+        println!(
+            "trace {:02}:{:02}:{:02}.{:03}Z {label}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        );
+    }
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -481,16 +526,10 @@ fn exercise_live_test_run(contract: &LiveContract) -> AnyResult<()> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let run = |codeunit: i32, method: &str, live: bool, exit: i32| {
         let codeunit = codeunit.to_string();
-        let mut args = vec![
-            "test-run",
-            &codeunit,
-            "--method",
-            method,
-            "--config",
-            &contract.config_name,
-        ];
+        let mut args = vec!["test-run", &codeunit, "--method", method];
+        // The CLI accepts --config only together with --live.
         if live {
-            args.push("--live");
+            args.extend(["--config", &contract.config_name, "--live"]);
         }
         cli_json_with_exit(contract, &args, exit)
     };
@@ -1222,9 +1261,127 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
 /// snapshot debugging (snapshotdebugger attach, status, finish, then show).
 /// The server drops the context when the captured request ends, so the finish
 /// is sent while it runs.
+///
+/// The capture is armed for the next web service session on the tenant. Any
+/// such request that does not reach the snappoint binds it and Business
+/// Central ends the capture with that request, so the CLI reports a session
+/// that was not seen as Started. On the CDX Sandbox that happened in 3 runs
+/// in a row on 21 December with the fixture's own GETs and in 1 of 15 runs of
+/// the step alone, and a GET of the companies list right after arming does it
+/// every time. The step arms again up to `SNAPSHOT_ATTEMPTS` times in that
+/// case. With `AL_LIVE_BC_SNAPSHOT_INTERFERE=1` the first capture is bound by
+/// such a GET, to show that the step meets the case and recovers.
 async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
+    let interfere = std::env::var("AL_LIVE_BC_SNAPSHOT_INTERFERE").is_ok_and(|value| value == "1");
+    let mut dropped = Vec::new();
+    for attempt in 1..=SNAPSHOT_ATTEMPTS {
+        match capture_snapshot(contract, &api, interfere && attempt == 1).await {
+            Err(error) if attempt < SNAPSHOT_ATTEMPTS && bound_without_a_stop(&error.to_string()) => {
+                eprintln!("snapshot capture {attempt} ended without a stop, arming again: {error}");
+                dropped.push(attempt);
+            }
+            Err(error) => return Err(error),
+            Ok(detail) if dropped.is_empty() => return pass(detail),
+            Ok(detail) => {
+                return pass(format!(
+                    "{detail}. Captures {dropped:?} were bound by a request that did not reach the snappoint"
+                ))
+            }
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// Captures per run when each ends with the CLI's not started note.
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// Parts of the CLI error for a context the server dropped, before or after a
+/// status call saw it Started.
+const DROPPED_NOTES: [&str; 2] = [
+    "The session was not seen as Started",
+    "The session was seen as Started, so the captured request ended first",
+];
+
+/// A request held at the snappoint takes about two seconds per row.
+const STOPPED_REQUEST_SECONDS: f64 = 1.0;
+
+/// Whether a failed capture is the case the step arms again for: the CLI says
+/// the server dropped the context, and none of the fixture's GETs was held at
+/// the snappoint. A GET that was held means the capture bound the fixture and
+/// the finish came too late, which is a failure of the CLI.
+fn bound_without_a_stop(error: &str) -> bool {
+    // The status call before the finish sends no request, and a finish can
+    // fail before the first GET: no list or an empty one means none was held.
+    let requests = error
+        .rsplit_once("Requests: ")
+        .map_or("", |(_, requests)| requests.trim());
+    let seconds: Option<Vec<f64>> = requests
+        .split(", ")
+        .filter(|request| !request.is_empty())
+        .map(|request| {
+            request
+                .split_once(" in ")
+                .and_then(|(_, time)| time.trim().strip_suffix(" s"))
+                .and_then(|time| time.parse().ok())
+        })
+        .collect();
+    DROPPED_NOTES.iter().any(|note| error.contains(note))
+        && seconds.is_some_and(|seconds| {
+            seconds
+                .iter()
+                .all(|&seconds| seconds < STOPPED_REQUEST_SECONDS)
+        })
+}
+
+#[test]
+fn a_capture_is_armed_again_only_when_no_request_stopped() {
+    let gone = "the server no longer knows this debugging context";
+    let cases = [
+        (
+            "not started, fast GETs",
+            format!("{gone}. The session was not seen as Started. Requests: 200 in 0.1 s, 200 in 0.4 s"),
+            true,
+        ),
+        (
+            "started and ended, fast GETs",
+            format!("{gone}. The session was seen as Started, so the captured request ended first. Requests: 200 in 0.1 s"),
+            true,
+        ),
+        (
+            "not started, no GET yet",
+            format!("{gone}. The session was not seen as Started. Requests: "),
+            true,
+        ),
+        (
+            "gone at the status call before the finish",
+            format!("{gone}. The session was not seen as Started. Start a new capture."),
+            true,
+        ),
+        (
+            "a GET was held at the snappoint",
+            format!("{gone}. The session was seen as Started, so the captured request ended first. Requests: 200 in 5.4 s, 200 in 0.1 s"),
+            false,
+        ),
+        (
+            "another error",
+            "the deadline passed. Requests: 200 in 0.1 s".to_string(),
+            false,
+        ),
+    ];
+    for (label, error, expected) in cases {
+        assert_eq!(bound_without_a_stop(&error), expected, "{label}: {error}");
+    }
+}
+
+/// One arm, finish and show. `interfere` sends a GET that does not run the
+/// fixture right after arming.
+async fn capture_snapshot(
+    contract: &LiveContract,
+    api: &ApiClient,
+    interfere: bool,
+) -> AnyResult<String> {
     let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
     let snap = format!("{SNAPPOINT_FILE}:{line}");
     let started = cli_json(
@@ -1252,6 +1409,13 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     if before["status"] != "Initialized" {
         return Err(failure(format!("the armed capture has the status {before}")).into());
     }
+    if interfere {
+        let response = api
+            .get(&format!("{}/v2.0/companies", api.base))
+            .send()
+            .await?;
+        response.bytes().await?;
+    }
     // A row of the page is one stop of about two seconds, so five seconds
     // record some of them and leave the request running.
     let (finished, requests) = cli_during_gets(
@@ -1266,7 +1430,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
             "--after",
             "5",
         ],
-        &api,
+        api,
         &api.fixture_url(),
     )
     .await?;
@@ -1277,7 +1441,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
             if stops == 0 {
                 return Err(failure(format!("snapshot zip has no stops: {shown}")).into());
             }
-            pass(format!(
+            Ok(format!(
                 "WebServiceClient, context {}: {} when armed, {} before the finish, {stops} stops. Requests: {requests}",
                 context.get(..8).unwrap_or_default(),
                 before["status"].as_str().unwrap_or("?"),
@@ -1600,6 +1764,53 @@ async fn live_bc_publish_dap_test_and_snapshot_contract() -> AnyResult<()> {
         .collect();
     if !failed.is_empty() {
         return Err(failure(format!("live contract steps failed: {}", failed.join(", "))).into());
+    }
+    Ok(())
+}
+
+/// The web service attach of the contract, repeated `AL_LIVE_BC_DAP_RUNS`
+/// times (10 when unset). Each run prints its result and duration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit live Business Central inputs"]
+async fn live_bc_dap_attach_repeats() -> AnyResult<()> {
+    let contract = LiveContract::from_env()?;
+    let runs: usize = std::env::var("AL_LIVE_BC_DAP_RUNS")
+        .ok()
+        .map(|runs| runs.parse())
+        .transpose()?
+        .unwrap_or(10);
+    // `symbols`, `publish` or both, comma separated: steps of the contract to
+    // run before each attach, as the full contract does.
+    let before = std::env::var("AL_LIVE_BC_DAP_BEFORE").unwrap_or_default();
+    let mut failed = 0;
+    for run in 1..=runs {
+        for step in before.split(',').filter(|step| !step.is_empty()) {
+            trace_time(&format!("step {step}"));
+            let result = match step {
+                "symbols" => step_symbols(&contract),
+                "publish" => step_publish(&contract).await,
+                other => Err(failure(format!("unknown step {other}")).into()),
+            };
+            println!(
+                "run {run} {step}: {:?}",
+                result.map_err(|error| error.to_string())
+            );
+        }
+        trace_time("attach step");
+        let start = Instant::now();
+        let result = exercise_native_dap(&contract).await;
+        let seconds = start.elapsed().as_secs_f64();
+        match result {
+            Ok(()) => println!("dap attach run {run}: PASS in {seconds:.1} s"),
+            Err(error) => {
+                failed += 1;
+                println!("dap attach run {run}: FAIL in {seconds:.1} s: {error}");
+            }
+        }
+    }
+    println!("dap attach: {} of {runs} passed", runs - failed);
+    if failed > 0 {
+        return Err(failure(format!("{failed} of {runs} attach runs failed")).into());
     }
     Ok(())
 }

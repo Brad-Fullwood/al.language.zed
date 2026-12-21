@@ -224,13 +224,18 @@ pub(crate) fn coherent_entries(
         .collect::<Vec<_>>();
     paths.sort_unstable();
     paths.dedup();
+    #[cfg(test)]
+    tests::remove_file_during_read(workspace);
 
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
-        let entry = workspace
-            .file_index
-            .cached_parse_entry(&path)
-            .ok_or_else(|| WorkspaceSourceError::MissingCachedParse { path: path.clone() })?;
+        let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
+            // A file removed after the listing is a change like any other.
+            if workspace.generation_revision() != revision {
+                return Err(WorkspaceSourceError::GenerationChanged);
+            }
+            return Err(WorkspaceSourceError::MissingCachedParse { path });
+        };
         entries.push(al_workspace::IndexedFile {
             path,
             entry,
@@ -238,10 +243,54 @@ pub(crate) fn coherent_entries(
         });
     }
 
+    #[cfg(test)]
+    tests::change_generation_during_read(workspace);
     if workspace.generation_revision() != revision {
         return Err(WorkspaceSourceError::GenerationChanged);
     }
     Ok(entries)
+}
+
+/// How long [`coherent_entries_retrying`] waits before its second and third
+/// read. The read copies no text or tree and takes milliseconds.
+const COHERENT_READ_WAITS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(5),
+    std::time::Duration::from_millis(50),
+];
+
+/// [`coherent_entries`], read again when the workspace changed during the
+/// read. A didOpen or didClose bumps the generation, and an editor asks for
+/// code lenses right after one, so a single read failed those requests. A
+/// parse missing for a listed file is read again too: a writer that removed
+/// the file may not have bumped the generation yet.
+///
+/// Each read waits for the generation lock and holds it for reading, so a
+/// writer that holds it cannot change the index halfway through the read. A
+/// writer bumps the revision only when it is done, and without the lock a
+/// read between its first change and the bump returned a half written index.
+/// The revision check still catches a writer that does not take the lock.
+/// Call it only off the async runtime: it blocks on the lock and sleeps
+/// between reads.
+pub(crate) fn coherent_entries_retrying(
+    workspace: &Workspace,
+) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
+    let mut waits = COHERENT_READ_WAITS.iter();
+    loop {
+        let result = {
+            let _reading = workspace.generation_lock.blocking_read();
+            coherent_entries(workspace)
+        };
+        match result {
+            Err(
+                WorkspaceSourceError::GenerationChanged
+                | WorkspaceSourceError::MissingCachedParse { .. },
+            ) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return result,
+            },
+            result => return result,
+        }
+    }
 }
 
 fn validate_object_source(
@@ -350,6 +399,132 @@ fn validate_declaration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CHANGES_DURING_READ: Cell<usize> = const { Cell::new(0) };
+        /// A file to remove after [`coherent_entries`] lists the paths, and
+        /// whether the remover bumps the generation before the read ends.
+        static REMOVE_DURING_READ: std::cell::RefCell<Option<(PathBuf, bool)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Stands in for a watcher batch or didClose that removes a file after
+    /// [`coherent_entries`] listed it.
+    pub(super) fn remove_file_during_read(workspace: &Workspace) {
+        if let Some((path, bump)) = REMOVE_DURING_READ.with(|slot| slot.borrow_mut().take()) {
+            workspace.file_index.remove_file(&path);
+            if bump {
+                workspace.mark_generation_changed();
+            }
+        }
+    }
+
+    /// A writer under the generation lock changed one file and has not yet
+    /// changed the next or bumped the revision. A read in that window saw
+    /// one revision before and after and returned the half written index.
+    /// It now waits for the writer and reads the index the writer left.
+    #[test]
+    fn a_read_during_a_locked_write_sees_the_whole_write() {
+        let workspace = one_file_workspace();
+        let first = PathBuf::from("/project/First.al");
+        let second = PathBuf::from("/project/Second.al");
+        let entries = std::thread::scope(|scope| {
+            let writer = workspace.generation_lock.try_write().unwrap();
+            workspace
+                .file_index
+                .add_file(first.clone(), "codeunit 50103 First { }".to_string());
+            let reader = scope.spawn(|| coherent_entries_retrying(&workspace));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            workspace
+                .file_index
+                .add_file(second.clone(), "codeunit 50104 Second { }".to_string());
+            workspace.mark_generation_changed();
+            drop(writer);
+            reader.join().unwrap()
+        })
+        .expect("the read after the write succeeds");
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![first, PathBuf::from("/project/Good.al"), second]
+        );
+    }
+
+    fn two_file_workspace() -> Workspace {
+        let workspace = one_file_workspace();
+        workspace.file_index.add_file(
+            PathBuf::from("/project/Gone.al"),
+            "codeunit 50102 Gone { procedure Run() begin end; }".to_string(),
+        );
+        workspace
+    }
+
+    /// A file removed between listing the paths and reading its parse made
+    /// the read fail with `MissingCachedParse`, which was not read again, so
+    /// code lens failed in the case the retry was written for.
+    #[test]
+    fn a_file_removed_during_a_read_is_read_again() {
+        for bump in [true, false] {
+            let workspace = two_file_workspace();
+            REMOVE_DURING_READ.with(|slot| {
+                *slot.borrow_mut() = Some((PathBuf::from("/project/Gone.al"), bump));
+            });
+            let entries = coherent_entries_retrying(&workspace)
+                .unwrap_or_else(|error| panic!("bump {bump}: {error:?}"));
+            let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![PathBuf::from("/project/Good.al")],
+                "bump {bump}"
+            );
+        }
+    }
+
+    /// Stands in for a didOpen or didClose that lands while
+    /// [`coherent_entries`] reads, for as many reads as the test set.
+    pub(super) fn change_generation_during_read(workspace: &Workspace) {
+        CHANGES_DURING_READ.with(|left| {
+            if left.get() > 0 {
+                left.set(left.get() - 1);
+                workspace.mark_generation_changed();
+            }
+        });
+    }
+
+    fn one_file_workspace() -> Workspace {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            PathBuf::from("/project/Good.al"),
+            "codeunit 50101 Good { procedure Run() begin end; }".to_string(),
+        );
+        workspace
+    }
+
+    #[test]
+    fn a_change_during_one_read_is_read_again() {
+        let workspace = one_file_workspace();
+        CHANGES_DURING_READ.with(|left| left.set(1));
+        let entries = coherent_entries_retrying(&workspace).expect("second read must succeed");
+        assert_eq!(entries.len(), 1);
+
+        CHANGES_DURING_READ.with(|left| left.set(1));
+        assert!(matches!(
+            coherent_entries(&workspace),
+            Err(WorkspaceSourceError::GenerationChanged)
+        ));
+    }
+
+    #[test]
+    fn changes_during_every_read_still_fail() {
+        let workspace = one_file_workspace();
+        CHANGES_DURING_READ.with(|left| left.set(COHERENT_READ_WAITS.len() + 1));
+        assert!(matches!(
+            coherent_entries_retrying(&workspace),
+            Err(WorkspaceSourceError::GenerationChanged)
+        ));
+        CHANGES_DURING_READ.with(|left| left.set(0));
+    }
 
     /// One broken scratch file must not take the whole workspace query down.
     #[test]

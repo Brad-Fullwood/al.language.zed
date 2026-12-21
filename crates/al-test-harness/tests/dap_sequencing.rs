@@ -232,6 +232,31 @@ async fn a_bounded_wait_leaves_a_later_event_readable() -> AnyResult<()> {
     Ok(())
 }
 
+/// Business Central can bind the session to a request that runs past the
+/// breakpoint and then detach, so `terminated` comes and no stop follows.
+#[tokio::test]
+async fn a_session_that_ends_before_a_stop_fails_at_once() -> AnyResult<()> {
+    let (mut dap, _adapter) = scripted(&[
+        event("initialized", json!({})),
+        event("terminated", json!({})),
+    ])
+    .await;
+    let started = std::time::Instant::now();
+    let error = dap.stopped().await.expect_err("no stop follows terminated");
+    assert!(
+        error
+            .to_string()
+            .contains("terminated) before a stopped event"),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_queued_breakpoint_is_verified_by_its_event() -> AnyResult<()> {
     let queued = response(

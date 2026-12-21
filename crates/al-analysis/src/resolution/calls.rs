@@ -117,11 +117,26 @@ pub(crate) fn parameter_counts(declaration: Node<'_>) -> Option<RangeInclusive<u
     Some(required..=total)
 }
 
+/// A `local` procedure can only be called from its own object.
+pub(crate) fn is_local(declaration: Node<'_>) -> bool {
+    declaration
+        .named_children(&mut declaration.walk())
+        .filter(|child| child.kind() == "member_modifier")
+        .any(|modifier| {
+            modifier
+                .named_child(0)
+                .is_some_and(|kw| kw.kind() == "kw_local")
+        })
+}
+
 /// Keep the common single-declaration lookup independent of the parse of
 /// the call. Only overloads need a second look at their parameter lists.
+/// A call from another object cannot reach a `local` overload, so when the
+/// argument count fits several, only the visible ones stay in the choice.
 pub(crate) fn select_overload<'tree, T>(
     mut candidates: impl Iterator<Item = T>,
     lookup: ProcedureLookup,
+    from_another_object: bool,
     declaration: impl Fn(&T) -> Option<Node<'tree>>,
 ) -> Result<Option<T>, Ambiguous> {
     let Some(first) = candidates.next() else {
@@ -134,17 +149,19 @@ pub(crate) fn select_overload<'tree, T>(
         return Ok(Some(first));
     };
     let count = arguments.ok_or(Ambiguous)?;
-    let mut selected = None;
+    let mut fitting = Vec::new();
     for candidate in [first, second].into_iter().chain(candidates) {
-        let arities = declaration(&candidate)
-            .and_then(parameter_counts)
-            .ok_or(Ambiguous)?;
+        let node = declaration(&candidate).ok_or(Ambiguous)?;
+        let arities = parameter_counts(node).ok_or(Ambiguous)?;
         if arities.contains(&count) {
-            if selected.is_some() {
-                return Err(Ambiguous);
-            }
-            selected = Some(candidate);
+            fitting.push((candidate, is_local(node)));
         }
     }
-    selected.map(Some).ok_or(Ambiguous)
+    if fitting.len() > 1 && from_another_object {
+        fitting.retain(|(_, local)| !local);
+    }
+    match fitting.len() {
+        1 => Ok(fitting.pop().map(|(candidate, _)| candidate)),
+        _ => Err(Ambiguous),
+    }
 }

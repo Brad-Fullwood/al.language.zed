@@ -8,6 +8,7 @@ use al_protocol::jsonrpc::{error_codes, Response, RpcError};
 use al_workspace::Workspace;
 
 use crate::server::daemon::build_dispatch::{ERR_INITIALIZING, ERR_NO_PROJECT};
+use crate::server::daemon::read_with_wait;
 
 fn failure(id: u64, message: String) -> Response {
     Response {
@@ -63,7 +64,7 @@ pub(in crate::server::daemon) async fn dispatch_publish(
         Ok(read) => read,
         Err(message) => return Response::error(id, error_codes::INVALID_PARAMS, message),
     };
-    let project = match workspace.project.try_read() {
+    let project = match read_with_wait(&workspace.project).await {
         Ok(guard) => guard.clone(),
         Err(_) => return failure(id, ERR_INITIALIZING.to_string()),
     };

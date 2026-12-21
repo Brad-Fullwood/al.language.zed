@@ -231,9 +231,10 @@ impl AlLsp {
 
 impl AlLsp {
     /// Run the whole-project compiler and analyzer pass after `delay` of
-    /// quiet. A newer request replaces one that is still waiting. One that
-    /// has started runs to the end, since the bridge would finish the call
-    /// anyway, and the new one runs after it.
+    /// quiet. A newer request replaces one that is still waiting, also one
+    /// waiting for a running pass to end. One that has started runs to the
+    /// end, since the bridge would finish the call anyway, and the new one
+    /// runs after it. So at most one pass runs and one waits.
     pub(crate) async fn schedule_project_semantic(&self, delay: std::time::Duration) {
         let mut slot = self.project_semantic_task.lock().await;
         if let Some((previous, started)) = slot.take() {
@@ -244,8 +245,10 @@ impl AlLsp {
         let server = Arc::clone(&self.0);
         let started = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&started);
+        let running = Arc::clone(&self.project_semantic_running);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            let _running = running.lock().await;
             if server.session.is_cancelled() {
                 return;
             }
@@ -308,6 +311,9 @@ pub struct AlServer {
     pub(crate) workspace_diag_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The pending or running whole-project compiler and analyzer pass.
     pub(crate) project_semantic_task: Mutex<Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
+    /// Held while a whole-project pass runs. A scheduled pass waits for it
+    /// before it counts as started.
+    pub(crate) project_semantic_running: Arc<Mutex<()>>,
     /// Handle to the background workspace initialisation task.
     /// workspace init runs async so initialized() returns promptly.
     pub(crate) init_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -367,11 +373,18 @@ pub struct AlServer {
     /// Whether the client shows `$/progress` work-done progress
     /// (`window.workDoneProgress`).
     pub(crate) work_done_progress: AtomicBool,
+    /// Whether the client re-requests inlay hints on
+    /// `workspace/inlayHint/refresh` (`workspace.inlayHint.refreshSupport`).
+    pub(crate) inlay_hint_refresh: AtomicBool,
     /// Whether the client applies `documentChanges` in a `WorkspaceEdit`
     /// (`workspace.workspaceEdit.documentChanges`). When set, edits carry the
     /// buffer version they were computed on, so the client refuses an edit
     /// made for an older buffer.
     pub(crate) versioned_edits: AtomicBool,
+    /// Open documents whose didOpen text differed from the text the index
+    /// held for the file. The last project pass read the index's text, so
+    /// closing such a buffer needs a new pass even when it was not edited.
+    opened_unlike_index: std::sync::Mutex<std::collections::HashSet<Url>>,
     /// URIs that received non-empty project-scope diagnostics in the previous
     /// complete publication. The next generation clears only entries that
     /// became clean instead of sending empty arrays for every indexed file.
@@ -434,6 +447,7 @@ impl AlServer {
             semantic_slots: tokio::sync::Semaphore::new(2),
             workspace_diag_task: Mutex::new(None),
             project_semantic_task: Mutex::new(None),
+            project_semantic_running: Arc::new(Mutex::new(())),
             init_task: Mutex::new(None),
             reindex_task: Mutex::new(None),
             init_done: AtomicBool::new(false),
@@ -451,7 +465,9 @@ impl AlServer {
             watched_files_registration: AtomicBool::new(false),
             document_symbol_hierarchical: AtomicBool::new(false),
             work_done_progress: AtomicBool::new(false),
+            inlay_hint_refresh: AtomicBool::new(false),
             versioned_edits: AtomicBool::new(false),
+            opened_unlike_index: std::sync::Mutex::new(std::collections::HashSet::new()),
             workspace_diagnostic_uris: Arc::new(Mutex::new(std::collections::HashSet::new())),
             semantic_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             transaction_diagnostic_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -700,6 +716,22 @@ impl AlServer {
     /// lock, then open-file semantic work runs against versioned snapshots
     /// without blocking edits. Project scope finishes with a bridge-free native
     /// generation that merges only still-current semantic cache entries.
+    /// A settings change such as `al.inlayHints.parameterNames` changes the
+    /// hints of every open file, and the client keeps the hints it holds until
+    /// it is asked to request them again. The request runs on its own task so
+    /// the configuration handler does not wait for the client's answer.
+    fn request_inlay_hint_refresh(&self) {
+        if !self.inlay_hint_refresh.load(Ordering::Relaxed) {
+            return;
+        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.inlay_hint_refresh().await {
+                tracing::debug!(%error, "workspace/inlayHint/refresh failed");
+            }
+        });
+    }
+
     async fn refresh_diagnostics_after_configuration(&self) {
         // The generation read lock and `diagnostic_publication` are held through
         // the clears, so a project pass cannot send between them.
@@ -1194,6 +1226,15 @@ impl LanguageServer for AlLsp {
             .unwrap_or(false);
         self.work_done_progress
             .store(work_done_progress, Ordering::Relaxed);
+        let inlay_hint_refresh = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.inlay_hint.as_ref())
+            .and_then(|hints| hints.refresh_support)
+            .unwrap_or(false);
+        self.inlay_hint_refresh
+            .store(inlay_hint_refresh, Ordering::Relaxed);
         let versioned_edits = params
             .capabilities
             .workspace
@@ -1368,7 +1409,10 @@ impl LanguageServer for AlLsp {
             {
                 // The project's compiler and analyzer findings, for every
                 // file, once the workspace is up.
-                Ok(()) => diagnostics::run_project_semantic_analysis(&server).await,
+                Ok(()) => {
+                    let _running = server.project_semantic_running.lock().await;
+                    diagnostics::run_project_semantic_analysis(&server).await;
+                }
                 Err(error) => {
                     tracing::error!(%error, "workspace initialization failed");
                     init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
@@ -1546,6 +1590,7 @@ impl LanguageServer for AlLsp {
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
+                pause.note(staged.len());
                 pause.wait();
             }
             staged
@@ -1690,6 +1735,25 @@ impl LanguageServer for AlLsp {
         let client_version = params.text_document.version;
         tracing::debug!(uri = %uri, len = params.text_document.text.len(), "did_open");
 
+        // The disk can change before the watcher batch reaches the index,
+        // and a client without file watching sends no batch at all.
+        let unlike_index = uri.to_file_path().map_or(true, |path| {
+            self.workspace
+                .file_index
+                .cached_parse_entry(&path)
+                .is_none_or(|entry| entry.0 != params.text_document.text)
+        });
+        {
+            let mut opened = self
+                .opened_unlike_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unlike_index {
+                opened.insert(uri.clone());
+            } else {
+                opened.remove(&uri);
+            }
+        }
         if let Err(error) = self.workspace.documents.open_with_client_version(
             uri.clone(),
             params.text_document.text,
@@ -1854,6 +1918,14 @@ impl LanguageServer for AlLsp {
         let uri = params.text_document.uri;
         tracing::debug!(uri = %uri, "did_close");
         let generation = self.workspace.generation_lock.write().await;
+        // The buffer as the last project pass could have read it. Version 0
+        // means no edit arrived after didOpen.
+        let closed_text = self.workspace.documents.get_text_and_version(&uri);
+        let opened_unlike_index = self
+            .opened_unlike_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uri);
         if !self.workspace.documents.close(&uri) {
             drop(generation);
             tracing::warn!(uri = %uri, "did_close received for a document that is not open");
@@ -1926,8 +1998,16 @@ impl LanguageServer for AlLsp {
                 return;
             }
 
+            // A buffer opened with the saved text and never edited gave every
+            // project pass the same text as the disk, so closing it changes
+            // nothing the project pass reports.
+            let mut same_as_disk = false;
             let error_message = match disk_source {
                 Ok(Ok(Some(source))) => {
+                    same_as_disk = !opened_unlike_index
+                        && closed_text.as_ref().is_some_and(|(text, version)| {
+                            *version == 0 && text.as_str() == source.text.as_str()
+                        });
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.
@@ -1974,8 +2054,10 @@ impl LanguageServer for AlLsp {
                 diagnostics::publish_workspace_diagnostics(self).await;
                 // A close drops unsaved text, so the file's findings come from
                 // disk again.
-                self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
-                    .await;
+                if !same_as_disk {
+                    self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
+                        .await;
+                }
             }
         } else {
             drop(generation);
@@ -2115,6 +2197,7 @@ impl LanguageServer for AlLsp {
                 drop(publication);
                 tracing::info!("Configuration updated");
                 self.refresh_diagnostics_after_configuration().await;
+                self.request_inlay_hint_refresh();
                 self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                     .await;
                 return;
@@ -2156,6 +2239,7 @@ impl LanguageServer for AlLsp {
                 al_symbols::index_pool::set_index_threads(staged_config.index_threads);
                 tracing::info!("Configuration updated (no active AL project)");
                 self.refresh_diagnostics_after_configuration().await;
+                self.request_inlay_hint_refresh();
                 self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                     .await;
                 return;
@@ -2260,6 +2344,7 @@ impl LanguageServer for AlLsp {
                 "Configuration and symbol generation updated"
             );
             self.refresh_diagnostics_after_configuration().await;
+            self.request_inlay_hint_refresh();
             self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                 .await;
             return;
@@ -2548,6 +2633,11 @@ impl LanguageServer for AlLsp {
         // holding the guard across it made a `didChange` wait for the scan and
         // every later request wait behind that writer.
         drop(self.await_ready().await?);
+        // Read the switch here, where the request can wait for a settings
+        // update. The worker's `try_read` treats a held writer as "enabled".
+        if !self.workspace.config.read().await.enable_code_actions {
+            return Ok(None);
+        }
         let CodeActionParams {
             text_document,
             range,

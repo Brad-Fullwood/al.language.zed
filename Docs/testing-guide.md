@@ -266,6 +266,20 @@ The DAP, snapshot and profiling steps first GET both API pages until they answer
 for up to 120 seconds. After a publish the API can answer 404 for a while, and the
 first request to it detaches the debugger without a stop.
 
+The attach binds to the next web service request of the same user, whatever it is.
+A request from another program signed in as that user (a second test run, a daemon
+call, a browser tab) that reaches Business Central between the attach and the
+fixture GET takes the session. It hits no breakpoint, Business Central detaches,
+and the step fails with `terminated` before a stop. Run the live tests with a user
+that nothing else uses at the same time.
+
+To repeat only the attach step, run the ignored test `live_bc_dap_attach_repeats`
+with the same variables. `AL_LIVE_BC_DAP_RUNS` sets the number of attaches (10 by
+default), and `AL_LIVE_BC_DAP_BEFORE=symbols,publish` runs those steps before each
+one. With `AL_TEST_DAP_LOG=<file>` the adapter's stderr is appended to that file at
+debug level for `al_dap`, and the test prints each GET with its UTC time, so the
+two can be read side by side.
+
 1. **publish** (`POST dev/apps`): the shared publish pipeline, which must report
    a completed upload/install step. The symbol download runs first so the
    compile finds the base app.

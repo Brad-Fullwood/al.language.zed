@@ -345,6 +345,191 @@ mod dispatch_tests {
         }
     }
 
+    /// Two clients share one daemon workspace. Bad requests from one client
+    /// carry synthetic markers. The other client's answers, the log, the
+    /// `diag` summary, the `setup` report and the doctor text hold none of
+    /// them, and the sending client still gets its own errors.
+    #[tokio::test]
+    async fn markers_in_one_clients_bad_requests_reach_no_other_client_log_or_report() {
+        use super::handle_connection;
+        use interprocess::local_socket::tokio::prelude::*;
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+            type Writer = CapturedLog;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        const MARKERS: [&str; 5] = [
+            "MARKNUM7123456789",
+            "MARKPARAM",
+            "MARKUSER",
+            "MARKQUERY",
+            "MARKPATH",
+        ];
+
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("daemon.sock");
+        let socket = |path: &Path| {
+            path.to_path_buf()
+                .to_fs_name::<GenericFilePath>()
+                .expect("socket name")
+        };
+        let listener = ListenerOptions::new()
+            .name(socket(&endpoint))
+            .create_tokio()
+            .expect("listener");
+        let workspace = std::sync::Arc::new(al_workspace::Workspace::new());
+        let shared = std::sync::Arc::clone(&workspace);
+        let server = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let stream = listener.accept().await.expect("accept");
+                let workspace = std::sync::Arc::clone(&shared);
+                connections.push(tokio::spawn(async move {
+                    let _ = handle_connection(
+                        stream,
+                        workspace,
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        std::sync::Arc::new(Notify::new()),
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                    .await;
+                }));
+            }
+            for connection in connections {
+                let _ = connection.await;
+            }
+        });
+
+        async fn read_answers(
+            reader: &mut tokio::io::BufReader<interprocess::local_socket::tokio::RecvHalf>,
+            count: usize,
+        ) -> Vec<String> {
+            let mut answers = Vec::new();
+            for _ in 0..count {
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                    .await
+                    .expect("each request is answered")
+                    .expect("read");
+                answers.push(line);
+            }
+            answers
+        }
+
+        let sender = interprocess::local_socket::tokio::Stream::connect(socket(&endpoint))
+            .await
+            .expect("connect sender");
+        let (sender_reader, mut sender_writer) = sender.split();
+        let mut sender_reader = tokio::io::BufReader::new(sender_reader);
+        let bad = concat!(
+            r#"{"jsonrpc":"2.0","id":41,"method":MARKNUM7123456789}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":"MARKPARAM\q"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":43,"method":7123456789,"params":{"url":"https://MARKUSER:pw@example.test/x?MARKQUERY=1"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":44,"method":"hover","params":{"uri":"file:///nowhere/MARKPATH.al","line":"x"}}"#,
+            "\n",
+        );
+        sender_writer
+            .write_all(bad.as_bytes())
+            .await
+            .expect("write");
+        sender_writer.flush().await.expect("flush");
+        let sender_answers = read_answers(&mut sender_reader, 4).await;
+
+        let other = interprocess::local_socket::tokio::Stream::connect(socket(&endpoint))
+            .await
+            .expect("connect other");
+        let (other_reader, mut other_writer) = other.split();
+        let mut other_reader = tokio::io::BufReader::new(other_reader);
+        let good = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"diag","params":{"cmd":"summary"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"setup"}"#,
+            "\n",
+        );
+        other_writer
+            .write_all(good.as_bytes())
+            .await
+            .expect("write");
+        other_writer.flush().await.expect("flush");
+        let other_answers = read_answers(&mut other_reader, 3).await;
+
+        drop(sender_writer);
+        drop(sender_reader);
+        drop(other_writer);
+        drop(other_reader);
+        let _ = server.await;
+
+        let report = crate::toolchain::doctor(&workspace);
+        let doctor = crate::server::first_check::doctor_text(
+            &report,
+            Path::new("/usr/bin/al-lsp"),
+            &crate::server::first_check::ExplorerOnPath::Missing,
+        );
+        drop(guard);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+        // The sender sees its own errors, so the bad requests did reach the
+        // daemon.
+        let sender_text = sender_answers.concat();
+        assert!(
+            sender_text.contains("-32700") && sender_text.contains("`7123456789`"),
+            "the sender sees its own errors: {sender_text}"
+        );
+        // The other client got real answers, so the checks below are not empty.
+        for (answer, expected) in other_answers
+            .iter()
+            .zip(["\"id\":1", "\"id\":2", "\"id\":3"])
+        {
+            assert!(answer.contains(expected), "answer {expected}: {answer}");
+            assert!(answer.contains("\"result\""), "a result: {answer}");
+        }
+        assert!(text.contains("id=43"), "the log has the request: {text}");
+        let surfaces = [
+            ("the other client", other_answers.concat()),
+            ("the log", text),
+            ("the doctor text", doctor),
+        ];
+        for (surface, content) in &surfaces {
+            for marker in MARKERS {
+                assert!(
+                    !content.contains(marker),
+                    "{marker} reached {surface}: {content}"
+                );
+            }
+        }
+    }
+
     /// An offloaded query runs on the blocking pool, so on a current thread
     /// runtime the connection still answers a `ping` while the query runs.
     /// Run inline, the query blocked the only runtime thread.
@@ -2893,6 +3078,259 @@ end;
                 .expect("probe joins")
                 .expect("lock is free");
         assert!(resolved.is_none());
+    }
+
+    /// Hold `lock_kind` for 100 ms from another task, then run `call`.
+    /// Daemon handlers used to answer "initializing" at once when a trust
+    /// refresh or a symbol download held a writer.
+    async fn hold_briefly(ws: &std::sync::Arc<al_workspace::Workspace>, config: bool) {
+        let holder = std::sync::Arc::clone(ws);
+        let (taken, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if config {
+                let _guard = holder.config.write().await;
+                let _ = taken.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            } else {
+                let _guard = holder.project.write().await;
+                let _ = taken.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+        held.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_requests_wait_for_a_brief_project_write() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        hold_briefly(&ws, false).await;
+        let compile = crate::server::daemon::build_dispatch::dispatch_compile(&ws, 1).await;
+        assert_eq!(
+            compile.error.map(|error| error.message).as_deref(),
+            Some(crate::server::daemon::build_dispatch::ERR_NO_PROJECT)
+        );
+        hold_briefly(&ws, false).await;
+        let package = crate::server::daemon::build_dispatch::dispatch_package(&ws, 2).await;
+        assert_eq!(
+            package.error.map(|error| error.message).as_deref(),
+            Some(crate::server::daemon::build_dispatch::ERR_NO_PROJECT)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deps_waits_for_a_brief_project_write() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        hold_briefly(&ws, false).await;
+        let deps = crate::server::daemon::lsp_dispatch::dispatch_deps(&ws, 1).await;
+        let message = deps.error.map(|error| error.message);
+        assert_ne!(
+            message.as_deref(),
+            Some(crate::server::daemon::build_dispatch::ERR_INITIALIZING)
+        );
+        assert_eq!(message.as_deref(), Some("No project loaded"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inlay_hints_wait_for_a_brief_settings_write() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        let uri = "file:///tmp/daemon_race/T.al";
+        ws.documents
+            .open(
+                url::Url::parse(uri).unwrap(),
+                "codeunit 50100 T { procedure A(X: Integer) begin end; procedure B() begin A(1); end; }"
+                    .into(),
+            )
+            .unwrap();
+        hold_briefly(&ws, true).await;
+        let response = crate::server::daemon::lsp_dispatch::dispatch_inlay_hints(
+            &ws,
+            3,
+            &serde_json::json!({"uri": uri, "startLine": 0, "endLine": 10}),
+        )
+        .await;
+        assert!(
+            response.error.is_none(),
+            "unexpected error: {:?}",
+            response.error
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_and_symbol_download_wait_for_a_brief_project_write() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        hold_briefly(&ws, false).await;
+        let publish =
+            crate::server::daemon::build_dispatch::dispatch_publish(&ws, 1, &serde_json::json!({}))
+                .await;
+        hold_briefly(&ws, false).await;
+        let download = crate::server::daemon::build_dispatch::dispatch_download_symbols(
+            &ws,
+            2,
+            &serde_json::json!({}),
+        )
+        .await;
+        for response in [publish, download] {
+            let text = serde_json::to_string(&response).unwrap();
+            assert!(
+                text.contains(crate::server::daemon::build_dispatch::ERR_NO_PROJECT),
+                "expected the no project answer: {text}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authenticate_status_waits_for_a_brief_project_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(untrusted_project_with_a_launch_file(dir.path()));
+        let configs = al_bc::launch::find_launch_config(dir.path())
+            .unwrap()
+            .expect("launch file")
+            .configs;
+        ws.project
+            .try_write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .server_configs = configs;
+        hold_briefly(&ws, false).await;
+        let response = crate::server::daemon::build_dispatch::dispatch_authenticate(
+            &ws,
+            1,
+            &serde_json::json!({ "cmd": "status" }),
+        )
+        .await;
+        let tenants = response.result.expect("status result")["tenants"].clone();
+        assert_eq!(tenants[0]["tenant"], "tenant-id", "got {tenants}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn environment_version_waits_for_a_brief_project_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(untrusted_project_with_a_launch_file(dir.path()));
+        hold_briefly(&ws, false).await;
+        let response = crate::server::daemon::build_dispatch::dispatch_environment_version(
+            &ws,
+            1,
+            &serde_json::json!({}),
+        )
+        .await;
+        let text = serde_json::to_string(&response).unwrap();
+        let result = response
+            .result
+            .unwrap_or_else(|| panic!("expected a skipped lookup, got {text}"));
+        assert!(result["reason"].is_string(), "got {text}");
+    }
+
+    /// Settings updates that leave code actions off run while code action
+    /// requests arrive. The producers' `try_read` treated a held writer as
+    /// "enabled", so a request that met an update between its own config
+    /// read and the producers offered actions although they are off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_code_actions_stay_off_during_repeated_settings_writes() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        let params = serde_json::json!({
+            "file": "/tmp/daemon_race/Repeat.Table.al",
+            "text": "table 50141 \"Repeat Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20])\n        {\n        }\n    }\n}\n",
+            "line": 4,
+            "character": 0,
+            "endLine": 6,
+            "endCharacter": 9,
+        });
+        ws.config.write().await.enable_code_actions = false;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::sync::Arc::clone(&ws);
+        let stopped = std::sync::Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut guard = holder.config.write().await;
+                guard.inlay_hints.return_types = !guard.inlay_hints.return_types;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                drop(guard);
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut offered = 0;
+        for request in 0..200 {
+            let response =
+                crate::server::daemon::lsp_dispatch::dispatch_code_actions(&ws, request, &params)
+                    .await;
+            if response.result != Some(serde_json::json!([])) {
+                offered += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.unwrap();
+        assert_eq!(
+            offered, 0,
+            "{offered} of 200 requests offered actions while they were off"
+        );
+    }
+
+    /// The daemon opens a file from disk before it reads the config, so the
+    /// query's "not open" answer was not reached through the daemon: a held
+    /// writer gave an error before the bounded wait as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_opens_an_inlay_hint_file_before_the_config_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Disk.Codeunit.al");
+        std::fs::write(&path, "codeunit 50100 Disk { }\n").unwrap();
+        let ws = al_workspace::Workspace::new();
+        let uri = url::Url::from_file_path(&path).unwrap();
+        assert!(!ws.documents.contains(&uri));
+        super::ensure_document(&ws, &uri, 1).unwrap();
+        assert!(ws.documents.contains(&uri));
+        let _writer = ws.config.write().await;
+        let range = al_analysis::queries::Range {
+            start: al_analysis::queries::Position {
+                line: 0,
+                character: 0,
+            },
+            end: al_analysis::queries::Position {
+                line: 1,
+                character: 0,
+            },
+        };
+        assert!(
+            al_analysis::queries::inlay_hints::inlay_hints(&ws, &uri, range).is_err(),
+            "the query before the bounded wait answered an open file with an error"
+        );
+    }
+
+    /// The daemon handler awaits the config for its diagnostics before the
+    /// query's `try_read` of the switch, so a held writer delays the answer
+    /// and the switch is honoured.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_code_actions_stay_off_while_settings_are_written() {
+        let ws = std::sync::Arc::new(al_workspace::Workspace::new());
+        let params = serde_json::json!({
+            "file": "/tmp/daemon_race/Region.Table.al",
+            "text": "table 50140 \"Race Table\"\n{\n    fields\n    {\n        field(1; Code; Code[20])\n        {\n        }\n    }\n}\n",
+            "line": 4,
+            "character": 0,
+            "endLine": 6,
+            "endCharacter": 9,
+        });
+        let enabled =
+            crate::server::daemon::lsp_dispatch::dispatch_code_actions(&ws, 1, &params).await;
+        assert_ne!(
+            enabled.result,
+            Some(serde_json::json!([])),
+            "the document must offer an action while actions are on"
+        );
+        ws.config.write().await.enable_code_actions = false;
+        // Held for most of LOCK_WAIT, so the request meets the writer
+        // whatever it does before it reads the switch.
+        let holder = std::sync::Arc::clone(&ws);
+        let (taken, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = holder.config.write().await;
+            let _ = taken.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        });
+        held.await.unwrap();
+        let response =
+            crate::server::daemon::lsp_dispatch::dispatch_code_actions(&ws, 2, &params).await;
+        assert_eq!(response.result, Some(serde_json::json!([])));
     }
 
     // al-workspace's core initializer uses `block_in_place`, so this needs the

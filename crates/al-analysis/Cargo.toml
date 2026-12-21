@@ -38,3 +38,4 @@ lsp = ["dep:tower-lsp"]
 [dev-dependencies]
 tokio = { workspace = true }
 zip = { workspace = true }
+proptest = "1"

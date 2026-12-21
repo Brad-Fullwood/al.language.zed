@@ -182,6 +182,50 @@ fn the_source_index_goes_in_its_own_folder_and_neighbours_stay() {
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
 }
 
+/// The arguments stage 3 gives `drive.sh`, with `extra` set before the boot.
+fn stage_three_drive_args(extra: &str) -> String {
+    let machine = Machine::new().with_source_index_stubs();
+    let args = machine.path("drive-args.txt");
+    program(
+        &machine.path("checkout/crates/al-test-harness/editor-e2e/drive.sh"),
+        &format!("printf '%s\\n' \"$@\" > '{}'", args.display()),
+    );
+    program(&machine.path("dotnet/dotnet"), "exit 0");
+    fs::create_dir_all(machine.path("alc")).unwrap();
+    fs::write(machine.path("alc/alc.dll"), "").unwrap();
+    fs::write(machine.path("out/proj/app.json"), "{}").unwrap();
+    let output = machine.in_stage(
+        "stage03-zed.sh",
+        &format!(
+            "JOURNEY_DATA_HOME='{}'; {extra}; s34_boot",
+            machine.path("cache").display()
+        ),
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    fs::read_to_string(args)
+        .unwrap()
+        .replace(&machine.path("").display().to_string(), "")
+}
+
+#[test]
+fn zed_gets_the_compiler_and_the_symbols_when_the_host_names_them() {
+    let toolchain =
+        "export DOTNET_ROOT=\"$PWD/dotnet\" AL_TOOL_PATH=\"$PWD/alc\" JOURNEY_PREBUILT=1";
+    let args = stage_three_drive_args(toolchain);
+    assert!(
+        args.contains("--toolchain\n--symbols\nout/proj/.alpackages\n"),
+        "{args}"
+    );
+    assert!(args.lines().any(|line| line == "--prebuilt"), "{args}");
+
+    let plain = stage_three_drive_args("unset DOTNET_ROOT AL_TOOL_PATH JOURNEY_PREBUILT");
+    assert!(!plain.contains("--toolchain"), "{plain}");
+    assert!(!plain.contains("--prebuilt"), "{plain}");
+    let no_compiler =
+        stage_three_drive_args("export DOTNET_ROOT=\"$PWD/dotnet\" AL_TOOL_PATH=\"$PWD\"");
+    assert!(!no_compiler.contains("--toolchain"), "{no_compiler}");
+}
+
 #[test]
 fn a_cache_folder_without_our_marker_is_left_alone() {
     let machine = Machine::new().with_source_index_stubs();
@@ -500,6 +544,31 @@ fn a_comparison_passes_when_both_editors_show_the_file() {
         assert!(editors.shot(name).exists(), "{name}: {said}");
     }
     assert!(!editors.shot("result.failed.png").exists(), "{said}");
+}
+
+#[test]
+fn env_passes_a_variable_name_to_the_container_and_refuses_an_assignment() {
+    let editors = Editors::new();
+    let output = editors.compare(r#"printf 'PODMAN_ARG %s\n' "$@""#);
+    let said = text(&output);
+    assert!(!said.contains("PODMAN_ARG BC_ACCESS_TOKEN"), "{said}");
+
+    let output = editors.drive(
+        &["--compare", "--env", "BC_ACCESS_TOKEN"],
+        r#"printf 'PODMAN_ARG %s\n' "$@""#,
+    );
+    let said = text(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        said.contains("PODMAN_ARG -e\nPODMAN_ARG BC_ACCESS_TOKEN\n"),
+        "{said}"
+    );
+
+    let output = editors.drive(&["--compare", "--env", "BC_ACCESS_TOKEN=x"], "");
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(2), "{said}");
+    assert!(said.contains("--env takes a variable name"), "{said}");
+    assert!(!said.contains("PICTURE:"), "{said}");
 }
 
 #[test]

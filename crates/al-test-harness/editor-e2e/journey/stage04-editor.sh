@@ -57,7 +57,7 @@ s4_zed_half() {
   t1=$(grep 'Published project-scoped diagnostics generation' "$lspl" 2>/dev/null | head -n 1 | grep -oE '[0-9T:.-]+Z' | head -n 1)
   if [[ -n "$t0" && -n "$t1" ]]; then
     local secs; secs=$(( $(date -d "$t1" +%s) - $(date -d "$t0" +%s) ))
-    [[ "$secs" -gt 5 ]] && record 04 zed.al-lsp-ready NIGGLE "al-lsp inside Zed answered requests ${secs}s after initialize (first project diagnostics publish), keystrokes waited ${waited:-?}s for it. The container has no dotnet, so the dependency source index comes from the primed store (drive.sh --source-index) or is built from nothing. Requests sent before that were cancelled (Zed.log / al-lsp.log in $run)"
+    [[ "$secs" -gt 5 ]] && record 04 zed.al-lsp-ready NIGGLE "al-lsp inside Zed answered requests ${secs}s after initialize (first project diagnostics publish), keystrokes waited ${waited:-?}s for it. The dependency source index comes from the primed store (drive.sh --source-index) or is built from nothing, and with $OUT/03/toolchain.txt the semantic bridge also loads the packages. Requests sent before that were cancelled (Zed.log / al-lsp.log in $run)"
   else
     record 04 zed.al-lsp-ready NIGGLE "no project diagnostics publish in al-lsp.log after ${waited:-?}s of waiting, al-lsp inside Zed never finished its project scan (see $lspl)"
   fi

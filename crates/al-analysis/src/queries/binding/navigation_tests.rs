@@ -518,3 +518,325 @@ fn parameterless_expression_calls_bind_and_count_without_parentheses() {
         }
     }
 }
+
+#[test]
+fn a_call_from_another_object_skips_local_overloads_of_the_same_size() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 Hash
+{
+    local procedure CalcHash(Media: Record Customer): Integer begin end;
+    local procedure CalcHash(Stream: InStream; Length: Integer): Integer begin end;
+    internal procedure CalcHash(Data: Text): Integer begin end;
+}";
+    let owner = open(&ws, "Hash", source);
+    let text = "codeunit 50101 Caller
+{
+    procedure Run()
+    var H: Codeunit Hash;
+    begin
+        H.CalcHash('https://example.com');
+    end;
+}";
+    let caller = open(&ws, "Caller", text);
+    // Caller cannot reach the local overloads, so only the Text one fits.
+    assert_eq!(counts(&ws, &owner), [0, 0, 1]);
+    assert_call(
+        &ws,
+        (&owner, at(source, "CalcHash(Data")),
+        (&caller, at(text, "CalcHash('")),
+        "CalcHash(Data: Text)",
+    );
+
+    // A call inside Hash can still reach both one-parameter overloads, so
+    // the zero on the Record overload is uncertain and hidden. The outside
+    // call stays bound to the Text overload.
+    let ws = Workspace::new();
+    let source = source.replace(
+        "internal procedure CalcHash(Data: Text): Integer begin end;",
+        "internal procedure CalcHash(Data: Text): Integer begin end;\n    procedure Own(C: Record Customer) begin CalcHash(C); end;",
+    );
+    let owner = open(&ws, "Hash", &source);
+    let caller = open(&ws, "Caller", text);
+    assert_eq!(counts(&ws, &owner), [0, 1, 0]);
+    let found = definition(&ws, &caller, at(text, "CalcHash('")).unwrap();
+    assert_eq!(found.unwrap()[0].range.start, at(&source, "CalcHash(Data"));
+}
+
+/// The loader turns package Option fields into pseudo-enums named after the
+/// field. Inside a table, `"Account Type"::"Bank Account"` names the table's
+/// own field, which has no such type, so the pseudo-enum must not take it.
+#[test]
+fn a_field_qualifier_binds_to_the_field_before_a_pseudo_enum_of_its_name() {
+    use crate::resolution::test_support::enum_entry;
+    let ws = Workspace::new();
+    let mut pseudo = enum_entry(
+        -1,
+        "Account Type",
+        vec![al_symbols::EnumValueSymbol {
+            ordinal: 0,
+            name: "Bank Account".to_string(),
+        }],
+    );
+    pseudo.synthetic = true;
+    ws.symbols.add_entries(&[pseudo]);
+    open(
+        &ws,
+        "AccountType",
+        "enum 50100 \"Gen. Journal Account Type\" { value(0; Customer) { } value(1; \"Bank Account\") { } }",
+    );
+    let source = "table 50100 \"Deposit Line\"
+{
+    fields
+    {
+        field(3; \"Account Type\"; Enum \"Gen. Journal Account Type\") { }
+    }
+    procedure Show()
+    begin
+        if \"Account Type\" = \"Account Type\"::Customer then
+            exit;
+        case \"Account Type\" of
+            \"Account Type\"::\"Bank Account\":
+                exit;
+        end;
+    end;
+}";
+    let uri = open(&ws, "DepositLine", source);
+    let declaration = at(source, "\"Account Type\";");
+    let qualifier = at(source, "\"Account Type\"::\"Bank");
+    let found = definition(&ws, &uri, qualifier)
+        .unwrap()
+        .expect("qualifier binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let inside_header = Position {
+        character: declaration.character + 3,
+        ..declaration
+    };
+    let found = definition(&ws, &uri, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&uri, declaration));
+    let mut expected: Vec<_> = source
+        .match_indices("\"Account Type\"")
+        .map(|(index, _)| at(source, &source[index..]))
+        .collect();
+    expected.sort_by_key(|p| (p.line, p.character));
+    for from in [declaration, qualifier] {
+        let mut uses: Vec<_> = references(&ws, &uri, from, true)
+            .unwrap()
+            .into_iter()
+            .map(|location| location.range.start)
+            .collect();
+        uses.sort_by_key(|p| (p.line, p.character));
+        assert_eq!(uses, expected, "from {from:?}");
+    }
+}
+
+#[test]
+fn an_enum_extension_value_header_binds_to_the_value_before_a_page_of_its_name() {
+    let ws = Workspace::new();
+    let base = open(
+        &ws,
+        "TemplateType",
+        "enum 50100 \"Template Type\"
+{
+    Extensible = true;
+    value(0; General) { }
+}",
+    );
+    let page = open(
+        &ws,
+        "BankDepositsPage",
+        "page 50102 \"Bank Deposits\"
+{
+}",
+    );
+    let extension_source = "enumextension 50101 \"Template Type Ext\" extends \"Template Type\"
+{
+    value(15; \"Bank Deposits\")
+    {
+    }
+}";
+    let extension = open(&ws, "TemplateTypeExt", extension_source);
+    let user_source = "codeunit 50103 Setup
+{
+    procedure Run()
+    var
+        T: Enum \"Template Type\";
+    begin
+        T := \"Template Type\"::\"Bank Deposits\";
+        Page.Run(Page::\"Bank Deposits\");
+    end;
+}";
+    let user = open(&ws, "Setup", user_source);
+    let _ = (&base, &page);
+    let header = at(extension_source, "\"Bank Deposits\")");
+    let inside_header = Position {
+        character: header.character + 3,
+        ..header
+    };
+    let found = definition(&ws, &extension, inside_header)
+        .unwrap()
+        .expect("header binds");
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].uri, found[0].range.start), (&extension, header));
+    let hover = hover_native(&ws, &extension, inside_header).unwrap();
+    let hover = hover.map(|h| h.contents).unwrap_or_default();
+    assert!(
+        hover.contains("Bank Deposits") && hover.contains("enum value"),
+        "{hover}"
+    );
+    assert!(!hover.to_lowercase().contains("page"), "{hover}");
+    let mut uses: Vec<_> = references(&ws, &extension, inside_header, true)
+        .unwrap()
+        .into_iter()
+        .map(|location| (location.uri, location.range.start))
+        .collect();
+    uses.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    let mut expected = vec![
+        (extension.clone(), header),
+        (user.clone(), at(user_source, "\"Bank Deposits\";")),
+    ];
+    expected.sort_by_key(|(uri, p)| (uri.to_string(), p.line, p.character));
+    assert_eq!(uses, expected);
+}
+
+/// Both files declare `codeunit Dup`, a compile error. The call in the second
+/// file goes to the member of the object it sits in.
+#[test]
+fn a_duplicate_object_resolves_to_the_caller_s_own_declaration() {
+    let ws = Workspace::new();
+    let first = "codeunit 50100 Dup
+{
+    procedure Ping() begin end;
+}";
+    let second = "codeunit 50100 Dup
+{
+    procedure Ping() begin end;
+
+    procedure Run()
+    var D: Codeunit Dup;
+    begin
+        D.Ping();
+    end;
+}";
+    let _first = open(&ws, "dup_own_a", first);
+    let caller = open(&ws, "dup_own_b", second);
+    let found = definition(&ws, &caller, at(second, "Ping();"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (&found[0].uri, found[0].range.start),
+        (&caller, at(second, "Ping() begin"))
+    );
+}
+
+/// A table extension may share its name with a table it does not extend. It
+/// is a different object, so it does not join the table's duplicate set.
+#[test]
+fn a_table_extension_with_a_table_s_name_is_not_a_duplicate_of_it() {
+    let ws = Workspace::new();
+    let table = "table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let extension = "tableextension 50101 Foo extends Customer
+{
+    procedure Ping() begin end;
+}";
+    let text = "codeunit 50102 Caller
+{
+    procedure Run()
+    var R: Record Foo;
+    begin
+        R.Ping();
+    end;
+}";
+    let owner = open(&ws, "dup_ext_z", table);
+    let _extension = open(&ws, "dup_ext_a", extension);
+    let caller = open(&ws, "dup_ext_c", text);
+    let found = definition(&ws, &caller, at(text, "Ping();"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (&found[0].uri, found[0].range.start),
+        (&owner, at(table, "Ping()"))
+    );
+}
+
+/// The second file declares a page and a table named Foo, and the table is a
+/// duplicate of the first file's. The call binds to the first table, and the
+/// references of the second table's procedure still list it.
+#[test]
+fn references_of_a_duplicate_table_next_to_a_page_of_its_name_list_the_twin_s_uses() {
+    let ws = Workspace::new();
+    let twin = "table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let mixed = "page 50100 Foo
+{
+    procedure Ping() begin end;
+}
+
+table 50100 Foo
+{
+    fields { field(1; \"No.\"; Code[20]) { } }
+    procedure Ping() begin end;
+}";
+    let text = "codeunit 50102 Caller
+{
+    procedure Run()
+    var R: Record Foo;
+    begin
+        R.Ping();
+    end;
+}";
+    let _twin = open(&ws, "dup_kind_a", twin);
+    let mixed_uri = open(&ws, "dup_kind_b", mixed);
+    let caller = open(&ws, "dup_kind_c", text);
+    let (_, table_part) = mixed.split_once("table 50100").unwrap();
+    let table_ping = at(mixed, &format!("table 50100{table_part}"));
+    let table_ping = Position {
+        line: table_ping.line + 3,
+        character: at(mixed, "Ping()").character,
+    };
+    let uses = references(&ws, &mixed_uri, table_ping, false).unwrap();
+    let uses: Vec<_> = uses
+        .iter()
+        .map(|location| (&location.uri, location.range.start))
+        .collect();
+    assert_eq!(uses, [(&caller, at(text, "Ping();"))]);
+}
+
+/// Two codeunits in one file are two objects: B cannot call A's local
+/// procedure, so only the public overload fits `A.P(1)`.
+#[test]
+fn a_call_from_another_object_in_the_same_file_skips_local_overloads() {
+    let ws = Workspace::new();
+    let source = "codeunit 50100 A
+{
+    local procedure P(a: Integer) begin end;
+    procedure P(b: Text) begin end;
+}
+
+codeunit 50101 B
+{
+    procedure Run()
+    var X: Codeunit A;
+    begin
+        X.P(1);
+    end;
+}";
+    let uri = open(&ws, "two_objects", source);
+    let found = definition(&ws, &uri, at(source, "P(1)"))
+        .unwrap()
+        .expect("call resolves");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].range.start, at(source, "P(b: Text)"));
+}

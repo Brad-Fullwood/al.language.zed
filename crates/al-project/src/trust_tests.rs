@@ -602,10 +602,55 @@ fn store_child() {
     }
 }
 
+/// Reads treat a store that does not parse, or cannot be read, as trusting
+/// nothing, even when it once held a record for the project.
+#[test]
+fn a_malformed_or_unreadable_store_trusts_nothing_on_read() {
+    let _config = ScratchConfig::new();
+    let project = project_with_settings(r#"{"al.codeAnalyzers": ["./tools/Custom.dll"]}"#);
+    let before = decide(project.path()).unwrap();
+    trust_project(&before.root, &before.digest).unwrap();
+    assert_eq!(decide(project.path()).unwrap().state, TrustState::Trusted);
+    let path = store_path().unwrap();
+    let good = std::fs::read_to_string(&path).unwrap();
+
+    for (label, text) in [
+        ("truncated", good[..good.len() - 2].to_string()),
+        ("trailing bytes", format!("{good}}}")),
+        ("empty", String::new()),
+        ("not json", "trusted".to_string()),
+    ] {
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(
+            decide(project.path()).unwrap().state,
+            TrustState::Untrusted,
+            "{label}"
+        );
+        assert_eq!(
+            state_for(&before.root, &before.digest),
+            TrustState::Untrusted,
+            "{label}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, &good).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A root user reads the file anyway, which makes this case moot.
+        if std::fs::read(&path).is_err() {
+            assert_eq!(decide(project.path()).unwrap().state, TrustState::Untrusted);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(decide(project.path()).unwrap().state, TrustState::Trusted);
+    }
+}
+
 #[cfg(unix)]
 mod two_processes {
     use super::*;
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     struct Store {
@@ -631,6 +676,13 @@ mod two_processes {
         }
 
         fn child(&self, op: &str, paused: bool) -> Child {
+            self.spawn(op, paused.then_some("read"), false)
+        }
+
+        /// Starts a child for `op`. With `pause_at`, the child stops at that
+        /// stage of the store update until [`Self::release`]. With `capture`,
+        /// its stdout and stderr are piped for [`failed_as_malformed`].
+        fn spawn(&self, op: &str, pause_at: Option<&str>, capture: bool) -> Child {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -643,19 +695,34 @@ mod two_processes {
                 .env("XDG_CONFIG_HOME", self.config.path())
                 .env("AL_TRUST_CHILD_OP", op)
                 .env_remove("AL_TRUST_TEST_PAUSE_DIR")
-                .stdout(std::process::Stdio::null());
-            if paused {
-                command.env("AL_TRUST_TEST_PAUSE_DIR", self.pause.path());
+                .env_remove("AL_TRUST_TEST_PAUSE_AT");
+            if capture {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            } else {
+                command.stdout(Stdio::null());
+            }
+            if let Some(stage) = pause_at {
+                command
+                    .env("AL_TRUST_TEST_PAUSE_DIR", self.pause.path())
+                    .env("AL_TRUST_TEST_PAUSE_AT", stage);
             }
             command.spawn().unwrap()
         }
 
         /// Starts `op` paused after its read and waits until it has read.
         fn paused_after_read(&self, op: &str) -> Child {
-            let child = self.child(op, true);
+            self.paused_at(op, "read", false)
+        }
+
+        /// Starts `op` paused at `stage` and waits until it gets there.
+        fn paused_at(&self, op: &str, stage: &str, capture: bool) -> Child {
+            let child = self.spawn(op, Some(stage), capture);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !self.pause.path().join("read").exists() {
-                assert!(Instant::now() < deadline, "the paused writer never read");
+            while !self.pause.path().join(stage).exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the paused writer never got to {stage}"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             child
@@ -728,14 +795,128 @@ mod two_processes {
         store.assert_private();
     }
 
+    /// A child that exited with the store refused as malformed.
+    fn failed_as_malformed(child: Child) -> bool {
+        let output = child.wait_with_output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        !output.status.success() && text.contains("Malformed")
+    }
+
+    /// The store turns malformed while one writer holds the lock and a
+    /// second waits for it. Both read the store under the lock, so both
+    /// refuse it, and the file keeps the bytes the user can recover.
+    #[test]
+    fn a_store_made_malformed_while_a_writer_holds_the_lock_is_left_alone() {
+        let store = Store::new();
+        store.seed(SEED_C);
+        let first = store.paused_at("grant /p/a", "lock", true);
+        let mut second = store.spawn("revoke /p/c", None, true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            second.try_wait().unwrap().is_none(),
+            "the second writer did not wait for the lock"
+        );
+        let malformed = r#"{"version":1,"projects":{"/p/c":{"digest":"sha256:c","#;
+        std::fs::write(store.path(), malformed).unwrap();
+        store.release();
+
+        assert!(failed_as_malformed(first), "the first writer");
+        assert!(failed_as_malformed(second), "the second writer");
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), malformed);
+    }
+
+    /// A writer killed after it created its temp file and before the rename
+    /// leaves the store as it was. The next grant succeeds and keeps every
+    /// record. The store is large so the write takes long enough for the
+    /// parent to see the temp file and kill the writer.
+    #[test]
+    fn a_writer_killed_between_temp_file_and_rename_leaves_the_store_whole() {
+        const RECORDS: usize = 300_000;
+        let store = Store::new();
+        let mut seed = String::from(r#"{"version":1,"projects":{"#);
+        for i in 0..RECORDS {
+            if i > 0 {
+                seed.push(',');
+            }
+            seed.push_str(&format!(
+                r#""/p/big/{i}":{{"digest":"sha256:x","trusted_at":1}}"#
+            ));
+        }
+        seed.push_str("}}");
+        store.seed(&seed);
+        let seeded_len = seed.len() as u64;
+        let folder = store.path().parent().unwrap().to_path_buf();
+        let temp_file = || {
+            std::fs::read_dir(&folder).unwrap().flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with(".trusted-projects.json.") && name.ends_with(".tmp")
+            })
+        };
+
+        let mut interrupted = false;
+        for _attempt in 0..3 {
+            let mut writer = store.paused_after_read("grant /p/a");
+            std::fs::remove_file(store.pause.path().join("read")).unwrap();
+            store.release();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let changed =
+                    std::fs::metadata(store.path()).map_or(true, |meta| meta.len() != seeded_len);
+                if temp_file() || changed {
+                    writer.kill().unwrap();
+                    break;
+                }
+                if writer.try_wait().unwrap().is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the writer never wrote");
+                std::thread::yield_now();
+            }
+            writer.wait().unwrap();
+            std::fs::remove_file(store.pause.path().join("go")).unwrap();
+            if temp_file() || store.recorded().len() == RECORDS {
+                interrupted = !store.recorded().contains(&"/p/a".to_string());
+            }
+            if interrupted {
+                break;
+            }
+            store.seed(&seed);
+        }
+        assert!(
+            interrupted,
+            "no attempt killed the writer before its rename"
+        );
+
+        let mut next = store.child("grant /p/b", false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = next.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the next writer stayed blocked");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(status.success(), "the next grant failed");
+        let recorded = store.recorded();
+        assert_eq!(recorded.len(), RECORDS + 1);
+        assert!(recorded.contains(&"/p/b".to_string()));
+        assert!(!recorded.contains(&"/p/a".to_string()));
+        store.assert_private();
+    }
+
     #[test]
     fn a_malformed_store_is_left_for_the_user_to_recover() {
         let store = Store::new();
         let malformed = r#"{"version":1,"projects":{"/p/c":{"digest":"sha256:c","#;
         store.seed(malformed);
 
-        assert!(!wait(store.child("grant /p/a", false)));
-        assert!(!wait(store.child("revoke /p/c", false)));
+        assert!(failed_as_malformed(store.spawn("grant /p/a", None, true)));
+        assert!(failed_as_malformed(store.spawn("revoke /p/c", None, true)));
 
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), malformed);
     }

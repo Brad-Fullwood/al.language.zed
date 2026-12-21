@@ -716,6 +716,112 @@ mod tests {
         files
     }
 
+    /// Stage `new` over `out/report.xml` below `root`.
+    async fn staged_report(root: &Path, new: &[u8]) -> StagedOutputs {
+        let target = OutputTarget {
+            param: "junitPath",
+            path: root.join("out").join("report.xml"),
+        };
+        stage_outputs(root, vec![(target, new.to_vec())])
+            .await
+            .expect("stage the report")
+    }
+
+    /// A command whose client has left, or whose clock has run out, after
+    /// its output was staged publishes nothing at commit. The project holds
+    /// the bytes it held before staging, with no staged file left behind.
+    #[tokio::test]
+    async fn an_interrupted_command_publishes_no_staged_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(root.join("out").join("report.xml"), b"old").unwrap();
+        let before = tree(&root);
+
+        let (_left, gone) = tokio::sync::watch::channel(true);
+        let staged = staged_report(&root, b"new").await;
+        let error = super::super::build_dispatch::for_client(gone, staged.commit())
+            .await
+            .expect_err("a client that left gets no output");
+        assert!(
+            error.contains("client disconnected before output replacement"),
+            "{error}"
+        );
+        assert_eq!(tree(&root), before, "the client left");
+
+        let staged = staged_report(&root, b"new").await;
+        let end = tokio::time::Instant::now();
+        let error = super::super::deadline::with_end(end, staged.commit())
+            .await
+            .expect_err("a command past its deadline gets no output");
+        assert!(
+            error.contains("output cancelled before replacement"),
+            "{error}"
+        );
+        assert_eq!(tree(&root), before, "the deadline passed");
+
+        let staged = staged_report(&root, b"new").await;
+        staged
+            .commit()
+            .await
+            .expect("a command still running commits");
+        assert_eq!(
+            std::fs::read(root.join("out").join("report.xml")).unwrap(),
+            b"new"
+        );
+    }
+
+    /// The output folder is swapped after staging, for another folder or for
+    /// a link to one. The commit is refused and names the folder, the folder
+    /// now at the path keeps its file, and the moved folder keeps its old
+    /// bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_folder_swapped_after_staging_aborts_the_commit() {
+        for swap in ["folder", "link"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let out = root.join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("report.xml"), b"old").unwrap();
+            let staged = staged_report(&root, b"new").await;
+
+            std::fs::rename(&out, root.join("moved")).unwrap();
+            let other = match swap {
+                "folder" => out.clone(),
+                _ => {
+                    let elsewhere = root.join("elsewhere");
+                    std::fs::create_dir(&elsewhere).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
+                    elsewhere
+                }
+            };
+            if swap == "folder" {
+                std::fs::create_dir(&other).unwrap();
+            }
+            std::fs::write(other.join("report.xml"), b"other").unwrap();
+            // The staged file is removed when the refused commit drops it.
+            let mut before = tree(&root);
+            before.retain(|path, _| !path.to_string_lossy().ends_with(".tmp"));
+
+            let error = staged
+                .commit()
+                .await
+                .expect_err("a swapped folder is refused");
+            assert!(
+                error.contains("is no longer the folder that was opened"),
+                "{swap}: {error}"
+            );
+            assert!(error.contains("junitPath"), "{swap}: {error}");
+            assert_eq!(tree(&root), before, "{swap}: nothing changed");
+            assert_eq!(
+                std::fs::read(root.join("moved").join("report.xml")).unwrap(),
+                b"old",
+                "{swap}"
+            );
+        }
+    }
+
     /// A trusted project keeps an outside package folder as a read root, and
     /// no `named` or `named_write` arm may write there. Each arm is driven
     /// with every path parameter it takes naming a place in that folder. A

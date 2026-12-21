@@ -44,8 +44,9 @@ stage_01() {
   grep -q '^codeunit 50146 ' "$PROJ/src/HelloWorld.Codeunit.al" && record "$s" starter-id PASS "starter codeunit renumbered 50100 -> 50146 (50100 is taken on CDX)" || record "$s" starter-id FAIL "starter codeunit not renumbered"
 
   # The launch checks read what `new` wrote. The heredoc below replaces both launch files: the stages
-  # after this one need the labels "Publish: CDX Sandbox" and "Attach: CDX Sandbox" (stages 8 and 9 pass
-  # them to --config), startupObjectId 50141 and launchBrowser false, and `new` writes other values.
+  # after this one need the labels "Publish: CDX Sandbox" (publish and debug start) and
+  # "Attach: CDX Sandbox" (snapshot and profile), which stages 8 and 9 pass to --config,
+  # startupObjectId 50141 and launchBrowser false, and `new` writes other values.
   # Its OnPrem entries also carry tenant "default".
   local lj="$PROJ/.vscode/launch.json"
   if [[ ! -f "$lj" ]]; then

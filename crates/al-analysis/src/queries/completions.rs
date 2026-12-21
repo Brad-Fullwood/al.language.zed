@@ -1327,4 +1327,136 @@ mod tests {
                 .collect();
         assert_eq!(names, vec!["New Table".to_string()]);
     }
+
+    /// Ctrl-space after `Customer.Na` sends no trigger character, so the
+    /// context has to come from the `.` before the partial name. It listed
+    /// global functions in place of the record's fields.
+    #[test]
+    fn invoked_completion_after_a_partial_member_name_lists_the_members() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let ws = workspace_with(vec![table_entry(
+            18,
+            "Customer",
+            vec![field(1, "No.", "Code"), field(2, "Name", "Text")],
+        )]);
+        let uri = test_uri();
+        let source = "codeunit 50100 P\n{\n    procedure Run()\n    var\n        Cust: Record Customer;\n    begin\n        Cust.Na\n        Cust.\"Na\n        Cust.SetR\n    end;\n}\n";
+        ws.documents.open(uri.clone(), source.to_string()).unwrap();
+        let labels = |line: u32, character: u32| -> Vec<String> {
+            completions(&ws, &uri, Position { line, character })
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        let partial = labels(6, 15);
+        assert!(partial.iter().any(|l| l == "Name"), "got {partial:?}");
+        assert!(
+            !partial.iter().any(|l| l == "CompanyName"),
+            "got {partial:?}"
+        );
+        let quoted = labels(7, 16);
+        assert!(quoted.iter().any(|l| l == "Name"), "got {quoted:?}");
+        let method = labels(8, 17);
+        assert!(method.iter().any(|l| l == "SetRange"), "got {method:?}");
+    }
+
+    /// After a finished member name and a space the next word is a keyword
+    /// or an operator, so the list is the default one.
+    #[test]
+    fn invoked_completion_after_a_member_name_and_a_space_is_not_member_completion() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let ws = workspace_with(vec![table_entry(
+            18,
+            "Customer",
+            vec![field(1, "No.", "Code"), field(2, "Name", "Text")],
+        )]);
+        let uri = test_uri();
+        let source = "codeunit 50100 P\n{\n    procedure Run()\n    var\n        Cust: Record Customer;\n    begin\n        if Cust.Name \n    end;\n}\n";
+        ws.documents.open(uri.clone(), source.to_string()).unwrap();
+        let labels: Vec<String> = completions(
+            &ws,
+            &uri,
+            Position {
+                line: 6,
+                character: 21,
+            },
+        )
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+        assert!(!labels.iter().any(|l| l == "No."), "got {labels:?}");
+        assert!(labels.iter().any(|l| l == "CompanyName"), "got {labels:?}");
+        let position = |character| al_syntax::SyntaxPosition { line: 0, character };
+        assert_eq!(
+            detect_context("    if Cust.Blocked ", position(20)),
+            CompletionContext::Default
+        );
+        assert_eq!(
+            detect_context("    if Status::Posting ", position(23)),
+            CompletionContext::Default
+        );
+        assert_eq!(
+            detect_context("    Cust. ", position(10)),
+            CompletionContext::MemberAccess
+        );
+    }
+
+    /// A name inside a string literal or a comment is text: a `.` before it
+    /// does not make a member access.
+    #[test]
+    fn a_partial_name_in_a_string_or_comment_is_not_member_completion() {
+        let position = |character| al_syntax::SyntaxPosition { line: 0, character };
+        for line in [
+            "    Message('see site.Ab",
+            "    X := 1; // see Cust.Na",
+            "    X := 1; /* see Cust.Na",
+        ] {
+            let column = line.len() as u32;
+            assert_eq!(
+                detect_context(line, position(column)),
+                CompletionContext::Default,
+                "{line}"
+            );
+        }
+    }
+
+    /// A `"` inside a single quoted string opens no quoted identifier, so a
+    /// member access later on the line is still found.
+    #[test]
+    fn a_double_quote_in_a_string_does_not_hide_a_later_member_access() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let ws = workspace_with(vec![table_entry(
+            18,
+            "Customer",
+            vec![field(1, "No.", "Code"), field(2, "Name", "Text")],
+        )]);
+        let uri = test_uri();
+        let source = "codeunit 50100 P\n{\n    procedure Run()\n    var\n        Cust: Record Customer;\n    begin\n        Message('a \"b'); Cust.Na\n        Message('/* x'); Cust.\"Na\n    end;\n}\n";
+        ws.documents.open(uri.clone(), source.to_string()).unwrap();
+        let labels = |line: u32, character: u32| -> Vec<String> {
+            completions(&ws, &uri, Position { line, character })
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        let plain = labels(6, 32);
+        assert!(plain.iter().any(|l| l == "Name"), "got {plain:?}");
+        let quoted = labels(7, 33);
+        assert!(quoted.iter().any(|l| l == "Name"), "got {quoted:?}");
+    }
+
+    /// A decimal literal is not a member access.
+    #[test]
+    fn invoked_completion_after_a_decimal_literal_is_not_member_completion() {
+        assert_eq!(
+            detect_context(
+                "    X := 1.5",
+                al_syntax::SyntaxPosition {
+                    line: 0,
+                    character: 12
+                }
+            ),
+            CompletionContext::Default
+        );
+    }
 }

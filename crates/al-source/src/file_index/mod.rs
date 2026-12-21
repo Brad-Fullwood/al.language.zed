@@ -332,7 +332,11 @@ pub struct FileIndex {
     scan_failure: std::sync::RwLock<Option<IndexGap>>,
     /// Indexed files that are UTF-16 on disk.
     utf16: dashmap::DashSet<PathBuf>,
+    /// One writer per path at a time, see [`Self::lock_path`].
+    path_writes: [std::sync::Mutex<()>; PATH_WRITE_STRIPES],
 }
+
+const PATH_WRITE_STRIPES: usize = 32;
 
 /// Deterministic accounting for the text and secondary indexes owned by a
 /// [`FileIndex`]. Opaque tree-sitter allocations are intentionally not guessed.
@@ -367,6 +371,7 @@ impl FileIndex {
             file_gaps: DashMap::new(),
             scan_failure: std::sync::RwLock::new(None),
             utf16: dashmap::DashSet::new(),
+            path_writes: std::array::from_fn(|_| std::sync::Mutex::new(())),
         }
     }
 
@@ -941,6 +946,21 @@ impl FileIndex {
         self.publish_declarations(path, content, tree, declarations);
     }
 
+    /// Serialise writers of one path. A file's entries live in several maps
+    /// and each DashMap entry lock covers one of them, so two writers of the
+    /// same file (an editor change and a rescan) could interleave and leave
+    /// the text of one version with the objects of the other. Paths share
+    /// one of [`PATH_WRITE_STRIPES`] mutexes by hash. Readers take none.
+    fn lock_path(&self, path: &Path) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        let stripe = (hasher.finish() % PATH_WRITE_STRIPES as u64) as usize;
+        self.path_writes[stripe]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn publish_declarations(
         &self,
         path: PathBuf,
@@ -948,6 +968,7 @@ impl FileIndex {
         tree: &tree_sitter::Tree,
         declarations: FileDeclarations,
     ) {
+        let _writer = self.lock_path(&path);
         self.file_gaps.remove(&path);
         let old_objects = self
             .path_to_object
@@ -1139,6 +1160,7 @@ impl FileIndex {
     }
 
     pub fn remove_file(&self, path: &Path) {
+        let _writer = self.lock_path(path);
         self.file_gaps.remove(path);
         self.utf16.remove(path);
         self.files.remove(path);
@@ -1284,7 +1306,8 @@ impl FileIndex {
     }
 
     /// Like [`object_path`], but resolved from the perspective of `from`: an
-    /// owner in the same app wins, then one in an app that app depends on.
+    /// owner in the same app wins, then one in an app that app depends on,
+    /// then an object before an extension of its name, then the first by path.
     ///
     /// [`object_path`]: Self::object_path
     pub fn object_path_near(&self, name: &str, from: &Path) -> Option<PathBuf> {
@@ -1306,8 +1329,15 @@ impl FileIndex {
         owners
             .iter()
             .filter(|e| kind_matches(&e.kind))
-            .min_by_key(|e| self.owner_rank(e, from_app.as_ref()))
-            .map(|e| e.path.clone())
+            .map(|e| {
+                let extension = e.kind.to_ascii_lowercase().ends_with("extension");
+                (self.owner_rank(e, from_app.as_ref()), extension, &e.path)
+            })
+            // Among owners that rank the same, an object comes before an
+            // extension that shares its name, then the first path wins, so
+            // index order does not pick one.
+            .min()
+            .map(|(_, _, path)| path.clone())
     }
 
     /// Every file that declares an object named `name` (all kinds).

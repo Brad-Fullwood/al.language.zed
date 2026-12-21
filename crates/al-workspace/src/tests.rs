@@ -1798,3 +1798,31 @@ mod virtual_file_symbol_tests {
         assert!(workspace.symbols.get_by_name("Customer").is_empty());
     }
 }
+
+/// A disk change staged from the old text must not overwrite a newer text
+/// another writer published before the staged change is applied. The apply
+/// sees the replaced index entry and reads the file again.
+#[test]
+fn a_staged_disk_change_does_not_overwrite_a_newer_published_text() {
+    let workspace = Workspace::new();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Staged.Codeunit.al");
+    let first = "codeunit 50100 \"First\" { }\n";
+    let old = "codeunit 50100 \"Old\" { }\n";
+    let new = "codeunit 50100 \"New\" { }\n";
+    workspace
+        .file_index
+        .add_file(path.clone(), first.to_string());
+    std::fs::write(&path, old).unwrap();
+    let staged = stage_disk_changes(&workspace, vec![(path.clone(), false)]);
+
+    // A close restores the newer disk text after the stage read the old one.
+    std::fs::write(&path, new).unwrap();
+    workspace.file_index.add_file(path.clone(), new.to_string());
+
+    apply_staged_disk_changes(&workspace, staged);
+    assert_eq!(
+        workspace.file_index.get_content(&path).as_deref(),
+        Some(new)
+    );
+}

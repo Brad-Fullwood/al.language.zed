@@ -304,17 +304,21 @@ pub(crate) fn resolve_member(
         receiver,
         member_name,
         ProcedureLookup::ByName,
+        None,
     )
 }
 
 /// `target_name` is decoded by the access path. A quote at either end is
 /// part of the name, even when it is the last character of a method name.
+/// `line` is the access's line in `uri`, which tells two objects of one
+/// file apart.
 pub(crate) fn resolve_member_at(
     workspace: &Workspace,
     uri: &Url,
     receiver: &ResolvedType,
     target_name: &str,
     lookup: ProcedureLookup,
+    line: Option<u32>,
 ) -> Result<Option<ResolvedMember>, WorkspaceStateError> {
     let cache = workspace
         .semantic_cache
@@ -322,6 +326,10 @@ pub(crate) fn resolve_member_at(
         .map_err(|_| WorkspaceStateError::Poisoned {
             component: "semantic_cache",
         })?;
+    let caller_path = uri.to_file_path().ok();
+    let caller = caller_path
+        .as_deref()
+        .map(|path| super::workspace_objects::Caller { path, line });
     let result = (|| {
         tracing::debug!(
             receiver = %receiver.type_name,
@@ -334,19 +342,36 @@ pub(crate) fn resolve_member_at(
             if let Some((path, object_name)) =
                 receiver_object(workspace, Some(uri), subtype, &receiver.type_name)
             {
-                if let Some(member) =
-                    workspace_member(workspace, &path, target_name, lookup, |object| {
-                        object.name.is_identifier(&object_name)
-                    })
-                    .ok()?
+                // An object declared in two files gets the caller's own file
+                // first, then the first of the others, by path, that has the
+                // member.
+                let mut paths = super::workspace_objects::duplicate_declarations(
+                    workspace,
+                    &path,
+                    &object_name,
+                    &receiver.type_name,
+                );
+                if let Some(own) = paths
+                    .iter()
+                    .position(|path| Some(path.as_path()) == caller_path.as_deref())
                 {
-                    tracing::debug!(
-                        member = %target_name,
-                        result = "workspace_member",
-                        found = %member.name,
-                        "resolve_member: found in workspace file"
-                    );
-                    return Some(member);
+                    paths[..=own].rotate_right(1);
+                }
+                for path in paths {
+                    if let Some(member) =
+                        workspace_member(workspace, &path, target_name, lookup, caller, |object| {
+                            object.name.is_identifier(&object_name)
+                        })
+                        .ok()?
+                    {
+                        tracing::debug!(
+                            member = %target_name,
+                            result = "workspace_member",
+                            found = %member.name,
+                            "resolve_member: found in workspace file"
+                        );
+                        return Some(member);
+                    }
                 }
             }
 
@@ -356,6 +381,7 @@ pub(crate) fn resolve_member_at(
                 subtype,
                 target_name,
                 lookup,
+                caller,
             )
             .ok()?
             {

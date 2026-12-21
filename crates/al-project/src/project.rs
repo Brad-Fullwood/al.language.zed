@@ -409,6 +409,12 @@ pub fn find_project(start: &Path) -> Result<AlProject, DiscoveryError> {
 /// ships to a device or a FIFO neither stalls the load nor feeds it an endless
 /// stream. A link to a regular file loads.
 pub fn load_app_manifest(project_root: &Path) -> Result<AppManifest, DiscoveryError> {
+    load_app_manifest_capped(project_root, MAX_APP_JSON_BYTES)
+}
+
+/// [`load_app_manifest`] with the size cap passed in, so a test can use a
+/// small one.
+fn load_app_manifest_capped(project_root: &Path, cap: u64) -> Result<AppManifest, DiscoveryError> {
     let app_json_path = project_root.join("app.json");
     let invalid = |error: String| DiscoveryError::InvalidAppJson {
         path: app_json_path.clone(),
@@ -416,7 +422,7 @@ pub fn load_app_manifest(project_root: &Path) -> Result<AppManifest, DiscoveryEr
     };
     let too_large = |what: String| {
         invalid(format!(
-            "app.json {what}, refusing to parse (cap = {MAX_APP_JSON_BYTES} bytes)"
+            "app.json {what}, refusing to parse (cap = {cap} bytes)"
         ))
     };
 
@@ -425,13 +431,13 @@ pub fn load_app_manifest(project_root: &Path) -> Result<AppManifest, DiscoveryEr
     if !metadata.is_file() {
         return Err(invalid("path is not a regular file".to_string()));
     }
-    if metadata.len() > MAX_APP_JSON_BYTES {
+    if metadata.len() > cap {
         return Err(too_large(format!("is {} bytes", metadata.len())));
     }
 
     let file = open_regular_file(&app_json_path)
         .ok_or_else(|| invalid("cannot open file as a regular file".to_string()))?;
-    let content = read_text_up_to(file, MAX_APP_JSON_BYTES)
+    let content = read_text_up_to(file, cap)
         .map_err(|error| invalid(format!("cannot read file: {error}")))?
         .ok_or_else(|| too_large("holds more bytes than the cap".to_string()))?;
     serde_json::from_str(&content).map_err(|error| invalid(error.to_string()))
@@ -1026,6 +1032,79 @@ mod tests {
         std::fs::write(project.join("app.json"), padded(MAX_APP_JSON_BYTES + 1)).unwrap();
         let error = load_app_manifest(&project).unwrap_err().to_string();
         assert!(error.contains("refusing to parse"), "{error}");
+    }
+
+    /// What `load_app_manifest` gives for each way a file meets a 96 byte
+    /// cap. The growth case links `app.json` to `/proc/self/status`, a
+    /// regular file whose size reads as 0 and whose text is longer than the
+    /// cap, so only the limit on the read itself refuses it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_manifest_load_keeps_to_a_small_cap() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        enum Shape {
+            Bytes(u64),
+            GrowsAfterOpen,
+            Fifo,
+        }
+        const CAP: u64 = 96;
+        let manifest = r#"{"id":"x","name":"Capped","publisher":"P","version":"1.0.0.0"}"#;
+        let cases = [
+            ("under the cap", Shape::Bytes(CAP - 1), None),
+            ("at the cap", Shape::Bytes(CAP), None),
+            (
+                "one over",
+                Shape::Bytes(CAP + 1),
+                Some("is 97 bytes, refusing to parse (cap = 96 bytes)"),
+            ),
+            (
+                "growth after open",
+                Shape::GrowsAfterOpen,
+                Some("holds more bytes than the cap, refusing to parse (cap = 96 bytes)"),
+            ),
+            ("a FIFO", Shape::Fifo, Some("path is not a regular file")),
+        ];
+        for (label, shape, refusal) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.json");
+            match shape {
+                Shape::Bytes(length) => {
+                    let spaces = " ".repeat(length as usize - manifest.len());
+                    std::fs::write(&path, format!("{manifest}{spaces}")).unwrap();
+                }
+                Shape::GrowsAfterOpen => {
+                    std::os::unix::fs::symlink("/proc/self/status", &path).unwrap();
+                }
+                Shape::Fifo => make_fifo(&path),
+            }
+            let root = dir.path().to_path_buf();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(load_app_manifest_capped(&root, CAP));
+            });
+            let result = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label}: the load waited"));
+            match refusal {
+                None => {
+                    let app = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert_eq!(app.name, "Capped", "{label}");
+                }
+                Some(reason) => {
+                    let error = result.err().unwrap_or_else(|| panic!("{label}: loaded"));
+                    match &error {
+                        DiscoveryError::InvalidAppJson { path: named, .. } => {
+                            assert_eq!(named, &path, "{label}")
+                        }
+                        other => panic!("{label}: {other:?}"),
+                    }
+                    let text = error.to_string();
+                    assert!(text.contains(reason), "{label}: {text}");
+                }
+            }
+        }
     }
 
     /// A FIFO at `path`.

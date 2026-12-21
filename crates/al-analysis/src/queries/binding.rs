@@ -220,6 +220,110 @@ pub(super) fn qualifier_before(text: &str, byte: usize) -> String {
     before[start..].identifier_key()
 }
 
+/// The name after a `procedure` keyword. In a file that lost its object line,
+/// or around a broken header, it parses as loose tokens and still names a
+/// declaration: it binds to itself, since a same-named procedure elsewhere
+/// belongs to another object.
+pub(crate) fn procedure_keyword_name<'tree>(
+    node: tree_sitter::Node<'tree>,
+    source: &[u8],
+) -> Option<tree_sitter::Node<'tree>> {
+    let node = al_syntax::binding::outermost_name(node);
+    if !matches!(
+        node.kind(),
+        "identifier" | "quoted_identifier" | "name" | "name_or_keyword"
+    ) {
+        return None;
+    }
+    let keyword = node.prev_sibling()?;
+    if !keyword
+        .utf8_text(source)
+        .is_ok_and(|word| word.eq_ignore_ascii_case("procedure"))
+    {
+        return None;
+    }
+    Some(node)
+}
+
+/// The declaration `key` names and the same member of every other file that
+/// declares the same object. A duplicate object is a compile error, and the
+/// user fixing it needs the uses under both declarations.
+pub(crate) fn duplicate_member_keys(workspace: &Workspace, key: &BindKey) -> Vec<BindKey> {
+    let mut keys = vec![key.clone()];
+    let Some(path) = Url::parse(&key.0)
+        .ok()
+        .and_then(|uri| uri.to_file_path().ok())
+    else {
+        return keys;
+    };
+    let Some(symbols) = workspace.file_index.cached_symbol_entry(&path) else {
+        return keys;
+    };
+    let at_key = |child: &al_syntax::SyntaxDocumentSymbol| {
+        child.selection_range.start.line == key.1 && child.selection_range.start.character == key.2
+    };
+    let Some((object, member)) = symbols.iter().find_map(|object| {
+        let member = object.children.as_deref()?.iter().find(|child| {
+            at_key(child) && super::is_procedure_symbol(super::AlSymbolKind::from(child.kind))
+        })?;
+        Some((object, member))
+    }) else {
+        return keys;
+    };
+    // A table and a page may share a name in one file, so the object is the
+    // one whose declaration holds the member.
+    let holds = |info: &al_source::file_index::CachedObjectInfo, line: u32| {
+        (info.range.start_point.row..=info.range.end_point.row).contains(&(line as usize))
+    };
+    let Some(info) = workspace
+        .file_index
+        .object_infos_in(&path)
+        .into_iter()
+        .find(|info| info.name.is_identifier(&object.name) && holds(info, key.1))
+    else {
+        return keys;
+    };
+    let al_type = al_syntax::object_kind_to_al_type(&info.kind);
+    for other in crate::resolution::workspace_objects::duplicate_declarations(
+        workspace,
+        &path,
+        &object.name,
+        &al_type,
+    ) {
+        if other == path {
+            continue;
+        }
+        let (Some(symbols), Ok(uri)) = (
+            workspace.file_index.cached_symbol_entry(&other),
+            Url::from_file_path(&other),
+        ) else {
+            continue;
+        };
+        let twins = workspace.file_index.object_infos_in(&other);
+        for twin in symbols
+            .iter()
+            .filter(|twin| {
+                twin.name.is_identifier(&object.name)
+                    && twins.iter().any(|twin_info| {
+                        twin_info.name.is_identifier(&object.name)
+                            && twin_info.kind.eq_ignore_ascii_case(&info.kind)
+                            && holds(twin_info, twin.selection_range.start.line)
+                    })
+            })
+            .flat_map(|twin| twin.children.as_deref().unwrap_or_default())
+            .filter(|child| {
+                child.kind == member.kind
+                    && child.name.is_identifier(&member.name)
+                    && child.detail == member.detail
+            })
+        {
+            let start = twin.selection_range.start;
+            keys.push((uri.to_string(), start.line, start.character));
+        }
+    }
+    keys
+}
+
 /// The name token in an `object_section`'s parenthesized header.
 ///
 /// The header spells the name either first (`key(PK; "No.")`,
@@ -264,6 +368,10 @@ pub(crate) fn enclosing_declaration_name(
                 .map(|(text, tree)| (text.into(), tree))
         })?;
     let node = al_syntax::find_node_at_position(&tree, &text, pos.into())?;
+    if let Some(name) = procedure_keyword_name(node, text.as_bytes()) {
+        let range: Range = al_syntax::ts_range_to_syntax(&name.range(), text.as_bytes()).into();
+        return Some((uri.to_string(), range.start.line, range.start.character));
+    }
     let mut cur = Some(node);
     while let Some(n) = cur {
         match n.kind() {

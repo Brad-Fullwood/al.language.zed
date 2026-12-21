@@ -81,6 +81,7 @@ pub fn hover_native(
                 &receiver,
                 &access.member,
                 ProcedureLookup::Call(arguments),
+                Some(position.line),
             )? {
                 let value = match member.kind {
                     ResolvedMemberKind::Variable { scope, .. } => {
@@ -192,6 +193,25 @@ pub fn hover_native(
         }
     }
 
+    // An enum value's own header shows the value, before the object-name
+    // stage reaches a page or table of the same name.
+    if let Some((name, object)) = super::definition::enum_value_header_at(node) {
+        let object_name = object
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source).ok())
+            .map(|n| al_syntax::clean_identifier(n).as_str().to_owned())
+            .unwrap_or_else(|| "Enum".to_owned());
+        let value_name = al_syntax::clean_identifier(name.utf8_text(source).unwrap_or(""));
+        return Ok(Some(HoverResult {
+            contents: format!(
+                "```al\n{}\n```\n*(enum value of {})*",
+                value_name.as_str(),
+                object_name
+            ),
+            range: Some(node_range),
+        }));
+    }
+
     if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, position.into()) {
         if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
             let mut content = format_procedure_hover(&proc_info);
@@ -244,7 +264,9 @@ pub fn hover_native(
         }
     }
 
-    {
+    // The subtype in `Customer: Record Customer` names the table even when a
+    // variable has the same name, so it skips the variable lookup.
+    if super::definition::type_reference_subtype_keyword(node, source).is_none() {
         let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
         if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
             let label = super::scope_label(&decl.scope);
@@ -832,6 +854,45 @@ mod tests {
             r.contents
         );
         assert!(r.range.is_some());
+    }
+
+    /// `Customer: Record Customer`: the type name is also the variable name.
+    /// Hover on the type showed the variable, hover on the variable keeps doing so.
+    #[test]
+    fn hover_on_the_record_type_shows_the_table_when_the_variable_has_its_name() {
+        let ws = Workspace::new();
+        let src = "codeunit 50150 \"Test\"\n{\n    procedure Foo()\n    var\n        Customer: Record Customer;\n    begin\n        Customer.Init();\n    end;\n}\n";
+        let uri = open_doc(&ws, src);
+        ws.symbols.add_entries(std::slice::from_ref(&table_entry()));
+
+        let on_type = hover(
+            &ws,
+            &uri,
+            Position {
+                line: 4,
+                character: 28,
+            },
+        )
+        .expect("hover on the record type should resolve");
+        assert!(
+            on_type.contents.contains("Base Application package"),
+            "got: {:?}",
+            on_type.contents
+        );
+        let on_variable = hover(
+            &ws,
+            &uri,
+            Position {
+                line: 6,
+                character: 10,
+            },
+        )
+        .expect("hover on the variable should resolve");
+        assert!(
+            on_variable.contents.contains("(local variable)"),
+            "got: {:?}",
+            on_variable.contents
+        );
     }
 
     #[test]

@@ -28,15 +28,6 @@ fn format_options(
     }
 }
 
-pub(crate) fn handle_formatting(
-    server: &AlServer,
-    uri: &Url,
-    options: &FormattingOptions,
-) -> Option<Vec<TextEdit>> {
-    let config = server.workspace.config.try_read().ok()?;
-    handle_formatting_with_config(server, uri, options, &config.formatting)
-}
-
 pub(crate) fn handle_formatting_with_config(
     server: &AlServer,
     uri: &Url,
