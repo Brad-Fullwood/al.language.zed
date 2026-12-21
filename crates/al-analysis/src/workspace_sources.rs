@@ -252,8 +252,7 @@ pub(crate) fn coherent_entries(
 }
 
 /// How long [`coherent_entries_retrying`] waits before its second and third
-/// read. The read copies no text or tree and takes milliseconds, and a writer
-/// that holds the generation lock is usually done within the waits.
+/// read. The read copies no text or tree and takes milliseconds.
 const COHERENT_READ_WAITS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(5),
     std::time::Duration::from_millis(50),
@@ -265,20 +264,21 @@ const COHERENT_READ_WAITS: [std::time::Duration; 2] = [
 /// parse missing for a listed file is read again too: a writer that removed
 /// the file may not have bumped the generation yet.
 ///
-/// Each read holds the generation lock for reading, so a writer that holds
-/// it cannot change the index halfway through the read. A writer bumps the
-/// revision only when it is done, and without the lock a read between its
-/// first change and the bump returned a half written index. A read that
-/// finds the lock taken counts as a changed generation. Call it only off the
-/// async runtime: it sleeps between reads.
+/// Each read waits for the generation lock and holds it for reading, so a
+/// writer that holds it cannot change the index halfway through the read. A
+/// writer bumps the revision only when it is done, and without the lock a
+/// read between its first change and the bump returned a half written index.
+/// The revision check still catches a writer that does not take the lock.
+/// Call it only off the async runtime: it blocks on the lock and sleeps
+/// between reads.
 pub(crate) fn coherent_entries_retrying(
     workspace: &Workspace,
 ) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
     let mut waits = COHERENT_READ_WAITS.iter();
     loop {
-        let result = match workspace.generation_lock.try_read() {
-            Ok(_reading) => coherent_entries(workspace),
-            Err(_) => Err(WorkspaceSourceError::GenerationChanged),
+        let result = {
+            let _reading = workspace.generation_lock.blocking_read();
+            coherent_entries(workspace)
         };
         match result {
             Err(
