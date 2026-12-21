@@ -3238,6 +3238,82 @@ mod settings_race_tests {
         );
     }
 
+    /// An edit typed while `al.formatFile` waits for a settings update is in
+    /// the text the command formats, so the edit it sends carries that
+    /// version. It carried the version from before the wait, and the client
+    /// refused the edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn format_file_command_sends_the_version_of_the_text_it_formatted() {
+        let (service, mut socket) = initialized_service().await;
+        let server = service.inner();
+        let uri = Url::parse("file:///tmp/settings_race/FmtVersion.al").unwrap();
+        server
+            .versioned_edits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        server
+            .workspace
+            .documents
+            .open_with_client_version(
+                uri.clone(),
+                "codeunit 50100 Fmt {procedure A() begin end;}".into(),
+                1,
+            )
+            .unwrap();
+        let versions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&versions);
+        tokio::spawn(async move {
+            while let Some(message) = socket.next().await {
+                if message.method() == "workspace/applyEdit" {
+                    let value = serde_json::to_value(&message).unwrap();
+                    seen.lock().unwrap().push(
+                        value
+                            .pointer("/params/edit/documentChanges/0/textDocument/version")
+                            .cloned(),
+                    );
+                    if let Some(id) = message.id().cloned() {
+                        let reply = tower_lsp::jsonrpc::Response::from_ok(
+                            id,
+                            serde_json::json!({ "applied": true }),
+                        );
+                        let _ = socket.send(reply).await;
+                    }
+                }
+            }
+        });
+
+        let writer = server.workspace.config.write().await;
+        let request = server.execute_command(ExecuteCommandParams {
+            command: "al.formatFile".into(),
+            arguments: vec![serde_json::json!(uri.as_str())],
+            work_done_progress_params: Default::default(),
+        });
+        tokio::pin!(request);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut request).await;
+        assert!(early.is_err(), "the command did not wait for the update");
+        server
+            .workspace
+            .documents
+            .apply_versioned_changes_and_get(
+                &uri,
+                2,
+                &[al_source::documents::TextChange {
+                    range: None,
+                    text: "codeunit 50100 Fmt {procedure B() begin end;}".into(),
+                }],
+            )
+            .unwrap();
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("the command finishes once the update is published")
+            .unwrap();
+        assert_eq!(
+            *versions.lock().unwrap(),
+            vec![Some(serde_json::json!(2))],
+            "the edit must carry the version of the formatted text"
+        );
+    }
+
     /// A client cancel reaches a request that waits for the configuration
     /// writer, and neither the cancelled request nor the writer is stuck.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
