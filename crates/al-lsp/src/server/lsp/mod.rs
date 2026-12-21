@@ -2183,10 +2183,22 @@ impl LanguageServer for AlLsp {
                 }
             };
             if let Some(publication) = publication {
-                {
+                let unchanged = {
                     let mut config = self.workspace.config.write().await;
                     gate.record(&self.trust_cache);
+                    // Clients send their settings once they start, mostly the
+                    // ones the server already has. The parsed settings are
+                    // compared, so a notification that changes nothing keeps
+                    // the published lists and starts no project pass.
+                    let unchanged = serde_json::to_value(&*config).ok()
+                        == serde_json::to_value(&staged_config).ok();
                     *config = staged_config.clone();
+                    unchanged
+                };
+                if unchanged {
+                    drop(publication);
+                    tracing::info!("Configuration unchanged");
+                    return;
                 }
                 self.workspace
                     .documents
@@ -3286,5 +3298,7 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
 mod code_lens_tests;
 #[cfg(test)]
 mod review_a2_tests;
+#[cfg(test)]
+mod startup_diagnostics_tests;
 #[cfg(test)]
 mod tests;
