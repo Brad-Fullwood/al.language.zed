@@ -75,14 +75,29 @@ async fn live_bridge_analyses_in_a_row_keep_one_analysis_alive() {
 
     // The first analysis loads the symbols and builds the project
     // compilation. The second is the first one that only analyzes.
-    bridge.analyze_project(request()).await.unwrap();
+    let findings = |entries: Vec<al_semantic::bridge::DiagnosticEntry>| {
+        let mut lines: Vec<String> = entries.iter().map(|e| format!("{e:?}")).collect();
+        lines.sort();
+        lines
+    };
+    let first_findings = findings(bridge.analyze_project(request()).await.unwrap());
     let first = bridge.stats().await.unwrap();
     bridge.analyze_project(request()).await.unwrap();
     let second = bridge.stats().await.unwrap();
+    let mut last_findings = Vec::new();
     for _ in 0..5 {
-        bridge.analyze_project(request()).await.unwrap();
+        last_findings = findings(bridge.analyze_project(request()).await.unwrap());
     }
     let last = bridge.stats().await.unwrap();
+    // The reused analyzer instances must report what new ones reported.
+    assert!(
+        !first_findings.is_empty(),
+        "CodeCop and UICop report findings on the probe"
+    );
+    assert_eq!(
+        last_findings, first_findings,
+        "analysis 7 reports other findings than analysis 1"
+    );
 
     let heap = |s: &serde_json::Value| stat(s, "managedHeapBytes") as i64;
     eprintln!(
