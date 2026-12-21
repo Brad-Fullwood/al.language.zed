@@ -219,15 +219,15 @@ check_versions() {
     ok "versions aligned at ${extension_version}"
 }
 
-# A tagged release publishes Docs/release-notes/<tag>.md as the top of its notes
-# (release.yml create-release, body_path), so the file must exist and hold text.
 # The release status file of the current version, once written after the
 # release, records the live BC contract's step counts or lists the contract as
-# not run on the tag.
+# not run on the tag. A tree without Docs/campaign/findings has no status file.
 check_live_contract_evidence() {
-    local version status
+    local version status=""
     version="$(package_version extension.toml)"
-    status="$(find Docs/campaign/findings -maxdepth 1 -name "release-status-*-v${version}.json" | sort | tail -n 1)"
+    if [ -d Docs/campaign/findings ]; then
+        status="$(find Docs/campaign/findings -maxdepth 1 -name "release-status-*-v${version}.json" | sort | tail -n 1)"
+    fi
     if [ -z "${status}" ]; then
         ok "no release status file for ${version} yet"
         return 0
@@ -236,6 +236,8 @@ check_live_contract_evidence() {
         || fail "${status} does not record the live BC contract result"
 }
 
+# A tagged release publishes Docs/release-notes/<tag>.md as the top of its notes
+# (release.yml create-release, body_path), so the file must exist and hold text.
 check_release_notes() {
     [ -n "${TAG_NAME}" ] || return 0
     local notes="Docs/release-notes/${TAG_NAME#refs/tags/}.md"
