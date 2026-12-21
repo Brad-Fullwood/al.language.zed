@@ -1261,9 +1261,127 @@ fn marker_line(project: &Path, file: &str, marker: &str) -> AnyResult<usize> {
 /// snapshot debugging (snapshotdebugger attach, status, finish, then show).
 /// The server drops the context when the captured request ends, so the finish
 /// is sent while it runs.
+///
+/// The capture is armed for the next web service session on the tenant. Any
+/// such request that does not reach the snappoint binds it and Business
+/// Central ends the capture with that request, so the CLI reports a session
+/// that was not seen as Started. On the CDX Sandbox that happened in 3 runs
+/// in a row on 21 December with the fixture's own GETs and in 1 of 15 runs of
+/// the step alone, and a GET of the companies list right after arming does it
+/// every time. The step arms again up to `SNAPSHOT_ATTEMPTS` times in that
+/// case. With `AL_LIVE_BC_SNAPSHOT_INTERFERE=1` the first capture is bound by
+/// such a GET, to show that the step meets the case and recovers.
 async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     let _daemon = DaemonGuard::reset(&contract.project);
     let api = ApiClient::connect(contract).await?;
+    let interfere = std::env::var("AL_LIVE_BC_SNAPSHOT_INTERFERE").is_ok_and(|value| value == "1");
+    let mut dropped = Vec::new();
+    for attempt in 1..=SNAPSHOT_ATTEMPTS {
+        match capture_snapshot(contract, &api, interfere && attempt == 1).await {
+            Err(error) if attempt < SNAPSHOT_ATTEMPTS && bound_without_a_stop(&error.to_string()) => {
+                eprintln!("snapshot capture {attempt} ended without a stop, arming again: {error}");
+                dropped.push(attempt);
+            }
+            Err(error) => return Err(error),
+            Ok(detail) if dropped.is_empty() => return pass(detail),
+            Ok(detail) => {
+                return pass(format!(
+                    "{detail}. Captures {dropped:?} were bound by a request that did not reach the snappoint"
+                ))
+            }
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// Captures per run when each ends with the CLI's not started note.
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// Parts of the CLI error for a context the server dropped, before or after a
+/// status call saw it Started.
+const DROPPED_NOTES: [&str; 2] = [
+    "The session was not seen as Started",
+    "The session was seen as Started, so the captured request ended first",
+];
+
+/// A request held at the snappoint takes about two seconds per row.
+const STOPPED_REQUEST_SECONDS: f64 = 1.0;
+
+/// Whether a failed capture is the case the step arms again for: the CLI says
+/// the server dropped the context, and none of the fixture's GETs was held at
+/// the snappoint. A GET that was held means the capture bound the fixture and
+/// the finish came too late, which is a failure of the CLI.
+fn bound_without_a_stop(error: &str) -> bool {
+    // The status call before the finish sends no request, and a finish can
+    // fail before the first GET: no list or an empty one means none was held.
+    let requests = error
+        .rsplit_once("Requests: ")
+        .map_or("", |(_, requests)| requests.trim());
+    let seconds: Option<Vec<f64>> = requests
+        .split(", ")
+        .filter(|request| !request.is_empty())
+        .map(|request| {
+            request
+                .split_once(" in ")
+                .and_then(|(_, time)| time.trim().strip_suffix(" s"))
+                .and_then(|time| time.parse().ok())
+        })
+        .collect();
+    DROPPED_NOTES.iter().any(|note| error.contains(note))
+        && seconds.is_some_and(|seconds| {
+            seconds
+                .iter()
+                .all(|&seconds| seconds < STOPPED_REQUEST_SECONDS)
+        })
+}
+
+#[test]
+fn a_capture_is_armed_again_only_when_no_request_stopped() {
+    let gone = "the server no longer knows this debugging context";
+    let cases = [
+        (
+            "not started, fast GETs",
+            format!("{gone}. The session was not seen as Started. Requests: 200 in 0.1 s, 200 in 0.4 s"),
+            true,
+        ),
+        (
+            "started and ended, fast GETs",
+            format!("{gone}. The session was seen as Started, so the captured request ended first. Requests: 200 in 0.1 s"),
+            true,
+        ),
+        (
+            "not started, no GET yet",
+            format!("{gone}. The session was not seen as Started. Requests: "),
+            true,
+        ),
+        (
+            "gone at the status call before the finish",
+            format!("{gone}. The session was not seen as Started. Start a new capture."),
+            true,
+        ),
+        (
+            "a GET was held at the snappoint",
+            format!("{gone}. The session was seen as Started, so the captured request ended first. Requests: 200 in 5.4 s, 200 in 0.1 s"),
+            false,
+        ),
+        (
+            "another error",
+            "the deadline passed. Requests: 200 in 0.1 s".to_string(),
+            false,
+        ),
+    ];
+    for (label, error, expected) in cases {
+        assert_eq!(bound_without_a_stop(&error), expected, "{label}: {error}");
+    }
+}
+
+/// One arm, finish and show. `interfere` sends a GET that does not run the
+/// fixture right after arming.
+async fn capture_snapshot(
+    contract: &LiveContract,
+    api: &ApiClient,
+    interfere: bool,
+) -> AnyResult<String> {
     let line = marker_line(&contract.project, SNAPPOINT_FILE, "LIVE_BC_SNAPPOINT")?;
     let snap = format!("{SNAPPOINT_FILE}:{line}");
     let started = cli_json(
@@ -1291,6 +1409,13 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
     if before["status"] != "Initialized" {
         return Err(failure(format!("the armed capture has the status {before}")).into());
     }
+    if interfere {
+        let response = api
+            .get(&format!("{}/v2.0/companies", api.base))
+            .send()
+            .await?;
+        response.bytes().await?;
+    }
     // A row of the page is one stop of about two seconds, so five seconds
     // record some of them and leave the request running.
     let (finished, requests) = cli_during_gets(
@@ -1305,7 +1430,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
             "--after",
             "5",
         ],
-        &api,
+        api,
         &api.fixture_url(),
     )
     .await?;
@@ -1316,7 +1441,7 @@ async fn step_snapshot(contract: &LiveContract) -> AnyResult<String> {
             if stops == 0 {
                 return Err(failure(format!("snapshot zip has no stops: {shown}")).into());
             }
-            pass(format!(
+            Ok(format!(
                 "WebServiceClient, context {}: {} when armed, {} before the finish, {stops} stops. Requests: {requests}",
                 context.get(..8).unwrap_or_default(),
                 before["status"].as_str().unwrap_or("?"),
