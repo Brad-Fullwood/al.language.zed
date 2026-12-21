@@ -11,6 +11,8 @@
 #   make language : regenerate only the Zed-facing languages/al package files
 #   make record-methods: regenerate the Microsoft-derived Record method catalog
 #   make check-record-methods: prove the catalog matches the pinned Microsoft DLL
+#   make property-catalog: regenerate the Microsoft-derived property catalog
+#   make check-property-catalog: prove the property catalog matches the pinned Microsoft DLL
 #   make repro-artifacts: regenerate generated artifacts; fail on any diff (CI drift guard)
 #   make live-bc-contracts: strict tenant-backed publish/DAP/snapshot/profiling/symbols profile (the live test run is SKIP)
 #   make release-dryrun : release-readiness gate, never publishes (regenerates languages/al in the checkout)
@@ -57,7 +59,7 @@ endif
 ALSEMANTIC_PROJ := "$(ROOT)/crates/al-semantic/bridge/AlBridge.csproj"
 WASM_BIN := $(TARGET_DIR)/wasm32-wasip2/release/zed_al.wasm
 
-.PHONY: build install install-build install-lsp install-files install-status print-zed-work-dir dev-setup watch rust wasm bridges grammar language record-methods check-record-methods repro-artifacts shellcheck deny microsoft-contracts live-bc-contracts release-dryrun crates-publish-dryrun plugin-validate plugin-evals clean
+.PHONY: build install install-build install-lsp install-files install-status print-zed-work-dir dev-setup watch rust wasm bridges grammar language record-methods check-record-methods property-catalog check-property-catalog repro-artifacts shellcheck deny microsoft-contracts live-bc-contracts release-dryrun crates-publish-dryrun plugin-validate plugin-evals clean
 
 # Crates that are NOT published to crates.io (publish = false): the root wasm
 # extension plus the binary/harness crates. Everything else under crates/* is a
@@ -358,6 +360,42 @@ check-record-methods:
 		exit 1; \
 	fi
 
+# ── Regenerate the Microsoft-derived property catalog ───────
+property-catalog:
+	@test -n "$(AL_TOOL_PATH)" || { echo "ERROR: set AL_TOOL_PATH to the Microsoft AL extension's bin/<platform> directory."; exit 2; }
+	@test -f "$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" || { echo "ERROR: Microsoft.Dynamics.Nav.CodeAnalysis.dll not found below AL_TOOL_PATH."; exit 2; }
+	cargo run -p al-semantic --features semantic --example export_property_catalog -- \
+		"$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" \
+		"$(ROOT)/crates/al-syntax/data/property_catalog.json"
+
+# Generate beside the checkout and compare bytes so verification neither
+# rewrites the working tree nor mistakes another generated-file change for a
+# current property catalog.
+check-property-catalog:
+	@test -n "$(AL_TOOL_PATH)" || { echo "UNAVAILABLE: set AL_TOOL_PATH to the Microsoft AL extension's bin/<platform> directory."; exit 2; }
+	@test -f "$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" || { echo "UNAVAILABLE: Microsoft.Dynamics.Nav.CodeAnalysis.dll not found below AL_TOOL_PATH."; exit 2; }
+	@tmp_file=$$(mktemp "$${TMPDIR:-/tmp}/al-property-catalog.XXXXXX.json") || exit 1; \
+	trap 'rm -f -- "$$tmp_file"' EXIT; \
+	if ! cargo run -p al-semantic --features semantic --example export_property_catalog -- \
+		"$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" "$$tmp_file"; then \
+		echo "ERROR: property catalog generation failed."; \
+		exit 1; \
+	fi; \
+	committed="$(ROOT)/crates/al-syntax/data/property_catalog.json"; \
+	if cmp -s "$$committed" "$$tmp_file"; then \
+		echo "Property catalog matches the Microsoft AL toolchain."; \
+	elif [ "$$(grep -v '"toolchainVersion"' "$$committed")" = "$$(grep -v '"toolchainVersion"' "$$tmp_file")" ]; then \
+		echo "PROVENANCE DRIFT: the property set is identical, but AL_TOOL_PATH is a different toolchain build."; \
+		echo "  committed toolchain: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$committed")"; \
+		echo "  measured toolchain:  $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$tmp_file")"; \
+		echo "  Point AL_TOOL_PATH at the pinned toolchain, or run 'make property-catalog' to move the pin deliberately."; \
+		exit 1; \
+	else \
+		echo "DRIFT: crates/al-syntax/data/property_catalog.json does not match the Microsoft AL toolchain."; \
+		diff -u "$$committed" "$$tmp_file" | head -120; \
+		exit 1; \
+	fi
+
 # ── Reproducible generated artifacts (CI drift guard) ────────────
 # Prove the committed generated outputs regenerate with NO diff. On success the
 # working tree stays clean (regeneration is byte-identical); on drift it exits
@@ -446,6 +484,7 @@ microsoft-contracts:
 		exit 2; \
 	fi
 	@$(MAKE) --no-print-directory check-record-methods
+	@$(MAKE) --no-print-directory check-property-catalog
 	cargo build -p al-lsp --bin al-lsp --features semantic
 	cargo build -p al-explorer --bin al-explorer
 	cargo test -p al-semantic --features semantic --test live_bridge -- --ignored --nocapture

@@ -1123,6 +1123,28 @@ impl SemanticBridge {
         Ok(types)
     }
 
+    /// The compiler's property tables: for each place a property list can
+    /// stand, the properties allowed there with their value type, value
+    /// parser, referenced object kind and enum options, plus the image names
+    /// of the Image property. Read from the loaded CodeAnalysis assembly
+    /// every time, for the catalog generator.
+    pub async fn property_catalog_fresh(&self) -> Result<serde_json::Value, SemanticError> {
+        let result = self
+            .call("propertyCatalog", serde_json::Value::Null)
+            .await?;
+        let catalog: serde_json::Value = Self::parse_response(result)?;
+        let contexts = catalog
+            .get("contexts")
+            .and_then(serde_json::Value::as_object)
+            .map_or(0, serde_json::Map::len);
+        if contexts == 0 {
+            return Err(SemanticError::SerializationError(
+                "property catalog has no property tables".to_string(),
+            ));
+        }
+        Ok(catalog)
+    }
+
     /// The runtime's counters, for tests: `projectListings` counts how often
     /// a project folder was listed for its `.al` files,
     /// `analyzerInstancesCreated` how many analyzer objects were made, and
