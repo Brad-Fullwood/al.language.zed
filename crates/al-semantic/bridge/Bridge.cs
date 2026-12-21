@@ -227,6 +227,9 @@ internal sealed class ToolchainLoadContext : System.Runtime.Loader.AssemblyLoadC
         if (Directory.Exists(full) && !_folders.Contains(full)) _folders.Add(full);
     }
 
+    /// <summary>How many folders the context probes.</summary>
+    public int FolderCount => _folders.Count;
+
     protected override Assembly? Load(AssemblyName assemblyName)
     {
         foreach (var folder in _folders)
@@ -1306,12 +1309,16 @@ internal class CodeAnalysisBridge
                     && File.Exists(sameBuild))
                     dllPath = sameBuild;
                 var full = Path.GetFullPath(dllPath);
-                if (!_analyzerSets.TryGetValue(full, out var set))
+                // A set with a load problem is made again once another
+                // analyzer added a folder, which may hold the missing library.
+                if (!_analyzerSets.TryGetValue(full, out var set)
+                    || (set.Problem != null && set.Folders < _loadContext.FolderCount))
                 {
-                    set = LoadAnalyzerSet(full);
+                    var (made, problem) = LoadAnalyzerSet(full);
+                    set = (made, problem, _loadContext.FolderCount);
                     _analyzerSets[full] = set;
                 }
-                var (analyzers, loadProblem) = set;
+                var (analyzers, loadProblem, _) = set;
                 if (loadProblem != null) results.Add(AnalyzerProblem(name, loadProblem));
                 // One run per assembly: the analysis binds the code once for
                 // all of its analyzers.
@@ -1334,7 +1341,9 @@ internal class CodeAnalysisBridge
     // an entry for every analyzer instance it has run, and that entry keeps
     // the compilations the instance analyzed. New instances per request kept
     // every past analysis alive, about 80 MB each on a 500 file project.
-    private readonly Dictionary<string, (object[] Analyzers, string? Problem)> _analyzerSets = new(PathComparer);
+    // Folders is how many folders the load context probed when the set was
+    // made.
+    private readonly Dictionary<string, (object[] Analyzers, string? Problem, int Folders)> _analyzerSets = new(PathComparer);
 
     /// <summary>Instances created by the analyzer cache, for a test to read.</summary>
     private long _analyzerInstancesCreated;
@@ -1342,7 +1351,9 @@ internal class CodeAnalysisBridge
     private (object[] Analyzers, string? Problem) LoadAnalyzerSet(string dllPath)
     {
         _loadContext.AddFolder(Path.GetDirectoryName(dllPath)!);
-        var aAsm = _loadContext.LoadFromAssemblyPath(dllPath);
+        // A set made again reads the types of the assembly loaded before.
+        var aAsm = _loadContext.Assemblies.FirstOrDefault(a => PathComparer.Equals(a.Location, dllPath))
+            ?? _loadContext.LoadFromAssemblyPath(dllPath);
         // An analyzer assembly built against another CodeAnalysis version can
         // fail to load some of its types. The ones that load still run, and
         // the rest are reported on every request.
