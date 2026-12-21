@@ -279,6 +279,28 @@ fn a_property_name_position_offers_property_names_and_sections() {
 }
 
 #[test]
+fn an_analysis_view_offers_its_properties_and_no_globals() {
+    const VIEW: &str = "page 50101 Entries\n{\n    analysisviews\n    {\n        analysisview(\"By Source\")\n        {\n            <|>\n        }\n    }\n}\n";
+    let items = complete(VIEW);
+    assert!(has(&items, "DefinitionFile"), "{:?}", labels(&items));
+    assert_no_globals(&items, "analysis view property name");
+
+    let items = complete(&VIEW.replace("<|>", "Caption = <|>"));
+    assert!(items.is_empty(), "{:?}", labels(&items));
+
+    let items = complete("page 50101 Entries\n{\n    <|>\n}\n");
+    assert!(has(&items, "analysisviews"), "{:?}", labels(&items));
+}
+
+#[test]
+fn a_value_in_an_unknown_block_offers_no_globals() {
+    let items = complete(
+        "page 50101 Entries\n{\n    futureblock(A)\n    {\n        Caption = <|>\n    }\n}\n",
+    );
+    assert_no_globals(&items, "value in an unknown block");
+}
+
+#[test]
 fn an_extension_offers_only_the_properties_an_extension_may_change() {
     let items = complete(
         "tableextension 50101 LogExt extends Customer\n{\n    fields\n    {\n        modify(Name)\n        {\n            <|>\n        }\n    }\n}\n",

@@ -26,8 +26,16 @@ pub(crate) fn property_completions(
     let Some(at) = property_position(text, position.line, position.character) else {
         return Ok(None);
     };
-    let Some(container) = Container::of(at.frames()) else {
-        return Ok(None);
+    // A value in a block this table does not know still takes a property
+    // value: look the property up in every table.
+    let container = match (Container::of(at.frames()), &at) {
+        (Some(container), _) => container,
+        (None, PropertyPosition::Value { .. }) => Container {
+            contexts: Vec::new(),
+            modification: Modification::Owner,
+            sections: Vec::new(),
+        },
+        (None, PropertyPosition::Name { .. }) => return Ok(None),
     };
     let items = match &at {
         PropertyPosition::Name { .. } => {
@@ -165,7 +173,7 @@ impl Container {
                 ),
                 "page" | "pageextension" => (
                     &["Page"],
-                    joined(&[&["layout", "actions", "views"], MEMBERS]),
+                    joined(&[&["layout", "actions", "views", "analysisviews"], MEMBERS]),
                 ),
                 "report" => (
                     &["Report"],
@@ -239,6 +247,10 @@ impl Container {
             "systemaction" => container(vec!["PageSystemAction"], vec!["trigger"]),
             "fileuploadaction" => container(vec!["PageFileUploadAction"], vec!["trigger"]),
             "view" => container(vec!["PageView"], Vec::new()),
+            "analysisviews" => {
+                container(Vec::new(), joined(&[&["analysisview"], extension_changes]))
+            }
+            "analysisview" => container(vec!["PageAnalysisView"], Vec::new()),
             "dataset" => container(Vec::new(), joined(&[&["dataitem"], extension_changes])),
             "elements" => container(Vec::new(), vec!["dataitem"]),
             "dataitem" if in_query => {

@@ -32,6 +32,8 @@ const GLOBALS: [&str; 5] = [
 #[derive(Default)]
 struct Sweep {
     positions: usize,
+    /// Lines inside parentheses, such as the rest of a `where` clause.
+    continuation_lines: usize,
     /// Lines shaped like a property that the position detector refused.
     not_detected: Vec<String>,
     by_property: BTreeMap<String, usize>,
@@ -124,6 +126,17 @@ fn sweep(dir: &Path) -> Sweep {
 
             let line_start: usize = lines[..index].iter().map(|line| line.len() + 1).sum();
             let offset = line_start + cut;
+            // `Type = const(Item)` on a continuation line of a `where` clause
+            // is a field filter.
+            let is_value = |text: &str| {
+                matches!(property_position_at(text, offset),
+                    Some(PropertyPosition::Value { property, .. })
+                        if property.eq_ignore_ascii_case(name))
+            };
+            if !is_value(text) {
+                result.continuation_lines += 1;
+                continue;
+            }
             match property_position_at(&edited, offset) {
                 Some(PropertyPosition::Value { property, .. })
                     if property.eq_ignore_ascii_case(name) => {}
@@ -180,6 +193,7 @@ fn sweep(dir: &Path) -> Sweep {
 
 fn print(sweep: &Sweep) {
     eprintln!("positions: {}", sweep.positions);
+    eprintln!("continuation lines skipped: {}", sweep.continuation_lines);
     eprintln!("by property: {:?}", sweep.by_property);
     eprintln!("empty answers by parser: {:?}", sweep.empty_by_parser);
     eprintln!(
