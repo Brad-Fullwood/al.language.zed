@@ -36,6 +36,9 @@ pub mod obsolete_usage;
 pub mod package_diff;
 pub mod pass_rows;
 pub mod profiler_hints;
+mod property_completions;
+#[cfg(test)]
+mod property_completions_tests;
 pub mod references;
 pub mod rename;
 pub mod search;

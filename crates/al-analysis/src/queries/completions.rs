@@ -90,6 +90,17 @@ pub fn completions_native(
     let Some(text) = workspace.documents.get_text_arc(uri) else {
         return Ok(Vec::new());
     };
+    // A property name or value comes before the `.`, `::` and `:` checks:
+    // `TableRelation = Customer.` and `Caption = 'A: B'` are property values.
+    if let Some(mut items) =
+        super::property_completions::property_completions(workspace, uri, &text, position)?
+    {
+        tracing::debug!(count = items.len(), "completion: property position");
+        if !items.is_empty() {
+            finalize_completion_items(&mut items);
+        }
+        return Ok(items);
+    }
     let context = detect_context(&text, position.into());
     tracing::debug!(
         context = ?context, line = position.line, character = position.character,
@@ -558,6 +569,17 @@ fn matching_type_symbols(
     kind: al_symbols::ObjectKind,
     prefix: &str,
 ) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
+    matching_object_symbols(workspace, kind, prefix, Some(TYPE_COMPLETION_CAP))
+}
+
+/// Objects of `kind` that match `prefix`, ranked as [`matching_type_symbols`]
+/// ranks them, cut to `cap` when one is given.
+pub(crate) fn matching_object_symbols(
+    workspace: &Workspace,
+    kind: al_symbols::ObjectKind,
+    prefix: &str,
+    cap: Option<usize>,
+) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
     let prefix_lower = prefix.to_lowercase();
     // Workspace objects come from the file index, which an edit updates. The
     // symbol index's own workspace entries change only on a call graph build.
@@ -599,7 +621,9 @@ fn matching_type_symbols(
         })
         .collect();
     ranked.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
-    ranked.truncate(TYPE_COMPLETION_CAP);
+    if let Some(cap) = cap {
+        ranked.truncate(cap);
+    }
     ranked.into_iter().map(|(_, _, arc)| arc).collect()
 }
 

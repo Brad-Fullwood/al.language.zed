@@ -12,6 +12,8 @@ pub mod lint;
 pub mod navigation;
 pub mod parser;
 pub mod preprocessor;
+pub mod property_catalog;
+pub mod property_position;
 pub mod sort;
 pub mod source_lines;
 pub mod symbols;
