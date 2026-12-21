@@ -1457,6 +1457,20 @@ impl LanguageServer for AlLsp {
                 }
             };
             tokio::join!(init, pass);
+            // Init sends the start again after symbols it downloaded on the
+            // user's answer to its prompt. The pass that ran used the old ones.
+            if pass_may_start.has_changed().unwrap_or(false)
+                && *pass_may_start.borrow_and_update() == Some(true)
+            {
+                let _running = server.project_semantic_running.lock().await;
+                if !server.session.is_cancelled() {
+                    diagnostics::run_project_semantic_analysis(
+                        &server,
+                        diagnostics::ProjectPassStart::Later,
+                    )
+                    .await;
+                }
+            }
         });
         *self.init_task.lock().await = Some(handle);
 

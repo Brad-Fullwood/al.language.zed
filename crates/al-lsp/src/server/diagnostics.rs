@@ -3280,11 +3280,11 @@ mod tests {
             let cache = server.semantic_diagnostic_cache.lock().await;
             let first_entry = cache.get(&first_uri).expect("the stored result is shown");
             assert!(first_entry.from_disk);
-            assert_eq!(first_entry.diagnostics, [finding.clone()]);
+            assert_eq!(first_entry.diagnostics, std::slice::from_ref(&finding));
             assert!(cache[&second_uri].diagnostics.is_empty());
         }
         let loaded = std::mem::take(&mut *from_disk.lock().unwrap());
-        assert_eq!(loaded, [first_uri.clone()]);
+        assert_eq!(loaded, std::slice::from_ref(&first_uri));
         // The client had no list for the first file, so it gets the stored
         // finding before any native pass ran.
         let early = sent.sent().await;
