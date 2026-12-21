@@ -63,6 +63,9 @@ pub enum OAuthError {
     /// [`SignInMode::CachedOnly`] found no cached sign-in to use.
     #[error("no cached Business Central sign-in and interactive sign-in is not allowed here")]
     SignInRequired,
+    /// The browser sign-in could not open a web browser on this machine.
+    #[error("no web browser could be opened on this machine ({0})")]
+    NoBrowser(al_types::OpenUrlError),
 }
 
 impl From<reqwest::Error> for OAuthError {
