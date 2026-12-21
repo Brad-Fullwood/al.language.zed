@@ -268,6 +268,16 @@ mod document_close_generation_tests {
     /// `edit` as a full change when given, close it, and say whether the
     /// close scheduled a whole project analysis.
     async fn close_schedules_project_analysis(text: &str, edit: Option<&str>) -> bool {
+        close_schedules_project_analysis_over(Some(SAVED_CODEUNIT), text, edit).await
+    }
+
+    /// As above, with the index holding `indexed` for the file when the
+    /// editor opens it, or nothing for `None`.
+    async fn close_schedules_project_analysis_over(
+        indexed: Option<&str>,
+        text: &str,
+        edit: Option<&str>,
+    ) -> bool {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();
         server.workspace.config.write().await.diagnostics_scope =
@@ -275,12 +285,23 @@ mod document_close_generation_tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Saved.Codeunit.al");
         std::fs::write(&path, SAVED_CODEUNIT).unwrap();
+        if let Some(indexed) = indexed {
+            server
+                .workspace
+                .file_index
+                .add_file(path.clone(), indexed.to_string());
+        }
         let uri = Url::from_file_path(&path).unwrap();
         server
-            .workspace
-            .documents
-            .open_with_client_version(uri.clone(), text.to_string(), 1)
-            .unwrap();
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "al".to_string(),
+                    version: 1,
+                    text: text.to_string(),
+                },
+            })
+            .await;
         if let Some(edit) = edit {
             server
                 .workspace
@@ -329,6 +350,17 @@ mod document_close_generation_tests {
     #[tokio::test]
     async fn closing_a_buffer_edited_back_to_the_saved_text_starts_a_project_analysis() {
         assert!(close_schedules_project_analysis(SAVED_CODEUNIT, Some(SAVED_CODEUNIT)).await);
+    }
+
+    /// The file changed on disk and the editor opened the new text before
+    /// the index read it, as when the watcher batch comes after the open or
+    /// the client does not watch files. The last project pass saw the old
+    /// text, so the close analyzes the project again.
+    #[tokio::test]
+    async fn closing_a_buffer_opened_ahead_of_the_index_starts_a_project_analysis() {
+        let old = "codeunit 50100 \"Old\" { }\n";
+        assert!(close_schedules_project_analysis_over(Some(old), SAVED_CODEUNIT, None).await);
+        assert!(close_schedules_project_analysis_over(None, SAVED_CODEUNIT, None).await);
     }
 }
 
