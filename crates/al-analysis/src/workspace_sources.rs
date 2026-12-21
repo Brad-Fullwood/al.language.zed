@@ -251,28 +251,43 @@ pub(crate) fn coherent_entries(
     Ok(entries)
 }
 
-/// How many times [`coherent_entries_retrying`] reads the index. The read
-/// copies no text or tree and takes milliseconds, so an open, close or edit
-/// that lands during one read is over before the next.
-const COHERENT_READ_ATTEMPTS: usize = 3;
+/// How long [`coherent_entries_retrying`] waits before its second and third
+/// read. The read copies no text or tree and takes milliseconds, and a writer
+/// that holds the generation lock is usually done within the waits.
+const COHERENT_READ_WAITS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(5),
+    std::time::Duration::from_millis(50),
+];
 
 /// [`coherent_entries`], read again when the workspace changed during the
 /// read. A didOpen or didClose bumps the generation, and an editor asks for
 /// code lenses right after one, so a single read failed those requests. A
 /// parse missing for a listed file is read again too: a writer that removed
 /// the file may not have bumped the generation yet.
+///
+/// Each read holds the generation lock for reading, so a writer that holds
+/// it cannot change the index halfway through the read. A writer bumps the
+/// revision only when it is done, and without the lock a read between its
+/// first change and the bump returned a half written index. A read that
+/// finds the lock taken counts as a changed generation. Call it only off the
+/// async runtime: it sleeps between reads.
 pub(crate) fn coherent_entries_retrying(
     workspace: &Workspace,
 ) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
-    let mut attempt = 1;
+    let mut waits = COHERENT_READ_WAITS.iter();
     loop {
-        match coherent_entries(workspace) {
+        let result = match workspace.generation_lock.try_read() {
+            Ok(_reading) => coherent_entries(workspace),
+            Err(_) => Err(WorkspaceSourceError::GenerationChanged),
+        };
+        match result {
             Err(
                 WorkspaceSourceError::GenerationChanged
                 | WorkspaceSourceError::MissingCachedParse { .. },
-            ) if attempt < COHERENT_READ_ATTEMPTS => {
-                attempt += 1;
-            }
+            ) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return result,
+            },
             result => return result,
         }
     }
@@ -405,6 +420,37 @@ mod tests {
         }
     }
 
+    /// A writer under the generation lock changed one file and has not yet
+    /// changed the next or bumped the revision. A read in that window saw
+    /// one revision before and after and returned the half written index.
+    /// It now waits for the writer and reads the index the writer left.
+    #[test]
+    fn a_read_during_a_locked_write_sees_the_whole_write() {
+        let workspace = one_file_workspace();
+        let first = PathBuf::from("/project/First.al");
+        let second = PathBuf::from("/project/Second.al");
+        let entries = std::thread::scope(|scope| {
+            let writer = workspace.generation_lock.try_write().unwrap();
+            workspace
+                .file_index
+                .add_file(first.clone(), "codeunit 50103 First { }".to_string());
+            let reader = scope.spawn(|| coherent_entries_retrying(&workspace));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            workspace
+                .file_index
+                .add_file(second.clone(), "codeunit 50104 Second { }".to_string());
+            workspace.mark_generation_changed();
+            drop(writer);
+            reader.join().unwrap()
+        })
+        .expect("the read after the write succeeds");
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![first, PathBuf::from("/project/Good.al"), second]
+        );
+    }
+
     fn two_file_workspace() -> Workspace {
         let workspace = one_file_workspace();
         workspace.file_index.add_file(
@@ -472,7 +518,7 @@ mod tests {
     #[test]
     fn changes_during_every_read_still_fail() {
         let workspace = one_file_workspace();
-        CHANGES_DURING_READ.with(|left| left.set(COHERENT_READ_ATTEMPTS));
+        CHANGES_DURING_READ.with(|left| left.set(COHERENT_READ_WAITS.len() + 1));
         assert!(matches!(
             coherent_entries_retrying(&workspace),
             Err(WorkspaceSourceError::GenerationChanged)
