@@ -392,7 +392,19 @@ internal class CodeAnalysisBridge
     private long _projectListings;
 
     /// <summary>Counters a test reads to see what the bridge did.</summary>
-    public object? HandleStats() => new { projectListings = _projectListings };
+    public object? HandleStats()
+    {
+        // A full collection first, so the heap size counts live objects only.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        return new
+        {
+            projectListings = _projectListings,
+            analyzerInstancesCreated = _analyzerInstancesCreated,
+            managedHeapBytes = GC.GetTotalMemory(forceFullCollection: true),
+        };
+    }
 
     /// <summary>
     /// Whether files under the project folder may have changed on disk since
@@ -1293,26 +1305,14 @@ internal class CodeAnalysisBridge
                 if (string.Equals(Path.GetDirectoryName(Path.GetFullPath(dllPath)), _requestedDir, StringComparison.Ordinal)
                     && File.Exists(sameBuild))
                     dllPath = sameBuild;
-                _loadContext.AddFolder(Path.GetDirectoryName(dllPath)!);
-                var aAsm = _loadContext.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
-                // An analyzer assembly built against another CodeAnalysis
-                // version can fail to load some of its types. The ones that
-                // load still run, and the rest are reported.
-                Type[] types;
-                try { types = aAsm.GetTypes(); }
-                catch (ReflectionTypeLoadException ex)
+                var full = Path.GetFullPath(dllPath);
+                if (!_analyzerSets.TryGetValue(full, out var set))
                 {
-                    types = ex.Types.Where(t => t != null).ToArray()!;
-                    var reasons = ex.LoaderExceptions.Where(e => e != null).Select(e => e!.Message).Distinct().Take(3);
-                    results.Add(AnalyzerProblem(name, $"some analyzers could not be loaded: {string.Join(" | ", reasons)}"));
+                    set = LoadAnalyzerSet(full);
+                    _analyzerSets[full] = set;
                 }
-                var analyzers = types
-                    .Where(t => !t.IsAbstract && _diagnosticAnalyzerType.IsAssignableFrom(t))
-                    .Select(t => Activator.CreateInstance(t)
-                        ?? throw new InvalidOperationException($"Could not construct analyzer '{t.FullName}'."))
-                    .ToArray();
-                if (analyzers.Length == 0)
-                    throw new InvalidOperationException($"'{dllPath}' contains no AL diagnostic analyzers that load.");
+                var (analyzers, loadProblem) = set;
+                if (loadProblem != null) results.Add(AnalyzerProblem(name, loadProblem));
                 // One run per assembly: the analysis binds the code once for
                 // all of its analyzers.
                 results.AddRange(RunAnalyzerBatch(comp, analyzers, tree, anyTree));
@@ -1327,6 +1327,43 @@ internal class CodeAnalysisBridge
             }
         }
         return results;
+    }
+
+    // Analyzer instances per assembly path, made once and reused like the
+    // assembly itself. The AnalyzerManager of CodeAnalysis is static and keeps
+    // an entry for every analyzer instance it has run, and that entry keeps
+    // the compilations the instance analyzed. New instances per request kept
+    // every past analysis alive, about 80 MB each on a 500 file project.
+    private readonly Dictionary<string, (object[] Analyzers, string? Problem)> _analyzerSets = new(PathComparer);
+
+    /// <summary>Instances created by the analyzer cache, for a test to read.</summary>
+    private long _analyzerInstancesCreated;
+
+    private (object[] Analyzers, string? Problem) LoadAnalyzerSet(string dllPath)
+    {
+        _loadContext.AddFolder(Path.GetDirectoryName(dllPath)!);
+        var aAsm = _loadContext.LoadFromAssemblyPath(dllPath);
+        // An analyzer assembly built against another CodeAnalysis version can
+        // fail to load some of its types. The ones that load still run, and
+        // the rest are reported on every request.
+        Type[] types;
+        string? problem = null;
+        try { types = aAsm.GetTypes(); }
+        catch (ReflectionTypeLoadException ex)
+        {
+            types = ex.Types.Where(t => t != null).ToArray()!;
+            var reasons = ex.LoaderExceptions.Where(e => e != null).Select(e => e!.Message).Distinct().Take(3);
+            problem = $"some analyzers could not be loaded: {string.Join(" | ", reasons)}";
+        }
+        var analyzers = types
+            .Where(t => !t.IsAbstract && _diagnosticAnalyzerType!.IsAssignableFrom(t))
+            .Select(t => Activator.CreateInstance(t)
+                ?? throw new InvalidOperationException($"Could not construct analyzer '{t.FullName}'."))
+            .ToArray();
+        if (analyzers.Length == 0)
+            throw new InvalidOperationException($"'{dllPath}' contains no AL diagnostic analyzers that load.");
+        _analyzerInstancesCreated += analyzers.Length;
+        return (analyzers, problem);
     }
 
     /// <summary>A warning at the top of the file that names an analyzer that did not run fully.</summary>

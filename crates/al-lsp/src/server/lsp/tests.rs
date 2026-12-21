@@ -263,6 +263,119 @@ mod document_close_generation_tests {
             .find_by_object_name("Package Customer")
             .is_none());
     }
+
+    /// Open `text` over a saved file in a project scoped server, apply
+    /// `edit` as a full change when given, close it, and say whether the
+    /// close scheduled a whole project analysis.
+    async fn close_schedules_project_analysis(text: &str, edit: Option<&str>) -> bool {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Saved.Codeunit.al");
+        std::fs::write(&path, SAVED_CODEUNIT).unwrap();
+        let uri = Url::from_file_path(&path).unwrap();
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), text.to_string(), 1)
+            .unwrap();
+        if let Some(edit) = edit {
+            server
+                .workspace
+                .documents
+                .apply_versioned_changes_and_get(
+                    &uri,
+                    2,
+                    &[al_source::documents::TextChange {
+                        range: None,
+                        text: edit.to_string(),
+                    }],
+                )
+                .unwrap();
+        }
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri },
+            })
+            .await;
+        let scheduled = server.project_semantic_task.lock().await.take();
+        if let Some((task, _)) = &scheduled {
+            task.abort();
+        }
+        scheduled.is_some()
+    }
+
+    const SAVED_CODEUNIT: &str = "codeunit 50100 \"Saved\" { }\n";
+
+    /// Every close started a whole project analysis, also of a file that was
+    /// only looked at. On a 500 file project each one took seconds of
+    /// compiler time.
+    #[tokio::test]
+    async fn closing_an_unedited_buffer_with_the_saved_text_starts_no_project_analysis() {
+        assert!(!close_schedules_project_analysis(SAVED_CODEUNIT, None).await);
+    }
+
+    /// Closing a buffer with unsaved text brings the project findings back to
+    /// the saved text, so it still analyzes the project.
+    #[tokio::test]
+    async fn closing_a_buffer_with_unsaved_text_starts_a_project_analysis() {
+        assert!(close_schedules_project_analysis("codeunit 50100 \"Unsaved\" { }\n", None).await);
+    }
+
+    /// An edit that was undone before the close may have reached a project
+    /// pass in between, so the close analyzes the project again.
+    #[tokio::test]
+    async fn closing_a_buffer_edited_back_to_the_saved_text_starts_a_project_analysis() {
+        assert!(close_schedules_project_analysis(SAVED_CODEUNIT, Some(SAVED_CODEUNIT)).await);
+    }
+}
+
+mod project_semantic_schedule_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn pending_flag(server: &AlLsp) -> Arc<AtomicBool> {
+        let slot = server.project_semantic_task.lock().await;
+        Arc::clone(&slot.as_ref().expect("a pass is scheduled").1)
+    }
+
+    /// A pass that was scheduled while another ran started beside it once its
+    /// delay passed, so closes a few seconds apart ran up to 9 passes at once
+    /// on a 500 file project. Now a request waits for the running pass, and a
+    /// newer request replaces it while it waits.
+    #[tokio::test]
+    async fn a_project_analysis_request_waits_for_the_running_pass_and_a_newer_one_replaces_it() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let running = server.project_semantic_running.lock().await;
+        let short = std::time::Duration::from_millis(1);
+        let settle = std::time::Duration::from_millis(50);
+
+        server.schedule_project_semantic(short).await;
+        let first = pending_flag(server).await;
+        tokio::time::sleep(settle).await;
+        assert!(
+            !first.load(Ordering::Acquire),
+            "a pass started while another pass was running"
+        );
+
+        server.schedule_project_semantic(short).await;
+        let second = pending_flag(server).await;
+        tokio::time::sleep(settle).await;
+        drop(running);
+        tokio::time::sleep(settle).await;
+
+        assert!(
+            !first.load(Ordering::Acquire),
+            "the replaced request still started"
+        );
+        assert!(
+            second.load(Ordering::Acquire),
+            "the newest request did not start after the running pass ended"
+        );
+    }
 }
 
 mod runnables_tests {

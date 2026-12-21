@@ -238,10 +238,34 @@ pub(crate) fn coherent_entries(
         });
     }
 
+    #[cfg(test)]
+    tests::change_generation_during_read(workspace);
     if workspace.generation_revision() != revision {
         return Err(WorkspaceSourceError::GenerationChanged);
     }
     Ok(entries)
+}
+
+/// How many times [`coherent_entries_retrying`] reads the index. The read
+/// copies no text or tree and takes milliseconds, so an open, close or edit
+/// that lands during one read is over before the next.
+const COHERENT_READ_ATTEMPTS: usize = 3;
+
+/// [`coherent_entries`], read again when the workspace changed during the
+/// read. A didOpen or didClose bumps the generation, and an editor asks for
+/// code lenses right after one, so a single read failed those requests.
+pub(crate) fn coherent_entries_retrying(
+    workspace: &Workspace,
+) -> Result<Vec<al_workspace::IndexedFile>, WorkspaceSourceError> {
+    let mut attempt = 1;
+    loop {
+        match coherent_entries(workspace) {
+            Err(WorkspaceSourceError::GenerationChanged) if attempt < COHERENT_READ_ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn validate_object_source(
@@ -350,6 +374,56 @@ fn validate_declaration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CHANGES_DURING_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Stands in for a didOpen or didClose that lands while
+    /// [`coherent_entries`] reads, for as many reads as the test set.
+    pub(super) fn change_generation_during_read(workspace: &Workspace) {
+        CHANGES_DURING_READ.with(|left| {
+            if left.get() > 0 {
+                left.set(left.get() - 1);
+                workspace.mark_generation_changed();
+            }
+        });
+    }
+
+    fn one_file_workspace() -> Workspace {
+        let workspace = Workspace::new();
+        workspace.file_index.add_file(
+            PathBuf::from("/project/Good.al"),
+            "codeunit 50101 Good { procedure Run() begin end; }".to_string(),
+        );
+        workspace
+    }
+
+    #[test]
+    fn a_change_during_one_read_is_read_again() {
+        let workspace = one_file_workspace();
+        CHANGES_DURING_READ.with(|left| left.set(1));
+        let entries = coherent_entries_retrying(&workspace).expect("second read must succeed");
+        assert_eq!(entries.len(), 1);
+
+        CHANGES_DURING_READ.with(|left| left.set(1));
+        assert!(matches!(
+            coherent_entries(&workspace),
+            Err(WorkspaceSourceError::GenerationChanged)
+        ));
+    }
+
+    #[test]
+    fn changes_during_every_read_still_fail() {
+        let workspace = one_file_workspace();
+        CHANGES_DURING_READ.with(|left| left.set(COHERENT_READ_ATTEMPTS));
+        assert!(matches!(
+            coherent_entries_retrying(&workspace),
+            Err(WorkspaceSourceError::GenerationChanged)
+        ));
+        CHANGES_DURING_READ.with(|left| left.set(0));
+    }
 
     /// One broken scratch file must not take the whole workspace query down.
     #[test]

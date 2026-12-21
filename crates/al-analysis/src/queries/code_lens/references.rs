@@ -150,8 +150,8 @@ pub(super) fn reference_counts_per_file(
     current_uri: &Url,
     proc_names: &[&str],
 ) -> Result<Option<HashMap<BindKey, usize>>, String> {
-    let entries =
-        crate::workspace_sources::coherent_entries(workspace).map_err(|e| e.to_string())?;
+    let entries = crate::workspace_sources::coherent_entries_retrying(workspace)
+        .map_err(|e| e.to_string())?;
     let current_path = current_uri.to_file_path().ok();
     let indexed = entries
         .iter()

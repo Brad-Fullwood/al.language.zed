@@ -1124,7 +1124,9 @@ impl SemanticBridge {
     }
 
     /// The runtime's counters, for tests: `projectListings` counts how often
-    /// a project folder was listed for its `.al` files.
+    /// a project folder was listed for its `.al` files,
+    /// `analyzerInstancesCreated` how many analyzer objects were made, and
+    /// `managedHeapBytes` the managed heap after a full collection.
     pub async fn stats(&self) -> Result<serde_json::Value, SemanticError> {
         self.call("stats", serde_json::Value::Null).await
     }
