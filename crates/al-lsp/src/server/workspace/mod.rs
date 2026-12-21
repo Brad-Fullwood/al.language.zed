@@ -465,9 +465,6 @@ pub(crate) async fn initialize_workspace(
             start.send_replace(Some(true));
         }
         publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
-        if let Some(published) = &diagnostic_state.startup_published {
-            published.send_replace(true);
-        }
     }
 
     if let Some((project, deps)) = download_prompt {

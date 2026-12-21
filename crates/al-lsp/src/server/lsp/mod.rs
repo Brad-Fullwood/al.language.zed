@@ -340,9 +340,6 @@ pub struct AlServer {
     /// `None` in unit tests unless a test sets one, so they write nothing to
     /// the user's data directory.
     pub(crate) compiler_results_data: std::sync::Mutex<Option<std::path::PathBuf>>,
-    /// Set once workspace initialization has sent its first native project
-    /// publish, or has ended without one.
-    pub(crate) startup_project_published: Arc<watch::Sender<bool>>,
     /// The trust fingerprint this server's configuration was gated at, and
     /// the probing stamp and analyzers its semantic passes reuse.
     pub(crate) trust_cache: Arc<crate::server::trust_cache::TrustCache>,
@@ -469,7 +466,6 @@ impl AlServer {
             } else {
                 al_project::project::user_data_dir()
             }),
-            startup_project_published: Arc::new(watch::channel(false).0),
             trust_cache: Arc::default(),
             watched: std::sync::Mutex::default(),
             code_action_cancels: std::sync::Mutex::default(),
@@ -511,7 +507,6 @@ impl AlServer {
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
             project_pass_start: None,
-            startup_published: None,
         }
     }
 
@@ -1415,7 +1410,6 @@ impl LanguageServer for AlLsp {
         let (start_pass, mut pass_may_start) = watch::channel(None);
         let start_pass = Arc::new(start_pass);
         diagnostic_state.project_pass_start = Some(Arc::clone(&start_pass));
-        diagnostic_state.startup_published = Some(Arc::clone(&self.startup_project_published));
         let server = Arc::clone(&self.0);
         let handle = tokio::spawn(async move {
             // Publish Ready as soon as a complete pre-download generation
@@ -1443,8 +1437,6 @@ impl LanguageServer for AlLsp {
                     }
                     unset
                 });
-                // An init that returned before its project publish.
-                server.startup_project_published.send_replace(true);
             };
             // The project's compiler and analyzer findings, for every file.
             // The pass starts once the workspace is up and runs while the

@@ -34,8 +34,6 @@ pub(crate) struct DiagnosticPublicationState {
     /// when the semantic cache is reset, so the pass runs next to the native
     /// project publish. `Some(false)` means it does not run.
     pub(crate) project_pass_start: Option<std::sync::Arc<tokio::sync::watch::Sender<Option<bool>>>>,
-    /// Set to `true` once the startup's native project publish has finished.
-    pub(crate) startup_published: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1784,21 +1782,14 @@ async fn show_stored_compiler_results(
         sent.forget(uri.as_str());
         server.workspace_diagnostic_uris.lock().await.insert(uri);
     }
-    // The project publish of the startup may have sent some lists before the
-    // stored results were in the cache. This one sends only the lists that
-    // changed. It waits until that publish has finished: run next to it, it
-    // met the workspace while the editor still changed it, and its partial
-    // result cleared the lists sent above and showed a false AL-NC000 error.
+    // The project publish of the startup may have sent its lists already. This
+    // one shares its native pass and sends only the lists that changed.
     let workspace = Arc::clone(&server.workspace);
     let client = server.client.clone();
     let semantic_cache = Arc::clone(&server.semantic_diagnostic_cache);
     let published_uris = Arc::clone(&server.workspace_diagnostic_uris);
     let session = server.session.clone();
-    let mut startup_published = server.startup_project_published.subscribe();
     tokio::spawn(async move {
-        if startup_published.wait_for(|done| *done).await.is_err() {
-            return;
-        }
         publish_workspace_diagnostics_parts(
             workspace,
             client,
@@ -3298,30 +3289,6 @@ mod tests {
         // finding before any native pass ran.
         let early = sent.sent().await;
         assert_eq!(early.first(), Some(&(first_uri.clone(), 1)), "{early:?}");
-
-        // The workspace holds no indexed file yet, as at a startup whose
-        // native project publish has not finished. A native publish now
-        // would clear the stored finding, so none runs until that publish
-        // has finished.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let before_startup_publish = sent.sent().await;
-        assert!(
-            before_startup_publish.is_empty(),
-            "a native publish ran before the startup publish finished: {before_startup_publish:?}"
-        );
-        server.startup_project_published.send_replace(true);
-        let mut after = Vec::new();
-        for _ in 0..50 {
-            after.extend(sent.sent().await);
-            if !after.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            after.iter().any(|(uri, _)| uri == &first_uri),
-            "the native publish runs once the startup publish finished: {after:?}"
-        );
 
         // The pass ended without a result for the first file.
         drop_unreplaced_disk_results(server, loaded).await;
