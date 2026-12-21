@@ -3285,6 +3285,8 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
 #[cfg(test)]
 mod code_lens_tests;
 #[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
 mod review_a2_tests;
 #[cfg(test)]
 mod tests;
