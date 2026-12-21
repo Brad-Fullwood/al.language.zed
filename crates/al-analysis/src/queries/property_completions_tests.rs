@@ -293,6 +293,31 @@ fn an_analysis_view_offers_its_properties_and_no_globals() {
 }
 
 #[test]
+fn a_permission_set_extension_offers_its_properties() {
+    let items =
+        complete("permissionsetextension 50101 BasicExt extends \"D365 BASIC\"\n{\n    <|>\n}\n");
+    assert!(
+        has(&items, "Permissions") && has(&items, "IncludedPermissionSets"),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+#[test]
+fn an_object_reference_offers_objects_of_the_project() {
+    let workspace = Workspace::new();
+    workspace.file_index.add_file(
+        std::path::PathBuf::from("/test/src/LogList.Page.al"),
+        "page 50102 \"Log List\"\n{\n}\n".to_string(),
+    );
+    let items = complete_in(
+        &workspace,
+        "table 50101 Log\n{\n    DrillDownPageId = <|>\n}\n",
+    );
+    assert!(has(&items, "Log List"), "{:?}", labels(&items));
+}
+
+#[test]
 fn a_value_in_an_unknown_block_offers_no_globals() {
     let items = complete(
         "page 50101 Entries\n{\n    futureblock(A)\n    {\n        Caption = <|>\n    }\n}\n",

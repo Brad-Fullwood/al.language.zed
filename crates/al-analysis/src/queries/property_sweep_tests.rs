@@ -32,14 +32,42 @@ const GLOBALS: [&str; 5] = [
 #[derive(Default)]
 struct Sweep {
     positions: usize,
-    /// Lines inside parentheses, such as the rest of a `where` clause.
+    /// Lines that continue the statement above, such as the rest of a
+    /// `where` clause.
     continuation_lines: usize,
+    /// Property name positions (the line cut back to its indentation).
+    name_positions: usize,
     /// Lines shaped like a property that the position detector refused.
     not_detected: Vec<String>,
     by_property: BTreeMap<String, usize>,
     empty_by_parser: BTreeMap<String, usize>,
     globals: Vec<String>,
     missing_written_value: Vec<String>,
+    missing_written_name: Vec<String>,
+}
+
+/// The line starts a statement: the code line above ends with `;`, `{`
+/// or `}`. Comment and directive lines are passed over.
+fn starts_statement(lines: &[&str], index: usize) -> bool {
+    lines[..index]
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
+        .is_none_or(|line| {
+            let code = line.split("//").next().unwrap_or(line).trim_end();
+            code.ends_with(';') || code.ends_with('{') || code.ends_with('}')
+        })
+}
+
+/// Every table that declares the property marks it deprecated.
+fn deprecated_everywhere(name: &str) -> bool {
+    property_catalog()
+        .contexts
+        .values()
+        .flatten()
+        .filter(|info| info.name.eq_ignore_ascii_case(name))
+        .all(|info| info.deprecated.is_some())
 }
 
 fn al_files(dir: &Path) -> Vec<PathBuf> {
@@ -96,6 +124,10 @@ fn parsers_of(name: &str) -> Vec<String> {
 
 fn sweep(dir: &Path) -> Sweep {
     let workspace = Workspace::new();
+    workspace
+        .file_index
+        .scan(dir)
+        .expect("scan the project folder");
     let files: Vec<(Url, String)> = al_files(dir)
         .into_iter()
         .map(|path| {
@@ -128,12 +160,7 @@ fn sweep(dir: &Path) -> Sweep {
             let offset = line_start + cut;
             // `Type = const(Item)` on a continuation line of a `where` clause
             // is a field filter.
-            let is_value = |text: &str| {
-                matches!(property_position_at(text, offset),
-                    Some(PropertyPosition::Value { property, .. })
-                        if property.eq_ignore_ascii_case(name))
-            };
-            if !is_value(text) {
+            if !starts_statement(&lines, index) {
                 result.continuation_lines += 1;
                 continue;
             }
@@ -186,6 +213,44 @@ fn sweep(dir: &Path) -> Sweep {
                     .missing_written_value
                     .push(format!("{where_} {name} = {written}"));
             }
+
+            // The same line cut back to its indentation is a name position.
+            let indent = line.len() - line.trim_start().len();
+            let mut edited: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            edited[index] = line[..indent].to_string();
+            let edited = edited.join("\n");
+            if !matches!(
+                property_position_at(&edited, line_start + indent),
+                Some(PropertyPosition::Name { .. })
+            ) {
+                result
+                    .not_detected
+                    .push(format!("{where_} name position of {name}"));
+                continue;
+            }
+            workspace.documents.open(uri.clone(), edited).unwrap();
+            let position = Position {
+                line: index as u32,
+                character: indent as u32,
+            };
+            let items = completions_native(&workspace, uri, position).unwrap();
+            workspace.documents.open(uri.clone(), text.clone()).unwrap();
+            result.name_positions += 1;
+            let offered = |label: &str| {
+                items
+                    .iter()
+                    .any(|item| item.label.eq_ignore_ascii_case(label))
+            };
+            for global in GLOBALS {
+                if offered(global) {
+                    result
+                        .globals
+                        .push(format!("{where_} name position offered {global}"));
+                }
+            }
+            if !offered(name) && !deprecated_everywhere(name) {
+                result.missing_written_name.push(format!("{where_} {name}"));
+            }
         }
     }
     result
@@ -194,6 +259,7 @@ fn sweep(dir: &Path) -> Sweep {
 fn print(sweep: &Sweep) {
     eprintln!("positions: {}", sweep.positions);
     eprintln!("continuation lines skipped: {}", sweep.continuation_lines);
+    eprintln!("name positions: {}", sweep.name_positions);
     eprintln!("by property: {:?}", sweep.by_property);
     eprintln!("empty answers by parser: {:?}", sweep.empty_by_parser);
     eprintln!(
@@ -206,6 +272,11 @@ fn print(sweep: &Sweep) {
         "written value missing: {} {:#?}",
         sweep.missing_written_value.len(),
         sweep.missing_written_value
+    );
+    eprintln!(
+        "written name missing: {} {:#?}",
+        sweep.missing_written_name.len(),
+        sweep.missing_written_name
     );
 }
 
@@ -223,6 +294,11 @@ fn assert_clean(sweep: &Sweep) {
         sweep.missing_written_value
     );
     assert!(
+        sweep.missing_written_name.is_empty(),
+        "written names missing: {:#?}",
+        sweep.missing_written_name
+    );
+    assert!(
         sweep.not_detected.is_empty(),
         "property lines not detected: {:#?}",
         sweep.not_detected
@@ -235,6 +311,15 @@ fn property_sweep_fixture_project() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../al-test-harness/data/test_al_project/src");
     let sweep = sweep(&dir);
     assert!(sweep.positions >= 50, "only {} positions", sweep.positions);
+    assert!(
+        sweep.name_positions >= 50,
+        "only {} name positions",
+        sweep.name_positions
+    );
+    assert_eq!(
+        sweep.continuation_lines, 0,
+        "the fixture has no where clauses"
+    );
     assert_clean(&sweep);
 }
 

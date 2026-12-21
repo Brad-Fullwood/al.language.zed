@@ -200,7 +200,10 @@ impl Container {
                 "dotnet" => (&[], vec!["assembly"]),
                 _ => return None,
             };
-            let modification = if is_extension && object != "reportextension" {
+            // reportextension and permissionsetextension have property tables
+            // of their own.
+            let own_table = matches!(object, "reportextension" | "permissionsetextension");
+            let modification = if is_extension && !own_table {
                 Modification::Extension
             } else {
                 Modification::Owner
