@@ -275,12 +275,13 @@ mod deadline_extension_tests {
     }
 }
 
-/// A fresh empty directory under the system temp dir, removed by the OS later.
+/// A fresh empty directory under the system temp dir, removed when the test process exits.
 /// al-protocol has no `tempfile` dependency and a test needs only this.
 fn scratch_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("al-protocol-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    al_types::remove_at_exit(&dir);
     dir
 }
 

@@ -97,7 +97,23 @@ mod tests {
 
     const EXT: &str = "0.4.0+git.aaaaaaaaaaaa";
 
-    fn work_dir(name: &str, stamp: Option<&str>, binary: bool) -> std::path::PathBuf {
+    /// Removed when the test ends, also when it fails.
+    struct WorkDir(std::path::PathBuf);
+
+    impl std::ops::Deref for WorkDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for WorkDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn work_dir(name: &str, stamp: Option<&str>, binary: bool) -> WorkDir {
         let dir = std::env::temp_dir().join(format!("al-dev-binary-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(DEV_DIR)).unwrap();
@@ -107,7 +123,7 @@ mod tests {
         if let Some(stamp) = stamp {
             fs::write(dir.join(DEV_DIR).join(BUILD_FILE), format!("{stamp}\n")).unwrap();
         }
-        dir
+        WorkDir(dir)
     }
 
     #[test]

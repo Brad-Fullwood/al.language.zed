@@ -25,6 +25,7 @@ use al_test_harness::{
 fn private_runtime_dir(tag: &str) -> PathBuf {
     let dir = PathBuf::from(format!("/tmp/al-dl-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(dir.join("al-lsp")).expect("create the private runtime directory");
+    al_types::remove_at_exit(&dir);
     dir
 }
 

@@ -498,6 +498,7 @@ mod workspace_lifecycle_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        al_types::remove_at_exit(&dir);
         dir
     }
 

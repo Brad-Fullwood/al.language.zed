@@ -1379,8 +1379,7 @@ fn unit_test_result_path(project_root: &std::path::Path) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     project_root.hash(&mut hasher);
-    std::env::temp_dir()
-        .join(format!("al-lsp-unit-{}", std::process::id()))
+    crate::server::daemon::unit_test_data_dir()
         .join(format!("{:016x}", hasher.finish()))
         .join("test-results.json")
 }

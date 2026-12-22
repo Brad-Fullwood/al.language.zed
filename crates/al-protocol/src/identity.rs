@@ -301,6 +301,7 @@ mod tests {
     fn temp_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("al-identity-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test dir");
+        al_types::remove_at_exit(&dir);
         let path = dir.join(tag);
         std::fs::write(&path, bytes).expect("write");
         path

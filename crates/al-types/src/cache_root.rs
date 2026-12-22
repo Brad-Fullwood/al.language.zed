@@ -19,9 +19,14 @@ pub const CACHE_DIR_ENV: &str = "AL_LSP_CACHE_DIR";
 pub fn cache_root() -> Option<PathBuf> {
     let env = std::env::var_os(CACHE_DIR_ENV);
     if env.as_ref().is_none_or(|v| v.is_empty()) && is_cargo_test_binary() {
-        return Some(
-            std::env::temp_dir().join(format!("al-lsp-test-cache-{}", std::process::id())),
-        );
+        static TEST_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = TEST_CACHE.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("al-lsp-test-cache-{}", std::process::id()));
+            crate::remove_at_exit(&dir);
+            dir
+        });
+        return Some(dir.clone());
     }
     resolve(env, dirs::cache_dir())
 }

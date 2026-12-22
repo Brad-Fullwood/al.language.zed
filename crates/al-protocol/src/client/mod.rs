@@ -1760,11 +1760,10 @@ mod startup_error_tests {
 
     fn unique_sock() -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join("al-protocol-test");
+        let dir = std::env::temp_dir().join(format!("al-protocol-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test");
-        let sock = dir.join(format!("test-{}-{}.sock", std::process::id(), n));
-        let _ = std::fs::remove_file(&sock);
-        sock
+        al_types::remove_at_exit(&dir);
+        dir.join(format!("{n}.sock"))
     }
 
     fn mock_daemon(
@@ -2946,13 +2945,11 @@ mod startup_error_tests {
 
     fn unique_dir(tag: &str) -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "al-protocol-bin-test/{}-{}-{}",
-            tag,
-            std::process::id(),
-            n
-        ));
+        let root =
+            std::env::temp_dir().join(format!("al-protocol-bin-test-{}", std::process::id()));
+        let dir = root.join(format!("{tag}-{n}"));
         std::fs::create_dir_all(&dir).expect("test dir");
+        al_types::remove_at_exit(&root);
         dir
     }
 

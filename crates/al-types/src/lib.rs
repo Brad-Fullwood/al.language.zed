@@ -14,6 +14,8 @@ pub mod procedure;
 pub mod profile_timing;
 pub mod profiler;
 pub mod regular_file;
+#[doc(hidden)]
+pub mod test_dirs;
 pub mod test_result;
 
 pub use app::AppDependency;
@@ -24,6 +26,8 @@ pub use filename::{app_package_filename, sanitize_filename_component};
 pub use jsonc::{strip_json_comments, strip_trailing_commas};
 pub use procedure::ProcedureSource;
 pub use profiler::{ProfilerHint, ProfilerSession, MAX_PROFILE_FILE_BYTES};
+#[doc(hidden)]
+pub use test_dirs::remove_at_exit;
 pub use test_result::{
     PersistenceError, TestCodeunitResult, TestFailureKind, TestMethodResult, TestRunRecord,
     TestStatus,

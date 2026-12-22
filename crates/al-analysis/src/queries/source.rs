@@ -2291,9 +2291,10 @@ page 50110 "Ship Setup Card"
     #[test]
     fn source_reports_one_project_relative_path_from_both_exits() {
         let ws = al_workspace::Workspace::new();
-        std::fs::create_dir_all("/tmp/al-source-range-test/src").ok();
-        std::fs::write("/tmp/al-source-range-test/app.json", "{}").ok();
-        let path = PathBuf::from("/tmp/al-source-range-test/src/Shipment.al");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("app.json"), "{}").unwrap();
+        let path = project.path().join("src/Shipment.al");
         ws.file_index.add_file(
             path.clone(),
             r#"codeunit 50100 "Shipment Helper"

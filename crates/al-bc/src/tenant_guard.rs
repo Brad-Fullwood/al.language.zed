@@ -297,6 +297,7 @@ pub fn install_test_registry() -> &'static str {
             r#"{{"tenants":{{"{TEST_DEMO_TENANT}":{{"name":"CDX","kind":"demo"}},"{TEST_UNSIGNED_TENANT}":{{"name":"Unsigned","kind":"demo"}},"{TEST_CUSTOMER_TENANT}":{{"name":"Test customer","kind":"customer"}}}}}}"#
         );
         std::fs::write(&path, body).expect("write the test registry");
+        al_types::remove_at_exit(&path);
         path
     });
     set_registry_override(path);
@@ -605,6 +606,7 @@ mod tests {
         })
         .await;
         assert!(typed.is_ok());
-        std::mem::forget(dir);
+        // Tests that run beside this one read the registry the override names.
+        al_types::remove_at_exit(&dir.keep());
     }
 }

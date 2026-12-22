@@ -2843,7 +2843,9 @@ pub(crate) enum DaemonWorkspaceInitError {
 /// One folder per test process under the system temp dir.
 #[cfg(test)]
 pub(crate) fn unit_test_data_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("al-lsp-unit-{}", std::process::id()))
+    let dir = std::env::temp_dir().join(format!("al-lsp-unit-{}", std::process::id()));
+    al_types::remove_at_exit(&dir);
+    dir
 }
 
 /// The dependency source summary store for the project at `project_root`.

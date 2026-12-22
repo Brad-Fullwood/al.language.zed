@@ -1092,9 +1092,8 @@ codeunit 50101 "Second CU"
             .expect("open");
         *ws.test_results.write().unwrap_or_else(|e| e.into_inner()) =
             Some(std::sync::Arc::new(store));
-        // Keep the tempdir alive for the lifetime of the test by leaking
-        // it; the OS reclaims on process exit.
-        std::mem::forget(dir);
+        // The returned workspace uses the store, so the folder stays until exit.
+        al_types::remove_at_exit(&dir.keep());
         ws
     }
 

@@ -437,6 +437,7 @@ dependencies = [
  "al-protocol",
  "al-publish",
  "al-test",
+ "al-types",
  "al-workspace",
  "libc",
  "portable-pty",
