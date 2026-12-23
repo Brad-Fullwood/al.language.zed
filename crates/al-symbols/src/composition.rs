@@ -200,6 +200,7 @@ mod tests {
             properties: Vec::new(),
             permissions: Vec::new(),
             variables: Vec::new(),
+            data_item_tables: Vec::new(),
         }
     }
 
@@ -228,6 +229,7 @@ mod tests {
             properties: Vec::new(),
             permissions: Vec::new(),
             variables: Vec::new(),
+            data_item_tables: Vec::new(),
         }
     }
 
@@ -266,6 +268,7 @@ mod tests {
             properties: Vec::new(),
             permissions: Vec::new(),
             variables: Vec::new(),
+            data_item_tables: Vec::new(),
         }
     }
 

@@ -305,6 +305,46 @@ end;
     );
 }
 
+/// Base Application 28.3 declares 1,155 variables by their full name.
+#[test]
+fn a_variable_type_with_a_namespace_or_in_an_array_keeps_its_object() {
+    let source = r#"codeunit 50100 Test
+{
+    procedure DoWork(var Header: Record Microsoft.Sales.Document."Sales Header" temporary)
+    var
+        Items: array[5] of Record Microsoft.Inventory.Item.Item;
+        Lines: array[2] of Record "Sales Line" temporary;
+        Post: Codeunit Microsoft.Sales.Posting."Sales-Post";
+        Names: array[3] of Text[50];
+    begin
+    end;
+}
+"#;
+    let result = al_syntax::AlParser::parse_quick(source);
+    let sorted = |types: HashMap<String, String>| {
+        let mut types: Vec<_> = types.into_iter().collect();
+        types.sort();
+        types
+    };
+    let pair = |name: &str, object: &str| (name.to_string(), object.to_string());
+    assert_eq!(
+        sorted(extract_procedure_var_types(&result.tree, source, "DoWork")),
+        [
+            pair("header", "Sales Header"),
+            pair("items", "Item"),
+            pair("lines", "Sales Line"),
+        ]
+    );
+    assert_eq!(
+        sorted(extract_procedure_object_var_types(
+            &result.tree,
+            source,
+            "DoWork"
+        )),
+        [pair("post", "Sales-Post")]
+    );
+}
+
 #[test]
 fn extract_object_var_types_finds_codeunit_and_page_and_report_vars() {
     let source = r#"codeunit 50100 "Test CU"

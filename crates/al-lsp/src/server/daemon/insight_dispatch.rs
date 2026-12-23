@@ -390,10 +390,19 @@ pub(super) fn dispatch_table_impact(
     if let Err(error) = workspace.get_or_build_call_graph() {
         return graph_build_error(id, "tableImpact", error);
     }
+    let packages = match workspace.get_or_build_dependency_source_index() {
+        Ok(packages) => packages,
+        Err(error) => return graph_build_error(id, "tableImpact", error.into()),
+    };
     let mut result = al_insight::analysis::table_impact(&workspace.symbols, table);
-    al_insight::analysis::add_workspace_local_record_variables(
+    al_insight::analysis::add_workspace_source_uses(&mut result, &workspace.file_index, table);
+    al_insight::analysis::add_package_source_uses(
         &mut result,
-        &workspace.file_index,
+        &workspace.symbols,
+        packages
+            .files()
+            .into_iter()
+            .flat_map(|(_, file)| file.objects.iter()),
         table,
     );
     if result.total_impacts == 0 {

@@ -401,13 +401,7 @@ impl<'a> File<'a> {
             .get_by_name(page)
             .into_iter()
             .filter(|entry| entry.kind == al_symbols::ObjectKind::Page)
-            .find_map(|entry| {
-                entry
-                    .properties
-                    .iter()
-                    .find(|property| same_name(&property.name, "SourceTable"))
-                    .map(|property| al_syntax::clean_identifier(&property.value))
-            })
+            .find_map(|entry| self.workspace.symbols.table_property(&entry, "SourceTable"))
     }
 
     /// Whether the name at `node` is an argument that names a field of the

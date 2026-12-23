@@ -272,7 +272,7 @@ checks an existing file and `diff` compares two files.
 The native engine supports workflows that a generic editor action does not cover.
 
 - Impact analysis: ask what consumes `Customer`, `Customer."Credit Limit"`, `Sales-Post.PostDocument`, or another object/member symbol.
-- Table impact: see record variables, record parameters, table relations, extensions, and consuming objects grouped by table.
+- Table impact: see record variables, record parameters, source tables, data items, table relations, FlowField formulas, `Database::` references and extensions, grouped by object. Uses inside a procedure body need the source, which a package holds when its publisher ships it.
 - Event source resolution: resolve the publisher behind an `EventSubscriber`.
 - Subscriber discovery: find subscribers for an integration/business event.
 - Event tracing: follow publisher to subscriber chains, including multi-hop propagation trees.
