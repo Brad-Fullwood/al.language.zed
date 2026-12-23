@@ -1477,12 +1477,14 @@ mod tests {
     }
 
     /// Two tenants the project lists, each with a cached sign-in file. No
-    /// real account uses these tenants.
-    async fn two_signed_in_tenants(root: &std::path::Path) -> (Workspace, [std::path::PathBuf; 2]) {
-        const FIRST: &str = "a3a3a3a3-0000-4000-8000-00000000c1f1";
-        const SECOND: &str = "a3a3a3a3-0000-4000-8000-00000000c1f2";
-        let ws = workspace_with_tenants(root, &[FIRST, SECOND]).await;
-        let files = [FIRST, SECOND].map(al_symbols::oauth::token_cache_path);
+    /// real account uses these tenants. The tests of one run share the cache
+    /// folder, so each test passes tenants of its own.
+    async fn two_signed_in_tenants(
+        root: &std::path::Path,
+        tenants: [&str; 2],
+    ) -> (Workspace, [std::path::PathBuf; 2]) {
+        let ws = workspace_with_tenants(root, &tenants).await;
+        let files = tenants.map(al_symbols::oauth::token_cache_path);
         for file in &files {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, b"{}").unwrap();
@@ -1545,7 +1547,14 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_tenant_selector_clears_no_sign_in() {
         let tmp = tempfile::tempdir().unwrap();
-        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        let (ws, files) = two_signed_in_tenants(
+            tmp.path(),
+            [
+                "a3a3a3a3-0000-4000-8000-00000000c1f1",
+                "a3a3a3a3-0000-4000-8000-00000000c1f2",
+            ],
+        )
+        .await;
         for tenant in [
             serde_json::json!(""),
             serde_json::json!("   "),
@@ -1591,7 +1600,14 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_authenticate_command_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let (ws, files) = two_signed_in_tenants(tmp.path()).await;
+        let (ws, files) = two_signed_in_tenants(
+            tmp.path(),
+            [
+                "a3a3a3a3-0000-4000-8000-00000000c1f4",
+                "a3a3a3a3-0000-4000-8000-00000000c1f5",
+            ],
+        )
+        .await;
         for cmd in [
             serde_json::json!("logout"),
             serde_json::json!("CLEAR"),
