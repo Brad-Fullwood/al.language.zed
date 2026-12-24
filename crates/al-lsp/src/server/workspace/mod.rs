@@ -1266,6 +1266,45 @@ pub(crate) fn effective_nuget_feeds(
     feeds
 }
 
+/// Give the packages already in `dest` their AL source, where Microsoft
+/// publishes the same build with it. See `al_symbols::source_upgrade`.
+pub(crate) async fn add_source_to_present_packages(
+    workspace: &al_workspace::Workspace,
+    project_root: &Path,
+    packages: &[PathBuf],
+    dest: &Path,
+) -> Vec<al_symbols::source_upgrade::SourceUpgrade> {
+    if refuse_symbol_download_into(project_root, dest).is_some() {
+        return Vec::new();
+    }
+    let (feeds, country) = {
+        let cfg = workspace.config.read().await;
+        (
+            map_nuget_feeds(&effective_nuget_feeds(&cfg)),
+            cfg.symbols_country_region.clone(),
+        )
+    };
+    let upgrades = match al_symbols::nuget::NuGetClient::new(feeds) {
+        Ok(client) => {
+            let client = client.with_country(country);
+            client.add_source(packages, dest).await
+        }
+        Err(error) => {
+            warn!(%error, "Cannot look for AL source: no usable NuGet feed");
+            Vec::new()
+        }
+    };
+    for upgrade in &upgrades {
+        match &upgrade.result {
+            Ok(()) => info!(package = %upgrade.name, "Package now holds AL source"),
+            Err(reason) => {
+                info!(package = %upgrade.name, %reason, "Package keeps declarations only")
+            }
+        }
+    }
+    upgrades
+}
+
 /// Download symbol packages from NuGet into the project's .alpackages directory.
 ///
 /// Returns paths to successfully downloaded .app files.
@@ -1388,7 +1427,25 @@ pub(crate) async fn download_symbols_command(
             return;
         }
     };
-    if deps.is_empty() {
+    // Before the early return: a project with every package present is the one
+    // that would otherwise never get the source.
+    let with_source = match source {
+        DownloadSource::NuGet => add_source_to_present_packages(
+            &server.workspace,
+            &project.root,
+            &project.packages,
+            &project.packages_dir,
+        )
+        .await
+        .iter()
+        .filter(|upgrade| upgrade.result.is_ok())
+        .count(),
+        DownloadSource::Server => 0,
+    };
+    if server.session.is_cancelled() {
+        return;
+    }
+    if deps.is_empty() && with_source == 0 {
         info!("All symbol dependencies are already satisfied");
         server
             .client
@@ -1402,17 +1459,19 @@ pub(crate) async fn download_symbols_command(
 
     let source_name = source.display_name();
 
-    server
-        .client
-        .show_message(
-            MessageType::INFO,
-            format!(
-                "Downloading {} symbol packages from {}...",
-                deps.len(),
-                source_name
-            ),
-        )
-        .await;
+    if !deps.is_empty() {
+        server
+            .client
+            .show_message(
+                MessageType::INFO,
+                format!(
+                    "Downloading {} symbol packages from {}...",
+                    deps.len(),
+                    source_name
+                ),
+            )
+            .await;
+    }
 
     let batch = download_dependency_closure(
         &server.workspace,
@@ -1442,7 +1501,7 @@ pub(crate) async fn download_symbols_command(
     }
     let packages = batch.paths;
 
-    if packages.is_empty() {
+    if packages.is_empty() && with_source == 0 {
         server
             .client
             .show_message(
@@ -1486,10 +1545,17 @@ pub(crate) async fn download_symbols_command(
         .client
         .show_message(
             MessageType::INFO,
-            format!(
-                "Downloaded {} packages from {} ({} symbols)",
-                loaded_count, source_name, symbol_count
-            ),
+            if with_source > 0 {
+                format!(
+                    "Downloaded {} packages from {source_name} and added AL source to {with_source} \
+                     ({symbol_count} symbols)",
+                    packages.len()
+                )
+            } else {
+                format!(
+                    "Downloaded {loaded_count} packages from {source_name} ({symbol_count} symbols)"
+                )
+            },
         )
         .await;
 }

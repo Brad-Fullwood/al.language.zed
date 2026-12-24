@@ -268,6 +268,16 @@ pub(crate) fn read_downloaded_manifest(
     read_manifest(&mut archive)
 }
 
+/// Size and CRC of the declarations, from the archive index. Equal for two
+/// packages of one build, whether or not they hold AL source.
+pub(crate) fn declarations_stamp(path: &std::path::Path) -> Result<(u64, u32), AppReaderError> {
+    let mut archive = open_app_archive(path)?;
+    let name = find_file_in_archive(&archive, "SymbolReference.json")
+        .ok_or(AppReaderError::NoSymbolReference)?;
+    let entry = archive.by_name(&name)?;
+    Ok((entry.size(), entry.crc32()))
+}
+
 /// Write the ordinary app inside a ready to run package to `out`.
 ///
 /// Microsoft ships its large apps from version 26 as an outer `.app` that holds

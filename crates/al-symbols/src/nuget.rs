@@ -123,7 +123,7 @@ impl Default for NuGetFeed {
 pub use al_types::AppDependency;
 
 /// Well-known BC core package GUIDs that use special naming on the MSSymbols feed.
-const APPLICATION_APP_ID: &str = "c1335042-3002-4257-bf8a-75c898ccb1b8";
+pub(crate) const APPLICATION_APP_ID: &str = "c1335042-3002-4257-bf8a-75c898ccb1b8";
 const BASE_APPLICATION_APP_ID: &str = "437dbf0e-84ff-417a-965d-ed2bb9650972";
 const BUSINESS_FOUNDATION_APP_ID: &str = "f3552374-a1f2-4356-848e-196002525837";
 const SYSTEM_APPLICATION_APP_ID: &str = "63ca2fa4-4f03-4f2b-a480-172fef340d3f";
@@ -361,7 +361,17 @@ impl NuGetClient {
         let mut last_err = None;
         for feed in &self.feeds {
             let Some(id) = pkg.id_on(feed) else { continue };
-            match download(&self.client, &self.base_address_cache, feed, id, pkg, dest).await {
+            match download(
+                &self.client,
+                &self.base_address_cache,
+                feed,
+                id,
+                pkg,
+                dest,
+                false,
+            )
+            .await
+            {
                 Ok(path) => {
                     self.completed_downloads
                         .lock()
@@ -376,6 +386,38 @@ impl NuGetClient {
             }
         }
         Err(last_err.unwrap_or(NuGetError::NoBaseAddress))
+    }
+
+    pub(crate) fn has_source_feed(&self) -> bool {
+        self.feeds.iter().any(|feed| feed.microsoft_source)
+    }
+
+    /// Download the exact build of each app, for its country, from the feeds
+    /// that hold AL source. One result per app, in order.
+    pub(crate) async fn download_source_builds(
+        &self,
+        apps: &[(AppDependency, Option<String>)],
+        dest: &Path,
+    ) -> Vec<Result<PathBuf, NuGetError>> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
+        let downloads = apps.iter().map(|(app, country)| async move {
+            let country = country.as_deref().or(self.country.as_deref());
+            let pkg = resolve_dependencies(std::slice::from_ref(app), country).remove(0);
+            let (http, bases) = (&self.client, &self.base_address_cache);
+            crate::within_download_deadline(deadline, async {
+                let mut last = NuGetError::NoBaseAddress;
+                for feed in self.feeds.iter().filter(|feed| feed.microsoft_source) {
+                    let Some(id) = pkg.id_on(feed) else { continue };
+                    match download(http, bases, feed, id, &pkg, dest, true).await {
+                        Ok(path) => return Ok(path),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(last)
+            })
+            .await?
+        });
+        futures::future::join_all(downloads).await
     }
 
     /// Download all dependencies concurrently, trying each feed in order for each package.
@@ -420,6 +462,7 @@ async fn download(
     id: &str,
     pkg: &PackageRef,
     dest: &Path,
+    exact: bool,
 ) -> Result<PathBuf, NuGetError> {
     let cached = {
         let guard = cache
@@ -451,6 +494,12 @@ async fn download(
 
     let version = select_version(id, pkg.version.as_deref(), &version_index.versions)?;
     if pkg.version.as_deref() != Some(version.as_str()) {
+        if exact {
+            return Err(NuGetError::VersionNotFound {
+                id: id.to_string(),
+                version: pkg.version.clone().unwrap_or_default(),
+            });
+        }
         info!(
             requested = ?pkg.version,
             resolved = %version,
@@ -1209,6 +1258,68 @@ mod tests {
             paths.iter().all(|p| p.starts_with("/symbols/")),
             "{paths:?}"
         );
+    }
+
+    /// An app with `declarations`, and with an AL file when `source` is set.
+    fn microsoft_app(declarations: &str, source: bool) -> Vec<u8> {
+        let manifest = br#"<Package><App Id="aaaa" Name="Test" Publisher="Microsoft" Version="1.0.0.0"/></Package>"#;
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("NavxManifest.xml", manifest),
+            ("SymbolReference.json", declarations.as_bytes()),
+        ];
+        if source {
+            entries.push(("src/Test.al", b"codeunit 1 Test { }"));
+        }
+        let mut app = b"NAVX".to_vec();
+        app.extend_from_slice(&[0u8; 36]);
+        app.extend(zip_of(&entries));
+        app
+    }
+
+    /// Run the upgrade over one present package against one source feed.
+    /// Returns the outcome, the file afterwards and the names left in the folder.
+    async fn upgrade(present: &[u8], on_feed: &[u8]) -> (Vec<Result<(), String>>, Vec<u8>, usize) {
+        let server = wiremock::MockServer::start().await;
+        mount_feed(&server, "source", "microsoft.test.aaaa", on_feed).await;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Microsoft_Test_1.0.0.0.app");
+        std::fs::write(&path, present).unwrap();
+        let client = source_and_symbols_feeds(&server);
+        let done = client
+            .add_source(std::slice::from_ref(&path), folder.path())
+            .await;
+        (
+            done.into_iter().map(|upgrade| upgrade.result).collect(),
+            std::fs::read(&path).unwrap(),
+            std::fs::read_dir(folder.path()).unwrap().count(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_present_package_gets_the_source_of_its_own_build() {
+        let with_source = microsoft_app("{}", true);
+        let (done, file, left) = upgrade(&microsoft_app("{}", false), &with_source).await;
+        assert_eq!(done, [Ok(())]);
+        assert_eq!(file, with_source);
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test]
+    async fn a_present_package_stays_when_the_declarations_differ() {
+        let present = microsoft_app("{}", false);
+        let other_country = microsoft_app(r#"{"Tables":[]}"#, true);
+        let (done, file, left) = upgrade(&present, &other_country).await;
+        assert!(done[0].is_err(), "{done:?}");
+        assert_eq!(file, present);
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test]
+    async fn a_present_package_with_source_is_not_downloaded_again() {
+        let present = microsoft_app("{}", true);
+        let (done, file, _) = upgrade(&present, &microsoft_app("{}", true)).await;
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(file, present);
     }
 
     /// (`al.symbolsCountryRegion` parity): localized core apps

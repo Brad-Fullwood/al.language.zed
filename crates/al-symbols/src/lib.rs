@@ -27,6 +27,8 @@ pub mod oauth;
 #[cfg(feature = "nuget")]
 mod retry;
 #[cfg(feature = "nuget")]
+pub mod source_upgrade;
+#[cfg(feature = "nuget")]
 pub use retry::{within_download_deadline, DOWNLOAD_LIMIT};
 
 pub use index::{

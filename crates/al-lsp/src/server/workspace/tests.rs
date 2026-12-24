@@ -169,6 +169,7 @@ fn manifest(
         name: format!("App {id}"),
         publisher: "Tests".to_string(),
         version: version.to_string(),
+        brief: String::new(),
         dependencies: dependencies
             .iter()
             .map(

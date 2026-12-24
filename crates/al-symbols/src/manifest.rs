@@ -33,6 +33,9 @@ pub struct NavxManifest {
     pub name: String,
     pub publisher: String,
     pub version: String,
+    /// Empty when the app declares none. Microsoft names the country of a
+    /// localized app here and nowhere else: `Base Application (DE)`.
+    pub brief: String,
     pub dependencies: Vec<ManifestDependency>,
     /// `Name` of each `PreprocessorSymbol` in document order.
     pub preprocessor_symbols: Vec<String>,
@@ -54,6 +57,7 @@ pub fn parse_manifest(xml_bytes: &[u8]) -> Result<NavxManifest, ManifestError> {
     let mut name = None;
     let mut publisher = None;
     let mut version = None;
+    let mut brief = String::new();
     let mut dependencies = Vec::new();
     let mut preprocessor_symbols = Vec::new();
     // Set on the start tag only, so `<PreprocessorSymbols />` never leaves it set.
@@ -88,6 +92,7 @@ pub fn parse_manifest(xml_bytes: &[u8]) -> Result<NavxManifest, ManifestError> {
                             "Name" => name = Some(val.to_string()),
                             "Publisher" => publisher = Some(val.to_string()),
                             "Version" => version = Some(val.to_string()),
+                            "Brief" => brief = val.to_string(),
                             _ => {}
                         }
                     }
@@ -156,6 +161,7 @@ pub fn parse_manifest(xml_bytes: &[u8]) -> Result<NavxManifest, ManifestError> {
         publisher: publisher
             .ok_or_else(|| ManifestError::MissingElement("App/@Publisher".into()))?,
         version: version.ok_or_else(|| ManifestError::MissingElement("App/@Version".into()))?,
+        brief,
         dependencies,
         preprocessor_symbols,
     })

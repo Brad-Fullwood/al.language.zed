@@ -378,13 +378,11 @@ pub fn cmd_subscribers(event: &str, json: bool) -> ExitCode {
                 }
                 print!("{}", subscribers_text(subs));
                 eprintln!("\n{}", count_text(subs.len(), "subscriber"));
-                // be explicit about coverage — Microsoft symbol
-                // packages strip EventSubscriber attributes, so package
-                // subscribers are fundamentally invisible to any tool.
+                // Symbol metadata leaves out the EventSubscriber attribute, so
+                // a package without AL source has no subscribers to list.
                 eprintln!(
-                    "Note: covers source code in this workspace. Symbol (.app) packages do \
-                     not carry subscriber metadata, so subscribers living in referenced \
-                     packages cannot be listed (platform limitation)."
+                    "Note: covers this workspace and the packages that hold AL source. \
+                     'download-symbols --source nuget' gets Microsoft's apps with source."
                 );
             }
             ExitCode::SUCCESS
