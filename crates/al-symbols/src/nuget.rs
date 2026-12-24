@@ -494,7 +494,10 @@ async fn download(
 
     let version = select_version(id, pkg.version.as_deref(), &version_index.versions)?;
     if pkg.version.as_deref() != Some(version.as_str()) {
-        if exact {
+        // The feed lists the platform as `29.0.60382`, its manifest says
+        // `29.0.60382.0`.
+        let same_build = pkg.version.as_deref().map(parse_version) == Some(parse_version(&version));
+        if exact && !same_build {
             return Err(NuGetError::VersionNotFound {
                 id: id.to_string(),
                 version: pkg.version.clone().unwrap_or_default(),
@@ -1161,6 +1164,16 @@ mod tests {
 
     /// Serve one feed at `/{name}/` that holds `id` 1.0.0.0 with `app` inside.
     async fn mount_feed(server: &wiremock::MockServer, name: &str, id: &str, app: &[u8]) {
+        mount_feed_version(server, name, id, app, "1.0.0.0").await;
+    }
+
+    async fn mount_feed_version(
+        server: &wiremock::MockServer,
+        name: &str,
+        id: &str,
+        app: &[u8],
+        version: &str,
+    ) {
         use wiremock::{matchers::path, Mock, ResponseTemplate};
         let nupkg = zip_of(&[("Microsoft_Test_1.0.0.0.app", app)]);
         let index = format!(
@@ -1171,10 +1184,10 @@ mod tests {
             (format!("/{name}/index.json"), index.into_bytes()),
             (
                 format!("/{name}/flat/{id}/index.json"),
-                br#"{"versions":["1.0.0.0"]}"#.to_vec(),
+                format!(r#"{{"versions":["{version}"]}}"#).into_bytes(),
             ),
             (
-                format!("/{name}/flat/{id}/1.0.0.0/{id}.1.0.0.0.nupkg"),
+                format!("/{name}/flat/{id}/{version}/{id}.{version}.nupkg"),
                 nupkg,
             ),
         ];
@@ -1278,9 +1291,13 @@ mod tests {
 
     /// Run the upgrade over one present package against one source feed.
     /// Returns the outcome, the file afterwards and the names left in the folder.
-    async fn upgrade(present: &[u8], on_feed: &[u8]) -> (Vec<Result<(), String>>, Vec<u8>, usize) {
+    async fn upgrade(
+        present: &[u8],
+        on_feed: &[u8],
+        version: &str,
+    ) -> (Vec<Result<(), String>>, Vec<u8>, usize) {
         let server = wiremock::MockServer::start().await;
-        mount_feed(&server, "source", "microsoft.test.aaaa", on_feed).await;
+        mount_feed_version(&server, "source", "microsoft.test.aaaa", on_feed, version).await;
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Microsoft_Test_1.0.0.0.app");
         std::fs::write(&path, present).unwrap();
@@ -1298,17 +1315,29 @@ mod tests {
     #[tokio::test]
     async fn a_present_package_gets_the_source_of_its_own_build() {
         let with_source = microsoft_app("{}", true);
-        let (done, file, left) = upgrade(&microsoft_app("{}", false), &with_source).await;
+        let (done, file, left) =
+            upgrade(&microsoft_app("{}", false), &with_source, "1.0.0.0").await;
         assert_eq!(done, [Ok(())]);
         assert_eq!(file, with_source);
         assert_eq!(left, 1);
     }
 
     #[tokio::test]
+    async fn a_present_package_only_takes_its_own_build() {
+        let present = microsoft_app("{}", false);
+        let with_source = microsoft_app("{}", true);
+        let (done, _, _) = upgrade(&present, &with_source, "1.0.0").await;
+        assert_eq!(done, [Ok(())], "1.0.0 and 1.0.0.0 are one build");
+        let (done, file, _) = upgrade(&present, &with_source, "1.0.1.0").await;
+        assert!(done[0].is_err(), "{done:?}");
+        assert_eq!(file, present);
+    }
+
+    #[tokio::test]
     async fn a_present_package_stays_when_the_declarations_differ() {
         let present = microsoft_app("{}", false);
         let other_country = microsoft_app(r#"{"Tables":[]}"#, true);
-        let (done, file, left) = upgrade(&present, &other_country).await;
+        let (done, file, left) = upgrade(&present, &other_country, "1.0.0.0").await;
         assert!(done[0].is_err(), "{done:?}");
         assert_eq!(file, present);
         assert_eq!(left, 1);
@@ -1317,7 +1346,7 @@ mod tests {
     #[tokio::test]
     async fn a_present_package_with_source_is_not_downloaded_again() {
         let present = microsoft_app("{}", true);
-        let (done, file, _) = upgrade(&present, &microsoft_app("{}", true)).await;
+        let (done, file, _) = upgrade(&present, &microsoft_app("{}", true), "1.0.0.0").await;
         assert!(done.is_empty(), "{done:?}");
         assert_eq!(file, present);
     }
