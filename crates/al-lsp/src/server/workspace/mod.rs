@@ -1224,13 +1224,14 @@ pub(crate) fn map_nuget_feeds(
         .iter()
         .map(|f| al_symbols::nuget::NuGetFeed {
             index_url: f.index_url.clone(),
+            microsoft_source: f.microsoft_source,
         })
         .collect()
 }
 
 /// Resolve the EFFECTIVE NuGet feed list from user config + built-in defaults
 /// Custom feeds (`al.nugetFeeds`) are tried
-/// first; the public Microsoft feeds (MSSymbolsV2/AppSourceSymbols/MSApps/MSSymbols)
+/// first; the public Microsoft feeds (`al_project::project::nuget_feeds`)
 /// are appended unless `al.useOnlyCustomFeeds` is set.
 ///
 /// A feed that is neither https nor http to loopback is dropped here, named in
@@ -1256,6 +1257,7 @@ pub(crate) fn effective_nuget_feeds(
         .map(|f| al_project::project::NuGetFeed {
             name: f.name.clone(),
             index_url: f.url.clone(),
+            microsoft_source: false,
         })
         .collect();
     if !config.use_only_custom_feeds {

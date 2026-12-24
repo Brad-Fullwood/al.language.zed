@@ -69,6 +69,9 @@ pub use al_types::AppDependency;
 pub struct NuGetFeed {
     pub name: String,
     pub index_url: String,
+    /// The feed holds Microsoft's apps with their AL source, under package IDs
+    /// without `.symbols`.
+    pub microsoft_source: bool,
 }
 
 // Well-known BC package GUIDs for implicit dependencies.
@@ -685,33 +688,33 @@ fn dedup_package_versions(packages: Vec<PathBuf>) -> Vec<PathBuf> {
 
 /// Built-in NuGet feeds, tried in order until one serves the package.
 ///
-/// Microsoft's client lists `MSSymbolsV2` for Microsoft apps and `AppSourceSymbols`
-/// for every other publisher (`NuGetPackageDownloader.cs:47,49,815-826`), so those
-/// two come first. `MSSymbols` (V1) and `MSApps` are not in Microsoft's list. V1
-/// stays last because it holds older builds that V2 no longer lists (998 versions of
-/// BaseApplication against 434 on V2, audit 2026-10-26). `MSApps` carries runtime
-/// packages and country localizations.
+/// `MSAppsV2` (versions 26 on) and `MSApps` (17 on) come first, as they hold
+/// Microsoft's apps with their AL source. A package from a symbols feed has
+/// declarations only, so go to definition stops at a signature and local event
+/// subscribers are missing. Other publishers are not on the source feeds and
+/// are not asked for there.
+///
+/// Microsoft's own client lists `MSSymbolsV2` for Microsoft apps and
+/// `AppSourceSymbols` for every other publisher
+/// (`NuGetPackageDownloader.cs:47,49,815-826`). `MSSymbols` (V1) stays last because
+/// it holds older builds that V2 no longer lists (998 versions of BaseApplication
+/// against 434 on V2, audit 2026-10-26).
 pub fn nuget_feeds() -> Vec<NuGetFeed> {
+    let feed = |name: &str, id: &str, microsoft_source: bool| {
+        NuGetFeed {
+        name: name.into(),
+        index_url: format!(
+            "https://pkgs.dev.azure.com/dynamicssmb2/DynamicsBCPublicFeeds/_packaging/{id}/nuget/v3/index.json"
+        ),
+        microsoft_source,
+    }
+    };
     vec![
-        NuGetFeed {
-            name: "BC Symbols V2".into(),
-            index_url: "https://pkgs.dev.azure.com/dynamicssmb2/DynamicsBCPublicFeeds/_packaging/MSSymbolsV2/nuget/v3/index.json".into(),
-        },
-        NuGetFeed {
-            name: "AppSource Symbols".into(),
-            index_url: "https://pkgs.dev.azure.com/dynamicssmb2/DynamicsBCPublicFeeds/_packaging/AppSourceSymbols/nuget/v3/index.json".into(),
-        },
-        NuGetFeed {
-            // NOTE: an earlier revision pointed at "BCPublic", which does not
-            // exist on Azure DevOps (404, TF1600011) and added a noisy failure
-            // to every download run.
-            name: "MS Apps".into(),
-            index_url: "https://dynamicssmb2.pkgs.visualstudio.com/DynamicsBCPublicFeeds/_packaging/MSApps/nuget/v3/index.json".into(),
-        },
-        NuGetFeed {
-            name: "BC Symbols".into(),
-            index_url: "https://dynamicssmb2.pkgs.visualstudio.com/DynamicsBCPublicFeeds/_packaging/MSSymbols/nuget/v3/index.json".into(),
-        },
+        feed("MS Apps V2", "MSAppsV2", true),
+        feed("MS Apps", "MSApps", true),
+        feed("BC Symbols V2", "MSSymbolsV2", false),
+        feed("AppSource Symbols", "AppSourceSymbols", false),
+        feed("BC Symbols", "MSSymbols", false),
     ]
 }
 
@@ -1177,14 +1180,25 @@ mod tests {
     }
 
     #[test]
-    fn nuget_feeds_start_with_the_two_feeds_microsofts_client_lists() {
+    fn nuget_feeds_with_source_come_before_the_feeds_microsofts_client_lists() {
         // fixture source: NuGetPackageDownloader.cs:47 and :49 in
         // Deployment/Microsoft.Dynamics.Nav.Deployment.ReferenceDownloader.
-        let feeds = nuget_feeds();
-        assert_eq!(feeds.len(), 4);
-        assert!(feeds[0].index_url.contains("/_packaging/MSSymbolsV2/"));
-        assert!(feeds[1].index_url.contains("/_packaging/AppSourceSymbols/"));
-        assert!(feeds[3].index_url.contains("/_packaging/MSSymbols/"));
+        let feeds: Vec<(String, bool)> = nuget_feeds()
+            .into_iter()
+            .map(|feed| {
+                let id = feed.index_url.split("/_packaging/").nth(1).unwrap();
+                let id = id.strip_suffix("/nuget/v3/index.json").unwrap();
+                (id.to_string(), feed.microsoft_source)
+            })
+            .collect();
+        let expected = [
+            ("MSAppsV2", true),
+            ("MSApps", true),
+            ("MSSymbolsV2", false),
+            ("AppSourceSymbols", false),
+            ("MSSymbols", false),
+        ];
+        assert_eq!(feeds, expected.map(|(id, source)| (id.to_string(), source)));
     }
 
     #[test]

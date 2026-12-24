@@ -361,14 +361,18 @@ fn path_dependency_check_rejects_unreadable_package_inventory() {
 fn effective_feeds_honor_custom_and_only_flags() {
     let mut cfg = al_project::config::AlConfig::default();
     let feeds = effective_nuget_feeds(&cfg);
-    assert_eq!(feeds.len(), 4, "the four public Microsoft feeds");
+    assert_eq!(feeds.len(), 5, "the five public Microsoft feeds");
 
     cfg.nuget_feeds = vec![al_project::config::NuGetFeedConfig {
         name: "corp".into(),
         url: "https://nuget.corp.example/v3/index.json".into(),
     }];
     let feeds = effective_nuget_feeds(&cfg);
-    assert_eq!(feeds.len(), 5);
+    assert_eq!(feeds.len(), 6);
+    assert!(
+        !feeds[0].microsoft_source,
+        "a custom feed is asked for symbols IDs"
+    );
     assert_eq!(
         feeds[0].index_url,
         "https://nuget.corp.example/v3/index.json"
@@ -404,22 +408,25 @@ fn a_cleartext_feed_on_the_local_network_is_dropped() {
 }
 
 #[test]
-fn map_nuget_feeds_preserves_index_urls_in_order() {
+fn map_nuget_feeds_preserves_index_urls_and_kinds_in_order() {
     let feeds = vec![
         al_project::project::NuGetFeed {
             name: "first".to_string(),
             index_url: "https://a.example/index.json".to_string(),
+            microsoft_source: true,
         },
         al_project::project::NuGetFeed {
             name: "second".to_string(),
             index_url: "https://b.example/index.json".to_string(),
+            microsoft_source: false,
         },
     ];
     let mapped = map_nuget_feeds(&feeds);
     assert_eq!(mapped.len(), 2);
-    // The `name` field is dropped; only `index_url` carries over, in order.
+    // The `name` field is dropped.
     assert_eq!(mapped[0].index_url, "https://a.example/index.json");
     assert_eq!(mapped[1].index_url, "https://b.example/index.json");
+    assert!(mapped[0].microsoft_source && !mapped[1].microsoft_source);
 }
 
 #[test]

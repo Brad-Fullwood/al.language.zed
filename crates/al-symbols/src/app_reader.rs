@@ -253,6 +253,65 @@ fn read_archive<R: Read + Seek>(
 /// `SymbolReference.json`. Useful for dependency-satisfaction checks where
 /// inflating a multi-megabyte symbol payload would be wasted work.
 pub fn read_app_manifest_file(path: &std::path::Path) -> Result<NavxManifest, AppReaderError> {
+    read_manifest(&mut open_app_archive(path)?)
+}
+
+/// [`read_app_manifest_file`] for a package that was just downloaded. It also
+/// asks for the declarations, as the symbol engine cannot use an app without them.
+pub(crate) fn read_downloaded_manifest(
+    path: &std::path::Path,
+) -> Result<NavxManifest, AppReaderError> {
+    let mut archive = open_app_archive(path)?;
+    if find_file_in_archive(&archive, "SymbolReference.json").is_none() {
+        return Err(AppReaderError::NoSymbolReference);
+    }
+    read_manifest(&mut archive)
+}
+
+/// Write the ordinary app inside a ready to run package to `out`.
+///
+/// Microsoft ships its large apps from version 26 as an outer `.app` that holds
+/// `readytorunappmanifest.json`, the ordinary `.app` and compiled server files.
+/// Both layers start with the NAVX header, so the entries tell them apart.
+/// Returns `false`, with nothing written, for an ordinary app.
+pub(crate) fn unwrap_ready_to_run(
+    path: &std::path::Path,
+    out: &std::path::Path,
+) -> Result<bool, AppReaderError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ReadyToRunManifest {
+        embedded_app_file_name: String,
+    }
+    const MAX_READY_TO_RUN_MANIFEST: u64 = 1024 * 1024;
+
+    let mut archive = open_app_archive(path)?;
+    let mut names = find_files_in_archive(
+        &archive,
+        &["NavxManifest.xml", "readytorunappmanifest.json"],
+    );
+    let ready_to_run = names.pop().flatten();
+    let ordinary = names.pop().flatten();
+    let (None, Some(manifest_name)) = (ordinary, ready_to_run) else {
+        return Ok(false);
+    };
+    let mut json = Vec::new();
+    archive
+        .by_name(&manifest_name)?
+        .take(MAX_READY_TO_RUN_MANIFEST)
+        .read_to_end(&mut json)?;
+    let manifest: ReadyToRunManifest = serde_json::from_slice(strip_utf8_bom(&json))?;
+    let app = archive.by_name(&manifest.embedded_app_file_name)?;
+    let mut file = std::fs::File::create_new(out)?;
+    let written = std::io::copy(&mut app.take(MAX_APP_FILE_SIZE + 1), &mut file)?;
+    if written > MAX_APP_FILE_SIZE {
+        return Err(AppReaderError::TooLarge(written));
+    }
+    file.sync_all()?;
+    Ok(true)
+}
+
+fn open_app_archive(path: &std::path::Path) -> Result<ZipArchive<std::fs::File>, AppReaderError> {
     let file_size = std::fs::metadata(path)?.len();
     if file_size > MAX_APP_FILE_SIZE {
         return Err(AppReaderError::TooLarge(file_size));
@@ -271,11 +330,11 @@ pub fn read_app_manifest_file(path: &std::path::Path) -> Result<NavxManifest, Ap
     // zip supports self-extracting/prefixed archives and infers the NAVX
     // prefix from the central directory, so dependency checks can read only
     // the small manifest entry instead of allocating the entire .app.
-    let mut archive = ZipArchive::new(file)?;
+    let archive = ZipArchive::new(file)?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(AppReaderError::TooManyEntries(archive.len()));
     }
-    read_manifest(&mut archive)
+    Ok(archive)
 }
 
 /// End of central directory record: 22 bytes plus a comment of up to 64 KiB.
