@@ -121,6 +121,12 @@ Two download backends:
   feeds. Microsoft ships its large apps from version 26 as a ready to run package: an outer `.app`
   with `readytorunappmanifest.json`, the ordinary `.app` and compiled server files. Only the ordinary
   `.app` is kept.
+  A package already in the project's package folder satisfies its dependency and is not requested
+  again. The run then looks for Microsoft packages there without AL source and swaps each one for the
+  same build from a source feed (`source_upgrade.rs`). The swap needs `SymbolReference.json` to have
+  the same size and CRC in both, as a localized app shares its app ID and version with the worldwide
+  one. The country for the request comes from the manifest's `Brief`, `Base Application (GB)`. A
+  package without a match stays as it was, and the run says why.
   NuGet serves Microsoft and published AppSource apps. An app published only to a tenant is a 404
   there, and the run prints which dependencies need `--source server`. The two sources can resolve
   different builds of the same app (symbol-only package on NuGet, full package on the server).
