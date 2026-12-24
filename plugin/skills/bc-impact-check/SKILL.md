@@ -68,9 +68,11 @@ consumers on a project with Base Application loaded, nearly all Microsoft's. Use
 ```
 
 `--table` groups by consuming object and names the operation: `relation`,
-`record_variable`, `record_parameter`, `extends`, and `source_table` for a page,
-report, query or XMLport built on the table. That tells you whether a change
-breaks a foreign key, a signature or a page.
+`calc_formula`, `record_variable`, `record_parameter`, `extends`, `source_table`
+for a page built on the table, `data_item` for a report, query or XMLport that
+reads it, and `database_reference` for code that names it as `Database::X`. That
+tells you whether a change breaks a foreign key, a signature or a page. Uses
+inside a procedure body of a package are found when the package holds its source.
 
 ## The rest of the change footprint
 

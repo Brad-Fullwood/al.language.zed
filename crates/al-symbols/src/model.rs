@@ -425,6 +425,10 @@ pub struct SymbolEntry {
     pub permissions: Vec<PermissionSymbol>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<VariableSymbol>,
+    /// Tables the data items of a report, report extension or query read, in
+    /// document order, nested ones included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_item_tables: Vec<String>,
 }
 
 impl SymbolEntry {
@@ -532,6 +536,8 @@ impl SymbolEntry {
                 .iter()
                 .map(|variable| variable.name.capacity() + variable.type_name.capacity())
                 .sum::<usize>()
+            + self.data_item_tables.capacity() * std::mem::size_of::<String>()
+            + strings(&self.data_item_tables)
     }
 }
 
@@ -697,6 +703,28 @@ pub(crate) struct ObjectJson {
     pub permissions: Vec<PermissionJson>,
     #[serde(alias = "Variables", default)]
     pub variables: Vec<VariableJson>,
+    /// A report lists its data items under `DataItems`, a query under `Elements`.
+    #[serde(alias = "DataItems", alias = "Elements", default)]
+    pub data_items: Vec<DataItemJson>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DataItemJson {
+    #[serde(alias = "RelatedTable", default)]
+    pub related_table: String,
+    #[serde(alias = "DataItems", default)]
+    pub data_items: Vec<DataItemJson>,
+}
+
+impl DataItemJson {
+    fn collect_tables(self, tables: &mut Vec<String>) {
+        if !self.related_table.is_empty() {
+            tables.push(strip_target_app_id(self.related_table));
+        }
+        for nested in self.data_items {
+            nested.collect_tables(tables);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1091,16 +1119,23 @@ fn target_app_id(target: &str) -> Option<String> {
 /// `#<app id without dashes>#Name` → `Name`: the form a package gives an
 /// extension target that lives in another app.
 fn strip_target_app_id(target: String) -> String {
+    without_target_app_id(&target).to_string()
+}
+
+pub(crate) fn without_target_app_id(target: &str) -> &str {
     target
         .strip_prefix('#')
         .and_then(|rest| rest.split_once('#'))
         .filter(|(app_id, _)| app_id.len() == 32 && app_id.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|(_, name)| name.to_string())
-        .unwrap_or(target)
+        .map_or(target, |(_, name)| name)
 }
 
 impl ObjectJson {
     fn into_entry(self, kind: ObjectKind, package: &str, namespace: &str) -> SymbolEntry {
+        let mut data_item_tables = Vec::new();
+        for item in self.data_items {
+            item.collect_tables(&mut data_item_tables);
+        }
         SymbolEntry {
             kind,
             id: self.id,
@@ -1142,6 +1177,7 @@ impl ObjectJson {
             variables: self.variables.into_iter().map(|v| v.into_var()).collect(),
             implements: self.implements,
             namespace: namespace.to_string(),
+            data_item_tables,
         }
     }
 }
@@ -1264,6 +1300,31 @@ impl EnumValueJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_and_query_data_items_keep_their_tables() {
+        let json = r##"{
+            "Reports": [{"Id": 205, "Name": "Order Confirmation", "DataItems": [
+                {"Name": "Header", "RelatedTable": "Sales Header", "DataItems": [
+                    {"Name": "Line", "RelatedTable": "#8874ed3a064342479ced7a7002f7135d#Integer"}
+                ]}
+            ]}],
+            "Queries": [{"Id": 100, "Name": "Top Customer", "Elements": [
+                {"Name": "Customer", "RelatedTable": "Customer", "Columns": []}
+            ]}]
+        }"##;
+
+        let entries = serde_json::from_str::<SymbolReferenceJson>(json)
+            .unwrap()
+            .into_entries("Base Application");
+
+        let tables = |name: &str| {
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            entry.data_item_tables.clone()
+        };
+        assert_eq!(tables("Order Confirmation"), ["Sales Header", "Integer"]);
+        assert_eq!(tables("Top Customer"), ["Customer"]);
+    }
 
     #[test]
     fn an_unknown_kind_string_comes_back_typed_and_named() {
@@ -1474,6 +1535,7 @@ mod tests {
             properties: vec![],
             permissions: vec![],
             variables: vec![],
+            data_item_tables: vec![],
         };
         assert!(entry.extends.is_none());
         assert!(entry.methods.is_empty());
@@ -1800,6 +1862,7 @@ mod tests {
             properties: vec![],
             permissions: vec![],
             variables: vec![],
+            data_item_tables: vec![],
         };
         let json = serde_json::to_string(&entry).unwrap();
         let deserialized: SymbolEntry = serde_json::from_str(&json).unwrap();

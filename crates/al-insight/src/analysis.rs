@@ -2,7 +2,8 @@
 //!
 //! Given a table name, finds all objects in the workspace that interact with
 //! it via: Record variable declarations, Record-typed parameters, TableRelation
-//! properties, and Extends relationships.
+//! and CalcFormula properties, source tables, data items, table elements,
+//! `Database::` references and Extends relationships.
 //!
 //! Used by `al impact <TableName>` queries.
 
@@ -12,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use al_symbols::{ObjectKind, SymbolIndex};
+
+use crate::calls::{table_references_in_node, ObjectSummary, TableReference, TableReferenceKind};
 
 /// How an object interacts with a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,6 +35,12 @@ pub enum TableOperationKind {
     /// exist, average, min, max). The hint names the field, the method and
     /// the filter fields.
     CalcFormula,
+    /// A data item of a report or query, or a table element of an XMLport,
+    /// that reads this table.
+    DataItem,
+    /// Code that names this table as `Database::X`, for example to open a
+    /// RecordRef or to subscribe to a table event.
+    DatabaseReference,
 }
 
 impl std::fmt::Display for TableOperationKind {
@@ -43,6 +52,8 @@ impl std::fmt::Display for TableOperationKind {
             TableOperationKind::Extends => write!(f, "extends"),
             TableOperationKind::SourceTable => write!(f, "source_table"),
             TableOperationKind::CalcFormula => write!(f, "calc_formula"),
+            TableOperationKind::DataItem => write!(f, "data_item"),
+            TableOperationKind::DatabaseReference => write!(f, "database_reference"),
         }
     }
 }
@@ -85,7 +96,13 @@ pub struct TableImpactResult {
 /// - `Relation`: Fields on any table/table-extension with a `TableRelation` property
 ///   pointing to the target table.
 /// - `RecordVariable`: Global variables whose type is `Record "<TableName>"`.
-/// - `RecordParameter`: Procedure parameters typed as `Record "<TableName>"`.
+/// - `RecordParameter`: Procedure parameters typed as `Record "<TableName>"`,
+///   and codeunits whose `TableNo` is the table.
+/// - `SourceTable`: Pages and other objects whose `SourceTable` is the table.
+/// - `DataItem`: Report and query data items on the table.
+///
+/// Uses that no symbol entry records come from the source:
+/// [`add_workspace_source_uses`] and [`add_package_source_uses`].
 ///
 /// Results are grouped by object and sorted by object name for stable output.
 pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResult {
@@ -128,15 +145,34 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
                 | ObjectKind::Query
                 | ObjectKind::XmlPort
         ) {
-            for prop in &entry.properties {
-                if prop.name.eq_ignore_ascii_case("SourceTable")
-                    && prop.value.unquote_identifier().is_identifier(table_name)
-                {
-                    impacts.push(TableImpact {
-                        operation: TableOperationKind::SourceTable,
-                        location_hint: Some(format!("SourceTable = {}", prop.value.trim())),
-                    });
-                }
+            if let Some(table) = symbols
+                .table_property(entry, "SourceTable")
+                .filter(|table| table.is_identifier(table_name))
+            {
+                impacts.push(TableImpact {
+                    operation: TableOperationKind::SourceTable,
+                    location_hint: Some(format!("SourceTable = {table}")),
+                });
+            }
+        }
+
+        if entry.kind == ObjectKind::Codeunit
+            && symbols
+                .table_property(entry, "TableNo")
+                .is_some_and(|table| table.is_identifier(table_name))
+        {
+            impacts.push(TableImpact {
+                operation: TableOperationKind::RecordParameter,
+                location_hint: Some(format!("{}.OnRun(Rec)", entry.name)),
+            });
+        }
+
+        for table in &entry.data_item_tables {
+            if table.is_identifier(table_name) {
+                impacts.push(TableImpact {
+                    operation: TableOperationKind::DataItem,
+                    location_hint: Some(format!("data item on {table}")),
+                });
             }
         }
 
@@ -208,32 +244,185 @@ pub fn table_impact(symbols: &SymbolIndex, table_name: &str) -> TableImpactResul
         obj_entry.impacts.extend(impacts);
     }
 
-    let mut objects: Vec<ObjectImpact> = by_object.into_values().collect();
-    objects.sort_by(|a, b| {
-        a.object_name
-            .as_bytes()
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .cmp(b.object_name.as_bytes().iter().map(u8::to_ascii_lowercase))
-    });
-
-    let total_impacts = objects.iter().map(|o| o.impacts.len()).sum();
-
-    TableImpactResult {
+    let mut result = TableImpactResult {
         table_name: canonical_name,
-        objects,
-        total_impacts,
+        objects: by_object.into_values().collect(),
+        total_impacts: 0,
+    };
+    result.finish();
+    result
+}
+
+impl TableImpactResult {
+    /// Add `impacts` to the object, each hint once. The symbol entry and the
+    /// source of an object can state the same use.
+    fn add(&mut self, kind: &str, name: &str, package: &str, impacts: Vec<TableImpact>) {
+        if impacts.is_empty() {
+            return;
+        }
+        let index =
+            match self.objects.iter().position(|object| {
+                object.object_kind == kind && object.object_name.is_identifier(name)
+            }) {
+                Some(index) => index,
+                None => {
+                    self.objects.push(ObjectImpact {
+                        object_kind: kind.to_string(),
+                        object_name: name.to_string(),
+                        package: package.to_string(),
+                        impacts: Vec::new(),
+                    });
+                    self.objects.len() - 1
+                }
+            };
+        let known = &mut self.objects[index].impacts;
+        for impact in impacts {
+            let same = |other: &TableImpact| {
+                other.operation == impact.operation
+                    && match (&other.location_hint, &impact.location_hint) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (a, b) => a == b,
+                    }
+            };
+            if !known.iter().any(same) {
+                known.push(impact);
+            }
+        }
+    }
+
+    /// Restore the object order and the total after objects were added.
+    fn finish(&mut self) {
+        self.objects.sort_by(|a, b| {
+            a.object_name
+                .as_bytes()
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .cmp(b.object_name.as_bytes().iter().map(u8::to_ascii_lowercase))
+                .then_with(|| a.object_kind.cmp(&b.object_kind))
+        });
+        self.total_impacts = self.objects.iter().map(|o| o.impacts.len()).sum();
     }
 }
 
-/// Add the workspace's `Record <table>` variables to a [`table_impact`]
-/// result. Procedure-local variables and object-level globals both count.
+/// The impacts of `table_name` among the references `references`.
+fn reference_impacts(references: &[TableReference], table_name: &str) -> Vec<TableImpact> {
+    references
+        .iter()
+        .filter(|reference| reference.table.is_identifier(table_name))
+        .map(|reference| {
+            let within = &reference.within;
+            let (operation, hint) = match reference.kind {
+                TableReferenceKind::DatabaseId => (
+                    TableOperationKind::DatabaseReference,
+                    if within.is_empty() {
+                        format!("Database::{}", reference.table)
+                    } else {
+                        format!("Database::{} in {within}", reference.table)
+                    },
+                ),
+                TableReferenceKind::TableElement => (
+                    TableOperationKind::DataItem,
+                    format!("table element {within}"),
+                ),
+                TableReferenceKind::Relation => {
+                    (TableOperationKind::Relation, format!("field {within}"))
+                }
+            };
+            TableImpact {
+                operation,
+                location_hint: Some(hint),
+            }
+        })
+        .collect()
+}
+
+/// Add the uses that only the source inside a dependency package states:
+/// record variables of its procedures, table elements, relations of page
+/// controls and `Database::` references.
+///
+/// `objects` are the summarized objects of the packages. The summaries keep
+/// variable names in lower case and hold a variable and a parameter alike, so
+/// a parameter of a local procedure, which no symbol entry lists, is reported
+/// as a variable.
+pub fn add_package_source_uses<'a>(
+    result: &mut TableImpactResult,
+    symbols: &SymbolIndex,
+    objects: impl IntoIterator<Item = &'a ObjectSummary>,
+    table_name: &str,
+) {
+    for object in objects {
+        let Ok(kind) = object.kind.parse::<ObjectKind>() else {
+            continue;
+        };
+        let mut impacts = reference_impacts(&object.table_references, table_name);
+        let globals = &object.head_calls.record_vars;
+        for (name, table) in globals.iter() {
+            if table.is_identifier(table_name) {
+                impacts.push(record_variable(format!("var {name}")));
+            }
+        }
+        let known_parameter = |procedure: &str, variable: &str| {
+            let hint = format!("{}.{procedure}({variable})", object.name);
+            result.objects.iter().any(|known| {
+                known.object_name.is_identifier(&object.name)
+                    && known.impacts.iter().any(|impact| {
+                        impact.operation == TableOperationKind::RecordParameter
+                            && impact
+                                .location_hint
+                                .as_deref()
+                                .is_some_and(|known| known.eq_ignore_ascii_case(&hint))
+                    })
+            })
+        };
+        let mut seen = HashSet::new();
+        for procedure in &object.procedures {
+            let key = procedure.name.identifier_key();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(declarations) = object.calls.get(&key) else {
+                continue;
+            };
+            for (name, table) in declarations.iter().flat_map(|d| d.record_vars.iter()) {
+                if table.is_identifier(table_name)
+                    && globals.get(name) != Some(table)
+                    && !known_parameter(&procedure.name, name)
+                {
+                    impacts.push(record_variable(format!("var {name} in {}", procedure.name)));
+                }
+            }
+        }
+        if impacts.is_empty() {
+            continue;
+        }
+        let package = symbols
+            .get_by_name(&object.name)
+            .into_iter()
+            .find(|entry| entry.kind == kind)
+            .map(|entry| entry.package.clone())
+            .unwrap_or_default();
+        result.add(&kind.to_string(), &object.name, &package, impacts);
+    }
+    result.finish();
+}
+
+fn record_variable(hint: String) -> TableImpact {
+    TableImpact {
+        operation: TableOperationKind::RecordVariable,
+        location_hint: Some(hint),
+    }
+}
+
+/// Add the uses that only the workspace source states to a [`table_impact`]
+/// result: `Record <table>` variables, table elements, relations of page
+/// controls and `Database::` references. Procedure-local variables and
+/// object-level globals both count.
 ///
 /// Workspace symbol entries leave `variables` empty, so the variables are
 /// read from the source files here. Without this, a test codeunit whose only
 /// use of Customer was two `Cust: Record Customer` locals did not appear at
 /// all.
-pub fn add_workspace_local_record_variables(
+pub fn add_workspace_source_uses(
     result: &mut TableImpactResult,
     files: &al_source::file_index::FileIndex,
     table_name: &str,
@@ -254,10 +443,27 @@ pub fn add_workspace_local_record_variables(
             .map(|infos| infos.value().clone())
             .unwrap_or_default();
         let source = text.as_bytes();
+        let object_kind = |object: &al_source::file_index::CachedObjectInfo| {
+            object
+                .kind
+                .parse::<ObjectKind>()
+                .map(|kind| kind.to_string())
+                .unwrap_or_else(|_| object.kind.clone())
+        };
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             let mut cursor = node.walk();
             stack.extend(node.children(&mut cursor));
+            if node.kind() == "object_declaration" {
+                let impacts =
+                    reference_impacts(&table_references_in_node(node, source), table_name);
+                if let Some(object) = objects
+                    .iter()
+                    .find(|object| object.range.start_byte == node.start_byte())
+                {
+                    result.add(&object_kind(object), &object.name, "workspace", impacts);
+                }
+            }
             if node.kind() != "regular_variable_declaration" {
                 continue;
             }
@@ -292,45 +498,19 @@ pub fn add_workspace_local_record_variables(
                 .filter_map(|name| name.utf8_text(source).ok())
                 .map(|name| name.unquote_identifier().into_owned())
                 .collect();
-            let kind = object
-                .kind
-                .parse::<ObjectKind>()
-                .map(|kind| kind.to_string())
-                .unwrap_or_else(|_| object.kind.clone());
-            let index = match result.objects.iter().position(|existing| {
-                existing.object_kind == kind && existing.object_name.is_identifier(&object.name)
-            }) {
-                Some(index) => index,
-                None => {
-                    result.objects.push(ObjectImpact {
-                        object_kind: kind.clone(),
-                        object_name: object.name.clone(),
-                        package: "workspace".to_string(),
-                        impacts: Vec::new(),
-                    });
-                    result.objects.len() - 1
-                }
-            };
-            for name in names {
-                let location_hint = match &procedure_name {
-                    Some(procedure_name) => format!("var {name} in {procedure_name}"),
-                    None => format!("var {name}"),
-                };
-                result.objects[index].impacts.push(TableImpact {
-                    operation: TableOperationKind::RecordVariable,
-                    location_hint: Some(location_hint),
-                });
-                result.total_impacts += 1;
-            }
+            let impacts = names
+                .into_iter()
+                .map(|name| {
+                    record_variable(match &procedure_name {
+                        Some(procedure_name) => format!("var {name} in {procedure_name}"),
+                        None => format!("var {name}"),
+                    })
+                })
+                .collect();
+            result.add(&object_kind(object), &object.name, "workspace", impacts);
         }
     }
-    result.objects.sort_by(|a, b| {
-        a.object_name
-            .as_bytes()
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .cmp(b.object_name.as_bytes().iter().map(u8::to_ascii_lowercase))
-    });
+    result.finish();
 }
 
 /// The workspace procedures that hold a `Record` of any of `tables`: as a
@@ -538,8 +718,17 @@ pub fn parse_calc_formula(value: &str) -> Option<CalcFormula<'_>> {
     }
     let inner_end = matching_paren(&text[open..])? + open;
     let inner = &text[open + 1..inner_end];
-    let (table, rest) = take_table_name(inner);
-    let table = table?;
+    let (parts, rest) = take_name_path(inner);
+    // `count` and `exist` read a table, the other methods a field of one.
+    let table_parts = if matches!(method.as_str(), "count" | "exist") || parts.len() < 2 {
+        &parts[..]
+    } else {
+        &parts[..parts.len() - 1]
+    };
+    let table = without_quotes(table_parts.last()?);
+    if table.is_empty() {
+        return None;
+    }
     let filter_fields = match find_keyword(rest, "where") {
         Some(position) => {
             let after = rest[position + "where".len()..].trim_start();
@@ -632,30 +821,59 @@ fn matching_paren(text: &str) -> Option<usize> {
 
 /// Split a leading table reference off `text`, returning `(name, remainder)`.
 ///
-/// Quoted form `"Table Name"` takes everything inside the first matching pair
-/// of `"`. Bare form terminates at the first whitespace, dot, or opening paren
-/// (start of a `WHERE` / `FIELD` clause). Residual single-quote wrapping is
-/// trimmed (AL accepts `'Customer'` rarely).
+/// `Customer`, `"Sales Header"."No."` and `Ledger.Amount` name the table
+/// first. A path of three or more parts starts with a namespace, and a
+/// namespace has no quotes: the table is the first quoted part that another
+/// part follows, otherwise the last part. That reads
+/// `System.Environment.Company.Name` as a table `Name`, because the text does
+/// not tell a field after an unquoted table from a table.
 fn take_table_name(text: &str) -> (Option<&str>, &str) {
+    let (parts, rest) = take_name_path(text);
+    let table = match parts.as_slice() {
+        [] => None,
+        [first] | [first, _] => Some(*first),
+        [namespace @ .., last] => namespace
+            .iter()
+            .find(|part| part.starts_with('"'))
+            .or(Some(last))
+            .copied(),
+    };
+    (table.map(without_quotes).filter(|t| !t.is_empty()), rest)
+}
+
+/// Split the dotted name that `text` starts with into its parts, quotes kept,
+/// and return them with the remainder.
+fn take_name_path(text: &str) -> (Vec<&str>, &str) {
     let text = text.trim_start();
-    if let Some(after_open) = text.strip_prefix('"') {
-        let Some(end) = after_open.find('"') else {
-            return (None, "");
-        };
-        let name = &after_open[..end];
-        return (
-            if name.is_empty() { None } else { Some(name) },
-            &after_open[end + 1..],
-        );
+    let path = crate::calls::leading_object_name(text);
+    if path.is_empty() {
+        // `'Customer'`, which AL accepts, and a malformed value.
+        let end = text
+            .find(|c: char| c.is_whitespace() || c == '.' || c == '(')
+            .unwrap_or(text.len());
+        let bare = text[..end].trim_matches('\'');
+        let known = !bare.is_empty() && !bare.starts_with('"');
+        return (known.then_some(bare).into_iter().collect(), &text[end..]);
     }
-    let end = text
-        .find(|c: char| c.is_whitespace() || c == '.' || c == '(')
-        .unwrap_or(text.len());
-    let bare = text[..end].trim_matches('\'');
-    (
-        if bare.is_empty() { None } else { Some(bare) },
-        &text[end..],
-    )
+    let (mut parts, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (index, byte) in path.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'.' if !quoted => {
+                parts.push(&path[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    (parts, &text[path.len()..])
+}
+
+fn without_quotes(part: &str) -> &str {
+    part.strip_prefix('"')
+        .and_then(|part| part.strip_suffix('"'))
+        .unwrap_or(part)
 }
 
 /// Returns true if `type_name` is a Record reference to `table_name`.
@@ -693,7 +911,9 @@ pub fn record_table(type_name: &str) -> Option<&str> {
         Some((prefix, rest)) if prefix.eq_ignore_ascii_case("Record") => rest.trim(),
         _ => return None,
     };
-    let name = rest.trim_matches('"').trim_matches('\'');
+    let name = al_syntax::name_without_namespace(rest)
+        .trim_matches('"')
+        .trim_matches('\'');
     (!name.is_empty()).then_some(name)
 }
 
@@ -712,7 +932,7 @@ mod tests {
         );
         let mut result = table_impact(&SymbolIndex::new(), "Customer");
 
-        add_workspace_local_record_variables(&mut result, &files, "Customer");
+        add_workspace_source_uses(&mut result, &files, "Customer");
 
         assert_eq!(result.objects.len(), 1, "{result:#?}");
         assert_eq!(result.objects[0].object_name, "Loyalty Test");
@@ -743,7 +963,7 @@ mod tests {
         );
         let mut result = table_impact(&SymbolIndex::new(), "Customer");
 
-        add_workspace_local_record_variables(&mut result, &files, "Customer");
+        add_workspace_source_uses(&mut result, &files, "Customer");
 
         let hints: Vec<_> = result
             .objects
@@ -753,6 +973,161 @@ mod tests {
             .collect();
         assert_eq!(hints, vec!["var A", "var B"], "{result:#?}");
     }
+
+    /// A page in a package stores the id of its source table, not its name.
+    #[test]
+    fn a_packaged_page_names_its_source_table_by_id() {
+        let index = SymbolIndex::new();
+        let page = |id, name: &str, table: &str| {
+            let mut page = base_entry(ObjectKind::Page, id, name);
+            page.properties = vec![PropertyValue {
+                name: "SourceTable".to_string(),
+                value: table.to_string(),
+            }];
+            page
+        };
+        index.add_entries(&[
+            base_entry(ObjectKind::Table, 36, "Sales Header"),
+            base_entry(ObjectKind::Table, 27, "Item"),
+            page(45, "Sales List", "36"),
+            page(31, "Item List", "27"),
+        ]);
+
+        let result = table_impact(&index, "Sales Header");
+
+        assert_eq!(
+            uses(&result),
+            [("Sales List", "SourceTable = Sales Header")]
+        );
+    }
+
+    #[test]
+    fn data_items_and_table_no_count_as_table_uses() {
+        let index = SymbolIndex::new();
+        let mut report = base_entry(ObjectKind::Report, 205, "Order Confirmation");
+        report.data_item_tables = vec!["Sales Header".to_string(), "Sales Line".to_string()];
+        let mut codeunit = base_entry(ObjectKind::Codeunit, 80, "Sales-Post");
+        codeunit.properties = vec![PropertyValue {
+            name: "TableNo".to_string(),
+            value: "36".to_string(),
+        }];
+        index.add_entries(&[
+            base_entry(ObjectKind::Table, 36, "Sales Header"),
+            report,
+            codeunit,
+        ]);
+
+        let result = table_impact(&index, "Sales Header");
+
+        assert_eq!(
+            uses(&result),
+            [
+                ("Order Confirmation", "data item on Sales Header"),
+                ("Sales-Post", "Sales-Post.OnRun(Rec)"),
+            ]
+        );
+    }
+
+    const SOURCE_USES: &str = r#"
+codeunit 50110 "Order Check"
+{
+    procedure Check(var Header: Record "Sales Header")
+    var
+        Archive: Record Microsoft.Sales.Document."Sales Header" temporary;
+        Line: Record "Sales Line";
+    begin
+        Open(Database::"Sales Header");
+        Open(DATABASE::Microsoft.Sales.Document."Sales Header");
+        Open(Database::"Sales Line");
+    end;
+}
+
+xmlport 50111 "Order Export"
+{
+    schema
+    {
+        textelement(Root)
+        {
+            tableelement(Order; "Sales Header")
+            {
+            }
+        }
+    }
+}
+
+page 50112 "Order Picker"
+{
+    layout
+    {
+        area(Content)
+        {
+            field(OrderNo; OrderNo)
+            {
+                TableRelation = if (Open = const(true)) "Sales Header" else "Sales Header Archive";
+            }
+        }
+    }
+}
+"#;
+
+    /// The source of a package and of the workspace answer alike. The package
+    /// summary holds variable names in lower case, and the parameter comes
+    /// from the symbol entry.
+    #[test]
+    fn uses_that_only_the_source_states_are_found() {
+        let index = SymbolIndex::new();
+        let mut check = base_entry(ObjectKind::Codeunit, 50110, "Order Check");
+        check.methods = vec![MethodSymbol {
+            name: "Check".to_string(),
+            parameters: vec![ParameterSymbol {
+                name: "Header".to_string(),
+                type_name: "Record \"Sales Header\"".to_string(),
+                is_var: true,
+            }],
+            return_type: None,
+            attributes: vec![],
+            is_local: false,
+        }];
+        index.add_entries(&[base_entry(ObjectKind::Table, 36, "Sales Header"), check]);
+        let expected = |variable| {
+            [
+                ("Order Check", "Order Check.Check(Header)"),
+                ("Order Check", "Database::Sales Header in Check"),
+                ("Order Check", variable),
+                ("Order Export", "table element Order"),
+                ("Order Picker", "field OrderNo"),
+            ]
+        };
+
+        let mut package = table_impact(&index, "Sales Header");
+        let tree = al_syntax::AlParser::parse_quick(SOURCE_USES).tree;
+        let summary = crate::calls::SourceFileSummary::from_tree("Order.al", &tree, SOURCE_USES);
+        add_package_source_uses(&mut package, &index, summary.objects.iter(), "sales header");
+        assert_eq!(uses(&package), expected("var archive in Check"));
+        assert_eq!(package.total_impacts, 5);
+
+        let files = al_source::file_index::FileIndex::new();
+        files.add_file("/ws/Order.al".into(), SOURCE_USES.to_string());
+        let mut workspace = table_impact(&index, "Sales Header");
+        add_workspace_source_uses(&mut workspace, &files, "sales header");
+        assert_eq!(uses(&workspace), expected("var Archive in Check"));
+    }
+
+    fn uses(result: &TableImpactResult) -> Vec<(&str, &str)> {
+        result
+            .objects
+            .iter()
+            .flat_map(|object| {
+                object.impacts.iter().map(|impact| {
+                    (
+                        object.object_name.as_str(),
+                        impact.location_hint.as_deref().unwrap_or_default(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     use al_symbols::{
         AttributeSymbol, FieldSymbol, MethodSymbol, ObjectKind, ParameterSymbol, PropertyValue,
         SymbolEntry, SymbolIndex, VariableSymbol,
@@ -1270,6 +1645,33 @@ mod tests {
         let e = parse_calc_formula(r#"exist("Cust. Ledger Entry")"#).unwrap();
         assert!(e.filter_fields.is_empty());
         assert!(parse_calc_formula("something(\"X\")").is_none());
+    }
+
+    #[test]
+    fn a_namespace_in_a_formula_or_relation_is_not_the_table() {
+        let table = |formula| parse_calc_formula(formula).unwrap().table.to_string();
+        assert_eq!(
+            table(
+                r#"sum(Microsoft.Forecast."Forecast Entry"."Quantity (Base)" where("No." = field("No.")))"#
+            ),
+            "Forecast Entry"
+        );
+        assert_eq!(
+            table(r#"lookup(System.Azure.Identity.Plan.Name where("Plan ID" = field("Plan ID")))"#),
+            "Plan"
+        );
+        assert_eq!(table(r#"exist(Microsoft.Inventory.Item.Item)"#), "Item");
+        assert_eq!(
+            table(r#"count(Microsoft.Sales."Sales Line")"#),
+            "Sales Line"
+        );
+
+        assert_eq!(
+            extract_table_relation_tables(
+                r#"if (Type = const(Item)) Microsoft.Inventory."Item Variant".Code where("Item No." = field("No.")) else if (Type = const(Order)) Microsoft.Sales.Document."Sales Header" else Item."No.""#
+            ),
+            ["Item Variant", "Sales Header", "Item"]
+        );
     }
 
     #[test]

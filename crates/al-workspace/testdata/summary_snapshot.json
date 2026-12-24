@@ -1,5 +1,5 @@
 {
-  "schema_version": 9,
+  "schema_version": 10,
   "summary": {
     "files": [
       {
@@ -51,7 +51,8 @@
                 "writes": [],
                 "commits": []
               }
-            ]
+            ],
+            "table_references": []
           },
           {
             "kind": "codeunit",
@@ -162,7 +163,8 @@
                 ],
                 "commits": []
               }
-            ]
+            ],
+            "table_references": []
           },
           {
             "kind": "codeunit",
@@ -637,6 +639,13 @@
                 "writes": [],
                 "commits": []
               }
+            ],
+            "table_references": [
+              {
+                "table": "Fixture Entry",
+                "kind": "database_id",
+                "within": "HandleEntryInsert"
+              }
             ]
           },
           {
@@ -762,7 +771,8 @@
                 ],
                 "commits": []
               }
-            ]
+            ],
+            "table_references": []
           },
           {
             "kind": "page",
@@ -929,6 +939,148 @@
                 "writes": [],
                 "commits": []
               }
+            ],
+            "table_references": []
+          },
+          {
+            "kind": "xmlport",
+            "id": 50310,
+            "name": "Fixture Export",
+            "start_byte": 2935,
+            "call_suffixes": 3,
+            "procedures": [
+              {
+                "name": "OnAfterGetRecord",
+                "attributes": [],
+                "is_local": false
+              }
+            ],
+            "calls": {
+              "onaftergetrecord": [
+                {
+                  "call_sites": [
+                    {
+                      "MemberCall": {
+                        "object": "Shipper",
+                        "method": "Run"
+                      }
+                    },
+                    {
+                      "RecordOp": {
+                        "variable": "Kept",
+                        "op": "Insert",
+                        "run_trigger": true
+                      }
+                    },
+                    {
+                      "MemberCall": {
+                        "object": "Reference",
+                        "method": "Open"
+                      }
+                    }
+                  ],
+                  "record_vars": {
+                    "kept": "Fixture Entry",
+                    "named": "Fixture Entry"
+                  },
+                  "object_vars": {
+                    "shipper": "Fixture Shipper"
+                  },
+                  "object_var_kinds": {
+                    "shipper": "Codeunit"
+                  },
+                  "member_uses": {
+                    "reference": [
+                      "number"
+                    ]
+                  },
+                  "bare_uses": []
+                }
+              ]
+            },
+            "head_calls": {
+              "call_sites": [],
+              "record_vars": {},
+              "object_vars": {},
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
+            },
+            "effects": [
+              {
+                "name": "OnAfterGetRecord",
+                "attributes": [],
+                "declaration_range": {
+                  "start_line": 155,
+                  "start_character": 24,
+                  "end_line": 155,
+                  "end_character": 40
+                },
+                "writes": [],
+                "commits": []
+              }
+            ],
+            "table_references": [
+              {
+                "table": "Customer",
+                "kind": "database_id",
+                "within": "OnAfterGetRecord"
+              },
+              {
+                "table": "Fixture Entry",
+                "kind": "database_id",
+                "within": "OnAfterGetRecord"
+              },
+              {
+                "table": "Fixture Entry",
+                "kind": "table_element",
+                "within": "Line"
+              },
+              {
+                "table": "Fixture Labelled",
+                "kind": "database_id",
+                "within": "OnAfterGetRecord"
+              },
+              {
+                "table": "Fixture Listed",
+                "kind": "database_id",
+                "within": "OnAfterGetRecord"
+              },
+              {
+                "table": "Vendor",
+                "kind": "database_id",
+                "within": "OnAfterGetRecord"
+              }
+            ]
+          },
+          {
+            "kind": "tableextension",
+            "id": 50311,
+            "name": "Fixture Entry Ext",
+            "start_byte": 3914,
+            "call_suffixes": 0,
+            "procedures": [],
+            "calls": {},
+            "head_calls": {
+              "call_sites": [],
+              "record_vars": {},
+              "object_vars": {},
+              "object_var_kinds": {},
+              "member_uses": {},
+              "bare_uses": []
+            },
+            "effects": [],
+            "table_references": [
+              {
+                "table": "Fixture Modified",
+                "kind": "relation",
+                "within": "No."
+              },
+              {
+                "table": "Fixture Other",
+                "kind": "relation",
+                "within": "No."
+              }
             ]
           }
         ]
@@ -988,7 +1140,8 @@
                 "writes": [],
                 "commits": []
               }
-            ]
+            ],
+            "table_references": []
           }
         ]
       }

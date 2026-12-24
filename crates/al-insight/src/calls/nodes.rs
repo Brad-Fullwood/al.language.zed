@@ -84,6 +84,12 @@ fn workspace_object(
         // symbol entries.
         implements: info_implements_from_tree(tree.root_node(), source_bytes, &info.name),
         properties: extract_object_properties_from_tree(node, source_bytes),
+        data_item_tables: match ok {
+            ObjectKind::Report | ObjectKind::ReportExtension | ObjectKind::Query => {
+                data_item_tables_in_node(node, source_bytes)
+            }
+            _ => Vec::new(),
+        },
         ..Default::default()
     };
     Ok(WorkspaceObject {

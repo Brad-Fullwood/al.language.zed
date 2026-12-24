@@ -191,6 +191,22 @@ pub fn clean_identifier(text: &str) -> String {
     clean_identifier_text(text).unwrap_or_default()
 }
 
+/// `Microsoft.Sales.Customer."Cust. Ledger Entry"` without its namespace:
+/// `"Cust. Ledger Entry"`, quotes kept. A dot inside a quoted or spaced name
+/// is part of the name.
+pub fn name_without_namespace(text: &str) -> &str {
+    let mut rest = text.trim();
+    while let Some((segment, tail)) = rest.split_once('.') {
+        let is_segment =
+            !segment.is_empty() && segment.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !is_segment || tail.is_empty() || tail.starts_with(char::is_whitespace) {
+            break;
+        }
+        rest = tail;
+    }
+    rest
+}
+
 /// Identifier cleanup and comparison.
 pub trait IdentifierText {
     /// Trim whitespace, drop one leading and one trailing `"`, and unescape

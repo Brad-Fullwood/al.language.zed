@@ -144,3 +144,43 @@ page 50303 "Fixture Entries"
     begin
     end;
 }
+
+xmlport 50310 "Fixture Export"
+{
+    schema
+    {
+        textelement(Root)
+        {
+            tableelement(Line; "Fixture Entry")
+            {
+                trigger OnAfterGetRecord()
+                var
+                    Reference: RecordRef;
+                    Kept: array[2] of Record "Fixture Entry" temporary;
+                    Named: Record Fixture.Data."Fixture Entry";
+                    Shipper: Codeunit Fixture.Logic."Fixture Shipper";
+                begin
+                    Reference.Open(Database::"Fixture Entry");
+                    if Reference.Number in [Database::Customer, Database::Fixture.Data."Fixture Listed"] then
+                        exit;
+                    case Reference.Number of
+                        Database::Fixture.Data."Fixture Labelled", Database::Vendor:
+                            Kept[1].Insert(true);
+                    end;
+                    Shipper.Run();
+                end;
+            }
+        }
+    }
+}
+
+tableextension 50311 "Fixture Entry Ext" extends "Fixture Entry"
+{
+    fields
+    {
+        modify("No.")
+        {
+            TableRelation = if (Kind = const(Truck)) "Fixture Modified"."No." else Fixture.Data."Fixture Other";
+        }
+    }
+}
