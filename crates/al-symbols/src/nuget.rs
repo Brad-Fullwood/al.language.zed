@@ -264,6 +264,9 @@ pub fn is_acceptable_feed_url(url: &str) -> bool {
     }
 }
 
+/// A package can be hundreds of MB once unpacked, so few are held at a time.
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+
 impl NuGetClient {
     pub fn new(feeds: Vec<NuGetFeed>) -> Result<Self, NuGetError> {
         let (feeds, refused): (Vec<NuGetFeed>, Vec<NuGetFeed>) = feeds
@@ -400,11 +403,16 @@ impl NuGetClient {
         dest: &Path,
     ) -> Vec<Result<PathBuf, NuGetError>> {
         let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
+        let semaphore = &tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS);
         let downloads = apps.iter().map(|(app, country)| async move {
             let country = country.as_deref().or(self.country.as_deref());
             let pkg = resolve_dependencies(std::slice::from_ref(app), country).remove(0);
             let (http, bases) = (&self.client, &self.base_address_cache);
             crate::within_download_deadline(deadline, async {
+                let _permit = semaphore
+                    .acquire()
+                    .await
+                    .expect("the download semaphore is never closed");
                 let mut last = NuGetError::NoBaseAddress;
                 for feed in self.feeds.iter().filter(|feed| feed.microsoft_source) {
                     let Some(id) = pkg.id_on(feed) else { continue };
@@ -432,7 +440,6 @@ impl NuGetClient {
         dest: &Path,
     ) -> Vec<Result<PathBuf, NuGetError>> {
         let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
-        const MAX_CONCURRENT_DOWNLOADS: usize = 4;
         let refs = resolve_dependencies(deps, self.country.as_deref());
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
         let futures = refs.iter().map(|pkg_ref| {
