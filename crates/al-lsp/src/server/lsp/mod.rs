@@ -178,7 +178,11 @@ impl AlLsp {
         &self,
         ready: Arc<watch::Sender<Option<bool>>>,
     ) -> Arc<diagnostics::StartupPass> {
-        Arc::new(diagnostics::StartupPass::new(&self.0, ready))
+        let pass = Arc::new(diagnostics::StartupPass::new(&self.0, ready));
+        // An opening tab and the initial snapshot can finish in either order.
+        // Only initialization owns the preview and its rollback information.
+        let _ = self.initial_pass.set(Arc::downgrade(&pass));
+        pass
     }
 
     async fn runnables(&self, params: RunnablesParams) -> Result<Vec<Runnable>> {
@@ -360,6 +364,7 @@ pub struct AlServer {
     /// Zed may send `initialized` twice when opening multiple worktrees.
     /// CAS ensures workspace init runs only once per server instance.
     pub(crate) init_done: AtomicBool,
+    initial_pass: std::sync::OnceLock<std::sync::Weak<diagnostics::StartupPass>>,
     /// Observable workspace-initialization state. A watch channel provides an
     /// atomic snapshot plus race-free change notification, and preserves the
     /// actual failure reason instead of collapsing failed initialization into
@@ -487,6 +492,7 @@ impl AlServer {
             init_task: Mutex::new(None),
             reindex_task: Mutex::new(None),
             init_done: AtomicBool::new(false),
+            initial_pass: std::sync::OnceLock::new(),
             workspace_init_state,
             init_controls: Arc::new(workspace::InitControls::default()),
             trust_cache: Arc::default(),
@@ -530,6 +536,7 @@ impl AlServer {
             transaction_cache: Arc::clone(&self.transaction_diagnostic_cache),
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
+            initial_pass: self.initial_pass.get().cloned().unwrap_or_default(),
             startup: None,
         }
     }

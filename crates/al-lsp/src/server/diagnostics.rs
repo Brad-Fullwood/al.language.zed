@@ -73,14 +73,36 @@ pub(crate) struct DiagnosticPublicationState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
+    pub(crate) initial_pass: std::sync::Weak<StartupPass>,
     /// The first initialization can preview saved reports. The receiver
     /// completes when the indexed pass finishes checking those reports.
     pub(crate) startup: Option<(Arc<StartupPass>, oneshot::Receiver<()>)>,
 }
 
+struct Preview {
+    payload: u64,
+    tab: Option<Box<OpeningTab>>,
+}
+
+/// Only an identical versioned native report can be extended by a preview.
+/// Retain the original list so a failed scan can put it back.
+struct OpeningTab {
+    text: std::sync::Weak<String>,
+    version: i32,
+    revision: u64,
+    native: Vec<Diagnostic>,
+    acknowledged: bool,
+}
+
+impl OpeningTab {
+    fn same_buffer(&self, text: &Arc<String>, version: i32) -> bool {
+        self.version == version && self.text.ptr_eq(&Arc::downgrade(text))
+    }
+}
+
 pub(crate) struct StartupPass {
     server: std::sync::Weak<AlServer>,
-    previewed: std::sync::Mutex<Vec<(Url, u64)>>,
+    previewed: std::sync::Mutex<std::collections::HashMap<Url, Preview>>,
     /// Set to `Some(true)` once the startup compiler pass may run, which is
     /// when the semantic cache is reset, so the pass runs next to the native
     /// project publish. `Some(false)` means it does not run.
@@ -1215,6 +1237,18 @@ async fn publish_if_current(
     }
     let mut diagnostics = match pass {
         FilePass::Opened(native) => {
+            if state.initial_pass.upgrade().is_some_and(|pass| {
+                pass.acknowledge_open(
+                    &publication,
+                    uri,
+                    text,
+                    client_version,
+                    workspace.generation_revision(),
+                    &native,
+                )
+            }) {
+                return true;
+            }
             // A new buffer can reuse the previous version and text. Its
             // first report acknowledges didOpen. Reset only after checking
             // this snapshot, without clearing the previous compiler list.
@@ -1650,8 +1684,43 @@ impl StartupPass {
         Self {
             server: Arc::downgrade(server),
             ready,
-            previewed: std::sync::Mutex::new(Vec::new()),
+            previewed: std::sync::Mutex::default(),
         }
+    }
+
+    /// The versioned preview can beat didOpen's native pass. In that case
+    /// the editor already has both lists, so a native-only send would drop
+    /// the compiler warnings. A fresh open still needs an acknowledgement.
+    fn acknowledge_open(
+        &self,
+        sent: &al_workspace::SentDiagnostics,
+        uri: &Url,
+        text: &Arc<String>,
+        version: i32,
+        revision: u64,
+        native: &[Diagnostic],
+    ) -> bool {
+        let mut previews = self
+            .previewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(Preview {
+            payload,
+            tab: Some(tab),
+        }) = previews.get_mut(uri)
+        else {
+            return false;
+        };
+        if tab.acknowledged
+            || tab.revision != revision
+            || !tab.same_buffer(text, version)
+            || tab.native != native
+            || !sent.is_sent(uri.as_str(), *payload)
+        {
+            return false;
+        }
+        tab.acknowledged = true;
+        true
     }
 
     /// Display a previously verified set while the real project index is still
@@ -1817,19 +1886,37 @@ impl StartupPass {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (uri, hash) in reports {
+        for (uri, preview) in reports {
             let mut sent = server.workspace.diagnostic_publication.lock().await;
             if server.session.is_cancelled() {
                 return;
             }
-            if sent.is_sent(uri.as_str(), hash) {
-                server.workspace_diagnostic_uris.lock().await.remove(&uri);
-                sent.forget(uri.as_str());
-                server
-                    .client
-                    .publish_diagnostics(uri, Vec::new(), None)
-                    .await;
+            if !sent.is_sent(uri.as_str(), preview.payload) {
+                continue;
             }
+            if let Some(tab) = preview.tab {
+                let current = server.workspace.documents.get_text_and_client_version(&uri);
+                if !current.is_some_and(|(text, version)| tab.same_buffer(&text, version)) {
+                    continue;
+                }
+                if tab.acknowledged && !tab.native.is_empty() {
+                    send_report(
+                        &server.client,
+                        &mut sent,
+                        &uri,
+                        tab.native,
+                        Some(tab.version),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+            server.workspace_diagnostic_uris.lock().await.remove(&uri);
+            sent.forget(uri.as_str());
+            server
+                .client
+                .publish_diagnostics(uri, Vec::new(), None)
+                .await;
         }
     }
 }
@@ -2073,7 +2160,20 @@ impl CompilationSnapshot {
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
+            let started = self
+                .inputs
+                .get(&uri)
+                .and_then(|input| input.document.as_ref());
             let mut diagnostics: Vec<_> = native.iter().map(syntax_diag_to_lsp).collect();
+            let mut tab = started.map(|(text, version)| {
+                Box::new(OpeningTab {
+                    text: Arc::downgrade(text),
+                    version: *version,
+                    revision: self.revision,
+                    native: diagnostics.clone(),
+                    acknowledged: false,
+                })
+            });
             if let Some(entries) = compiler.get(&path) {
                 merge_semantic(&mut diagnostics, entries);
             }
@@ -2088,14 +2188,21 @@ impl CompilationSnapshot {
             {
                 return;
             }
-            let started = self
-                .inputs
-                .get(&uri)
-                .and_then(|input| input.document.as_ref());
             let current = workspace.documents.get_text_and_client_version(&uri);
             if !project_result_is_current(started, current.as_ref()) {
                 return;
             }
+            // Never replace a live compiler answer, even an empty one.
+            if tab.is_some()
+                && server
+                    .semantic_diagnostic_cache
+                    .lock()
+                    .await
+                    .contains_key(&uri)
+            {
+                continue;
+            }
+            let version = started.map(|(_, version)| *version);
             // Register before awaiting the send: a faster index can cancel
             // this future at any await. The live publisher owns cleanup.
             if !server
@@ -2104,9 +2211,16 @@ impl CompilationSnapshot {
                 .await
                 .insert(uri.clone())
             {
-                continue;
+                // An open tab may already have its fast native report. Only
+                // add to the exact list the editor holds for this version.
+                let Some(tab) = tab.as_mut() else { continue };
+                if !payload_hash(&tab.native, version)
+                    .is_some_and(|hash| sent.is_sent(uri.as_str(), hash))
+                {
+                    continue;
+                }
+                tab.acknowledged = true;
             }
-            let version = started.map(|(_, version)| *version);
             // The same fingerprint is also used by the live publisher, so
             // withdrawing a preview can never erase a different payload.
             if let Some(hash) =
@@ -2116,7 +2230,7 @@ impl CompilationSnapshot {
                     .previewed
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((uri, hash));
+                    .insert(uri, Preview { payload: hash, tab });
             }
             count += 1;
         }
@@ -3576,6 +3690,122 @@ mod tests {
                     vec![]
                 }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_clean_tab_keeps_both_the_native_error_and_verified_warning() {
+        use al_analysis::queries::diagnostics::SyntaxDiagnosticSeverity;
+
+        for preview_first in [false, true] {
+            let (service, mut sent) = project_client().await;
+            let server = service.inner();
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("Active.al");
+            let uri = Url::from_file_path(&path).unwrap();
+            let (ready, _) = tokio::sync::watch::channel(None);
+            let startup = server.startup_pass(Arc::new(ready));
+            let workspace = &server.workspace;
+            let state = server.diagnostic_publication_state();
+            let open = || {
+                workspace
+                    .documents
+                    .open_with_client_version(uri.clone(), "saved".into(), 7)
+                    .unwrap();
+                workspace
+                    .documents
+                    .get_text_and_client_version(&uri)
+                    .unwrap()
+                    .0
+            };
+            let text = open();
+            let config = workspace.config.read().await.clone();
+            let snapshot = CompilationSnapshot::read(
+                server,
+                root.path(),
+                workspace.package_revision(),
+                config,
+            )
+            .await
+            .unwrap();
+            let native = make_syntax_diag(SyntaxDiagnosticSeverity::Error);
+            let previous = || al_workspace::ProjectFindings {
+                compiler: vec![crate::semantic::DiagnosticEntry {
+                    file: path.clone(),
+                    line: 1,
+                    column: 1,
+                    end_line: 1,
+                    end_column: 2,
+                    severity: "warning".into(),
+                    code: "AA0215".into(),
+                    message: "File name".into(),
+                }],
+                native: [(path.clone(), vec![native.clone()])].into(),
+            };
+            let opened = |buffer| {
+                publish_if_current(
+                    workspace,
+                    &server.client,
+                    &state,
+                    &uri,
+                    buffer,
+                    7,
+                    FilePass::Opened(vec![syntax_diag_to_lsp(&native)]),
+                )
+            };
+            if preview_first {
+                snapshot.send_preview(server, previous(), &startup).await;
+                assert_eq!(sent.sent().await, [(uri.clone(), 2)]);
+                assert!(opened(&text).await);
+                assert!(
+                    sent.sent().await.is_empty(),
+                    "late didOpen lost the warning"
+                );
+            } else {
+                assert!(opened(&text).await);
+                assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+                snapshot.send_preview(server, previous(), &startup).await;
+                assert_eq!(
+                    sent.sent().await,
+                    [(uri.clone(), 2)],
+                    "missing the warning on an open tab"
+                );
+            }
+            assert!(state.semantic_cache.lock().await.is_empty());
+            if preview_first {
+                // A reopened buffer can reuse the text and version. It still needs an acknowledgement.
+                workspace.documents.close(&uri);
+                let reopened = open();
+                assert!(opened(&reopened).await);
+                assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+                startup.discard_preview().await;
+                assert!(sent.sent().await.is_empty());
+            } else {
+                // A failed scan withdraws only its own contribution.
+                startup.discard_preview().await;
+                assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+                assert!(state.published_uris.lock().await.contains(&uri));
+
+                // A successful compiler check can have no findings. An
+                // unchanged native list cannot overrule that newer answer.
+                state.semantic_cache.lock().await.insert(
+                    uri.clone(),
+                    CachedSemanticDiagnostics {
+                        diagnostics: vec![],
+                        compiled_buffer: Some(Arc::downgrade(&text)),
+                        deferred: None,
+                    },
+                );
+                snapshot.send_preview(server, previous(), &startup).await;
+                assert!(sent.sent().await.is_empty());
+                state.semantic_cache.lock().await.remove(&uri);
+
+                // Same URI, version and count, but not the same error.
+                let mut changed = previous();
+                changed.native.get_mut(&path).unwrap()[0].message = "Other issue".into();
+                snapshot.send_preview(server, changed, &startup).await;
+                assert!(sent.sent().await.is_empty());
+            }
         }
     }
 
