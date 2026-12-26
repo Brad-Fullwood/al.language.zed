@@ -890,26 +890,27 @@ pub fn is_record_of(type_name: &str, table_name: &str) -> bool {
 /// - `Record "Sales Header"`
 pub fn record_table(type_name: &str) -> Option<&str> {
     let mut t = type_name.trim();
-    // `array[5] of Record Customer` holds Customer records too.
-    if t.len() > 5 && t[..5].eq_ignore_ascii_case("array") {
-        if let Some(of) = t.to_ascii_lowercase().find(" of ") {
-            t = t[of + 4..].trim();
-        }
-    }
-    // `Record Customer temporary`: the keyword follows the name.
-    if let Some(head) = t
-        .len()
-        .checked_sub("temporary".len())
-        .filter(|split| t.is_char_boundary(*split))
-        .filter(|split| t[*split..].eq_ignore_ascii_case("temporary"))
-        .map(|split| t[..split].trim_end())
-        .filter(|head| head.split_whitespace().count() >= 2)
+    // SymbolReference supplies a type string, not a parse tree. Split at
+    // the AL delimiters so no fixed byte offset can split a Unicode name.
+    if let Some((_, dimensions)) = t
+        .split_once('[')
+        .filter(|(kind, _)| kind.trim_end().eq_ignore_ascii_case("array"))
     {
-        t = head;
+        let (_, element) = dimensions.split_once(']')?;
+        let (of, ty) = element.trim_start().split_once(char::is_whitespace)?;
+        if !of.eq_ignore_ascii_case("of") {
+            return None;
+        }
+        t = ty.trim_start();
     }
-    let rest = match t.split_once(|c: char| c.is_whitespace()) {
+    let rest = match t.split_once(char::is_whitespace) {
         Some((prefix, rest)) if prefix.eq_ignore_ascii_case("Record") => rest.trim(),
         _ => return None,
+    };
+    // Only a separate keyword after the table name modifies the type.
+    let rest = match rest.rsplit_once(char::is_whitespace) {
+        Some((name, modifier)) if modifier.eq_ignore_ascii_case("temporary") => name.trim_end(),
+        _ => rest,
     };
     let name = al_syntax::name_without_namespace(rest)
         .trim_matches('"')
@@ -1510,6 +1511,31 @@ page 50112 "Order Picker"
         // A table that is itself named Temporary keeps its name.
         assert!(is_record_of("Record Temporary", "temporary"));
         assert!(!is_record_of("array[5] of Integer", "integer"));
+    }
+
+    #[test]
+    fn table_names_keep_a_temporary_suffix_and_unicode_type_names_are_safe() {
+        assert_eq!(
+            record_table("Record CustomerTemporary"),
+            Some("CustomerTemporary")
+        );
+        assert_eq!(record_table("Record Sales.Temporary"), Some("Temporary"));
+        assert_eq!(
+            record_table("Record Sales.Temporary temporary"),
+            Some("Temporary")
+        );
+        assert_eq!(
+            record_table("Array [2,3]\tof\tRecord\tCustomer"),
+            Some("Customer")
+        );
+        for other in [
+            "TestÜ",
+            "Type😀",
+            "arrayoid of Record Customer",
+            "array[3] as Record Customer",
+        ] {
+            assert_eq!(record_table(other), None, "{other}");
+        }
     }
 
     #[test]
