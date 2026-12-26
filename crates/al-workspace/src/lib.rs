@@ -1971,7 +1971,9 @@ fn scan_workspace_files(
     file_index: &FileIndex,
     root: &Path,
 ) -> Result<usize, al_source::file_index::ScanError> {
-    let (count, skipped) = tokio::task::block_in_place(|| file_index.scan_reporting(root))?;
+    let (count, skipped) = tokio::task::block_in_place(|| {
+        file_index.scan_reporting_in(root, al_symbols::index_pool::index_pool().as_deref())
+    })?;
     warn_skipped_files(&skipped);
     Ok(count)
 }

@@ -240,7 +240,12 @@ pub(crate) async fn initialize_workspace(
                     }
                 }
                 let staged = al_source::file_index::FileIndex::new();
-                staged.scan(&source_root).map(|count| (staged, count))
+                staged
+                    .scan_reporting_in(
+                        &source_root,
+                        al_symbols::index_pool::index_pool().as_deref(),
+                    )
+                    .map(|(count, _)| (staged, count))
             })
             .await
             {
@@ -363,7 +368,12 @@ pub(crate) async fn initialize_workspace(
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
                 let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
-                staged.scan(&source_root).map(|count| (staged, count))
+                staged
+                    .scan_reporting_in(
+                        &source_root,
+                        al_symbols::index_pool::index_pool().as_deref(),
+                    )
+                    .map(|(count, _)| (staged, count))
             })
             .await
             {

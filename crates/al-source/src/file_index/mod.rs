@@ -629,17 +629,56 @@ impl FileIndex {
     /// Like [`Self::scan`], and also returns each skipped file with its reason.
     /// The count is the number of `.al` files found, skipped files included.
     pub fn scan_reporting(&self, root: &Path) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        self.scan_files(root)
+        self.scan_reporting_in(root, None)
+    }
+
+    /// Like [`Self::scan_reporting`], using the caller's bounded indexing pool
+    /// for independent parses. Without a pool, stay on the calling thread.
+    pub fn scan_reporting_in(
+        &self,
+        root: &Path,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(usize, Vec<IndexGap>), ScanError> {
+        self.scan_files(root, pool)
             .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
     }
 
-    fn scan_files(&self, root: &Path) -> Result<(usize, Vec<IndexGap>), ScanError> {
+    fn scan_files(
+        &self,
+        root: &Path,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(usize, Vec<IndexGap>), ScanError> {
         let paths = collect_al_files(root)?;
         let staged = stage_files(&paths, &self.racy)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
 
-        for (path, source, metadata) in staged.files {
-            self.add_source_with_meta(path, source, Some(metadata));
+        if let Some(pool) =
+            pool.filter(|pool| pool.current_num_threads() > 1 && staged.files.len() > 1)
+        {
+            use rayon::prelude::*;
+            // Keep the original publication order (including duplicate
+            // owners). Rayon's indexed collect preserves it. Limit how many
+            // trees and declaration lists are staged at once on large apps.
+            let mut files = staged.files.into_iter();
+            let batch_size = pool.current_num_threads() * 16;
+            while files.len() > 0 {
+                let batch: Vec<_> = files.by_ref().take(batch_size).collect();
+                let parsed: Vec<_> = pool.install(|| {
+                    batch
+                        .into_par_iter()
+                        .map(|(path, source, metadata)| {
+                            self.stage_source(path, source, Some(metadata))
+                        })
+                        .collect()
+                });
+                for file in parsed {
+                    self.add_staged(file);
+                }
+            }
+        } else {
+            for (path, source, metadata) in staged.files {
+                self.add_source_with_meta(path, source, Some(metadata));
+            }
         }
 
         // A skipped file keeps no entries from an earlier scan, as in incremental_scan.

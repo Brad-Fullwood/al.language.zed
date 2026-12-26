@@ -351,6 +351,64 @@ fn scan_finds_al_files() {
 }
 
 #[test]
+fn bounded_parallel_scan_preserves_symbols_encodings_and_duplicate_owners() {
+    let root = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (app, symbols) in [("app", r#"["NEXT"]"#), ("test", "[]")] {
+        let dir = root.path().join(app);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("app.json"),
+            format!(r#"{{"name":"{app}","preprocessorSymbols":{symbols}}}"#),
+        )
+        .unwrap();
+        // Cross more than one batch so the same name is owned in both.
+        for i in 0..37 {
+            let path = dir.join(format!("{i:02}.al"));
+            let text = format!(
+                "codeunit {} Owner{i}\n{{\n#if NEXT\n    procedure NextApi()\n#else\n    procedure OldApi()\n#endif\n    begin\n    end;\n}}\n",
+                50100 + i
+            );
+            if i == 0 {
+                fs::write(&path, utf16(&text, app == "test")).unwrap();
+            } else {
+                fs::write(&path, text).unwrap();
+            }
+            files.push(path);
+        }
+    }
+    fs::write(root.path().join("broken.al"), [0xff, 0x00, 0xff]).unwrap();
+    let serial = FileIndex::new();
+    let pooled = FileIndex::new();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (expected, skipped) = serial.scan_reporting(root.path()).unwrap();
+    let (actual, gaps) = pooled.scan_reporting_in(root.path(), Some(&pool)).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(skipped, gaps);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(actual, files.len() + gaps.len());
+    assert_eq!(pooled.len(), files.len());
+    for path in &files {
+        assert_eq!(serial.get_content(path), pooled.get_content(path));
+        assert_eq!(serial.is_utf16(path), pooled.is_utf16(path));
+        let name = &serial.object_infos_in(path)[0].name;
+        assert_eq!(&pooled.object_infos_in(path)[0].name, name);
+        assert_eq!(pooled.object_paths(name).len(), 2);
+        assert_eq!(serial.object_paths(name), pooled.object_paths(name));
+        assert_eq!(
+            serial.procedures_snapshot(path),
+            pooled.procedures_snapshot(path)
+        );
+    }
+    assert_eq!(pooled.procedures_snapshot(&files[0]), ["nextapi"]);
+    assert_eq!(pooled.procedures_snapshot(&files[37]), ["oldapi"]);
+    assert!(pooled.incremental_scan(root.path()).unwrap().is_empty());
+}
+
+#[test]
 fn strict_file_metadata_enforces_limits_and_missing_files() {
     let dir = tempfile::tempdir().unwrap();
 

@@ -339,6 +339,7 @@ dependencies = [
  "dashmap 6.2.1",
  "libc",
  "proptest",
+ "rayon",
  "ropey",
  "serde",
  "serde_json",
