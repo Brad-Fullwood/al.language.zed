@@ -563,6 +563,15 @@ fn table_package(app_id: &str, name: &str, table_id: i32, table: &str) -> Vec<u8
 
 /// A symbol package holding `symbols` as its `SymbolReference.json`.
 fn symbol_package(app_id: &str, name: &str, symbols: serde_json::Value) -> Vec<u8> {
+    symbol_package_with_source(app_id, name, symbols, &[])
+}
+
+fn symbol_package_with_source(
+    app_id: &str,
+    name: &str,
+    symbols: serde_json::Value,
+    source: &[(&str, &str)],
+) -> Vec<u8> {
     use std::io::Write;
     let manifest = format!(
         r#"<?xml version="1.0"?><Package><App Id="{app_id}" Name="{name}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
@@ -576,12 +585,82 @@ fn symbol_package(app_id: &str, name: &str, symbols: serde_json::Value) -> Vec<u
         zip.write_all(manifest.as_bytes()).unwrap();
         zip.start_file("SymbolReference.json", options).unwrap();
         zip.write_all(symbols.as_bytes()).unwrap();
+        for &(path, text) in source {
+            zip.start_file(path, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
         zip.finish().unwrap();
     }
     let mut bytes = b"NAVX".to_vec();
     bytes.resize(40, 0);
     bytes.extend_from_slice(&archive);
     bytes
+}
+
+/// A page binding comes from the workspace. A codeunit's local variable and
+/// Database:: expression exist only in the source of the downloaded package.
+#[test]
+fn table_impact_combines_workspace_and_wrapped_package_source() {
+    let project = isolated_test_project();
+    let packages = project.path().join(".alpackages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let path = packages.join("Tests_Queue Library_1.0.0.0.app");
+    let package = symbol_package_with_source(
+        "00000000-0000-0000-0000-0000000001c2",
+        "Queue Library",
+        serde_json::json!({
+            "Tables": [{"Id": 50800, "Name": "Zed Queue", "Fields": [], "Methods": []}],
+            "Codeunits": [{"Id": 50801, "Name": "Package Reader", "Methods": []}]
+        }),
+        &[(
+            "src/Reader.Codeunit.al",
+            concat!(
+                "#if not CLEAN29\r\n\u{feff}// Header\r\n",
+                "codeunit 50801 \"Package Reader\"\n{\n",
+                "    procedure ReadQueue(): Integer\n",
+                "    var Q: Record \"Zed Queue\";\n",
+                "    begin\n        Q.Init();\n        exit(Database::\"Zed Queue\");\n",
+                "    end;\n}\n#endif\n",
+            ),
+        )],
+    );
+    std::fs::write(&path, &package).unwrap();
+    std::fs::write(
+        project.path().join("src/Queue.Page.al"),
+        "page 50800 \"Queue View\" { PageType = List; SourceTable = \"Zed Queue\"; }",
+    )
+    .unwrap();
+    let args = ["--json", "impact", "--table", "--", "Zed Queue"];
+    let outputs = [
+        run_al_in(project.path(), &args),
+        run_al_in(project.path(), &args),
+    ];
+    let _ = run_al_in(project.path(), &["daemon-shutdown"]);
+    assert_eq!(std::fs::read(path).unwrap(), package);
+    for output in outputs {
+        assert!(output.status.success(), "impact failed: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["totalImpacts"], 3, "{result}");
+        let objects = result["objects"].as_array().unwrap();
+        for (name, package, operation) in [
+            ("Queue View", "workspace", "source_table"),
+            ("Package Reader", "Queue Library", "record_variable"),
+            ("Package Reader", "Queue Library", "database_reference"),
+        ] {
+            assert!(
+                objects.iter().any(|object| {
+                    object["objectName"] == name
+                        && object["package"] == package
+                        && object["impacts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|site| site["operation"] == operation)
+                }),
+                "{name} {operation}: {result}"
+            );
+        }
+    }
 }
 
 /// The daemon listed `.alpackages` once at startup, so a package copied in by
