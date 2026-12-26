@@ -1305,6 +1305,7 @@ impl LanguageServer for AlLsp {
                 definition_provider: Some(OneOf::Left(true)),
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
+                document_highlight_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 document_formatting_provider: Some(OneOf::Left(true)),
                 document_range_formatting_provider: Some(OneOf::Left(true)),
@@ -2505,6 +2506,36 @@ impl LanguageServer for AlLsp {
         } else {
             Ok(Some(GotoImplementationResponse::Array(locations)))
         }
+    }
+
+    async fn document_highlight(
+        &self,
+        params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
+        use al_analysis::queries::references::{document_highlights, HighlightKind};
+        let request = params.text_document_position_params;
+        let uri = request.text_document.uri;
+        let workspace = Arc::clone(&self.workspace);
+        let position = request.position.into();
+        let highlights = self
+            .offload_after_ready("documentHighlight", move || {
+                document_highlights(&workspace, &uri, position)
+            })
+            .await?
+            .map_err(|error| internal_error(error.to_string()))?;
+        Ok(Some(
+            highlights
+                .into_iter()
+                .map(|(range, kind)| DocumentHighlight {
+                    range: range.into(),
+                    kind: Some(match kind {
+                        HighlightKind::Text => DocumentHighlightKind::TEXT,
+                        HighlightKind::Read => DocumentHighlightKind::READ,
+                        HighlightKind::Write => DocumentHighlightKind::WRITE,
+                    }),
+                })
+                .collect(),
+        ))
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {

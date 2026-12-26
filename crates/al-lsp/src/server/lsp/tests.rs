@@ -817,6 +817,42 @@ mod workspace_init_state_tests {
     use super::*;
 
     #[tokio::test]
+    async fn document_highlight_returns_scoped_reads_and_writes() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///proj/Numbers.Codeunit.al").unwrap();
+        let code = "codeunit 50100 Numbers\n{\n    procedure Add()\n    var\n        Total: Integer;\n    begin\n        Total := Total + 1;\n    end;\n}";
+        server
+            .workspace
+            .documents
+            .open(uri.clone(), code.into())
+            .unwrap();
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Ready);
+        let found = server
+            .document_highlight(DocumentHighlightParams {
+                text_document_position_params: TextDocumentPositionParams::new(
+                    TextDocumentIdentifier::new(uri),
+                    Position::new(6, 10),
+                ),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].kind, Some(DocumentHighlightKind::TEXT));
+        assert_eq!(found[1].kind, Some(DocumentHighlightKind::WRITE));
+        assert_eq!(found[2].kind, Some(DocumentHighlightKind::READ));
+        assert_eq!(
+            found[2].range,
+            Range::new(Position::new(6, 17), Position::new(6, 22))
+        );
+    }
+
+    #[tokio::test]
     async fn catalog_values_are_available_while_project_symbols_are_still_loading() {
         let (service, _socket) = LspService::new(AlLsp::new);
         let server = service.inner();

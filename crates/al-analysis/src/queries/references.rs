@@ -32,18 +32,102 @@ fn references_with(
     scope_locals: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Location>, WorkspaceStateError> {
+    let mut locations = Vec::new();
+    visit_occurrences(
+        workspace,
+        uri,
+        position,
+        SearchScope::Workspace { scope_locals },
+        cancelled,
+        |site| {
+            if include_declaration || !site.declaration {
+                locations.push(Location {
+                    uri: site.uri.clone(),
+                    range: site.range,
+                });
+            }
+        },
+    )?;
+    Ok(locations)
+}
+
+/// The operation at a name in the active document. Declarations, calls and
+/// event strings have no simple read/write classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightKind {
+    Text,
+    Read,
+    Write,
+}
+
+/// Only walk this buffer. Resolving a declaration in a dependency is fine,
+/// searching *for uses* in every file on every cursor movement is not.
+pub fn document_highlights(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+) -> Result<Vec<(Range, HighlightKind)>, WorkspaceStateError> {
+    use super::impact::{use_of, ImpactType};
+    let mut highlights = Vec::new();
+    visit_occurrences(
+        workspace,
+        uri,
+        position,
+        SearchScope::Document,
+        al_project::cancel::cancelled,
+        |site| {
+            let kind = if site.declaration || site.literal {
+                HighlightKind::Text
+            } else {
+                match use_of(site.tree.root_node(), site.text, &site.span) {
+                    Some(ImpactType::Write) => HighlightKind::Write,
+                    Some(ImpactType::Read | ImpactType::Filter) => HighlightKind::Read,
+                    _ => HighlightKind::Text,
+                }
+            };
+            highlights.push((site.range, kind));
+        },
+    )?;
+    highlights.sort_unstable_by_key(|(range, _)| (range.start.line, range.start.character));
+    highlights.dedup_by_key(|(range, _)| *range);
+    Ok(highlights)
+}
+
+enum SearchScope {
+    Document,
+    Workspace { scope_locals: bool },
+}
+
+struct BoundOccurrence<'a> {
+    uri: &'a Url,
+    tree: &'a tree_sitter::Tree,
+    text: &'a str,
+    span: tree_sitter::Range,
+    range: Range,
+    declaration: bool,
+    literal: bool,
+}
+
+fn visit_occurrences(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    scope: SearchScope,
+    cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut(BoundOccurrence<'_>),
+) -> Result<(), WorkspaceStateError> {
     let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
 
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let clean_name = clean_name.as_str();
 
@@ -54,20 +138,24 @@ fn references_with(
     // Event-subscriber string-literal references are kept when they name this
     // event's publisher (see `event_publisher`).
     let Some(cursor_decl) = super::binding::cursor_decl_loc(workspace, uri, position, node)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
 
     let targets = super::binding::duplicate_member_keys(workspace, &cursor_decl);
-    let mut locations = Vec::new();
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = super::binding::DeclLocCache::new();
 
     // Collect binding-filtered identifier refs and publisher-matched event
-    // subscriber refs from one parsed file into `locations`.
+    // subscriber refs from one parsed file.
     // A local variable, parameter or named return value is visible only in
     // its procedure or trigger, so its uses are all inside that body.
-    let local_scope = if scope_locals {
+    let local_scope = if !matches!(
+        scope,
+        SearchScope::Workspace {
+            scope_locals: false
+        }
+    ) {
         local_scope(&tree, &text, uri, &cursor_decl)
     } else {
         None
@@ -83,19 +171,37 @@ fn references_with(
      -> Result<(), WorkspaceStateError> {
         super::pass_rows::note(workspace, super::pass_rows::Work::References, 1);
         let bytes = ftext.as_bytes();
+        let mut visit = |span: tree_sitter::Range, literal: bool| {
+            let range: Range = al_syntax::ts_range_to_syntax(&span, bytes).into();
+            // Only the canonical name is the declaration. The occurrence
+            // under the cursor may be a use and must stay in the result.
+            let declaration = targets.iter().any(|(file, line, column)| {
+                file_uri.as_str() == file
+                    && range.start.line == *line
+                    && range.start.character == *column
+            });
+            emit(BoundOccurrence {
+                uri: file_uri,
+                tree: ftree,
+                text: ftext,
+                span,
+                range,
+                declaration,
+                literal,
+            });
+        };
         let root = match local_scope {
             Some(scope) => scope,
             None => ftree.root_node(),
         };
         let mut file = super::definition::DefinitionSource::batch(ftree, ftext);
         for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
-            let range: Range = al_syntax::ts_range_to_syntax(&r, bytes).into();
+            if cancelled() {
+                return Ok(());
+            }
             let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
             if targets.contains(&decl) {
-                locations.push(Location {
-                    uri: file_uri.clone(),
-                    range,
-                });
+                visit(r, false);
             }
         }
         if local_scope.is_some() {
@@ -103,10 +209,7 @@ fn references_with(
             return Ok(());
         }
         for r in super::rename::handler_list_uses(file_uri, ftext, ftree, &targets, clean_name) {
-            locations.push(Location {
-                uri: file_uri.clone(),
-                range: al_syntax::ts_range_to_syntax(&r, bytes).into(),
-            });
+            visit(r, true);
         }
         // Event subscribers name the event via a string literal inside
         // `[EventSubscriber(...)]`, which the identifier walk cannot see (audit
@@ -123,10 +226,7 @@ fn references_with(
                 };
                 // On a subscriber's literal the cursor name keeps its quotes.
                 if event.name.is_identifier(clean_name.trim_matches('\'')) {
-                    locations.push(Location {
-                        uri: file_uri.clone(),
-                        range: al_syntax::ts_range_to_syntax(&event.range, bytes).into(),
-                    });
+                    visit(event.range, true);
                 }
             }
         }
@@ -134,20 +234,19 @@ fn references_with(
     };
 
     collect_from(uri, &text, &tree)?;
+    if matches!(scope, SearchScope::Document) || local_scope.is_some() {
+        return Ok(());
+    }
 
     let current_path = uri.to_file_path().ok();
     // Snapshot file paths to avoid holding the DashMap shard lock across
     // cached-parse lookups and AST walks.
-    let file_paths: Vec<std::path::PathBuf> = if local_scope.is_some() {
-        Vec::new()
-    } else {
-        workspace
-            .file_index
-            .files
-            .iter()
-            .map(|e| e.key().clone())
-            .collect()
-    };
+    let file_paths: Vec<_> = workspace
+        .file_index
+        .files
+        .iter()
+        .map(|e| e.key().clone())
+        .collect();
 
     let filter = if file_paths.is_empty() {
         None
@@ -179,25 +278,7 @@ fn references_with(
         collect_from(&file_uri, file_text, file_tree)?;
     }
 
-    // `includeDeclaration: false` means exclude the symbol's *declaration*, not
-    // the occurrence under the cursor. Resolve the declaration's canonical site
-    // and drop the location that matches it. We use the shared
-    // `binding::decl_loc`, not raw go-to-definition: invoked on a declaration's
-    // own name, go-to-definition falls through to a *usage*, which would leave
-    // the declaration in and drop a real usage instead. `decl_loc` treats a
-    // declaration-name cursor as its own site, so the exclusion is correct
-    // whether the cursor sits on the declaration or on a usage.
-    if !include_declaration {
-        locations.retain(|loc| {
-            !targets.iter().any(|(decl_uri, decl_line, decl_char)| {
-                &loc.uri.to_string() == decl_uri
-                    && loc.range.start.line == *decl_line
-                    && loc.range.start.character == *decl_char
-            })
-        });
-    }
-
-    Ok(locations)
+    Ok(())
 }
 
 /// The procedure or trigger that `decl` is a parameter,
@@ -661,6 +742,61 @@ mod tests {
                     assert_eq!(read, 31, "{needle} #{nth}: files read");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn document_highlights_keep_shadowed_names_and_other_files_out() {
+        use crate::queries::pass_rows::pass_work;
+        let (ws, uri) = scoped_workspace(64);
+        for (at, expected) in [
+            (scoped_position("Counter := 1", 0), vec![3, 7]),
+            (scoped_position("Counter: Integer", 1), vec![12, 14]),
+            (scoped_position("Takes(", 0), vec![17]),
+        ] {
+            let before = pass_work(&ws).references;
+            let hits = document_highlights(&ws, &uri, at).unwrap();
+            assert_eq!(pass_work(&ws).references - before, 1);
+            assert_eq!(
+                hits.iter().map(|(r, _)| r.start.line).collect::<Vec<_>>(),
+                expected,
+                "{at:?}",
+            );
+            assert_eq!(hits[0].1, HighlightKind::Text);
+            if hits.len() > 1 {
+                assert_eq!(hits[1].1, HighlightKind::Write);
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_use_utf16_and_ignore_name_matches_inside_literals_and_comments() {
+        let uri = Url::parse("file:///test/refs.al").unwrap();
+        let src = "codeunit 50100 Demo\n{\n    procedure Calc()\n    var\n        Total: Integer;\n    begin\n        Message('😀 Total'); Total += Total; // Total\n    end;\n}";
+        let ws = ws_with_doc(&uri, src);
+        let at = |prefix: &str| Position {
+            line: 6,
+            character: prefix.encode_utf16().count() as u32,
+        };
+        let left = at("        Message('😀 Total'); ");
+        let right = at("        Message('😀 Total'); Total += ");
+        let highlights = document_highlights(&ws, &uri, left).unwrap();
+        assert_eq!(highlights.len(), 3);
+        assert_eq!(highlights[0].1, HighlightKind::Text);
+        for (index, start, kind) in [
+            (1, left, HighlightKind::Write),
+            (2, right, HighlightKind::Read),
+        ] {
+            let (range, actual) = highlights[index];
+            assert_eq!(actual, kind);
+            assert_eq!(range.start, start);
+            assert_eq!(range.end.character, start.character + 5);
+        }
+        for cursor in [
+            at("        Message('😀 To"),
+            at("        Message('😀 Total'); Total += Total; // To"),
+        ] {
+            assert!(document_highlights(&ws, &uri, cursor).unwrap().is_empty());
         }
     }
 

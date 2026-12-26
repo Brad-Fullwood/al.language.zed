@@ -717,7 +717,7 @@ fn search_workspace_files_for_member(
 /// How the reference at `reference` uses the name: `None` for the
 /// declaration itself, `Call` before `(`, `Write` before an assignment, and
 /// `Read` otherwise.
-fn use_of(
+pub(super) fn use_of(
     root: tree_sitter::Node<'_>,
     text: &str,
     reference: &tree_sitter::Range,
