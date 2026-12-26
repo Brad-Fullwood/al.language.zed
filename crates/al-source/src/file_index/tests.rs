@@ -2,6 +2,34 @@ use super::*;
 use std::fs;
 
 #[test]
+fn cached_source_trees_report_the_same_syntax_errors_on_demand() {
+    use al_syntax::AlParser;
+    let source = "StrayText\r\ncodeunit 50100 Sample { procedure Test() begin end; }";
+    let path = PathBuf::from("/ws/Sample.al");
+    let index = FileIndex::new();
+    let expected = AlParser::parse_quick(source);
+    assert!(!expected.errors.is_empty());
+    let check = || {
+        let (indexed, tree) = index.get_cached_parse(&path).unwrap();
+        let errors = AlParser::errors_from_tree(&tree, indexed.as_bytes());
+        assert_eq!(errors.len(), expected.errors.len());
+        for (actual, expected) in errors.iter().zip(&expected.errors) {
+            assert_eq!(actual.message, expected.message);
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.range, expected.range);
+        }
+    };
+    index.add_file(path.clone(), source.into());
+    check();
+    index.add_staged(index.stage_source(
+        path.clone(),
+        SourceText::decode(source.as_bytes().to_vec()).unwrap(),
+        None,
+    ));
+    check();
+}
+
+#[test]
 fn symbol_readers_share_a_snapshot_until_the_file_is_reindexed() {
     let index = FileIndex::new();
     let path = PathBuf::from("/ws/Posting.al");

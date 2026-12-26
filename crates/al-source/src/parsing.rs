@@ -68,7 +68,7 @@ pub fn get_or_parse(
 
     tracing::debug!(uri = %uri, version, len = text.len(), "get_or_parse: parsing");
     let (symbols, symbol_generation) = documents.preprocessor_symbols_with_generation(uri);
-    let tree = AlParser::parse_quick_with_symbols(&text, &symbols).tree;
+    let tree = AlParser::parse_editor_tree(&text, &symbols, None);
     documents.cache_tree_parsed_with(uri, version, symbol_generation, tree.clone());
     Some((text, tree))
 }

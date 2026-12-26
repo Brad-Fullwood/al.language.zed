@@ -896,8 +896,10 @@ impl FileIndex {
     fn add_file_with_meta(&self, path: PathBuf, content: String, meta: Option<FileMetadata>) {
         self.record_metadata(&path, meta);
         let symbols = self.preprocessor_symbols_for(&path);
-        let result = al_syntax::AlParser::parse_quick_with_symbols(&content, &symbols);
-        self.replace_file_entries(path, content, &result.tree);
+        // Indexing only needs declarations. The diagnostics pass collects
+        // errors from this same tree after the editor's debounce.
+        let tree = al_syntax::AlParser::parse_editor_tree(&content, &symbols, None);
+        self.replace_file_entries(path, content, &tree);
     }
 
     fn record_metadata(&self, path: &Path, meta: Option<FileMetadata>) {
@@ -932,7 +934,7 @@ impl FileIndex {
         metadata: Option<FileMetadata>,
     ) -> StagedSource {
         let symbols = self.preprocessor_symbols_for(&path);
-        let tree = al_syntax::AlParser::parse_quick_with_symbols(&source.text, &symbols).tree;
+        let tree = al_syntax::AlParser::parse_editor_tree(&source.text, &symbols, None);
         StagedSource {
             declarations: FileDeclarations::collect(&tree, &source.text),
             path,
