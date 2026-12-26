@@ -1670,29 +1670,64 @@ impl StartupPass {
             return;
         };
         server.refresh_trust().await;
-        let Some(snapshot) =
-            CompilationSnapshot::read(server, &project.root, workspace.package_revision(), config)
+        self.show_verified(server, &project.root, config, |snapshot| {
+            let toolchain = toolchain.clone();
+            async move {
+                let request = project_request(server, project, &toolchain, &snapshot).await?;
+                let config = snapshot.config.clone();
+                let previous = tokio::task::spawn_blocking(move || {
+                    al_workspace::CompilerResults::read_before_index(
+                        &request,
+                        &config,
+                        &toolchain,
+                        &al_protocol::identity::current_identity().build,
+                    )
+                })
                 .await
-        else {
-            return;
-        };
-        let Some(request) = project_request(server, project, &toolchain, &snapshot).await else {
-            return;
-        };
-        let config = snapshot.config.clone();
-        let Ok(Some(previous)) = tokio::task::spawn_blocking(move || {
-            al_workspace::CompilerResults::read_before_index::<NativeDiagnostic>(
-                &request,
-                &config,
-                &toolchain,
-                &al_protocol::identity::current_identity().build,
-            )
+                .ok()??;
+                Some((snapshot, previous))
+            }
         })
-        .await
-        else {
-            return;
-        };
-        snapshot.send_preview(server, previous, self).await;
+        .await;
+    }
+
+    async fn show_verified<F>(
+        &self,
+        server: &AlServer,
+        root: &Path,
+        config: al_project::config::AlConfig,
+        verify: impl Fn(CompilationSnapshot) -> F,
+    ) where
+        F: std::future::Future<
+            Output = Option<(
+                CompilationSnapshot,
+                al_workspace::ProjectFindings<NativeDiagnostic>,
+            )>,
+        >,
+    {
+        let workspace = &server.workspace;
+        let packages = workspace.package_revision();
+        // Restoring a tab while we read the disk changes the generation even
+        // for clean text. The usual read helper awaits readiness, too late
+        // for a preview. Verify the new buffers once and let indexing win if
+        // edits continue. A cache miss or a changed setting needs no retry.
+        for _ in 0..2 {
+            if server.session.is_cancelled() {
+                return;
+            }
+            let Some(snapshot) =
+                CompilationSnapshot::read(server, root, packages, config.clone()).await
+            else {
+                return;
+            };
+            let Some((snapshot, previous)) = verify(snapshot).await else {
+                return;
+            };
+            if snapshot.revision == workspace.generation_revision() {
+                snapshot.send_preview(server, previous, self).await;
+                return;
+            }
+        }
     }
 
     /// On the first open there may be no previous compilation. The syntax
@@ -3389,6 +3424,66 @@ mod tests {
         assert_eq!(sent.sent().await, [(closed, 1)]);
         startup.show_file_diagnostics().await;
         assert!(sent.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tab_restored_during_preview_must_pass_the_same_checks_as_the_original_inputs() {
+        use al_analysis::queries::diagnostics::SyntaxDiagnosticSeverity;
+        for (text, expected) in [("saved", true), ("unsaved", false), ("editing", false)] {
+            let (service, mut sent) = project_client().await;
+            let server = service.inner();
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("A.al");
+            let uri = Url::from_file_path(&path).unwrap();
+            let (ready, _) = tokio::sync::watch::channel(None);
+            let startup = server.startup_pass(Arc::new(ready));
+            let config = server.workspace.config.read().await.clone();
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let (reads, uri, path) = (&reads, &uri, &path);
+            startup
+                .show_verified(server, root.path(), config, |snapshot| async move {
+                    let pass = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pass == 0 {
+                        assert!(!snapshot.inputs.contains_key(uri));
+                        server
+                            .workspace
+                            .documents
+                            .open(uri.clone(), text.to_string())
+                            .unwrap();
+                        server.workspace.mark_generation_changed();
+                    } else {
+                        let (buffer, _) = snapshot.inputs[uri].document.as_ref().unwrap();
+                        assert_eq!(buffer.as_str(), text);
+                        if text == "unsaved" {
+                            return None;
+                        }
+                        if text == "editing" {
+                            server.workspace.mark_generation_changed();
+                        }
+                    }
+                    Some((
+                        snapshot,
+                        al_workspace::ProjectFindings {
+                            compiler: vec![],
+                            native: [(
+                                path.clone(),
+                                vec![make_syntax_diag(SyntaxDiagnosticSeverity::Warning)],
+                            )]
+                            .into(),
+                        },
+                    ))
+                })
+                .await;
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_eq!(
+                sent.sent().await,
+                if expected {
+                    vec![(uri.clone(), 1)]
+                } else {
+                    vec![]
+                }
+            );
+        }
     }
 
     #[tokio::test]
