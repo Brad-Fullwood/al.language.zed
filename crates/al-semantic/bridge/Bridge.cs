@@ -148,6 +148,7 @@ public static class Bridge
                     "typeAt" => bridge.HandleTypeAt(prms),
                     "completions" => bridge.HandleCompletions(prms),
                     "errorCodes" => bridge.HandleErrorCodes(),
+                    "propertyCatalog" => bridge.HandlePropertyCatalog(),
                     "stats" => bridge.HandleStats(),
                     _ => throw new Exception($"Unknown method: {method}"),
                 };
@@ -976,6 +977,107 @@ internal class CodeAnalysisBridge
             ?? throw new MissingMemberException("CodeAnalysis returned no compilation-unit root.");
 
         return ExtractCompletions(comp, sm, root, lookupOffset);
+    }
+
+    /// <summary>
+    /// The compiler's property tables. The object parser keeps one static
+    /// dictionary of PropertyTypeInfo for each place a property list can stand
+    /// (TableProperties, FieldProperties, PageActionProperties and so on). The
+    /// set of dictionaries is read by reflection, so a new one in a later
+    /// compiler shows up without a change here. Each entry gives the value
+    /// type, the parser that reads the value, the object kind of an object
+    /// reference, whether extensions may set it, and the option names of an
+    /// enum property. The image names come from ImageResources, the lists the
+    /// Image property completion uses.
+    /// </summary>
+    public object? HandlePropertyCatalog()
+    {
+        const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic;
+        var parser = F("Microsoft.Dynamics.Nav.CodeAnalysis.InternalSyntax.ObjectParser")
+            ?? throw new MissingMemberException("CodeAnalysis has no ObjectParser.");
+        var kindExtensions = F("Microsoft.Dynamics.Nav.CodeAnalysis.InternalSyntax.PropertyKindExtensions");
+        var getSymbolKind = kindExtensions?.GetMethod("GetSymbolKind", any | BindingFlags.Static);
+        string? Text(object? value) => value?.ToString() is { Length: > 0 } text ? text : null;
+        object? Member(object target, string name) =>
+            target.GetType().GetProperty(name, any | BindingFlags.Instance)?.GetValue(target);
+
+        var contexts = new SortedDictionary<string, object>(StringComparer.Ordinal);
+        foreach (var property in parser.GetProperties(any | BindingFlags.Static))
+        {
+            var type = property.PropertyType;
+            if (!property.Name.EndsWith("Properties", StringComparison.Ordinal)
+                || !type.IsGenericType
+                || type.GetGenericArguments() is not { Length: 2 } args
+                || args[1].Name != "PropertyTypeInfo")
+                continue;
+            if (property.GetValue(null) is not System.Collections.IEnumerable table)
+                continue;
+            var entries = new List<SortedDictionary<string, object>>();
+            foreach (var pair in table)
+            {
+                var info = pair.GetType().GetProperty("Value")?.GetValue(pair);
+                if (info == null) continue;
+                var entry = new SortedDictionary<string, object>(StringComparer.Ordinal);
+                void Put(string key, object? value)
+                {
+                    if (value != null) entry[key] = value;
+                }
+                Put("name", Text(Member(info, "Name")));
+                Put("type", Text(Member(info, "TypeName")));
+                Put("parser", Text(Member(info, "ParserName")));
+                Put("valueKind", Text(Member(info, "ValueKind")));
+                Put("modification", Text(Member(info, "Modification")));
+                Put("since", Text(Member(info, "Compatibility")));
+                Put("deprecated", Text(Member(info, "Deprecated")));
+                var kind = Member(info, "Kind");
+                if (kind != null && getSymbolKind != null)
+                {
+                    var symbolKind = Text(getSymbolKind.Invoke(null, new[] { kind }));
+                    if (symbolKind is not null and not "Undefined")
+                        Put("objectKind", symbolKind);
+                }
+                if (Member(info, "Options") is System.Collections.IEnumerable options)
+                {
+                    var values = new List<object>();
+                    foreach (var option in options)
+                    {
+                        var value = new SortedDictionary<string, object>(StringComparer.Ordinal);
+                        if (Text(Member(option, "Name")) is { } name) value["name"] = name;
+                        if (Text(Member(option, "Compatibility")) is { } since) value["since"] = since;
+                        if (Text(Member(option, "Deprecated")) is { } deprecated) value["deprecated"] = deprecated;
+                        if (value.ContainsKey("name")) values.Add(value);
+                    }
+                    if (values.Count > 0) Put("options", values);
+                }
+                if (Member(info, "RecommendationFunc") is Delegate recommend)
+                {
+                    if (recommend.DynamicInvoke() is IEnumerable<string> recommended)
+                        Put("recommended", recommended.Where(r => !string.IsNullOrEmpty(r)).Distinct().OrderBy(r => r, StringComparer.Ordinal).ToList());
+                }
+                if (entry.ContainsKey("name")) entries.Add(entry);
+            }
+            var contextName = property.Name[..^"Properties".Length];
+            contexts[contextName] = entries
+                .OrderBy(e => (string)e["name"], StringComparer.Ordinal)
+                .ToList();
+        }
+        if (contexts.Count < 20)
+            throw new MissingMemberException($"ObjectParser exposes only {contexts.Count} property tables.");
+
+        var images = new SortedDictionary<string, object>(StringComparer.Ordinal);
+        var imageResources = F("Microsoft.Dynamics.Nav.CodeAnalysis.ImageResources");
+        foreach (var (key, method) in new[]
+        {
+            ("action", "GetActionImageNames"),
+            ("actionCueGroup", "GetActionCueGroupImageNames"),
+            ("fieldCueGroup", "GetFieldCueGroupImageNames"),
+            ("roleCenterActionGroup", "GetRoleCenterActionGroupImageNames"),
+        })
+        {
+            if (imageResources?.GetMethod(method, any | BindingFlags.Static)?.Invoke(null, null) is IEnumerable<string> names)
+                images[key] = names.OrderBy(n => n, StringComparer.Ordinal).ToList();
+        }
+        return new { contexts, images };
     }
 
     /// <summary>
