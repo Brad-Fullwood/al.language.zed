@@ -1000,7 +1000,11 @@ pub(crate) async fn publish_queued_diagnostics(
         uri,
         &text,
         expected_client_version,
-        FilePass::Native(diagnostics.clone()),
+        if opening {
+            FilePass::Opened(diagnostics.clone())
+        } else {
+            FilePass::Native(diagnostics.clone())
+        },
     )
     .await
     {
@@ -1180,6 +1184,7 @@ async fn schedule_transaction_refresh(
 /// A refresh replaces only the component it recomputed. The other
 /// components come from the latest published state under the send lock.
 enum FilePass {
+    Opened(Vec<Diagnostic>),
     Native(Vec<Diagnostic>),
     Compiler(Vec<Diagnostic>, Box<FileCompilation>),
     Transactions(Vec<Diagnostic>, Vec<Diagnostic>),
@@ -1208,6 +1213,13 @@ async fn publish_if_current(
         return false;
     }
     let mut diagnostics = match pass {
+        FilePass::Opened(native) => {
+            // A new buffer can reuse the previous version and text. Its
+            // first report acknowledges didOpen. Reset only after checking
+            // this snapshot, without clearing the previous compiler list.
+            publication.forget(uri.as_str());
+            native
+        }
         FilePass::Native(native) => native,
         FilePass::Compiler(native, output) => {
             // Config changes clear the compiler cache. Check *after* taking
