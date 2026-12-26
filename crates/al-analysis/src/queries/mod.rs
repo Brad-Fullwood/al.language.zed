@@ -92,6 +92,40 @@ pub fn node_clean_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
     al_syntax::node_text_clean(node, source)
 }
 
+/// Signature help and completions must read the same declarations. An
+/// unsaved editor snapshot can be ahead of the last file index publication.
+fn source_symbols(
+    workspace: &al_workspace::Workspace,
+    uri: &url::Url,
+    tree: &tree_sitter::Tree,
+    text: &str,
+) -> std::sync::Arc<Vec<al_syntax::SyntaxDocumentSymbol>> {
+    let cached = uri.to_file_path().ok().and_then(|path| {
+        let source = workspace.file_index.cached_parse_entry(&path)?;
+        if source.0.as_str() != text {
+            return None;
+        }
+        workspace.file_index.cached_symbol_entry(&path)
+    });
+    cached.unwrap_or_else(|| std::sync::Arc::new(al_syntax::extract_document_symbols(tree, text)))
+}
+
+fn local_procedures(
+    symbols: &[al_syntax::SyntaxDocumentSymbol],
+    position: Position,
+) -> impl Iterator<Item = &al_syntax::SyntaxDocumentSymbol> {
+    let cursor = (position.line, position.character);
+    symbols
+        .iter()
+        .filter(move |object| {
+            let start = object.range.start;
+            let end = object.range.end;
+            (start.line, start.character) <= cursor && cursor <= (end.line, end.character)
+        })
+        .flat_map(|object| object.children.iter().flatten())
+        .filter(|child| is_procedure_symbol(child.kind.into()))
+}
+
 /// The syntax binder remains authoritative. This matcher just excludes
 /// files that cannot contain a caller, subscriber or reference.
 struct IdentifierFilter {
@@ -177,53 +211,21 @@ fn identifier_set_prefilter(
 /// All callers that need only names, only types, or full parameter labels should derive their
 /// needed shapes from this single function rather than re-implementing the parsing logic.
 pub fn parse_detail_params(detail: &str) -> Vec<(String, String, String)> {
-    let trimmed = detail.trim();
-    let start = match trimmed.find('(') {
-        Some(i) => i + 1,
-        None => return Vec::new(),
-    };
-    let mut depth = 1usize;
-    let mut end = start;
-    for (i, ch) in trimmed[start..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = start + i;
-                    break;
-                }
-            }
-            _ => {}
+    let mut parameters = Vec::new();
+    let tail = al_syntax::context::scan_signature(detail, |raw, name, ty| {
+        let name = name
+            .split_once(char::is_whitespace)
+            .filter(|(modifier, _)| modifier.eq_ignore_ascii_case("var"))
+            .map_or(name, |(_, name)| name.trim_start())
+            .unquote_identifier();
+        if !name.is_empty() {
+            parameters.push((raw.to_owned(), name.into_owned(), ty.to_owned()));
         }
-    }
-    let params_str = &trimmed[start..end];
-    if params_str.trim().is_empty() {
+    });
+    if tail.is_none() {
         return Vec::new();
     }
-    params_str
-        .split(';')
-        .filter_map(|param| {
-            let raw = param.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            let param_no_var = raw.strip_prefix("var ").unwrap_or(raw).trim();
-            if let Some(colon_pos) = param_no_var.find(':') {
-                let name = param_no_var[..colon_pos].unquote_identifier();
-                let type_name = param_no_var[colon_pos + 1..].trim();
-                if !name.is_empty() {
-                    return Some((raw.to_string(), name.to_string(), type_name.to_string()));
-                }
-            }
-            let name = param_no_var.unquote_identifier();
-            if !name.is_empty() {
-                Some((raw.to_string(), name.to_string(), String::new()))
-            } else {
-                None
-            }
-        })
-        .collect()
+    parameters
 }
 
 /// Create (or look up) the virtual AL file for a symbol index entry and return
@@ -667,6 +669,19 @@ mod query_types_tests {
     fn parse_detail_params_empty_params_returns_empty() {
         assert!(parse_detail_params("(): Boolean").is_empty());
         assert!(parse_detail_params("(   )").is_empty());
+    }
+
+    #[test]
+    fn parse_detail_params_ignores_delimiters_in_quoted_names() {
+        let params = parse_detail_params(
+            r#"Check(VAR "Item: A;)": Record "Note "";("; Enabled: Boolean): Record "Report (LCY)""#,
+        );
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].1, "Item: A;)");
+        assert_eq!(params[0].2, r#"Record "Note "";(""#);
+        assert_eq!(params[1].1, "Enabled");
+        assert_eq!(params[1].2, "Boolean");
+        assert!(parse_detail_params("(A: Integer; B: Integer").is_empty());
     }
 
     #[test]

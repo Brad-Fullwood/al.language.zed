@@ -93,7 +93,7 @@ pub fn completions_native(
     if let Some(items) = declaration_items(Some((workspace, uri)), &text, position)? {
         return Ok(items);
     }
-    expression_items(workspace, uri, &text, position)
+    Ok(expression_items(workspace, uri, &text, position)?.unwrap_or_default())
 }
 
 /// Complete from the current document and the bundled AL catalog during
@@ -120,12 +120,14 @@ fn declaration_items(
     Ok(items)
 }
 
+/// `None` means there is an unresolved member access for the compiler.
+/// `Some` is the native answer, including a known empty completion list.
 fn expression_items(
     workspace: &Workspace,
     uri: &Url,
     text: &str,
     position: Position,
-) -> Result<Vec<CompletionEntry>, al_workspace::WorkspaceStateError> {
+) -> Result<Option<Vec<CompletionEntry>>, al_workspace::WorkspaceStateError> {
     let context = detect_context(text, position.into());
     tracing::debug!(
         context = ?context, line = position.line, character = position.character,
@@ -154,6 +156,15 @@ fn expression_items(
                             &receiver,
                             Some((uri, position)),
                         )?;
+                        // Code[20] has no instance members in the AL catalogue.
+                        // A semantic lookup returns the same empty set, but
+                        // has to compile the project on the first keystroke.
+                        if lsp_items.is_empty()
+                            && resolution::type_text::strip_length(&receiver.type_name)
+                                .eq_ignore_ascii_case("Code")
+                        {
+                            return Ok(Some(Vec::new()));
+                        }
                         // `Cust."Lo`: the user already opened the quote, so
                         // the member goes in bare.
                         if typed_open_quote(text, position) {
@@ -164,6 +175,9 @@ fn expression_items(
                         items.extend(lsp_items.into_iter().map(from_lsp_completion));
                     }
                 }
+            }
+            if items.is_empty() {
+                return Ok(None);
             }
         }
         CompletionContext::EnumAccess => {
@@ -202,7 +216,7 @@ fn expression_items(
                 super::argument_completions::argument_items(workspace, uri, text, position)?
             {
                 finalize_completion_items(&mut arguments);
-                return Ok(arguments);
+                return Ok(Some(arguments));
             }
             // Include implicit trigger variables (Rec, xRec, CurrPage, etc.) in the
             // default context. A dedicated TriggerBody detection pass would be needed
@@ -235,7 +249,7 @@ fn expression_items(
     if !items.is_empty() {
         finalize_completion_items(&mut items);
     }
-    Ok(items)
+    Ok(Some(items))
 }
 
 /// Full completions: native resolution first, then .NET CodeAnalysis bridge for member access.
@@ -256,25 +270,19 @@ pub async fn completions_full(
     // A cold compiler can be busy with project diagnostics. Only expression
     // completion needs its type catalogue, so properties never queue behind it.
     al_workspace::ensure_builtins_loaded(workspace).await?;
-    let items = expression_items(workspace, uri, &text, position)?;
-    if !items.is_empty() {
-        return Ok(items);
-    }
-
-    let ctx = al_syntax::context::detect_context(&text, position.into());
-    if !matches!(ctx, al_syntax::context::CompletionContext::MemberAccess) {
+    if let Some(items) = expression_items(workspace, uri, &text, position)? {
         return Ok(items);
     }
 
     let Some(guard) = al_workspace::get_or_init_bridge(workspace).await else {
-        return Ok(items);
+        return Ok(Vec::new());
     };
     let Some(bridge) = guard.as_ref() else {
-        return Ok(items);
+        return Ok(Vec::new());
     };
     let bridge_generation = bridge.generation();
     let Ok(path) = uri.to_file_path() else {
-        return Ok(items);
+        return Ok(Vec::new());
     };
     // The bridge uses the same zero-based coordinates as LSP.
     let pos = (position.line, position.character);
@@ -306,7 +314,7 @@ pub async fn completions_full(
         Ok(v) => v,
         // Another bridge call, such as a project analysis, holds the bridge:
         // answer without it.
-        Err(error) if error.is_temporarily_unavailable() => return Ok(items),
+        Err(error) if error.is_temporarily_unavailable() => return Ok(Vec::new()),
         Err(e) => {
             tracing::debug!(error = %e, "completions_full: bridge error");
             let restart = al_workspace::restart_can_help(&e);
@@ -322,7 +330,7 @@ pub async fn completions_full(
         }
     };
     if bridge_items.is_empty() {
-        return Ok(items);
+        return Ok(Vec::new());
     }
 
     fn completion_kind_from_str(s: &str) -> CompletionKind {
@@ -393,6 +401,38 @@ fn implicit_variable_applies(name: &str, object_kind: Option<&str>) -> bool {
     object_kind.is_some_and(|kind| allowed.contains(&kind))
 }
 
+pub(super) fn quoted_name(name: &str) -> String {
+    if needs_quoting(name) {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
+}
+
+pub(super) fn procedure_item(child: &al_syntax::SyntaxDocumentSymbol) -> CompletionEntry {
+    CompletionEntry {
+        label: child.name.clone(),
+        kind: CompletionKind::Function,
+        detail: child.detail.clone(),
+        documentation: None,
+        insert_text: needs_quoting(&child.name).then(|| quoted_name(&child.name)),
+        sort_text: None,
+    }
+}
+
+pub(super) fn builtin_item(
+    function: &al_syntax::language_data::BuiltinFunction,
+) -> CompletionEntry {
+    CompletionEntry {
+        label: function.name.clone(),
+        kind: CompletionKind::Function,
+        detail: Some(function.signature.clone()),
+        documentation: Some(function.description.clone()).filter(|d| !d.is_empty()),
+        insert_text: None,
+        sort_text: None,
+    }
+}
+
 fn add_default_completions(
     workspace: &Workspace,
     uri: &Url,
@@ -413,36 +453,8 @@ fn add_default_completions(
     }
 
     if let Some((file_text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) {
-        // Prefer cached symbols populated by the file index; fall back to a
-        // fresh extraction only for documents not stored on disk. Avoids the
-        // full AST walk on every keystroke.
-        let file_path = uri.to_file_path().ok();
-        let doc_symbols: Vec<super::AlDocumentSymbol> = file_path
-            .as_ref()
-            .and_then(|p| workspace.file_index.get_cached_symbols(p))
-            .map(|syms| syms.into_iter().map(Into::into).collect())
-            .unwrap_or_else(|| {
-                al_syntax::extract_document_symbols(&tree, &file_text)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect()
-            });
-        for sym in &doc_symbols {
-            if let Some(children) = &sym.children {
-                for child in children {
-                    if super::is_procedure_symbol(child.kind) {
-                        items.push(CompletionEntry {
-                            label: child.name.clone(),
-                            kind: CompletionKind::Function,
-                            detail: child.detail.clone(),
-                            documentation: None,
-                            insert_text: None,
-                            sort_text: None,
-                        });
-                    }
-                }
-            }
-        }
+        let symbols = super::source_symbols(workspace, uri, &tree, &file_text);
+        items.extend(super::local_procedures(&symbols, position).map(procedure_item));
 
         let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &file_text);
         let vars = resolver.variables_at(position.into());
@@ -469,16 +481,11 @@ fn add_default_completions(
     // are already listed above. Type positions offer them through
     // `matching_object_symbols`. Standard route checked: the symbol index search
     // used there; it needs a typed prefix, which a statement start lacks.
-    for function in al_syntax::language_data::builtin_functions() {
-        items.push(CompletionEntry {
-            label: function.name.clone(),
-            kind: CompletionKind::Function,
-            detail: Some(function.signature.clone()),
-            documentation: Some(function.description.clone()).filter(|d| !d.is_empty()),
-            insert_text: None,
-            sort_text: None,
-        });
-    }
+    items.extend(
+        al_syntax::language_data::builtin_functions()
+            .iter()
+            .map(builtin_item),
+    );
 
     // Static system objects (`Database`, `Session`, `System`, `TaskScheduler`)
     // can start an expression. The bridge lists each as `<Name>Class`, the same
@@ -817,6 +824,26 @@ mod tests {
             super::super::parse_detail_params("(A: Text): Boolean").len(),
             1
         );
+    }
+
+    #[test]
+    fn empty_code_completions_do_not_trigger_a_project_compilation() {
+        let workspace = Workspace::new();
+        let uri = Url::parse("file:///test/dispatch.al").unwrap();
+        let text = "codeunit 50100 Ship { procedure Run() var Tracking: Code[20]; begin Tracking.Test(); Unknown.Test(); end; }";
+        workspace
+            .documents
+            .open(uri.clone(), text.to_owned())
+            .unwrap();
+        let members = |after: &str| {
+            let position = Position {
+                line: 0,
+                character: (text.find(after).unwrap() + after.len()) as u32,
+            };
+            expression_items(&workspace, &uri, text, position).unwrap()
+        };
+        assert!(members("Tracking.").is_some_and(|items| items.is_empty()));
+        assert!(members("Unknown.").is_none());
     }
 
     #[test]

@@ -163,24 +163,9 @@ fn signature_help_inner(
         return receiver_signatures(workspace, uri, position, &receiver, &name, active);
     }
 
-    let cached = uri.to_file_path().ok().and_then(|path| {
-        let source = workspace.file_index.cached_parse_entry(&path)?;
-        if source.0.as_str() != text.as_str() {
-            return None;
-        }
-        workspace.file_index.cached_symbol_entry(&path)
-    });
-    let symbols =
-        cached.unwrap_or_else(|| Arc::new(al_syntax::extract_document_symbols(&tree, &text)));
-    let signatures = symbols
-        .iter()
-        .filter(|object| {
-            object.range.start.line <= position.line && position.line <= object.range.end.line
-        })
-        .flat_map(|object| object.children.iter().flatten())
-        .filter(|child| {
-            child.name.is_identifier(&name) && super::is_procedure_symbol(child.kind.into())
-        })
+    let symbols = super::source_symbols(workspace, uri, &tree, &text);
+    let signatures = super::local_procedures(&symbols, position)
+        .filter(|child| child.name.is_identifier(&name))
         .map(|child| source_signature(child, active))
         .collect();
     if let Some(result) = help_for(signatures, active) {

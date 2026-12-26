@@ -256,6 +256,59 @@ struct OpenCall {
     brackets: u32,
 }
 
+/// Read the parameter labels of a procedure detail and return the suffix
+/// after the matching ')'. A missing closing parenthesis returns `None`.
+/// The same scan serves signature help and return-type lookup, which can
+/// ignore the labels without allocating them. Plain `split` and `rfind`
+/// cannot distinguish separators in quoted AL names or comments.
+pub fn scan_signature<'a>(
+    detail: &'a str,
+    mut parameter: impl FnMut(&'a str, &'a str, &'a str),
+) -> Option<&'a str> {
+    use crate::lexical::{LineScanner, SpanKind};
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut colon = None;
+    let mut block = false;
+    let mut offset = 0;
+    for line in detail.split_inclusive('\n') {
+        let mut scanner = LineScanner::new(line, block);
+        for span in scanner.by_ref().filter(|span| span.kind == SpanKind::Code) {
+            for (index, byte) in span.text.bytes().enumerate() {
+                let at = offset + span.start + index;
+                match byte {
+                    b'(' => {
+                        if depth == 0 {
+                            start = at + 1;
+                        }
+                        depth += 1;
+                    }
+                    b')' if depth > 1 => depth -= 1,
+                    b':' if depth == 1 && colon.is_none() => colon = Some(at),
+                    b';' | b')' if depth == 1 => {
+                        let raw = detail[start..at].trim();
+                        if !raw.is_empty() {
+                            let (name, ty) = match colon.take() {
+                                Some(i) => (detail[start..i].trim(), detail[i + 1..at].trim()),
+                                None => (raw, ""),
+                            };
+                            parameter(raw, name, ty);
+                        }
+                        if byte == b')' {
+                            return Some(&detail[at + 1..]);
+                        }
+                        start = at + 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        block = scanner.ends_in_block_comment();
+        offset += line.len();
+    }
+    None
+}
+
 pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
     use crate::lexical::{LineScanner, SpanKind};
     let mut calls = Vec::<OpenCall>::new();

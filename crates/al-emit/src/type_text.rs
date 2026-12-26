@@ -30,6 +30,15 @@ impl TypeSubject {
     }
 }
 
+/// The AL conversion rules differ for assignments, value arguments and
+/// arguments passed by reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionContext {
+    Assignment,
+    Argument,
+    VarArgument,
+}
+
 /// One AL type, taken apart.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypeShape {
@@ -333,6 +342,38 @@ mod tests {
         let written = shape.to_text();
         assert_eq!(TypeShape::parse(&written), shape, "{written}");
         written
+    }
+
+    #[test]
+    fn completion_conversions_share_the_compiler_rules() {
+        use ConversionContext::*;
+        for (target, candidate, context, expected) in [
+            ("Integer", "Decimal", Assignment, Some(true)),
+            ("Integer", "Decimal", VarArgument, Some(false)),
+            ("BigInteger", "Integer", VarArgument, Some(true)),
+            ("Text", "Code[20]", Argument, Some(true)),
+            ("Text", "Label", Argument, Some(true)),
+            ("Text", "Code[20]", VarArgument, Some(false)),
+            ("Code[10]", "Code[20]", VarArgument, Some(true)),
+            ("Boolean", "Date", Assignment, Some(false)),
+            ("Date", "DateTime", Argument, Some(false)),
+            ("Date", "Date", VarArgument, Some(true)),
+            (
+                "Record Customer",
+                r#"Record "CUSTOMER" temporary"#,
+                VarArgument,
+                Some(true),
+            ),
+            ("Record Customer", "Record Vendor", Argument, None),
+            ("Joker", "Text", Argument, None),
+            ("Date", "array[2] of Date", Argument, None),
+        ] {
+            assert_eq!(
+                TypeShape::parse(target).accepts_value(&TypeShape::parse(candidate), context),
+                expected,
+                "{context:?}: {target} <- {candidate}"
+            );
+        }
     }
 
     #[test]

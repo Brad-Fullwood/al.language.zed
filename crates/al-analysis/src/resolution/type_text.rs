@@ -120,7 +120,7 @@ pub(super) fn collection_arguments(text: &str) -> Option<(&str, &str, Option<&st
 /// A length-qualified type kept its `[100]`, so `builtin_for` looked up
 /// `Text[100]Class`, missed, and `Rec.Description.` offered no Text methods at
 /// all while the same variable declared locally worked.
-pub(super) fn strip_length(name: &str) -> &str {
+pub(crate) fn strip_length(name: &str) -> &str {
     match name.split_once('[') {
         Some((base, rest)) if rest.ends_with(']') && !base.is_empty() => base,
         _ => name,
@@ -173,9 +173,8 @@ pub(crate) fn format_builtin_signature(method: &al_semantic::BuiltinMethod) -> S
 /// TableClass method list and put a trailing `)` on every field lookup. The
 /// return type is what follows the `": "` after the parameter list's closing
 /// paren.
-pub(super) fn extract_return_type(detail: &str) -> Option<&str> {
-    let close = detail.rfind(')')?;
-    let after = detail.get(close + 1..)?;
+pub(crate) fn extract_return_type(detail: &str) -> Option<&str> {
+    let after = al_syntax::context::scan_signature(detail, |_, _, _| {})?;
     let ret = after.trim_start().strip_prefix(':')?.trim();
     (!ret.is_empty()).then_some(ret)
 }
@@ -265,6 +264,22 @@ mod tests {
         assert_eq!(
             extract_return_type("(a: Integer): Boolean"),
             Some("Boolean")
+        );
+    }
+
+    #[test]
+    fn extract_return_type_allows_parentheses_inside_identifiers() {
+        assert_eq!(
+            extract_return_type(r#"(x: Record "Closing )"): Record "Amount (LCY)""#),
+            Some(r#"Record "Amount (LCY)""#),
+        );
+        assert_eq!(
+            extract_return_type("(Name: Text /* ); */): Date"),
+            Some("Date")
+        );
+        assert_eq!(
+            extract_return_type("(A: Boolean; // ))\n T: Text): Date"),
+            Some("Date")
         );
     }
 

@@ -1,15 +1,29 @@
 //! Completion at an AL call argument or assignment. Field designators bind
-//! against the record. Value arguments narrow when the overloads agree.
+//! against the record. Value arguments take candidates from every compatible
+//! overload. An unknown expected type leaves ordinary completion available.
 
+use al_emit::type_text::{ConversionContext, TypeShape};
 use al_syntax::IdentifierText;
 use al_workspace::{Workspace, WorkspaceStateError};
 use url::Url;
 
-use super::completions::{from_lsp_completion, needs_quoting, CompletionEntry, CompletionKind};
+use super::completions::{
+    builtin_item, from_lsp_completion, needs_quoting, procedure_item, quoted_name, CompletionEntry,
+    CompletionKind,
+};
 use super::{property_completions, signature, Position};
 use crate::resolution::{self, ResolvedType};
 
 type Items = Result<Option<Vec<CompletionEntry>>, WorkspaceStateError>;
+
+struct ValueSite<'a> {
+    workspace: &'a Workspace,
+    uri: &'a Url,
+    text: &'a str,
+    tree: &'a tree_sitter::Tree,
+    position: Position,
+    resolver: al_syntax::TypeResolver<'a>,
+}
 
 pub(super) fn argument_items(
     workspace: &Workspace,
@@ -21,33 +35,46 @@ pub(super) fn argument_items(
     else {
         return Ok(None);
     };
-    if let Some(target) = resolution::access_path::assignment_target(prefix) {
-        let Some((source, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri)
-        else {
+    let assignment = resolution::access_path::assignment_target(prefix);
+    let call = if assignment.is_none() {
+        let Some(call) = al_syntax::context::call_site(prefix) else {
             return Ok(None);
         };
-        if let Some(expected) =
-            resolution::resolve_expression_type(workspace, uri, &source, &tree, target, position)?
-        {
-            let resolver = al_syntax::TypeResolver::new(&tree, &source);
-            return typed_values(workspace, &resolver, position, expected, false);
+        // A parameter constrains the whole expression. It does not constrain
+        // the next operand of a comparison or an arithmetic operation.
+        let current = call.current_argument;
+        let quoted = al_syntax::context::open_identifier_start(current) == Some(0);
+        if !quoted && !current.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    let Some(call) = al_syntax::context::call_site(prefix) else {
-        return Ok(None);
+        Some(call)
+    } else {
+        None
     };
-    // In a compound expression the expected type applies to the whole
-    // expression, not necessarily the operand being typed.
-    let current = call.current_argument;
-    let quoted = al_syntax::context::open_identifier_start(current) == Some(0);
-    if !quoted && !current.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Ok(None);
-    }
     let Some((source, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
         return Ok(None);
     };
-    let resolver = al_syntax::TypeResolver::new(&tree, &source);
+    let site = ValueSite {
+        workspace,
+        uri,
+        text: &source,
+        tree: &tree,
+        position,
+        resolver: al_syntax::TypeResolver::new(&tree, &source),
+    };
+    if let Some(target) = assignment {
+        let Some(expected) =
+            resolution::resolve_expression_type(workspace, uri, &source, &tree, target, position)?
+        else {
+            return Ok(None);
+        };
+        let ty = resolution::type_text::format_type_detail(
+            &expected.type_name,
+            expected.type_subtype.as_deref(),
+        );
+        return site.values(&ty, ConversionContext::Assignment);
+    }
+    let Some(call) = call else { return Ok(None) };
     let method = call.name.unquote_identifier();
     let index = call.active_parameter;
     let field_arg = al_syntax::binding::takes_field_argument(&method, index);
@@ -56,7 +83,6 @@ pub(super) fn argument_items(
         "testfield" | "validate" | "modifyall" => index == 1,
         _ => false,
     };
-
     if field_arg || field_value {
         let expression = signature::receiver_expression(&call);
         let receiver = if let Some(expression) = expression {
@@ -69,7 +95,7 @@ pub(super) fn argument_items(
                 position,
             )?
         } else if !call.before_name.ends_with('.') {
-            resolver
+            site.resolver
                 .resolve_type("Rec", position.into())
                 .map(|decl| ResolvedType {
                     type_name: decl.type_name,
@@ -85,122 +111,137 @@ pub(super) fn argument_items(
             if field_arg {
                 return Ok(Some(fields.into_iter().map(from_lsp_completion).collect()));
             }
+            let first = call.first_argument.unquote_identifier();
             if let Some(ty) = fields
                 .iter()
-                .find(|field| field.label.is_identifier(call.first_argument))
+                .find(|field| field.label.is_identifier(&first))
                 .and_then(|field| field.detail.as_deref())
             {
-                return value_items(workspace, &resolver, position, ty, false);
+                return site.values(ty, ConversionContext::Argument);
             }
         }
     }
-
     let Some(help) = signature::signature_help(workspace, uri, position)? else {
         return Ok(None);
     };
-    let mut arguments = help
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for arg in help
         .signatures
         .iter()
-        .filter_map(|sig| sig.parameters.get(index as usize));
-    let Some(expected) = arguments.next() else {
-        return Ok(None);
-    };
-    if arguments.any(|arg| {
-        arg.is_var != expected.is_var || !arg.type_name.eq_ignore_ascii_case(&expected.type_name)
-    }) {
-        return Ok(None);
-    }
-    value_items(
-        workspace,
-        &resolver,
-        position,
-        &expected.type_name,
-        expected.is_var,
-    )
-}
-
-fn quoted_name(name: &str) -> String {
-    if needs_quoting(name) {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    } else {
-        name.to_string()
-    }
-}
-
-fn value_items(
-    workspace: &Workspace,
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-    ty: &str,
-    is_var: bool,
-) -> Items {
-    let expected = resolution::type_text::parse_type_expr(ty);
-    typed_values(workspace, resolver, position, expected, is_var)
-}
-
-fn typed_values(
-    workspace: &Workspace,
-    resolver: &al_syntax::TypeResolver<'_>,
-    position: Position,
-    expected: ResolvedType,
-    is_var: bool,
-) -> Items {
-    let ty = resolution::type_text::format_type_detail(
-        &expected.type_name,
-        expected.type_subtype.as_deref(),
-    );
-    let boolean = expected.type_name.eq_ignore_ascii_case("Boolean");
-    let is_enum =
-        expected.type_name.eq_ignore_ascii_case("Enum") && expected.type_subtype.is_some();
-    let system_option = !is_enum
-        && !boolean
-        && workspace
-            .semantic_cache
-            .read()
-            .map_err(|_| WorkspaceStateError::Poisoned {
-                component: "semantic_cache",
-            })?
-            .get_type(&ty)
-            .is_some_and(|t| !t.enum_values.is_empty());
-    if !boolean && !is_enum && !system_option {
-        return Ok(None);
-    }
-    let mut items = Vec::new();
-    if !is_var {
-        if boolean {
-            items = property_completions::booleans();
+        .filter_map(|sig| sig.parameters.get(index as usize))
+    {
+        if !seen.insert((arg.type_name.identifier_key(), arg.is_var)) {
+            continue;
+        }
+        let context = if arg.is_var {
+            ConversionContext::VarArgument
         } else {
-            let scope = if let Some(name) = expected.type_subtype.as_deref() {
+            ConversionContext::Argument
+        };
+        let Some(values) = site.values(&arg.type_name, context)? else {
+            return Ok(None);
+        };
+        items.extend(values);
+    }
+    Ok((!seen.is_empty()).then_some(items))
+}
+
+impl ValueSite<'_> {
+    fn values(&self, ty: &str, context: ConversionContext) -> Items {
+        let expected = TypeShape::parse(ty);
+        if !expected.dimensions.is_empty() {
+            return Ok(None);
+        }
+        let boolean = expected.keyword().eq_ignore_ascii_case("Boolean");
+        let is_enum = expected.keyword().eq_ignore_ascii_case("Enum") && expected.subject.is_some();
+        let system_option = !boolean
+            && !is_enum
+            && self
+                .workspace
+                .semantic_cache
+                .read()
+                .map_err(|_| WorkspaceStateError::Poisoned {
+                    component: "semantic_cache",
+                })?
+                .get_type(ty)
+                .is_some_and(|t| !t.enum_values.is_empty());
+        let finite = boolean || is_enum || system_option;
+        if !finite && expected.accepts_value(&expected, context) != Some(true) {
+            // Variant, Joker and incomplete declarations have no closed set.
+            return Ok(None);
+        }
+        let compatible = |value: &str| {
+            let candidate = TypeShape::parse(value);
+            if finite {
+                // Only the named enum's own members are useful suggestions,
+                // even when the compiler can convert arbitrary integers.
+                return candidate.dimensions.is_empty()
+                    && expected.overload_key() == candidate.overload_key();
+            }
+            expected.accepts_value(&candidate, context) == Some(true)
+        };
+        let by_ref = context == ConversionContext::VarArgument;
+        let mut items = Vec::new();
+        if !by_ref && boolean {
+            items = property_completions::booleans();
+        } else if !by_ref && (is_enum || system_option) {
+            let resolved = resolution::type_text::parse_type_expr(ty);
+            let scope = if let Some(name) = resolved.type_subtype.as_deref() {
                 format!("Enum::{}", quoted_name(name))
             } else {
-                ty.to_string()
+                ty.to_owned()
             };
-            for candidate in resolution::enum_completion_items(workspace, &expected)? {
+            for candidate in resolution::enum_completion_items(self.workspace, &resolved)? {
                 let mut item = from_lsp_completion(candidate);
                 item.insert_text = Some(format!("{scope}::{}", quoted_name(&item.label)));
                 items.push(item);
             }
         }
-    }
-    for variable in resolver.variables_at(position.into()) {
-        if variable.type_name.eq_ignore_ascii_case(&expected.type_name)
-            && variable
-                .type_subtype
-                .as_deref()
-                .unwrap_or_default()
-                .is_identifier(expected.type_subtype.as_deref().unwrap_or_default())
-        {
-            items.push(CompletionEntry {
-                insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
-                label: variable.name,
-                kind: CompletionKind::Variable,
-                detail: Some(ty.to_owned()),
-                documentation: None,
-                sort_text: None,
-            });
+        for variable in self.resolver.variables_at(self.position.into()) {
+            if by_ref && variable.scope == al_syntax::type_resolver::VariableScope::SelfImplicit {
+                continue;
+            }
+            let candidate = resolution::type_text::format_type_detail(
+                &variable.type_name,
+                variable.type_subtype.as_deref(),
+            );
+            if compatible(&candidate) {
+                items.push(CompletionEntry {
+                    insert_text: needs_quoting(&variable.name).then(|| quoted_name(&variable.name)),
+                    sort_text: Some(format!("0_{}", variable.name)),
+                    label: variable.name,
+                    kind: CompletionKind::Variable,
+                    detail: Some(candidate),
+                    documentation: None,
+                });
+            }
         }
+        if !by_ref {
+            let symbols = super::source_symbols(self.workspace, self.uri, self.tree, self.text);
+            for procedure in super::local_procedures(&symbols, self.position) {
+                if procedure
+                    .detail
+                    .as_deref()
+                    .and_then(resolution::type_text::extract_return_type)
+                    .is_some_and(compatible)
+                {
+                    items.push(procedure_item(procedure));
+                }
+            }
+            // Finite domains have their own literal choices. Keep those short
+            // lists free of general-purpose functions like Confirm.
+            if !finite {
+                items.extend(
+                    al_syntax::language_data::builtin_functions()
+                        .iter()
+                        .filter(|f| f.return_type.as_deref().is_some_and(compatible))
+                        .map(builtin_item),
+                );
+            }
+        }
+        Ok(Some(items))
     }
-    Ok(Some(items))
 }
 
 #[cfg(test)]
@@ -219,11 +260,27 @@ codeunit 50100 Caller
     local procedure Choose(Value: Enum "Test Status") begin end;
     local procedure Send(Value: Boolean) begin end;
     local procedure Send(Value: Integer) begin end;
+    local procedure PickDate(Value: Date) begin end;
+    local procedure WriteDate(var Value: Date) begin end;
+    local procedure PickText(Value: Text) begin end;
+    local procedure WriteCode(var Value: Code[20]) begin end;
+    local procedure PickNumber(Value: Decimal) begin end;
+    local procedure ChangeNumber(var Value: Integer) begin end;
+    local procedure PickCustomer(Value: Record Customer) begin end;
+    local procedure NextDue(): Date begin exit(Today()); end;
     local procedure RunTest()
     var
         Cust: Record Customer;
         Enabled: Boolean;
         Amount: Integer;
+        Price: Decimal;
+        Due: Date;
+        BigQty: BigInteger;
+        ShipCode: Code[20];
+        CaptionText: Text;
+        DescriptionLabel: Label 'Ship';
+        TempCust: Record Customer temporary;
+        Inventory: Record Item;
         State: Enum "Test Status";
     begin
         {call};
@@ -261,6 +318,97 @@ codeunit 50100 Caller
         assert_eq!(labels(&complete(&ws, "ReadFlag(|)")), ["Enabled"]);
         assert!(labels(&complete(&ws, "Send(|)")).contains(&"Amount"));
         assert!(labels(&complete(&ws, "SetFlag(Amount > |)")).contains(&"Amount"));
+    }
+
+    #[test]
+    fn typed_calls_use_the_native_conversion_rules_and_limit_var_to_storage() {
+        let ws = Workspace::new();
+        let dates = complete(&ws, "PickDate(|)");
+        let dates = labels(&dates);
+        for date in ["Today", "Due", "WorkDate", "NextDue"] {
+            assert!(dates.contains(&date), "{date} in {dates:?}");
+        }
+        for other in [
+            "Message", "Amount", "ClearAll", "Enabled", "true", "PickDate",
+        ] {
+            assert!(!dates.contains(&other), "{other} in {dates:?}");
+        }
+        assert_eq!(labels(&complete(&ws, "WriteDate(|)")), ["Due"]);
+        assert_eq!(labels(&complete(&ws, "WriteCode(|)")), ["ShipCode"]);
+        assert_eq!(
+            labels(&complete(&ws, "ChangeNumber(|)")),
+            ["Amount", "BigQty"]
+        );
+        assert_eq!(
+            labels(&complete(&ws, "PickCustomer(|)")),
+            ["Cust", "TempCust"]
+        );
+        for expr in ["PickText(|)", "CaptionText := |"] {
+            let values = complete(&ws, expr);
+            let names = labels(&values);
+            for text in ["CaptionText", "DescriptionLabel", "ShipCode", "Format"] {
+                assert!(names.contains(&text), "{expr}: {text} in {names:?}");
+            }
+            assert!(
+                !names.contains(&"Message") && !names.contains(&"Amount"),
+                "{expr}"
+            );
+        }
+        for expr in ["PickNumber(|)", "Amount := |"] {
+            let values = complete(&ws, expr);
+            let names = labels(&values);
+            for number in ["Amount", "Price", "BigQty"] {
+                assert!(names.contains(&number), "{expr}: {number} in {names:?}");
+            }
+            assert!(
+                !names.contains(&"Enabled") && !names.contains(&"true"),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn overloads_keep_the_union_of_applicable_value_types() {
+        let ws = Workspace::new();
+        let values = complete(&ws, "Send(|)");
+        let names = labels(&values);
+        for name in ["true", "false", "Enabled", "Amount"] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+        for name in ["ClearAll", "Due", "Message", "ShipCode"] {
+            assert!(!names.contains(&name), "{name} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn record_value_parameters_follow_quoted_field_names() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[table_entry(
+            18,
+            "Customer",
+            vec![
+                field(1, "No.", "Code[20]"),
+                field(2, "Prices Including VAT", "Boolean"),
+                field(3, "Ship \"Today\"", "Boolean"),
+            ],
+        )]);
+        for call in [
+            r#"Cust.Validate("Prices Including VAT", |)"#,
+            r#"Cust.TestField("Prices Including VAT", |)"#,
+            r#"Cust.SetRange("Ship ""Today""", false, |)"#,
+            r#"Cust.ModifyAll("Prices Including VAT", |)"#,
+        ] {
+            assert_eq!(
+                labels(&complete(&ws, call)),
+                ["Enabled", "false", "true"],
+                "{call}"
+            );
+        }
+        let values = complete(&ws, r#"Cust.SetRange("No.", ShipCode, |)"#);
+        let names = labels(&values);
+        assert!(names.contains(&"ShipCode") && names.contains(&"CaptionText"));
+        assert!(!names.contains(&"Amount") && !names.contains(&"true"));
     }
 
     #[test]

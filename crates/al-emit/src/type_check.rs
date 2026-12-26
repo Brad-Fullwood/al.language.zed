@@ -31,7 +31,7 @@ use crate::binding::{
     source_table, BindingSymbols, GLOBAL_FUNCTIONS, SYSTEM_FIELDS,
 };
 use crate::symbol_reference::{type_keyword_kind, version_key};
-use crate::type_text::{TypeShape, TypeSubject};
+use crate::type_text::{ConversionContext, TypeShape, TypeSubject};
 use crate::{EmitObject, ExternalSymbols, VerificationDiagnostic, VerificationSeverity};
 
 /// The runtime that has the `continue` statement.
@@ -335,6 +335,27 @@ fn accepts_by_reference(target: &Type, source: &Type) -> Option<bool> {
         (Option | Enum(_), Option | Enum(_)) => true,
         _ => target == source,
     })
+}
+
+impl TypeShape {
+    /// Apply the same compiler-derived conversions as the native checker.
+    /// `None` means the conversion depends on other information, or the
+    /// checker does not model these types. A `var` argument must also be
+    /// a writable expression, which the caller checks separately.
+    pub fn accepts_value(&self, value: &Self, context: ConversionContext) -> Option<bool> {
+        let target = Type::of(self)?;
+        let source = Type::of(value)?;
+        if matches!((&target, &source), (Type::Closed(_), Type::Closed(_)))
+            && self.overload_key() == value.overload_key()
+        {
+            return Some(true);
+        }
+        match context {
+            ConversionContext::Assignment => accepts(&target, &source, false),
+            ConversionContext::Argument => accepts(&target, &source, true),
+            ConversionContext::VarArgument => accepts_by_reference(&target, &source),
+        }
+    }
 }
 
 /// A declared variable, parameter or field of the source.
