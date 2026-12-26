@@ -233,6 +233,17 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         // ends at the next member declaration: an attribute line
         // (`[EventSubscriber(...)]`) or a procedure/trigger header.
         let opens_var = is_var_header(&code_lower);
+        // Microsoft's formatter inserts a blank before a trailing globals
+        // block. Preserve existing gaps and comments. The configurable
+        // procedure-to-procedure gap does not apply to this declaration.
+        if opens_var
+            && result
+                .lines()
+                .next_back()
+                .is_some_and(|line| line.trim().eq_ignore_ascii_case("end;"))
+        {
+            result.push('\n');
+        }
         if in_var_section && starts_member(&code_lower) {
             indent_level = (indent_level - 1).max(0);
             in_var_section = false;
@@ -1274,6 +1285,31 @@ end;
         let input = "codeunit 50100 Test\n{\nprocedure DoSomething()\nbegin\nif x > 0 then\nbegin\nMessage('a');\nend;\nMessage('b');\nend;\n}";
         let expected = "codeunit 50100 Test\n{\n    procedure DoSomething()\n    begin\n        if x > 0 then\n        begin\n            Message('a');\n        end;\n        Message('b');\n    end;\n}\n";
         assert_eq!(fmt(input), expected);
+    }
+
+    #[test]
+    fn a_trailing_global_var_section_is_separated_from_the_previous_procedure() {
+        for header in ["var", "protected var"] {
+            for (gap, expected) in [
+                ("", "\n"),
+                ("\n", "\n"),
+                ("\n\n", "\n\n"),
+                ("    // Globals\n", "    // Globals\n"),
+            ] {
+                let input = format!(
+                    "codeunit 50120 Demo\n{{\n    procedure P()\n    begin\n    end;\n{gap}    {header}\n        Last: Integer;\n}}\n"
+                );
+                let output = format_al(&input, &FormatOptions::default());
+                assert_eq!(
+                    output,
+                    input.replace(
+                        &format!("end;\n{gap}    {header}"),
+                        &format!("end;\n{expected}    {header}"),
+                    )
+                );
+                assert_eq!(format_al(&output, &FormatOptions::default()), output);
+            }
+        }
     }
 
     #[test]
