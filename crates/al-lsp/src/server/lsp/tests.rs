@@ -2398,9 +2398,67 @@ mod project_diagnostics_close_tests {
             uri.clone(),
             diagnostics::CachedSemanticDiagnostics {
                 diagnostics: vec![compiler_finding()],
+                compiled_buffer: None,
             },
         );
         server.workspace.documents.get_text_arc(uri).unwrap()
+    }
+
+    #[tokio::test]
+    async fn opening_shows_native_diagnostics_before_waiting_and_reuses_only_the_exact_compiled_buffer(
+    ) {
+        let (mut service, socket) = LspService::new(AlLsp::new);
+        let uri = Url::parse("file:///proj/Clean.Codeunit.al").unwrap();
+        let publishes = record_publishes(socket, uri.clone());
+        initialize(&mut service).await;
+        let server = service.inner();
+        let text = open_with_cached_finding(server, &uri).await;
+        {
+            let mut config = server.workspace.config.write().await;
+            config.diagnostics_scope = al_project::config::DiagnosticsScope::Project;
+            // A duplicate file pass would replace the project finding with
+            // an empty list. This also lets the test run without a compiler.
+            config.background_code_analysis = false;
+        }
+        let running = server.project_semantic_running.lock().await;
+        let opening =
+            diagnostics::publish_queued_diagnostics(server, &uri, Arc::clone(&text), 1, true);
+        let project = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while publishes.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first report must not wait for the compiler");
+            server
+                .semantic_diagnostic_cache
+                .lock()
+                .await
+                .get_mut(&uri)
+                .unwrap()
+                .compiled_buffer = Some(Arc::downgrade(&text));
+            drop(running);
+        };
+        tokio::join!(opening, project);
+        settle().await;
+        assert!(publishes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|list| has_compiler_finding(list)));
+        assert!(server.workspace.documents.close(&uri));
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), CLEAN.into(), 1)
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &uri, CLEAN);
+        let reopened = server.workspace.documents.get_text_arc(&uri).unwrap();
+        assert!(!Arc::ptr_eq(&text, &reopened));
+        diagnostics::publish_queued_diagnostics(server, &uri, reopened, 1, true).await;
+        settle().await;
+        assert!(publishes.lock().unwrap().last().unwrap().is_empty());
     }
 
     /// Phase 1 of a publish used to send native diagnostics only, so every

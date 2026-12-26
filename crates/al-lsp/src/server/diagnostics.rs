@@ -18,6 +18,10 @@ use super::AlServer;
 /// for the file can include them.
 pub(crate) struct CachedSemanticDiagnostics {
     pub(crate) diagnostics: Vec<Diagnostic>,
+    // A live project compile covers the exact buffers it received. A weak
+    // reference distinguishes a reopen at the same version without retaining
+    // any text or confusing a restored disk result with a fresh compile.
+    pub(crate) compiled_buffer: Option<std::sync::Weak<String>>,
 }
 
 #[derive(Clone)]
@@ -25,12 +29,21 @@ pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
     >,
+    pub(crate) transaction_cache:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
+    /// Only the first initialization can preview saved reports.
+    pub(crate) startup: Option<Arc<StartupPass>>,
+}
+
+pub(crate) struct StartupPass {
+    server: std::sync::Weak<AlServer>,
+    previewed: std::sync::Mutex<Vec<(Url, u64)>>,
     /// Set to `Some(true)` once the startup compiler pass may run, which is
     /// when the semantic cache is reset, so the pass runs next to the native
     /// project publish. `Some(false)` means it does not run.
-    pub(crate) project_pass_start: Option<std::sync::Arc<tokio::sync::watch::Sender<Option<bool>>>>,
+    pub(crate) ready: Arc<tokio::sync::watch::Sender<Option<bool>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,13 +101,48 @@ pub(crate) async fn compute_diagnostics(
         .map(syntax_diag_to_lsp)
         .collect();
 
-    diagnostics.extend(
-        run_semantic_analysis(server, uri, text)
-            .await
-            .unwrap_or_default(),
-    );
+    if let Some(output) = run_semantic_analysis(server, uri, text).await {
+        if output.is_current(&server.workspace).await {
+            merge_semantic(&mut diagnostics, &output.diagnostics);
+        }
+    }
 
     diagnostics
+}
+
+/// A native binding error can arrive immediately, before CodeAnalysis
+/// reports the same error. LSP replaces the entire list on each publish and
+/// considers different sources distinct. Keep the compiler's copy only when
+/// code, message, severity and span all agree.
+fn merge_semantic(diagnostics: &mut Vec<Diagnostic>, semantic: &[Diagnostic]) {
+    if !diagnostics.is_empty() && !semantic.is_empty() {
+        // lsp-types Range has no Hash implementation.
+        let span = |range: Range| {
+            [
+                range.start.line,
+                range.start.character,
+                range.end.line,
+                range.end.character,
+            ]
+        };
+        let reported: std::collections::HashMap<_, _> = semantic
+            .iter()
+            .filter(|d| d.source.as_deref() == Some("al-analyzer"))
+            .filter_map(|d| {
+                Some((
+                    (span(d.range), d.code.as_ref()?, d.message.as_str()),
+                    d.severity,
+                ))
+            })
+            .collect();
+        diagnostics.retain(|d| {
+            d.source.as_deref() != Some("al-native")
+                || d.code.as_ref().is_none_or(|code| {
+                    reported.get(&(span(d.range), code, d.message.as_str())) != Some(&d.severity)
+                })
+        });
+    }
+    diagnostics.extend_from_slice(semantic);
 }
 
 /// Native rules and the analyzer whose rule reports the same thing: AL-NL007
@@ -205,6 +253,30 @@ async fn native_diagnostics_of(
     uri: &Url,
     pass: NativePass,
 ) -> Vec<al_analysis::queries::diagnostics::SyntaxDiagnostic> {
+    let revision = workspace.generation_revision();
+    let diagnostics = native_diagnostics_once(workspace, uri, pass).await;
+    // A concurrent index swap or edit can make the native rules reject
+    // their snapshot. That is a retry, not an error in the user's app.json.
+    // Keep the normal edit path lock-free. On a failed snapshot only, let
+    // any writer finish and repeat the read against a stable generation.
+    if !matches!(pass, NativePass::Transaction)
+        && diagnostics
+            .iter()
+            .any(|d| matches!(d.code.as_str(), "AL-NC000" | "AL-NL000"))
+    {
+        let _generation = workspace.generation_lock.read().await;
+        if workspace.generation_revision() != revision {
+            return native_diagnostics_once(workspace, uri, pass).await;
+        }
+    }
+    diagnostics
+}
+
+async fn native_diagnostics_once(
+    workspace: &Arc<al_workspace::Workspace>,
+    uri: &Url,
+    pass: NativePass,
+) -> Vec<al_analysis::queries::diagnostics::SyntaxDiagnostic> {
     let project_root = workspace
         .project
         .read()
@@ -249,11 +321,9 @@ async fn native_diagnostics_of(
 /// * **Open documents** get the full per-document treatment (syntax + bridge)
 ///   via [`compute_diagnostics`], so they match the single-document pull handler
 ///   exactly. The DocumentStore text is authoritative — it carries unsaved edits.
-/// * **Every other indexed workspace file** gets syntax/parse diagnostics from
-///   its cached parse tree (no re-parse). Bridge/semantic analysis is *not* run
-///   across unopened files: each is a multi-second CLR round-trip and is only
-///   meaningful for files the user has open. Workspace scope therefore means
-///   "parse errors everywhere, semantic errors for open files".
+/// * **Every other indexed workspace file** gets native diagnostics from its
+///   cached parse plus the latest project compiler findings. This avoids a
+///   separate compiler request per unopened file.
 ///
 /// Files with no diagnostics are dropped, so a clean workspace yields an empty
 /// `Vec`. Returns `(uri, document_version, diagnostics)`; `version` is `Some`
@@ -284,8 +354,10 @@ pub(crate) async fn compute_workspace_diagnostics(
         }
     }
 
-    // Phase 2 — remaining indexed files (syntax only, from cached trees).
+    // Unopened files have compiler results too when project analysis runs.
+    // Pull and push clients must see the same list after that pass.
     let config = server.workspace.config.read().await.clone();
+    let config = native_lint_config(&server.workspace, config).await;
     let project_root = server
         .workspace
         .project
@@ -299,17 +371,22 @@ pub(crate) async fn compute_workspace_diagnostics(
         project_root.as_deref(),
     )
     .map_err(|error| WorkspaceDiagnosticError::Analysis(error.to_string()))?;
+    let semantic = server.semantic_diagnostic_cache.lock().await;
     for (path, diags) in native {
-        if diags.is_empty() {
-            continue;
-        }
         let uri = Url::from_file_path(&path)
             .map_err(|()| WorkspaceDiagnosticError::InvalidFilePath(path.clone()))?;
         if covered.contains(&uri) || is_cache_path(&uri) {
             continue;
         }
-        let lsp: Vec<Diagnostic> = diags.iter().map(syntax_diag_to_lsp).collect();
-        reports.push((uri, None, lsp));
+        let mut lsp: Vec<Diagnostic> = diags.iter().map(syntax_diag_to_lsp).collect();
+        if config.diagnostics_scope == al_project::config::DiagnosticsScope::Project {
+            if let Some(cached) = semantic.get(&uri) {
+                merge_semantic(&mut lsp, &cached.diagnostics);
+            }
+        }
+        if !lsp.is_empty() {
+            reports.push((uri, None, lsp));
+        }
     }
 
     Ok(reports)
@@ -360,25 +437,16 @@ impl StagedInput {
             _ => false,
         };
         let document = workspace.documents.get_text_and_client_version(uri);
-        let same_document = match (&self.document, &document) {
-            (Some((staged, staged_version)), Some((current, current_version))) => {
-                staged_version == current_version && Arc::ptr_eq(staged, current)
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        same_source && same_document
+        same_source && project_result_is_current(self.document.as_ref(), document.as_ref())
     }
 }
 
 /// One staging attempt of the project pass.
 struct StagedPass {
-    /// Every URI with diagnostics, with the input they were computed from.
-    reports: Vec<(Url, StagedInput, Vec<Diagnostic>)>,
-    /// The input of every other URI the snapshot read: each indexed file
-    /// without a report, each URI in the published set, and the forced clear.
-    /// The publish step clears a URI only with its input from here.
-    clears: std::collections::HashMap<Url, StagedInput>,
+    /// All indexed files, including native-clean files whose compiler findings
+    /// can arrive between staging and publishing. Also includes any previous
+    /// publication outside the index that may need a clear.
+    reports: std::collections::BTreeMap<Url, (StagedInput, Vec<Diagnostic>)>,
     /// The pass left out the transaction rules because the dependency
     /// source index was not built.
     without_transactions: bool,
@@ -426,13 +494,14 @@ async fn take_project_snapshot(
 }
 
 /// Compute the bridge-free project diagnostic generation used by push
-/// diagnostics from `snapshot`. Cached semantic diagnostics are merged only
-/// when they belong to the exact current open-document `Arc` and client
-/// version.
+/// diagnostics from `snapshot`. The caller merges compiler findings as it sends.
+type NativeDiagnostic = al_analysis::queries::diagnostics::SyntaxDiagnostic;
+type NativeReports = std::collections::BTreeMap<PathBuf, Vec<NativeDiagnostic>>;
+
 async fn compute_workspace_push_diagnostics(
     workspace: std::sync::Arc<al_workspace::Workspace>,
     snapshot: ProjectSnapshot,
-    semantic_cache: &tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
+    mut retain: Option<&mut NativeReports>,
 ) -> Result<StagedPass, WorkspaceDiagnosticError> {
     let config = workspace.config.read().await.clone();
     let config = native_lint_config(&workspace, config).await;
@@ -469,23 +538,22 @@ async fn compute_workspace_push_diagnostics(
     .map_err(|error| WorkspaceDiagnosticError::Worker(error.to_string()))?
     .map_err(|error| WorkspaceDiagnosticError::Analysis(error.to_string()))?;
 
-    // Native diagnostics are staged here. Microsoft diagnostics are added when
-    // the pass publishes (`with_semantic`), so results that arrive while this
-    // pass computes are not overwritten by a native-only set. A URI is staged
-    // when it has either kind.
-    let semantic_uris: std::collections::HashSet<Url> =
-        semantic_cache.lock().await.keys().cloned().collect();
-    let mut reports = Vec::new();
-    for (path, diagnostics) in native {
+    let mut reports = std::collections::BTreeMap::new();
+    if let Some(previous) = &mut retain {
+        previous.clear();
+    }
+    for (path, native_for_file) in native {
         let Ok(uri) = Url::from_file_path(&path) else {
             return Err(WorkspaceDiagnosticError::InvalidFilePath(path));
         };
         if is_cache_path(&uri) {
             continue;
         }
-        let diagnostics: Vec<Diagnostic> = diagnostics.iter().map(syntax_diag_to_lsp).collect();
-        if diagnostics.is_empty() && !semantic_uris.contains(&uri) {
-            continue;
+        let diagnostics: Vec<Diagnostic> = native_for_file.iter().map(syntax_diag_to_lsp).collect();
+        if let Some(previous) = &mut retain {
+            if !native_for_file.is_empty() {
+                previous.insert(path.clone(), native_for_file);
+            }
         }
         // A finding on a path the snapshot did not hold (a configuration
         // file) is sent only while that path has no parse and no document.
@@ -494,11 +562,15 @@ async fn compute_workspace_push_diagnostics(
             source: None,
             document: None,
         });
-        reports.push((uri, input, diagnostics));
+        reports.insert(uri, (input, diagnostics));
     }
+    reports.extend(
+        inputs
+            .into_iter()
+            .map(|(uri, input)| (uri, (input, Vec::new()))),
+    );
     Ok(StagedPass {
         reports,
-        clears: inputs,
         without_transactions,
     })
 }
@@ -533,6 +605,29 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
     published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     force_clear_uri: Option<Url>,
     session: &LspSessionState,
+) -> bool {
+    publish_workspace_and_collect(
+        workspace,
+        client,
+        semantic_cache,
+        published_uris,
+        force_clear_uri,
+        session,
+        None,
+    )
+    .await
+}
+
+async fn publish_workspace_and_collect(
+    workspace: std::sync::Arc<al_workspace::Workspace>,
+    client: tower_lsp::Client,
+    semantic_cache: std::sync::Arc<
+        tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
+    >,
+    published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
+    force_clear_uri: Option<Url>,
+    session: &LspSessionState,
+    mut retain: Option<&mut NativeReports>,
 ) -> bool {
     // The snapshot is taken under the generation read lock. didOpen,
     // didChange, didClose and reindex take the write lock while they change
@@ -581,9 +676,9 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         let staged = match snapshot {
             Ok(snapshot) => {
                 compute_workspace_push_diagnostics(
-                    std::sync::Arc::clone(&workspace),
+                    Arc::clone(&workspace),
                     snapshot,
-                    &semantic_cache,
+                    retain.as_deref_mut(),
                 )
                 .await
             }
@@ -620,107 +715,66 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
         if session.is_cancelled() {
             return false;
         }
+        // Skip clean files with nothing to clear. A concurrent writer with
+        // new findings schedules its own publish. Never snapshot the findings
+        // themselves here: the client can take seconds to drain a large pass.
+        let mut reports = staged.reports;
+        {
+            let published = published_uris.lock().await.clone();
+            let semantic = semantic_cache.lock().await;
+            reports.retain(|uri, (_, native)| {
+                !native.is_empty()
+                    || force_clear_uri.as_ref() == Some(uri)
+                    || published.contains(uri)
+                    || semantic
+                        .get(uri)
+                        .is_some_and(|cached| !cached.diagnostics.is_empty())
+            });
+        }
+
+        // Waiting for the semantic cache is part of staging. An edit while
+        // we wait should refresh the snapshot before the first send, just
+        // like an edit during the native pass.
         if workspace.generation_revision() != revision && attempt < MAX_STAGING_ATTEMPTS {
             tokio::task::yield_now().await;
             continue;
         }
 
-        let mut current = std::collections::BTreeMap::new();
-        {
-            let semantic = semantic_cache.lock().await;
-            for (uri, input, mut diagnostics) in staged.reports {
-                if let Some(cached) = semantic.get(&uri) {
-                    diagnostics.extend(cached.diagnostics.iter().cloned());
-                }
-                if !diagnostics.is_empty() {
-                    current.insert(uri, (input, diagnostics));
-                }
-            }
-        }
-        let mut stale: Vec<Url> = {
-            let published = published_uris.lock().await;
-            published
-                .iter()
-                .filter(|uri| !current.contains_key(*uri))
-                .cloned()
-                .collect()
-        };
-        if let Some(uri) = &force_clear_uri {
-            if !current.contains_key(uri) && !stale.contains(uri) {
-                stale.push(uri.clone());
-            }
-        }
-        stale.sort();
-
-        // `diagnostic_publication` is taken per URI, around its check and
-        // its send, so an edit or a per file publish waits for one send, not
-        // for the whole pass. It is taken before `published_uris`: a holder
-        // of this lock may take `published_uris`, never the other way round.
-        for uri in stale {
+        // Lock only one URI's send at a time. An edit can therefore proceed
+        // between notifications, even when a client is slow to read them.
+        for (uri, (input, mut diagnostics)) in reports {
             if session.is_cancelled() {
                 return false;
             }
             let mut sent = workspace.diagnostic_publication.lock().await;
-            // The scope can change while the pass runs, so it is checked under the lock.
             if !project_scope(&workspace).await {
                 return false;
             }
-            // A clear is sent only while the URI's input is the one this pass
-            // staged. An edit since staging may already have published the
-            // document's new errors, which the clear would remove. A URI with
-            // no staged input was added to `published` by another publish
-            // after staging. A skipped URI stays in `published`, so a later
-            // pass clears it if it has no diagnostics by then.
-            if !staged
-                .clears
-                .get(&uri)
-                .is_some_and(|input| input.is_current(&workspace, &uri))
-            {
-                tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, clear skipped");
+            if !input.is_current(&workspace, &uri) {
+                tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, skipped");
                 continue;
             }
-            // The version the snapshot read, which `is_current` just found
-            // unchanged, so the client can tell which text the clear is for.
-            let version = staged
-                .clears
-                .get(&uri)
-                .and_then(StagedInput::client_version);
-            client
-                .publish_diagnostics(uri.clone(), Vec::new(), version)
-                .await;
-            sent.forget(uri.as_str());
-            published_uris.lock().await.remove(&uri);
-        }
-        for (uri, (input, diagnostics)) in current {
-            if session.is_cancelled() {
-                return false;
-            }
-            let payload = payload_hash(&diagnostics, input.client_version());
-            let mut sent = workspace.diagnostic_publication.lock().await;
-            if !project_scope(&workspace).await {
-                return false;
-            }
-            // On the last attempt the revision may have moved since staging.
-            // A URI whose document or file index entry changed in between
-            // gets no report from this pass: `did_close` may already have
-            // sent its clear, and a report staged before the close would land
-            // after it. The URI stays in `published`, so a later pass clears
-            // it if it has no diagnostics by then.
-            let current_input = input.is_current(&workspace, &uri);
-            if !current_input {
-                tracing::debug!(uri = %uri, "project diagnostics: input changed after staging, report skipped");
-            } else if payload.is_some_and(|payload| sent.is_sent(uri.as_str(), payload)) {
-                // The client shows this list already: the pass sent it last
-                // and every other sender forgets the URI when it sends.
-            } else {
-                client
-                    .publish_diagnostics(uri.clone(), diagnostics, input.client_version())
-                    .await;
-                match payload {
-                    Some(payload) => sent.record(uri.as_str(), payload),
-                    None => sent.forget(uri.as_str()),
+            // A removed file can have an old compiler entry until the next
+            // project analysis. Never resurrect diagnostics for that path.
+            if input.source.is_some() || !diagnostics.is_empty() {
+                if let Some(cached) = semantic_cache.lock().await.get(&uri) {
+                    merge_semantic(&mut diagnostics, &cached.diagnostics);
                 }
             }
+            let version = input.client_version();
+            if diagnostics.is_empty() {
+                if force_clear_uri.as_ref() == Some(&uri)
+                    || published_uris.lock().await.contains(&uri)
+                {
+                    client
+                        .publish_diagnostics(uri.clone(), Vec::new(), version)
+                        .await;
+                    sent.forget(uri.as_str());
+                    published_uris.lock().await.remove(&uri);
+                }
+                continue;
+            }
+            send_report(&client, &mut sent, &uri, diagnostics, version).await;
             published_uris.lock().await.insert(uri);
         }
         if staged.without_transactions {
@@ -792,6 +846,30 @@ async fn project_scope(workspace: &al_workspace::Workspace) -> bool {
     workspace.config.read().await.diagnostics_scope == al_project::config::DiagnosticsScope::Project
 }
 
+/// Called under the publication lock for one URI. Both live and restored
+/// reports use the same versioned fingerprint. Return it only for a new
+/// publication so a cancelled startup can withdraw its own preview.
+async fn send_report(
+    client: &tower_lsp::Client,
+    sent: &mut al_workspace::SentDiagnostics,
+    uri: &Url,
+    diagnostics: Vec<Diagnostic>,
+    version: Option<i32>,
+) -> Option<u64> {
+    let payload = payload_hash(&diagnostics, version);
+    if payload.is_some_and(|hash| sent.is_sent(uri.as_str(), hash)) {
+        return None;
+    }
+    client
+        .publish_diagnostics(uri.clone(), diagnostics, version)
+        .await;
+    match payload {
+        Some(hash) => sent.record(uri.as_str(), hash),
+        None => sent.forget(uri.as_str()),
+    }
+    payload
+}
+
 /// A hash of the list and version a publish sends, `None` when the list does
 /// not serialize, which then is always sent.
 fn payload_hash(diagnostics: &[Diagnostic], version: Option<i32>) -> Option<u64> {
@@ -808,6 +886,16 @@ pub(crate) async fn publish_diagnostics(
     uri: &Url,
     text: Arc<String>,
     expected_client_version: i32,
+) {
+    publish_queued_diagnostics(server, uri, text, expected_client_version, false).await;
+}
+
+pub(crate) async fn publish_queued_diagnostics(
+    server: &AlServer,
+    uri: &Url,
+    text: Arc<String>,
+    expected_client_version: i32,
+    opening: bool,
 ) {
     if server.session.is_cancelled() {
         return;
@@ -828,6 +916,7 @@ pub(crate) async fn publish_diagnostics(
     }
 
     tracing::debug!(uri = %uri, text_len = text.len(), "publish_diagnostics: entry");
+    let native_revision = server.workspace.generation_revision();
     let mut diagnostics = Vec::new();
 
     // Reuse the parse tree already cached by update_workspace_index to avoid a
@@ -848,41 +937,17 @@ pub(crate) async fn publish_diagnostics(
     // Standard route checked: the call graph is cached per workspace
     // revision, and every edit moves the revision, so a cache alone does not
     // help the edit path.
-    let cached_transaction = server
-        .transaction_diagnostic_cache
-        .lock()
-        .await
-        .get(uri)
-        .cloned()
-        .unwrap_or_default();
-
-    // Phase 1 carries the file's last Microsoft diagnostics until phase 2
-    // replaces them. Publishing native diagnostics alone would make every
-    // compiler and analyzer finding vanish for the length of the semantic
-    // pass, then come back.
-    let previous_semantic = server
-        .semantic_diagnostic_cache
-        .lock()
-        .await
-        .get(uri)
-        .map(|cached| cached.diagnostics.clone())
-        .unwrap_or_default();
-    let mut phase1 = diagnostics.clone();
-    phase1.extend(cached_transaction.iter().cloned());
-    phase1.extend(previous_semantic);
-    let phase1_count = phase1.len();
-    if server.session.is_cancelled() {
-        return;
-    }
-    tracing::debug!(uri = %uri, phase1_count, "publish_diagnostics: publishing phase 1");
-    record_project_publication(server, uri, !phase1.is_empty()).await;
+    let state = server.diagnostic_publication_state();
+    // Include the most recent transaction and compiler lists at send time
+    // so a late native pass cannot undo a completed compiler pass.
     if !publish_if_current(
         &server.workspace,
         &server.client,
+        &state,
         uri,
         &text,
         expected_client_version,
-        phase1,
+        FilePass::Native(diagnostics.clone()),
     )
     .await
     {
@@ -895,6 +960,26 @@ pub(crate) async fn publish_diagnostics(
     }
 
     schedule_transaction_refresh(server, uri, &text, expected_client_version).await;
+
+    // The compiler already sees all project files and open overlays. An
+    // initial open should not queue a duplicate compile in front of that
+    // pass. Always publish native results first and release every lock
+    // before waiting. A failed pass or a later open still needs its own run.
+    if opening && project_scope(&server.workspace).await {
+        drop(server.project_semantic_running.lock().await);
+        if server.session.is_cancelled()
+            || !document_snapshot_is_current(server, uri, &text, expected_client_version)
+            || server
+                .semantic_diagnostic_cache
+                .lock()
+                .await
+                .get(uri)
+                .and_then(|cached| cached.compiled_buffer.as_ref())
+                .is_some_and(|buffer| buffer.ptr_eq(&Arc::downgrade(&text)))
+        {
+            return;
+        }
+    }
 
     let semantic_diags = {
         let Ok(_slot) = server.semantic_slots.acquire().await else {
@@ -923,62 +1008,31 @@ pub(crate) async fn publish_diagnostics(
     let Some(semantic_diags) = semantic_diags else {
         return;
     };
-    server.semantic_diagnostic_cache.lock().await.insert(
-        uri.clone(),
-        CachedSemanticDiagnostics {
-            diagnostics: semantic_diags.clone(),
-        },
-    );
+    // The workspace may have acquired app.json or indexed another file
+    // since the open. Merging a late compiler response into the original
+    // native list would erase newer project findings on this document.
+    if server.workspace.generation_revision() != native_revision {
+        diagnostics = native_diagnostics(server, uri, NativePass::Fast)
+            .await
+            .iter()
+            .map(syntax_diag_to_lsp)
+            .collect();
+    }
     // The native pass can run before the toolchain is found, when no native
     // rule is silenced yet. By phase 2 the compiler pass has run, so the rules
     // its analyzers cover are dropped here.
     let config = server.workspace.config.read().await.clone();
     let config = native_lint_config(&server.workspace, config).await;
     drop_silenced_native_rules(&mut diagnostics, &config);
-    // Always published, also when the semantic pass found nothing: phase 1
-    // may hold findings this pass no longer reports.
-    {
-        diagnostics.extend(
-            server
-                .transaction_diagnostic_cache
-                .lock()
-                .await
-                .get(uri)
-                .cloned()
-                .unwrap_or_default(),
-        );
-        diagnostics.extend(semantic_diags);
-        let total_count = diagnostics.len();
-        tracing::debug!(uri = %uri, total_count, "publish_diagnostics: publishing phase 2");
-        record_project_publication(server, uri, !diagnostics.is_empty()).await;
-        if !publish_if_current(
-            &server.workspace,
-            &server.client,
-            uri,
-            &text,
-            expected_client_version,
-            diagnostics,
-        )
-        .await
-        {
-            tracing::debug!(
-                uri = %uri,
-                expected_client_version,
-                "publish_diagnostics: document changed before phase 2 was published; skipping"
-            );
-        }
-    }
-}
-
-/// Keep the project pass's record of published URIs in step with a per-file
-/// publish. The project pass clears only URIs it recorded, so a file that
-/// gained diagnostics here must be recorded and one that lost them dropped.
-async fn record_project_publication(server: &AlServer, uri: &Url, has_diagnostics: bool) {
-    record_project_publication_of(
+    // An empty result also replaces the previous compiler findings.
+    publish_if_current(
         &server.workspace,
-        &server.workspace_diagnostic_uris,
+        &server.client,
+        &state,
         uri,
-        has_diagnostics,
+        &text,
+        expected_client_version,
+        FilePass::Compiler(diagnostics, semantic_diags),
     )
     .await;
 }
@@ -1016,10 +1070,7 @@ async fn schedule_transaction_refresh(
 ) {
     let workspace = Arc::clone(&server.workspace);
     let client = server.client.clone();
-    let session = server.session.clone();
-    let semantic_cache = Arc::clone(&server.semantic_diagnostic_cache);
-    let transaction_cache = Arc::clone(&server.transaction_diagnostic_cache);
-    let published = Arc::clone(&server.workspace_diagnostic_uris);
+    let state = server.diagnostic_publication_state();
     let (uri_task, text) = (uri.clone(), Arc::clone(text));
     let mut tasks = server.transaction_tasks.lock().await;
     tasks.retain(|_, handle| !handle.is_finished());
@@ -1028,7 +1079,7 @@ async fn schedule_transaction_refresh(
     }
     let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
         tokio::time::sleep(TRANSACTION_DEBOUNCE).await;
-        if session.is_cancelled()
+        if state.session.is_cancelled()
             || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
         {
             return;
@@ -1039,12 +1090,15 @@ async fn schedule_transaction_refresh(
                 .iter()
                 .map(syntax_diag_to_lsp)
                 .collect();
-        let previous = transaction_cache
-            .lock()
-            .await
-            .insert(uri_task.clone(), transaction.clone())
-            .unwrap_or_default();
-        if transaction == previous || session.is_cancelled() {
+        if state.session.is_cancelled()
+            || !snapshot_is_current(&workspace, &uri_task, &text, client_version)
+            || state
+                .transaction_cache
+                .lock()
+                .await
+                .get(&uri_task)
+                .map_or(transaction.is_empty(), |old| *old == transaction)
+        {
             return;
         }
         let mut native: Vec<Diagnostic> =
@@ -1053,30 +1107,29 @@ async fn schedule_transaction_refresh(
                 .iter()
                 .map(syntax_diag_to_lsp)
                 .collect();
-        native.extend(transaction);
         let config = workspace.config.read().await.clone();
         let config = native_lint_config(&workspace, config).await;
         drop_silenced_native_rules(&mut native, &config);
-        native.extend(
-            semantic_cache
-                .lock()
-                .await
-                .get(&uri_task)
-                .map(|cached| cached.diagnostics.clone())
-                .unwrap_or_default(),
-        );
-        record_project_publication_of(&workspace, &published, &uri_task, !native.is_empty()).await;
         publish_if_current(
             &workspace,
             &client,
+            &state,
             &uri_task,
             &text,
             client_version,
-            native,
+            FilePass::Transactions(native, transaction),
         )
         .await;
     }));
     tasks.insert(uri.clone(), handle);
+}
+
+/// A refresh replaces only the component it recomputed. The other
+/// components come from the latest published state under the send lock.
+enum FilePass {
+    Native(Vec<Diagnostic>),
+    Compiler(Vec<Diagnostic>, Box<FileCompilation>),
+    Transactions(Vec<Diagnostic>, Vec<Diagnostic>),
 }
 
 /// Publish `diagnostics` for `uri` only while the document still holds `text`
@@ -1088,23 +1141,70 @@ async fn schedule_transaction_refresh(
 /// the client before that clear and can never land after it as a ghost on a
 /// closed document. The check alone left a window in which a close on
 /// another worker thread ran between the check and the send.
-pub(crate) async fn publish_if_current(
+async fn publish_if_current(
     workspace: &al_workspace::Workspace,
     client: &tower_lsp::Client,
+    state: &DiagnosticPublicationState,
     uri: &Url,
     text: &Arc<String>,
     client_version: i32,
-    diagnostics: Vec<Diagnostic>,
+    pass: FilePass,
 ) -> bool {
     let mut publication = workspace.diagnostic_publication.lock().await;
-    if !snapshot_is_current(workspace, uri, text, client_version) {
+    if state.session.is_cancelled() || !snapshot_is_current(workspace, uri, text, client_version) {
         return false;
     }
-    client
-        .publish_diagnostics(uri.clone(), diagnostics, Some(client_version))
-        .await;
-    publication.forget(uri.as_str());
-    drop(publication);
+    let mut diagnostics = match pass {
+        FilePass::Native(native) => native,
+        FilePass::Compiler(native, output) => {
+            // Config changes clear the compiler cache. Check *after* taking
+            // its lock so an older pass cannot refill it after a clear.
+            let mut cache = state.semantic_cache.lock().await;
+            if !output.is_current(workspace).await {
+                return false;
+            }
+            cache.insert(
+                uri.clone(),
+                CachedSemanticDiagnostics {
+                    diagnostics: output.diagnostics,
+                    compiled_buffer: None,
+                },
+            );
+            native
+        }
+        FilePass::Transactions(native, diagnostics) => {
+            state
+                .transaction_cache
+                .lock()
+                .await
+                .insert(uri.clone(), diagnostics);
+            native
+        }
+    };
+    if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
+        diagnostics.extend_from_slice(cached);
+    }
+    if let Some(cached) = state.semantic_cache.lock().await.get(uri) {
+        merge_semantic(&mut diagnostics, &cached.diagnostics);
+    }
+    record_project_publication_of(
+        workspace,
+        &state.published_uris,
+        uri,
+        !diagnostics.is_empty(),
+    )
+    .await;
+    // An unchanged phase 2 or project refresh should not make the editor
+    // rebuild the same diagnostics. The version is part of the fingerprint,
+    // so even identical text after an edit receives the new version.
+    send_report(
+        client,
+        &mut publication,
+        uri,
+        diagnostics,
+        Some(client_version),
+    )
+    .await;
     true
 }
 
@@ -1151,46 +1251,71 @@ pub(crate) fn snapshot_is_current(
         })
 }
 
-/// Run semantic analysis via .NET bridge if enabled. Returns diagnostics or empty vec.
-///
-/// Shared between `compute_diagnostics` (pull) and `publish_diagnostics` (push Phase 2).
+/// The buffer version alone cannot identify compiler output. A settings
+/// change or package refresh can invalidate it without changing the buffer.
+struct FileCompilation {
+    packages: u64,
+    config: al_project::config::AlConfig,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl FileCompilation {
+    async fn is_current(&self, workspace: &al_workspace::Workspace) -> bool {
+        let current = workspace.config.read().await;
+        workspace.package_revision() == self.packages
+            && super::lsp::same_settings(&current, &self.config)
+    }
+}
+
+/// Shared between the pull request and the second phase of push diagnostics.
 async fn run_semantic_analysis(
     server: &AlServer,
     uri: &Url,
     text: &str,
-) -> Option<Vec<Diagnostic>> {
-    // The analyzers below are loaded into this process, so they come from the
-    // trust decision as it stands now.
+) -> Option<Box<FileCompilation>> {
     server.refresh_trust().await;
-    let (
-        enable_analysis,
-        bg_analysis,
-        analyzer_config,
-        assembly_probing_paths,
-        configured_package_cache,
-    ) = {
-        let cfg = server.workspace.config.read().await;
-        (
-            cfg.enable_code_analysis,
-            cfg.background_code_analysis,
-            cfg.clone(),
-            cfg.assembly_probing_paths.clone(),
-            cfg.package_cache_path.clone(),
-        )
+    let workspace = &server.workspace;
+    let enabled = {
+        let config = workspace.config.read().await;
+        config.enable_code_analysis && config.background_code_analysis
     };
-    if !enable_analysis || !bg_analysis {
-        tracing::debug!(uri = %uri, enable_analysis, bg_analysis, "semantic analysis disabled by config");
-        return Some(Vec::new());
+    let ready = if enabled {
+        Some(server.await_semantic_workspace().await)
+    } else {
+        None
+    };
+    if server.session.is_cancelled() {
+        return None;
     }
-    if let Err(error) = server.await_semantic_workspace().await {
-        if server.session.is_cancelled() {
-            return None;
+    // Capture the inputs after initialization has installed the first
+    // package generation. A disabled compiler still replaces earlier errors.
+    let (config, packages) = {
+        let config = workspace.config.read().await;
+        (config.clone(), workspace.package_revision())
+    };
+    let diagnostics = if !config.enable_code_analysis || !config.background_code_analysis {
+        Vec::new()
+    } else {
+        match ready? {
+            Ok(()) => analyze_file(server, uri, text, &config).await?,
+            Err(error) => vec![semantic_pipeline_diagnostic(format!(
+                "Microsoft semantic analysis could not start because workspace initialization failed: {error}"
+            ))],
         }
-        return Some(vec![semantic_pipeline_diagnostic(format!(
-            "Microsoft semantic analysis could not start because workspace initialization failed: {error}"
-        ))]);
-    }
+    };
+    Some(Box::new(FileCompilation {
+        packages,
+        config,
+        diagnostics,
+    }))
+}
 
+async fn analyze_file(
+    server: &AlServer,
+    uri: &Url,
+    text: &str,
+    analyzer_config: &al_project::config::AlConfig,
+) -> Option<Vec<Diagnostic>> {
     let file_path = match uri.to_file_path() {
         Ok(path) => path,
         Err(()) => {
@@ -1205,7 +1330,9 @@ async fn run_semantic_analysis(
         .map(|project| project.root.clone())
         .or_else(|| file_path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let package_cache = configured_package_cache
+    let package_cache = analyzer_config
+        .package_cache_path
+        .clone()
         .or_else(|| project.as_ref().map(|project| project.packages_dir.clone()))
         .unwrap_or_else(|| project_root.join(".alpackages"));
     let configured_analyzers = analyzer_config.effective_code_analyzers(&project_root);
@@ -1216,7 +1343,7 @@ async fn run_semantic_analysis(
         .resolve_analyzers(
             configured_analyzers,
             project_root,
-            assembly_probing_paths,
+            analyzer_config.assembly_probing_paths.clone(),
             toolchain.analyzers.clone(),
         )
         .await
@@ -1230,14 +1357,8 @@ async fn run_semantic_analysis(
     if crate::server::cancel::is_cancelled() {
         return None;
     }
-    let guard = match server.get_or_init_bridge().await {
-        Some(g) => g,
-        None => return None,
-    };
-    let bridge = match guard.as_ref() {
-        Some(b) => b,
-        None => return None,
-    };
+    let guard = al_workspace::analysis_bridge(&server.workspace).await?;
+    let bridge = guard.as_ref()?;
     let bridge_generation = bridge.generation();
 
     // Inside its project, the file is compiled with the project's other files
@@ -1357,13 +1478,18 @@ impl ProjectProgress {
             "al-project-analysis-{}",
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let created = server
-            .client
-            .send_request::<request::WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
-                token: token.clone(),
-            })
-            .await;
-        if created.is_err() {
+        // A client can advertise progress yet leave create unanswered when
+        // a window is opening. Status reporting must never hold up results.
+        let created = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            server
+                .client
+                .send_request::<request::WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
+                    token: token.clone(),
+                }),
+        )
+        .await;
+        if !matches!(created, Ok(Ok(()))) {
             return Self { token: None };
         }
         server
@@ -1399,6 +1525,129 @@ impl ProjectProgress {
     }
 }
 
+/// A full live analysis and its pre-index preview must select exactly the
+/// same analyzers and package folder. Resolve relative paths through the
+/// project's configured package selection, as the workspace loader does.
+async fn project_request(
+    server: &AlServer,
+    project: &al_project::project::AlProject,
+    toolchain: &al_project::toolchain::AlToolchain,
+    snapshot: &CompilationSnapshot,
+) -> Option<crate::semantic::AnalyzeProjectRequest> {
+    let config = &snapshot.config;
+    let analyzers = server
+        .resolve_analyzers(
+            config.effective_code_analyzers(&project.root),
+            project.root.clone(),
+            config.assembly_probing_paths.clone(),
+            toolchain.analyzers.clone(),
+        )
+        .await
+        .ok()?;
+    Some(crate::semantic::AnalyzeProjectRequest {
+        open_documents: al_workspace::project_open_documents(
+            snapshot.inputs.values().filter_map(|input| {
+                let (text, _) = input.document.as_ref()?;
+                Some((input.path.clone()?, Arc::clone(text)))
+            }),
+            &project.root,
+            Path::new(""),
+        ),
+        project_root: project.root.clone(),
+        package_cache: project.packages_dir.clone(),
+        analyzers,
+    })
+}
+
+fn project_analysis_enabled(config: &al_project::config::AlConfig) -> bool {
+    config.diagnostics_scope == al_project::config::DiagnosticsScope::Project
+        && config.enable_code_analysis
+        && config.background_code_analysis
+}
+
+impl StartupPass {
+    pub(crate) fn new(
+        server: &Arc<AlServer>,
+        ready: Arc<tokio::sync::watch::Sender<Option<bool>>>,
+    ) -> Self {
+        Self {
+            server: Arc::downgrade(server),
+            ready,
+            previewed: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Display a previously verified set while the real project index is still
+    /// being parsed. Never populate the compiler cache from this preview: only
+    /// the subsequent indexed pass can reuse the data for requests and edits.
+    pub(crate) async fn show_while_indexing(&self, project: &al_project::project::AlProject) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let server = server.as_ref();
+        let workspace = &server.workspace;
+        let config = workspace.config.read().await.clone();
+        if !project_analysis_enabled(&config) || server.session.is_cancelled() {
+            return;
+        }
+        let Some(toolchain) = workspace.toolchain.read().await.clone() else {
+            return;
+        };
+        server.refresh_trust().await;
+        let Some(snapshot) =
+            CompilationSnapshot::read(server, &project.root, workspace.package_revision(), config)
+                .await
+        else {
+            return;
+        };
+        let Some(request) = project_request(server, project, &toolchain, &snapshot).await else {
+            return;
+        };
+        let config = snapshot.config.clone();
+        let Ok(Some(previous)) = tokio::task::spawn_blocking(move || {
+            al_workspace::CompilerResults::read_before_index::<NativeDiagnostic>(
+                &request,
+                &config,
+                &toolchain,
+                &al_protocol::identity::current_identity().build,
+            )
+        })
+        .await
+        else {
+            return;
+        };
+        snapshot.send_preview(server, previous, self).await;
+    }
+
+    /// A failed scan may withdraw only its own provisional reports. An
+    /// open file might have received a new result since the preview.
+    pub(crate) async fn discard_preview(&self) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let reports = std::mem::take(
+            &mut *self
+                .previewed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (uri, hash) in reports {
+            let mut sent = server.workspace.diagnostic_publication.lock().await;
+            if server.session.is_cancelled() {
+                return;
+            }
+            if sent.is_sent(uri.as_str(), hash) {
+                server.workspace_diagnostic_uris.lock().await.remove(&uri);
+                sent.forget(uri.as_str());
+                server
+                    .client
+                    .publish_diagnostics(uri, Vec::new(), None)
+                    .await;
+            }
+        }
+    }
+}
+
 /// Compile and analyze the whole project in the background and store each
 /// file's compiler and analyzer findings, then republish the project.
 ///
@@ -1406,84 +1655,45 @@ impl ProjectProgress {
 /// the findings a build reports, as the Problems list of VS Code shows them.
 /// It runs only with `diagnosticsScope: "project"`. An open file whose text
 /// changed after the pass read it keeps its own newer findings.
-pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
+pub(crate) async fn run_project_semantic_analysis(server: &AlServer, startup: bool) {
     server.refresh_trust().await;
-    let (scope, enabled, analyzer_config, assembly_probing_paths, configured_package_cache) = {
-        let cfg = server.workspace.config.read().await;
-        (
-            cfg.diagnostics_scope,
-            cfg.enable_code_analysis && cfg.background_code_analysis,
-            cfg.clone(),
-            cfg.assembly_probing_paths.clone(),
-            cfg.package_cache_path.clone(),
-        )
-    };
-    if scope != al_project::config::DiagnosticsScope::Project || !enabled {
+    let config = server.workspace.config.read().await.clone();
+    if !project_analysis_enabled(&config) {
         return;
     }
     if server.await_semantic_workspace().await.is_err() || server.session.is_cancelled() {
         return;
     }
+    let packages = server.workspace.package_revision();
     let Some(project) = server.workspace.project.read().await.clone() else {
         return;
     };
     let Some(toolchain) = server.workspace.toolchain.read().await.clone() else {
         return;
     };
-    let root = project.root.clone();
-    let configured_analyzers = analyzer_config.effective_code_analyzers(&root);
-    let package_cache = configured_package_cache.unwrap_or_else(|| project.packages_dir.clone());
-    let analyzer_root = root.clone();
-    let analyzers = match server
-        .resolve_analyzers(
-            configured_analyzers,
-            analyzer_root,
-            assembly_probing_paths,
-            toolchain.analyzers.clone(),
-        )
-        .await
-    {
-        Ok(analyzers) => analyzers,
-        // The per-file pass reports a broken analyzer setting on the file.
-        Err(_) => return,
+    let Some(snapshot) = CompilationSnapshot::read(server, &project.root, packages, config).await
+    else {
+        return;
     };
-
-    // Open buffers go with the request. Their versions decide afterwards which
-    // results are still about the text on screen.
-    let documents = &server.workspace.documents;
-    let mut versions = std::collections::HashMap::new();
-    let mut open = Vec::new();
-    for uri in documents.open_uris() {
-        let Some((text, version)) = documents.get_text_and_client_version(&uri) else {
-            continue;
-        };
-        let Ok(path) = uri.to_file_path() else {
-            continue;
-        };
-        versions.insert(uri, version);
-        open.push((path, text));
-    }
-    let open_documents = al_workspace::project_open_documents(open, &root, Path::new(""));
+    // The per-file pass reports broken analyzer settings on the open file.
+    let Some(request) = project_request(server, &project, &toolchain, &snapshot).await else {
+        return;
+    };
 
     let started = std::time::Instant::now();
-    let progress = ProjectProgress::begin(server).await;
-    let outcome = match server.get_or_init_bridge().await {
-        Some(guard) => match guard.as_ref() {
-            Some(bridge) => Some((
-                bridge.generation(),
-                bridge
-                    .analyze_project(crate::semantic::AnalyzeProjectRequest {
-                        project_root: root.clone(),
-                        package_cache,
-                        analyzers,
-                        open_documents,
-                    })
-                    .await,
-            )),
-            None => None,
-        },
-        None => None,
+    let progress = ProjectProgress::begin(server);
+    // Run the compiler on every start. Reading a previous compilation must
+    // neither hold the bridge lock nor serialize startup behind disk I/O.
+    let previous = snapshot.previous_results(server, request.clone(), toolchain.clone(), startup);
+    let compiler = async {
+        let guard = al_workspace::analysis_bridge(&server.workspace).await?;
+        let bridge = guard.as_ref()?;
+        Some((
+            bridge.generation(),
+            bridge.analyze_project(request.clone()).await,
+        ))
     };
+    let (progress, saved, outcome) = tokio::join!(progress, previous, compiler);
     let Some((bridge_generation, outcome)) = outcome else {
         progress
             .end(server, "The AL compiler is not available.")
@@ -1509,10 +1719,8 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
             return;
         }
     };
-    // The scope may have changed while the pass ran.
-    if server.workspace.config.read().await.diagnostics_scope
-        != al_project::config::DiagnosticsScope::Project
-    {
+    if !snapshot.apply(server, &entries, false).await {
+        progress.end(server, "AL project inputs changed.").await;
         return;
     }
     progress
@@ -1535,53 +1743,341 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer) {
         "project semantic analysis complete"
     );
 
-    let mut by_file: std::collections::HashMap<Url, Vec<Diagnostic>> =
-        std::collections::HashMap::new();
-    for entry in &entries {
-        if let Ok(uri) = Url::from_file_path(&entry.file) {
-            by_file
-                .entry(uri)
-                .or_default()
-                .push(semantic_to_diagnostic(entry));
-        }
-    }
-    // Every project file gets an entry, an empty one when it is clean, so a
-    // finding fixed on disk leaves the list.
-    let project_files: Vec<Url> = server
-        .workspace
-        .file_index
-        .files
-        .iter()
-        .map(|entry| entry.key().clone())
-        .filter(|path| path.starts_with(&root))
-        .filter_map(|path| Url::from_file_path(path).ok())
-        .collect();
+    // Retain the actual native pass used for the live publication. Running
+    // it again for persistence can duplicate a workspace-sized computation.
+    let mut native = NativeReports::new();
+    let published = publish_workspace_and_collect(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Arc::clone(&server.semantic_diagnostic_cache),
+        Arc::clone(&server.workspace_diagnostic_uris),
+        None,
+        &server.session,
+        saved.as_ref().map(|_| &mut native),
+    )
+    .await;
+    let Some(saved) = saved else { return };
+    if !published
+        || server.workspace.generation_revision() != snapshot.revision
+        || server.session.is_cancelled()
     {
-        let mut cache = server.semantic_diagnostic_cache.lock().await;
-        for uri in project_files.into_iter().chain(by_file.keys().cloned()) {
-            if is_cache_path(&uri) {
-                continue;
-            }
-            if !project_result_is_current(
-                versions.get(&uri).copied(),
-                documents.get_client_version(&uri),
-            ) {
-                continue;
-            }
-            let diagnostics = by_file.get(&uri).cloned().unwrap_or_default();
-            cache.insert(uri, CachedSemanticDiagnostics { diagnostics });
-        }
+        return;
     }
-    publish_workspace_diagnostics(server).await;
+    let config = snapshot.config;
+    let index = Arc::clone(&server.workspace.file_index);
+    let _ = tokio::task::spawn_blocking(move || {
+        if al_workspace::CompilerResults::capture(
+            &request,
+            &config,
+            &toolchain,
+            &al_protocol::identity::current_identity().build,
+            &index,
+        )
+        .as_ref()
+            == Some(&saved)
+        {
+            if let Err(error) = saved.save_project(&entries, &native) {
+                tracing::debug!(%error, "cannot save project compiler results");
+            } else {
+                tracing::debug!("saved project compiler results");
+            }
+        }
+    })
+    .await;
 }
 
-/// Whether a project pass result for a URI may be cached: its open state and
-/// client version are the same at the end of the pass as at the start.
-///
-/// A buffer open at the start and closed before the end was analysed from
-/// unsaved text that `did_close` discarded, so its result is dropped.
-fn project_result_is_current(started: Option<i32>, now: Option<i32>) -> bool {
-    started == now
+/// Compiler results are valid only for the project settings, package set
+/// and individual document snapshots that supplied the compiler's input.
+struct CompilationSnapshot {
+    revision: u64,
+    packages: u64,
+    config: al_project::config::AlConfig,
+    inputs: std::collections::HashMap<Url, StagedInput>,
+}
+
+impl CompilationSnapshot {
+    async fn read(
+        server: &AlServer,
+        root: &Path,
+        packages: u64,
+        config: al_project::config::AlConfig,
+    ) -> Option<Self> {
+        let workspace = &server.workspace;
+        let _generation = workspace.generation_lock.read().await;
+        if workspace.package_revision() != packages
+            || !super::lsp::same_settings(&*workspace.config.read().await, &config)
+        {
+            return None;
+        }
+        let mut inputs = std::collections::HashMap::new();
+        let paths: Vec<PathBuf> = workspace
+            .file_index
+            .files
+            .iter()
+            .map(|file| file.key().clone())
+            .filter(|path| path.starts_with(root))
+            .collect();
+        for uri in paths
+            .into_iter()
+            .filter_map(|path| Url::from_file_path(path).ok())
+            .chain(workspace.documents.open_uris())
+        {
+            if is_cache_path(&uri) || inputs.contains_key(&uri) {
+                continue;
+            }
+            let Ok(path) = uri.to_file_path() else {
+                continue;
+            };
+            if path.starts_with(root)
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("al"))
+            {
+                let input = StagedInput::read(workspace, Some(path), &uri);
+                inputs.insert(uri, input);
+            }
+        }
+        Some(Self {
+            revision: workspace.generation_revision(),
+            packages,
+            config,
+            inputs,
+        })
+    }
+
+    async fn send_preview(
+        &self,
+        server: &AlServer,
+        previous: al_workspace::ProjectFindings<NativeDiagnostic>,
+        startup: &StartupPass,
+    ) {
+        let workspace = &server.workspace;
+        let mut reports = previous.native;
+        let mut compiler = std::collections::HashMap::<PathBuf, Vec<Diagnostic>>::new();
+        for entry in previous.compiler {
+            reports.entry(entry.file.clone()).or_default();
+            compiler
+                .entry(entry.file.clone())
+                .or_default()
+                .push(semantic_to_diagnostic(&entry));
+        }
+        if !super::lsp::same_settings(&*workspace.config.read().await, &self.config) {
+            return;
+        }
+        let mut count = 0;
+        for (path, native) in reports {
+            let Ok(uri) = Url::from_file_path(&path) else {
+                continue;
+            };
+            let mut diagnostics: Vec<_> = native.iter().map(syntax_diag_to_lsp).collect();
+            if let Some(entries) = compiler.get(&path) {
+                merge_semantic(&mut diagnostics, entries);
+            }
+            if diagnostics.is_empty() {
+                continue;
+            }
+            let mut sent = workspace.diagnostic_publication.lock().await;
+            if server.session.is_cancelled()
+                || workspace.generation_revision() != self.revision
+                || workspace.package_revision() != self.packages
+                || !project_scope(workspace).await
+            {
+                return;
+            }
+            let started = self
+                .inputs
+                .get(&uri)
+                .and_then(|input| input.document.as_ref());
+            let current = workspace.documents.get_text_and_client_version(&uri);
+            if !project_result_is_current(started, current.as_ref()) {
+                return;
+            }
+            // Register before awaiting the send: a faster index can cancel
+            // this future at any await. The live publisher owns cleanup.
+            if !server
+                .workspace_diagnostic_uris
+                .lock()
+                .await
+                .insert(uri.clone())
+            {
+                continue;
+            }
+            let version = started.map(|(_, version)| *version);
+            // The same fingerprint is also used by the live publisher, so
+            // withdrawing a preview can never erase a different payload.
+            if let Some(hash) =
+                send_report(&server.client, &mut sent, &uri, diagnostics, version).await
+            {
+                startup
+                    .previewed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((uri, hash));
+            }
+            count += 1;
+        }
+        tracing::info!(
+            files = count,
+            "displayed project diagnostics before indexing"
+        );
+    }
+
+    async fn previous_results(
+        &self,
+        server: &AlServer,
+        request: crate::semantic::AnalyzeProjectRequest,
+        toolchain: al_project::toolchain::AlToolchain,
+        startup: bool,
+    ) -> Option<al_workspace::CompilerResults> {
+        let config = self.config.clone();
+        let index = Arc::clone(&server.workspace.file_index);
+        let (saved, previous) = tokio::task::spawn_blocking(move || {
+            let saved = al_workspace::CompilerResults::capture(
+                &request,
+                &config,
+                &toolchain,
+                &al_protocol::identity::current_identity().build,
+                &index,
+            )?;
+            let previous = if startup {
+                saved.load_project::<NativeDiagnostic>()
+            } else {
+                None
+            };
+            Some((saved, previous))
+        })
+        .await
+        .ok()??;
+        if let Some(previous) = previous {
+            if (!previous.compiler.is_empty() || !previous.native.is_empty())
+                && self.apply(server, &previous.compiler, true).await
+            {
+                tracing::info!(
+                    findings = previous.compiler.len(),
+                    native_files = previous.native.len(),
+                    "restored project compiler results"
+                );
+                self.publish_previous(server, &previous.native).await;
+            }
+        }
+        Some(saved)
+    }
+
+    /// Fill only gaps on startup. A native pass is already running in the
+    /// background. Never replace a list it (or a newly edited buffer) sent,
+    /// and never clear a file on the authority of yesterday's findings.
+    async fn publish_previous(&self, server: &AlServer, native: &NativeReports) {
+        let workspace = &server.workspace;
+        for (uri, input) in &self.inputs {
+            let Some(path) = &input.path else { continue };
+            if input.source.is_none() {
+                continue;
+            }
+            let mut sent = workspace.diagnostic_publication.lock().await;
+            if server.session.is_cancelled()
+                || workspace.generation_revision() != self.revision
+                || workspace.package_revision() != self.packages
+                || !project_scope(workspace).await
+            {
+                return;
+            }
+            if !input.is_current(workspace, uri)
+                || server.workspace_diagnostic_uris.lock().await.contains(uri)
+            {
+                continue;
+            }
+            let mut diagnostics = native
+                .get(path)
+                .into_iter()
+                .flatten()
+                .map(syntax_diag_to_lsp)
+                .collect::<Vec<_>>();
+            if let Some(cached) = server.semantic_diagnostic_cache.lock().await.get(uri) {
+                merge_semantic(&mut diagnostics, &cached.diagnostics);
+            }
+            if !diagnostics.is_empty() {
+                send_report(
+                    &server.client,
+                    &mut sent,
+                    uri,
+                    diagnostics,
+                    input.client_version(),
+                )
+                .await;
+                server
+                    .workspace_diagnostic_uris
+                    .lock()
+                    .await
+                    .insert(uri.clone());
+            }
+        }
+    }
+
+    async fn apply(
+        &self,
+        server: &AlServer,
+        entries: &[crate::semantic::DiagnosticEntry],
+        restored: bool,
+    ) -> bool {
+        let mut by_file: std::collections::HashMap<Url, Vec<Diagnostic>> =
+            std::collections::HashMap::new();
+        for entry in entries {
+            if let Ok(uri) = Url::from_file_path(&entry.file) {
+                by_file
+                    .entry(uri)
+                    .or_default()
+                    .push(semantic_to_diagnostic(entry));
+            }
+        }
+        let workspace = &server.workspace;
+        let _generation = workspace.generation_lock.read().await;
+        if server.session.is_cancelled()
+            || (restored && workspace.generation_revision() != self.revision)
+            || workspace.package_revision() != self.packages
+            || !super::lsp::same_settings(&*workspace.config.read().await, &self.config)
+        {
+            return false;
+        }
+        let mut cache = server.semantic_diagnostic_cache.lock().await;
+        for (uri, input) in &self.inputs {
+            // A previous run must never replace a fresh per-file answer,
+            // including a successful compiler pass with no findings.
+            if (restored && cache.contains_key(uri)) || !input.is_current(workspace, uri) {
+                continue;
+            }
+            let diagnostics = by_file.remove(uri).unwrap_or_default();
+            if !restored || !diagnostics.is_empty() {
+                let compiled_buffer = input
+                    .document
+                    .as_ref()
+                    .filter(|_| !restored)
+                    .map(|(text, _)| Arc::downgrade(text));
+                cache.insert(
+                    uri.clone(),
+                    CachedSemanticDiagnostics {
+                        diagnostics,
+                        compiled_buffer,
+                    },
+                );
+            }
+        }
+        true
+    }
+}
+
+/// A client may reuse a version after close and reopen. The held Arc
+/// distinguishes that new buffer from the one sent to the compiler.
+fn project_result_is_current(
+    started: Option<&(Arc<String>, i32)>,
+    now: Option<&(Arc<String>, i32)>,
+) -> bool {
+    match (started, now) {
+        (Some((before, version)), Some((after, current))) => {
+            version == current && Arc::ptr_eq(before, after)
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1807,6 +2303,49 @@ pub fn semantic_to_diagnostic(entry: &crate::semantic::DiagnosticEntry) -> Diagn
         source: Some("al-analyzer".to_string()),
         message: entry.message.clone(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn an_immediate_binding_error_is_replaced_by_the_matching_compiler_error_only() {
+        let native = Diagnostic {
+            source: Some("al-native".into()),
+            code: Some(NumberOrString::String("AL0118".into())),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "The name 'Missing' does not exist in the current context.".into(),
+            ..Default::default()
+        };
+        let compiler = Diagnostic {
+            source: Some("al-analyzer".into()),
+            ..native.clone()
+        };
+        let other_range = Diagnostic {
+            range: Range::new(Position::new(1, 0), Position::new(1, 7)),
+            ..native.clone()
+        };
+        let other_message = Diagnostic {
+            message: "A different name".into(),
+            ..native.clone()
+        };
+        let other_level = Diagnostic {
+            severity: Some(DiagnosticSeverity::WARNING),
+            ..native.clone()
+        };
+        let mut items = vec![
+            native,
+            other_range.clone(),
+            other_message.clone(),
+            other_level.clone(),
+        ];
+        merge_semantic(&mut items, std::slice::from_ref(&compiler));
+        assert_eq!(
+            items,
+            vec![other_range, other_message, other_level, compiler]
+        );
     }
 }
 
@@ -2587,6 +3126,172 @@ mod tests {
         }
     }
 
+    async fn project_client() -> (
+        tower_lsp::LspService<super::super::AlLsp>,
+        SentNotifications,
+    ) {
+        use tower_service::Service;
+
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        assert!(service.call(request).await.unwrap().unwrap().is_ok());
+        let sent = SentNotifications::start(socket, service.inner().client.clone());
+        service
+            .inner()
+            .workspace
+            .config
+            .write()
+            .await
+            .diagnostics_scope = al_project::config::DiagnosticsScope::Project;
+        (service, sent)
+    }
+
+    #[tokio::test]
+    async fn early_reports_are_provisional_and_never_clear_a_live_update() {
+        use al_analysis::queries::diagnostics::SyntaxDiagnosticSeverity;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let root = tempfile::tempdir().unwrap();
+        let (ready, _) = tokio::sync::watch::channel(None);
+        let startup = server.startup_pass(Arc::new(ready));
+        let [first, second] = ["A.al", "B.al"].map(|name| root.path().join(name));
+        let fresh = || al_workspace::ProjectFindings {
+            compiler: vec![crate::semantic::DiagnosticEntry {
+                file: first.clone(),
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 2,
+                severity: "Error".to_string(),
+                code: "AL0118".to_string(),
+                message: "Missing procedure".to_string(),
+            }],
+            native: [first.clone(), second.clone()]
+                .into_iter()
+                .map(|path| {
+                    (
+                        path,
+                        vec![make_syntax_diag(SyntaxDiagnosticSeverity::Warning)],
+                    )
+                })
+                .collect(),
+        };
+        let config = server.workspace.config.read().await.clone();
+        let snapshot = CompilationSnapshot::read(
+            server,
+            root.path(),
+            server.workspace.package_revision(),
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(snapshot.inputs.is_empty());
+        let a = Url::from_file_path(&first).unwrap();
+        let b = Url::from_file_path(&second).unwrap();
+        snapshot.send_preview(server, fresh(), &startup).await;
+        assert_eq!(sent.sent().await, [(a.clone(), 2), (b.clone(), 1)]);
+        assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
+
+        {
+            let mut publication = server.workspace.diagnostic_publication.lock().await;
+            send_report(
+                &server.client,
+                &mut publication,
+                &a,
+                vec![Diagnostic::default()],
+                Some(2),
+            )
+            .await;
+        }
+        assert_eq!(sent.sent().await, [(a.clone(), 1)]);
+        startup.discard_preview().await;
+        assert_eq!(sent.sent().await, [(b.clone(), 0)]);
+        let published = server.workspace_diagnostic_uris.lock().await.clone();
+        assert!(published.contains(&a));
+        assert!(!published.contains(&b));
+
+        // An edit to *any* input can change what the other file resolves.
+        server.workspace.mark_generation_changed();
+        snapshot.send_preview(server, fresh(), &startup).await;
+        assert!(sent.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_replays_native_and_compiler_findings_in_one_report_only_for_untouched_files() {
+        use al_analysis::queries::diagnostics::SyntaxDiagnosticSeverity;
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let dir = tempfile::tempdir().unwrap();
+        let mut native = NativeReports::new();
+        let [combined, lint_only, already_live, clean] =
+            ["Both", "Lint", "Live", "Clean"].map(|name| {
+                let path = dir.path().join(format!("{name}.al"));
+                let text = format!("codeunit 50100 {name} {{ }}");
+                std::fs::write(&path, &text).unwrap();
+                server.workspace.file_index.add_file(path.clone(), text);
+                if name != "Clean" {
+                    native.insert(
+                        path.clone(),
+                        vec![make_syntax_diag(SyntaxDiagnosticSeverity::Warning)],
+                    );
+                }
+                Url::from_file_path(path).unwrap()
+            });
+        let config = server.workspace.config.read().await.clone();
+        let snapshot = CompilationSnapshot::read(
+            server,
+            dir.path(),
+            server.workspace.package_revision(),
+            config,
+        )
+        .await
+        .unwrap();
+        let entry = crate::semantic::DiagnosticEntry {
+            file: combined.to_file_path().unwrap(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 2,
+            severity: "Error".to_string(),
+            code: "AL0118".to_string(),
+            message: "Missing procedure".to_string(),
+        };
+        assert!(snapshot.apply(server, &[entry], true).await);
+        server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .insert(already_live.clone());
+        snapshot.publish_previous(server, &native).await;
+        let mut actual = sent.sent().await;
+        actual.sort();
+        assert_eq!(actual, [(combined, 2), (lint_only, 1)]);
+        assert!(!server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .contains(&clean));
+
+        // A second restore cannot emit anything, even if this run produced
+        // a different live report on one of these paths in the meantime.
+        snapshot.publish_previous(server, &native).await;
+        assert!(sent.sent().await.is_empty());
+        server
+            .workspace_diagnostic_uris
+            .lock()
+            .await
+            .remove(&already_live);
+        server.workspace.mark_package_generation_changed();
+        snapshot.publish_previous(server, &native).await;
+        assert!(sent.sent().await.is_empty());
+    }
+
     /// While the dependency source index is not built, a project pass
     /// sends the lists without the transaction rules, then builds the index
     /// in the background and sends the lists that change with them.
@@ -2740,10 +3445,11 @@ mod tests {
             publish_if_current(
                 &server.workspace,
                 &server.client,
+                &server.diagnostic_publication_state(),
                 &uris[0],
                 &text,
                 version,
-                Vec::new()
+                FilePass::Native(Vec::new())
             )
             .await
         );

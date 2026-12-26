@@ -130,7 +130,40 @@ pub async fn fetch_builtins(workspace: &Workspace) -> Result<bool, al_semantic::
     let Some(bridge) = guard.as_ref() else {
         return Ok(false);
     };
-    let types = bridge.builtin_types().await?;
+    fetch_from_bridge(workspace, bridge).await
+}
+
+/// Start at most one bridge for a diagnostics pass. On a cold start, prime
+/// built-ins before the compiler occupies the bridge so hover and completion
+/// can use the catalogue while it works. Do not reacquire a read lock while
+/// holding one: a queued restart would wait for us to release the first one.
+pub async fn analysis_bridge(
+    workspace: &Workspace,
+) -> Option<RwLockReadGuard<'_, Option<SemanticBridge>>> {
+    let guard = get_or_init_bridge(workspace).await?;
+    let bridge = guard.as_ref()?;
+    let loaded = workspace
+        .builtins
+        .read()
+        .is_ok_and(|types| !types.is_empty());
+    if !loaded {
+        if let Err(error) = fetch_from_bridge(workspace, bridge).await {
+            tracing::warn!(%error, "Failed to load built-in types before analysis");
+        }
+    }
+    Some(guard)
+}
+
+async fn fetch_from_bridge(
+    workspace: &Workspace,
+    bridge: &SemanticBridge,
+) -> Result<bool, al_semantic::SemanticError> {
+    let types = match bridge.builtin_types().await {
+        // The editor can answer from the native workspace while diagnostics
+        // have the bridge. Leave the catalogue empty so the next request retries.
+        Err(error) if error.is_temporarily_unavailable() => return Ok(false),
+        result => result?,
+    };
     // Held while the catalog is stored, so a toolchain change clears it
     // afterwards.
     let selected = workspace.toolchain.read().await;

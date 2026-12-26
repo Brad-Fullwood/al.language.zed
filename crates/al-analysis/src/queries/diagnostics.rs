@@ -43,7 +43,7 @@ pub fn native_workspace_lint_rules() -> &'static [NativeWorkspaceLintRuleInfo] {
     WORKSPACE_LINT_RULES
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyntaxDiagnosticSeverity {
     Error,
     Warning,
@@ -51,7 +51,7 @@ pub enum SyntaxDiagnosticSeverity {
     Hint,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SyntaxDiagnostic {
     pub message: String,
     /// Source range (0-indexed lines, UTF-16 code unit columns — LSP-ready).

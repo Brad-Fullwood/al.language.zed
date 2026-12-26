@@ -229,7 +229,7 @@ pub(crate) async fn initialize_workspace(
                 controls.scan_hold.lock().unwrap().clone(),
                 Arc::clone(&controls.scans_started),
             );
-            let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+            let mut scan = tokio::task::spawn_blocking(move || {
                 let _build_lock = build_lock;
                 #[cfg(test)]
                 {
@@ -246,9 +246,21 @@ pub(crate) async fn initialize_workspace(
                         al_symbols::index_pool::index_pool().as_deref(),
                     )
                     .map(|(count, _)| (staged, count))
-            })
-            .await
+            });
+            // No extra readiness barrier. A quick scan wins over a slow disk
+            // cache, and a slow editor cannot block publishing the new index.
+            let scan_result = if let Some(startup) = diagnostic_state
+                .as_ref()
+                .and_then(|state| state.startup.as_ref())
             {
+                tokio::select! {
+                    result = &mut scan => result,
+                    () = startup.show_while_indexing(&project) => scan.await,
+                }
+            } else {
+                scan.await
+            };
+            let (staged_files, count) = match scan_result {
                 Ok(Ok(staged)) => staged,
                 Ok(Err(error)) => {
                     tracing::error!(%error, "AL workspace source scan failed");
@@ -471,8 +483,8 @@ pub(crate) async fn initialize_workspace(
             return Ok(());
         }
         diagnostic_state.semantic_cache.lock().await.clear();
-        if let Some(start) = &diagnostic_state.project_pass_start {
-            start.send_replace(Some(true));
+        if let Some(start) = &diagnostic_state.startup {
+            start.ready.send_replace(Some(true));
         }
         publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
     }
@@ -489,8 +501,8 @@ pub(crate) async fn initialize_workspace(
                 publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
                 // A second send asks the server for one more compiler pass,
                 // which reads the new packages.
-                if let Some(start) = &diagnostic_state.project_pass_start {
-                    start.send_replace(Some(true));
+                if let Some(start) = &diagnostic_state.startup {
+                    start.ready.send_replace(Some(true));
                 }
             }
         }

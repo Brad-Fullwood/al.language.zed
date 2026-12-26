@@ -34,6 +34,7 @@ async fn unchanged_configuration_keeps_results_and_schedules_no_pass() {
         uri.clone(),
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
+            compiled_buffer: None,
         },
     );
     let revision = server.workspace.generation_revision();
@@ -67,6 +68,7 @@ async fn changed_configuration_drops_results_and_schedules_a_pass() {
         uri.clone(),
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
+            compiled_buffer: None,
         },
     );
 
@@ -93,4 +95,54 @@ fn an_explicit_empty_analyzer_list_is_a_change_from_an_unset_one() {
     };
     assert!(super::same_settings(&unset, &unset.clone()));
     assert!(!super::same_settings(&unset, &empty));
+}
+
+#[tokio::test]
+async fn downloaded_symbols_during_initial_compile_start_one_fresh_pass() {
+    let (start, ready) = watch::channel(None);
+    let compiling = Arc::new(tokio::sync::Notify::new());
+    let downloaded = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&compiling);
+    let finish = Arc::clone(&downloaded);
+    let init = async move {
+        start.send_replace(Some(true));
+        signal.notified().await;
+        // The download completes before the compiler finishes with the old
+        // symbols. The last sender is then dropped as init returns.
+        start.send_replace(Some(true));
+        finish.notify_one();
+    };
+    let mut starts = Vec::new();
+    let run = run_startup_diagnostics(init, ready, |initial| {
+        starts.push(initial);
+        let signal = Arc::clone(&compiling);
+        let finish = Arc::clone(&downloaded);
+        async move {
+            if initial {
+                signal.notify_one();
+                finish.notified().await;
+            }
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(starts, [true, false]);
+}
+
+#[tokio::test]
+async fn no_duplicate_pass_on_ordinary_startup_or_already_downloaded_symbols() {
+    for notifications in [vec![false], vec![true], vec![true, true]] {
+        let (start, ready) = watch::channel(None);
+        for value in &notifications {
+            start.send_replace(Some(*value));
+        }
+        let mut starts = Vec::new();
+        run_startup_diagnostics(async {}, ready, |initial| {
+            starts.push(initial);
+            std::future::ready(())
+        })
+        .await;
+        assert_eq!(starts, if notifications[0] { vec![true] } else { vec![] });
+    }
 }

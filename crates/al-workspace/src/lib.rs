@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 mod call_graph_reuse;
 mod call_rows;
+mod compiler_results;
 mod dependency_sources;
 mod doctor;
 mod project_pass_cache;
@@ -19,14 +20,15 @@ mod test_results;
 mod virtual_documents;
 
 pub use call_rows::IndexedFile;
+pub use compiler_results::{CompilerResults, ProjectFindings};
 pub use dependency_sources::{
     DependencySourceMemoryStats, DependencySources, PackageSourceSummary,
 };
 pub use doctor::{doctor, DoctorReport, ProjectInfo, ToolchainInfo};
 pub use semantic_lifecycle::{
-    ensure_builtins_loaded, ensure_error_codes_loaded, fetch_builtins, get_or_init_bridge,
-    restart_bridge, restart_bridge_if_current, restart_can_help, set_builtins, set_toolchain,
-    shutdown_bridge, MAX_RESTARTS,
+    analysis_bridge, ensure_builtins_loaded, ensure_error_codes_loaded, fetch_builtins,
+    get_or_init_bridge, restart_bridge, restart_bridge_if_current, restart_can_help, set_builtins,
+    set_toolchain, shutdown_bridge, MAX_RESTARTS,
 };
 pub use semantic_project::{project_open_documents, semantic_project_context};
 pub use sent_diagnostics::SentDiagnostics;

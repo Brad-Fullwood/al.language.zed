@@ -440,7 +440,7 @@ fn decode(bytes: &[u8], key: &PackageKey) -> Result<PackageSourceSummary, String
 /// directory is held to the same rule, except that a root-owned path passes
 /// there and not here.
 #[cfg(unix)]
-fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
+pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot be inspected")?;
@@ -461,7 +461,7 @@ fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str
 }
 
 #[cfg(not(unix))]
-fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
+pub(crate) fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot be inspected")?;
     if metadata.file_type().is_symlink() {
         return Err("is a symbolic link");
@@ -473,7 +473,7 @@ fn private_to_this_user(path: &Path, directory: bool) -> Result<(), &'static str
 }
 
 #[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     fs::DirBuilder::new()
@@ -489,7 +489,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)
 }
 

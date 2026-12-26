@@ -11,20 +11,15 @@ const BROKEN: &str = "codeunit 50100 Ghost\n{\n    procedure Broken(\n    begin\
 /// did not change during the pass.
 #[test]
 fn project_result_is_current_needs_the_same_open_state_and_version() {
+    let first = (Arc::new("saved".to_owned()), 3);
+    let edited = (Arc::clone(&first.0), 4);
+    let reopened = (Arc::new("unsaved".to_owned()), 3);
     assert!(project_result_is_current(None, None));
-    assert!(project_result_is_current(Some(3), Some(3)));
-    assert!(
-        !project_result_is_current(Some(3), None),
-        "closed during the pass"
-    );
-    assert!(
-        !project_result_is_current(Some(3), Some(4)),
-        "edited during the pass"
-    );
-    assert!(
-        !project_result_is_current(None, Some(1)),
-        "opened during the pass"
-    );
+    assert!(project_result_is_current(Some(&first), Some(&first)));
+    assert!(!project_result_is_current(Some(&first), None));
+    assert!(!project_result_is_current(None, Some(&first)));
+    assert!(!project_result_is_current(Some(&first), Some(&edited)));
+    assert!(!project_result_is_current(Some(&first), Some(&reopened)));
 }
 
 /// An edit is applied while a project pass waits on
@@ -202,4 +197,159 @@ async fn a_project_pass_publishes_nothing_outside_project_scope() {
     assert!(published, "the Project scope pass publishes");
     assert!(server.workspace_diagnostic_uris.lock().await.contains(&uri));
     reader.abort();
+}
+
+fn compiler_entry(uri: &Url, code: &str) -> crate::semantic::DiagnosticEntry {
+    crate::semantic::DiagnosticEntry {
+        file: uri.to_file_path().unwrap(),
+        line: 1,
+        column: 1,
+        end_line: 1,
+        end_column: 2,
+        severity: "Error".to_owned(),
+        code: code.to_owned(),
+        message: "Finding".to_owned(),
+    }
+}
+
+async fn compilation_snapshot(server: &AlServer, root: &Path) -> CompilationSnapshot {
+    let config = server.workspace.config.read().await.clone();
+    CompilationSnapshot::read(server, root, server.workspace.package_revision(), config)
+        .await
+        .unwrap()
+}
+
+fn open_file(server: &AlServer, uri: &Url, text: &str) {
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), text.to_owned(), 1)
+        .unwrap();
+    al_workspace::on_document_change(&server.workspace, uri, text);
+}
+
+async fn file_compilation(server: &AlServer) -> FilePass {
+    FilePass::Compiler(
+        vec![],
+        Box::new(FileCompilation {
+            diagnostics: vec![Diagnostic::default()],
+            packages: server.workspace.package_revision(),
+            config: server.workspace.config.read().await.clone(),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn late_file_compiles_cannot_restore_findings_after_settings_or_packages_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(temp.path().join("Example.al")).unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let text = server.workspace.documents.get_text_arc(&uri).unwrap();
+    let state = server.diagnostic_publication_state();
+    for settings_change in [true, false] {
+        let delayed = file_compilation(server).await;
+        if settings_change {
+            let mut config = server.workspace.config.write().await;
+            config.background_code_analysis = !config.background_code_analysis;
+        } else {
+            server.workspace.mark_package_generation_changed();
+        }
+        assert!(
+            !publish_if_current(
+                &server.workspace,
+                &server.client,
+                &state,
+                &uri,
+                &text,
+                1,
+                delayed,
+            )
+            .await
+        );
+    }
+    assert!(state.semantic_cache.lock().await.is_empty());
+    assert!(state.published_uris.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn cached_and_live_compilations_cannot_overwrite_a_reopened_buffer() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(temp.path().join("Example.al")).unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let pass = compilation_snapshot(server, temp.path()).await;
+    let (old_text, version) = server
+        .workspace
+        .documents
+        .get_text_and_client_version(&uri)
+        .unwrap();
+    let finding = compiler_entry(&uri, "AL0118");
+    assert!(server.workspace.documents.close(&uri));
+    open_file(server, &uri, "codeunit 50100 New { }");
+    assert!(
+        !pass
+            .apply(server, std::slice::from_ref(&finding), true)
+            .await
+    );
+    pass.apply(server, &[finding], false).await;
+    let state = server.diagnostic_publication_state();
+    assert!(
+        !publish_if_current(
+            &server.workspace,
+            &server.client,
+            &state,
+            &uri,
+            &old_text,
+            version,
+            file_compilation(server).await
+        )
+        .await
+    );
+    assert!(state.semantic_cache.lock().await.is_empty());
+    assert!(state.published_uris.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn replay_only_fills_gaps_and_live_compiler_can_clear_a_previous_finding() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(temp.path().join("Example.al")).unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    open_file(server, &uri, BROKEN);
+    let pass = compilation_snapshot(server, temp.path()).await;
+    let finding = compiler_entry(&uri, "AL0118");
+    assert!(
+        pass.apply(server, std::slice::from_ref(&finding), true)
+            .await
+    );
+    let cache = &server.semantic_diagnostic_cache;
+    assert_eq!(cache.lock().await[&uri].diagnostics.len(), 1);
+    assert!(pass.apply(server, &[], false).await);
+    assert!(cache.lock().await[&uri].diagnostics.is_empty());
+    assert!(pass.apply(server, &[finding], true).await);
+    assert!(cache.lock().await[&uri].diagnostics.is_empty());
+}
+
+#[tokio::test]
+async fn changed_scope_or_replaced_packages_invalidate_compiler_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = Url::from_file_path(temp.path().join("Example.al")).unwrap();
+    let (service, _socket) = LspService::new(crate::server::AlLsp::new);
+    let server = service.inner();
+    server.workspace.config.write().await.diagnostics_scope =
+        al_project::config::DiagnosticsScope::Project;
+    open_file(server, &uri, BROKEN);
+    let pass = compilation_snapshot(server, temp.path()).await;
+    let findings = [compiler_entry(&uri, "AL0118")];
+    server.workspace.mark_package_generation_changed();
+    assert!(!pass.apply(server, &findings, false).await);
+    let pass = compilation_snapshot(server, temp.path()).await;
+    server.workspace.config.write().await.diagnostics_scope =
+        al_project::config::DiagnosticsScope::OpenFiles;
+    assert!(!pass.apply(server, &findings, false).await);
+    assert!(!pass.apply(server, &findings, true).await);
+    assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
 }

@@ -174,6 +174,13 @@ impl AlLsp {
         Self(Arc::new(AlServer::new(client)))
     }
 
+    pub(crate) fn startup_pass(
+        &self,
+        ready: Arc<watch::Sender<Option<bool>>>,
+    ) -> Arc<diagnostics::StartupPass> {
+        Arc::new(diagnostics::StartupPass::new(&self.0, ready))
+    }
+
     async fn runnables(&self, params: RunnablesParams) -> Result<Vec<Runnable>> {
         self.0.runnables(params).await
     }
@@ -210,6 +217,7 @@ impl AlLsp {
         let server = Arc::clone(&self.0);
         let uri_key = uri.clone();
         let handle = tokio::spawn(crate::server::cancel::cancellable(async move {
+            let opening = opened.is_some();
             let (text, version) = match opened {
                 Some(snapshot) => snapshot,
                 None => {
@@ -222,7 +230,7 @@ impl AlLsp {
                     snapshot
                 }
             };
-            diagnostics::publish_diagnostics(&server, &uri, text, version).await;
+            diagnostics::publish_queued_diagnostics(&server, &uri, text, version, opening).await;
         }));
 
         guard.insert(uri_key, handle);
@@ -253,9 +261,37 @@ impl AlLsp {
                 return;
             }
             flag.store(true, Ordering::Release);
-            diagnostics::run_project_semantic_analysis(&server).await;
+            diagnostics::run_project_semantic_analysis(&server, false).await;
         });
         *slot = Some((handle, started));
+    }
+}
+
+/// Start the compiler as soon as the initial package set is published,
+/// alongside native diagnostics. A completed symbol download can publish
+/// another package set while that pass runs. Recheck once for the newest
+/// set, even if the initialisation task has dropped its last sender.
+async fn run_startup_diagnostics<F: std::future::Future<Output = ()>>(
+    init: impl std::future::Future<Output = ()>,
+    mut ready: watch::Receiver<Option<bool>>,
+    mut compile: impl FnMut(bool) -> F,
+) {
+    let first = async {
+        let run = ready
+            .wait_for(Option::is_some)
+            .await
+            .is_ok_and(|start| *start == Some(true));
+        if run {
+            compile(true).await;
+        }
+    };
+    tokio::join!(init, first);
+    let downloaded = {
+        let latest = ready.borrow_and_update();
+        latest.has_changed() && *latest == Some(true)
+    };
+    if downloaded {
+        compile(false).await;
     }
 }
 
@@ -491,9 +527,10 @@ impl AlServer {
     pub(crate) fn diagnostic_publication_state(&self) -> diagnostics::DiagnosticPublicationState {
         diagnostics::DiagnosticPublicationState {
             semantic_cache: Arc::clone(&self.semantic_diagnostic_cache),
+            transaction_cache: Arc::clone(&self.transaction_diagnostic_cache),
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
-            project_pass_start: None,
+            startup: None,
         }
     }
 
@@ -703,12 +740,6 @@ impl AlServer {
             &discovered,
             params.position,
         ))
-    }
-
-    pub(crate) async fn get_or_init_bridge(
-        &self,
-    ) -> Option<tokio::sync::RwLockReadGuard<'_, Option<crate::semantic::SemanticBridge>>> {
-        crate::semantic::get_or_init_bridge(&self.workspace).await
     }
 
     /// Recompute visible diagnostics after an atomic configuration change.
@@ -1395,9 +1426,15 @@ impl LanguageServer for AlLsp {
         let client = self.client.clone();
         let init_state = self.workspace_init_state.clone();
         let mut diagnostic_state = self.diagnostic_publication_state();
-        let (start_pass, mut pass_may_start) = watch::channel(None);
+        let (start_pass, pass_may_start) = watch::channel(None);
         let start_pass = Arc::new(start_pass);
-        diagnostic_state.project_pass_start = Some(Arc::clone(&start_pass));
+        let startup = self.startup_pass(Arc::clone(&start_pass));
+        diagnostic_state.startup = Some(Arc::clone(&startup));
+        // Reserve the initial compiler pass before didOpen can race it.
+        // Never block the notification on an already running analysis.
+        let mut reserved = Arc::clone(&self.project_semantic_running)
+            .try_lock_owned()
+            .ok();
         let server = Arc::clone(&self.0);
         let handle = tokio::spawn(async move {
             // Publish Ready as soon as a complete pre-download generation
@@ -1415,6 +1452,7 @@ impl LanguageServer for AlLsp {
                 if let Err(error) = &result {
                     tracing::error!(%error, "workspace initialization failed");
                     init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
+                    startup.discard_preview().await;
                 }
                 // An init that returned before it reset the semantic cache
                 // (no project, a cancelled session) starts the pass here.
@@ -1426,31 +1464,24 @@ impl LanguageServer for AlLsp {
                     unset
                 });
             };
-            // The project's compiler and analyzer findings, for every file.
-            // The pass starts once the workspace is up and runs while the
-            // native project publish computes, so neither waits for the
-            // other. Both run in this task, so aborting it stops both.
-            let pass = async {
-                let run = pass_may_start
-                    .wait_for(Option::is_some)
-                    .await
-                    .is_ok_and(|start| *start == Some(true));
-                if run {
-                    let _running = server.project_semantic_running.lock().await;
-                    diagnostics::run_project_semantic_analysis(&server).await;
+            let server = &server;
+            run_startup_diagnostics(init, pass_may_start, |startup| {
+                let first = reserved.take();
+                async move {
+                    let _running = match first {
+                        Some(guard) => guard,
+                        None => {
+                            Arc::clone(&server.project_semantic_running)
+                                .lock_owned()
+                                .await
+                        }
+                    };
+                    if !server.session.is_cancelled() {
+                        diagnostics::run_project_semantic_analysis(server, startup).await;
+                    }
                 }
-            };
-            tokio::join!(init, pass);
-            // Init sends the start again after symbols it downloaded on the
-            // user's answer to its prompt. The pass that ran used the old ones.
-            if pass_may_start.has_changed().unwrap_or(false)
-                && *pass_may_start.borrow_and_update() == Some(true)
-            {
-                let _running = server.project_semantic_running.lock().await;
-                if !server.session.is_cancelled() {
-                    diagnostics::run_project_semantic_analysis(&server).await;
-                }
-            }
+            })
+            .await;
         });
         *self.init_task.lock().await = Some(handle);
 
@@ -2012,7 +2043,6 @@ impl LanguageServer for AlLsp {
                 diagnostics::publish_clear(&self.workspace, &self.client, uri).await;
                 return;
             }
-            let scope = self.workspace.config.read().await.diagnostics_scope;
             // Disk I/O can be slow or blocked by an external filesystem. Do
             // not freeze didOpen/didChange while restoring the saved source.
             drop(generation);
@@ -2034,13 +2064,12 @@ impl LanguageServer for AlLsp {
             // A buffer opened with the saved text and never edited gave every
             // project pass the same text as the disk, so closing it changes
             // nothing the project pass reports.
-            let mut same_as_disk = false;
+            let mut unchanged = false;
             let error_message = match disk_source {
                 Ok(Ok(Some(source))) => {
-                    same_as_disk = !opened_unlike_index
-                        && closed_text.as_ref().is_some_and(|(text, version)| {
-                            *version == 0 && text.as_str() == source.text.as_str()
-                        });
+                    unchanged = closed_text.as_ref().is_some_and(|(text, version)| {
+                        *version == 0 && text.as_str() == source.text.as_str()
+                    });
                     // didClose discards the editor overlay. Restore the saved
                     // project generation instead of leaving unsaved text in
                     // workspace symbols, references, and diagnostics.
@@ -2074,11 +2103,15 @@ impl LanguageServer for AlLsp {
                 }
             };
 
-            // A transient URI is no longer part of the workspace, and even a
-            // saved file may have become clean after discarding its overlay.
-            // `publish_clear` takes `diagnostic_publication`, so no
-            // `publish_if_current` or project pass report lands after it.
-            diagnostics::publish_clear(&self.workspace, &self.client, uri.clone()).await;
+            // An unchanged saved file still belongs in the project's Problems
+            // list. Avoid clearing it between the open and closed reports.
+            // Discard a transient buffer's compiler findings before the
+            // native pass can merge them back into the restored disk text.
+            let scope = self.workspace.config.read().await.diagnostics_scope;
+            if !unchanged || scope != al_project::config::DiagnosticsScope::Project {
+                self.semantic_diagnostic_cache.lock().await.remove(&uri);
+                diagnostics::publish_clear(&self.workspace, &self.client, uri.clone()).await;
+            }
             drop(generation);
             if let Some(message) = error_message {
                 self.client.show_message(MessageType::ERROR, message).await;
@@ -2087,7 +2120,7 @@ impl LanguageServer for AlLsp {
                 diagnostics::publish_workspace_diagnostics(self).await;
                 // A close drops unsaved text, so the file's findings come from
                 // disk again.
-                if !same_as_disk {
+                if !unchanged || opened_unlike_index {
                     self.schedule_project_semantic(PROJECT_SEMANTIC_DEBOUNCE)
                         .await;
                 }
