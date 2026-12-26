@@ -111,6 +111,127 @@ fn session_cancelled(session: &Option<LspSessionState>) -> bool {
     session.as_ref().is_some_and(LspSessionState::is_cancelled)
 }
 
+struct StagedIndexes {
+    staged_files: al_source::file_index::FileIndex,
+    staged_symbols: al_symbols::SymbolIndex,
+    loaded_packages: Vec<al_symbols::model::SymbolPackage>,
+    failures: Vec<al_symbols::PackageLoadFailure>,
+}
+
+async fn stage_project_indexes(
+    project: &al_project::project::AlProject,
+    controls: &InitControls,
+    client: &Client,
+    session: &Option<LspSessionState>,
+) -> Result<Option<StagedIndexes>, WorkspaceInitError> {
+    // Stage source and package indexes independently from the active
+    // workspace. A failed reindex must not publish new source files
+    // alongside the previous package/project generation.
+    let source_root = project.root.clone();
+    // Waits for a blocking scan or load of an earlier reindex to finish. The guard
+    // moves into the closure, so it is released when the closure returns, even if
+    // this task was aborted.
+    let build_lock = controls.index_build.clone().lock_owned().await;
+    #[cfg(test)]
+    let (scan_hold, scans_started) = (
+        controls.scan_hold.lock().unwrap().clone(),
+        Arc::clone(&controls.scans_started),
+    );
+    let scan = tokio::task::spawn_blocking(move || {
+        let _build_lock = build_lock;
+        #[cfg(test)]
+        {
+            scans_started.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = scan_hold {
+                hold.wait();
+                hold.wait();
+            }
+        }
+        let staged = al_source::file_index::FileIndex::new();
+        staged
+            .scan_reporting_in(
+                &source_root,
+                al_symbols::index_pool::index_pool().as_deref(),
+            )
+            .map(|(count, _)| (staged, count))
+    });
+    let (staged_files, count) = match scan.await {
+        Ok(Ok(staged)) => staged,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "AL workspace source scan failed");
+            let message = format!(
+                "AL workspace initialization failed; no partial source index was published: {error}"
+            );
+            client
+                .show_message(MessageType::ERROR, message.clone())
+                .await;
+            return Err(WorkspaceInitError(message));
+        }
+        Err(error) => {
+            let message = format!("AL workspace source-index worker failed: {error}");
+            tracing::error!(%error, "AL workspace source-index worker failed");
+            client
+                .show_message(MessageType::ERROR, message.clone())
+                .await;
+            return Err(WorkspaceInitError(message));
+        }
+    };
+    if session_cancelled(session) {
+        return Ok(None);
+    }
+    if count > 0 {
+        info!(count, "Scanned workspace .al files");
+    }
+
+    // load already-cached packages BEFORE flipping `ready` so
+    // that warm-start queries (the common case) see complete symbol
+    // coverage. The package-download prompt path still signals ready
+    // before user interaction so a missing-dependencies dialog
+    // doesn't strand the editor — but warm starts no longer race
+    // package symbol load against the first hover/completion.
+    let package_paths = project.packages.clone();
+    let build_lock = controls.index_build.clone().lock_owned().await;
+    // One unreadable `.app` (an interrupted download) skips that
+    // package only, as the daemon's start does in al-workspace.
+    let (staged_symbols, loaded_packages, failures) = match tokio::task::spawn_blocking(move || {
+        let _build_lock = build_lock;
+        let staged = al_symbols::SymbolIndex::new();
+        let cache = al_symbols::cache::SymbolCache::default_location();
+        let (loaded, failures) = staged.load_packages_cached_lenient(&package_paths, &cache);
+        staged.load_runtime_enums();
+        (staged, loaded, failures)
+    })
+    .await
+    {
+        Ok(staged) => staged,
+        Err(error) => {
+            let message = format!("AL workspace package-index worker failed: {error}");
+            tracing::error!(%error, "AL workspace package-index worker failed");
+            client
+                .show_message(MessageType::ERROR, message.clone())
+                .await;
+            return Err(WorkspaceInitError(message));
+        }
+    };
+    show_package_load_failures(client, &failures).await;
+    if session_cancelled(session) {
+        return Ok(None);
+    }
+    if !project.packages.is_empty() {
+        info!(
+            loaded = loaded_packages.len(),
+            total_symbols = staged_symbols.len(),
+            "Staged symbol packages (pre-ready)"
+        );
+    }
+    Ok(Some(StagedIndexes {
+        staged_files,
+        staged_symbols,
+        loaded_packages,
+        failures,
+    }))
+}
+
 /// Initialize the workspace: discover toolchain, load packages, scan files.
 ///
 /// Called from the background task spawned by the `initialized` notification
@@ -216,121 +337,32 @@ pub(crate) async fn initialize_workspace(
             // every embedded .al file of the dependencies again.
             crate::server::daemon::persist_dependency_source_summaries(&workspace, &project.root);
 
-            // Stage source and package indexes independently from the active
-            // workspace. A failed reindex must not publish new source files
-            // alongside the previous package/project generation.
-            let source_root = project.root.clone();
-            // Waits for a blocking scan or load of an earlier reindex to finish. The guard
-            // moves into the closure, so it is released when the closure returns, even if
-            // this task was aborted.
-            let build_lock = controls.index_build.clone().lock_owned().await;
-            #[cfg(test)]
-            let (scan_hold, scans_started) = (
-                controls.scan_hold.lock().unwrap().clone(),
-                Arc::clone(&controls.scans_started),
-            );
-            let mut scan = tokio::task::spawn_blocking(move || {
-                let _build_lock = build_lock;
-                #[cfg(test)]
-                {
-                    scans_started.fetch_add(1, Ordering::SeqCst);
-                    if let Some(hold) = scan_hold {
-                        hold.wait();
-                        hold.wait();
-                    }
-                }
-                let staged = al_source::file_index::FileIndex::new();
-                staged
-                    .scan_reporting_in(
-                        &source_root,
-                        al_symbols::index_pool::index_pool().as_deref(),
-                    )
-                    .map(|(count, _)| (staged, count))
-            });
-            // No extra readiness barrier. A quick scan wins over a slow disk
-            // cache, and a slow editor cannot block publishing the new index.
-            let scan_result = if let Some(startup) = diagnostic_state
+            // A small workspace can finish parsing long before its dependency
+            // symbols load. Let a verified preview run through both stages.
+            // select! drops it (and any publication guard) before the index
+            // swap. A slow cache or client never delays readiness.
+            let staging = stage_project_indexes(&project, controls, &client, &session);
+            let indexes = if let Some(startup) = diagnostic_state
                 .as_ref()
                 .and_then(|state| state.startup.as_ref())
             {
+                tokio::pin!(staging);
                 tokio::select! {
-                    result = &mut scan => result,
-                    () = startup.show_while_indexing(&project) => scan.await,
+                    result = &mut staging => result,
+                    () = startup.show_while_indexing(&project) => staging.await,
                 }
             } else {
-                scan.await
+                staging.await
             };
-            let (staged_files, count) = match scan_result {
-                Ok(Ok(staged)) => staged,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, "AL workspace source scan failed");
-                    let message = format!(
-                        "AL workspace initialization failed; no partial source index was published: {error}"
-                    );
-                    client
-                        .show_message(MessageType::ERROR, message.clone())
-                        .await;
-                    return Err(WorkspaceInitError(message));
-                }
-                Err(error) => {
-                    let message = format!("AL workspace source-index worker failed: {error}");
-                    tracing::error!(%error, "AL workspace source-index worker failed");
-                    client
-                        .show_message(MessageType::ERROR, message.clone())
-                        .await;
-                    return Err(WorkspaceInitError(message));
-                }
+            let Some(StagedIndexes {
+                staged_files,
+                staged_symbols,
+                loaded_packages,
+                failures,
+            }) = indexes?
+            else {
+                return Ok(());
             };
-            if session_cancelled(&session) {
-                return Ok(());
-            }
-            if count > 0 {
-                info!(count, "Scanned workspace .al files");
-            }
-
-            // load already-cached packages BEFORE flipping `ready` so
-            // that warm-start queries (the common case) see complete symbol
-            // coverage. The package-download prompt path still signals ready
-            // before user interaction so a missing-dependencies dialog
-            // doesn't strand the editor — but warm starts no longer race
-            // package symbol load against the first hover/completion.
-            let package_paths = project.packages.clone();
-            let build_lock = controls.index_build.clone().lock_owned().await;
-            // One unreadable `.app` (an interrupted download) skips that
-            // package only, as the daemon's start does in al-workspace.
-            let (staged_symbols, loaded_packages, failures) =
-                match tokio::task::spawn_blocking(move || {
-                    let _build_lock = build_lock;
-                    let staged = al_symbols::SymbolIndex::new();
-                    let cache = al_symbols::cache::SymbolCache::default_location();
-                    let (loaded, failures) =
-                        staged.load_packages_cached_lenient(&package_paths, &cache);
-                    staged.load_runtime_enums();
-                    (staged, loaded, failures)
-                })
-                .await
-                {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        let message = format!("AL workspace package-index worker failed: {error}");
-                        tracing::error!(%error, "AL workspace package-index worker failed");
-                        client
-                            .show_message(MessageType::ERROR, message.clone())
-                            .await;
-                        return Err(WorkspaceInitError(message));
-                    }
-                };
-            show_package_load_failures(&client, &failures).await;
-            if session_cancelled(&session) {
-                return Ok(());
-            }
-            if !project.packages.is_empty() {
-                info!(
-                    loaded = loaded_packages.len(),
-                    total_symbols = staged_symbols.len(),
-                    "Staged symbol packages (pre-ready)"
-                );
-            }
 
             // Signal readiness. For warm starts the package symbol index is
             // already populated above; for cold starts (no cached packages
