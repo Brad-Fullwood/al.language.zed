@@ -493,6 +493,7 @@ impl AlServer {
             semantic_cache: Arc::clone(&self.semantic_diagnostic_cache),
             published_uris: Arc::clone(&self.workspace_diagnostic_uris),
             session: self.session.clone(),
+            project_pass_start: None,
         }
     }
 
@@ -1392,30 +1393,61 @@ impl LanguageServer for AlLsp {
         let ws = Arc::clone(&self.workspace);
         let client = self.client.clone();
         let init_state = self.workspace_init_state.clone();
-        let diagnostic_state = self.diagnostic_publication_state();
+        let mut diagnostic_state = self.diagnostic_publication_state();
+        let (start_pass, mut pass_may_start) = watch::channel(None);
+        let start_pass = Arc::new(start_pass);
+        diagnostic_state.project_pass_start = Some(Arc::clone(&start_pass));
         let server = Arc::clone(&self.0);
         let handle = tokio::spawn(async move {
             // Publish Ready as soon as a complete pre-download generation
             // exists. A fatal pre-ready error is retained for every request.
-            match workspace::initialize_workspace(
-                ws,
-                client,
-                root_uri,
-                Some(init_state.clone()),
-                Some(diagnostic_state),
-                &server.init_controls,
-            )
-            .await
-            {
-                // The project's compiler and analyzer findings, for every
-                // file, once the workspace is up.
-                Ok(()) => {
+            let init = async {
+                let result = workspace::initialize_workspace(
+                    ws,
+                    client,
+                    root_uri,
+                    Some(init_state.clone()),
+                    Some(diagnostic_state),
+                    &server.init_controls,
+                )
+                .await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "workspace initialization failed");
+                    init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
+                }
+                // An init that returned before it reset the semantic cache
+                // (no project, a cancelled session) starts the pass here.
+                start_pass.send_if_modified(|start| {
+                    let unset = start.is_none();
+                    if unset {
+                        *start = Some(result.is_ok());
+                    }
+                    unset
+                });
+            };
+            // The project's compiler and analyzer findings, for every file.
+            // The pass starts once the workspace is up and runs while the
+            // native project publish computes, so neither waits for the
+            // other. Both run in this task, so aborting it stops both.
+            let pass = async {
+                let run = pass_may_start
+                    .wait_for(Option::is_some)
+                    .await
+                    .is_ok_and(|start| *start == Some(true));
+                if run {
                     let _running = server.project_semantic_running.lock().await;
                     diagnostics::run_project_semantic_analysis(&server).await;
                 }
-                Err(error) => {
-                    tracing::error!(%error, "workspace initialization failed");
-                    init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
+            };
+            tokio::join!(init, pass);
+            // Init sends the start again after symbols it downloaded on the
+            // user's answer to its prompt. The pass that ran used the old ones.
+            if pass_may_start.has_changed().unwrap_or(false)
+                && *pass_may_start.borrow_and_update() == Some(true)
+            {
+                let _running = server.project_semantic_running.lock().await;
+                if !server.session.is_cancelled() {
+                    diagnostics::run_project_semantic_analysis(&server).await;
                 }
             }
         });
@@ -2183,10 +2215,21 @@ impl LanguageServer for AlLsp {
                 }
             };
             if let Some(publication) = publication {
-                {
+                let unchanged = {
                     let mut config = self.workspace.config.write().await;
                     gate.record(&self.trust_cache);
+                    // Clients send their settings once they start, mostly the
+                    // ones the server already has. The parsed settings are
+                    // compared, so a notification that changes nothing keeps
+                    // the published lists and starts no project pass.
+                    let unchanged = same_settings(&config, &staged_config);
                     *config = staged_config.clone();
+                    unchanged
+                };
+                if unchanged {
+                    drop(publication);
+                    tracing::info!("Configuration unchanged");
+                    return;
                 }
                 self.workspace
                     .documents
@@ -3282,11 +3325,29 @@ fn paths_equivalent(left: &std::path::Path, right: &std::path::Path) -> bool {
     }
 }
 
+/// Whether two parsed configurations hold the same settings.
+///
+/// `AlConfig` has no `PartialEq`, so the serialized forms are compared.
+/// `code_analyzers_set` is not serialized and is compared on its own: it tells
+/// an explicit empty analyzer list from an unset one.
+pub(crate) fn same_settings(
+    a: &al_project::config::AlConfig,
+    b: &al_project::config::AlConfig,
+) -> bool {
+    a.code_analyzers_set == b.code_analyzers_set
+        && matches!(
+            (serde_json::to_value(a), serde_json::to_value(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
 #[cfg(test)]
 mod code_lens_tests;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
 mod review_a2_tests;
+#[cfg(test)]
+mod startup_diagnostics_tests;
 #[cfg(test)]
 mod tests;

@@ -192,6 +192,9 @@ pub(crate) async fn initialize_workspace(
         })?,
     };
 
+    // Asked after the startup diagnostics are out, since the editor may leave
+    // the prompt open and the project needs no answer to be checked.
+    let mut download_prompt = None;
     match al_project::project::find_project(&workspace_root) {
         Ok(mut project) => {
             let symbol_config = workspace.config.read().await.clone();
@@ -332,76 +335,18 @@ pub(crate) async fn initialize_workspace(
 
             let deps = missing_dependencies(&project.all_dependencies(), &loaded_packages);
             if !deps.is_empty() {
-                if session_cancelled(&session) {
-                    return Ok(());
-                }
-                let has_server = !project.server_configs.is_empty();
                 // A download into this folder would be refused, so the user is
                 // told why the symbols are missing instead of being asked.
-                let refusal = refuse_symbol_download_into(&project.root, &project.packages_dir);
-                if let Some(refusal) = refusal {
+                if let Some(refusal) =
+                    refuse_symbol_download_into(&project.root, &project.packages_dir)
+                {
                     let message = format!(
                         "AL project has {} missing symbol package(s). {refusal}",
                         deps.len()
                     );
                     client.show_message(MessageType::WARNING, message).await;
-                } else if let Some(source) =
-                    prompt_download_symbols(&client, deps.len(), has_server).await
-                {
-                    // Resolve the whole dependency closure: a downloaded
-                    // package's own manifest dependencies are fetched too.
-                    let batch = download_dependency_closure(
-                        &workspace,
-                        &project,
-                        source,
-                        &client,
-                        session.clone(),
-                        &deps,
-                        None,
-                    )
-                    .await;
-                    if !batch.failures.is_empty() {
-                        client
-                            .show_message(
-                                MessageType::ERROR,
-                                format!(
-                                    "Symbol download completed with {} failure(s): {}",
-                                    batch.failures.len(),
-                                    batch.failures.join("; ")
-                                ),
-                            )
-                            .await;
-                    }
-                    let downloaded = batch.paths;
-                    if session_cancelled(&session) {
-                        return Ok(());
-                    }
-                    if !downloaded.is_empty() {
-                        match refresh_current_symbol_generation(&workspace).await {
-                            Ok((loaded, total_symbols, failures)) => {
-                                show_package_load_failures(&client, &failures).await;
-                                info!(
-                                    loaded,
-                                    total_symbols, "Published symbol packages (post-download)"
-                                );
-                                if let Some(active_project) = workspace.project.read().await.clone()
-                                {
-                                    project = active_project;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::error!(%error, "downloaded AL symbol generation rejected");
-                                client
-                                    .show_message(
-                                        MessageType::ERROR,
-                                        format!(
-                                            "Downloaded symbol packages were not indexed; the previous complete generation remains active: {error}"
-                                        ),
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
+                } else {
+                    download_prompt = Some((project.clone(), deps));
                 }
             }
 
@@ -511,30 +456,130 @@ pub(crate) async fn initialize_workspace(
         });
     }
 
-    if let Some(diagnostic_state) = diagnostic_state {
+    if let Some(diagnostic_state) = &diagnostic_state {
         if diagnostic_state.session.is_cancelled() {
             return Ok(());
         }
         diagnostic_state.semantic_cache.lock().await.clear();
-        if workspace.config.read().await.diagnostics_scope
-            == al_project::config::DiagnosticsScope::Project
-        {
-            let session = diagnostic_state.session.clone();
-            let published = diagnostics::publish_workspace_diagnostics_parts(
-                Arc::clone(&workspace),
-                client.clone(),
-                diagnostic_state.semantic_cache,
-                diagnostic_state.published_uris,
-                None,
-                &session,
-            )
-            .await;
-            if published {
-                info!("Published project-scoped diagnostics generation");
+        if let Some(start) = &diagnostic_state.project_pass_start {
+            start.send_replace(Some(true));
+        }
+        publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
+    }
+
+    if let Some((project, deps)) = download_prompt {
+        if session_cancelled(&session) {
+            return Ok(());
+        }
+        if download_missing_symbols(&workspace, &client, &session, &project, &deps).await {
+            if session_cancelled(&session) {
+                return Ok(());
+            }
+            if let Some(diagnostic_state) = &diagnostic_state {
+                publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
+                // A second send asks the server for one more compiler pass,
+                // which reads the new packages.
+                if let Some(start) = &diagnostic_state.project_pass_start {
+                    start.send_replace(Some(true));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Send the native diagnostics of every workspace file when the scope is
+/// the project.
+async fn publish_project_diagnostics(
+    workspace: &Arc<Workspace>,
+    client: &Client,
+    diagnostic_state: &diagnostics::DiagnosticPublicationState,
+) {
+    if workspace.config.read().await.diagnostics_scope
+        != al_project::config::DiagnosticsScope::Project
+    {
+        return;
+    }
+    let published = diagnostics::publish_workspace_diagnostics_parts(
+        Arc::clone(workspace),
+        client.clone(),
+        Arc::clone(&diagnostic_state.semantic_cache),
+        Arc::clone(&diagnostic_state.published_uris),
+        None,
+        &diagnostic_state.session,
+    )
+    .await;
+    if published {
+        info!("Published project-scoped diagnostics generation");
+    }
+}
+
+/// Ask whether to download the project's missing symbol packages and, on a
+/// yes, download them and stage the symbols again. Returns whether a new
+/// symbol generation is active.
+async fn download_missing_symbols(
+    workspace: &Arc<Workspace>,
+    client: &Client,
+    session: &Option<LspSessionState>,
+    project: &al_project::project::AlProject,
+    deps: &[al_project::project::AppDependency],
+) -> bool {
+    let has_server = !project.server_configs.is_empty();
+    let Some(source) = prompt_download_symbols(client, deps.len(), has_server).await else {
+        return false;
+    };
+    // Resolve the whole dependency closure: a downloaded package's own
+    // manifest dependencies are fetched too.
+    let batch = download_dependency_closure(
+        workspace,
+        project,
+        source,
+        client,
+        session.clone(),
+        deps,
+        None,
+    )
+    .await;
+    if !batch.failures.is_empty() {
+        client
+            .show_message(
+                MessageType::ERROR,
+                format!(
+                    "Symbol download completed with {} failure(s): {}",
+                    batch.failures.len(),
+                    batch.failures.join("; ")
+                ),
+            )
+            .await;
+    }
+    if session_cancelled(session) || batch.paths.is_empty() {
+        return false;
+    }
+    match refresh_current_symbol_generation(workspace).await {
+        Ok((loaded, total_symbols, failures)) => {
+            show_package_load_failures(client, &failures).await;
+            info!(
+                loaded,
+                total_symbols, "Published symbol packages (post-download)"
+            );
+            if let Some(active_project) = workspace.project.read().await.clone() {
+                log_source_availability(&active_project.packages);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::error!(%error, "downloaded AL symbol generation rejected");
+            client
+                .show_message(
+                    MessageType::ERROR,
+                    format!(
+                        "Downloaded symbol packages were not indexed; the previous complete generation remains active: {error}"
+                    ),
+                )
+                .await;
+            false
+        }
+    }
 }
 
 /// Load builtins and error codes from disk cache (fast path, no bridge needed).

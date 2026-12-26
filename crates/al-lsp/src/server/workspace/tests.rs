@@ -1446,6 +1446,104 @@ async fn unanswered_settings_prompt_does_not_hold_back_initialization() {
     drop(service);
 }
 
+/// An unanswered symbol download prompt does not hold back the project
+/// diagnostics or the startup compiler pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_download_prompt_does_not_hold_back_project_diagnostics() {
+    use tower_service::Service;
+    let (mut service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    futures::future::poll_fn(|cx| service.poll_ready(cx))
+        .await
+        .unwrap();
+    let request = tower_lsp::jsonrpc::Request::build("initialize")
+        .params(json!({ "capabilities": {} }))
+        .id(1)
+        .finish();
+    let response = service.call(request).await.unwrap().unwrap();
+    assert!(response.is_ok(), "{response:?}");
+    let methods = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let seen = Arc::clone(&methods);
+    // Record what the server sends. No request is answered.
+    let socket_task = tokio::spawn(async move {
+        while let Some(message) = futures::StreamExt::next(&mut socket).await {
+            let uri = message
+                .params()
+                .and_then(|params| params.get("uri"))
+                .and_then(|uri| uri.as_str())
+                .unwrap_or_default()
+                .to_string();
+            seen.lock()
+                .unwrap()
+                .push((message.method().to_string(), uri));
+        }
+    });
+
+    let root = tempfile::tempdir().expect("temporary workspace");
+    std::fs::write(
+        root.path().join("app.json"),
+        r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Prompted","publisher":"Test","version":"1.0.0.0",
+            "dependencies":[{"id":"00000000-0000-0000-0000-0000000000aa","name":"Absent","publisher":"Test","version":"1.0.0.0"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("Broken.Codeunit.al"),
+        "codeunit 50141 Broken\n{\n    procedure Run(\n    begin\n    end;\n}\n",
+    )
+    .unwrap();
+
+    let server = service.inner();
+    server.workspace.config.write().await.diagnostics_scope =
+        al_project::config::DiagnosticsScope::Project;
+    let (start_pass, pass_may_start) = tokio::sync::watch::channel(None);
+    let mut state = server.diagnostic_publication_state();
+    state.project_pass_start = Some(Arc::new(start_pass));
+    let workspace = Arc::clone(&server.workspace);
+    let client = server.client.clone();
+    let init_state = server.workspace_init_state.clone();
+    let controls = server.init_controls.clone();
+    let uri = Url::from_directory_path(root.path()).expect("workspace URI");
+    let init = tokio::spawn(async move {
+        initialize_workspace(
+            workspace,
+            client,
+            Some(uri),
+            Some(init_state),
+            Some(state),
+            &controls,
+        )
+        .await
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let published = |methods: &[(String, String)]| {
+        methods.iter().any(|(method, uri)| {
+            method == "textDocument/publishDiagnostics" && uri.ends_with("Broken.Codeunit.al")
+        })
+    };
+    while !published(&methods.lock().unwrap()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sent = methods.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(method, _)| method == "window/showMessageRequest"),
+        "the download prompt was not sent: {sent:?}"
+    );
+    assert!(
+        published(&sent),
+        "no project diagnostics while the prompt is open: {sent:?}"
+    );
+    assert_eq!(
+        *pass_may_start.borrow(),
+        Some(true),
+        "the startup compiler pass may not start while the prompt is open"
+    );
+
+    init.abort();
+    socket_task.abort();
+    drop(service);
+}
+
 /// Two servers in one process each send their own settings prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_servers_each_send_their_own_prompt() {

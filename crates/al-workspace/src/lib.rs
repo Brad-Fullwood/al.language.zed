@@ -559,6 +559,9 @@ pub struct Workspace {
     /// ordinary workspace-file graph invalidation while still rebuilding after
     /// package download/replacement.
     dependency_source_index: std::sync::RwLock<Option<DependencySourceCache>>,
+    /// Set while a caller builds the dependency source index in the
+    /// background, so one build runs at a time.
+    dependency_source_build_claimed: std::sync::atomic::AtomicBool,
     /// Where package summaries are kept between daemon starts. Unset, the
     /// index is built from the packages every time.
     source_summary_cache: std::sync::OnceLock<SourceSummaryCache>,
@@ -684,6 +687,7 @@ impl Workspace {
             insight_graph_revision: std::sync::RwLock::new(None),
             call_graph_revision: std::sync::RwLock::new(None),
             dependency_source_index: std::sync::RwLock::new(None),
+            dependency_source_build_claimed: std::sync::atomic::AtomicBool::new(false),
             source_summary_cache: std::sync::OnceLock::new(),
             dependency_source_progress: DependencySourceProgress::default(),
             call_graph_progress: CallGraphProgress::default(),
@@ -925,6 +929,38 @@ impl Workspace {
     ) -> Result<Arc<DependencySources>, DependencySourceError> {
         self.get_or_build_dependency_source_generation()
             .map(|(_, index)| index)
+    }
+
+    /// Whether the dependency source index of the loaded packages is built.
+    ///
+    /// This does not build it and does not wait for a build in progress, so
+    /// a caller can leave out the rules that need the index until it is
+    /// ready.
+    pub fn dependency_source_index_is_ready(&self) -> bool {
+        let (fingerprint, _) = self.dependency_package_fingerprint_reporting();
+        match self.dependency_source_index.try_read() {
+            Ok(cache) => cache
+                .as_ref()
+                .is_some_and(|cache| cache.fingerprint == fingerprint),
+            Err(_) => false,
+        }
+    }
+
+    /// Claim the background build of the dependency source index. Returns
+    /// false while another caller holds the claim. The holder calls
+    /// [`release_dependency_source_build`](Self::release_dependency_source_build)
+    /// when its build ends.
+    pub fn claim_dependency_source_build(&self) -> bool {
+        !self
+            .dependency_source_build_claimed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// End a claim taken with
+    /// [`claim_dependency_source_build`](Self::claim_dependency_source_build).
+    pub fn release_dependency_source_build(&self) {
+        self.dependency_source_build_claimed
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The result of the whole-project pass named `key`, computed by

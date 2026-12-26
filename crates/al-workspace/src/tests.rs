@@ -552,6 +552,45 @@ mod workspace_lifecycle_tests {
         data
     }
 
+    /// The check reports whether the index of the loaded packages is built,
+    /// without building it, and turns false when the package set changes.
+    #[test]
+    fn dependency_source_index_readiness_does_not_build_the_index() {
+        let workspace = make_workspace();
+        let dir = unique_tempdir("readiness-package");
+        let first = dir.join("First.app");
+        std::fs::write(
+            &first,
+            build_test_app_with_sources(
+                "First",
+                r#"{"Tables":[]}"#,
+                &[("src/First.al", r#"codeunit 50125 "First" { }"#)],
+            ),
+        )
+        .unwrap();
+        workspace
+            .symbols
+            .load_packages(std::slice::from_ref(&first))
+            .unwrap();
+
+        assert!(!workspace.dependency_source_index_is_ready());
+        assert!(!workspace.dependency_source_index_is_ready());
+        workspace.get_or_build_dependency_source_index().unwrap();
+        assert!(workspace.dependency_source_index_is_ready());
+
+        // A package replaced on disk, as a symbol download does.
+        std::fs::write(
+            &first,
+            build_test_app_with_sources(
+                "First",
+                r#"{"Tables":[]}"#,
+                &[("src/First.al", r#"codeunit 50125 "First Changed" { }"#)],
+            ),
+        )
+        .unwrap();
+        assert!(!workspace.dependency_source_index_is_ready());
+    }
+
     #[test]
     fn dependency_source_index_includes_package_with_no_symbol_entries() {
         let workspace = make_workspace();

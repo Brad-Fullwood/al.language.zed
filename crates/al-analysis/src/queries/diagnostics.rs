@@ -187,7 +187,41 @@ pub fn workspace_syntax_diagnostics_at_root(
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
     let files = project_snapshot(workspace)?;
-    workspace_syntax_diagnostics_of(workspace, files, config, project_root)
+    workspace_syntax_diagnostics_of(
+        workspace,
+        files,
+        config,
+        project_root,
+        TransactionRules::Include,
+    )
+}
+
+/// Whether a project pass includes `AL-NL003` and `AL-NL004`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionRules {
+    /// Include them, building the dependency source index first when it is
+    /// not built.
+    Include,
+    /// Leave them out. They read the resolved call graph, which needs the
+    /// dependency source index, and building it from the packages of a
+    /// project that depends on Base Application with source takes tens of
+    /// seconds.
+    Skip,
+}
+
+/// Whether a pass with [`TransactionRules::Include`] would wait for the
+/// dependency source index: the transaction rules are on and the index of
+/// the loaded packages is not built.
+#[must_use]
+pub fn transaction_rules_wait_for_index(workspace: &Workspace, config: &AlConfig) -> bool {
+    config.enable_native_lint
+        && [
+            super::transaction_lint::COMMIT_AFTER_DATABASE_CHANGE,
+            super::transaction_lint::DATABASE_WRITE_IN_TRY_STACK,
+        ]
+        .iter()
+        .any(|code| config.is_lint_rule_enabled(code))
+        && !workspace.dependency_source_index_is_ready()
 }
 
 /// The parse entry of every indexed file, in path order, read in one
@@ -210,6 +244,7 @@ pub fn workspace_syntax_diagnostics_of(
     files: Vec<al_workspace::IndexedFile>,
     config: &AlConfig,
     project_root: Option<&std::path::Path>,
+    transactions: TransactionRules,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
     // A file's parse errors and lint findings read its text and tree alone,
     // which the per file key holds. They are kept with every lint rule on,
@@ -231,7 +266,13 @@ pub fn workspace_syntax_diagnostics_of(
 
     let mut native_by_file: std::collections::HashMap<std::path::PathBuf, Vec<SyntaxDiagnostic>> =
         std::collections::HashMap::new();
-    for (path, diagnostic) in native_workspace_diagnostics_at_root(workspace, config, project_root)
+    let pass = match transactions {
+        TransactionRules::Include => NativePass::Full,
+        TransactionRules::Skip => NativePass::WithoutTransactions,
+    };
+    for (path, diagnostic) in cached_pass(workspace, config, project_root, pass)
+        .iter()
+        .cloned()
     {
         native_by_file.entry(path).or_default().push(diagnostic);
     }
@@ -754,14 +795,32 @@ fn cached_pass(
     // runs to the end even when the request that started it is cancelled.
     let uncancelled = al_project::cancel::CancelFlag::default();
     cell.get_or_init(|| {
+        // Counts the walks over the files. A full pass reuses the walk of the
+        // pass without the transaction rules.
         #[cfg(test)]
-        cache
-            .runs
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if pass == NativePass::WithoutTransactions {
+            cache
+                .runs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         al_project::cancel::run_with(&uncancelled, || {
             std::sync::Arc::new(match pass {
+                // The rules other than the transaction rules come from their
+                // own cached pass, so a project published first without the
+                // transaction rules does not compute them twice.
                 NativePass::Full => {
-                    native_workspace_diagnostics_impl(workspace, config, project_root, true, None)
+                    let mut found = cached_pass(
+                        workspace,
+                        config,
+                        project_root,
+                        NativePass::WithoutTransactions,
+                    )
+                    .to_vec();
+                    if config.enable_native_lint {
+                        let places = FindingPlaces::new(workspace, project_root);
+                        found.extend(native_transaction_diagnostics(workspace, config, &places));
+                    }
+                    found
                 }
                 NativePass::WithoutTransactions => {
                     native_workspace_diagnostics_impl(workspace, config, project_root, false, None)
@@ -2867,6 +2926,61 @@ pub(super) mod tests {
             "{}",
             kept[0]
         );
+    }
+
+    /// A project pass that skips the transaction rules does not build the
+    /// dependency source index. The pass that includes them builds it and
+    /// adds their findings to the same lists.
+    #[test]
+    fn a_project_pass_without_transaction_rules_leaves_the_dependency_index_unbuilt() {
+        let ws = Workspace::new();
+        let uri = Url::parse("file:///proj/Committer.al").unwrap();
+        open_and_index(
+            &ws,
+            &uri,
+            "codeunit 50140 Committer\n{\n    procedure Run()\n    var\n        Customer: Record Customer;\n    begin\n        Customer.Modify();\n        Commit();\n    end;\n}\n",
+        );
+        let config = AlConfig::default();
+        let codes = |found: &[(std::path::PathBuf, Vec<SyntaxDiagnostic>)]| {
+            let mut codes: Vec<String> = found
+                .iter()
+                .flat_map(|(_, list)| list.iter().map(|d| d.code.clone()))
+                .collect();
+            codes.sort();
+            codes
+        };
+
+        assert!(transaction_rules_wait_for_index(&ws, &config));
+        let skipped = workspace_syntax_diagnostics_of(
+            &ws,
+            project_snapshot(&ws).unwrap(),
+            &config,
+            None,
+            TransactionRules::Skip,
+        )
+        .unwrap();
+        assert!(!ws.dependency_source_index_is_ready());
+        let skipped = codes(&skipped);
+        assert!(
+            !skipped.iter().any(|code| code == "AL-NL003"),
+            "{skipped:?}"
+        );
+
+        let full = workspace_syntax_diagnostics_of(
+            &ws,
+            project_snapshot(&ws).unwrap(),
+            &config,
+            None,
+            TransactionRules::Include,
+        )
+        .unwrap();
+        assert!(ws.dependency_source_index_is_ready());
+        assert!(!transaction_rules_wait_for_index(&ws, &config));
+        assert_eq!(pass_runs(&ws), 1, "the full pass reuses the first walk");
+        let mut expected = skipped.clone();
+        expected.push("AL-NL003".to_string());
+        expected.sort();
+        assert_eq!(codes(&full), expected);
     }
 
     /// The workspace pass, transaction rules included, reads the parse

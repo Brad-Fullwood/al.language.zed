@@ -27,6 +27,10 @@ pub(crate) struct DiagnosticPublicationState {
     >,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
+    /// Set to `Some(true)` once the startup compiler pass may run, which is
+    /// when the semantic cache is reset, so the pass runs next to the native
+    /// project publish. `Some(false)` means it does not run.
+    pub(crate) project_pass_start: Option<std::sync::Arc<tokio::sync::watch::Sender<Option<bool>>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -375,6 +379,9 @@ struct StagedPass {
     /// without a report, each URI in the published set, and the forced clear.
     /// The publish step clears a URI only with its input from here.
     clears: std::collections::HashMap<Url, StagedInput>,
+    /// The pass left out the transaction rules because the dependency
+    /// source index was not built.
+    without_transactions: bool,
 }
 
 /// What the project pass reads under the generation read guard: the parse
@@ -437,6 +444,16 @@ async fn compute_workspace_push_diagnostics(
         .map(|project| project.root.clone());
     let worker_workspace = std::sync::Arc::clone(&workspace);
     let ProjectSnapshot { files, mut inputs } = snapshot;
+    // The transaction rules need the dependency source index, which can take
+    // tens of seconds to build. Until it is built the lists go out without
+    // them, and the caller sends them again once a background build ends.
+    let without_transactions =
+        al_analysis::queries::diagnostics::transaction_rules_wait_for_index(&workspace, &config);
+    let transactions = if without_transactions {
+        al_analysis::queries::diagnostics::TransactionRules::Skip
+    } else {
+        al_analysis::queries::diagnostics::TransactionRules::Include
+    };
     // With the cancel flag of the debounced task, so an aborted pass stops
     // its walk between files.
     let native = crate::server::cancel::spawn_blocking(move || {
@@ -445,6 +462,7 @@ async fn compute_workspace_push_diagnostics(
             files,
             &config,
             project_root.as_deref(),
+            transactions,
         )
     })
     .await
@@ -481,6 +499,7 @@ async fn compute_workspace_push_diagnostics(
     Ok(StagedPass {
         reports,
         clears: inputs,
+        without_transactions,
     })
 }
 
@@ -704,9 +723,68 @@ pub(crate) async fn publish_workspace_diagnostics_parts(
             }
             published_uris.lock().await.insert(uri);
         }
+        if staged.without_transactions {
+            send_transaction_rules_when_index_built(
+                workspace,
+                client,
+                semantic_cache,
+                published_uris,
+                session.clone(),
+            );
+        }
         return true;
     }
     false
+}
+
+/// Build the dependency source index in the background, then run the
+/// project pass again, which now includes the transaction rules and sends
+/// the lists they change. One build runs at a time: a pass that finds one
+/// claimed leaves the republish to it.
+fn send_transaction_rules_when_index_built(
+    workspace: std::sync::Arc<al_workspace::Workspace>,
+    client: tower_lsp::Client,
+    semantic_cache: std::sync::Arc<
+        tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
+    >,
+    published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
+    session: LspSessionState,
+) {
+    if !workspace.claim_dependency_source_build() {
+        return;
+    }
+    tokio::spawn(async move {
+        let builder = std::sync::Arc::clone(&workspace);
+        let built = tokio::task::spawn_blocking(move || {
+            builder.get_or_build_dependency_source_index().map(drop)
+        })
+        .await;
+        workspace.release_dependency_source_build();
+        match built {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "dependency source index build failed");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "dependency source index worker failed");
+                return;
+            }
+        }
+        if session.is_cancelled() || !project_scope(&workspace).await {
+            return;
+        }
+        // Boxed: this future is part of the one that spawned it.
+        Box::pin(publish_workspace_diagnostics_parts(
+            workspace,
+            client,
+            semantic_cache,
+            published_uris,
+            None,
+            &session,
+        ))
+        .await;
+    });
 }
 
 /// Whether the configured diagnostics scope is the project.
@@ -2507,6 +2585,78 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
+    }
+
+    /// While the dependency source index is not built, a project pass
+    /// sends the lists without the transaction rules, then builds the index
+    /// in the background and sends the lists that change with them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_pass_sends_before_the_dependency_index_is_built() {
+        let (mut service, socket) = tower_lsp::LspService::new(super::super::AlLsp::new);
+        use tower_service::Service;
+        futures::future::poll_fn(|cx| service.poll_ready(cx))
+            .await
+            .unwrap();
+        let request = tower_lsp::jsonrpc::Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(1)
+            .finish();
+        let response = service.call(request).await.unwrap().unwrap();
+        assert!(response.is_ok(), "{response:?}");
+        let server = service.inner();
+        let mut sent = SentNotifications::start(socket, server.client.clone());
+        server.workspace.config.write().await.diagnostics_scope =
+            al_project::config::DiagnosticsScope::Project;
+        let uri = Url::parse("file:///proj/Committer.Codeunit.al").unwrap();
+        let text = "codeunit 50140 Committer\n{\n    procedure Run()\n    var\n        Customer: Record Customer;\n    begin\n        Customer.Modify();\n        Commit();\n    end;\n}\n";
+        server
+            .workspace
+            .documents
+            .open_with_client_version(uri.clone(), text.to_string(), 1)
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &uri, text);
+        let broken = Url::parse("file:///proj/Broken.Codeunit.al").unwrap();
+        let broken_text = "codeunit 50141 Broken\n{\n    procedure Run(\n    begin\n    end;\n}\n";
+        server
+            .workspace
+            .documents
+            .open_with_client_version(broken.clone(), broken_text.to_string(), 1)
+            .unwrap();
+        al_workspace::on_document_change(&server.workspace, &broken, broken_text);
+        let pass = || {
+            publish_workspace_diagnostics_parts(
+                Arc::clone(&server.workspace),
+                server.client.clone(),
+                Arc::clone(&server.semantic_diagnostic_cache),
+                Arc::clone(&server.workspace_diagnostic_uris),
+                None,
+                &server.session,
+            )
+        };
+
+        // A build in progress holds the claim, so the pass does not start
+        // one and sends what it has.
+        assert!(server.workspace.claim_dependency_source_build());
+        assert!(pass().await);
+        let first = sent.sent().await;
+        let first_uris: Vec<&Url> = first.iter().map(|(sent_uri, _)| sent_uri).collect();
+        assert_eq!(first_uris, [&broken], "{first:?}");
+        assert!(!server.workspace.dependency_source_index_is_ready());
+
+        // With the claim free, the pass builds the index in the background
+        // and sends the transaction finding afterwards.
+        server.workspace.release_dependency_source_build();
+        assert!(pass().await);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut later = Vec::new();
+        while !later.iter().any(|(sent_uri, _)| *sent_uri == uri)
+            && std::time::Instant::now() < deadline
+        {
+            later.extend(sent.sent().await);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(later, [(uri, 1)], "only the file the rule changes is sent");
+        assert!(server.workspace.dependency_source_index_is_ready());
     }
 
     /// A project pass sends a file again only when its list changed or
