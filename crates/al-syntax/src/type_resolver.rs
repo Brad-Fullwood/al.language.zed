@@ -13,7 +13,8 @@ use tree_sitter::{Node, Tree};
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariableDecl {
     pub name: String,
-    /// The primary type keyword (e.g., "Record", "Integer", "Codeunit").
+    /// The declared type, including generic arguments for lists and dictionaries.
+    /// Use [`Self::type_keyword`] for dispatch by receiver kind.
     pub type_name: String,
     /// The subtype for compound types (e.g., "Customer" in `Record "Customer"`).
     pub type_subtype: Option<String>,
@@ -23,6 +24,49 @@ pub struct VariableDecl {
     /// the variable name itself, so definition/binding queries use the same
     /// canonical location whether the cursor is on the declaration or a use.
     pub range: tree_sitter::Range,
+}
+
+impl VariableDecl {
+    /// The receiver kind without the arguments used for method signatures.
+    /// Match the same collection syntax as editor member resolution, so a
+    /// name such as `ListPage` cannot acquire the methods of a list.
+    #[must_use]
+    pub fn type_keyword(&self) -> &str {
+        collection_arguments(&self.type_name).map_or(&self.type_name, |(name, _, _)| name)
+    }
+}
+
+/// The element type, or the key and value types. A dictionary value can
+/// itself be a collection containing commas and length-qualified types.
+pub fn collection_arguments(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (head, tail) = text.split_once('[')?;
+    let mut words = head.split_whitespace();
+    let name = words.next()?;
+    if !words.next()?.eq_ignore_ascii_case("of") || words.next().is_some() {
+        return None;
+    }
+    let args = tail.strip_suffix(']')?.trim();
+    if name.eq_ignore_ascii_case("List") {
+        return Some((name, args, None));
+    }
+    if !name.eq_ignore_ascii_case("Dictionary") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return Some((name, args[..index].trim(), Some(args[index + 1..].trim())))
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The scope in which a variable was declared.
@@ -989,6 +1033,36 @@ mod tests {
         let mut parser = AlParser::new();
         let result = parser.parse(src);
         (result.tree, src.to_string())
+    }
+
+    #[test]
+    fn collection_dispatch_preserves_the_type_for_signature_help() {
+        let (tree, source) = parse(
+            r#"codeunit 50100 Example {
+    procedure Run()
+    var
+        Items: List of [Integer];
+        Labels: Dictionary of [Text, List of [Code[20]]];
+    begin
+        Items.Add(1);
+    end;
+}"#,
+        );
+        let resolver = TypeResolver::new(&tree, &source);
+        let pos = Position {
+            line: 6,
+            character: 10,
+        };
+        let items = resolver.resolve_type("Items", pos).unwrap();
+        let labels = resolver.resolve_type("Labels", pos).unwrap();
+        assert_eq!(items.type_keyword(), "List");
+        assert_eq!(items.type_name, "List of [Integer]");
+        assert_eq!(labels.type_keyword(), "Dictionary");
+        assert_eq!(
+            collection_arguments(&labels.type_name),
+            Some(("Dictionary", "Text", Some("List of [Code[20]]")))
+        );
+        assert_eq!(collection_arguments("ListPage of [Text]"), None);
     }
 
     /// AL escapes a `"` inside a quoted identifier by doubling it, so

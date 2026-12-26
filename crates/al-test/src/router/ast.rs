@@ -556,7 +556,7 @@ fn classify_bare_member(
     let Some(decl) = resolver.resolve_type(receiver, syntax_position(primary, source)) else {
         return;
     };
-    let type_name = decl.type_name.to_ascii_lowercase();
+    let type_name = decl.type_keyword().to_ascii_lowercase();
     if type_name == "codeunit" || type_name == "interface" {
         let blocker = if type_name == "codeunit" {
             codeunit_method_blocker(workspace, decl.type_subtype.as_deref(), &member)
@@ -709,7 +709,7 @@ pub(super) fn classify_call(
     if super::chain::is_chain(primary, &children[1..]) {
         let head = resolver
             .resolve_type(&receiver, syntax_position(primary, source))
-            .map(|decl| (decl.type_name.to_ascii_lowercase(), decl.type_subtype));
+            .map(|decl| (decl.type_keyword().to_ascii_lowercase(), decl.type_subtype));
         let enum_declared = |type_name: &str| {
             workspace
                 .file_index
@@ -951,7 +951,7 @@ pub(super) fn classify_call(
         );
         return;
     };
-    let type_name = decl.type_name.to_ascii_lowercase();
+    let type_name = decl.type_keyword().to_ascii_lowercase();
     if type_name == "record" {
         let table = decl.type_subtype.as_deref().unwrap_or("");
         let blocker = if method.eq_ignore_ascii_case("validate") {
@@ -1077,7 +1077,7 @@ pub(super) fn classify_call(
                 reachable,
             );
         }
-    } else if type_name.starts_with("dictionary") {
+    } else if type_name == "dictionary" {
         if !al_runtime::interpreter::records::supports_dict_method(&method) {
             promote(
                 decision,

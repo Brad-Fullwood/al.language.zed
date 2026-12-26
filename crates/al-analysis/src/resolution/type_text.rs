@@ -2,6 +2,7 @@
 //! completion and signature help display.
 
 use super::ResolvedType;
+pub(super) use al_syntax::type_resolver::collection_arguments;
 use al_syntax::IdentifierText;
 
 pub(crate) fn format_type_detail(type_name: &str, subtype: Option<&str>) -> String {
@@ -80,39 +81,6 @@ pub(super) fn split_array_element(value: &str) -> Option<(&str, &str)> {
             .and_then(|_| after.get(3..))
     })?;
     Some((&value[..close + 1], element.trim()))
-}
-
-/// The element type, or the key and value types. A dictionary value can
-/// itself be a collection containing commas and length-qualified types.
-pub(super) fn collection_arguments(text: &str) -> Option<(&str, &str, Option<&str>)> {
-    let (head, tail) = text.split_once('[')?;
-    let mut words = head.split_whitespace();
-    let name = words.next()?;
-    if !words.next()?.eq_ignore_ascii_case("of") || words.next().is_some() {
-        return None;
-    }
-    let args = tail.strip_suffix(']')?.trim();
-    if name.eq_ignore_ascii_case("List") {
-        return Some((name, args, None));
-    }
-    if !name.eq_ignore_ascii_case("Dictionary") {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut quoted = false;
-    for (index, ch) in args.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                return Some((name, args[..index].trim(), Some(args[index + 1..].trim())))
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// `Text[100]` -> `Text`, matching `al_syntax::parse_type_reference`.
