@@ -35,6 +35,7 @@ async fn unchanged_configuration_keeps_results_and_schedules_no_pass() {
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
             compiled_buffer: None,
+            deferred: None,
         },
     );
     let revision = server.workspace.generation_revision();
@@ -69,6 +70,7 @@ async fn changed_configuration_drops_results_and_schedules_a_pass() {
         diagnostics::CachedSemanticDiagnostics {
             diagnostics: vec![Diagnostic::default()],
             compiled_buffer: None,
+            deferred: None,
         },
     );
 

@@ -22,6 +22,50 @@ pub(crate) struct CachedSemanticDiagnostics {
     // reference distinguishes a reopen at the same version without retaining
     // any text or confusing a restored disk result with a fresh compile.
     pub(crate) compiled_buffer: Option<std::sync::Weak<String>>,
+    /// A project pass without dependency sources cannot refute these
+    /// previously verified findings. Only the identical generation may use
+    /// them, and only until the first pass with transaction checks.
+    pub(crate) deferred: Option<DeferredTransactions>,
+}
+
+pub(crate) struct DeferredTransactions {
+    revision: u64,
+    findings: Vec<NativeDiagnostic>,
+}
+
+impl DeferredTransactions {
+    fn restored(revision: u64, native: &[NativeDiagnostic]) -> Option<Self> {
+        use al_analysis::queries::transaction_lint::{
+            COMMIT_AFTER_DATABASE_CHANGE, DATABASE_WRITE_IN_TRY_STACK,
+        };
+        let findings: Vec<_> = native
+            .iter()
+            .filter(|finding| {
+                matches!(
+                    finding.code.as_str(),
+                    COMMIT_AFTER_DATABASE_CHANGE | DATABASE_WRITE_IN_TRY_STACK
+                )
+            })
+            .cloned()
+            .collect();
+        (!findings.is_empty()).then_some(Self { revision, findings })
+    }
+}
+
+impl CachedSemanticDiagnostics {
+    fn pending(&mut self, revision: u64, waiting: bool) -> &[NativeDiagnostic] {
+        if !waiting
+            || self
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.revision != revision)
+        {
+            self.deferred = None;
+        }
+        self.deferred
+            .as_ref()
+            .map_or(&[], |d| d.findings.as_slice())
+    }
 }
 
 #[derive(Clone)]
@@ -757,7 +801,20 @@ async fn publish_workspace_and_collect(
             // A removed file can have an old compiler entry until the next
             // project analysis. Never resurrect diagnostics for that path.
             if input.source.is_some() || !diagnostics.is_empty() {
-                if let Some(cached) = semantic_cache.lock().await.get(&uri) {
+                if let Some(cached) = semantic_cache.lock().await.get_mut(&uri) {
+                    let pending = cached
+                        .pending(workspace.generation_revision(), staged.without_transactions);
+                    if !pending.is_empty() {
+                        diagnostics.extend(pending.iter().map(syntax_diag_to_lsp));
+                        if let (Some(retain), Some(path)) =
+                            (retain.as_deref_mut(), input.path.as_ref())
+                        {
+                            retain
+                                .entry(path.clone())
+                                .or_default()
+                                .extend_from_slice(pending);
+                        }
+                    }
                     merge_semantic(&mut diagnostics, &cached.diagnostics);
                 }
             }
@@ -1163,11 +1220,13 @@ async fn publish_if_current(
             if !output.is_current(workspace).await {
                 return false;
             }
+            let deferred = cache.remove(uri).and_then(|old| old.deferred);
             cache.insert(
                 uri.clone(),
                 CachedSemanticDiagnostics {
                     diagnostics: output.diagnostics,
                     compiled_buffer: None,
+                    deferred,
                 },
             );
             native
@@ -1181,10 +1240,19 @@ async fn publish_if_current(
             native
         }
     };
-    if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
+    let checked = if let Some(cached) = state.transaction_cache.lock().await.get(uri) {
         diagnostics.extend_from_slice(cached);
-    }
-    if let Some(cached) = state.semantic_cache.lock().await.get(uri) {
+        true
+    } else {
+        false
+    };
+    if let Some(cached) = state.semantic_cache.lock().await.get_mut(uri) {
+        diagnostics.extend(
+            cached
+                .pending(workspace.generation_revision(), !checked)
+                .iter()
+                .map(syntax_diag_to_lsp),
+        );
         merge_semantic(&mut diagnostics, &cached.diagnostics);
     }
     record_project_publication_of(
@@ -1719,7 +1787,7 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer, startup: bo
             return;
         }
     };
-    if !snapshot.apply(server, &entries, false).await {
+    if !snapshot.apply(server, &entries, None).await {
         progress.end(server, "AL project inputs changed.").await;
         return;
     }
@@ -1950,7 +2018,9 @@ impl CompilationSnapshot {
         .ok()??;
         if let Some(previous) = previous {
             if (!previous.compiler.is_empty() || !previous.native.is_empty())
-                && self.apply(server, &previous.compiler, true).await
+                && self
+                    .apply(server, &previous.compiler, Some(&previous.native))
+                    .await
             {
                 tracing::info!(
                     findings = previous.compiler.len(),
@@ -2017,8 +2087,9 @@ impl CompilationSnapshot {
         &self,
         server: &AlServer,
         entries: &[crate::semantic::DiagnosticEntry],
-        restored: bool,
+        restored_native: Option<&NativeReports>,
     ) -> bool {
+        let restored = restored_native.is_some();
         let mut by_file: std::collections::HashMap<Url, Vec<Diagnostic>> =
             std::collections::HashMap::new();
         for entry in entries {
@@ -2046,7 +2117,17 @@ impl CompilationSnapshot {
                 continue;
             }
             let diagnostics = by_file.remove(uri).unwrap_or_default();
-            if !restored || !diagnostics.is_empty() {
+            let deferred = match restored_native {
+                Some(native) => input
+                    .path
+                    .as_ref()
+                    .and_then(|path| native.get(path))
+                    .and_then(|findings| DeferredTransactions::restored(self.revision, findings)),
+                // A compiler pass can finish before the dependency source
+                // index. It has no authority over native transaction rules.
+                None => cache.remove(uri).and_then(|old| old.deferred),
+            };
+            if !restored || !diagnostics.is_empty() || deferred.is_some() {
                 let compiled_buffer = input
                     .document
                     .as_ref()
@@ -2057,6 +2138,7 @@ impl CompilationSnapshot {
                     CachedSemanticDiagnostics {
                         diagnostics,
                         compiled_buffer,
+                        deferred,
                     },
                 );
             }
@@ -3262,7 +3344,7 @@ mod tests {
             code: "AL0118".to_string(),
             message: "Missing procedure".to_string(),
         };
-        assert!(snapshot.apply(server, &[entry], true).await);
+        assert!(snapshot.apply(server, &[entry], Some(&native)).await);
         server
             .workspace_diagnostic_uris
             .lock()
@@ -3290,6 +3372,60 @@ mod tests {
         server.workspace.mark_package_generation_changed();
         snapshot.publish_previous(server, &native).await;
         assert!(sent.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_partial_pass_preserves_only_verified_transaction_warnings_until_replaced() {
+        use al_analysis::queries::diagnostics::SyntaxDiagnosticSeverity;
+        use al_analysis::queries::transaction_lint::COMMIT_AFTER_DATABASE_CHANGE;
+        for edited in [false, true] {
+            let (service, mut sent) = project_client().await;
+            let server = service.inner();
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("Worker.Codeunit.al");
+            let text = "codeunit 50100 Worker { }";
+            std::fs::write(&path, text).unwrap();
+            server
+                .workspace
+                .file_index
+                .add_file(path.clone(), text.to_owned());
+            let uri = Url::from_file_path(&path).unwrap();
+            let mut finding = make_syntax_diag(SyntaxDiagnosticSeverity::Warning);
+            finding.code = COMMIT_AFTER_DATABASE_CHANGE.into();
+            let native = NativeReports::from([(path, vec![finding])]);
+            let config = server.workspace.config.read().await.clone();
+            let snapshot = CompilationSnapshot::read(
+                server,
+                root.path(),
+                server.workspace.package_revision(),
+                config,
+            )
+            .await
+            .unwrap();
+            assert!(snapshot.apply(server, &[], Some(&native)).await);
+            snapshot.publish_previous(server, &native).await;
+            assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+            // A completed Microsoft compile cannot clear a transaction rule.
+            assert!(snapshot.apply(server, &[], None).await);
+            assert!(server.workspace.claim_dependency_source_build());
+            publish_workspace_diagnostics(server).await;
+            assert!(
+                sent.sent().await.is_empty(),
+                "the abbreviated pass removed a warning"
+            );
+
+            if edited {
+                server.workspace.mark_generation_changed();
+            } else {
+                server
+                    .workspace
+                    .get_or_build_dependency_source_index()
+                    .unwrap();
+            }
+            publish_workspace_diagnostics(server).await;
+            assert_eq!(sent.sent().await, [(uri, 0)]);
+            server.workspace.release_dependency_source_build();
+        }
     }
 
     /// While the dependency source index is not built, a project pass

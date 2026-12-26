@@ -291,10 +291,14 @@ async fn cached_and_live_compilations_cannot_overwrite_a_reopened_buffer() {
     open_file(server, &uri, "codeunit 50100 New { }");
     assert!(
         !pass
-            .apply(server, std::slice::from_ref(&finding), true)
+            .apply(
+                server,
+                std::slice::from_ref(&finding),
+                Some(&NativeReports::new())
+            )
             .await
     );
-    pass.apply(server, &[finding], false).await;
+    pass.apply(server, &[finding], None).await;
     let state = server.diagnostic_publication_state();
     assert!(
         !publish_if_current(
@@ -322,14 +326,21 @@ async fn replay_only_fills_gaps_and_live_compiler_can_clear_a_previous_finding()
     let pass = compilation_snapshot(server, temp.path()).await;
     let finding = compiler_entry(&uri, "AL0118");
     assert!(
-        pass.apply(server, std::slice::from_ref(&finding), true)
-            .await
+        pass.apply(
+            server,
+            std::slice::from_ref(&finding),
+            Some(&NativeReports::new())
+        )
+        .await
     );
     let cache = &server.semantic_diagnostic_cache;
     assert_eq!(cache.lock().await[&uri].diagnostics.len(), 1);
-    assert!(pass.apply(server, &[], false).await);
+    assert!(pass.apply(server, &[], None).await);
     assert!(cache.lock().await[&uri].diagnostics.is_empty());
-    assert!(pass.apply(server, &[finding], true).await);
+    assert!(
+        pass.apply(server, &[finding], Some(&NativeReports::new()))
+            .await
+    );
     assert!(cache.lock().await[&uri].diagnostics.is_empty());
 }
 
@@ -345,11 +356,15 @@ async fn changed_scope_or_replaced_packages_invalidate_compiler_output() {
     let pass = compilation_snapshot(server, temp.path()).await;
     let findings = [compiler_entry(&uri, "AL0118")];
     server.workspace.mark_package_generation_changed();
-    assert!(!pass.apply(server, &findings, false).await);
+    assert!(!pass.apply(server, &findings, None).await);
     let pass = compilation_snapshot(server, temp.path()).await;
     server.workspace.config.write().await.diagnostics_scope =
         al_project::config::DiagnosticsScope::OpenFiles;
-    assert!(!pass.apply(server, &findings, false).await);
-    assert!(!pass.apply(server, &findings, true).await);
+    assert!(!pass.apply(server, &findings, None).await);
+    assert!(
+        !pass
+            .apply(server, &findings, Some(&NativeReports::new()))
+            .await
+    );
     assert!(server.semantic_diagnostic_cache.lock().await.is_empty());
 }

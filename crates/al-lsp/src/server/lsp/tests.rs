@@ -2399,6 +2399,7 @@ mod project_diagnostics_close_tests {
             diagnostics::CachedSemanticDiagnostics {
                 diagnostics: vec![compiler_finding()],
                 compiled_buffer: None,
+                deferred: None,
             },
         );
         server.workspace.documents.get_text_arc(uri).unwrap()
