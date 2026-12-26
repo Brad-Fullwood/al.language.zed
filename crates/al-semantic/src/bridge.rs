@@ -354,6 +354,15 @@ pub enum SemanticError {
     NotAlFile(PathBuf),
 }
 
+impl SemanticError {
+    /// An interactive query may keep its native answer when another call
+    /// holds the bridge or when a timed-out call is still finishing. Builds
+    /// and diagnostics must continue to report the compiler failure.
+    pub fn is_temporarily_unavailable(&self) -> bool {
+        matches!(self, Self::Busy(_) | Self::Cooldown(_) | Self::Timeout(_))
+    }
+}
+
 /// Maximum size (in bytes) of a caller-supplied unsaved-text buffer accepted by
 /// position-based bridge calls (`type_at` / `completions_at`). Buffers larger
 /// than this are rejected before JSON serialization to bound the bridge's

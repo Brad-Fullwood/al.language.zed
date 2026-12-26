@@ -37,13 +37,56 @@ pub fn hover_native(
     uri: &Url,
     position: Position,
 ) -> Result<Option<HoverResult>, WorkspaceStateError> {
-    let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
-        return Ok(None);
-    };
+    Ok(match lookup(workspace, uri, position)? {
+        Lookup::Known(info) => Some(info),
+        Lookup::Text | Lookup::Unresolved => None,
+    })
+}
 
-    let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
-        return Ok(None);
+enum Lookup {
+    Known(HoverResult),
+    Text,
+    Unresolved,
+}
+
+fn lookup(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+) -> Result<Lookup, WorkspaceStateError> {
+    let Some((text, tree)) = al_source::parsing::get_or_parse(&workspace.documents, uri) else {
+        return Ok(Lookup::Unresolved);
     };
+    let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
+        return Ok(Lookup::Text);
+    };
+    // Documentation comments have token children. An attribute string can
+    // name a real event or handler, unlike a string in a normal expression.
+    let kind = node.kind();
+    if kind == "comment"
+        || kind.starts_with("doc_comment_")
+        || (matches!(kind, "string" | "verbatim_string")
+            && !std::iter::successors(node.parent(), |n| n.parent())
+                .any(|n| n.kind() == "attribute"))
+    {
+        return Ok(Lookup::Text);
+    }
+    Ok(
+        match hover_at_node(workspace, uri, position, &text, &tree, node)? {
+            Some(info) => Lookup::Known(info),
+            None => Lookup::Unresolved,
+        },
+    )
+}
+
+fn hover_at_node(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    text: &str,
+    tree: &tree_sitter::Tree,
+    node: tree_sitter::Node<'_>,
+) -> Result<Option<HoverResult>, WorkspaceStateError> {
     let source = text.as_bytes();
     let node_text = node.utf8_text(source).unwrap_or("");
     let clean_name = al_syntax::clean_identifier(node_text);
@@ -63,7 +106,7 @@ pub fn hover_native(
     if resolution::calls::is_recovered_call(node) {
         return Ok(None);
     }
-    if let Some(field) = resolution::field_header_at(&text, node) {
+    if let Some(field) = resolution::field_header_at(text, node) {
         let contents = format!(
             "```al\nfield({}; {}; {})\n```\n*(table field)*",
             field.id, field.name, field.ty
@@ -75,13 +118,13 @@ pub fn hover_native(
     }
     let arguments = resolution::calls::argument_count(node);
 
-    if let Some(access) = resolution::access_path_at(&tree, &text, position) {
+    if let Some(access) = resolution::access_path::access_path_at_node(node, text, position) {
         tracing::debug!(receiver = %access.receiver, member = %access.member, kind = ?access.kind, "hover: access path found");
         if let Some(receiver) = resolution::resolve_expression_type(
             workspace,
             uri,
-            &text,
-            &tree,
+            text,
+            tree,
             &access.receiver,
             position,
         )? {
@@ -222,11 +265,11 @@ pub fn hover_native(
         }));
     }
 
-    if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, position.into()) {
+    if let Some(proc_info) = al_syntax::find_procedure_at(tree, text, position.into()) {
         if proc_info.name.is_identifier(clean_name) && !al_syntax::binding::in_code(node) {
             let mut content = format_procedure_hover(&proc_info);
             if let Some(doc) =
-                resolution::extract_doc_comment(&text, proc_info.range.start_point.row)
+                resolution::extract_doc_comment(text, proc_info.range.start_point.row)
             {
                 content.push_str("\n\n");
                 content.push_str(&resolution::format_xml_doc(&doc));
@@ -277,7 +320,7 @@ pub fn hover_native(
     // The subtype in `Customer: Record Customer` names the table even when a
     // variable has the same name, so it skips the variable lookup.
     if super::definition::type_reference_subtype_keyword(node, source).is_none() {
-        let resolver = al_syntax::type_resolver::TypeResolver::new(&tree, &text);
+        let resolver = al_syntax::type_resolver::TypeResolver::new(tree, text);
         if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
             let label = super::scope_label(&decl.scope);
             let var_prefix = if decl.is_var { "var " } else { "" };
@@ -300,17 +343,17 @@ pub fn hover_native(
     // An unqualified call to another procedure of the same object:
     // `SetLoyaltyTier(Cust, 'GOLD');`. Only the enclosing procedure was
     // compared, so the call showed nothing while `definition` found it.
-    let Ok(local) = super::definition::find_same_file_procedure_decl(
-        &tree, source, clean_name, node, arguments,
-    ) else {
+    let Ok(local) =
+        super::definition::find_same_file_procedure_decl(tree, source, clean_name, node, arguments)
+    else {
         return Ok(None);
     };
     if let Some(decl) = local {
         let at: Position = al_syntax::ts_range_to_syntax(&decl, source).start.into();
-        if let Some(proc_info) = al_syntax::find_procedure_at(&tree, &text, at.into()) {
+        if let Some(proc_info) = al_syntax::find_procedure_at(tree, text, at.into()) {
             let mut content = format_procedure_hover(&proc_info);
             if let Some(doc) =
-                resolution::extract_doc_comment(&text, proc_info.range.start_point.row)
+                resolution::extract_doc_comment(text, proc_info.range.start_point.row)
             {
                 content.push_str("\n\n");
                 content.push_str(&resolution::format_xml_doc(&doc));
@@ -418,10 +461,23 @@ pub async fn hover_full(
     uri: &Url,
     position: Position,
 ) -> Result<Option<HoverResult>, HoverError> {
-    if let Some(result) = hover_native(workspace, uri, position)? {
-        return Ok(Some(result));
+    match lookup(workspace, uri, position)? {
+        Lookup::Known(info) => return Ok(Some(info)),
+        Lookup::Text => return Ok(None),
+        Lookup::Unresolved => {}
     }
 
+    // Local variables, workspace objects and package members never wait for
+    // compiler startup. A missing catalog is useful only after a native miss.
+    let needs_catalog = workspace.builtins.read().map_or(true, |v| v.is_empty());
+    if needs_catalog {
+        al_workspace::ensure_builtins_loaded(workspace).await?;
+        if workspace.builtins.read().is_ok_and(|v| !v.is_empty()) {
+            if let Some(info) = hover_native(workspace, uri, position)? {
+                return Ok(Some(info));
+            }
+        }
+    }
     let Some(guard) = al_workspace::get_or_init_bridge(workspace).await else {
         return Ok(None);
     };
@@ -438,7 +494,7 @@ pub async fn hover_full(
     // objects from other project files are known.
     let project = al_workspace::semantic_project_context(workspace, &path).await;
     // Open-document text takes precedence over on-disk content.
-    let unsaved_text = workspace.documents.get_text(uri);
+    let unsaved_text = workspace.documents.get_text_arc(uri);
     let configured_package_cache = workspace.config.read().await.package_cache_path.clone();
     let package_cache = match configured_package_cache {
         Some(path) => Some(path),
@@ -453,7 +509,7 @@ pub async fn hover_full(
         .type_at_with_package_cache(
             &path,
             pos,
-            unsaved_text.as_deref(),
+            unsaved_text.as_ref().map(|text| text.as_str()),
             package_cache.as_deref(),
             project.as_ref(),
         )
@@ -463,7 +519,7 @@ pub async fn hover_full(
         Ok(None) => return Ok(None),
         // Another bridge call, such as a project analysis, holds the bridge:
         // answer without it.
-        Err(al_semantic::SemanticError::Busy(_)) => return Ok(None),
+        Err(error) if error.is_temporarily_unavailable() => return Ok(None),
         Err(e) => {
             tracing::debug!(error = %e, "hover_full: bridge error");
             let restart = al_workspace::restart_can_help(&e);
@@ -1134,6 +1190,30 @@ mod tests {
             r.is_none(),
             "empty document should yield no hover, got {r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn text_and_local_hover_do_not_wait_for_the_compiler() {
+        let ws = Workspace::new();
+        let src = "codeunit 50100 HoverTest\n{\n    /// <summary>Total</summary>\n    procedure Run()\n    var\n        Total: Integer;\n    begin\n        Total := 2;\n        Message('Total'); // Total\n        /* Total */\n    end;\n}";
+        let uri = open_doc(&ws, src);
+        // Any attempt to enter get_or_init_bridge would need this lock.
+        let _held = ws.config.write().await;
+        for (line, character, is_local) in [
+            (2, 20, false),
+            (7, 10, true),
+            (8, 19, false),
+            (8, 30, false),
+            (9, 13, false),
+        ] {
+            let info = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                hover_full(&ws, &uri, Position { line, character }),
+            )
+            .await
+            .expect("hover tried to use the compiler");
+            assert_eq!(info.is_some(), is_local, "line {line}: {info:?}");
+        }
     }
 
     #[tokio::test]

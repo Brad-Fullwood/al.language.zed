@@ -2401,7 +2401,6 @@ impl LanguageServer for AlLsp {
         // The generation read guard is released here, before the awaited bridge
         // calls below, so a concurrent edit is never queued behind this request.
         let snapshot = self.snapshot_after_ready(uri).await?;
-        self.ensure_builtins_loaded().await?;
         let start = std::time::Instant::now();
         let result = hover::handle_hover(self, uri, position)
             .await
