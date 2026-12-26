@@ -1,9 +1,8 @@
 //! Table field declarations, read from the parse tree.
 //!
-//! A field is a node whose text begins with `field(`, which is what lets two
-//! declarations on one line resolve independently. The header parses as
-//! `(<id> ; <name> ; <type…>)`, so the name is the token between the two
-//! semicolons and the type is everything after the second one.
+//! A field header parses as `(<id> ; <name> ; <type…>)`. Use the grammar's
+//! parenthesized block even if an unfinished property above `fields` means
+//! the surrounding body is still represented as a recovery block.
 
 use crate::queries::{Position, Range};
 use al_syntax::IdentifierText;
@@ -11,11 +10,8 @@ use al_syntax::IdentifierText;
 use super::type_text::parse_type_expr;
 use super::ResolvedType;
 
-/// Every `field(id; "Name"; Type ...)` declaration node in `tree`. A field is
-/// a node whose text begins with `field(`, so two `field(...)`
-/// on one line each resolve independently, unlike the old per-line text scan
-/// which only ever saw the first. We stop descending once matched (the paren
-/// child text begins with `(`, not `field(`, so it isn't double-counted).
+/// The headers of every field declaration in the file, including multiple
+/// declarations on one line.
 pub(super) fn field_decl_nodes<'a>(
     tree: &'a tree_sitter::Tree,
     src: &[u8],
@@ -32,11 +28,7 @@ pub(super) fn field_decl_nodes_under<'a>(
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        let is_field = node
-            .utf8_text(src)
-            .map(|t| t.trim_start().starts_with("field("))
-            .unwrap_or(false);
-        if is_field {
+        if is_field_header(node, src) {
             out.push(node);
             continue;
         }
@@ -46,6 +38,22 @@ pub(super) fn field_decl_nodes_under<'a>(
         }
     }
     out
+}
+
+fn is_field_header(node: tree_sitter::Node, source: &[u8]) -> bool {
+    if node.kind() != "parenthesized_block" {
+        return false;
+    }
+    let mut before = node.prev_named_sibling();
+    while let Some(previous) = before {
+        if !previous.is_extra() {
+            return previous
+                .utf8_text(source)
+                .is_ok_and(|word| word.eq_ignore_ascii_case("field"));
+        }
+        before = previous.prev_named_sibling();
+    }
+    false
 }
 
 /// Byte offset → LSP `Position` (line + UTF-16 column) within `content`.
@@ -82,12 +90,11 @@ pub(super) fn parse_field_node<'a>(
     node: tree_sitter::Node<'_>,
     content: &'a str,
 ) -> Option<(&'a str, &'a str, usize, usize)> {
-    let mut cursor = node.walk();
-    let header = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == "parenthesized_block")?;
-    let mut header_cursor = header.walk();
-    let parts: Vec<tree_sitter::Node> = header.named_children(&mut header_cursor).collect();
+    let mut header_cursor = node.walk();
+    let parts: Vec<_> = node
+        .named_children(&mut header_cursor)
+        .filter(|child| !child.is_extra())
+        .collect();
     let mut separators = parts
         .iter()
         .enumerate()
@@ -117,39 +124,40 @@ pub(super) fn find_workspace_field(
     find_field_under(content, tree.root_node(), field_name)
 }
 
-/// The name and name range of the field declaration that holds `node`.
-/// Walks up from `node` only, where [`find_field_under`] walks the whole
-/// object, so a caller that asks about the cursor's own field pays for the
-/// tree depth instead of the object size.
-pub(crate) fn field_name_at<'a>(
+/// The source header of the field whose **name** contains the cursor.
+pub(crate) struct FieldHeader<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub ty: &'a str,
+    pub range: Range,
+}
+
+pub(crate) fn field_header_at<'a>(
     content: &'a str,
     node: tree_sitter::Node<'_>,
-) -> Option<(&'a str, Range)> {
-    let src = content.as_bytes();
-    let is_field = |n: &tree_sitter::Node<'_>| {
-        n.utf8_text(src)
-            .is_ok_and(|t| t.trim_start().starts_with("field("))
-    };
-    // field_decl_nodes_under takes the outermost node whose text starts with
-    // `field(`, so climb past every such ancestor.
-    let mut field = None;
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if is_field(&n) {
-            field = Some(n);
-        } else if field.is_some() {
-            break;
-        }
-        current = n.parent();
+) -> Option<FieldHeader<'a>> {
+    let source = content.as_bytes();
+    let header =
+        std::iter::successors(Some(node), |n| n.parent()).find(|&n| is_field_header(n, source))?;
+    let (name, ty, start, end) = parse_field_node(header, content)?;
+    if node.start_byte() < start || node.end_byte() > end {
+        return None;
     }
-    let (name, _, start, end) = parse_field_node(field?, content)?;
-    Some((
+    let mut cursor = header.walk();
+    let id = header
+        .named_children(&mut cursor)
+        .find(|n| !n.is_extra())?
+        .utf8_text(source)
+        .ok()?;
+    Some(FieldHeader {
+        id,
         name,
-        Range {
+        ty,
+        range: Range {
             start: byte_to_position(content, start),
             end: byte_to_position(content, end),
         },
-    ))
+    })
 }
 
 /// [`find_workspace_field`] restricted to one object declaration.

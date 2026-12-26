@@ -246,7 +246,6 @@ impl<'a> TypeResolver<'a> {
     ) -> ScopeVariables {
         let mut result = Vec::new();
 
-        let root = self.tree.root_node();
         // Like the globals/source-table lookups below, `this` is scoped to the
         // object enclosing `position` so it cannot leak across objects in a
         // multi-object file.
@@ -257,8 +256,8 @@ impl<'a> TypeResolver<'a> {
             self.collect_parameters(proc, &mut result);
             result.extend(self.parse_return_value(proc));
 
-            if proc.kind() == "trigger_declaration" {
-                self.add_trigger_only_implicit_vars(root, &mut result);
+            if let Some(owner) = object {
+                self.add_implicit_vars(owner, proc.kind() == "trigger_declaration", &mut result);
             }
         }
 
@@ -320,11 +319,6 @@ impl<'a> TypeResolver<'a> {
             None => self.collect_global_vars(root, &mut result),
         }
 
-        // Collect dataitem variables from report dataset sections.
-        // The tree-sitter grammar parses `dataitem(Name; "Table")` generically
-        // (as metadata_keyword + parenthesized_block), so we use text scanning
-        // restricted to the enclosing object's lines (whole file only when no
-        // enclosing object is known).
         self.collect_dataitem_vars(object, &mut result);
 
         result
@@ -673,6 +667,16 @@ impl<'a> TypeResolver<'a> {
             }
         }
 
+        // A generic argument list belongs to the value type. Treating it
+        // as an object subtype would make member lookup search for a file.
+        if type_keyword.eq_ignore_ascii_case("list")
+            || type_keyword.eq_ignore_ascii_case("dictionary")
+        {
+            if let Ok(declaration) = node.utf8_text(self.source) {
+                return (declaration.trim().to_owned(), None);
+            }
+        }
+
         trace!(
             type_name = %type_keyword,
             type_subtype = ?subtype,
@@ -764,18 +768,35 @@ impl<'a> TypeResolver<'a> {
     /// for table-bound objects). The remaining implicit variables (CurrPage,
     /// CurrReport, CurrFieldNo, etc.) come from the canonical
     /// `implicit_variables.json` data file.
-    fn add_trigger_only_implicit_vars(&self, root: Node<'a>, result: &mut Vec<VariableDecl>) {
+    fn add_implicit_vars(&self, owner: Node<'a>, in_trigger: bool, result: &mut Vec<VariableDecl>) {
+        let Some(kind) = owner
+            .child_by_field_name("kind")
+            .and_then(|node| node.utf8_text(self.source).ok())
+        else {
+            return;
+        };
+        let kind = kind.to_ascii_lowercase();
+        let base = kind.strip_suffix("extension").unwrap_or(&kind);
+        let context = format!("{base}_trigger");
         for iv in super::language_data::implicit_variables() {
             if iv.name.eq_ignore_ascii_case("Rec") || iv.name.eq_ignore_ascii_case("xRec") {
+                continue;
+            }
+            let is_current_object = matches!(iv.name.as_str(), "CurrReport" | "CurrPage");
+            if (!in_trigger && !is_current_object) || !iv.context.contains(&context) {
                 continue;
             }
             result.push(VariableDecl {
                 name: iv.name.clone(),
                 type_name: iv.r#type.clone(),
-                type_subtype: None,
+                type_subtype: if is_current_object {
+                    super::extract_object_name(owner, self.source)
+                } else {
+                    None
+                },
                 is_var: false,
                 scope: VariableScope::TriggerImplicit,
-                range: root.range(),
+                range: owner.range(),
             });
         }
     }
@@ -895,88 +916,49 @@ impl<'a> TypeResolver<'a> {
         None
     }
 
-    /// Collect dataitem variables from report `dataset` sections.
-    ///
-    /// Parses `dataitem(VarName; "Table Name")` patterns via text scanning since
-    /// the tree-sitter grammar doesn't have specific dataitem node types. The
-    /// scan is limited to the lines of `object` (the enclosing object) so
-    /// dataitem variables cannot leak across objects in a multi-object file;
-    /// only when no enclosing object is known is the whole file scanned.
+    /// A data item is visible throughout its object, including its triggers.
+    /// Traverse section headers, never procedure bodies, strings or comments.
+    /// Its declaration is the name token, even in a nested or multiline header.
     fn collect_dataitem_vars(&self, object: Option<Node<'a>>, result: &mut Vec<VariableDecl>) {
-        let text = match std::str::from_utf8(self.source) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-
-        // `str::lines()` strips newlines, so the synthetic VariableDecl ranges
-        // need real byte offsets from the line index.
-        let line_index = self.line_index();
-
-        let row_bounds = object.map(|obj| (obj.start_position().row, obj.end_position().row));
-
-        for (line_idx, line) in text.lines().enumerate() {
-            if let Some((first_row, last_row)) = row_bounds {
-                if line_idx < first_row || line_idx > last_row {
-                    continue;
+        let mut nodes = vec![object.unwrap_or_else(|| self.tree.root_node())];
+        while let Some(node) = nodes.pop() {
+            match node.kind() {
+                "source_file" | "object_body" => {}
+                "object_declaration" => {
+                    let relevant = node.child_by_field_name("kind").is_some_and(|kind| {
+                        matches!(kind.kind(), "kw_report" | "kw_reportextension" | "kw_query")
+                    });
+                    if !relevant {
+                        continue;
+                    }
                 }
+                "object_section" => {
+                    if let Some((name_node, table)) =
+                        crate::binding::dataitem_declaration(node, self.source)
+                    {
+                        if let Some(name) = self.node_text_clean(name_node) {
+                            result.push(VariableDecl {
+                                name,
+                                type_name: "Record".to_owned(),
+                                type_subtype: Some(table),
+                                is_var: false,
+                                scope: VariableScope::Global,
+                                range: name_node.range(),
+                            });
+                        }
+                    }
+                }
+                _ => continue,
             }
-            let trimmed = line.trim();
-            const KEYWORD: &str = "dataitem(";
-            if !trimmed
-                .as_bytes()
-                .get(..KEYWORD.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(KEYWORD.as_bytes()))
-            {
-                continue;
-            }
-            let prefix_len = KEYWORD.len();
-            let inside_raw = match trimmed[prefix_len..].split(')').next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let mut parts = inside_raw.splitn(2, ';');
-            let var_name = match parts.next() {
-                Some(n) => &crate::clean_identifier(n),
-                None => continue,
-            };
-            let table_name = match parts.next() {
-                Some(t) => &crate::clean_identifier(t.trim().trim_matches('\'')),
-                None => continue,
-            };
-            if var_name.is_empty() || table_name.is_empty() {
-                continue;
-            }
-            debug!(
-                var_name,
-                table_name,
-                line = line_idx,
-                "collect_dataitem_vars: found dataitem"
-            );
-            // Column of "dataitem(" within the original (possibly-indented) line.
-            let col = line.len() - line.trim_start().len();
-            let line_start = line_index.line_start(line_idx).unwrap_or(0);
-            let start_byte = line_start + col;
-            // end_byte covers through the end of the line content (excluding newline).
-            let end_byte = line_start + line.len();
-            result.push(VariableDecl {
-                name: var_name.to_string(),
-                type_name: "Record".to_string(),
-                type_subtype: Some(table_name.to_string()),
-                is_var: false,
-                scope: VariableScope::Local,
-                range: tree_sitter::Range {
-                    start_byte,
-                    end_byte,
-                    start_point: tree_sitter::Point {
-                        row: line_idx,
-                        column: col,
-                    },
-                    end_point: tree_sitter::Point {
-                        row: line_idx,
-                        column: col + trimmed.len(),
-                    },
-                },
-            });
+            let mut cursor = node.walk();
+            let first = nodes.len();
+            nodes.extend(node.named_children(&mut cursor).filter(|child| {
+                matches!(
+                    child.kind(),
+                    "object_declaration" | "object_body" | "object_section"
+                )
+            }));
+            nodes[first..].reverse();
         }
     }
 
@@ -1434,6 +1416,46 @@ mod tests {
         assert_eq!(decl.name, "StagingRec");
         assert_eq!(decl.type_name, "Record");
         assert_eq!(decl.type_subtype, Some("Item Journal Staging".to_string()));
+    }
+
+    #[test]
+    fn dataitem_definition_uses_the_exact_token_and_ignores_comments() {
+        let src = r#"report 50100 TestReport
+{
+    dataset
+    {
+        /* dataitem(NotReal; Customer) { } */
+        dataitem (Main; Microsoft.Sales.Customer.Customer)
+        {
+            DataItem(
+                "Line (A)";
+                "Sales Line (Demo)")
+            {
+                trigger OnPreDataItem()
+                begin
+                    "Line (A)".FindFirst();
+                end;
+            }
+        }
+    }
+}"#;
+        let (tree, text) = parse(src);
+        let resolver = TypeResolver::new(&tree, &text);
+        let inside = Position {
+            line: 13,
+            character: 22,
+        };
+        assert!(resolver.resolve_type("NotReal", inside).is_none());
+        let main = resolver.resolve_type("Main", inside).unwrap();
+        assert_eq!(main.type_subtype.as_deref(), Some("Customer"));
+        assert_eq!(&src[main.range.start_byte..main.range.end_byte], "Main");
+        let line = resolver.resolve_type("Line (A)", inside).unwrap();
+        assert_eq!(line.type_subtype.as_deref(), Some("Sales Line (Demo)"));
+        assert_eq!(
+            &src[line.range.start_byte..line.range.end_byte],
+            "\"Line (A)\""
+        );
+        assert_eq!(line.range.start_point.row, 8);
     }
 
     #[test]

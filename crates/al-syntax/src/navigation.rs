@@ -276,7 +276,7 @@ pub fn count_identifier_occurrences(
     let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     walk_tree(tree.root_node(), &mut |node| {
-        if !matches!(node.kind(), "identifier" | "quoted_identifier" | "name") {
+        if !crate::binding::is_identifier_occurrence(node) {
             return;
         }
         let Ok(node_text) = node.utf8_text(source) else {
@@ -501,7 +501,7 @@ fn find_refs_iterative(
     refs: &mut Vec<tree_sitter::Range>,
 ) {
     walk_tree(root, &mut |node| {
-        if matches!(node.kind(), "identifier" | "quoted_identifier" | "name") {
+        if crate::binding::is_identifier_occurrence(node) {
             if let Ok(text) = node.utf8_text(source) {
                 let text_clean = crate::clean_identifier(text);
                 if text_clean.is_identifier(target_name) {

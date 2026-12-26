@@ -90,18 +90,43 @@ pub fn completions_native(
     let Some(text) = workspace.documents.get_text_arc(uri) else {
         return Ok(Vec::new());
     };
-    // A property name or value comes before the `.`, `::` and `:` checks:
-    // `TableRelation = Customer.` and `Caption = 'A: B'` are property values.
-    if let Some(mut items) =
-        super::property_completions::property_completions(workspace, uri, &text, position)?
-    {
-        tracing::debug!(count = items.len(), "completion: property position");
-        if !items.is_empty() {
-            finalize_completion_items(&mut items);
-        }
+    if let Some(items) = declaration_items(Some((workspace, uri)), &text, position)? {
         return Ok(items);
     }
-    let context = detect_context(&text, position.into());
+    expression_items(workspace, uri, &text, position)
+}
+
+/// Complete from the current document and the bundled AL catalog during
+/// startup. `None` means the caller must wait for the index. An empty list
+/// means the cursor is in a context where suggestions would be incorrect.
+pub fn completions_before_index(
+    text: &str,
+    position: Position,
+) -> Result<Option<Vec<CompletionEntry>>, al_workspace::WorkspaceStateError> {
+    declaration_items(None, text, position)
+}
+
+/// The same dispatch is used with or without the compiler. An empty list
+/// from a declaration or a literal is a complete answer, even after a dot.
+fn declaration_items(
+    index: Option<(&Workspace, &Url)>,
+    text: &str,
+    position: Position,
+) -> Result<Option<Vec<CompletionEntry>>, al_workspace::WorkspaceStateError> {
+    let mut items = super::property_completions::property_completions(index, text, position)?;
+    if let Some(items) = &mut items {
+        finalize_completion_items(items);
+    }
+    Ok(items)
+}
+
+fn expression_items(
+    workspace: &Workspace,
+    uri: &Url,
+    text: &str,
+    position: Position,
+) -> Result<Vec<CompletionEntry>, al_workspace::WorkspaceStateError> {
+    let context = detect_context(text, position.into());
     tracing::debug!(
         context = ?context, line = position.line, character = position.character,
         "completion: detected context"
@@ -114,7 +139,7 @@ pub fn completions_native(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(&text, position)
+                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(text, position)
                 {
                     if let Some(receiver) = resolution::resolve_expression_type(
                         workspace,
@@ -124,11 +149,14 @@ pub fn completions_native(
                         &receiver_expr,
                         position,
                     )? {
-                        let mut lsp_items =
-                            resolution::completion_items_for_receiver(workspace, &receiver)?;
+                        let mut lsp_items = resolution::completion::completion_items_at(
+                            workspace,
+                            &receiver,
+                            Some((uri, position)),
+                        )?;
                         // `Cust."Lo`: the user already opened the quote, so
                         // the member goes in bare.
-                        if typed_open_quote(&text, position) {
+                        if typed_open_quote(text, position) {
                             for item in &mut lsp_items {
                                 item.insert_text = None;
                             }
@@ -142,7 +170,7 @@ pub fn completions_native(
             if let Some((file_text, tree)) =
                 al_source::parsing::get_or_parse(&workspace.documents, uri)
             {
-                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(&text, position)
+                if let Some((receiver_expr, _)) = resolution::receiver_chain_before(text, position)
                 {
                     let enum_type = resolution::resolve_expression_type(
                         workspace,
@@ -156,52 +184,26 @@ pub fn completions_native(
                         type_name: receiver_expr.clone(),
                         type_subtype: Some(receiver_expr.clone()),
                     });
-                    let lsp_items = resolution::enum_completion_items(workspace, &enum_type)?;
+                    let mut lsp_items = resolution::enum_completion_items(workspace, &enum_type)?;
+                    if typed_open_quote(text, position) {
+                        for item in &mut lsp_items {
+                            item.insert_text = None;
+                        }
+                    }
                     items.extend(lsp_items.into_iter().map(from_lsp_completion));
                 }
             }
         }
         CompletionContext::TypePosition => {
-            for entry in &al_syntax::language_data::keywords().r#type {
-                items.push(CompletionEntry {
-                    label: entry.keyword.clone(),
-                    kind: CompletionKind::Keyword,
-                    detail: None,
-                    documentation: None,
-                    insert_text: None,
-                    sort_text: None,
-                });
-            }
-            // Filter by what the user has already typed before capping.
-            // `get_by_kind` returns the per-kind vector in index insertion
-            // order, so taking the first 50 of the Base Application's
-            // thousands of tables offered the 50 loaded first — `Customer`
-            // almost certainly not among them — and the server sent nothing
-            // the client could recover.
-            let typed = typed_type_prefix(&text, position);
-            for kind in [
-                al_symbols::ObjectKind::Table,
-                al_symbols::ObjectKind::Enum,
-                al_symbols::ObjectKind::Codeunit,
-                al_symbols::ObjectKind::Interface,
-            ] {
-                for arc in matching_type_symbols(workspace, kind, &typed) {
-                    // The label is the bare name, so a client filtering
-                    // against what the user typed matches it; the quoted form
-                    // AL needs goes in `insert_text`.
-                    let quoted = needs_quoting(&arc.name);
-                    items.push(CompletionEntry {
-                        label: arc.name.clone(),
-                        kind: CompletionKind::Class,
-                        detail: Some(format!("{} {}", arc.kind, arc.id)),
-                        documentation: None,
-                        insert_text: quoted.then(|| format!("\"{}\"", arc.name)),
-                        sort_text: None,
-                    });
-                }
-            }
+            items = super::property_completions::type_items(false);
         }
         CompletionContext::Default => {
+            if let Some(mut arguments) =
+                super::argument_completions::argument_items(workspace, uri, text, position)?
+            {
+                finalize_completion_items(&mut arguments);
+                return Ok(arguments);
+            }
             // Include implicit trigger variables (Rec, xRec, CurrPage, etc.) in the
             // default context. A dedicated TriggerBody detection pass would be needed
             // to offer these only inside trigger bodies, but default context is safe.
@@ -245,17 +247,20 @@ pub async fn completions_full(
     uri: &Url,
     position: Position,
 ) -> Result<Vec<CompletionEntry>, CompletionError> {
-    let items = completions_native(workspace, uri, position)?;
+    let Some(text) = workspace.documents.get_text_arc(uri) else {
+        return Ok(Vec::new());
+    };
+    if let Some(items) = declaration_items(Some((workspace, uri)), &text, position)? {
+        return Ok(items);
+    }
+    // A cold compiler can be busy with project diagnostics. Only expression
+    // completion needs its type catalogue, so properties never queue behind it.
+    al_workspace::ensure_builtins_loaded(workspace).await?;
+    let items = expression_items(workspace, uri, &text, position)?;
     if !items.is_empty() {
         return Ok(items);
     }
 
-    // Bridge fallback: only for member access context.
-    // Use get_text_arc to share the cached Arc<String> instead of deep-cloning
-    // the entire file contents on every keystroke.
-    let Some(text) = workspace.documents.get_text_arc(uri) else {
-        return Ok(items);
-    };
     let ctx = al_syntax::context::detect_context(&text, position.into());
     if !matches!(ctx, al_syntax::context::CompletionContext::MemberAccess) {
         return Ok(items);
@@ -394,6 +399,7 @@ fn add_default_completions(
     position: Position,
     items: &mut Vec<CompletionEntry>,
 ) -> Result<(), al_workspace::WorkspaceStateError> {
+    items.extend(super::property_completions::booleans());
     let kw_data = al_syntax::language_data::keywords();
     for entry in kw_data.control.iter().chain(kw_data.operator.iter()) {
         items.push(CompletionEntry {
@@ -461,7 +467,7 @@ fn add_default_completions(
     // Object names (tables, pages, codeunits) are not offered here: a bare
     // object name cannot start a statement, and `Record`/`Codeunit` variables
     // are already listed above. Type positions offer them through
-    // `matching_type_symbols`. Standard route checked: the symbol index search
+    // `matching_object_symbols`. Standard route checked: the symbol index search
     // used there; it needs a typed prefix, which a statement start lacks.
     for function in al_syntax::language_data::builtin_functions() {
         items.push(CompletionEntry {
@@ -511,44 +517,13 @@ fn add_default_completions(
     Ok(())
 }
 
-/// How many object names a single type-position request offers per kind.
-const TYPE_COMPLETION_CAP: usize = 50;
-
-/// The partially typed name immediately before the cursor in a type position.
-///
-/// `var Cust: Record Cust` yields `Cust`. An unclosed quote takes everything
-/// after it, so `Record "Sales He` yields `Sales He` — an AL quoted name may
-/// contain spaces, and stopping at the space would filter on the wrong word.
-fn typed_type_prefix(text: &str, position: Position) -> String {
-    let Some(line) = text.lines().nth(position.line as usize) else {
-        return String::new();
-    };
-    let byte = al_syntax::utf16_col_to_byte_offset(line, position.character as usize);
-    let before = &line[..byte];
-    if before.matches('"').count() % 2 == 1 {
-        let quote = before.rfind('"').expect("odd count means one is present");
-        return before[quote + 1..].to_string();
-    }
-    let mut prefix: Vec<char> = before
-        .chars()
-        .rev()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    prefix.reverse();
-    prefix.into_iter().collect()
-}
-
-/// Whether the member being typed at `position` already has its opening
-/// quote: an odd number of `"` after the last `.` on the line.
+/// Whether the member being typed at `position` already has its opening quote.
 fn typed_open_quote(text: &str, position: Position) -> bool {
     let Some(line) = text.lines().nth(position.line as usize) else {
         return false;
     };
-    let before: String = line.chars().take(position.character as usize).collect();
-    let member = before
-        .rsplit_once('.')
-        .map_or(before.as_str(), |(_, member)| member);
-    member.matches('"').count() % 2 == 1
+    let before = &line[..al_syntax::utf16_col_to_byte_offset(line, position.character as usize)];
+    al_syntax::context::open_identifier_start(before).is_some()
 }
 
 /// True when AL requires the name to be written in quotes.
@@ -558,27 +533,12 @@ pub(crate) fn needs_quoting(name: &str) -> bool {
         || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Objects of `kind` worth offering for the partially typed `prefix`, ranked
-/// and capped.
-///
-/// Prefix matches come before mid-name matches, then alphabetical, so the cap
-/// keeps the names the user is most likely reaching for instead of whichever
-/// ones the symbol index happened to load first.
-fn matching_type_symbols(
-    workspace: &Workspace,
-    kind: al_symbols::ObjectKind,
-    prefix: &str,
-) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
-    matching_object_symbols(workspace, kind, prefix, Some(TYPE_COMPLETION_CAP))
-}
-
-/// Objects of `kind` that match `prefix`, ranked as [`matching_type_symbols`]
-/// ranks them, cut to `cap` when one is given.
+/// All matches of one object kind. Completion arrays are complete in
+/// LSP, so clients cannot recover a name lost to a server-side cap.
 pub(crate) fn matching_object_symbols(
     workspace: &Workspace,
     kind: al_symbols::ObjectKind,
     prefix: &str,
-    cap: Option<usize>,
 ) -> Vec<std::sync::Arc<al_symbols::SymbolEntry>> {
     let prefix_lower = prefix.to_lowercase();
     // Workspace objects come from the file index, which an edit updates. The
@@ -621,9 +581,6 @@ pub(crate) fn matching_object_symbols(
         })
         .collect();
     ranked.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
-    if let Some(cap) = cap {
-        ranked.truncate(cap);
-    }
     ranked.into_iter().map(|(_, _, arc)| arc).collect()
 }
 
@@ -669,7 +626,7 @@ fn finalize_completion_items(items: &mut Vec<CompletionEntry>) {
 }
 
 /// Convert a tower-lsp CompletionItem to our transport-agnostic type.
-fn from_lsp_completion(item: resolution::CompletionCandidate) -> CompletionEntry {
+pub(super) fn from_lsp_completion(item: resolution::CompletionCandidate) -> CompletionEntry {
     let kind = match item.kind {
         resolution::CompletionCandidateKind::Variable => CompletionKind::Variable,
         resolution::CompletionCandidateKind::Method => CompletionKind::Method,
@@ -718,48 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_type_prefix_reads_the_partial_name_at_the_cursor() {
-        let unquoted = "codeunit 50100 X\n{\n    var\n        Cust: Record Cust\n}\n";
-        assert_eq!(
-            typed_type_prefix(
-                unquoted,
-                Position {
-                    line: 3,
-                    character: 29
-                }
-            ),
-            "Cust"
-        );
-
-        // An AL quoted name may contain spaces, so an open quote takes
-        // everything after it rather than stopping at the space.
-        let quoted = "codeunit 50100 X\n{\n    var\n        H: Record \"Sales He\n}\n";
-        assert_eq!(
-            typed_type_prefix(
-                quoted,
-                Position {
-                    line: 3,
-                    character: 27
-                }
-            ),
-            "Sales He"
-        );
-
-        // A closed quote is not a partial name.
-        let closed = "codeunit 50100 X\n{\n    var\n        H: Record \"Sales Header\";\n}\n";
-        assert_eq!(
-            typed_type_prefix(
-                closed,
-                Position {
-                    line: 3,
-                    character: 32
-                }
-            ),
-            ""
-        );
-    }
-
-    #[test]
     fn needs_quoting_matches_al_identifier_rules() {
         assert!(!needs_quoting("Customer"));
         assert!(!needs_quoting("My_Table2"));
@@ -797,7 +712,7 @@ mod tests {
         workspace.symbols.add_entries_owned(entries);
 
         let names = |prefix: &str| {
-            matching_type_symbols(&workspace, al_symbols::ObjectKind::Table, prefix)
+            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, prefix)
                 .into_iter()
                 .map(|arc| arc.name.clone())
                 .collect::<Vec<_>>()
@@ -810,15 +725,11 @@ mod tests {
         );
         assert_eq!(names("Sales He"), vec!["Sales Header".to_string()]);
         assert!(names("Vendor").is_empty());
-        assert_eq!(
-            names("").len(),
-            TYPE_COMPLETION_CAP,
-            "an empty prefix still caps"
-        );
+        assert_eq!(names("").len(), 83, "an empty prefix offers every table");
         assert_eq!(
             names("")[0],
             "Customer",
-            "and the cap keeps a deterministic, alphabetical slice"
+            "an empty prefix still sorts alphabetically"
         );
     }
 
@@ -1345,7 +1256,7 @@ mod tests {
                 .to_string(),
         );
         let names: Vec<String> =
-            matching_type_symbols(&workspace, al_symbols::ObjectKind::Table, "")
+            matching_object_symbols(&workspace, al_symbols::ObjectKind::Table, "")
                 .into_iter()
                 .map(|arc| arc.name.clone())
                 .collect();

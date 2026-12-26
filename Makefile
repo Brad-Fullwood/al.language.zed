@@ -366,7 +366,8 @@ property-catalog:
 	@test -f "$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" || { echo "ERROR: Microsoft.Dynamics.Nav.CodeAnalysis.dll not found below AL_TOOL_PATH."; exit 2; }
 	cargo run -p al-semantic --features semantic --example export_property_catalog -- \
 		"$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" \
-		"$(ROOT)/crates/al-syntax/data/property_catalog.json"
+		"$(ROOT)/crates/al-syntax/data/property_catalog.json" \
+		"$(ROOT)/crates/al-semantic/data/builtin_types.json"
 
 # Generate beside the checkout and compare bytes so verification neither
 # rewrites the working tree nor mistakes another generated-file change for a
@@ -375,15 +376,19 @@ check-property-catalog:
 	@test -n "$(AL_TOOL_PATH)" || { echo "UNAVAILABLE: set AL_TOOL_PATH to the Microsoft AL extension's bin/<platform> directory."; exit 2; }
 	@test -f "$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" || { echo "UNAVAILABLE: Microsoft.Dynamics.Nav.CodeAnalysis.dll not found below AL_TOOL_PATH."; exit 2; }
 	@tmp_file=$$(mktemp "$${TMPDIR:-/tmp}/al-property-catalog.XXXXXX.json") || exit 1; \
-	trap 'rm -f -- "$$tmp_file"' EXIT; \
+	trap 'rm -f -- "$$tmp_file" "$$tmp_file.types"' EXIT; \
 	if ! cargo run -p al-semantic --features semantic --example export_property_catalog -- \
-		"$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" "$$tmp_file"; then \
+		"$(AL_TOOL_PATH)/Microsoft.Dynamics.Nav.CodeAnalysis.dll" "$$tmp_file" "$$tmp_file.types"; then \
 		echo "ERROR: property catalog generation failed."; \
+		exit 1; \
+	fi; \
+	if ! cmp -s "$(ROOT)/crates/al-semantic/data/builtin_types.json" "$$tmp_file.types"; then \
+		echo "DRIFT: the packaged AL built-in types do not match the selected toolchain."; \
 		exit 1; \
 	fi; \
 	committed="$(ROOT)/crates/al-syntax/data/property_catalog.json"; \
 	if cmp -s "$$committed" "$$tmp_file"; then \
-		echo "Property catalog matches the Microsoft AL toolchain."; \
+		echo "Property catalog and built-in signatures match the Microsoft AL toolchain."; \
 	elif [ "$$(grep -v '"toolchainVersion"' "$$committed")" = "$$(grep -v '"toolchainVersion"' "$$tmp_file")" ]; then \
 		echo "PROVENANCE DRIFT: the property set is identical, but AL_TOOL_PATH is a different toolchain build."; \
 		echo "  committed toolchain: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$committed")"; \

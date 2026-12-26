@@ -58,6 +58,37 @@ pub enum PropertyPosition {
     },
 }
 
+/// Completions that can be decided before asking the expression resolver.
+/// In an incomplete declaration tree-sitter may place the cursor under an
+/// ERROR node. Use the same prefix scan as properties so a missing semicolon,
+/// quote or closing parenthesis does not turn it into a statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionSite {
+    Property(PropertyPosition),
+    /// Inside a comment, literal or new declaration name.
+    Silent,
+    /// A type name, optionally restricted to the types of a table field.
+    Type {
+        field: bool,
+    },
+    /// The subtype of a variable, an extension target or an object ID.
+    Object {
+        keyword: String,
+        prefix: String,
+        open_quote: bool,
+    },
+    Trigger {
+        frames: Vec<Frame>,
+        subtype: Option<String>,
+    },
+    Attribute {
+        owner: String,
+        subtype: Option<String>,
+        variable: bool,
+    },
+    Expression,
+}
+
 impl PropertyPosition {
     pub fn frames(&self) -> &[Frame] {
         match self {
@@ -70,38 +101,65 @@ impl PropertyPosition {
 /// `None` when the cursor is in code, a `var` section, a header, outside
 /// every object, or in any other statement.
 pub fn property_position(text: &str, line: u32, character: u32) -> Option<PropertyPosition> {
-    let lines = crate::source_lines::SourceLines::new(text.as_bytes());
-    let start = lines.line_start(line as usize)?;
-    let line_text = text[start..].split('\n').next().unwrap_or_default();
-    let offset = start + crate::utf16_col_to_byte_offset(line_text, character as usize);
-    property_position_at(text, offset)
+    match completion_site(text, line, character) {
+        CompletionSite::Property(at) => Some(at),
+        _ => None,
+    }
 }
 
 /// [`property_position`] at a byte offset.
 pub fn property_position_at(text: &str, offset: usize) -> Option<PropertyPosition> {
+    match completion_site_at(text, offset) {
+        CompletionSite::Property(at) => Some(at),
+        _ => None,
+    }
+}
+
+/// The cursor is in UTF-16 units, like the rest of the editor queries.
+pub fn completion_site(text: &str, line: u32, character: u32) -> CompletionSite {
+    let Some(prefix) = crate::context::prefix_at(text, line, character) else {
+        return CompletionSite::Expression;
+    };
+    completion_site_at(prefix, prefix.len())
+}
+
+fn completion_site_at(text: &str, offset: usize) -> CompletionSite {
     let mut end = offset.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     let scan = scan(&text[..end]);
+    if scan.in_comment
+        || scan
+            .statement
+            .last()
+            .is_some_and(|t| t.kind == TokenKind::String && t.open)
+    {
+        return CompletionSite::Silent;
+    }
+    if let Some(site) = declaration_site(&scan, end) {
+        return site;
+    }
     if scan.frames.is_empty() || scan.code_depth > 0 || scan.in_var {
-        return None;
+        return CompletionSite::Expression;
     }
     let statement = scan.statement;
     let touches = |token: &Token| token.end == end;
     match statement.as_slice() {
-        [] => Some(PropertyPosition::Name {
+        [] => CompletionSite::Property(PropertyPosition::Name {
             frames: scan.frames,
             prefix: String::new(),
         }),
-        [word] if word.kind == TokenKind::Word => Some(PropertyPosition::Name {
-            frames: scan.frames,
-            prefix: if touches(word) {
-                word.text.clone()
-            } else {
-                String::new()
-            },
-        }),
+        [word] if word.kind == TokenKind::Word => {
+            CompletionSite::Property(PropertyPosition::Name {
+                frames: scan.frames,
+                prefix: if touches(word) {
+                    word.text.clone()
+                } else {
+                    String::new()
+                },
+            })
+        }
         [name, equals, rest @ ..]
             if name.kind == TokenKind::Word && equals.kind == TokenKind::Punct('=') =>
         {
@@ -117,7 +175,7 @@ pub fn property_position_at(text: &str, offset: usize) -> Option<PropertyPositio
                 }
                 _ => (String::new(), false),
             };
-            Some(PropertyPosition::Value {
+            CompletionSite::Property(PropertyPosition::Value {
                 frames: scan.frames,
                 property: name.text.clone(),
                 value,
@@ -125,8 +183,133 @@ pub fn property_position_at(text: &str, offset: usize) -> Option<PropertyPositio
                 open_quote,
             })
         }
-        _ => None,
+        _ => CompletionSite::Expression,
     }
+}
+
+fn declaration_site(scan: &Scan, end: usize) -> Option<CompletionSite> {
+    use TokenKind::{Punct, Quoted, Word};
+    let tokens = scan.statement.as_slice();
+    let (before, prefix, open_quote) = match tokens.split_last() {
+        Some((last, before))
+            if last.end == end && (last.kind == Word || last.kind == Quoted && last.open) =>
+        {
+            (before, last.text.as_str(), last.kind == Quoted)
+        }
+        _ => (tokens, "", false),
+    };
+    let object = |keyword: &str| CompletionSite::Object {
+        keyword: keyword.to_ascii_lowercase(),
+        prefix: prefix.to_string(),
+        open_quote,
+    };
+    // Object ID expressions share the scope operator with enum values.
+    // An unrecognised receiver stays with enum resolution.
+    if let [.., receiver, first, second] = before {
+        if first.kind == Punct(':') && second.kind == Punct(':') && receiver.kind == Word {
+            let keyword = receiver.text.to_ascii_lowercase();
+            if matches!(
+                keyword.as_str(),
+                "database"
+                    | "table"
+                    | "page"
+                    | "report"
+                    | "codeunit"
+                    | "enum"
+                    | "query"
+                    | "xmlport"
+                    | "interface"
+                    | "permissionset"
+            ) {
+                return Some(object(&keyword));
+            }
+        }
+    }
+    if scan.code_depth > 0 {
+        return None;
+    }
+    let word = |t: &Token, s: &str| t.kind == Word && t.text.eq_ignore_ascii_case(s);
+    if let Some(head) = before.first() {
+        if scan.frames.is_empty()
+            && head.kind == Word
+            && crate::language_data::object_type_by_keyword(&head.text).is_some()
+        {
+            if before.iter().any(|t| word(t, "implements")) {
+                return Some(object("interface"));
+            }
+            if before
+                .iter()
+                .any(|t| word(t, "extends") || word(t, "customizes"))
+            {
+                return Some(object(&head.text));
+            }
+            return Some(CompletionSite::Silent);
+        }
+        if word(head, "field") && scan.frames.last().is_some_and(|f| f.keyword == "fields") {
+            let separators = before.iter().filter(|t| t.kind == Punct(';')).count();
+            if separators == 2 && before.last().is_some_and(|t| t.kind == Punct(';')) {
+                return Some(CompletionSite::Type { field: true });
+            }
+            if separators < 2 {
+                return Some(CompletionSite::Silent);
+            }
+        }
+    }
+    if let Some(last) = before.last() {
+        if word(last, "trigger") {
+            return Some(CompletionSite::Trigger {
+                frames: scan.frames.clone(),
+                subtype: scan.subtype.clone(),
+            });
+        }
+        if last.kind == Punct('[')
+            && (before.len() == 1
+                || matches!(before, [.., prev, _] if prev.kind == Punct(']') || word(prev, "var")))
+        {
+            return Some(CompletionSite::Attribute {
+                owner: scan.frames.first()?.keyword.clone(),
+                subtype: scan.subtype.clone(),
+                variable: scan.in_var,
+            });
+        }
+        // A procedure's local var section follows its parameter list
+        // without a statement separator. Its first variable is still a
+        // declaration, just like the variables after the first semicolon.
+        if word(last, "procedure") || word(last, "var") {
+            return Some(CompletionSite::Silent);
+        }
+        if last.kind == Punct(':') && !matches!(before, [.., t, _] if t.kind == Punct(':')) {
+            return Some(CompletionSite::Type { field: false });
+        }
+    }
+    if let [.., colon, ty] = before {
+        if ty.kind == Word
+            && (colon.kind == Punct(':')
+                || (colon.kind == Punct(';')
+                    && tokens.first().is_some_and(|head| word(head, "field"))))
+        {
+            let keyword = ty.text.to_ascii_lowercase();
+            if matches!(
+                keyword.as_str(),
+                "record"
+                    | "page"
+                    | "report"
+                    | "codeunit"
+                    | "enum"
+                    | "query"
+                    | "xmlport"
+                    | "interface"
+                    | "testpage"
+                    | "testrequestpage"
+            ) {
+                return Some(object(&keyword));
+            }
+        }
+    }
+    if scan.in_var && before.is_empty() {
+        return Some(CompletionSite::Silent);
+    }
+    None
 }
 
 struct Scan {
@@ -134,6 +317,8 @@ struct Scan {
     statement: Vec<Token>,
     code_depth: usize,
     in_var: bool,
+    in_comment: bool,
+    subtype: Option<String>,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -146,6 +331,8 @@ fn scan(source: &str) -> Scan {
     let mut paren_depth = 0usize;
     let mut code_depth = 0usize;
     let mut in_var = false;
+    let mut in_comment = false;
+    let mut subtype = None;
     let mut line_has_code = false;
     let bytes = source.as_bytes();
     let mut chars = source.char_indices().peekable();
@@ -174,12 +361,15 @@ fn scan(source: &str) -> Scan {
                 while chars.peek().is_some_and(|&(_, next)| next != '\n') {
                     chars.next();
                 }
+                in_comment = chars.peek().is_none();
             }
             '/' if bytes.get(index + 1) == Some(&b'*') => {
                 chars.next();
+                in_comment = true;
                 let mut previous = ' ';
                 for (_, next) in chars.by_ref() {
                     if previous == '*' && next == '/' {
+                        in_comment = false;
                         break;
                     }
                     previous = next;
@@ -199,11 +389,11 @@ fn scan(source: &str) -> Scan {
                 while let Some((at, next)) = chars.next() {
                     last = at + next.len_utf8();
                     if next == quote {
-                        // `''` inside a string is one quote.
-                        if quote == '\'' && chars.peek().is_some_and(|&(_, after)| after == '\'') {
+                        // AL escapes a quote by doubling it in both forms.
+                        if chars.peek().is_some_and(|&(_, after)| after == quote) {
                             chars.next();
                             last += 1;
-                            text.push('\'');
+                            text.push(quote);
                             continue;
                         }
                         open = false;
@@ -237,12 +427,25 @@ fn scan(source: &str) -> Scan {
             }
             '}' => {
                 frames.pop();
+                if frames.is_empty() {
+                    subtype = None;
+                }
                 statement.clear();
                 paren_depth = 0;
                 code_depth = 0;
                 in_var = false;
             }
-            ';' if paren_depth == 0 => statement.clear(),
+            ';' if paren_depth == 0 => {
+                if let [name, equals, value] = statement.as_slice() {
+                    if frames.len() == 1
+                        && name.text.eq_ignore_ascii_case("SubType")
+                        && equals.kind == TokenKind::Punct('=')
+                    {
+                        subtype = Some(value.text.to_ascii_lowercase());
+                    }
+                }
+                statement.clear();
+            }
             _ if is_word_char(c) => {
                 let mut last = index + c.len_utf8();
                 while let Some(&(at, next)) = chars.peek() {
@@ -260,7 +463,10 @@ fn scan(source: &str) -> Scan {
                 }
                 if paren_depth == 0 {
                     match text.to_ascii_lowercase().as_str() {
-                        "begin" | "case" => code_depth += 1,
+                        "begin" | "case" => {
+                            in_var = false;
+                            code_depth += 1;
+                        }
                         "end" => code_depth = code_depth.saturating_sub(1),
                         "var" if code_depth == 0 => in_var = true,
                         "trigger" | "procedure" | "local" | "internal" | "protected"
@@ -295,6 +501,8 @@ fn scan(source: &str) -> Scan {
         statement,
         code_depth,
         in_var,
+        in_comment,
+        subtype,
     }
 }
 

@@ -12,6 +12,14 @@ use super::{utf16_col_to_byte_offset, AccessKind, AccessPath};
 
 pub(crate) fn access_path_at(tree: &Tree, text: &str, position: Position) -> Option<AccessPath> {
     let node = al_syntax::find_node_at_position(tree, text, position.into())?;
+    access_path_at_node(node, text, position)
+}
+
+pub(crate) fn access_path_at_node(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    position: Position,
+) -> Option<AccessPath> {
     if matches!(
         node.kind(),
         "comment" | "string" | "verbatim_string" | "inactive_code"
@@ -33,7 +41,22 @@ pub(crate) fn access_path_at(tree: &Tree, text: &str, position: Position) -> Opt
             },
         });
     }
-    access_path_from_text(text, position)
+    // The parser already measured this line's start. Use it when binding
+    // hundreds of identifiers on the same tree, instead of finding the
+    // cursor's line again from the start of the file each time.
+    let point = node.start_position();
+    if point.row == position.line as usize {
+        let start = node.start_byte().checked_sub(point.column)?;
+        access_path_from_text(
+            text.get(start..)?,
+            Position {
+                line: 0,
+                ..position
+            },
+        )
+    } else {
+        access_path_from_text(text, position)
+    }
 }
 
 /// A comment can separate an access from its receiver or its member.
@@ -61,19 +84,14 @@ pub(crate) fn receiver_chain_before(
     let prefix = &line[..byte_off];
     let trimmed = al_syntax::context::before_partial_member(prefix).trim_end();
 
-    let (kind, end) = if trimmed.ends_with("::") {
-        (AccessKind::Scope, trimmed.len().saturating_sub(2))
-    } else if trimmed.ends_with('.') {
-        (AccessKind::Member, trimmed.len().saturating_sub(1))
-    } else {
-        tracing::debug!(
-            line = position.line,
-            "receiver_chain_before: no trailing '.' or '::'"
-        );
-        return None;
-    };
+    receiver_before_operator(trimmed)
+}
 
-    let (start, token_end) = token_span_ending_at(trimmed, end)?;
+/// A prefix ending in the actual access operator, with the partial method
+/// name already stripped. The receiver itself can end in a call.
+pub(crate) fn receiver_before_operator(prefix: &str) -> Option<(String, AccessKind)> {
+    let trimmed = prefix.trim_end();
+    let (kind, start, token_end) = previous_access_part(trimmed, trimmed.len())?;
     let mut left_cursor = start;
     let mut receiver_start = start;
     while let Some((_, prev_start, _)) = previous_access_part(trimmed, left_cursor) {
@@ -84,6 +102,23 @@ pub(crate) fn receiver_chain_before(
     let receiver = trimmed[receiver_start..token_end].trim().to_string();
     tracing::debug!(receiver = %receiver, kind = ?kind, "receiver_chain_before: detected");
     Some((receiver, kind))
+}
+
+/// Target of a simple assignment while the first value is still being
+/// entered. The syntax tree may not have an expression node yet. Reuse the
+/// access-path scanner so quoted fields and nested receivers work as usual.
+pub(crate) fn assignment_target(prefix: &str) -> Option<&str> {
+    let (before, value) = prefix.rsplit_once(":=")?;
+    let value = value.trim_start();
+    if !value.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let line = before.trim_end().lines().next_back()?;
+    let (mut start, end) = token_span_ending_at(line, line.len())?;
+    while let Some((_, previous, _)) = previous_access_part(line, start) {
+        start = previous;
+    }
+    Some(&line[start..end])
 }
 
 fn access_path_from_text(text: &str, position: Position) -> Option<AccessPath> {

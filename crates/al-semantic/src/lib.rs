@@ -16,4 +16,5 @@ pub use bridge::{
     CompletionItem, DiagnosticEntry, ErrorCodeInfo, MethodParameter, OpenDocument, ProjectContext,
     SemanticBridge, SemanticError, TypeInfo,
 };
+pub use host::find_bridge_dll;
 pub use lifecycle::SemanticCache;

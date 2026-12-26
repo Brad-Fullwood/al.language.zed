@@ -2417,9 +2417,30 @@ impl LanguageServer for AlLsp {
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = &params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
+        // A declaration can often be completed from the buffer and the
+        // compiler catalog while packages are still being indexed. Never
+        // offer a partial list of workspace objects from that generation.
+        if matches!(
+            *self.workspace_init_state.borrow(),
+            WorkspaceInitState::Initializing
+        ) {
+            if let Some(snapshot) = self.workspace.documents.get_text_and_client_version(uri) {
+                if let Some(entries) = al_analysis::queries::completions::completions_before_index(
+                    &snapshot.0,
+                    position.into(),
+                )
+                .map_err(|error| internal_error(error.to_string()))?
+                {
+                    let result = completions::response(Some(&snapshot.0), position, entries);
+                    if !self.snapshot_is_current(uri, &Some(snapshot)) {
+                        return Ok(None);
+                    }
+                    return Ok(result);
+                }
+            }
+        }
         // See `snapshot_after_ready`: the guard must not span the bridge await.
         let snapshot = self.snapshot_after_ready(uri).await?;
-        self.ensure_builtins_loaded().await?;
         let start = std::time::Instant::now();
         let result = completions::handle_completion(self, uri, position)
             .await
@@ -2659,12 +2680,28 @@ impl LanguageServer for AlLsp {
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
-        let _generation = self.await_ready().await?;
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
+        let snapshot = self.snapshot_after_ready(uri).await?;
         let start = std::time::Instant::now();
-        let result =
-            handlers::handle_signature_help(self, uri, position).map_err(internal_error)?;
+        let lookup =
+            || handlers::handle_signature_help(self, uri, position).map_err(internal_error);
+        // A local or package signature needs no compiler. If the first editor
+        // action is a built-in call, populate the same catalog completion uses.
+        let mut result = lookup()?;
+        if result.is_none()
+            && self
+                .workspace
+                .builtins
+                .read()
+                .is_ok_and(|types| types.is_empty())
+        {
+            self.ensure_builtins_loaded().await?;
+            if !self.snapshot_is_current(uri, &snapshot) {
+                return Ok(None);
+            }
+            result = lookup()?;
+        }
         let elapsed = start.elapsed();
         tracing::debug!(uri = %uri, line = position.line, col = position.character, found = result.is_some(), elapsed_us = elapsed.as_micros() as u64, "signature_help");
         Ok(result)

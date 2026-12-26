@@ -19,6 +19,22 @@ pub(crate) struct Span<'a> {
     pub(crate) text: &'a str,
 }
 
+impl Span<'_> {
+    /// In a quoted span, paired quotes are content. Only an unmatched
+    /// final quote after the opening delimiter can close the span.
+    pub(crate) fn is_terminated(&self) -> bool {
+        debug_assert_eq!(self.kind, SpanKind::String);
+        let delimiter = self.text.as_bytes()[0];
+        self.text.as_bytes()[1..]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == delimiter)
+            .count()
+            % 2
+            == 1
+    }
+}
+
 /// Iterate over code, quoted text, and comment spans in one physical AL line.
 ///
 /// `in_block_comment` carries an unterminated `/* ...` from the preceding

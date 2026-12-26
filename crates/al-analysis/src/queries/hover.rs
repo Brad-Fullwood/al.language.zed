@@ -63,6 +63,16 @@ pub fn hover_native(
     if resolution::calls::is_recovered_call(node) {
         return Ok(None);
     }
+    if let Some(field) = resolution::field_header_at(&text, node) {
+        let contents = format!(
+            "```al\nfield({}; {}; {})\n```\n*(table field)*",
+            field.id, field.name, field.ty
+        );
+        return Ok(Some(HoverResult {
+            contents,
+            range: Some(field.range),
+        }));
+    }
     let arguments = resolution::calls::argument_count(node);
 
     if let Some(access) = resolution::access_path_at(&tree, &text, position) {
@@ -572,6 +582,98 @@ mod tests {
     /// `definition` found an unqualified call to a sibling procedure, hover
     /// showed nothing.
     #[test]
+    fn table_field_hover_shows_the_full_header_even_after_an_incomplete_property() {
+        for property in [
+            "DataClassification = CustomerContent;",
+            "dataclassification = ",
+        ] {
+            let ws = Workspace::new();
+            let source = format!("table 50100 Demo\n{{\n    {property}\n    fields\n    {{\n        Field (12; \"No.\"; Code[20]) {{ }}\n    }}\n}}");
+            let uri = open_doc(&ws, &source);
+            let at = Position {
+                line: 5,
+                character: 21,
+            };
+            let found = hover(&ws, &uri, at).expect("field hover");
+            assert!(
+                found.contents.contains("field(12; \"No.\"; Code[20])"),
+                "{}",
+                found.contents
+            );
+            let range = found.range.unwrap();
+            assert_eq!(range.start.character, 19);
+            assert_eq!(range.end.character, 24);
+            let location = crate::queries::definition::definition(&ws, &uri, at)
+                .unwrap()
+                .unwrap();
+            assert_eq!(location[0].range, range);
+        }
+    }
+
+    #[test]
+    fn report_dataitem_hover_and_definition_resolve_its_header_instead_of_a_later_local() {
+        let ws = Workspace::new();
+        let src = r#"report 50100 Export
+{
+    dataset
+    {
+        dataitem (CustItem; Customer)
+        {
+            trigger OnAfterGetRecord()
+            begin
+                CustItem.FindFirst();
+            end;
+        }
+    }
+    local procedure Other(CustItem: Text)
+    begin
+        Message(CustItem);
+    end;
+}"#;
+        let uri = open_doc(&ws, src);
+        let at = Position {
+            line: 8,
+            character: 18,
+        };
+        let found = hover(&ws, &uri, at).expect("record variable hover");
+        assert!(
+            found.contents.contains("CustItem: Record \"Customer\""),
+            "{}",
+            found.contents
+        );
+        let locations = crate::queries::definition::definition(&ws, &uri, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            locations[0].range,
+            Range {
+                start: Position {
+                    line: 4,
+                    character: 18
+                },
+                end: Position {
+                    line: 4,
+                    character: 26
+                },
+            }
+        );
+        let local = hover(
+            &ws,
+            &uri,
+            Position {
+                line: 14,
+                character: 19,
+            },
+        )
+        .unwrap();
+        assert!(
+            local.contents.contains("CustItem: Text"),
+            "{}",
+            local.contents
+        );
+    }
+
+    #[test]
     fn hover_on_an_unqualified_call_to_a_sibling_procedure_shows_its_signature() {
         let ws = Workspace::new();
         let uri = open_doc(
@@ -731,6 +833,7 @@ mod tests {
     #[test]
     fn test_format_builtin_method() {
         let method = al_semantic::BuiltinMethod {
+            is_static: false,
             name: "CopyStr".to_string(),
             parameters: vec![
                 al_semantic::MethodParameter {

@@ -17,6 +17,18 @@ pub struct PropertyCatalog {
     pub toolchain_version: String,
     pub contexts: BTreeMap<String, Vec<PropertyInfo>>,
     pub images: ImageNames,
+    /// Trigger names by the compiler's enclosing syntax kind.
+    pub triggers: BTreeMap<String, Vec<String>>,
+    pub attributes: Vec<AttributeInfo>,
+    pub field_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AttributeInfo {
+    pub name: String,
+    pub target: String,
+    pub owner: Option<String>,
+    pub subtype: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -155,6 +167,14 @@ mod tests {
             Some("Page")
         );
         assert!(catalog.images.action.iter().any(|image| image == "Post"));
+        assert!(catalog.triggers["Field"]
+            .iter()
+            .any(|name| name == "OnValidate"));
+        assert!(catalog
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "IntegrationEvent"));
+        assert!(catalog.field_types.iter().any(|name| name == "Enum"));
     }
 
     #[test]

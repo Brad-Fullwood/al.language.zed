@@ -38,6 +38,14 @@ pub fn definition(
     if resolution::calls::is_recovered_call(node) {
         return Ok(None);
     }
+    // A field's own name is its declaration even when another field,
+    // variable or package object has the same spelling.
+    if let Some(field) = resolution::field_header_at(&text, node) {
+        return Ok(Some(vec![Location {
+            uri: uri.clone(),
+            range: field.range,
+        }]));
+    }
     let arguments = argument_count(node);
 
     if let Some(access) = resolution::access_path_at(&tree, &text, position) {
@@ -179,20 +187,6 @@ pub fn definition(
                     range: def_range,
                 }]));
             }
-        }
-    }
-
-    // The cursor on a field's own name in its header is that field. The
-    // name-only stages below would otherwise reach a pseudo-enum the loader
-    // made from a package Option field of the same name.
-    if let Some((name, def_range)) = resolution::field_name_at(&text, node) {
-        if al_syntax::clean_identifier(name).is_identifier(clean_name)
-            && range_contains(def_range, position)
-        {
-            return Ok(Some(vec![Location {
-                uri: uri.clone(),
-                range: def_range,
-            }]));
         }
     }
 

@@ -36,13 +36,19 @@ pub(super) fn split_last<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &
     Some((&value[..idx], &value[idx + needle.len()..]))
 }
 
-pub(super) fn parse_type_expr(value: &str) -> ResolvedType {
+pub(crate) fn parse_type_expr(value: &str) -> ResolvedType {
     let trimmed = value.trim();
     // `array[10] of Text` names an array of `Text`; splitting on the first
     // space instead produced `array[10]` with subtype `of Text`, which no
     // builtin lookup matches.
     if let Some((_, element)) = split_array_element(trimmed) {
         return parse_type_expr(element);
+    }
+    if collection_arguments(trimmed).is_some() {
+        return ResolvedType {
+            type_name: trimmed.to_string(),
+            type_subtype: None,
+        };
     }
     if let Some((name, subtype)) = trimmed.split_once(' ') {
         let clean_subtype = subtype.trim().trim_matches('"').trim_matches('\'');
@@ -74,6 +80,39 @@ pub(super) fn split_array_element(value: &str) -> Option<(&str, &str)> {
             .and_then(|_| after.get(3..))
     })?;
     Some((&value[..close + 1], element.trim()))
+}
+
+/// The element type, or the key and value types. A dictionary value can
+/// itself be a collection containing commas and length-qualified types.
+pub(super) fn collection_arguments(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (head, tail) = text.split_once('[')?;
+    let mut words = head.split_whitespace();
+    let name = words.next()?;
+    if !words.next()?.eq_ignore_ascii_case("of") || words.next().is_some() {
+        return None;
+    }
+    let args = tail.strip_suffix(']')?.trim();
+    if name.eq_ignore_ascii_case("List") {
+        return Some((name, args, None));
+    }
+    if !name.eq_ignore_ascii_case("Dictionary") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return Some((name, args[..index].trim(), Some(args[index + 1..].trim())))
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `Text[100]` -> `Text`, matching `al_syntax::parse_type_reference`.
@@ -118,6 +157,7 @@ pub(crate) fn format_builtin_signature(method: &al_semantic::BuiltinMethod) -> S
         .collect::<Vec<_>>()
         .join("; ");
     match method.return_type.as_deref() {
+        Some("None" | "Void" | "") => format!("{}({params})", method.name),
         Some(ret) => format!("{}({params}): {ret}", method.name),
         None => format!("{}({params})", method.name),
     }
@@ -141,16 +181,18 @@ pub(super) fn extract_return_type(detail: &str) -> Option<&str> {
 }
 
 pub(crate) fn extract_doc_comment(text: &str, line_idx: usize) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if line_idx == 0 || line_idx > lines.len() {
-        return None;
-    }
+    doc_comment_at(&al_syntax::SourceLines::new(text.as_bytes()), line_idx)
+}
 
+pub(super) fn doc_comment_at(
+    lines: &al_syntax::SourceLines<'_>,
+    line_idx: usize,
+) -> Option<String> {
     let mut docs = Vec::new();
     let mut idx = line_idx;
     while idx > 0 {
         idx -= 1;
-        let line = lines[idx].trim_start();
+        let line = lines.line(idx).trim_start();
         if !line.starts_with("///") {
             break;
         }
@@ -328,6 +370,7 @@ mod tests {
     #[test]
     fn format_builtin_signature_renders_var_prefix_and_return() {
         let method = al_semantic::BuiltinMethod {
+            is_static: false,
             name: "Get".into(),
             parameters: vec![
                 al_semantic::MethodParameter {
@@ -351,6 +394,7 @@ mod tests {
     #[test]
     fn format_builtin_signature_no_return() {
         let method = al_semantic::BuiltinMethod {
+            is_static: false,
             name: "Init".into(),
             parameters: Vec::new(),
             return_type: None,

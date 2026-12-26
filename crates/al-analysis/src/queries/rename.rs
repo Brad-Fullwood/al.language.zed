@@ -42,10 +42,7 @@ pub fn prepare_rename_checked(
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
         return Ok(None);
     };
-    if !matches!(
-        node.kind(),
-        "identifier" | "quoted_identifier" | "name" | "name_or_keyword"
-    ) {
+    if !al_syntax::binding::is_identifier_occurrence(node) {
         return Ok(None);
     }
     let range: Range = al_syntax::ts_range_to_syntax(&node.range(), text.as_bytes()).into();
@@ -179,6 +176,11 @@ fn rename_edits(
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(None);
     };
+    // The rename request can arrive without prepareRename. Preserve event
+    // subscriber literals, but never turn a type keyword into a local use.
+    if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
+        return Ok(None);
+    }
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
         return Ok(None);
     };

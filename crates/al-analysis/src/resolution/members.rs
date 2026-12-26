@@ -6,6 +6,7 @@
 //! below is the order those sources are consulted.
 
 use al_syntax::IdentifierText;
+use std::borrow::Cow;
 use tree_sitter::Tree;
 use url::Url;
 
@@ -15,7 +16,8 @@ use crate::queries::Position;
 
 use super::calls::ProcedureLookup;
 use super::type_text::{
-    format_builtin_signature, format_method_signature, parse_type_expr, split_last, strip_length,
+    collection_arguments, format_builtin_signature, format_method_signature, parse_type_expr,
+    split_last, strip_length,
 };
 use super::workspace_objects::{
     receiver_object, workspace_extension_member, workspace_member, workspace_object_type,
@@ -31,14 +33,15 @@ use super::{ResolvedMember, ResolvedMemberKind, ResolvedType};
 /// here keeps hover, completion, and signature help receiver-aware; searching
 /// the entire catalog by method name can silently select an unrelated owner
 /// when several types expose the same method.
-pub(super) fn builtin_for<'a>(
+pub(crate) fn builtin_for<'a>(
     cache: &'a al_semantic::SemanticCache,
     receiver: &ResolvedType,
 ) -> Option<&'a al_semantic::BuiltinType> {
     // `Text[100]` names the same type as `Text`; the catalog is keyed by the
     // bare name, so the length qualifier is dropped for the lookup while the
     // declared spelling stays on the ResolvedType for display.
-    let type_name = strip_length(&receiver.type_name);
+    let type_name = collection_arguments(&receiver.type_name)
+        .map_or_else(|| strip_length(&receiver.type_name), |(name, _, _)| name);
     let member_class = match type_name.to_ascii_lowercase().as_str() {
         "record" => Some("TableClass".to_string()),
         "codeunit" if receiver.type_subtype.is_some() => Some("CodeunitInstanceClass".to_string()),
@@ -57,6 +60,48 @@ pub(super) fn builtin_for<'a>(
                 .type_subtype
                 .as_deref()
                 .and_then(|subtype| cache.get_type(subtype))
+        })
+}
+
+/// Return members valid on this receiver. A bare built-in class name and a
+/// variable of its value type have different methods (e.g. Text.CopyStr vs
+/// MyText.Contains). Only generic methods need to be cloned for substitution.
+pub(crate) fn builtin_methods<'a>(
+    builtin: &'a al_semantic::BuiltinType,
+    receiver: &'a ResolvedType,
+) -> impl Iterator<Item = Cow<'a, al_semantic::BuiltinMethod>> + 'a {
+    let static_access = receiver.type_name.ends_with("Class");
+    let arguments = collection_arguments(&receiver.type_name);
+    builtin
+        .methods
+        .iter()
+        .filter(move |method| method.is_static == static_access)
+        .map(move |method| {
+            let Some((_, first, second)) = arguments else {
+                return Cow::Borrowed(method);
+            };
+            let substitute = |ty: &mut String| {
+                let arg = |name: &str| match name {
+                    "T" | "TKey" => Some(first),
+                    "TValue" => second,
+                    _ => None,
+                };
+                if let Some(replacement) = arg(ty) {
+                    *ty = replacement.into();
+                } else if let Some((_, element, None)) = collection_arguments(ty) {
+                    if let Some(replacement) = arg(element) {
+                        *ty = format!("List of [{replacement}]");
+                    }
+                }
+            };
+            let mut method = method.clone();
+            for parameter in &mut method.parameters {
+                substitute(&mut parameter.type_name);
+            }
+            if let Some(result) = &mut method.return_type {
+                substitute(result);
+            }
+            Cow::Owned(method)
         })
 }
 
@@ -99,6 +144,7 @@ pub(crate) fn resolve_expression_type(
 
     // Access paths retain the source spelling. TypeResolver compares the
     // decoded AL names, including any doubled quotes inside the receiver.
+    let explicitly_quoted = expr.starts_with('"');
     let decoded = expr.unquote_identifier();
     let expr = decoded.as_ref();
     let resolver = al_syntax::TypeResolver::new(tree, text);
@@ -142,7 +188,11 @@ pub(crate) fn resolve_expression_type(
             type_name: entry.kind.to_string(),
             type_subtype: Some(entry.name.clone()),
         });
-    if result.is_none() {
+    // An unqualified system class or option wins over an unrelated object
+    // from a dependency. In particular, BC ships a table named Session and
+    // an application enum named Action. Local variables still win above and
+    // a quoted object name or a declared subtype remains explicit.
+    if result.is_none() || !explicitly_quoted {
         let cache = workspace
             .semantic_cache
             .read()
@@ -150,8 +200,13 @@ pub(crate) fn resolve_expression_type(
                 component: "semantic_cache",
             })?;
         if let Some(builtin) = cache
-            .get_type(expr)
-            .or_else(|| cache.get_type(&format!("{expr}Class")))
+            .get_type(&format!("{expr}Class"))
+            .or_else(|| cache.get_type(expr))
+            .filter(|ty| {
+                result.is_none()
+                    || !ty.enum_values.is_empty()
+                    || ty.methods.iter().any(|m| m.is_static)
+            })
         {
             tracing::debug!(
                 expr = %expr,
@@ -179,11 +234,23 @@ pub(crate) fn resolve_expression_type(
 
 /// Merged members of one object (base plus its extensions), tagged with the
 /// owning package for diagnostic logging.
-pub(super) struct ComposedMembers {
+pub(crate) struct ComposedMembers {
     pub(super) package: String,
-    pub(super) methods: Vec<al_symbols::MethodSymbol>,
+    pub(crate) methods: Vec<al_symbols::MethodSymbol>,
     pub(super) fields: Vec<al_symbols::FieldSymbol>,
     pub(super) enum_values: Vec<al_symbols::EnumValueSymbol>,
+}
+
+/// A table and a page often have the same name. AL resolves a method
+/// against the declared type, even when another package was indexed first.
+pub(crate) fn package_object_matches(kind: al_symbols::ObjectKind, al_type: &str) -> bool {
+    let expected = match al_type.to_ascii_lowercase().as_str() {
+        "testpage" => "Page",
+        "testrequestpage" => "Report",
+        _ => al_type,
+    };
+    kind.al_keyword().eq_ignore_ascii_case(expected)
+        || al_syntax::object_kind_to_al_type(kind.al_keyword()).eq_ignore_ascii_case(expected)
 }
 
 /// Composed (base + extension) members of every object sharing `name`.
@@ -196,14 +263,18 @@ pub(super) struct ComposedMembers {
 /// target its package, so callers see extension-added members. Extension entries that
 /// happen to share the name are returned with their raw members (composition
 /// would return `None` for them).
-pub(super) fn composed_members_for(workspace: &Workspace, name: &str) -> Vec<ComposedMembers> {
+pub(crate) fn composed_members_for(
+    workspace: &Workspace,
+    name: &str,
+    al_type: &str,
+) -> Vec<ComposedMembers> {
     use al_symbols::source_availability::is_workspace_package;
     let mut out = Vec::new();
     for entry in workspace.symbols.get_by_name(name) {
         // The index's workspace entries change only on a call graph build, so
         // after an edit they hold removed or renamed members. Callers read
         // workspace objects and their extensions from source.
-        if is_workspace_package(&entry.package) {
+        if is_workspace_package(&entry.package) || !package_object_matches(entry.kind, al_type) {
             continue;
         }
         if entry.kind.is_extension() {
@@ -394,7 +465,7 @@ pub(crate) fn resolve_member_at(
                 return Some(member);
             }
 
-            for members in composed_members_for(workspace, subtype) {
+            for members in composed_members_for(workspace, subtype, &receiver.type_name) {
                 let ComposedMembers {
                     package,
                     methods,
@@ -482,7 +553,7 @@ pub(crate) fn resolve_member_at(
         }
 
         if let Some(builtin) = builtin_for(&cache, receiver) {
-            for method in &builtin.methods {
+            for method in builtin_methods(builtin, receiver) {
                 if method.name.is_identifier(target_name) {
                     tracing::debug!(
                         member = %target_name,
@@ -496,7 +567,7 @@ pub(crate) fn resolve_member_at(
 
                         uri: None,
                         kind: ResolvedMemberKind::BuiltinMethod {
-                            signature: format_builtin_signature(method),
+                            signature: format_builtin_signature(&method),
                             documentation: if method.documentation.is_empty() {
                                 None
                             } else {
@@ -533,7 +604,7 @@ pub(crate) fn resolve_builtin_overloads(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        for method in &builtin.methods {
+        for method in builtin_methods(builtin, receiver) {
             if method.name.is_identifier(target_name) {
                 results.push(ResolvedMember {
                     name: method.name.clone(),
@@ -541,7 +612,7 @@ pub(crate) fn resolve_builtin_overloads(
 
                     uri: None,
                     kind: ResolvedMemberKind::BuiltinMethod {
-                        signature: format_builtin_signature(method),
+                        signature: format_builtin_signature(&method),
                         documentation: if method.documentation.is_empty() {
                             None
                         } else {
@@ -668,7 +739,7 @@ mod tests {
         let workspace = Workspace::new();
         workspace.symbols.load_packages(&[&p1, &p2, &p3]).unwrap();
 
-        let members = composed_members_for(&workspace, "Setup");
+        let members = composed_members_for(&workspace, "Setup", "Record");
         assert_eq!(members.len(), 2);
         let field_names = |package: &str| -> Vec<String> {
             let mut names: Vec<String> = members

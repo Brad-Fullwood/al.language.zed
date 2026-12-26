@@ -309,6 +309,115 @@ pub(super) fn workspace_extension_member(
     Ok(None)
 }
 
+/// Source, symbols and visibility for one component of a receiver, covering
+/// exactly one object even when its file declares several.
+pub(crate) struct ReceiverSource<'a> {
+    pub text: &'a str,
+    pub tree: &'a tree_sitter::Tree,
+    pub range: tree_sitter::Range,
+    pub external: bool,
+    object: &'a al_syntax::SyntaxDocumentSymbol,
+}
+
+impl ReceiverSource<'_> {
+    pub fn children(&self) -> impl Iterator<Item = &al_syntax::SyntaxDocumentSymbol> {
+        self.object.children.iter().flatten()
+    }
+
+    pub fn procedures<'a>(
+        &'a self,
+        name: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a al_syntax::SyntaxDocumentSymbol> {
+        self.children().filter(move |child| {
+            crate::queries::is_procedure_symbol(child.kind.into())
+                && name.is_none_or(|name| child.name.is_identifier(name))
+                && !(self.external
+                    && al_syntax::find_node_at_position(
+                        self.tree,
+                        self.text,
+                        child.selection_range.start,
+                    )
+                    .and_then(|node| al_syntax::binding::outermost_name(node).parent())
+                    .is_some_and(super::calls::is_local))
+        })
+    }
+}
+
+/// Resolve the same base object, extensions and local visibility for
+/// completion and signature help. Read the live index, including edits.
+pub(crate) fn visit_receiver_sources(
+    workspace: &Workspace,
+    receiver: &ResolvedType,
+    caller: Option<(&Url, Position)>,
+    mut visit: impl FnMut(ReceiverSource<'_>),
+) {
+    let Some(subtype) = receiver.type_subtype.as_deref() else {
+        return;
+    };
+    let base = receiver_object(
+        workspace,
+        caller.map(|(uri, _)| uri),
+        subtype,
+        &receiver.type_name,
+    );
+    let short_name = base.as_ref().map_or(subtype, |(_, name)| name.as_ref());
+    let caller_path = caller.and_then(|(uri, pos)| Some((uri.to_file_path().ok()?, pos.line)));
+    let base_path = base.as_ref().and_then(|(path, _)| {
+        let owner = workspace
+            .file_index
+            .object_infos_in(path)
+            .into_iter()
+            .filter(|info| {
+                info.name.is_identifier(short_name)
+                    && al_syntax::object_kind_to_al_type(&info.kind)
+                        .eq_ignore_ascii_case(&receiver.type_name)
+            })
+            .min_by_key(|info| info.kind.ends_with("extension"))?;
+        Some((path.clone(), owner.range))
+    });
+    for (path, range) in base_path.into_iter().chain(workspace_extensions_of(
+        workspace,
+        &receiver.type_name,
+        short_name,
+    )) {
+        let Some(symbols) = workspace.file_index.cached_symbol_entry(&path) else {
+            continue;
+        };
+        let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
+            continue;
+        };
+        let (text, tree) = entry.as_ref();
+        let Some(object) = symbols.iter().find(|object| {
+            let row = object.selection_range.start.line as usize;
+            if row < range.start_point.row || row > range.end_point.row {
+                return false;
+            }
+            let col = al_syntax::utf16_col_to_byte_offset(
+                text.lines().nth(row).unwrap_or_default(),
+                object.selection_range.start.character as usize,
+            );
+            let point = tree_sitter::Point { row, column: col };
+            point >= range.start_point && point < range.end_point
+        }) else {
+            continue;
+        };
+        let external = caller_path.as_ref().is_none_or(|(file, line)| {
+            Caller {
+                path: file,
+                line: Some(*line),
+            }
+            .outside(&path, object)
+        });
+        visit(ReceiverSource {
+            text,
+            tree,
+            range,
+            object,
+            external,
+        });
+    }
+}
+
 /// The workspace extension objects of `base`, as their file and range, in
 /// file and source order. Read from the current file index, which an edit
 /// updates.

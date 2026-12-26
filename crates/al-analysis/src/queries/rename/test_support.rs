@@ -112,3 +112,68 @@ fn byte_at(text: &str, position: Position) -> usize {
     }
     text.len()
 }
+
+const KEYWORD_PARAMETERS: &str = r#"namespace Example.Output;
+codeunit 50100 "Demo Export"
+{
+    procedure Save(Value: Integer; var OutStream: OutStream)
+    var
+        Copy: Integer;
+    begin
+        Copy := Value;
+        OutStream.WriteText(Format(Value));
+        Message('Value and OutStream');
+    end;
+
+    procedure Other(Value: Integer)
+    begin
+        Message('%1', Value);
+    end;
+}"#;
+
+#[test]
+fn keyword_parameter_rename_edits_its_own_uses_only() {
+    let project = Project::new(&[KEYWORD_PARAMETERS]);
+    let expected = KEYWORD_PARAMETERS
+        .replacen("Save(Value:", "Save(Amount:", 1)
+        .replace("Copy := Value", "Copy := Amount")
+        .replace("Format(Value)", "Format(Amount)");
+    for start in ["Value: Integer", "Value;", "Value))"] {
+        let refs = project.references(start);
+        assert_eq!(refs, ["Value", "Value", "Value"], "{start}");
+        assert_eq!(
+            project.rename(start, "Amount").unwrap().unwrap()[0],
+            expected,
+            "{start}"
+        );
+    }
+}
+
+#[test]
+fn output_stream_parameter_is_distinct_from_its_identically_spelt_type() {
+    let project = Project::new(&[KEYWORD_PARAMETERS]);
+    let expected = KEYWORD_PARAMETERS
+        .replace("var OutStream:", "var Output:")
+        .replace("OutStream.WriteText", "Output.WriteText");
+    for start in ["OutStream:", "OutStream.WriteText"] {
+        let refs = project.references(start);
+        assert_eq!(refs, ["OutStream", "OutStream"], "{start}");
+        assert_eq!(
+            project.rename(start, "Output").unwrap().unwrap()[0],
+            expected
+        );
+        let (uri, _) = &project.files[0];
+        let prepared =
+            super::prepare_rename_checked(&project.workspace, uri, project.at(start)).unwrap();
+        assert_eq!(prepared.unwrap().1, "OutStream");
+    }
+    let (uri, _) = &project.files[0];
+    let type_at = project.at("OutStream)");
+    assert!(
+        super::prepare_rename_checked(&project.workspace, uri, type_at)
+            .unwrap()
+            .is_none()
+    );
+    assert!(project.rename("OutStream)", "Output").unwrap().is_none());
+    assert!(project.references("OutStream)").is_empty());
+}

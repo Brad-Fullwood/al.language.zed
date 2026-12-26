@@ -154,6 +154,7 @@ pub(crate) fn workspace_with(entries: Vec<SymbolEntry>) -> Workspace {
 
 pub(crate) fn builtin_method(name: &str, return_type: &str) -> al_semantic::BuiltinMethod {
     al_semantic::BuiltinMethod {
+        is_static: false,
         name: name.to_string(),
         parameters: Vec::new(),
         return_type: Some(return_type.to_string()),

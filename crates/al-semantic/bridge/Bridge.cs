@@ -837,6 +837,9 @@ internal class CodeAnalysisBridge
 
         ExtractMethodsFromTypeSymbols(types);
         ExtractMethodsViaCompilation(types);
+        ExtractSystemOptions(types);
+        ExtractCollectionMethods(types, "List", "T");
+        ExtractCollectionMethods(types, "Dictionary", "TKey", "TValue");
 
         return types.Values.Select(t => new
         {
@@ -846,6 +849,7 @@ internal class CodeAnalysisBridge
                 name = m.Name,
                 parameters = m.Params.Select(p => new { name = p.Name, typeName = p.TypeName, isVar = p.IsVar }).ToArray(),
                 returnType = m.ReturnType,
+                isStatic = m.IsStatic,
                 documentation = "",
             }).ToArray(),
             enumValues = t.EnumValues.ToArray(),
@@ -1077,7 +1081,41 @@ internal class CodeAnalysisBridge
             if (imageResources?.GetMethod(method, any | BindingFlags.Static)?.Invoke(null, null) is IEnumerable<string> names)
                 images[key] = names.OrderBy(n => n, StringComparer.Ordinal).ToList();
         }
-        return new { contexts, images };
+        // The language server uses the compiler's declaration tables even
+        // without a running bridge. Only the catalog exporter calls this RPC.
+        Type Required(string name) => F("Microsoft.Dynamics.Nav.CodeAnalysis." + name)
+            ?? throw new MissingMemberException($"CodeAnalysis has no {name}.");
+        var triggerLookup = Required("SyntaxFacts").GetMethod("GetDeclaredTriggerTypeInfos", any | BindingFlags.Static)
+            ?? throw new MissingMethodException("SyntaxFacts.GetDeclaredTriggerTypeInfos");
+        var triggers = new SortedDictionary<string, string[]>(StringComparer.Ordinal);
+        foreach (var syntaxKind in Enum.GetValues(Required("SyntaxKind")))
+        {
+            if (triggerLookup.Invoke(null, new[] { syntaxKind }) is not System.Collections.IEnumerable triggerInfos)
+                continue;
+            var names = triggerInfos.Cast<object>().Select(info => Text(Member(info, "Name")))
+                .OfType<string>().Distinct().OrderBy(name => name, StringComparer.Ordinal).ToArray();
+            if (names.Length > 0) triggers[syntaxKind.ToString()!] = names;
+        }
+        var attributeLookup = Required("InternalSyntax.AttributeDefinitions")
+            .GetMethod("GetAttributeInfo", any | BindingFlags.Static)
+            ?? throw new MissingMethodException("AttributeDefinitions.GetAttributeInfo");
+        var attributes = new List<SortedDictionary<string, string>>();
+        foreach (var name in Enum.GetNames(Required("InternalSyntax.AttributeKind")).OrderBy(n => n, StringComparer.Ordinal))
+        {
+            if (name is "None" or "Normal" or "Native") continue;
+            var info = attributeLookup.Invoke(null, new object[] { name });
+            if (info == null || Member(info, "Deprecated") != null) continue;
+            var value = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["name"] = name };
+            if (Text(Member(info, "AllowedOn")) is { } target) value["target"] = target;
+            if (Text(Member(info, "AllowedIn")) is { } owner) value["owner"] = owner;
+            if (Text(Member(info, "RequiredCodeunitSubtype")) is { } subtype) value["subtype"] = subtype;
+            attributes.Add(value);
+        }
+        // Enum fields are stored as options. Their declaration also accepts
+        // the Enum type keyword, which FieldRef.Type cannot distinguish.
+        var fieldTypes = Enum.GetNames(Required("Symbols.SystemOptionKinds+FieldTypeKind"))
+            .Append("Enum").Distinct().OrderBy(name => name, StringComparer.Ordinal).ToArray();
+        return new { contexts, images, triggers, attributes, fieldTypes };
     }
 
     /// <summary>
@@ -1633,10 +1671,62 @@ internal class CodeAnalysisBridge
         return candidates.Select(Path.GetFullPath).FirstOrDefault(File.Exists);
     }
 
+    private void ExtractSystemOptions(Dictionary<string, BTypeInfo> types)
+    {
+        // NavTypeKind contains names such as Action but its members live in
+        // the compiler's SystemOptionKinds, not the syntax enum ActionKind.
+        var options = F("Microsoft.Dynamics.Nav.CodeAnalysis.Symbols.SystemOptionKinds");
+        if (options == null) return;
+        foreach (var type in options.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            if (!type.IsEnum || !type.Name.EndsWith("Kind", StringComparison.Ordinal)) continue;
+            if (!types.TryGetValue(type.Name[..^4], out var entry)) continue;
+            foreach (var value in Enum.GetNames(type))
+                if (!entry.EnumValues.Contains(value)) entry.EnumValues.Add(value);
+        }
+    }
+
+    private void ExtractCollectionMethods(Dictionary<string, BTypeInfo> types, string name, params string[] arguments)
+    {
+        // Unlike the singleton language classes, each collection is obtained
+        // from a compiler factory. Supply named placeholders so the Rust
+        // resolver can substitute the actual types from the user's declaration.
+        const string prefix = "Microsoft.Dynamics.Nav.CodeAnalysis.Symbols.";
+        const BindingFlags all = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var factory = F(prefix + name + "ClassTypeSymbolFactory");
+        var simple = F(prefix + "SimpleNavTypeSymbol");
+        var symbol = F(prefix + "TypeSymbol");
+        if (factory == null || simple == null || symbol == null || _navTypeKindEnum == null) return;
+        try
+        {
+            var argumentTypes = Array.CreateInstance(symbol, arguments.Length);
+            var kind = Enum.Parse(_navTypeKindEnum, "Joker");
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                var placeholder = Activator.CreateInstance(simple, all, null,
+                    new object?[] { kind, null, arguments[i] }, null);
+                argumentTypes.SetValue(placeholder, i);
+            }
+            var instance = factory.GetProperty("Instance", all)?.GetValue(null);
+            var collection = factory.GetMethod("ConstructLanguageClass", all)?.Invoke(instance, new object[] { argumentTypes });
+            var members = collection?.GetType().GetMethod("GetMembers", all, null, Type.EmptyTypes, null);
+            if (members?.Invoke(collection, null) is not System.Collections.IEnumerable items) return;
+            foreach (var item in items)
+            {
+                if (item != null && Prop(item, item.GetType(), "Kind")?.ToString() == "Method")
+                    AddMethod(name + "Class", item, types, generic: true);
+            }
+        }
+        catch (Exception error) when (error is MissingMethodException or ArgumentException or TargetInvocationException)
+        {
+            // An older compiler may lack these factories. Keep the remaining
+            // compiler catalog available instead of failing all completions.
+        }
+    }
+
     private void ExtractMethodsFromTypeSymbols(Dictionary<string, BTypeInfo> types)
     {
         var iMethodSym = F("Microsoft.Dynamics.Nav.CodeAnalysis.IMethodSymbol");
-        var iParamSym = F("Microsoft.Dynamics.Nav.CodeAnalysis.IParameterSymbol");
         var symTypes = FT("Microsoft.Dynamics.Nav.CodeAnalysis").Where(t => t.Name.EndsWith("TypeSymbol") && !t.IsInterface).ToArray();
 
         foreach (var st in symTypes)
@@ -1652,7 +1742,7 @@ internal class CodeAnalysisBridge
 
                 var getMembers = inst.GetType().GetMethod("GetMembers", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 if (getMembers?.Invoke(inst, null) is System.Collections.IEnumerable members)
-                    foreach (var m in members) { if (m != null && Prop(m, m.GetType(), "Kind")?.ToString() == "Method") AddMethod(tn, m, types, iParamSym); }
+                    foreach (var m in members) { if (m != null && Prop(m, m.GetType(), "Kind")?.ToString() == "Method") AddMethod(tn, m, types); }
             }
             catch { /* skip */ }
         }
@@ -1667,7 +1757,6 @@ internal class CodeAnalysisBridge
             if (tree == null) return;
             var comp = CreateCompilation(new[] { tree }, "");
             if (comp == null) return;
-            var iParamSym = F("Microsoft.Dynamics.Nav.CodeAnalysis.IParameterSymbol");
 
             var getType = comp.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
                 .FirstOrDefault(m => m.Name is "GetTypeByNavTypeKind" or "GetBuiltInType" or "GetSpecialType");
@@ -1686,7 +1775,7 @@ internal class CodeAnalysisBridge
                     {
                         if (m == null) continue;
                         var kind = Prop(m, m.GetType(), "Kind")?.ToString();
-                        if (kind == "Method") AddMethod(kvp.Key, m, types, iParamSym);
+                        if (kind == "Method") AddMethod(kvp.Key, m, types);
                         else if (kind is "Field" or "EnumValue" or "EnumMember")
                         {
                             var mn = Prop(m, m.GetType(), "Name")?.ToString();
@@ -1701,24 +1790,23 @@ internal class CodeAnalysisBridge
         catch { /* skip */ }
     }
 
-    private void AddMethod(string typeName, object ms, Dictionary<string, BTypeInfo> types, Type? iParamSym)
+    private void AddMethod(string typeName, object ms, Dictionary<string, BTypeInfo> types, bool generic = false)
     {
         var mst = ms.GetType();
         var name = Prop<string>(ms, mst, "Name");
         if (string.IsNullOrEmpty(name)) return;
-
-        string? retType = null;
-        var rvp = mst.GetProperty("ReturnValueSymbol", BindingFlags.Instance | BindingFlags.Public);
-        if (rvp?.GetValue(ms) is {} rv)
+        var isStatic = Prop<bool>(ms, mst, "IsStatic");
+        string? Display(object? type)
         {
-            var rt = Prop(rv, rv.GetType(), "ReturnType");
-            if (rt != null) retType = Prop<string>(rt, rt.GetType(), "Name") ?? Prop(rt, rt.GetType(), "NavTypeKind")?.ToString();
+            if (type == null) return null;
+            if (generic) return type.ToString();
+            return Prop<string>(type, type.GetType(), "Name")
+                ?? Prop(type, type.GetType(), "NavTypeKind")?.ToString() ?? type.ToString();
         }
-        if (retType == null)
-        {
-            var rtp = mst.GetProperty("ReturnType", BindingFlags.Instance | BindingFlags.Public)?.GetValue(ms);
-            if (rtp != null) { retType = Prop<string>(rtp, rtp.GetType(), "Name") ?? rtp.ToString(); if (retType is "Void" or "None") retType = null; }
-        }
+        var rv = Prop(ms, mst, "ReturnValueSymbol");
+        var retType = (rv == null ? null : Display(Prop(rv, rv.GetType(), "ReturnType")))
+            ?? Display(Prop(ms, mst, "ReturnType"));
+        if (retType is "Void" or "None" or "") retType = null;
 
         var parms = new List<BParamInfo>();
         if (mst.GetProperty("Parameters", BindingFlags.Instance | BindingFlags.Public)?.GetValue(ms) is System.Collections.IEnumerable ep)
@@ -1727,9 +1815,8 @@ internal class CodeAnalysisBridge
             {
                 if (p == null) continue;
                 var pt = p.GetType();
-                var ptn = "Variant";
                 var ptp = pt.GetProperty("ParameterType", BindingFlags.Instance | BindingFlags.Public)?.GetValue(p);
-                if (ptp != null) ptn = Prop<string>(ptp, ptp.GetType(), "Name") ?? Prop(ptp, ptp.GetType(), "NavTypeKind")?.ToString() ?? "Variant";
+                var ptn = Display(ptp) ?? "Variant";
                 var isVar = false; try { isVar = Prop<bool>(p, pt, "IsVar"); } catch { }
                 parms.Add(new BParamInfo { Name = Prop<string>(p, pt, "Name") ?? "param", TypeName = ptn, IsVar = isVar });
             }
@@ -1737,8 +1824,9 @@ internal class CodeAnalysisBridge
 
         if (!types.ContainsKey(typeName)) types[typeName] = new BTypeInfo { Name = typeName };
         var ti = types[typeName];
-        if (!ti.Methods.Any(m => m.Name == name && m.Params.Count == parms.Count))
-            ti.Methods.Add(new BMethodInfo { Name = name, Params = parms, ReturnType = retType });
+        if (!ti.Methods.Any(m => m.Name == name && m.IsStatic == isStatic &&
+            m.Params.Select(p => (p.TypeName, p.IsVar)).SequenceEqual(parms.Select(p => (p.TypeName, p.IsVar)))))
+            ti.Methods.Add(new BMethodInfo { Name = name, IsStatic = isStatic, Params = parms, ReturnType = retType });
     }
 
     private object ExtractCompletions(object comp, object sm, object root, int pos)
@@ -1757,9 +1845,9 @@ internal class CodeAnalysisBridge
             token = findToken.Invoke(root, MakeArgs(findToken.GetParameters(), tokenPos - 1));
         var node = token == null ? null : Prop(token, "Parent");
         var type = FindSemanticType(sm, node);
-        if (type == null)
-            throw new InvalidOperationException(
-                $"CodeAnalysis could not bind completion receiver token '{token}' ({Prop(node, "Kind")}).");
+        // GetTypeInfo cannot bind every partially typed expression.
+        // An unknown receiver has no members to offer while the user types.
+        if (type == null) return results;
 
         var navKind = Prop(type, "NavTypeKind");
         if (navKind != null)
@@ -1805,10 +1893,8 @@ internal class CodeAnalysisBridge
             if (!string.IsNullOrEmpty(n))
                 results.Add(new { label = n, kind = MapKind(Prop(s, st, "Kind")?.ToString() ?? ""), detail = (string?)null, documentation = (string?)null });
         }
-        if (results.Count == 0)
-            throw new InvalidOperationException(
-                $"CodeAnalysis returned no members for type '{Prop<string>(type, type.GetType(), "Name")}' " +
-                $"({type.GetType().FullName}, NavTypeKind={Prop(type, "NavTypeKind")}).");
+        // A real, empty member collection (for example Code) is valid.
+        // A missing API still fails above so bridge version drift is visible.
         return results;
     }
 
@@ -1973,5 +2059,5 @@ internal class CodeAnalysisBridge
 }
 
 internal class BTypeInfo { public string Name = ""; public List<BMethodInfo> Methods = new(); public List<string> EnumValues = new(); }
-internal class BMethodInfo { public string Name = ""; public List<BParamInfo> Params = new(); public string? ReturnType; }
+internal class BMethodInfo { public string Name = ""; public bool IsStatic; public List<BParamInfo> Params = new(); public string? ReturnType; }
 internal class BParamInfo { public string Name = ""; public string TypeName = "Variant"; public bool IsVar; }

@@ -266,6 +266,8 @@ pub struct BuiltinType {
 pub struct BuiltinMethod {
     pub name: String,
     #[serde(default)]
+    pub is_static: bool,
+    #[serde(default)]
     pub parameters: Vec<MethodParameter>,
     #[serde(default)]
     pub return_type: Option<String>,
@@ -397,7 +399,7 @@ fn path_as_utf8(path: &Path) -> Result<&str, SemanticError> {
     })
 }
 
-fn validate_builtins(types: &[BuiltinType]) -> Result<(), SemanticError> {
+pub(crate) fn validate_builtins(types: &[BuiltinType]) -> Result<(), SemanticError> {
     if types.is_empty() {
         return Err(SemanticError::SerializationError(
             "Bridge returned an empty built-in type catalog".to_string(),
@@ -476,7 +478,7 @@ const QUEUE_WAIT_LIMIT: Duration = Duration::from_secs(660);
 /// How long a hover or member completion call waits for the bridge while
 /// another call runs. The editor then answers without the bridge instead of
 /// waiting behind a project analysis.
-const INTERACTIVE_QUEUE_WAIT: Duration = Duration::from_secs(2);
+const INTERACTIVE_QUEUE_WAIT: Duration = Duration::from_millis(75);
 
 /// A permit of the bridge's one call gate, waiting at most `wait` while
 /// another call holds it. [`SemanticError::Busy`] when the wait runs out.
@@ -1100,13 +1102,12 @@ impl SemanticBridge {
     /// Checks disk cache first. On cache miss, calls the bridge and caches the result.
     pub async fn builtin_types(&self) -> Result<Vec<BuiltinType>, SemanticError> {
         if let Some(cached) = super::cache::read_builtins(&self.version) {
-            if validate_builtins(&cached).is_ok() {
-                return Ok(cached);
-            }
-            tracing::warn!("Ignoring invalid semantic builtins cache");
+            return Ok(cached);
         }
 
-        let types = self.builtin_types_fresh().await?;
+        // This path also serves the first hover and completion. The normal
+        // diagnostic queue can be busy compiling an entire project.
+        let types = self.read_builtin_types(INTERACTIVE_QUEUE_WAIT).await?;
         super::cache::write_builtins(&self.version, &types);
 
         Ok(types)
@@ -1117,7 +1118,13 @@ impl SemanticBridge {
     /// This bypasses the disk cache for generators and live contract checks
     /// that must prove the current Microsoft DLL is the source of the result.
     pub async fn builtin_types_fresh(&self) -> Result<Vec<BuiltinType>, SemanticError> {
-        let result = self.call("builtins", serde_json::Value::Null).await?;
+        self.read_builtin_types(QUEUE_WAIT_LIMIT).await
+    }
+
+    async fn read_builtin_types(&self, wait: Duration) -> Result<Vec<BuiltinType>, SemanticError> {
+        let result = self
+            .call_with_limits("builtins", serde_json::Value::Null, wait, DEFAULT_TIMEOUT)
+            .await?;
         let types: Vec<BuiltinType> = Self::parse_response(result)?;
         validate_builtins(&types)?;
         Ok(types)
@@ -1209,8 +1216,8 @@ mod tests {
     /// A hover call waits at most `INTERACTIVE_QUEUE_WAIT` while another call,
     /// such as a project analysis, holds the bridge.
     #[tokio::test]
-    async fn a_hover_call_waits_for_a_held_bridge_at_most_two_seconds() {
-        assert_eq!(INTERACTIVE_QUEUE_WAIT, Duration::from_secs(2));
+    async fn interactive_requests_do_not_queue_behind_a_whole_project_compile() {
+        assert!(INTERACTIVE_QUEUE_WAIT <= Duration::from_millis(100));
         // The stub host can be built here. A call that got the gate would
         // fail with NotInitialized instead of Busy.
         #[cfg(not(feature = "semantic"))]
@@ -1350,12 +1357,14 @@ mod tests {
             name: "Text".to_string(),
             methods: vec![
                 BuiltinMethod {
+                    is_static: false,
                     name: "StrLen".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
                     documentation: "Returns the length of the string.".to_string(),
                 },
                 BuiltinMethod {
+                    is_static: false,
                     name: "CopyStr".to_string(),
                     parameters: vec![
                         MethodParameter {

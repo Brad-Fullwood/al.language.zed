@@ -18,9 +18,9 @@ use super::{BuiltinType, ErrorCodeInfo};
 /// OS NAME_MAX (typically 255). A pathological caller passing a multi-KB
 /// "version" string could otherwise build a filename the OS rejects.
 const MAX_SANITIZED_VERSION_LEN: usize = 64;
-/// Version 2: error codes have the message format of each code, where
-/// version 1 had an empty text for all of them.
-const CACHE_SCHEMA_VERSION: u32 = 2;
+/// Version 3 distinguishes static and instance methods and includes
+/// compiler system options and generic collections.
+const CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -172,7 +172,32 @@ fn write_cache<T: Serialize + ?Sized>(version: &str, name: &str, data: &T, count
 }
 
 pub fn read_builtins(version: &str) -> Option<Vec<BuiltinType>> {
-    read_cache(version, "builtins")
+    if let Some(types) = read_cache::<Vec<BuiltinType>>(version, "builtins") {
+        match super::bridge::validate_builtins(&types) {
+            Ok(()) => return Some(types),
+            Err(error) => warn!(%error, "Ignoring invalid built-in cache"),
+        }
+    }
+    bundled_builtins(version)
+}
+
+/// The first hover must not queue behind a project compilation on a fresh
+/// install. The compiler used to generate the property catalog also exports
+/// its type signatures. Other toolchains keep using their own live metadata.
+fn bundled_builtins(version: &str) -> Option<Vec<BuiltinType>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Catalog {
+        toolchain_version: String,
+        types: Vec<BuiltinType>,
+    }
+    const CATALOG: &[u8] = include_bytes!("../data/builtin_types.json");
+    let catalog: Catalog = serde_json::from_slice(CATALOG).ok()?;
+    if version != catalog.toolchain_version {
+        return None;
+    }
+    super::bridge::validate_builtins(&catalog.types).ok()?;
+    Some(catalog.types)
 }
 
 pub fn write_builtins(version: &str, types: &[BuiltinType]) {
@@ -203,10 +228,31 @@ mod tests {
     use crate::BuiltinMethod;
 
     #[test]
+    fn bundled_signatures_are_only_used_for_their_own_toolchain() {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../data/builtin_types.json")).unwrap();
+        let pinned = metadata["toolchainVersion"].as_str().unwrap();
+        assert!(!pinned.is_empty() && pinned != "unknown");
+        assert!(bundled_builtins(&format!("{pinned}.1")).is_none());
+        let types = bundled_builtins(pinned).expect("bundled types");
+        assert!(types.len() > 100);
+        let record = types.iter().find(|ty| ty.name == "TableClass").unwrap();
+        assert!(record.methods.iter().any(|method| {
+            method.name == "TestField" && !method.is_static && !method.parameters.is_empty()
+        }));
+        let text = types.iter().find(|ty| ty.name == "TextClass").unwrap();
+        assert!(text
+            .methods
+            .iter()
+            .any(|method| method.name == "CopyStr" && method.is_static));
+    }
+
+    #[test]
     fn test_builtins_cache_roundtrip() {
         let types = vec![BuiltinType {
             name: "Text".to_string(),
             methods: vec![BuiltinMethod {
+                is_static: false,
                 name: "StrLen".to_string(),
                 parameters: vec![],
                 return_type: Some("Integer".to_string()),

@@ -157,7 +157,7 @@ pub(crate) async fn initialize_workspace(
             info!(version = %tc.version, "Found AL toolchain");
             al_workspace::set_toolchain(&workspace, tc.clone()).await;
 
-            // Load builtins + error codes from disk cache (no bridge needed, <1ms)
+            // Load matching built-ins and cached error codes without starting the bridge.
             load_caches_from_disk(&workspace, &tc.version).await?;
         }
         Err(e) => {
@@ -592,7 +592,7 @@ async fn download_missing_symbols(
     }
 }
 
-/// Load builtins and error codes from disk cache (fast path, no bridge needed).
+/// Load built-ins from the cache or a matching bundled catalog and error codes from disk.
 ///
 /// Extracted from `AlServer::load_caches_from_disk` to be callable from the background init task.
 async fn load_caches_from_disk(
@@ -607,7 +607,7 @@ async fn load_caches_from_disk(
         if let Some(cached) = crate::semantic::cache::read_builtins(version) {
             info!(
                 count = cached.len(),
-                "Loaded built-in types from disk cache"
+                "Loaded built-in types without starting the compiler"
             );
             crate::semantic::set_builtins(workspace, cached, version);
         } else if poisoned_builtins {

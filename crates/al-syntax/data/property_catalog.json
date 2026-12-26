@@ -8563,5 +8563,402 @@
       "Travel",
       "Worksheets"
     ]
-  }
+  },
+  "triggers": {
+    "ActionModifyChange": [
+      "OnAfterAction",
+      "OnBeforeAction"
+    ],
+    "CodeunitObject": [
+      "OnAfterTestRun",
+      "OnBeforeTestRun",
+      "OnCheckPreconditionsPerCompany",
+      "OnCheckPreconditionsPerDatabase",
+      "OnInstallAppPerCompany",
+      "OnInstallAppPerDatabase",
+      "OnRun",
+      "OnUpgradePerCompany",
+      "OnUpgradePerDatabase",
+      "OnValidateUpgradePerCompany",
+      "OnValidateUpgradePerDatabase"
+    ],
+    "ControlModifyChange": [
+      "OnAfterAfterLookup",
+      "OnAfterValidate",
+      "OnAssistEdit",
+      "OnBeforeValidate",
+      "OnDrillDown",
+      "OnLookup"
+    ],
+    "Field": [
+      "OnLookup",
+      "OnValidate"
+    ],
+    "FieldModification": [
+      "OnAfterValidate",
+      "OnBeforeValidate"
+    ],
+    "PageAction": [
+      "OnAction"
+    ],
+    "PageExtensionObject": [
+      "OnAfterGetCurrRecord",
+      "OnAfterGetRecord",
+      "OnClosePage",
+      "OnDeleteRecord",
+      "OnInsertRecord",
+      "OnModifyRecord",
+      "OnNewRecord",
+      "OnOpenPage",
+      "OnPageBackgroundTaskCompleted",
+      "OnPageBackgroundTaskError",
+      "OnQueryClosePage"
+    ],
+    "PageField": [
+      "OnAfterLookup",
+      "OnAssistEdit",
+      "OnControlAddIn",
+      "OnDrillDown",
+      "OnLookup",
+      "OnValidate"
+    ],
+    "PageFileUploadAction": [
+      "OnAction"
+    ],
+    "PageObject": [
+      "OnAfterGetCurrRecord",
+      "OnAfterGetRecord",
+      "OnClosePage",
+      "OnDeleteRecord",
+      "OnFindRecord",
+      "OnInit",
+      "OnInsertRecord",
+      "OnModifyRecord",
+      "OnNewRecord",
+      "OnNextRecord",
+      "OnOpenPage",
+      "OnPageBackgroundTaskCompleted",
+      "OnPageBackgroundTaskError",
+      "OnQueryClosePage"
+    ],
+    "PageSystemAction": [
+      "OnAction"
+    ],
+    "QueryObject": [
+      "OnBeforeOpen"
+    ],
+    "ReportDataItem": [
+      "OnAfterGetRecord",
+      "OnPostDataItem",
+      "OnPreDataItem"
+    ],
+    "ReportExtensionModifyChange": [
+      "OnAfterAfterGetRecord",
+      "OnAfterPostDataItem",
+      "OnAfterPreDataItem",
+      "OnBeforeAfterGetRecord",
+      "OnBeforePostDataItem",
+      "OnBeforePreDataItem"
+    ],
+    "ReportExtensionObject": [
+      "OnPostReport",
+      "OnPreRendering",
+      "OnPreReport"
+    ],
+    "ReportObject": [
+      "OnInitReport",
+      "OnPostReport",
+      "OnPreRendering",
+      "OnPreReport"
+    ],
+    "RequestPage": [
+      "OnAfterGetCurrRecord",
+      "OnAfterGetRecord",
+      "OnClosePage",
+      "OnDeleteRecord",
+      "OnFindRecord",
+      "OnInit",
+      "OnInsertRecord",
+      "OnModifyRecord",
+      "OnNewRecord",
+      "OnNextRecord",
+      "OnOpenPage",
+      "OnPageBackgroundTaskCompleted",
+      "OnPageBackgroundTaskError",
+      "OnQueryClosePage"
+    ],
+    "RequestPageExtension": [
+      "OnAfterGetCurrRecord",
+      "OnAfterGetRecord",
+      "OnClosePage",
+      "OnDeleteRecord",
+      "OnInsertRecord",
+      "OnModifyRecord",
+      "OnNewRecord",
+      "OnOpenPage",
+      "OnQueryClosePage"
+    ],
+    "TableExtensionObject": [
+      "OnAfterDelete",
+      "OnAfterInsert",
+      "OnAfterModify",
+      "OnAfterRename",
+      "OnBeforeDelete",
+      "OnBeforeInsert",
+      "OnBeforeModify",
+      "OnBeforeRename",
+      "OnDelete",
+      "OnInsert",
+      "OnModify",
+      "OnRename"
+    ],
+    "TableObject": [
+      "OnDelete",
+      "OnInsert",
+      "OnModify",
+      "OnRename"
+    ],
+    "XmlPortFieldAttribute": [
+      "OnAfterAssignField",
+      "OnBeforePassField"
+    ],
+    "XmlPortFieldElement": [
+      "OnAfterAssignField",
+      "OnBeforePassField"
+    ],
+    "XmlPortObject": [
+      "OnInitXmlPort",
+      "OnPostXmlPort",
+      "OnPreXmlPort"
+    ],
+    "XmlPortTableElement": [
+      "OnAfterGetRecord",
+      "OnAfterInitRecord",
+      "OnAfterInsertRecord",
+      "OnAfterModifyRecord",
+      "OnBeforeInsertRecord",
+      "OnBeforeModifyRecord",
+      "OnPreXmlItem"
+    ],
+    "XmlPortTextAttribute": [
+      "OnAfterAssignVariable",
+      "OnBeforePassVariable"
+    ],
+    "XmlPortTextElement": [
+      "OnAfterAssignVariable",
+      "OnBeforePassVariable"
+    ]
+  },
+  "attributes": [
+    {
+      "name": "BusinessEvent",
+      "target": "Method"
+    },
+    {
+      "name": "Caption",
+      "target": "Method"
+    },
+    {
+      "name": "CommitBehavior",
+      "target": "Method"
+    },
+    {
+      "name": "ConfirmHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "ErrorBehavior",
+      "target": "Method"
+    },
+    {
+      "name": "EventSubscriber",
+      "owner": "Codeunit",
+      "target": "Method"
+    },
+    {
+      "name": "ExternalBusinessEvent",
+      "target": "Method"
+    },
+    {
+      "name": "FilterPageHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "HandlerFunctions",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "HttpClientHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "HyperlinkHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "InherentPermissions",
+      "target": "Method, Event"
+    },
+    {
+      "name": "IntegrationEvent",
+      "target": "Method"
+    },
+    {
+      "name": "InternalEvent",
+      "target": "Method"
+    },
+    {
+      "name": "MessageHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "ModalPageHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "NonDebuggable",
+      "target": "Method, Variable"
+    },
+    {
+      "name": "Obsolete",
+      "target": "Method, Variable, Event, DeclareMethod"
+    },
+    {
+      "name": "PageHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "RecallNotificationHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "ReportHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "RequestPageHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "RequiredPending",
+      "target": "Method"
+    },
+    {
+      "name": "RequiredPermissions",
+      "target": "Method"
+    },
+    {
+      "name": "RunOnClient",
+      "target": "Variable"
+    },
+    {
+      "name": "Scope",
+      "target": "Method"
+    },
+    {
+      "name": "SecurityFiltering",
+      "target": "Variable"
+    },
+    {
+      "name": "SendNotificationHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "ServiceEnabled",
+      "target": "Method"
+    },
+    {
+      "name": "SessionSettingsHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "StrMenuHandler",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "SuppressDispose",
+      "target": "Variable"
+    },
+    {
+      "name": "Test",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "TestDataSource",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "TestPermissions",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "TransactionModel",
+      "owner": "Codeunit",
+      "subtype": "Test",
+      "target": "Method"
+    },
+    {
+      "name": "TryFunction",
+      "target": "Method"
+    },
+    {
+      "name": "WithEvents",
+      "target": "Variable"
+    }
+  ],
+  "fieldTypes": [
+    "BigInteger",
+    "Blob",
+    "Boolean",
+    "Code",
+    "Date",
+    "DateFormula",
+    "DateTime",
+    "Decimal",
+    "Duration",
+    "Enum",
+    "Guid",
+    "Integer",
+    "Media",
+    "MediaSet",
+    "Option",
+    "RecordId",
+    "TableFilter",
+    "Text",
+    "Time"
+  ]
 }

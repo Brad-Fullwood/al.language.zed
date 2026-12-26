@@ -26,11 +26,10 @@ use url::Url;
 use crate::queries::Range;
 
 pub(crate) use access_path::{access_path_at, receiver_chain_before};
-pub(crate) use completion::{
-    completion_items_for_receiver, enum_completion_items, CompletionCandidate,
-    CompletionCandidateKind,
-};
-pub(crate) use fields::{field_name_at, find_field_under};
+#[cfg(test)]
+pub(crate) use completion::completion_items_for_receiver;
+pub(crate) use completion::{enum_completion_items, CompletionCandidate, CompletionCandidateKind};
+pub(crate) use fields::{field_header_at, find_field_under};
 pub(crate) use members::{
     resolve_builtin_overloads, resolve_expression_type, resolve_member, resolve_member_at,
 };

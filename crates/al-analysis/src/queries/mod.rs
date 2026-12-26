@@ -4,6 +4,7 @@
 //! al-lsp converts results to LSP types at the boundary.
 
 pub mod arch_lint;
+mod argument_completions;
 pub mod audit;
 pub(crate) mod binding;
 pub mod breaking_changes;

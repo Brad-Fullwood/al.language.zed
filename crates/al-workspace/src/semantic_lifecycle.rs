@@ -454,12 +454,14 @@ mod tests {
                 name: "Text".to_string(),
                 methods: vec![
                     BuiltinMethod {
+                        is_static: false,
                         name: "StrLen".to_string(),
                         parameters: vec![],
                         return_type: Some("Integer".to_string()),
                         documentation: "Returns length".to_string(),
                     },
                     BuiltinMethod {
+                        is_static: false,
                         name: "CopyStr".to_string(),
                         parameters: vec![
                             MethodParameter {
@@ -482,6 +484,7 @@ mod tests {
             BuiltinType {
                 name: "Record".to_string(),
                 methods: vec![BuiltinMethod {
+                    is_static: false,
                     name: "FindFirst".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -717,6 +720,7 @@ mod tests {
             BuiltinType {
                 name: "Alpha".to_string(),
                 methods: vec![BuiltinMethod {
+                    is_static: false,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Integer".to_string()),
@@ -727,6 +731,7 @@ mod tests {
             BuiltinType {
                 name: "Beta".to_string(),
                 methods: vec![BuiltinMethod {
+                    is_static: false,
                     name: "Compute".to_string(),
                     parameters: vec![],
                     return_type: Some("Decimal".to_string()),

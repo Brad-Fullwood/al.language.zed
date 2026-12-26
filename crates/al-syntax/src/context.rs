@@ -24,13 +24,10 @@ pub enum CompletionContext {
 /// literal and stays as it is. A prefix that ends in whitespace has no partial
 /// name, and a name inside a string literal or a comment is text.
 pub fn before_partial_member(prefix: &str) -> &str {
-    if prefix.ends_with(char::is_whitespace) {
-        return prefix;
-    }
     let stripped = match open_lexeme(prefix) {
         OpenLexeme::Code => prefix.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_'),
         OpenLexeme::QuotedIdentifier(start) => &prefix[..start],
-        OpenLexeme::Text => return prefix,
+        OpenLexeme::Text(_) => return prefix,
     };
     if stripped.len() == prefix.len() {
         return prefix;
@@ -57,34 +54,44 @@ enum OpenLexeme {
     /// A `"` quoted identifier still open, with the offset of its quote.
     QuotedIdentifier(usize),
     /// A string literal or a comment still open.
-    Text,
+    Text(usize),
 }
 
-/// Scan `line` from its start for string literals, quoted identifiers and
-/// comments. A doubled quote closes and reopens, which is the escape. A block
-/// comment opened on an earlier line is not seen.
+/// Use the same scanner as the formatter so an escaped quote inside an AL
+/// identifier never becomes the start of a replacement.
 fn open_lexeme(line: &str) -> OpenLexeme {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\'' => match line[index + 1..].find('\'') {
-                Some(at) => index += at + 2,
-                None => return OpenLexeme::Text,
-            },
-            b'"' => match line[index + 1..].find('"') {
-                Some(at) => index += at + 2,
-                None => return OpenLexeme::QuotedIdentifier(index),
-            },
-            b'/' if bytes.get(index + 1) == Some(&b'/') => return OpenLexeme::Text,
-            b'/' if bytes.get(index + 1) == Some(&b'*') => match line[index + 2..].find("*/") {
-                Some(at) => index += at + 4,
-                None => return OpenLexeme::Text,
-            },
-            _ => index += 1,
+    use crate::lexical::{LineScanner, SpanKind};
+    let mut scanner = LineScanner::new(line, false);
+    let Some(last) = scanner.by_ref().last() else {
+        return OpenLexeme::Code;
+    };
+    match last.kind {
+        SpanKind::String if !last.is_terminated() => {
+            if last.text.starts_with('"') {
+                OpenLexeme::QuotedIdentifier(last.start)
+            } else {
+                OpenLexeme::Text(last.start)
+            }
         }
+        SpanKind::LineComment => OpenLexeme::Text(last.start),
+        SpanKind::BlockComment if scanner.ends_in_block_comment() => OpenLexeme::Text(last.start),
+        _ => OpenLexeme::Code,
     }
-    OpenLexeme::Code
+}
+
+/// Byte offset of the opening quote of an unfinished AL name on this line.
+pub fn open_identifier_start(prefix: &str) -> Option<usize> {
+    match open_lexeme(prefix) {
+        OpenLexeme::QuotedIdentifier(start) => Some(start),
+        _ => None,
+    }
+}
+
+/// Byte offset of the closing quote, including the case where the editor
+/// paired it automatically. The argument starts at the opening quote.
+pub fn identifier_closing_quote(quoted: &str) -> Option<usize> {
+    let span = crate::lexical::LineScanner::new(quoted, false).next()?;
+    (span.text.starts_with('"') && span.is_terminated()).then(|| span.text.len() - 1)
 }
 
 pub fn detect_context(text: &str, position: Position) -> CompletionContext {
@@ -188,140 +195,168 @@ pub fn detect_context(text: &str, position: Position) -> CompletionContext {
     result
 }
 
+/// The part of the buffer before a UTF-16 editor position. Columns past
+/// the physical end of the line are clamped, out-of-range lines are absent.
+pub fn prefix_at(text: &str, line: u32, character: u32) -> Option<&str> {
+    let start = if line == 0 {
+        0
+    } else {
+        text.match_indices('\n').nth(line as usize - 1)?.0 + 1
+    };
+    let physical = text[start..].split(['\n', '\r']).next()?;
+    Some(&text[..start + crate::utf16_col_to_byte_offset(physical, character as usize)])
+}
+
+/// Return the source spelling of the last identifier, including any outer
+/// quotes. Only the trailing token is inspected, even in a large file.
+fn trailing_name(text: &str) -> &str {
+    if let Some(quoted) = text.strip_suffix('"') {
+        let mut quotes = quoted.rmatch_indices('"').map(|(at, _)| at).peekable();
+        while let Some(at) = quotes.next() {
+            if at == 0 || quotes.next_if_eq(&(at - 1)).is_none() {
+                return &text[at..];
+            }
+        }
+        return "";
+    }
+    let start = text
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .len();
+    &text[start..]
+}
+
 /// Extract the last identifier from a string (e.g., "Rec" from "x.Rec").
 pub fn extract_last_identifier(s: &str) -> &str {
-    let s = s.trim();
-    if let Some(stripped) = s.strip_suffix('"') {
-        if let Some(start) = stripped.rfind('"') {
-            return &stripped[start + 1..];
+    let name = trailing_name(s.trim_end());
+    if name.starts_with('"') {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    }
+}
+
+/// The innermost unfinished call. Keep the actual opening parenthesis and
+/// argument boundaries so signature help and completion use the same receiver
+/// after nested calls, line breaks, comments and quoted commas.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CallSite<'a> {
+    pub before_name: &'a str,
+    pub name: &'a str,
+    pub active_parameter: u32,
+    pub first_argument: &'a str,
+    pub current_argument: &'a str,
+}
+
+#[derive(Default)]
+struct OpenCall {
+    open: usize,
+    first_comma: Option<usize>,
+    argument_start: usize,
+    active: u32,
+    brackets: u32,
+}
+
+pub fn call_site(prefix: &str) -> Option<CallSite<'_>> {
+    use crate::lexical::{LineScanner, SpanKind};
+    let mut calls = Vec::<OpenCall>::new();
+    let mut block = false;
+    let mut offset = 0;
+    for line in prefix.split_inclusive('\n') {
+        let mut scanner = LineScanner::new(line, block);
+        for span in scanner.by_ref().filter(|span| span.kind == SpanKind::Code) {
+            for (index, byte) in span.text.bytes().enumerate() {
+                let at = offset + span.start + index;
+                match byte {
+                    b'(' => calls.push(OpenCall {
+                        open: at,
+                        argument_start: at + 1,
+                        ..Default::default()
+                    }),
+                    b')' => {
+                        calls.pop();
+                    }
+                    b';' | b'{' | b'}' => calls.clear(),
+                    b',' | b'[' | b']' => {
+                        let Some(call) = calls.last_mut() else {
+                            continue;
+                        };
+                        match byte {
+                            b'[' => call.brackets += 1,
+                            b']' => call.brackets = call.brackets.saturating_sub(1),
+                            _ if call.brackets == 0 => {
+                                call.first_comma.get_or_insert(at);
+                                call.active += 1;
+                                call.argument_start = at + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
+        block = scanner.ends_in_block_comment();
+        offset += line.len();
     }
-    // Find last word boundary. Iterate by character (not raw byte) so that
-    // multi-byte UTF-8 identifiers (e.g. "Mañana", "Città", "München") are
-    // handled correctly — casting a continuation byte to `char` would otherwise
-    // misclassify it and truncate the identifier.
-    let mut last_boundary_end = None;
-    for (byte_pos, ch) in s.char_indices() {
-        if !(ch.is_alphanumeric() || ch == '_') {
-            // Position just past this non-identifier char.
-            last_boundary_end = Some(byte_pos + ch.len_utf8());
-        }
+    let call = calls.pop()?;
+    let before_paren = prefix[..call.open].trim_end();
+    let name = trailing_name(before_paren);
+    if name.is_empty() {
+        return None;
     }
-    match last_boundary_end {
-        Some(pos) => &s[pos..],
-        None => s,
-    }
+    Some(CallSite {
+        before_name: before_paren[..before_paren.len() - name.len()].trim_end(),
+        name,
+        active_parameter: call.active,
+        first_argument: prefix[call.open + 1..call.first_comma.unwrap_or(prefix.len())].trim(),
+        current_argument: prefix[call.argument_start..].trim(),
+    })
 }
 
 /// Returns (function_name, active_parameter_index).
 pub fn find_call_context(prefix: &str) -> Option<(&str, u32)> {
-    // A cursor inside a string argument (`Call(X, 'GO|`) leaves an unclosed
-    // quote, which the backward scan below would take for a closing one.
-    // Everything from that quote on is part of the argument being typed.
-    let prefix = code_before_open_literal(prefix);
-    let bytes = prefix.as_bytes();
-    let mut paren_depth = 0i32;
-    let mut comma_count = 0u32;
-
-    // When we encounter a closing quote (`'` or `"`), skip backwards past the
-    // entire string literal (handling doubled-quote escapes) so that parens and
-    // commas inside strings are not counted.
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            // Single-quoted string — scan backwards to its opening `'`
-            b'\'' => {
-                // A doubled `''` is an escape sequence inside the string.
-                loop {
-                    if i == 0 {
-                        break;
-                    }
-                    i -= 1;
-                    if bytes[i] == b'\'' {
-                        // Check if this is an escaped pair: the character before it is also `'`
-                        if i > 0 && bytes[i - 1] == b'\'' {
-                            i -= 1; // consume both halves of the escape, keep scanning
-                        } else {
-                            break; // found the opening `'`
-                        }
-                    }
-                }
-            }
-            // Double-quoted identifier — scan backwards to its opening `"`
-            b'"' => loop {
-                if i == 0 {
-                    break;
-                }
-                i -= 1;
-                if bytes[i] == b'"' {
-                    if i > 0 && bytes[i - 1] == b'"' {
-                        i -= 1;
-                    } else {
-                        break;
-                    }
-                }
-            },
-            b')' => paren_depth += 1,
-            b'(' => {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                } else {
-                    let before_paren = prefix[..i].trim_end();
-                    let func_name = extract_trailing_identifier(before_paren)?;
-                    debug!(
-                        function = func_name,
-                        active_param = comma_count,
-                        "find_call_context: found"
-                    );
-                    return Some((func_name, comma_count));
-                }
-            }
-            b',' if paren_depth == 0 => {
-                comma_count += 1;
-            }
-            _ => {}
-        }
-    }
-
-    debug!("find_call_context: no call context found");
-    None
+    let call = call_site(prefix)?;
+    Some((extract_last_identifier(call.name), call.active_parameter))
 }
 
 /// `prefix` up to a string literal or quoted identifier still open at its
 /// end: the code a cursor inside that literal is in. Anything after the
 /// quote (a `.`, a `(`) is text, not code.
 pub fn code_before_open_literal(prefix: &str) -> &str {
-    &prefix[..unclosed_quote_start(prefix).unwrap_or(prefix.len())]
-}
-
-/// The byte offset of the quote that opens a literal or quoted identifier
-/// still open at the end of `line`. A doubled quote closes and reopens,
-/// which is exactly the escape.
-fn unclosed_quote_start(line: &str) -> Option<usize> {
-    let mut open: Option<(u8, usize)> = None;
-    for (index, byte) in line.bytes().enumerate() {
-        match (open, byte) {
-            (None, b'\'' | b'"') => open = Some((byte, index)),
-            (Some((quote, _)), _) if byte == quote => open = None,
-            _ => {}
-        }
-    }
-    open.map(|(_, index)| index)
-}
-
-fn extract_trailing_identifier(s: &str) -> Option<&str> {
-    let result = extract_last_identifier(s);
-    if result.is_empty() {
-        None
-    } else {
-        Some(result)
+    match open_lexeme(prefix) {
+        OpenLexeme::QuotedIdentifier(start) | OpenLexeme::Text(start) => &prefix[..start],
+        OpenLexeme::Code => prefix,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multiline_call_tracks_the_receiver_and_the_current_argument() {
+        let text = r#"R."Get ""item"""(
+    "No.,", // (,)
+    Other(A, B), /* ,(
+    ) */ Arr[i,j],
+    '😺,('"#;
+        let site = call_site(text).unwrap();
+        assert_eq!(site.name, r#""Get ""item""""#);
+        assert_eq!(site.before_name, "R.");
+        assert_eq!(site.active_parameter, 3);
+        assert_eq!(site.first_argument, r#""No.,""#);
+        assert_eq!(site.current_argument, "'😺,('");
+        assert!(call_site("Old(42;\n  NewName").is_none());
+        assert!(call_site("Done(1); // Bad(").is_none());
+    }
+
+    #[test]
+    fn quoted_member_prefix_can_end_in_space_or_contain_escaped_quotes() {
+        assert_eq!(before_partial_member(r#"R."No. "#), "R.");
+        assert_eq!(before_partial_member(r#"R."A ""b"" c."#), "R.");
+        assert_eq!(open_identifier_start(r#"/* " */ R."A ""b"" c."#), Some(10));
+        assert_eq!(open_identifier_start(r#"Message(' " '); // ""#), None);
+    }
 
     #[test]
     fn a_cursor_inside_a_string_argument_is_still_in_the_call() {

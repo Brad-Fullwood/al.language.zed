@@ -66,6 +66,14 @@ const FIELD_ARGUMENTS: &[(&str, bool)] = &[
     ("Validate", false),
 ];
 
+/// The same binding rule applies while a field name is only partially
+/// typed and the call has no expression node yet.
+pub fn takes_field_argument(method: &str, index: u32) -> bool {
+    FIELD_ARGUMENTS
+        .iter()
+        .any(|(name, every)| method.is_identifier(name) && (index == 0 || *every))
+}
+
 /// Properties whose value is an expression that can call a procedure. The
 /// compiler takes one in `Visible` and `Enabled` of an action and a part, and
 /// refuses it in those of a field. The other properties take literals.
@@ -125,6 +133,22 @@ pub fn is_name_node(node: Node) -> bool {
             | "property_keyword"
             | "keyword"
     )
+}
+
+/// An occurrence that may bind to a declared name. The grammar also
+/// classifies legitimate identifiers like `Value` and `OutStream` as
+/// keywords. Only a name slot or an expression makes those a candidate:
+/// the two occurrences in `OutStream: OutStream` have different roles.
+pub fn is_identifier_occurrence(node: Node) -> bool {
+    match node.kind() {
+        "identifier" | "quoted_identifier" | "name" | "name_or_keyword" => true,
+        "object_keyword" | "type_keyword" | "metadata_keyword" | "property_keyword" | "keyword"
+        | "kw_function" => node.parent().is_some_and(|parent| {
+            matches!(parent.kind(), "name_or_keyword" | "primary_expression")
+                && parent.byte_range() == node.byte_range()
+        }),
+        _ => false,
+    }
 }
 
 /// The widest name node with the span of `node`.
@@ -263,10 +287,7 @@ pub fn field_argument<'a>(node: Node<'a>, source: &[u8]) -> Option<FieldArgument
         _ => return None,
     };
     let method = node_text_clean(method, source)?;
-    FIELD_ARGUMENTS
-        .iter()
-        .any(|(name, every)| method.is_identifier(name) && (first || *every))
-        .then_some(FieldArgument { method, call })
+    takes_field_argument(&method, u32::from(!first)).then_some(FieldArgument { method, call })
 }
 
 /// A record whose members a bare name finds without naming the record.
@@ -335,15 +356,30 @@ fn extended_object(extension: Node, source: &[u8]) -> Option<String> {
     Some(name.rsplit('.').next().unwrap_or(&name).to_string())
 }
 
-/// The table of a `dataitem(Name; Table)` section.
-fn dataitem_table(section: Node, source: &[u8]) -> Option<String> {
+/// The declaration name and referenced table in `dataitem(Name; Table)`.
+/// Keep the final component of a namespace-qualified table reference.
+pub(crate) fn dataitem_declaration<'a>(
+    section: Node<'a>,
+    source: &[u8],
+) -> Option<(Node<'a>, String)> {
     if !section_keyword(section, source)?.is_identifier("dataitem") {
         return None;
     }
-    let table = after_first_semicolon(section_head(section)?)
-        .into_iter()
-        .rfind(|child| child.is_named() && child.kind() != "semicolon")?;
-    node_text_clean(table, source)
+    let head = section_head(section)?;
+    let mut cursor = head.walk();
+    let mut tokens = head
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    let name = tokens.next()?;
+    if name.kind() == "semicolon" || tokens.next()?.kind() != "semicolon" {
+        return None;
+    }
+    let table = tokens.last()?;
+    Some((name, node_text_clean(table, source)?))
+}
+
+fn dataitem_table(section: Node, source: &[u8]) -> Option<String> {
+    dataitem_declaration(section, source).map(|(_, table)| table)
 }
 
 fn section_keyword<'s>(section: Node, source: &'s [u8]) -> Option<&'s str> {

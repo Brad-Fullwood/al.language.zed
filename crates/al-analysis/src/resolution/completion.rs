@@ -14,11 +14,11 @@ use al_workspace::{Workspace, WorkspaceStateError};
 use crate::queries::{AlSymbolKind, Position};
 
 use super::fields::{field_decl_nodes, parse_field_node};
-use super::members::{builtin_for, composed_members_for, RECORD_SYSTEM_FIELDS};
+use super::members::{builtin_for, builtin_methods, composed_members_for, RECORD_SYSTEM_FIELDS};
 use super::type_text::{
-    extract_doc_comment, format_builtin_signature, format_method_signature, format_type_detail,
+    doc_comment_at, format_builtin_signature, format_method_signature, format_type_detail,
 };
-use super::workspace_objects::{receiver_object, workspace_extensions_of};
+use super::workspace_objects::visit_receiver_sources;
 use super::xml_doc::format_xml_doc;
 use super::ResolvedType;
 
@@ -101,6 +101,7 @@ fn proc_docs_for_file(path: &Path, generation: u64, symbols: &[String]) -> ProcD
     let mut map = std::collections::HashMap::new();
     if let Ok(content) = std::fs::read_to_string(path) {
         let result = al_syntax::AlParser::parse_quick_with_symbols(&content, symbols);
+        let lines = al_syntax::SourceLines::new(content.as_bytes());
         for symbol in al_syntax::extract_document_symbols(&result.tree, &content) {
             let Some(children) = symbol.children else {
                 continue;
@@ -109,8 +110,7 @@ fn proc_docs_for_file(path: &Path, generation: u64, symbols: &[String]) -> ProcD
                 if !crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)) {
                     continue;
                 }
-                if let Some(doc) =
-                    extract_doc_comment(&content, child.selection_range.start.line as usize)
+                if let Some(doc) = doc_comment_at(&lines, child.selection_range.start.line as usize)
                 {
                     map.entry(child.name.identifier_key())
                         .or_insert_with(|| format_xml_doc(&doc));
@@ -159,12 +159,17 @@ fn manifest_symbols(
 /// file the package ships for it (the same sources go-to-definition opens).
 /// Empty when the package ships none, and completion then shows no
 /// documentation.
-fn symbol_package_proc_docs(workspace: &Workspace, object_name: &str) -> Vec<ProcDocs> {
+fn symbol_package_proc_docs(
+    workspace: &Workspace,
+    object_name: &str,
+    al_type: &str,
+) -> Vec<ProcDocs> {
     let generation = workspace.symbols.package_generation();
     workspace
         .symbols
         .get_by_name(object_name)
         .into_iter()
+        .filter(|entry| super::members::package_object_matches(entry.kind, al_type))
         .filter_map(|entry| {
             let path = crate::queries::virtual_file_path(workspace, &entry)?;
             let symbols = manifest_symbols(workspace, &entry);
@@ -197,9 +202,35 @@ fn proc_doc(docs: &[ProcDocs], name: &str) -> Option<String> {
 /// `workspace_field_items`). Moving it would force those internals to `pub(crate)`
 /// and split two tightly-coupled resolution calls across the layer boundary —
 /// increasing coupling, not reducing it.
+#[cfg(test)]
 pub(crate) fn completion_items_for_receiver(
     workspace: &Workspace,
     receiver: &ResolvedType,
+) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
+    completion_items_at(workspace, receiver, None)
+}
+
+pub(crate) fn completion_items_at(
+    workspace: &Workspace,
+    receiver: &ResolvedType,
+    caller: Option<(&url::Url, Position)>,
+) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
+    member_items(workspace, receiver, caller, false)
+}
+
+/// Field designators never need method documentation or compiler metadata.
+pub(crate) fn field_items(
+    workspace: &Workspace,
+    receiver: &ResolvedType,
+) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
+    member_items(workspace, receiver, None, true)
+}
+
+fn member_items(
+    workspace: &Workspace,
+    receiver: &ResolvedType,
+    caller: Option<(&url::Url, Position)>,
+    fields_only: bool,
 ) -> Result<Vec<CompletionCandidate>, WorkspaceStateError> {
     tracing::debug!(
         receiver = %receiver.type_name,
@@ -212,19 +243,40 @@ pub(crate) fn completion_items_for_receiver(
     let mut workspace_fields = 0usize;
     let mut index_methods = 0usize;
     let mut index_fields = 0usize;
-    let mut builtin_methods = 0usize;
+    let mut builtin_count = 0usize;
 
     if let Some(subtype) = receiver.type_subtype.as_deref() {
-        if let Some((path, _)) = receiver_object(workspace, None, subtype, &receiver.type_name) {
-            if let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) {
-                let resolver = al_syntax::TypeResolver::new(&tree, &file_text);
-                for var in resolver.variables_at(Position::default().into()) {
-                    if var.scope != al_syntax::VariableScope::Global {
-                        continue;
-                    }
+        visit_receiver_sources(workspace, receiver, caller, |source| {
+            if receiver.type_name.eq_ignore_ascii_case("Record") {
+                let within = source.range.start_byte..source.range.end_byte;
+                let fields = workspace_field_items_where(source.text, source.tree, |node| {
+                    within.contains(&node.start_byte())
+                });
+                workspace_fields += fields.len();
+                items.extend(fields);
+            }
+            if fields_only {
+                return;
+            }
+            let lines = al_syntax::SourceLines::new(source.text.as_bytes());
+            if !source.external {
+                let resolver = al_syntax::TypeResolver::new(source.tree, source.text);
+                let start = source.range.start_point;
+                let position = al_syntax::SyntaxPosition {
+                    line: start.row as u32,
+                    character: al_syntax::byte_col_to_utf16_col(
+                        lines.line(start.row),
+                        start.column,
+                    ),
+                };
+                for var in resolver
+                    .variables_at(position)
+                    .into_iter()
+                    .filter(|var| var.scope == al_syntax::VariableScope::Global)
+                {
                     workspace_vars += 1;
                     items.push(CompletionCandidate {
-                        label: var.name.clone(),
+                        label: var.name,
                         kind: CompletionCandidateKind::Variable,
                         detail: Some(format_type_detail(
                             &var.type_name,
@@ -235,42 +287,31 @@ pub(crate) fn completion_items_for_receiver(
                         sort_text: None,
                     });
                 }
-
-                for symbol in al_syntax::extract_document_symbols(&tree, &file_text) {
-                    if let Some(children) = symbol.children {
-                        for child in children {
-                            if crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)) {
-                                workspace_symbols += 1;
-                                let documentation = extract_doc_comment(
-                                    &file_text,
-                                    child.selection_range.start.line as usize,
-                                )
-                                .map(|d| format_xml_doc(&d));
-                                items.push(CompletionCandidate {
-                                    label: child.name,
-                                    kind: CompletionCandidateKind::Method,
-                                    detail: child.detail,
-                                    documentation,
-                                    insert_text: None,
-                                    sort_text: None,
-                                });
-                            }
-                        }
-                    }
-                }
-
-                let field_items = workspace_field_items(&file_text, &tree);
-                workspace_fields = field_items.len();
-                for field in field_items {
-                    items.push(field);
-                }
             }
-        }
+            for child in source.procedures(None) {
+                workspace_symbols += 1;
+                let documentation =
+                    doc_comment_at(&lines, child.selection_range.start.line as usize)
+                        .map(|d| format_xml_doc(&d));
+                items.push(CompletionCandidate {
+                    label: child.name.clone(),
+                    kind: CompletionCandidateKind::Method,
+                    detail: child.detail.clone(),
+                    documentation,
+                    insert_text: None,
+                    sort_text: None,
+                });
+            }
+        });
 
-        let pkg_docs = symbol_package_proc_docs(workspace, subtype);
-        for members in composed_members_for(workspace, subtype) {
+        let pkg_docs = if fields_only {
+            Vec::new()
+        } else {
+            symbol_package_proc_docs(workspace, subtype, &receiver.type_name)
+        };
+        for members in composed_members_for(workspace, subtype, &receiver.type_name) {
             for method in &members.methods {
-                if method.is_local {
+                if fields_only || method.is_local {
                     continue;
                 }
                 index_methods += 1;
@@ -299,15 +340,6 @@ pub(crate) fn completion_items_for_receiver(
                 });
             }
         }
-
-        for (path, object_range) in workspace_extensions_of(workspace, &receiver.type_name, subtype)
-        {
-            let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) else {
-                continue;
-            };
-            workspace_symbols +=
-                extension_member_items(&file_text, &tree, object_range, &mut items);
-        }
     }
 
     if receiver.type_name.eq_ignore_ascii_case("Record") && receiver.type_subtype.is_some() {
@@ -323,6 +355,11 @@ pub(crate) fn completion_items_for_receiver(
         }
     }
 
+    if fields_only {
+        quote_member_names(&mut items);
+        return Ok(items);
+    }
+
     let cache = workspace
         .semantic_cache
         .read()
@@ -330,12 +367,12 @@ pub(crate) fn completion_items_for_receiver(
             component: "semantic_cache",
         })?;
     if let Some(builtin) = builtin_for(&cache, receiver) {
-        for method in &builtin.methods {
-            builtin_methods += 1;
+        for method in builtin_methods(builtin, receiver) {
+            builtin_count += 1;
             items.push(CompletionCandidate {
                 label: method.name.clone(),
                 kind: CompletionCandidateKind::Method,
-                detail: Some(format_builtin_signature(method)),
+                detail: Some(format_builtin_signature(&method)),
                 documentation: if method.documentation.is_empty() {
                     None
                 } else {
@@ -348,7 +385,7 @@ pub(crate) fn completion_items_for_receiver(
     }
     drop(cache);
 
-    if builtin_methods == 0 && receiver.type_name.eq_ignore_ascii_case("Record") {
+    if builtin_count == 0 && receiver.type_name.eq_ignore_ascii_case("Record") {
         // The semantic cache carries `TableClass` only once a Microsoft AL
         // toolchain has been found and its metadata extracted. An editor
         // install usually has no toolchain, and `Customer.` then offered the
@@ -358,7 +395,7 @@ pub(crate) fn completion_items_for_receiver(
         // supplies signatures, and its entries are added first, so dedup keeps
         // them.
         for name in al_syntax::language_data::record_methods() {
-            builtin_methods += 1;
+            builtin_count += 1;
             items.push(CompletionCandidate {
                 label: name.clone(),
                 kind: CompletionCandidateKind::Method,
@@ -377,7 +414,7 @@ pub(crate) fn completion_items_for_receiver(
         workspace_fields,
         index_methods,
         index_fields,
-        builtin_methods,
+        builtin_methods = builtin_count,
         total = items.len(),
         "completion_items_for_receiver: done"
     );
@@ -408,62 +445,71 @@ pub(crate) fn enum_completion_items(
         .unwrap_or(&enum_type.type_name);
     tracing::debug!(enum_name = %enum_name, type_name = %enum_type.type_name, "enum_completion_items: start");
 
+    // `Action::OK` and a variable declared as `Enum "Action"` are
+    // different types. Do not let composed package values hide the system
+    // option, or leak system values into a declared application enum.
+    if enum_type.type_subtype.is_none() {
+        let cache = workspace
+            .semantic_cache
+            .read()
+            .map_err(|_| WorkspaceStateError::Poisoned {
+                component: "semantic_cache",
+            })?;
+        if let Some(bt) = cache
+            .get_type(enum_name)
+            .filter(|bt| !bt.enum_values.is_empty())
+        {
+            let mut values: Vec<_> = bt
+                .enum_values
+                .iter()
+                .map(|value| CompletionCandidate {
+                    label: value.clone(),
+                    kind: CompletionCandidateKind::EnumMember,
+                    detail: Some(format!("{}::{}", bt.name, value)),
+                    documentation: None,
+                    insert_text: None,
+                    sort_text: None,
+                })
+                .collect();
+            quote_member_names(&mut values);
+            return Ok(values);
+        }
+    }
+
     let mut items = Vec::new();
     let mut workspace_values = 0usize;
     let mut index_values = 0usize;
-    let mut builtin_values = 0usize;
 
-    if let Some(path) = workspace
-        .file_index
-        .object_path_of_kind(enum_name, &["enum", "enumextension"])
-    {
-        if let Some((file_text, tree)) = workspace.file_index.get_cached_parse(&path) {
-            for symbol in al_syntax::extract_document_symbols(&tree, &file_text) {
-                if !symbol.name.is_identifier(enum_name) {
-                    continue;
-                }
-                if let Some(children) = symbol.children {
-                    for child in children {
-                        if AlSymbolKind::from(child.kind) == AlSymbolKind::EnumMember {
-                            workspace_values += 1;
-                            items.push(CompletionCandidate {
-                                label: child.name,
-                                kind: CompletionCandidateKind::EnumMember,
-                                detail: child.detail,
-                                documentation: None,
-                                insert_text: None,
-                                sort_text: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Check package symbol index. Use the composed view so values added by
-    // EnumExtension objects (indexed under their own names) are included.
-    let mut composed_enum_values: Vec<al_symbols::EnumValueSymbol> = Vec::new();
-    if let Some(composed) = workspace
-        .symbols
-        .get_composed_cached(al_symbols::ObjectKind::Enum, enum_name)
-    {
-        composed_enum_values = composed.all_enum_values.clone();
-    }
-    // Fall back to (or add) raw entries for any matching EnumExtension that
-    // shares the queried name and isn't covered by a base enum composition.
-    if composed_enum_values.is_empty() {
-        for entry in workspace.symbols.get_by_name(enum_name) {
-            if !matches!(
-                entry.kind,
-                al_symbols::ObjectKind::Enum | al_symbols::ObjectKind::EnumExtension
-            ) {
+    // Read the current file index, just like definition. An enum extension
+    // is filed under its own name and can change before package composition
+    // is refreshed.
+    let receiver = ResolvedType {
+        type_name: "Enum".into(),
+        type_subtype: Some(enum_name.into()),
+    };
+    visit_receiver_sources(workspace, &receiver, None, |source| {
+        for child in source.children() {
+            if AlSymbolKind::from(child.kind) != AlSymbolKind::EnumMember {
                 continue;
             }
-            composed_enum_values.extend(entry.enum_values.iter().cloned());
+            workspace_values += 1;
+            items.push(CompletionCandidate {
+                label: child.name.clone(),
+                kind: CompletionCandidateKind::EnumMember,
+                detail: child.detail.clone(),
+                documentation: None,
+                insert_text: None,
+                sort_text: None,
+            });
         }
-    }
-    for value in &composed_enum_values {
+    });
+
+    // Package composition may still contain workspace values from before
+    // an edit. Use the same filtered view as member hover and completion.
+    for value in composed_members_for(workspace, enum_name, "Enum")
+        .into_iter()
+        .flat_map(|members| members.enum_values)
+    {
         index_values += 1;
         items.push(CompletionCandidate {
             label: value.name.clone(),
@@ -475,36 +521,10 @@ pub(crate) fn enum_completion_items(
         });
     }
 
-    // Check builtin types for system enums (e.g., TextEncoding, WebServiceActionResultCode)
-    if items.is_empty() {
-        let cache = workspace
-            .semantic_cache
-            .read()
-            .map_err(|_| WorkspaceStateError::Poisoned {
-                component: "semantic_cache",
-            })?;
-        if let Some(bt) = cache.get_type(enum_name) {
-            if !bt.enum_values.is_empty() {
-                for value in &bt.enum_values {
-                    builtin_values += 1;
-                    items.push(CompletionCandidate {
-                        label: value.clone(),
-                        kind: CompletionCandidateKind::EnumMember,
-                        detail: Some(format!("{}::{}", bt.name, value)),
-                        documentation: None,
-                        insert_text: None,
-                        sort_text: None,
-                    });
-                }
-            }
-        }
-    }
-
     tracing::debug!(
         enum_name = %enum_name,
         workspace_values,
         index_values,
-        builtin_values,
         total = items.len(),
         "enum_completion_items: done"
     );
@@ -512,45 +532,7 @@ pub(crate) fn enum_completion_items(
     Ok(items)
 }
 
-/// The procedures and fields a workspace extension object declares, read from
-/// its source: the object of `tree` that starts at `object_range`. Returns how
-/// many it added.
-fn extension_member_items(
-    content: &str,
-    tree: &tree_sitter::Tree,
-    object_range: tree_sitter::Range,
-    items: &mut Vec<CompletionCandidate>,
-) -> usize {
-    let before = items.len();
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let Some(object) = root
-        .children(&mut cursor)
-        .find(|object| object.start_byte() == object_range.start_byte)
-    else {
-        return 0;
-    };
-    for symbol in al_syntax::extract_document_symbols_under(object, content) {
-        for child in symbol.children.into_iter().flatten() {
-            if crate::queries::is_procedure_symbol(AlSymbolKind::from(child.kind)) {
-                items.push(CompletionCandidate {
-                    label: child.name,
-                    kind: CompletionCandidateKind::Method,
-                    detail: child.detail,
-                    documentation: None,
-                    insert_text: None,
-                    sort_text: None,
-                });
-            }
-        }
-    }
-    let within = object_range.start_byte..object_range.end_byte;
-    items.extend(workspace_field_items_where(content, tree, |node| {
-        within.contains(&node.start_byte())
-    }));
-    items.len() - before
-}
-
+#[cfg(test)]
 fn workspace_field_items(content: &str, tree: &tree_sitter::Tree) -> Vec<CompletionCandidate> {
     workspace_field_items_where(content, tree, |_| true)
 }
@@ -722,6 +704,7 @@ mod tests {
             vec![al_semantic::BuiltinType {
                 name: "TableClass".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
+                    is_static: false,
                     name: "FindSet".to_string(),
                     parameters: Vec::new(),
                     return_type: Some("Boolean".to_string()),
@@ -747,6 +730,37 @@ mod tests {
             Some("Finds a set of records"),
             "the cache entry must be the one kept"
         );
+    }
+
+    #[test]
+    fn enum_completion_follows_edits_to_just_the_target_extension() {
+        let ws = Workspace::new();
+        ws.file_index.add_file(
+            PathBuf::from("/test/Color.al"),
+            "enum 51100 Color { Extensible = true; value(0; Red) { } }".into(),
+        );
+        let receiver = ResolvedType {
+            type_name: "Enum".into(),
+            type_subtype: Some("Color".into()),
+        };
+        let path = PathBuf::from("/test/Colors.al");
+        for name in ["Blue", "Sea Green"] {
+            ws.file_index.add_file(
+                path.clone(),
+                format!(
+                    r#"enumextension 51101 Extra extends Color {{ value(51101; "{name}") {{ }} }}
+enumextension 51102 Wrong extends Shape {{ value(51102; Circle) {{ }} }}"#
+                ),
+            );
+            let items = enum_completion_items(&ws, &receiver);
+            let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+            assert_eq!(labels, ["Red", name]);
+        }
+        ws.file_index
+            .add_file(path, "enumextension 51101 Extra extends Color { }".into());
+        let items = enum_completion_items(&ws, &receiver);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Red");
     }
 
     #[test]

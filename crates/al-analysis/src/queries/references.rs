@@ -39,6 +39,9 @@ fn references_with(
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(Vec::new());
     };
+    if !al_syntax::binding::is_identifier_occurrence(node) && node.kind() != "string" {
+        return Ok(Vec::new());
+    }
     let Some(clean_name) = super::node_clean_name(node, text.as_bytes()) else {
         return Ok(Vec::new());
     };

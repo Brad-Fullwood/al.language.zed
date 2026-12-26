@@ -817,6 +817,56 @@ mod workspace_init_state_tests {
     use super::*;
 
     #[tokio::test]
+    async fn catalog_values_are_available_while_project_symbols_are_still_loading() {
+        let (service, _socket) = LspService::new(AlLsp::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///proj/Demo.Table.al").unwrap();
+        let line = "    dataclassification = ";
+        server
+            .workspace
+            .documents
+            .open(
+                uri.clone(),
+                format!("table 50100 Demo\n{{\n{line};\n    LookupPageId = ;\n}}"),
+            )
+            .unwrap();
+        let request = |line, character| {
+            server.completion(CompletionParams {
+                text_document_position: TextDocumentPositionParams::new(
+                    TextDocumentIdentifier::new(uri.clone()),
+                    Position::new(line, character),
+                ),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            })
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            request(2, line.len() as u32),
+        )
+        .await
+        .expect("catalog does not need a ready index")
+        .unwrap();
+        let Some(CompletionResponse::Array(items)) = result else {
+            panic!("expected the compiler's DataClassification list");
+        };
+        assert_eq!(items.len(), 7);
+        assert!(items.iter().any(|item| item.label == "CustomerContent"));
+        let lookup = request(3, "    LookupPageId = ".len() as u32);
+        tokio::pin!(lookup);
+        tokio::select! {
+            biased;
+            early = &mut lookup => panic!("page completions need the index: {early:?}"),
+            _ = tokio::task::yield_now() => (),
+        }
+        server
+            .workspace_init_state
+            .send_replace(WorkspaceInitState::Failed("unreadable".into()));
+        assert!(lookup.await.unwrap_err().message.contains("unreadable"));
+    }
+
+    #[tokio::test]
     async fn ready_state_releases_requests() {
         let (service, _socket) = LspService::new(AlLsp::new);
         service

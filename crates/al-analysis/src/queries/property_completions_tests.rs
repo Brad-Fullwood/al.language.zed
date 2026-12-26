@@ -342,3 +342,177 @@ fn an_equals_sign_in_code_is_still_code() {
     );
     assert!(has(&items, "ClearAll"), "code lost its built-in functions");
 }
+
+#[test]
+fn subtype_and_scope_positions_only_offer_the_requested_kind() {
+    let workspace = workspace_with_objects();
+    for (word, name) in [
+        ("Record", "Customer"),
+        ("Page", "Customer List"),
+        ("TestPage", "Customer List"),
+        ("Report", "Customer Listing"),
+        ("TestRequestPage", "Customer Listing"),
+        ("Codeunit", "Sales-Post"),
+    ] {
+        for code in [
+            format!("codeunit 1 Demo {{ var C: {word} <|>; }}"),
+            format!("codeunit 1 Demo {{ procedure P(C: {word} <|>) begin end; }}"),
+        ] {
+            assert_eq!(labels(&complete_in(&workspace, &code)), [name], "{code}");
+        }
+    }
+    for (kind, expected) in [
+        ("Database", "Customer"),
+        ("Page", "Customer List"),
+        ("Report", "Customer Listing"),
+        ("Codeunit", "Sales-Post"),
+    ] {
+        let code =
+            format!("codeunit 1 Demo {{ trigger OnRun() begin Message('%1', {kind}::<|>); end; }}");
+        assert_eq!(labels(&complete_in(&workspace, &code)), [expected]);
+    }
+    for code in [
+        "pageextension 50100 Extra extends <|>",
+        "pageextension 50100 Extra extends \"Customer L<|>",
+    ] {
+        assert_eq!(labels(&complete_in(&workspace, code)), ["Customer List"]);
+    }
+}
+
+#[test]
+fn object_positions_offer_the_complete_kind_and_escape_the_inserted_name() {
+    use al_symbols::{ObjectKind, SymbolEntry};
+    let workspace = Workspace::new();
+    let mut symbols: Vec<_> = (1..=90)
+        .map(|id| SymbolEntry {
+            kind: ObjectKind::Table,
+            id,
+            name: format!("A{id}"),
+            ..Default::default()
+        })
+        .collect();
+    for (kind, name) in [
+        (ObjectKind::Table, "Vendor"),
+        (ObjectKind::Table, "Test \"Doc\" Log"),
+        (ObjectKind::Enum, "Fleet Type"),
+        (ObjectKind::Interface, "Sender"),
+        (ObjectKind::Query, "My Query"),
+        (ObjectKind::XmlPort, "My Import"),
+    ] {
+        symbols.push(SymbolEntry {
+            kind,
+            id: 100,
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    workspace.symbols.add_entries_owned(symbols);
+    let tables = complete_in(&workspace, "codeunit 1 Demo { var T: Record <|> }");
+    assert_eq!(tables.len(), 92);
+    assert!(has(&tables, "Vendor"));
+    assert_eq!(
+        tables
+            .iter()
+            .find(|item| item.label.starts_with("Test "))
+            .unwrap()
+            .insert_text
+            .as_deref(),
+        Some("\"Test \"\"Doc\"\" Log\"")
+    );
+    for (kind, expected) in [
+        ("Enum", "Fleet Type"),
+        ("Interface", "Sender"),
+        ("Query", "My Query"),
+        ("XmlPort", "My Import"),
+    ] {
+        let code = format!("codeunit 1 Demo {{ var X: {kind} \"<|> }}");
+        let items = complete_in(&workspace, &code);
+        assert_eq!(labels(&items), [expected]);
+        assert_eq!(items[0].insert_text, None, "already quoted");
+    }
+    assert_eq!(
+        labels(&complete_in(&workspace, "codeunit 1 Demo implements <|>")),
+        ["Sender"]
+    );
+}
+
+#[test]
+fn no_completion_in_literals_comments_or_new_names() {
+    for code in [
+        "table 50100 <|>",
+        "table 50100 T { fields { field(1; <|>; Text[50]) { } } }",
+        "codeunit 50100 Demo { procedure <|>() begin end; }",
+        "codeunit 50100 Demo { var Val<|>: Text; }",
+        "codeunit 50100 Demo { procedure Run(Value: Integer)\nvar\n    <|>\nbegin end; }",
+        "codeunit 50100 Demo { procedure Run(var Dest<|>: Integer) begin end; }",
+        "page 50100 Demo { protected var\n    First<|>: Integer; }",
+        "codeunit 50100 Demo { var L: Label 'can''t <|>'; }",
+        "codeunit 50100 Demo { trigger OnRun() begin Message('abc.<|>'); end; }",
+        "codeunit 50100 Demo { trigger OnRun() begin // A <|>\nend; }",
+        "codeunit 50100 Demo { trigger OnRun() begin /* A\nRec.<|> */ end; }",
+        "page 50100 P { // Caption = <|>\n}",
+        "table 50100 T { Caption = 'abc.<|>'; }",
+    ] {
+        let items = complete(code);
+        assert!(items.is_empty(), "{code}: {} items", items.len());
+    }
+    let items =
+        complete("codeunit 1 C { trigger OnRun() begin Message('it''s OK'); /* text */ <|> end; }");
+    assert!(has(&items, "Message"));
+    assert!(has(&items, "true") && has(&items, "false"));
+}
+
+#[test]
+fn field_type_triggers_and_attributes_come_from_the_compiler() {
+    let items = complete("table 50100 T { fields { field(1; Name; <|>) {} } }");
+    assert!(has(&items, "Text") && has(&items, "Enum") && has(&items, "Code"));
+    assert!(!has(&items, "Page"));
+    assert_no_globals(&items, "field type");
+    for (code, yes, no) in [
+        (
+            "codeunit 50100 Demo { trigger <|>",
+            "OnRun",
+            "OnInstallAppPerCompany",
+        ),
+        (
+            "codeunit 50100 Demo { Subtype = Install; trigger <|>",
+            "OnInstallAppPerCompany",
+            "OnRun",
+        ),
+        ("table 50100 T { trigger OnIn<|>", "OnInsert", "OnRun"),
+        (
+            "table 50100 T { fields { field(1; A; Code[20]) { trigger <|>",
+            "OnValidate",
+            "OnInsert",
+        ),
+        (
+            "page 50100 P { actions { area(Processing) { action(A) { trigger <|>",
+            "OnAction",
+            "OnValidate",
+        ),
+        (
+            "pageextension 50100 X extends P { layout { modify(Name) { trigger <|>",
+            "OnAfterValidate",
+            "OnAction",
+        ),
+        ("codeunit 50100 Demo { [<|>]", "IntegrationEvent", "Test"),
+        (
+            "codeunit 50100 Demo { Subtype = Test; [<|>]",
+            "Test",
+            "OnRun",
+        ),
+        (
+            "page 50100 P { [<|>]",
+            "IntegrationEvent",
+            "EventSubscriber",
+        ),
+    ] {
+        let items = complete(code);
+        assert!(
+            has(&items, yes) && !has(&items, no),
+            "{code}: {:?}",
+            labels(&items)
+        );
+        assert_no_globals(&items, code);
+    }
+}

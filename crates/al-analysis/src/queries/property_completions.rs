@@ -11,20 +11,54 @@ use url::Url;
 use super::completions::{matching_object_symbols, needs_quoting, CompletionEntry, CompletionKind};
 use super::Position;
 use crate::resolution;
+use al_symbols::ObjectKind;
 use al_syntax::property_catalog::{property_catalog, Modification, PropertyInfo};
-use al_syntax::property_position::{property_position, Frame, PropertyPosition, TokenKind};
+use al_syntax::property_position::{
+    completion_site, CompletionSite, Frame, PropertyPosition, TokenKind,
+};
 use al_workspace::{Workspace, WorkspaceStateError};
 
 /// Completions when the cursor is at a property name or value, `None` when
 /// it is anywhere else.
 pub(crate) fn property_completions(
-    workspace: &Workspace,
-    uri: &Url,
+    index: Option<(&Workspace, &Url)>,
     text: &str,
     position: Position,
 ) -> Result<Option<Vec<CompletionEntry>>, WorkspaceStateError> {
-    let Some(at) = property_position(text, position.line, position.character) else {
-        return Ok(None);
+    let at = match completion_site(text, position.line, position.character) {
+        CompletionSite::Silent => return Ok(Some(Vec::new())),
+        CompletionSite::Expression => return Ok(None),
+        CompletionSite::Property(at) => at,
+        CompletionSite::Type { field } => return Ok(Some(type_items(field))),
+        CompletionSite::Object {
+            keyword,
+            prefix,
+            open_quote,
+        } => {
+            let Some((workspace, _)) = index else {
+                return Ok(None);
+            };
+            let kind = match keyword.as_str() {
+                "record" | "database" => ObjectKind::Table,
+                "testpage" => ObjectKind::Page,
+                "testrequestpage" => ObjectKind::Report,
+                _ => {
+                    let Ok(kind) = keyword.parse::<ObjectKind>() else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    kind.base_kind().unwrap_or(kind)
+                }
+            };
+            return Ok(Some(objects(workspace, kind, &prefix, open_quote, false)));
+        }
+        CompletionSite::Trigger { frames, subtype } => {
+            return Ok(Some(trigger_items(&frames, subtype.as_deref())))
+        }
+        CompletionSite::Attribute {
+            owner,
+            subtype,
+            variable,
+        } => return Ok(Some(attribute_items(&owner, subtype.as_deref(), variable))),
     };
     // A value in a block this table does not know still takes a property
     // value: look the property up in every table.
@@ -51,6 +85,31 @@ pub(crate) fn property_completions(
         } => {
             let Some(info) = container.property(property) else {
                 return Ok(Some(Vec::new()));
+            };
+            // These values depend only on the shipped compiler tables. Other
+            // parsers can resolve names or fields and need a complete index.
+            match info.parser.as_str() {
+                "Boolean" => return Ok(Some(booleans())),
+                "EnumLiteral" => {
+                    return Ok(Some(
+                        info.options
+                            .iter()
+                            .filter(|option| option.deprecated.is_none())
+                            .map(|option| {
+                                entry(
+                                    &option.name,
+                                    CompletionKind::EnumMember,
+                                    Some(format!("{} value", info.name)),
+                                )
+                            })
+                            .collect(),
+                    ))
+                }
+
+                _ => (),
+            }
+            let Some((workspace, uri)) = index else {
+                return Ok(None);
             };
             let request = ValueRequest {
                 workspace,
@@ -362,6 +421,145 @@ fn entry(label: &str, kind: CompletionKind, detail: Option<String>) -> Completio
     }
 }
 
+fn objects(
+    workspace: &Workspace,
+    kind: ObjectKind,
+    prefix: &str,
+    open_quote: bool,
+    role_centers: bool,
+) -> Vec<CompletionEntry> {
+    // An object list has thousands of entries with the Base Application,
+    // and the response says it is complete, so it goes out uncapped.
+    matching_object_symbols(workspace, kind, prefix)
+        .into_iter()
+        .filter(|object| {
+            !role_centers
+                || object.properties.is_empty()
+                || object.properties.iter().any(|property| {
+                    property.name.eq_ignore_ascii_case("PageType")
+                        && property.value.eq_ignore_ascii_case("RoleCenter")
+                })
+        })
+        .map(|object| CompletionEntry {
+            insert_text: (!open_quote && needs_quoting(&object.name))
+                .then(|| format!("\"{}\"", object.name.replace('"', "\"\""))),
+            ..entry(
+                &object.name,
+                CompletionKind::Class,
+                Some(format!("{} {}", object.kind, object.id)),
+            )
+        })
+        .collect()
+}
+
+pub(super) fn type_items(field: bool) -> Vec<CompletionEntry> {
+    if field {
+        return property_catalog()
+            .field_types
+            .iter()
+            .map(|name| entry(name, CompletionKind::Keyword, None))
+            .collect();
+    }
+    al_syntax::language_data::keywords()
+        .r#type
+        .iter()
+        .map(|ty| {
+            entry(
+                al_syntax::language_data::nav_type_kind_name(&ty.keyword).unwrap_or(&ty.keyword),
+                CompletionKind::Keyword,
+                None,
+            )
+        })
+        .collect()
+}
+
+fn attribute_items(owner: &str, subtype: Option<&str>, variable: bool) -> Vec<CompletionEntry> {
+    property_catalog()
+        .attributes
+        .iter()
+        .filter(|attr| {
+            attr.owner
+                .as_deref()
+                .is_none_or(|kind| kind.eq_ignore_ascii_case(owner))
+        })
+        .filter(|attr| {
+            attr.subtype
+                .as_deref()
+                .is_none_or(|kind| subtype.is_some_and(|actual| actual.eq_ignore_ascii_case(kind)))
+        })
+        // A method may start directly after the last variable declaration.
+        .filter(|attr| {
+            attr.target
+                .split(", ")
+                .any(|target| target == "Method" || variable && target == "Variable")
+        })
+        .map(|attr| {
+            entry(
+                &attr.name,
+                CompletionKind::Keyword,
+                Some("AL attribute".into()),
+            )
+        })
+        .collect()
+}
+
+fn trigger_items(frames: &[Frame], subtype: Option<&str>) -> Vec<CompletionEntry> {
+    let Some(container) = Container::of(frames) else {
+        return Vec::new();
+    };
+    let object = frames[0].keyword.as_str();
+    let inner = frames[frames.len() - 1].keyword.as_str();
+    // The compiler has distinct syntax kinds for modifying an existing
+    // control and declaring a new one, even when property names overlap.
+    let key = if frames.len() == 1 {
+        format!("{object}Object")
+    } else if inner == "modify" {
+        match frames
+            .iter()
+            .rev()
+            .map(|frame| frame.keyword.as_str())
+            .find(|kw| matches!(*kw, "fields" | "actions" | "dataset" | "layout"))
+        {
+            Some("fields") => "FieldModification",
+            Some("actions") => "ActionModifyChange",
+            Some("dataset") => "ReportExtensionModifyChange",
+            Some("layout") => "ControlModifyChange",
+            _ => return Vec::new(),
+        }
+        .to_string()
+    } else if inner == "requestpage" && object == "reportextension" {
+        "RequestPageExtension".to_string()
+    } else {
+        container
+            .contexts
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .to_string()
+    };
+    property_catalog()
+        .triggers
+        .iter()
+        .find(|(kind, _)| kind.eq_ignore_ascii_case(&key))
+        .into_iter()
+        .flat_map(|(_, names)| names)
+        .filter(|name| {
+            if object != "codeunit" {
+                return true;
+            }
+            match subtype {
+                Some("install") => name.starts_with("OnInstall"),
+                Some("upgrade") => {
+                    name.contains("Upgrade") || name.starts_with("OnCheckPreconditions")
+                }
+                Some("testrunner") => name.ends_with("TestRun") || *name == "OnRun",
+                _ => *name == "OnRun",
+            }
+        })
+        .map(|name| entry(name, CompletionKind::Method, Some("AL trigger".into())))
+        .collect()
+}
+
 fn name_items(container: &Container, value_follows: bool) -> Vec<CompletionEntry> {
     let catalog = property_catalog();
     let mut items: Vec<CompletionEntry> = container
@@ -408,7 +606,7 @@ const RUN_OBJECT_KINDS: &[(&str, al_symbols::ObjectKind)] = &[
     ("Query", al_symbols::ObjectKind::Query),
 ];
 
-fn booleans() -> Vec<CompletionEntry> {
+pub(super) fn booleans() -> Vec<CompletionEntry> {
     ["true", "false"]
         .iter()
         .map(|value| entry(value, CompletionKind::Value, Some("Boolean".to_string())))
@@ -423,19 +621,6 @@ impl ValueRequest<'_> {
             return Ok(self.label_items());
         }
         let items = match info.parser.as_str() {
-            "Boolean" => booleans(),
-            "EnumLiteral" => info
-                .options
-                .iter()
-                .filter(|option| option.deprecated.is_none())
-                .map(|option| {
-                    entry(
-                        &option.name,
-                        CompletionKind::EnumMember,
-                        Some(format!("{} value", info.name)),
-                    )
-                })
-                .collect(),
             "Image" => self.image_items(),
             "ObjectReference" => {
                 let kind = info
@@ -525,28 +710,13 @@ impl ValueRequest<'_> {
         kind: al_symbols::ObjectKind,
         role_centers: bool,
     ) -> Vec<CompletionEntry> {
-        // An object list has thousands of entries with the Base Application,
-        // and the response says it is complete, so it goes out uncapped.
-        matching_object_symbols(self.workspace, kind, self.prefix, None)
-            .into_iter()
-            .filter(|object| {
-                !role_centers
-                    || object.properties.is_empty()
-                    || object.properties.iter().any(|property| {
-                        property.name.eq_ignore_ascii_case("PageType")
-                            && property.value.eq_ignore_ascii_case("RoleCenter")
-                    })
-            })
-            .map(|object| CompletionEntry {
-                insert_text: (!self.open_quote && needs_quoting(&object.name))
-                    .then(|| format!("\"{}\"", object.name)),
-                ..entry(
-                    &object.name,
-                    CompletionKind::Class,
-                    Some(format!("{} {}", object.kind, object.id)),
-                )
-            })
-            .collect()
+        objects(
+            self.workspace,
+            kind,
+            self.prefix,
+            self.open_quote,
+            role_centers,
+        )
     }
 
     /// `RunObject = Page "Customer List"`: the object kind first, then the
@@ -620,7 +790,7 @@ impl ValueRequest<'_> {
             type_name: "Record".to_string(),
             type_subtype: Some(table.to_string()),
         };
-        let items = resolution::completion_items_for_receiver(self.workspace, &receiver)?;
+        let items = resolution::completion::field_items(self.workspace, &receiver)?;
         Ok(items
             .into_iter()
             .filter(|item| item.kind == resolution::CompletionCandidateKind::Field)

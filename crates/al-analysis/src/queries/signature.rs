@@ -13,6 +13,10 @@ use al_workspace::{Workspace, WorkspaceStateError};
 /// Distinct from al_syntax::ParameterInfo which holds parsed name/type/is_var.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SignatureParameterInfo {
+    #[serde(skip)]
+    pub(crate) type_name: String,
+    #[serde(skip)]
+    pub(crate) is_var: bool,
     pub label: String,
     pub documentation: Option<String>,
 }
@@ -45,6 +49,8 @@ fn build_signature_info_from_method(
         .parameters
         .iter()
         .map(|p| SignatureParameterInfo {
+            type_name: p.type_name.clone(),
+            is_var: p.is_var,
             label: p.to_string(),
             documentation: None,
         })
@@ -93,7 +99,12 @@ fn pick_active_signature(signatures: &[SignatureInfo], active_param: u32) -> u32
 fn parse_parameters_from_detail(detail: &str) -> Vec<SignatureParameterInfo> {
     super::parse_detail_params(detail)
         .into_iter()
-        .map(|(raw_label, _, _)| SignatureParameterInfo {
+        .map(|(raw_label, _, type_name)| SignatureParameterInfo {
+            type_name,
+            is_var: raw_label
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("var")),
             label: raw_label,
             documentation: None,
         })
@@ -123,187 +134,173 @@ fn signature_help_inner(
     position: Position,
     builtins: &[al_semantic::BuiltinType],
 ) -> Option<SignatureHelpResult> {
-    let text = workspace.documents.get_text_arc(uri)?;
-
-    let line_idx = position.line as usize;
-    let col_utf16 = position.character as usize;
-    let line = text.lines().nth(line_idx)?;
-    // Convert UTF-16 column offset to a byte offset for slicing the &str.
-    //
-    // If the LSP client sends a column past the last UTF-16 unit on the line,
-    // we silently clamp to `line.len()`. That's safe but could place the
-    // cursor at the wrong call context if AL identifiers contain
-    // multi-codepoint sequences (e.g. emoji, surrogate pairs in a quoted
-    // identifier). Surface the clamp via a debug-level trace so the edge
-    // case is observable in `RUST_LOG=al_analysis=debug` mode.
-    let (col_byte, clamped_remaining) = {
-        let mut utf16_remaining = col_utf16;
-        let mut byte_off = line.len(); // default: end of line
-        let mut found = false;
-        for (byte_idx, ch) in line.char_indices() {
-            if utf16_remaining == 0 {
-                byte_off = byte_idx;
-                found = true;
-                break;
-            }
-            utf16_remaining = utf16_remaining.saturating_sub(ch.len_utf16());
-        }
-        let leftover = if found { 0 } else { utf16_remaining };
-        (byte_off, leftover)
-    };
-    if clamped_remaining > 0 {
-        tracing::debug!(
-            uri = %uri,
-            line = line_idx,
-            col_utf16,
-            clamped_remaining,
-            "signature_help: UTF-16 column past end of line; clamped to line.len()"
-        );
-    }
-    // Inside a string argument the rest of the line is text: the receiver
-    // lookups below would take a `.` or `(` in it for code.
-    let prefix = al_syntax::code_before_open_literal(&line[..col_byte]);
-
-    let (func_name, active_param) = al_syntax::find_call_context(prefix)?;
-
-    let tree = {
-        let (_, t) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
-        t
-    };
-    // Search document symbols in current file. Prefer the cached symbols
-    // populated by the file index to avoid a full AST walk on every
-    // signature-help request; fall back to fresh extraction for documents
-    // that aren't stored on disk.
-    let file_path = uri.to_file_path().ok();
-    let doc_symbols: Vec<super::AlDocumentSymbol> = file_path
-        .as_ref()
-        .and_then(|p| workspace.file_index.get_cached_symbols(p))
-        .map(|syms| syms.into_iter().map(Into::into).collect())
-        .unwrap_or_else(|| {
-            al_syntax::extract_document_symbols(&tree, &text)
-                .into_iter()
-                .map(Into::into)
-                .collect()
-        });
-    // `find_call_context` returns the *bare* callee name, so `Cust.Modify(`
-    // arrives here as `Modify`. Resolve the receiver first: `Get`, `Run`,
-    // `Init`, `Insert`, `Delete`, `Validate` and `Find` are all both common
-    // local procedure names and record methods, and answering `Cust.Modify(`
-    // with a same-named procedure from the current file is a plain wrong
-    // answer. The same-file scan is for the unqualified form only.
-    if has_receiver(prefix) {
-        if let Some(sig) = resolve_receiver_signature(
-            workspace,
-            uri,
-            &text,
-            &tree,
-            prefix,
-            func_name,
-            active_param,
-            position,
-        ) {
-            return Some(sig);
-        }
-    } else {
-        if let Some(sig) = same_file_signature(&doc_symbols, func_name, active_param) {
-            return Some(sig);
-        }
-        // A bare `Modify(` inside a table calls the implicit `Rec`, so answer
-        // with the Record method — but only after the scan above, because a
-        // local procedure of that name shadows it.
-        if let Some(sig) =
-            implicit_rec_signature(&tree, &text, position, builtins, func_name, active_param)
-        {
-            return Some(sig);
+    let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, uri)?;
+    let prefix = al_syntax::context::prefix_at(&text, position.line, position.character)?;
+    let call = al_syntax::context::call_site(prefix)?;
+    let name = call.name.unquote_identifier();
+    let active = call.active_parameter;
+    let mut receiver = None;
+    if call.before_name.ends_with('.') {
+        // A member call never falls back to a local or global of the same
+        // name. This is particularly important for Get, Modify and Run.
+        let expression = receiver_expression(&call)?;
+        if !expression.eq_ignore_ascii_case("this") {
+            receiver = Some(
+                resolution::resolve_expression_type(
+                    workspace,
+                    uri,
+                    &text,
+                    &tree,
+                    &expression,
+                    position,
+                )
+                .ok()??,
+            );
         }
     }
 
-    // Return all overloads for clients that present multiple signatures.
-    {
-        let symbols = workspace.symbols.get_by_name(func_name);
-        let mut sigs: Vec<SignatureInfo> = Vec::new();
-        for entry in &symbols {
-            for method in &entry.methods {
-                if method.name.is_identifier(func_name) {
-                    sigs.push(build_signature_info_from_method(method, active_param));
-                }
-            }
-        }
-        if !sigs.is_empty() {
-            let active_sig = pick_active_signature(&sigs, active_param);
-            return Some(SignatureHelpResult {
-                signatures: sigs,
-                active_signature: Some(active_sig),
-                active_parameter: Some(active_param),
-            });
-        }
+    if let Some(receiver) = receiver {
+        return receiver_signatures(workspace, uri, position, &receiver, &name, active);
     }
 
-    // Built-in types — collect all overloads from the caller's coherent
-    // catalog snapshot.
-    let mut signatures = Vec::new();
-    for bt in builtins.iter() {
-        for method in &bt.methods {
-            if method.name.is_identifier(func_name) {
-                signatures.push(builtin_signature_info(&bt.name, method, active_param));
-            }
+    let cached = uri.to_file_path().ok().and_then(|path| {
+        let source = workspace.file_index.cached_parse_entry(&path)?;
+        if source.0.as_str() != text.as_str() {
+            return None;
         }
+        workspace.file_index.cached_symbol_entry(&path)
+    });
+    let symbols =
+        cached.unwrap_or_else(|| Arc::new(al_syntax::extract_document_symbols(&tree, &text)));
+    let signatures = symbols
+        .iter()
+        .filter(|object| {
+            object.range.start.line <= position.line && position.line <= object.range.end.line
+        })
+        .flat_map(|object| object.children.iter().flatten())
+        .filter(|child| {
+            child.name.is_identifier(&name) && super::is_procedure_symbol(child.kind.into())
+        })
+        .map(|child| source_signature(child, active))
+        .collect();
+    if let Some(result) = help_for(signatures, active) {
+        return Some(result);
     }
-    if !signatures.is_empty() {
-        let active_sig = signatures
+    if call.before_name.ends_with('.') {
+        return None;
+    }
+    if let Some(result) = implicit_rec_signature(&tree, &text, position, builtins, &name, active) {
+        return Some(result);
+    }
+    // Only compiler static functions that AL permits without a receiver are
+    // candidates. Never use an arbitrary instance method as a global.
+    let global = al_syntax::language_data::builtin_function_by_name(&name);
+    let signatures = builtins
+        .iter()
+        .filter(|owner| {
+            matches!(owner.name.as_str(), "SystemClass" | "DialogClass") || global.is_some()
+        })
+        .flat_map(|owner| &owner.methods)
+        .filter(|method| method.is_static && method.name.is_identifier(&name))
+        .map(|method| builtin_signature_info("", method, active))
+        .collect();
+    help_for(signatures, active).or_else(|| {
+        let function = global?;
+        let parameters = function
+            .parameters
             .iter()
-            .position(|s| s.parameters.len() as u32 > active_param)
-            .unwrap_or(0) as u32;
-        return Some(SignatureHelpResult {
-            signatures,
-            active_signature: Some(active_sig),
-            active_parameter: Some(active_param),
-        });
+            .map(|parameter| SignatureParameterInfo {
+                type_name: parameter.r#type.clone(),
+                is_var: false,
+                label: format!("{}: {}", parameter.name, parameter.r#type),
+                documentation: (!parameter.description.is_empty())
+                    .then(|| parameter.description.clone()),
+            })
+            .collect();
+        help_for(
+            vec![SignatureInfo {
+                label: function.signature.clone(),
+                documentation: Some(function.description.clone()),
+                parameters,
+                active_parameter: Some(active),
+            }],
+            active,
+        )
+    })
+}
+
+pub(super) fn receiver_expression(call: &al_syntax::context::CallSite<'_>) -> Option<String> {
+    let before = call.before_name.rsplit('\n').next()?;
+    let (receiver, kind) = resolution::access_path::receiver_before_operator(before)?;
+    (kind == resolution::AccessKind::Member).then_some(receiver)
+}
+
+fn help_for(signatures: Vec<SignatureInfo>, active: u32) -> Option<SignatureHelpResult> {
+    (!signatures.is_empty()).then(|| SignatureHelpResult {
+        active_signature: Some(pick_active_signature(&signatures, active)),
+        active_parameter: Some(active),
+        signatures,
+    })
+}
+
+fn source_signature(child: &al_syntax::SyntaxDocumentSymbol, active: u32) -> SignatureInfo {
+    let detail = child.detail.as_deref().unwrap_or("()");
+    SignatureInfo {
+        label: format!("{}{}", child.name, detail),
+        documentation: None,
+        parameters: parse_parameters_from_detail(detail),
+        active_parameter: Some(active),
     }
-
-    None
 }
 
-/// True when the call being completed is receiver-qualified (`Cust.Modify(`).
-///
-/// Reads the same shape `resolve_receiver_signature` does: the text before the
-/// open paren ends in `<receiver>.<method>`.
-fn has_receiver(prefix: &str) -> bool {
-    let Some(paren_pos) = prefix.rfind('(') else {
-        return false;
-    };
-    let before_paren = prefix[..paren_pos].trim_end();
-    let Some(dot_pos) = before_paren.rfind('.') else {
-        return false;
-    };
-    !al_syntax::extract_last_identifier(before_paren[..dot_pos].trim()).is_empty()
-}
-
-/// The procedure named `func_name` declared in this file.
-fn same_file_signature(
-    doc_symbols: &[super::AlDocumentSymbol],
-    func_name: &str,
-    active_param: u32,
+fn receiver_signatures(
+    workspace: &Workspace,
+    uri: &Url,
+    position: Position,
+    receiver: &resolution::ResolvedType,
+    name: &str,
+    active: u32,
 ) -> Option<SignatureHelpResult> {
-    for sym in doc_symbols {
-        let children = sym.children.as_ref()?;
-        for child in children {
-            if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
-                let detail = child.detail.as_deref().unwrap_or("()");
-                return Some(SignatureHelpResult {
-                    signatures: vec![SignatureInfo {
-                        label: format!("{}{}", child.name, detail),
-                        documentation: None,
-                        parameters: parse_parameters_from_detail(detail),
-                        active_parameter: Some(active_param),
-                    }],
-                    active_signature: Some(0),
-                    active_parameter: Some(active_param),
-                });
-            }
+    let mut signatures = Vec::new();
+    if let Some(subtype) = receiver.type_subtype.as_deref() {
+        resolution::workspace_objects::visit_receiver_sources(
+            workspace,
+            receiver,
+            Some((uri, position)),
+            |source| {
+                signatures.extend(
+                    source
+                        .procedures(Some(name))
+                        .map(|child| source_signature(child, active)),
+                );
+            },
+        );
+        for object in
+            resolution::members::composed_members_for(workspace, subtype, &receiver.type_name)
+        {
+            signatures.extend(
+                object
+                    .methods
+                    .iter()
+                    .filter(|method| !method.is_local && method.name.is_identifier(name))
+                    .map(|method| build_signature_info_from_method(method, active)),
+            );
         }
     }
-    None
+    if let Some(result) = help_for(signatures, active) {
+        return Some(result);
+    }
+    let cache = workspace.semantic_cache.read().ok()?;
+    let builtin = resolution::members::builtin_for(&cache, receiver)?;
+    let owner = receiver
+        .type_name
+        .strip_suffix("Class")
+        .unwrap_or(&receiver.type_name);
+    let signatures = resolution::members::builtin_methods(builtin, receiver)
+        .filter(|method| method.name.is_identifier(name))
+        .map(|method| builtin_signature_info(owner, &method, active))
+        .collect();
+    help_for(signatures, active)
 }
 
 /// The `Record` method an unqualified call inside a table object resolves to.
@@ -323,25 +320,19 @@ fn implicit_rec_signature(
     }
     let record = builtins
         .iter()
-        .find(|builtin| builtin.name.eq_ignore_ascii_case("Record"))?;
+        .find(|builtin| builtin.name.eq_ignore_ascii_case("TableClass"))
+        .or_else(|| {
+            builtins
+                .iter()
+                .find(|builtin| builtin.name.eq_ignore_ascii_case("Record"))
+        })?;
     let signatures: Vec<SignatureInfo> = record
         .methods
         .iter()
         .filter(|method| method.name.is_identifier(func_name))
-        .map(|method| builtin_signature_info(&record.name, method, active_param))
+        .map(|method| builtin_signature_info("Record", method, active_param))
         .collect();
-    if signatures.is_empty() {
-        return None;
-    }
-    let active_sig = signatures
-        .iter()
-        .position(|signature| signature.parameters.len() as u32 > active_param)
-        .unwrap_or(0) as u32;
-    Some(SignatureHelpResult {
-        signatures,
-        active_signature: Some(active_sig),
-        active_parameter: Some(active_param),
-    })
+    help_for(signatures, active_param)
 }
 
 /// True when the object declaration containing `position` is a table or table
@@ -372,109 +363,27 @@ fn builtin_signature_info(
         .parameters
         .iter()
         .map(|parameter| SignatureParameterInfo {
+            type_name: parameter.type_name.clone(),
+            is_var: parameter.is_var,
             label: parameter.to_string(),
             documentation: None,
         })
         .collect();
-    let params_str: Vec<String> = method.parameters.iter().map(ToString::to_string).collect();
-    let return_str = method
-        .return_type
-        .as_ref()
-        .map(|ret| format!(": {ret}"))
-        .unwrap_or_default();
+    let mut label = resolution::format_builtin_signature(method);
+    if !type_name.is_empty() {
+        label = format!("{type_name}.{label}");
+    }
     let documentation = if method.documentation.is_empty() {
         None
     } else {
         Some(resolution::format_xml_doc(&method.documentation))
     };
     SignatureInfo {
-        label: format!(
-            "{type_name}.{}({}){return_str}",
-            method.name,
-            params_str.join("; ")
-        ),
+        label,
         documentation,
         parameters,
         active_parameter: Some(active_param),
     }
-}
-
-// All eight parameters (workspace, uri, source bytes, tree, type resolver,
-// builtins, receiver expression node, method name) are inputs the resolver
-// needs per call site. A bundling struct doesn't reduce caller-side
-// complexity; it just adds a layer of indirection.
-#[allow(clippy::too_many_arguments)]
-fn resolve_receiver_signature(
-    workspace: &Workspace,
-    _uri: &Url,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    prefix: &str,
-    func_name: &str,
-    active_param: u32,
-    position: Position,
-) -> Option<SignatureHelpResult> {
-    let paren_pos = prefix.rfind('(')?;
-    let before_paren = prefix[..paren_pos].trim_end();
-    let dot_pos = before_paren.rfind('.')?;
-    let receiver_text = before_paren[..dot_pos].trim();
-    let receiver_name = al_syntax::extract_last_identifier(receiver_text);
-    if receiver_name.is_empty() {
-        return None;
-    }
-
-    let resolver = al_syntax::TypeResolver::new(tree, text);
-    let decl = resolver.resolve_type(receiver_name, position.into())?;
-    let subtype = decl.type_subtype.as_deref()?;
-
-    let file_path = workspace.file_index.object_path(subtype)?;
-    let doc_symbols: Vec<super::AlDocumentSymbol> = workspace
-        .file_index
-        .get_cached_symbols(&file_path)?
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    for sym in &doc_symbols {
-        if let Some(children) = &sym.children {
-            for child in children {
-                if child.name.is_identifier(func_name) && super::is_procedure_symbol(child.kind) {
-                    let detail = child.detail.as_deref().unwrap_or("()");
-                    let parameters = parse_parameters_from_detail(detail);
-                    return Some(SignatureHelpResult {
-                        signatures: vec![SignatureInfo {
-                            label: format!("{}{}", child.name, detail),
-                            documentation: None,
-                            parameters,
-                            active_parameter: Some(active_param),
-                        }],
-                        active_signature: Some(0),
-                        active_parameter: Some(active_param),
-                    });
-                }
-            }
-        }
-    }
-
-    // collect all overloads on the resolved receiver type (same as top-level package-symbol path).
-    let pkg_symbols = workspace.symbols.get_by_name(subtype);
-    let mut sigs: Vec<SignatureInfo> = Vec::new();
-    for entry in &pkg_symbols {
-        for method in &entry.methods {
-            if method.name.is_identifier(func_name) {
-                sigs.push(build_signature_info_from_method(method, active_param));
-            }
-        }
-    }
-    if !sigs.is_empty() {
-        let active_sig = pick_active_signature(&sigs, active_param);
-        return Some(SignatureHelpResult {
-            signatures: sigs,
-            active_signature: Some(active_sig),
-            active_parameter: Some(active_param),
-        });
-    }
-
-    None
 }
 
 #[cfg(test)]
@@ -574,6 +483,127 @@ mod tests {
             return_type: return_type.map(|s| s.to_string()),
             attributes: vec![],
             is_local: false,
+        }
+    }
+
+    fn at_marker(workspace: &Workspace, code: &str) -> Option<SignatureHelpResult> {
+        let (before, _) = code.split_once('|').unwrap();
+        let position = Position {
+            line: before.matches('\n').count() as u32,
+            character: before.rsplit('\n').next().unwrap().encode_utf16().count() as u32,
+        };
+        let uri = Url::parse("file:///test/calls.al").unwrap();
+        workspace
+            .documents
+            .replace_or_open(uri.clone(), code.replace('|', ""))
+            .unwrap();
+        signature_help(workspace, &uri, position)
+    }
+
+    #[test]
+    fn namespace_and_using_do_not_hide_local_overloads_or_mix_sibling_objects() {
+        let src = r#"namespace Acme.Tools;
+using System.IO;
+
+codeunit 50110 Other
+{
+    local procedure Post(Leak: Date) begin end;
+}
+
+codeunit 50111 Caller
+{
+    local procedure Post(Amount: Decimal) begin end;
+    local procedure Post(Amount: Decimal; Preview: Boolean) begin end;
+
+    procedure RunTest()
+    begin
+        Post(
+            Round(1, 2), // ,)
+            |true);
+    end;
+}"#;
+        let result = at_marker(&Workspace::new(), src).unwrap();
+        assert_eq!(result.signatures.len(), 2, "{result:?}");
+        assert_eq!(result.active_parameter, Some(1));
+        assert_eq!(result.active_signature, Some(1));
+        assert!(result.signatures[1].label.contains("Preview: Boolean"));
+        assert!(!result.signatures.iter().any(|s| s.label.contains("Leak")));
+    }
+
+    #[test]
+    fn packaged_receivers_need_no_workspace_source_and_respect_kind_and_visibility() {
+        let ws = Workspace::new();
+        let mut local = make_method("Lookup", vec!["Hidden"], None);
+        local.is_local = true;
+        let entry = |kind, method| al_symbols::SymbolEntry {
+            kind,
+            id: 50122,
+            name: "Buffer".into(),
+            package: "Example".into(),
+            methods: vec![method, local.clone()],
+            ..Default::default()
+        };
+        ws.symbols.add_entries(&[
+            entry(
+                al_symbols::ObjectKind::Page,
+                make_method("Lookup", vec!["WrongPage"], None),
+            ),
+            entry(
+                al_symbols::ObjectKind::Table,
+                make_method("Lookup", vec!["CorrectTable"], None),
+            ),
+        ]);
+        let result = at_marker(&ws, "codeunit 50110 C\n{\n    procedure P(Buf: Record Buffer)\n    begin\n        Buf.Lookup(|);\n    end;\n}").unwrap();
+        assert_eq!(result.signatures.len(), 1, "{result:?}");
+        assert_eq!(result.signatures[0].label, "Lookup(CorrectTable: Text)");
+    }
+
+    #[test]
+    fn only_accessible_workspace_overloads_are_shown() {
+        let ws = Workspace::new();
+        ws.file_index.add_file("/test/worker.al".into(),
+            "codeunit 50101 Worker\n{\n    local procedure Act(Secret: Text) begin end;\n    procedure Act(Preview: Boolean) begin end;\n    procedure Act(Amount: Decimal) begin end;\n}".into());
+        let result = at_marker(&ws, "codeunit 50102 C\n{\n    procedure P(W: Codeunit Worker)\n    begin\n        W.Act(|);\n    end;\n}").unwrap();
+        assert_eq!(result.signatures.len(), 2, "{result:?}");
+        assert!(!result.signatures.iter().any(|s| s.label.contains("Secret")));
+    }
+
+    #[test]
+    fn builtin_methods_are_bound_to_the_receiver_and_its_generic_parameters() {
+        let ws = Workspace::new();
+        let types = serde_json::from_str(r#"[
+            {"name":"FieldRefClass","methods":[{"name":"TestField","returnType":"None"}]},
+            {"name":"TableClass","methods":[{"name":"TestField","parameters":[{"name":"Field","typeName":"Joker"}]}]},
+            {"name":"ListClass","methods":[{"name":"Add","parameters":[{"name":"Value","typeName":"T"}]}]},
+            {"name":"DictionaryClass","methods":[{"name":"Get","parameters":[{"name":"Key","typeName":"TKey"}],"returnType":"TValue"}]},
+            {"name":"TextClass","methods":[{"name":"Contains","returnType":"Boolean"},{"name":"CopyStr","isStatic":true,"returnType":"Text"}]}
+        ]"#).unwrap();
+        al_workspace::set_builtins(&ws, types, "fixture");
+        let check = |call: &str| {
+            at_marker(&ws, &format!("codeunit 50100 C\n{{\n    procedure P(Rec2: Record Customer; Txt: Text)\n    var\n        L: List of [Integer];\n        D: Dictionary of [Code[20], List of [Text]];\n    begin\n        {call}(|);\n    end;\n}}"))
+        };
+        for (call, expected) in [
+            ("Rec2.TestField", "Record.TestField(Field: Joker)"),
+            ("L.Add", "List of [Integer].Add(Value: Integer)"),
+            (
+                "D.Get",
+                "Dictionary of [Code[20], List of [Text]].Get(Key: Code[20]): List of [Text]",
+            ),
+            ("Txt.Contains", "Text.Contains(): Boolean"),
+            ("Text.CopyStr", "Text.CopyStr(): Text"),
+        ] {
+            let help = check(call).unwrap_or_else(|| panic!("no help for {call}"));
+            assert_eq!(help.signatures.len(), 1);
+            assert_eq!(help.signatures[0].label, expected);
+        }
+        for call in [
+            "Unknown.TestField",
+            "Txt.CopyStr",
+            "Txt.TestField",
+            "Text.Contains",
+            "TestField",
+        ] {
+            assert!(check(call).is_none(), "unexpected help for {call}");
         }
     }
 
@@ -814,6 +844,11 @@ mod tests {
 
     #[test]
     fn has_receiver_reads_the_qualified_form() {
+        let has_receiver = |prefix| {
+            al_syntax::context::call_site(prefix)
+                .and_then(|call| receiver_expression(&call))
+                .is_some()
+        };
         assert!(has_receiver("        Cust.Modify("));
         assert!(has_receiver("        SalesHeader.Insert("));
         assert!(!has_receiver("        Modify("));
@@ -826,6 +861,7 @@ mod tests {
             al_semantic::BuiltinType {
                 name: "Record".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
+                    is_static: false,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: Some("Boolean".to_string()),
@@ -836,6 +872,7 @@ mod tests {
             al_semantic::BuiltinType {
                 name: "Codeunit".to_string(),
                 methods: vec![al_semantic::BuiltinMethod {
+                    is_static: false,
                     name: "Modify".to_string(),
                     parameters: vec![],
                     return_type: None,
