@@ -215,7 +215,7 @@ impl Default for AlParser {
 fn collect_errors(tree: &Tree, source: &[u8]) -> Vec<SyntaxError> {
     let mut errors = Vec::new();
     let tokens = Tokens::new(tree.root_node());
-    collect_top_level_recovery_errors(tree.root_node(), &mut errors);
+    collect_top_level_recovery_errors(tree.root_node(), source, &mut errors);
     // A cursor walk in pre-order. `walk_tree` hides the tree lifetime from its
     // visitor, which the shared `tokens` needs.
     let mut cursor = tree.walk();
@@ -263,13 +263,26 @@ fn collect_errors(tree: &Tree, source: &[u8]) -> Vec<SyntaxError> {
 /// so highlighting stays stable while editing, but anything outside an object,
 /// namespace/using declaration, comment or directive is still a syntax error.
 /// Adjacent stray tokens on the same line merge into one diagnostic range.
-fn collect_top_level_recovery_errors(root: tree_sitter::Node<'_>, errors: &mut Vec<SyntaxError>) {
+fn collect_top_level_recovery_errors(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    errors: &mut Vec<SyntaxError>,
+) {
     if root.kind() != "source_file" {
         return;
     }
     let mut cursor = root.walk();
     let mut pending: Option<tree_sitter::Range> = None;
     for child in root.children(&mut cursor) {
+        // Microsoft's source packages can insert a #if line before the
+        // original BOM. AL treats it as whitespace, but the grammar can
+        // return a standalone identifier before a comment. Leave the bytes
+        // in place for incremental parsing and UTF-16 column conversion.
+        if child.kind() == "identifier"
+            && source.get(child.byte_range()) == Some("\u{feff}".as_bytes())
+        {
+            continue;
+        }
         let valid_top_level = child.is_extra()
             || child.is_error()
             || child.is_missing()
@@ -935,6 +948,25 @@ mod tests {
             children[0].range,
             children[1].range
         );
+    }
+
+    #[test]
+    fn preprocessor_wrapped_bom_is_trivia_and_keeps_the_next_error_at_its_column() {
+        let text =
+            "#if not CLEAN29\r\n\u{feff}// Header\r\ncodeunit 50200 Sample { }\r\n#endif\r\n";
+        let parsed = AlParser::parse_quick(text);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let changed = text.replace("// Header", " Bogus");
+        let tree = AlParser::parse_editor_tree(&changed, &[] as &[&str], Some((text, parsed.tree)));
+        let errors = AlParser::errors_from_tree(&tree, changed.as_bytes());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            &changed[errors[0].range.start_byte..errors[0].range.end_byte],
+            "Bogus"
+        );
+        let span = crate::ts_range_to_syntax(&errors[0].range, changed.as_bytes());
+        assert_eq!((span.start.line, span.start.character), (1, 2));
+        assert_eq!(span.end.character, 7);
     }
 
     #[test]

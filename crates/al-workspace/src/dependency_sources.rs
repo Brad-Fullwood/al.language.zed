@@ -278,6 +278,22 @@ mod tests {
     }
 
     #[test]
+    fn source_with_a_directive_before_its_bom_is_indexed_only_in_the_active_branch() {
+        let text = "#if not CLEAN29\r\n\u{feff}// Header\r\npage 50200 Sample { }\r\n#endif\r\n";
+        let summarize = |symbols: &[String]| {
+            summarize_embedded(
+                Path::new("Demo.app"),
+                "src/Sample.Page.al".into(),
+                text,
+                symbols,
+            )
+        };
+        let summary = summarize(&[]).expect("the page is visible in the active branch");
+        assert_eq!(summary.objects.len(), 1);
+        assert!(summarize(&["CLEAN29".into()]).is_none());
+    }
+
+    #[test]
     fn summary_uses_the_manifest_symbols() {
         let dir = tempfile::tempdir().unwrap();
 
