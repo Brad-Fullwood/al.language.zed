@@ -469,6 +469,8 @@ check_generated_files_exist() {
         tree-sitter-al/data/builtin_functions.json
         tree-sitter-al/data/runtime_enums.json
         crates/al-syntax/data/record_methods.json
+        crates/al-syntax/data/property_catalog.json
+        crates/al-semantic/data/builtin_types.json
         themes/bc-themes.json
     )
     local file
@@ -487,8 +489,10 @@ check_generated_files_exist() {
 }
 
 show_generated_drift() {
-    git status --short -- languages/al themes/bc-themes.json crates/al-syntax/data/record_methods.json
-    git diff --stat -- languages/al themes/bc-themes.json crates/al-syntax/data/record_methods.json
+    local paths=(languages/al themes/bc-themes.json crates/al-syntax/data/record_methods.json
+        crates/al-syntax/data/property_catalog.json crates/al-semantic/data/builtin_types.json)
+    git status --short -- "${paths[@]}"
+    git diff --stat -- "${paths[@]}"
     git -C tree-sitter-al status --short -- grammar.js src queries data
     git -C tree-sitter-al diff --stat -- grammar.js src queries data
 }
@@ -738,9 +742,9 @@ check_full_regenerate_clean() {
     )"
     [ -n "${code_analysis_dll}" ] \
         || fail "Microsoft.Dynamics.Nav.CodeAnalysis.dll was not found below AL_EXTENSION_PATH/bin"
-    AL_TOOL_PATH="$(dirname "${code_analysis_dll}")" make check-record-methods
+    AL_TOOL_PATH="$(dirname "${code_analysis_dll}")" make check-record-methods check-property-catalog
 
-    ok "full AL-extension regeneration, Record catalog, and pinned external corpus produced no diff or failures"
+    ok "full AL-extension regeneration, compiler catalogs, and pinned external corpus produced no diff or failures"
 }
 
 if [ "${CHANGED_SINCE}" = "auto" ]; then

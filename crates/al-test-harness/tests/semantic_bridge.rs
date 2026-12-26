@@ -25,6 +25,31 @@ use std::process::Command;
 
 use al_test_harness::{al_explorer_binary, stop_project_daemon, test_project_dir};
 
+/// The Microsoft contract profile regenerates all three files using one DLL.
+/// Check their provenance even in CI jobs without a Microsoft installation.
+#[test]
+fn compiler_catalogs_share_the_same_toolchain() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let version = |path: &str| {
+        let file = std::fs::File::open(crates.join(path)).unwrap();
+        let catalog: serde_json::Value = serde_json::from_reader(file).unwrap();
+        let version = catalog["toolchainVersion"].as_str().unwrap();
+        assert!(!version.is_empty() && version != "unknown", "{path}");
+        version.to_owned()
+    };
+    let pinned = version("al-syntax/data/record_methods.json");
+    for path in [
+        "al-syntax/data/property_catalog.json",
+        "al-semantic/data/builtin_types.json",
+    ] {
+        assert_eq!(
+            version(path),
+            pinned,
+            "regenerate {path} with the pinned AL toolchain"
+        );
+    }
+}
+
 /// Resolve the CodeAnalysis DLL the bridge would load, or `None` if the
 /// environment isn't set up for a live run.
 fn code_analysis_dll() -> Option<PathBuf> {

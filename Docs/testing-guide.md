@@ -166,28 +166,35 @@ package-backed arm. It passes with the default test threads and with
 (`#[serial]`), because the bridge of a process answers one call at a time and
 hover and completion wait at most 2 seconds for their turn.
 
-When the pinned Microsoft AL extension changes, regenerate the shared `Record`
-method catalog from its `TableClass` metadata:
+When the pinned Microsoft AL extension changes, regenerate the Record methods,
+property tables and built-in signatures with the same compiler. Use the directory
+containing `Microsoft.Dynamics.Nav.CodeAnalysis.dll`.
 
 ```bash
-AL_TOOL_PATH=<ext>/bin/linux make record-methods
+AL_TOOL_PATH="$HOME/.cursor/extensions/ms-dynamics-smb.al-18.1.2842859/bin" \
+  make record-methods property-catalog
 ```
 
-The generated catalog drives both semantic-token classification and native
+The Record catalog drives both semantic-token classification and native
 unknown-method verification. Generation fails if Microsoft returns fewer than
 50 unique methods, and the Rust tests enforce uniqueness plus representative
 methods that were absent from the former hand-written allowlists.
-`make check-record-methods` regenerates to a temporary file and requires an
-exact byte match without modifying the checkout. `make microsoft-contracts`
-runs that drift check before its live bridge and compiler contracts. Both
-mismatch kinds fail the gate, but they are reported apart: `DRIFT` means the
-method set itself changed, while `PROVENANCE DRIFT` means the methods are
-identical and only `AL_TOOL_PATH`'s build differs from the pinned one. Point
+`make check-record-methods check-property-catalog` regenerates all three files
+in a temporary directory and requires byte-for-byte matches. The ordinary
+test suite also checks that their version labels agree. `make microsoft-contracts`
+runs both checks before its live bridge and compiler contracts. The check
+reports `DRIFT` when the extracted data changes. `PROVENANCE DRIFT` means
+the data matches but `AL_TOOL_PATH` points to a different build. Point
 it at the pinned toolchain, or move the pin deliberately with
-`make record-methods`.
+`make record-methods property-catalog`.
 
-Supported toolchain for `make microsoft-contracts`: the build pinned in
-`record_methods.json` (AL 18.1.2842859, the Cursor extension `bin/` directory). The
+The .NET tool 18.1.43.24897 and extension 18.1.2842859 produced identical
+built-in signatures. The server can use this bundled data on first open for
+both versions. When moving the pin, compare fresh exports before adding a
+matching .NET build. Other versions load their own compiler metadata.
+
+`make microsoft-contracts` uses the build pinned in `record_methods.json`
+(AL 18.1.2842859, the Cursor extension `bin/` directory). The
 profile passed on it on 2026-10-27 with `AL_TEST_REQUEST_TIMEOUT_MS=120000` and
 `AL_TEST_DIAG_TIMEOUT_MS=90000`. The 82 Record methods are the same as in the earlier
 pin, dotnet tool 18.0.43.1464, which now stops at `PROVENANCE DRIFT`.

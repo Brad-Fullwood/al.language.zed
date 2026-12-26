@@ -193,7 +193,15 @@ fn bundled_builtins(version: &str) -> Option<Vec<BuiltinType>> {
     }
     const CATALOG: &[u8] = include_bytes!("../data/builtin_types.json");
     let catalog: Catalog = serde_json::from_slice(CATALOG).ok()?;
-    if version != catalog.toolchain_version {
+    // The extension and .NET tool use different package version schemes.
+    // Fresh exports of these two builds match byte for byte except for the
+    // version label. Scope this exception to both exact builds so moving the
+    // catalog pin cannot silently opt a new compiler into old signatures.
+    let same_export = matches!(
+        (catalog.toolchain_version.as_str(), version),
+        ("18.1.2842859", "18.1.43.24897")
+    );
+    if version != catalog.toolchain_version && !same_export {
         return None;
     }
     super::bridge::validate_builtins(&catalog.types).ok()?;
@@ -228,13 +236,19 @@ mod tests {
     use crate::BuiltinMethod;
 
     #[test]
-    fn bundled_signatures_are_only_used_for_their_own_toolchain() {
+    fn bundled_signatures_are_only_used_for_verified_toolchains() {
         let metadata: serde_json::Value =
             serde_json::from_slice(include_bytes!("../data/builtin_types.json")).unwrap();
         let pinned = metadata["toolchainVersion"].as_str().unwrap();
         assert!(!pinned.is_empty() && pinned != "unknown");
         assert!(bundled_builtins(&format!("{pinned}.1")).is_none());
+        assert!(bundled_builtins("18.1.43.24898").is_none());
+        assert!(bundled_builtins("unknown").is_none());
         let types = bundled_builtins(pinned).expect("bundled types");
+        if pinned == "18.1.2842859" {
+            let dotnet = bundled_builtins("18.1.43.24897").expect("verified .NET tool");
+            assert_eq!(serde_json::to_value(dotnet).unwrap(), metadata["types"]);
+        }
         assert!(types.len() > 100);
         let record = types.iter().find(|ty| ty.name == "TableClass").unwrap();
         assert!(record.methods.iter().any(|method| {

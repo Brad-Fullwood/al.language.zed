@@ -352,7 +352,7 @@ check-record-methods:
 		echo "PROVENANCE DRIFT: the Record method set is identical, but AL_TOOL_PATH is a different toolchain build."; \
 		echo "  committed toolchain: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$committed")"; \
 		echo "  measured toolchain:  $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$tmp_file")"; \
-		echo "  Point AL_TOOL_PATH at the pinned toolchain, or run 'make record-methods' to move the pin deliberately."; \
+		echo "  Point AL_TOOL_PATH at the pinned toolchain, or run 'make record-methods property-catalog' to move the pin deliberately."; \
 		exit 1; \
 	else \
 		echo "DRIFT: crates/al-syntax/data/record_methods.json does not match the Microsoft AL toolchain."; \
@@ -382,18 +382,19 @@ check-property-catalog:
 		echo "ERROR: property catalog generation failed."; \
 		exit 1; \
 	fi; \
-	if ! cmp -s "$(ROOT)/crates/al-semantic/data/builtin_types.json" "$$tmp_file.types"; then \
+	builtins="$(ROOT)/crates/al-semantic/data/builtin_types.json"; \
+	committed="$(ROOT)/crates/al-syntax/data/property_catalog.json"; \
+	if cmp -s "$$committed" "$$tmp_file" && cmp -s "$$builtins" "$$tmp_file.types"; then \
+		echo "Property catalog and built-in signatures match the Microsoft AL toolchain."; \
+	elif ! cmp -s <(grep -v '"toolchainVersion"' "$$builtins") <(grep -v '"toolchainVersion"' "$$tmp_file.types"); then \
 		echo "DRIFT: the packaged AL built-in types do not match the selected toolchain."; \
 		exit 1; \
-	fi; \
-	committed="$(ROOT)/crates/al-syntax/data/property_catalog.json"; \
-	if cmp -s "$$committed" "$$tmp_file"; then \
-		echo "Property catalog and built-in signatures match the Microsoft AL toolchain."; \
-	elif [ "$$(grep -v '"toolchainVersion"' "$$committed")" = "$$(grep -v '"toolchainVersion"' "$$tmp_file")" ]; then \
-		echo "PROVENANCE DRIFT: the property set is identical, but AL_TOOL_PATH is a different toolchain build."; \
-		echo "  committed toolchain: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$committed")"; \
-		echo "  measured toolchain:  $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$tmp_file")"; \
-		echo "  Point AL_TOOL_PATH at the pinned toolchain, or run 'make property-catalog' to move the pin deliberately."; \
+	elif cmp -s <(grep -v '"toolchainVersion"' "$$committed") <(grep -v '"toolchainVersion"' "$$tmp_file"); then \
+		echo "PROVENANCE DRIFT: properties and signatures match, but the AL compiler versions differ."; \
+		echo "  committed properties: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$committed")"; \
+		echo "  committed signatures: $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$builtins")"; \
+		echo "  measured toolchain:   $$(sed -n 's/.*"toolchainVersion": "\(.*\)".*/\1/p' "$$tmp_file")"; \
+		echo "  Point AL_TOOL_PATH at the pinned toolchain, or run 'make record-methods property-catalog' to move the pin deliberately."; \
 		exit 1; \
 	else \
 		echo "DRIFT: crates/al-syntax/data/property_catalog.json does not match the Microsoft AL toolchain."; \
@@ -473,7 +474,7 @@ deny:
 # Supported toolchain: the build pinned in crates/al-syntax/data/record_methods.json
 # (AL 18.1.2842859 today, the Cursor extension bin/ directory). The profile passed
 # on it on 2026-10-27. On another build check-record-methods stops with PROVENANCE
-# DRIFT. Move the pin with 'make record-methods' to run the profile on that build.
+# DRIFT. Move the pin with 'make record-methods property-catalog' for that build.
 microsoft-contracts:
 	@echo "=== Microsoft AL toolchain contract profile ==="
 	@if [ -z "$$AL_TOOL_PATH" ] || [ ! -f "$$AL_TOOL_PATH/alc.dll" ] || [ ! -f "$$AL_TOOL_PATH/Microsoft.Dynamics.Nav.CodeAnalysis.dll" ]; then \
