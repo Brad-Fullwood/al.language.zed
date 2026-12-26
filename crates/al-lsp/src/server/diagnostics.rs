@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::sync::oneshot;
 use tower_lsp::lsp_types::*;
 
 use super::lsp::LspSessionState;
@@ -64,7 +65,6 @@ impl CachedSemanticDiagnostics {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct DiagnosticPublicationState {
     pub(crate) semantic_cache: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<Url, CachedSemanticDiagnostics>>,
@@ -73,8 +73,9 @@ pub(crate) struct DiagnosticPublicationState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<Url, Vec<Diagnostic>>>>,
     pub(crate) published_uris: std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<Url>>>,
     pub(crate) session: LspSessionState,
-    /// Only the first initialization can preview saved reports.
-    pub(crate) startup: Option<Arc<StartupPass>>,
+    /// The first initialization can preview saved reports. The receiver
+    /// completes when the indexed pass finishes checking those reports.
+    pub(crate) startup: Option<(Arc<StartupPass>, oneshot::Receiver<()>)>,
 }
 
 pub(crate) struct StartupPass {
@@ -1730,16 +1731,20 @@ impl StartupPass {
         }
     }
 
-    /// On the first open there may be no previous compilation. The syntax
-    /// pass needs only the indexed trees, so publish it before binding every
-    /// file. Reuse the same version and publication checks as a cache restore.
-    pub(crate) async fn show_file_diagnostics(&self) {
+    /// A native publish replaces the entire diagnostic list. If the editor
+    /// has already seen a verified preview, let the indexed pass restore or
+    /// reject it before publishing again. Otherwise show file-local errors
+    /// immediately, without waiting for the compiler or for cross-file checks.
+    pub(crate) async fn prepare_initial_publish(&self, restored: &mut oneshot::Receiver<()>) {
         if !self
             .previewed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
         {
+            // A skipped or cancelled compiler pass drops the sender. Either
+            // outcome lets the native pass proceed with the current inputs.
+            let _ = restored.await;
             return;
         }
         let Some(server) = self.server.upgrade() else {
@@ -1836,7 +1841,10 @@ impl StartupPass {
 /// the findings a build reports, as the Problems list of VS Code shows them.
 /// It runs only with `diagnosticsScope: "project"`. An open file whose text
 /// changed after the pass read it keeps its own newer findings.
-pub(crate) async fn run_project_semantic_analysis(server: &AlServer, startup: bool) {
+pub(crate) async fn run_project_semantic_analysis(
+    server: &AlServer,
+    startup: Option<oneshot::Sender<()>>,
+) {
     server.refresh_trust().await;
     let config = server.workspace.config.read().await.clone();
     if !project_analysis_enabled(&config) {
@@ -1865,7 +1873,22 @@ pub(crate) async fn run_project_semantic_analysis(server: &AlServer, startup: bo
     let progress = ProjectProgress::begin(server);
     // Run the compiler on every start. Reading a previous compilation must
     // neither hold the bridge lock nor serialize startup behind disk I/O.
-    let previous = snapshot.previous_results(server, request.clone(), toolchain.clone(), startup);
+    let previous = async {
+        let saved = snapshot
+            .previous_results(
+                server,
+                request.clone(),
+                toolchain.clone(),
+                startup.is_some(),
+            )
+            .await;
+        // Release native publication here, while the live compiler can
+        // still be busy. The join below also waits for the compilation.
+        if let Some(restored) = startup {
+            let _ = restored.send(());
+        }
+        saved
+    };
     let compiler = async {
         let guard = al_workspace::analysis_bridge(&server.workspace).await?;
         let bridge = guard.as_ref()?;
@@ -3361,8 +3384,9 @@ mod tests {
         server.workspace.file_index.add_file(path, text.to_owned());
         let (ready, _) = tokio::sync::watch::channel(None);
         let startup = server.startup_pass(Arc::new(ready));
+        let (_check, mut restored) = oneshot::channel();
         let before = pass_work(&server.workspace);
-        startup.show_file_diagnostics().await;
+        startup.prepare_initial_publish(&mut restored).await;
         assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
         let early = pass_work(&server.workspace) - before;
         assert_eq!(early.syntax, 1);
@@ -3403,15 +3427,16 @@ mod tests {
             .unwrap();
         let (ready, _) = tokio::sync::watch::channel(None);
         let startup = server.startup_pass(Arc::new(ready));
+        let (_check, mut restored) = oneshot::channel();
         server.workspace.config.write().await.diagnostics_scope = DiagnosticsScope::OpenFiles;
-        startup.show_file_diagnostics().await;
+        startup.prepare_initial_publish(&mut restored).await;
         assert!(sent.sent().await.is_empty());
         {
             let mut config = server.workspace.config.write().await;
             config.diagnostics_scope = DiagnosticsScope::Project;
             config.native_lint_rules.insert("AL-NL002".into(), false);
         }
-        startup.show_file_diagnostics().await;
+        startup.prepare_initial_publish(&mut restored).await;
         assert!(sent.sent().await.is_empty());
         server
             .workspace
@@ -3420,10 +3445,78 @@ mod tests {
             .await
             .native_lint_rules
             .clear();
-        startup.show_file_diagnostics().await;
+        startup.prepare_initial_publish(&mut restored).await;
         assert_eq!(sent.sent().await, [(closed, 1)]);
-        startup.show_file_diagnostics().await;
+        startup.prepare_initial_publish(&mut restored).await;
         assert!(sent.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_native_publish_keeps_verified_warnings_until_the_cache_check_finishes() {
+        for accepted in [true, false] {
+            let (service, mut sent) = project_client().await;
+            let server = service.inner();
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("Other.al");
+            let uri = Url::from_file_path(&file).unwrap();
+            let text = "codeunit 50101 Sample { }";
+            std::fs::write(&file, text).unwrap();
+            server
+                .workspace
+                .file_index
+                .add_file(file.clone(), text.to_owned());
+            let (ready, _) = tokio::sync::watch::channel(None);
+            let startup = server.startup_pass(Arc::new(ready));
+            let config = server.workspace.config.read().await.clone();
+            let snapshot = CompilationSnapshot::read(
+                server,
+                root.path(),
+                server.workspace.package_revision(),
+                config,
+            )
+            .await
+            .unwrap();
+            let entry = crate::semantic::DiagnosticEntry {
+                file,
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 2,
+                severity: "warning".into(),
+                code: "AA0215".into(),
+                message: "Incorrect file name".into(),
+            };
+            let previous = al_workspace::ProjectFindings {
+                compiler: vec![entry.clone()],
+                native: NativeReports::new(),
+            };
+            snapshot.send_preview(server, previous, &startup).await;
+            assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+            let (check, mut restored) = oneshot::channel();
+            let publish = startup.prepare_initial_publish(&mut restored);
+            tokio::pin!(publish);
+            assert!(futures::poll!(&mut publish).is_pending());
+            // Model a slower indexed check. Neither an edit nor the compiler
+            // should have to acquire a lock held by the waiting native pass.
+            if accepted {
+                assert!(
+                    snapshot
+                        .apply(server, &[entry], Some(&NativeReports::new()))
+                        .await
+                );
+                check.send(()).unwrap();
+            } else {
+                // An unavailable toolchain can end the pass before the check.
+                drop(check);
+            }
+            publish.await;
+            publish_workspace_diagnostics(server).await;
+            if accepted {
+                assert!(sent.sent().await.is_empty());
+            } else {
+                assert_eq!(sent.sent().await, [(uri, 0)]);
+            }
+        }
     }
 
     #[tokio::test]

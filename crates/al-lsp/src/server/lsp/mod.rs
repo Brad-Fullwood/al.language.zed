@@ -261,7 +261,7 @@ impl AlLsp {
                 return;
             }
             flag.store(true, Ordering::Release);
-            diagnostics::run_project_semantic_analysis(&server, false).await;
+            diagnostics::run_project_semantic_analysis(&server, None).await;
         });
         *slot = Some((handle, started));
     }
@@ -1429,7 +1429,8 @@ impl LanguageServer for AlLsp {
         let (start_pass, pass_may_start) = watch::channel(None);
         let start_pass = Arc::new(start_pass);
         let startup = self.startup_pass(Arc::clone(&start_pass));
-        diagnostic_state.startup = Some(Arc::clone(&startup));
+        let (restored, restored_rx) = tokio::sync::oneshot::channel();
+        diagnostic_state.startup = Some((Arc::clone(&startup), restored_rx));
         // Reserve the initial compiler pass before didOpen can race it.
         // Never block the notification on an already running analysis.
         let mut reserved = Arc::clone(&self.project_semantic_running)
@@ -1465,8 +1466,10 @@ impl LanguageServer for AlLsp {
                 });
             };
             let server = &server;
-            run_startup_diagnostics(init, pass_may_start, |startup| {
+            let mut restored = Some(restored);
+            run_startup_diagnostics(init, pass_may_start, |initial| {
                 let first = reserved.take();
+                let startup = if initial { restored.take() } else { None };
                 async move {
                     let _running = match first {
                         Some(guard) => guard,

@@ -1504,7 +1504,8 @@ async fn unanswered_download_prompt_does_not_hold_back_project_diagnostics() {
         al_project::config::DiagnosticsScope::Project;
     let (start_pass, pass_may_start) = tokio::sync::watch::channel(None);
     let mut state = server.diagnostic_publication_state();
-    state.startup = Some(server.startup_pass(Arc::new(start_pass)));
+    let (_restored, restored_rx) = tokio::sync::oneshot::channel();
+    state.startup = Some((server.startup_pass(Arc::new(start_pass)), restored_rx));
     let workspace = Arc::clone(&server.workspace);
     let client = server.client.clone();
     let init_state = server.workspace_init_state.clone();

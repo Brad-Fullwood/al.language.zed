@@ -246,7 +246,7 @@ pub(crate) async fn initialize_workspace(
     client: Client,
     root_uri: Option<Url>,
     init_state: Option<tokio::sync::watch::Sender<WorkspaceInitState>>,
-    diagnostic_state: Option<diagnostics::DiagnosticPublicationState>,
+    mut diagnostic_state: Option<diagnostics::DiagnosticPublicationState>,
     controls: &InitControls,
 ) -> Result<(), WorkspaceInitError> {
     let session = diagnostic_state.as_ref().map(|state| state.session.clone());
@@ -342,7 +342,7 @@ pub(crate) async fn initialize_workspace(
             // select! drops it (and any publication guard) before the index
             // swap. A slow cache or client never delays readiness.
             let staging = stage_project_indexes(&project, controls, &client, &session);
-            let indexes = if let Some(startup) = diagnostic_state
+            let indexes = if let Some((startup, _)) = diagnostic_state
                 .as_ref()
                 .and_then(|state| state.startup.as_ref())
             {
@@ -510,14 +510,14 @@ pub(crate) async fn initialize_workspace(
         });
     }
 
-    if let Some(diagnostic_state) = &diagnostic_state {
+    if let Some(diagnostic_state) = &mut diagnostic_state {
         if diagnostic_state.session.is_cancelled() {
             return Ok(());
         }
         diagnostic_state.semantic_cache.lock().await.clear();
-        if let Some(start) = &diagnostic_state.startup {
+        if let Some((start, restored)) = &mut diagnostic_state.startup {
             start.ready.send_replace(Some(true));
-            start.show_file_diagnostics().await;
+            start.prepare_initial_publish(restored).await;
         }
         publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
     }
@@ -534,7 +534,7 @@ pub(crate) async fn initialize_workspace(
                 publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
                 // A second send asks the server for one more compiler pass,
                 // which reads the new packages.
-                if let Some(start) = &diagnostic_state.startup {
+                if let Some((start, _)) = &diagnostic_state.startup {
                     start.ready.send_replace(Some(true));
                 }
             }
