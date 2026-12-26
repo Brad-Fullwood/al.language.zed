@@ -1,9 +1,5 @@
-//! Two-phase diagnostics — instant syntax + async analyzer.
-//!
-//! Phase 1 (instant): parse with tree-sitter and collect syntax, file-local,
-//!                     project-semantic, and resolved call/event-stack native
-//!                     diagnostics.
-//! Phase 2 (async):   send to .NET SemanticBridge for CodeAnalysis diagnostics.
+//! Publish file-local diagnostics first on a cold start. Cross-file checks
+//! and Microsoft CodeAnalysis can then add their findings independently.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1687,6 +1683,76 @@ impl StartupPass {
         snapshot.send_preview(server, previous, self).await;
     }
 
+    /// On the first open there may be no previous compilation. The syntax
+    /// pass needs only the indexed trees, so publish it before binding every
+    /// file. Reuse the same version and publication checks as a cache restore.
+    pub(crate) async fn show_file_diagnostics(&self) {
+        if !self
+            .previewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return;
+        }
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let workspace = &server.workspace;
+        let (files, mut snapshot) = {
+            let _generation = workspace.generation_lock.read().await;
+            let config = workspace.config.read().await.clone();
+            if server.session.is_cancelled()
+                || config.diagnostics_scope != al_project::config::DiagnosticsScope::Project
+                || !config.enable_native_lint
+            {
+                return;
+            }
+            // The ordinary project pass owns errors, retries and clears.
+            let Ok(ProjectSnapshot { files, inputs }) =
+                take_project_snapshot(workspace, &server.workspace_diagnostic_uris, None).await
+            else {
+                return;
+            };
+            let snapshot = CompilationSnapshot {
+                revision: workspace.generation_revision(),
+                packages: workspace.package_revision(),
+                config,
+                inputs,
+            };
+            (files, snapshot)
+        };
+        let config = native_lint_config(workspace, snapshot.config.clone()).await;
+        let worker = Arc::clone(workspace);
+        let Ok(Ok(rows)) = crate::server::cancel::spawn_blocking(move || {
+            al_analysis::queries::diagnostics::file_diagnostics_of(&worker, files, &config)
+        })
+        .await
+        else {
+            return;
+        };
+        let local: NativeReports = rows
+            .into_iter()
+            .filter(|(_, findings)| !findings.is_empty())
+            .collect();
+        if local.is_empty()
+            || !super::lsp::same_settings(&*workspace.config.read().await, &snapshot.config)
+        {
+            return;
+        }
+        // An open tab has its own publisher and can differ from the disk.
+        // Never send a partial report in place of an existing one.
+        snapshot.inputs.retain(|uri, input| {
+            input.document.is_none()
+                && !is_cache_path(uri)
+                && input
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| local.contains_key(path))
+        });
+        snapshot.publish_previous(&server, &local).await;
+    }
+
     /// A failed scan may withdraw only its own provisional reports. An
     /// open file might have received a new result since the preview.
     pub(crate) async fn discard_preview(&self) {
@@ -3232,6 +3298,85 @@ mod tests {
             .await
             .diagnostics_scope = al_project::config::DiagnosticsScope::Project;
         (service, sent)
+    }
+
+    #[tokio::test]
+    async fn cold_start_publishes_closed_file_lints_before_binding_and_reuses_the_walk() {
+        use al_analysis::queries::pass_rows::pass_work;
+
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Closed.Table.al");
+        let uri = Url::from_file_path(&path).unwrap();
+        let text = "table 50110 Closed { fields { field(1; Number; Integer) { } } }";
+        std::fs::write(&path, text).unwrap();
+        server.workspace.file_index.add_file(path, text.to_owned());
+        let (ready, _) = tokio::sync::watch::channel(None);
+        let startup = server.startup_pass(Arc::new(ready));
+        let before = pass_work(&server.workspace);
+        startup.show_file_diagnostics().await;
+        assert_eq!(sent.sent().await, [(uri.clone(), 1)]);
+        let early = pass_work(&server.workspace) - before;
+        assert_eq!(early.syntax, 1);
+        assert_eq!(early.bound, 0);
+        assert_eq!(early.facts, 0);
+        assert_eq!(early.effects, 0);
+
+        // A full pass may add cross-file findings, but cannot do the same
+        // syntax walk again or send an identical report.
+        publish_workspace_diagnostics(server).await;
+        assert_eq!((pass_work(&server.workspace) - before).syntax, 1);
+        for (file, count) in sent.sent().await {
+            assert_eq!(uri, file);
+            assert!(count > 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_start_respects_scope_rule_settings_and_existing_publications() {
+        use al_project::config::DiagnosticsScope;
+
+        let (service, mut sent) = project_client().await;
+        let server = service.inner();
+        let dir = tempfile::tempdir().unwrap();
+        let [live, open, closed] = ["Live", "Open", "Closed"].map(|name| {
+            let path = dir.path().join(format!("{name}.Table.al"));
+            let text =
+                format!("table 50111 {name} {{ fields {{ field(1; Number; Integer) {{ }} }} }}");
+            std::fs::write(&path, &text).unwrap();
+            server.workspace.file_index.add_file(path.clone(), text);
+            Url::from_file_path(path).unwrap()
+        });
+        server.workspace_diagnostic_uris.lock().await.insert(live);
+        server
+            .workspace
+            .documents
+            .open_with_client_version(open, "table 50111 Open { }".to_owned(), 1)
+            .unwrap();
+        let (ready, _) = tokio::sync::watch::channel(None);
+        let startup = server.startup_pass(Arc::new(ready));
+        server.workspace.config.write().await.diagnostics_scope = DiagnosticsScope::OpenFiles;
+        startup.show_file_diagnostics().await;
+        assert!(sent.sent().await.is_empty());
+        {
+            let mut config = server.workspace.config.write().await;
+            config.diagnostics_scope = DiagnosticsScope::Project;
+            config.native_lint_rules.insert("AL-NL002".into(), false);
+        }
+        startup.show_file_diagnostics().await;
+        assert!(sent.sent().await.is_empty());
+        server
+            .workspace
+            .config
+            .write()
+            .await
+            .native_lint_rules
+            .clear();
+        startup.show_file_diagnostics().await;
+        assert_eq!(sent.sent().await, [(closed, 1)]);
+        startup.show_file_diagnostics().await;
+        assert!(sent.sent().await.is_empty());
     }
 
     #[tokio::test]

@@ -234,17 +234,13 @@ pub fn project_snapshot(
     crate::workspace_sources::coherent_entries(workspace).map_err(super::WorkspaceQueryError::from)
 }
 
-/// [`workspace_syntax_diagnostics_at_root`] over the files of a
-/// [`project_snapshot`]. The native rules read the live workspace, so a
-/// result computed while an edit landed mixes two generations: the caller
-/// compares the generation revision before and after and drops it when it
-/// moved.
-pub fn workspace_syntax_diagnostics_of(
+/// Parse errors and file-local lint for a [`project_snapshot`]. On a cold
+/// start the editor can show these before the cross-file checks finish.
+/// The full pass reuses each unchanged file's findings.
+pub fn file_diagnostics_of(
     workspace: &Workspace,
     files: Vec<al_workspace::IndexedFile>,
     config: &AlConfig,
-    project_root: Option<&std::path::Path>,
-    transactions: TransactionRules,
 ) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
     // A file's parse errors and lint findings read its text and tree alone,
     // which the per file key holds. They are kept with every lint rule on,
@@ -258,12 +254,26 @@ pub fn workspace_syntax_diagnostics_of(
         super::pass_rows::note(workspace, super::pass_rows::Work::Syntax, 1);
         Ok(all_diagnostics_from_tree(&file.entry.1, &file.entry.0))
     })?;
-    let mut results: Vec<_> = files
+    Ok(files
         .into_iter()
         .zip(found)
         .map(|(file, diagnostics)| (file.path, enabled_diagnostics(&diagnostics, config)))
-        .collect();
+        .collect())
+}
 
+/// [`workspace_syntax_diagnostics_at_root`] over the files of a
+/// [`project_snapshot`]. The native rules read the live workspace, so a
+/// result computed while an edit landed mixes two generations: the caller
+/// compares the generation revision before and after and drops it when it
+/// moved.
+pub fn workspace_syntax_diagnostics_of(
+    workspace: &Workspace,
+    files: Vec<al_workspace::IndexedFile>,
+    config: &AlConfig,
+    project_root: Option<&std::path::Path>,
+    transactions: TransactionRules,
+) -> Result<Vec<(std::path::PathBuf, Vec<SyntaxDiagnostic>)>, super::WorkspaceQueryError> {
+    let mut results = file_diagnostics_of(workspace, files, config)?;
     let mut native_by_file: std::collections::HashMap<std::path::PathBuf, Vec<SyntaxDiagnostic>> =
         std::collections::HashMap::new();
     let pass = match transactions {

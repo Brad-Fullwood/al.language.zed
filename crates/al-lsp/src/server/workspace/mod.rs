@@ -517,6 +517,7 @@ pub(crate) async fn initialize_workspace(
         diagnostic_state.semantic_cache.lock().await.clear();
         if let Some(start) = &diagnostic_state.startup {
             start.ready.send_replace(Some(true));
+            start.show_file_diagnostics().await;
         }
         publish_project_diagnostics(&workspace, &client, diagnostic_state).await;
     }
