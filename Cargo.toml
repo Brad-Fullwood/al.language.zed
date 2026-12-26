@@ -72,6 +72,7 @@ zeroize = { version = "1", features = ["derive"] }
 # Exact 96-bit decimal matching BC's System.Decimal. Pure-Rust, no NaN /
 # no binary-float drift; `maths` adds pow/round helpers used by the interpreter.
 rust_decimal = { version = "1", default-features = false, features = ["std", "maths"] }
+aho-corasick = "1"
 regex = "1"
 libc = "0.2"
 # `dec!(…)` literal macro — dev/test ergonomics only.

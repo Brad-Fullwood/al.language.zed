@@ -309,6 +309,27 @@ fn generated_procedures_do_not_bind_the_rest_of_the_workspace() {
 }
 
 #[test]
+fn many_similar_procedures_reject_unrelated_calls_with_the_same_prefix() {
+    use crate::queries::identifier_set_prefilter;
+    let workspace = Workspace::new();
+    let names = (0..850)
+        .map(|i| format!("OnBeforePostSalesLineAndUpdateCustomerLedgerEntry{i}"))
+        .collect::<Vec<_>>();
+    let inputs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let filter = identifier_set_prefilter(&workspace, &inputs).unwrap();
+    assert!(filter.is_match(b"Post.onbeforepostsaleslineandupdatecustomerledgerentry849();"));
+    assert!(
+        filter.is_match(b"EventSubscriber('OnBeforePostSalesLineAndUpdateCustomerLedgerEntry1')")
+    );
+    assert!(!filter.is_match(b"Post.OnBeforePostSalesLineAndUpdateCustomerLedgerEntryOther();"));
+    for exceptional in ["", "O'Brien", "Quote\"Name", "Größe"] {
+        assert!(identifier_set_prefilter(&workspace, &["Good", exceptional]).is_none());
+    }
+    let huge = "a".repeat(256 * 1024);
+    assert!(identifier_set_prefilter(&workspace, &[&huge]).is_none());
+}
+
+#[test]
 fn the_same_prefix_in_two_documents_does_not_share_filtered_sites() {
     let ws = Workspace::new();
     let a = uri("A");

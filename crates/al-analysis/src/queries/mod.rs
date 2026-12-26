@@ -92,57 +92,56 @@ pub fn node_clean_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
     al_syntax::node_text_clean(node, source)
 }
 
-/// A cheap rejection test before inspecting a project's files. The regex
-/// crate can search for one ASCII literal in many buffers without copying
-/// or lowercasing them. AL compares non-ASCII names with its own case rules
-/// and doubles embedded quotes differently in identifiers and event strings.
-/// Leave those names to the existing binding and caller checks.
+/// The syntax binder remains authoritative. This matcher just excludes
+/// files that cannot contain a caller, subscriber or reference.
+struct IdentifierFilter {
+    names: Vec<String>,
+    matcher: aho_corasick::AhoCorasick,
+}
+
+impl IdentifierFilter {
+    fn is_match(&self, text: &[u8]) -> bool {
+        self.matcher.is_match(text)
+    }
+
+    fn matches_names(&self, names: &[&str]) -> bool {
+        self.names.len() == names.len()
+            && self
+                .names
+                .iter()
+                .zip(names)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
 fn identifier_prefilter(
     workspace: &al_workspace::Workspace,
     name: &str,
-) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+) -> Option<std::sync::Arc<IdentifierFilter>> {
     identifier_set_prefilter(workspace, &[name])
 }
 
-/// Search for any of the names in one pass over each file. A code lens
-/// request needs every procedure in the document, including overloads.
+/// A regex alternation of long procedure names can hit its size limit;
+/// truncating them to prefixes admits most of a project for `OnBefore`
+/// and `OnAfter`. Aho-Corasick searches for the complete literals together.
+/// Leave Unicode, escaped names and unusually large sets to the binder.
 fn identifier_set_prefilter(
     workspace: &al_workspace::Workspace,
     names: &[&str],
-) -> Option<std::sync::Arc<regex::bytes::Regex>> {
-    const MAX_PATTERN_BYTES: usize = 8 * 1024;
-    if names.is_empty()
-        || names
-            .iter()
-            .any(|name| !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty())
-    {
+) -> Option<std::sync::Arc<IdentifierFilter>> {
+    const MAX_NAME_BYTES: usize = 128 * 1024;
+    let mut remaining = MAX_NAME_BYTES;
+    if names.is_empty() {
         return None;
     }
-    // Prefixes only reject impossible files. Coalesce them before giving up
-    // on large codeunits with hundreds of procedures and long shared stems.
-    let mut pattern = String::new();
-    for limit in [32, 16, 8, 4, 2, 1] {
-        pattern.clear();
-        let mut seen = std::collections::HashSet::new();
-        for name in names {
-            let prefix = &name[..name.len().min(limit)];
-            if !seen.insert(prefix) {
-                continue;
-            }
-            if !pattern.is_empty() {
-                pattern.push('|');
-            }
-            pattern.push_str(&regex::escape(prefix));
-            if pattern.len() > MAX_PATTERN_BYTES {
-                break;
-            }
+    for name in names {
+        if name.is_empty() || !name.is_ascii() || name.contains(['"', '\'']) {
+            return None;
         }
-        if pattern.len() <= MAX_PATTERN_BYTES {
-            break;
-        }
+        remaining = remaining.checked_sub(name.len())?;
     }
-    // A cursor movement often asks about the same procedure again. Keep
-    // one matcher per workspace, with no file hits or misses to invalidate.
+    // Keep just one matcher per workspace, with no file hits or misses
+    // to invalidate. Construct it outside the lock on a cache miss.
     let cache = diagnostics::native_pass_cache(workspace);
     let last = || {
         cache
@@ -150,20 +149,19 @@ fn identifier_set_prefilter(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if let Some(previous) = last()
-        .as_ref()
-        .filter(|re| re.as_str().eq_ignore_ascii_case(&pattern))
-    {
+    if let Some(previous) = last().as_ref().filter(|filter| filter.matches_names(names)) {
         return Some(std::sync::Arc::clone(previous));
     }
-    let compiled = regex::bytes::RegexBuilder::new(&pattern)
-        .unicode(false)
-        .case_insensitive(true)
-        .build()
+    let matcher = aho_corasick::AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(names)
         .ok()?;
-    let compiled = std::sync::Arc::new(compiled);
-    *last() = Some(std::sync::Arc::clone(&compiled));
-    Some(compiled)
+    let filter = std::sync::Arc::new(IdentifierFilter {
+        names: names.iter().map(|s| (*s).to_owned()).collect(),
+        matcher,
+    });
+    *last() = Some(std::sync::Arc::clone(&filter));
+    Some(filter)
 }
 
 /// Parse a procedure detail string such as `"(var SalesHeader: Record; Preview: Boolean): Boolean"`
