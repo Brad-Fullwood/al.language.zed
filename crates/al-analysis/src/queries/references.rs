@@ -87,9 +87,10 @@ fn references_with(
             Some(scope) => scope,
             None => ftree.root_node(),
         };
+        let mut file = super::definition::DefinitionSource::batch(ftree, ftext);
         for r in al_syntax::find_variable_references_under(root, ftext, clean_name) {
             let range: Range = al_syntax::ts_range_to_syntax(&r, bytes).into();
-            let decl = binder.decl_loc_for_reference(workspace, file_uri, ftext, ftree, &r)?;
+            let decl = binder.bind_in(workspace, file_uri, &mut file, &r)?;
             if targets.contains(&decl) {
                 locations.push(Location {
                     uri: file_uri.clone(),

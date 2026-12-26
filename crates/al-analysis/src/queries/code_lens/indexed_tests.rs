@@ -200,8 +200,7 @@ fn overloads_and_escaped_identifiers_match_the_unfiltered_bindings() {
         assert_eq!(actual.len(), 2, "{name}");
         let mut total = 0;
         for lens in actual {
-            let count =
-                super::reference_count_for_declaration(&ws, &doc, lens.range.start, &full).unwrap();
+            let count = super::reference_count_for_declaration(&doc, lens.range.start, &full);
             assert_eq!(lens.kind, CodeLensKind::Reference(count), "{name}");
             total += count;
         }
@@ -280,4 +279,44 @@ fn changing_defaults_or_namespace_rebinds_untouched_callers() {
         &posting.replace("Sample.Tools", "Another.Namespace"),
     );
     assert_eq!(counts(&ws, &doc), [0, 0]);
+}
+
+#[test]
+fn generated_procedures_do_not_bind_the_rest_of_the_workspace() {
+    let ws = Workspace::new();
+    let doc = uri("Posting");
+    let mut posting = String::from("codeunit 50100 Posting\n{\n");
+    for n in 0..320 {
+        posting.push_str(&format!(
+            "    procedure CheckSalesPostingStatusForCustomer{n:04}() begin end;\n"
+        ));
+    }
+    posting.push('}');
+    open_and_index(&ws, &doc, &posting);
+    index(&ws, "Caller", "codeunit 50101 Caller { procedure Invoke() var P: Codeunit Posting; begin P.CheckSalesPostingStatusForCustomer0000(); P.CheckSalesPostingStatusForCustomer0319(); end; }");
+    index(
+        &ws,
+        "Other",
+        "codeunit 50102 Other { procedure Invoke() begin Message('unrelated'); end; }",
+    );
+    let actual = counts(&ws, &doc);
+    assert_eq!(actual.len(), 320);
+    assert_eq!(actual[0], 1);
+    assert_eq!(actual[319], 1);
+    assert_eq!(actual.iter().sum::<usize>(), 2);
+    let work = pass_work(&ws);
+    assert_eq!((work.lens_declarations, work.lens_sites), (2, 2));
+}
+
+#[test]
+fn the_same_prefix_in_two_documents_does_not_share_filtered_sites() {
+    let ws = Workspace::new();
+    let a = uri("A");
+    let b = uri("B");
+    let prefix = "CheckSalesPostingStatusForCustomer";
+    open_and_index(&ws, &a, &format!("codeunit 50100 A {{ procedure {prefix}A() var X: Codeunit B; begin X.{prefix}B(); end; }}"));
+    open_and_index(&ws, &b, &format!("codeunit 50101 B {{ procedure {prefix}B() var X: Codeunit A; begin X.{prefix}A(); X.{prefix}A(); end; }}"));
+    assert_eq!(counts(&ws, &a), [2]);
+    assert_eq!(counts(&ws, &b), [1]);
+    assert_eq!(counts(&ws, &a), [2]);
 }

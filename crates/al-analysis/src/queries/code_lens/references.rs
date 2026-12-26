@@ -12,25 +12,18 @@ use url::Url;
 
 use super::call_site;
 use crate::queries::binding::{BindKey, DeclLocCache};
+use crate::queries::definition::DefinitionSource;
 use crate::queries::pass_rows::Same;
 
 /// `(object kind, object name, member name)`, all folded to lowercase.
 type MemberKey = (String, String, String);
 
-/// A bare value in an expression can be a field, variable or parameterless
-/// procedure. Only ask the binder about names of procedures in this pass.
+/// The file prefilter only provides a conservative set of possible callers.
+/// Bind exact procedure names even for quoted names and when a generated
+/// document has too many declarations for one regex.
 struct Members<'a, T> {
     by_key: &'a HashMap<MemberKey, T>,
-    names: HashSet<&'a str>,
-}
-
-impl<'a, T> Members<'a, T> {
-    fn new(by_key: &'a HashMap<MemberKey, T>) -> Self {
-        Self {
-            by_key,
-            names: by_key.keys().map(|key| key.2.as_str()).collect(),
-        }
-    }
+    names: &'a HashSet<String>,
 }
 
 /// Canonical declaration → the distinct `(uri, line, column)` sites naming it.
@@ -64,16 +57,15 @@ pub(super) fn build_reference_counts(
             crate::queries::pass_rows::Work::LensDeclarations,
             1,
         );
-        record_member_bindings(
-            workspace,
-            uri,
-            text,
-            tree,
-            &mut binder,
-            &mut member_bindings,
-        )
+        let found = declarations_of(uri, text, tree);
+        member_bindings.extend(found.members.into_iter().zip(found.keys));
+        Ok(())
     })?;
-    let members = Members::new(&member_bindings);
+    let names = member_bindings.keys().map(|key| key.2.clone()).collect();
+    let members = Members {
+        by_key: &member_bindings,
+        names: &names,
+    };
     for_each_source(workspace, current_uri, |uri, text, tree| {
         crate::queries::pass_rows::note(workspace, crate::queries::pass_rows::Work::LensSites, 1);
         record_file(workspace, uri, text, tree, &mut binder, &members, &mut seen)
@@ -130,7 +122,8 @@ type SkippedFile = (PathBuf, Same<(String, tree_sitter::Tree)>);
 pub(crate) struct SiteInputs {
     packages: u64,
     symbols: u64,
-    pattern: Option<String>,
+    // Distinct names can share the same prefix filter or both disable it.
+    names: HashSet<String>,
     paths: Vec<PathBuf>,
     declarations: Vec<Arc<FileDeclarations>>,
     skipped: Vec<SkippedFile>,
@@ -211,11 +204,18 @@ pub(super) fn reference_counts_per_file(
             members.insert(member.clone(), Target::Declared(file_at, at));
         }
     }
-    let members = Members::new(&members);
+    let names: HashSet<_> = proc_names
+        .iter()
+        .map(|name| name.identifier_key())
+        .collect();
+    let members = Members {
+        by_key: &members,
+        names: &names,
+    };
     let inputs = SiteInputs {
         packages: workspace.symbols.package_generation(),
         symbols: workspace.symbols.generation(),
-        pattern: filter.as_ref().map(|re| re.as_str().to_owned()),
+        names: names.clone(),
         paths: files.iter().map(|file| file.path.clone()).collect(),
         declarations: declarations.clone(),
         skipped,
@@ -229,20 +229,10 @@ pub(super) fn reference_counts_per_file(
             .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
         let mut binder = DeclLocCache::new();
         let (text, tree) = &*file.entry;
+        let mut source = DefinitionSource::batch(tree, text);
         let mut sites = sites_of(text, tree, &members, |range| {
-            // A file can mention the name in a comment or contain many
-            // unrelated calls. Only the binder can decide actual hits.
-            if let Some(re) = &filter {
-                if text
-                    .as_bytes()
-                    .get(range.start_byte..range.end_byte)
-                    .is_some_and(|name| !re.is_match(name))
-                {
-                    return Ok(None);
-                }
-            }
             let key = binder
-                .decl_loc_for_reference(workspace, &uri, text, tree, range)
+                .bind_in(workspace, &uri, &mut source, range)
                 .map_err(|error| error.to_string())?;
             // Omit non-declaration positions in a candidate file so
             // their line numbers cannot go stale after a body edit.
@@ -281,9 +271,7 @@ fn file_declarations(
 ) -> Result<FileDeclarations, String> {
     let uri = Url::from_file_path(&file.path)
         .map_err(|()| format!("{} is not a file URI", file.path.display()))?;
-    let mut binder = DeclLocCache::new();
-    let mut declarations =
-        declarations_of(workspace, &uri, &file.entry.0, &file.entry.1, &mut binder)?;
+    let mut declarations = declarations_of(&uri, &file.entry.0, &file.entry.1);
     declarations.signature =
         al_insight::calls::collect_workspace_objects_in(&workspace.file_index, &file.path)
             .map(|objects| al_insight::calls::workspace_objects_fingerprint(&objects))
@@ -334,33 +322,14 @@ fn for_each_source(
     Ok(())
 }
 
-fn record_member_bindings(
-    workspace: &Workspace,
-    file_uri: &Url,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    binder: &mut DeclLocCache,
-    member_bindings: &mut HashMap<MemberKey, BindKey>,
-) -> Result<(), String> {
-    let found = declarations_of(workspace, file_uri, text, tree, binder)?;
-    member_bindings.extend(found.members.into_iter().zip(found.keys));
-    Ok(())
-}
-
 /// The procedure, trigger and event declarations of one file inside an
 /// object, in document order: the member each declares and the binding of
 /// its name.
-fn declarations_of(
-    workspace: &Workspace,
-    file_uri: &Url,
-    text: &str,
-    tree: &tree_sitter::Tree,
-    binder: &mut DeclLocCache,
-) -> Result<FileDeclarations, String> {
+fn declarations_of(file_uri: &Url, text: &str, tree: &tree_sitter::Tree) -> FileDeclarations {
     let mut found = FileDeclarations::default();
     let objects = al_syntax::find_object_declarations(tree, text);
     if objects.is_empty() {
-        return Ok(found);
+        return found;
     }
     let source = text.as_bytes();
     let mut declarations = Vec::new();
@@ -391,9 +360,10 @@ fn declarations_of(
         else {
             continue;
         };
-        let declaration = binder
-            .decl_loc_for_reference(workspace, file_uri, text, tree, &name_range)
-            .map_err(|error| error.to_string())?;
+        // The binder treats a declaration's own name as its canonical
+        // location. We already have that exact range from the parse.
+        let pos = al_syntax::ts_range_to_syntax(&name_range, source).start;
+        let declaration = (file_uri.to_string(), pos.line, pos.character);
         found.members.push((
             object.kind.to_lowercase(),
             object.name.identifier_key(),
@@ -402,7 +372,7 @@ fn declarations_of(
         found.keys.push(declaration);
         found.arities.push(arities);
     }
-    Ok(found)
+    found
 }
 
 /// Walk a single file's parse tree once, recording the *name* of every
@@ -432,9 +402,10 @@ fn record_file(
     seen: &mut Occurrences,
 ) -> Result<(), String> {
     let uri_str = file_uri.to_string();
+    let mut source = DefinitionSource::batch(tree, text);
     let sites = sites_of(text, tree, member_bindings, |range| {
         binder
-            .decl_loc_for_reference(workspace, file_uri, text, tree, range)
+            .bind_in(workspace, file_uri, &mut source, range)
             .map(Some)
             .map_err(|error| error.to_string())
     })?;
@@ -466,13 +437,18 @@ fn sites_of<T: Clone>(
                     sites.push((target.clone(), line, character));
                 }
             }
-        } else if call_site::is_call_site(node, ancestors)
-            || (call_site::is_value(node, ancestors)
-                && al_syntax::node_text_clean(node, source_bytes)
-                    .is_some_and(|name| members.names.contains(name.identifier_key().as_str()))
-                && crate::resolution::calls::argument_count(node) == Some(0))
-        {
-            call_sites.push(node.range());
+        } else {
+            let explicit = call_site::is_call_site(node, ancestors);
+            if (explicit || call_site::is_value(node, ancestors))
+                && node.utf8_text(source_bytes).is_ok_and(|text| {
+                    members
+                        .names
+                        .contains(&text.unquote_identifier().identifier_key())
+                })
+                && (explicit || crate::resolution::calls::argument_count(node) == Some(0))
+            {
+                call_sites.push(node.range());
+            }
         }
         true
     });

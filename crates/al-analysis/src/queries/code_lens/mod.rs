@@ -129,12 +129,8 @@ pub fn code_lens(workspace: &Workspace, uri: &Url) -> Result<Vec<CodeLensEntry>,
     let mut lenses = Vec::new();
     for sym in procedures {
         let name_raw = sym.name.unquote_identifier();
-        let count = reference_count_for_declaration(
-            workspace,
-            uri,
-            sym.selection_range.start.into(),
-            &ref_counts,
-        )?;
+        let count =
+            reference_count_for_declaration(uri, sym.selection_range.start.into(), &ref_counts);
         if count != 0
             || !repeated.contains(&sym.name.identifier_key())
             || !overlaps(&tree, &text, sym)
@@ -438,15 +434,18 @@ fn reference_label(count: usize) -> String {
     }
 }
 
+/// Document symbols supply the declaration name's UTF-16 position. This is
+/// already the canonical key used by the binder. Asking it to rediscover
+/// each declaration would search the same document once per procedure.
 fn reference_count_for_declaration(
-    workspace: &Workspace,
     uri: &Url,
     position: super::Position,
     counts: &HashMap<super::binding::BindKey, usize>,
-) -> Result<usize, String> {
-    let declaration =
-        super::binding::decl_loc(workspace, uri, position).map_err(|error| error.to_string())?;
-    Ok(counts.get(&declaration).copied().unwrap_or(0))
+) -> usize {
+    counts
+        .get(&(uri.to_string(), position.line, position.character))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// [`references::build_reference_counts`], reused while the workspace generation and the

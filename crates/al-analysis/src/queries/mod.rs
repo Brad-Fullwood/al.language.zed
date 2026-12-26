@@ -111,23 +111,35 @@ fn identifier_set_prefilter(
     names: &[&str],
 ) -> Option<std::sync::Arc<regex::bytes::Regex>> {
     const MAX_PATTERN_BYTES: usize = 8 * 1024;
-    let mut pattern = String::new();
-    for name in names {
-        if !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty() {
-            return None;
-        }
-        // A prefix suffices to rule out a file. Bound compilation for long
-        // names and generated files with thousands of declarations.
-        if !pattern.is_empty() {
-            pattern.push('|');
-        }
-        pattern.push_str(&regex::escape(&name[..name.len().min(32)]));
-        if pattern.len() > MAX_PATTERN_BYTES {
-            return None;
-        }
-    }
-    if pattern.is_empty() {
+    if names.is_empty()
+        || names
+            .iter()
+            .any(|name| !name.is_ascii() || name.contains(['"', '\'']) || name.is_empty())
+    {
         return None;
+    }
+    // Prefixes only reject impossible files. Coalesce them before giving up
+    // on large codeunits with hundreds of procedures and long shared stems.
+    let mut pattern = String::new();
+    for limit in [32, 16, 8, 4, 2, 1] {
+        pattern.clear();
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            let prefix = &name[..name.len().min(limit)];
+            if !seen.insert(prefix) {
+                continue;
+            }
+            if !pattern.is_empty() {
+                pattern.push('|');
+            }
+            pattern.push_str(&regex::escape(prefix));
+            if pattern.len() > MAX_PATTERN_BYTES {
+                break;
+            }
+        }
+        if pattern.len() <= MAX_PATTERN_BYTES {
+            break;
+        }
     }
     // A cursor movement often asks about the same procedure again. Keep
     // one matcher per workspace, with no file hits or misses to invalidate.

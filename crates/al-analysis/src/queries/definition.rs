@@ -30,6 +30,81 @@ pub fn definition(
     let Some(node) = al_syntax::find_node_at_position(&tree, &text, position.into()) else {
         return Ok(None);
     };
+    let mut file = DefinitionSource::single(&tree, &text);
+    definition_at(workspace, uri, &mut file, node, position)
+}
+
+/// The tree, declarations and scopes used by a definition lookup. A batch of
+/// references belongs to one immutable file snapshot. Sharing its type resolver
+/// and procedure index avoids walking every member once per call site.
+pub(super) struct DefinitionSource<'tree> {
+    pub(super) tree: &'tree tree_sitter::Tree,
+    pub(super) text: &'tree str,
+    resolver: al_syntax::TypeResolver<'tree>,
+    by_object: Option<std::collections::HashMap<usize, ProcedureNames<'tree>>>,
+}
+
+type ProcedureNames<'tree> = std::collections::HashMap<String, Vec<tree_sitter::Node<'tree>>>;
+
+impl<'tree> DefinitionSource<'tree> {
+    fn single(tree: &'tree tree_sitter::Tree, text: &'tree str) -> Self {
+        Self {
+            tree,
+            text,
+            resolver: al_syntax::TypeResolver::new(tree, text),
+            by_object: None,
+        }
+    }
+
+    pub(super) fn batch(tree: &'tree tree_sitter::Tree, text: &'tree str) -> Self {
+        Self {
+            by_object: Some(Default::default()),
+            ..Self::single(tree, text)
+        }
+    }
+
+    fn local_procedure(
+        &mut self,
+        target: &str,
+        at: tree_sitter::Node<'tree>,
+        arguments: Option<usize>,
+    ) -> Result<Option<tree_sitter::Range>, Ambiguous> {
+        let source = self.text.as_bytes();
+        let Some(scopes) = &mut self.by_object else {
+            return find_same_file_procedure_decl(self.tree, source, target, at, arguments);
+        };
+        let root = procedure_scope(self.tree, at);
+        let members = scopes.entry(root.id()).or_insert_with(|| {
+            let mut names = ProcedureNames::default();
+            visit_procedure_names(root, source, |key, name| {
+                names.entry(key.identifier_key()).or_default().push(name);
+            });
+            names
+        });
+        let candidates = members
+            .get(&target.identifier_key())
+            .into_iter()
+            .flatten()
+            .copied();
+        Ok(select_overload(
+            candidates,
+            ProcedureLookup::Call(arguments),
+            false,
+            |name| name.parent(),
+        )?
+        .map(|name| name.range()))
+    }
+}
+
+pub(super) fn definition_at<'tree>(
+    workspace: &Workspace,
+    uri: &Url,
+    file: &mut DefinitionSource<'tree>,
+    node: tree_sitter::Node<'tree>,
+    position: Position,
+) -> Result<Option<Vec<Location>>, WorkspaceStateError> {
+    let tree = file.tree;
+    let text = file.text;
     let source = text.as_bytes();
     let Some(clean_name) = super::node_clean_name(node, source) else {
         return Ok(None);
@@ -40,7 +115,7 @@ pub fn definition(
     }
     // A field's own name is its declaration even when another field,
     // variable or package object has the same spelling.
-    if let Some(field) = resolution::field_header_at(&text, node) {
+    if let Some(field) = resolution::field_header_at(text, node) {
         return Ok(Some(vec![Location {
             uri: uri.clone(),
             range: field.range,
@@ -48,12 +123,12 @@ pub fn definition(
     }
     let arguments = argument_count(node);
 
-    if let Some(access) = resolution::access_path_at(&tree, &text, position) {
+    if let Some(access) = resolution::access_path::access_path_at_node(node, text, position) {
         if let Some(receiver) = resolution::resolve_expression_type(
             workspace,
             uri,
-            &text,
-            &tree,
+            text,
+            tree,
             &access.receiver,
             position,
         )? {
@@ -126,7 +201,7 @@ pub fn definition(
     }
 
     let type_subtype_kw = type_reference_subtype_keyword(node, source)
-        .or_else(|| object_scope_keyword(&text, node.start_byte()));
+        .or_else(|| object_scope_keyword(text, node.start_byte()));
     let looks_like_object_name = node.kind() == "quoted_identifier"
         || clean_name.contains(' ')
         || is_object_modifier_target(node)
@@ -160,7 +235,7 @@ pub fn definition(
         }
     }
 
-    let resolver = al_syntax::TypeResolver::new(&tree, &text);
+    let resolver = &file.resolver;
     if let Some(decl) = resolver.resolve_type(clean_name, position.into()) {
         let def_range: Range = al_syntax::ts_range_to_syntax(&decl.range, text.as_bytes()).into();
         if def_range.start != position {
@@ -180,7 +255,7 @@ pub fn definition(
     // Locals and parameters shadow a field, which is why this sits below the
     // type resolver.
     if let Some(object) = enclosing_record_object(node) {
-        if let Some((_, def_range)) = resolution::find_field_under(&text, object, clean_name) {
+        if let Some((_, def_range)) = resolution::find_field_under(text, object, clean_name) {
             if def_range.start != position {
                 return Ok(Some(vec![Location {
                     uri: uri.clone(),
@@ -190,8 +265,7 @@ pub fn definition(
         }
     }
 
-    let Ok(local) = find_same_file_procedure_decl(&tree, source, clean_name, node, arguments)
-    else {
+    let Ok(local) = file.local_procedure(clean_name, node, arguments) else {
         return Ok(None);
     };
     if let Some(decl_range) = local {
@@ -266,7 +340,7 @@ pub fn definition(
     // any reference that contains the cursor — otherwise go-to-definition on an
     // identifier with no resolvable declaration would return the cursor's own
     // usage site.
-    let refs = al_syntax::find_variable_references(&tree, &text, clean_name);
+    let refs = al_syntax::find_variable_references(tree, text, clean_name);
     for r in &refs {
         let def_range: Range = al_syntax::ts_range_to_syntax(r, text.as_bytes()).into();
         if range_contains(def_range, position) {
@@ -442,19 +516,36 @@ pub(super) fn procedure_names_in_scope<'tree>(
     target: &str,
     at: tree_sitter::Node<'tree>,
 ) -> Vec<tree_sitter::Node<'tree>> {
+    let mut named = Vec::new();
+    visit_procedure_names(procedure_scope(tree, at), source, |value, name| {
+        if value.is_identifier(target) {
+            named.push(name);
+        }
+    });
+    named
+}
+
+fn procedure_scope<'tree>(
+    tree: &'tree tree_sitter::Tree,
+    at: tree_sitter::Node<'tree>,
+) -> tree_sitter::Node<'tree> {
     // A source file may declare several objects. Only the enclosing one
     // contributes overloads to a bare call.
-    let root = al_syntax::find_ancestor(at, |n| n.kind() == "object_declaration")
-        .unwrap_or_else(|| tree.root_node());
-    let mut named = Vec::new();
+    al_syntax::find_ancestor(at, |n| n.kind() == "object_declaration")
+        .unwrap_or_else(|| tree.root_node())
+}
+
+fn visit_procedure_names<'tree>(
+    root: tree_sitter::Node<'tree>,
+    source: &[u8],
+    mut visit: impl FnMut(&str, tree_sitter::Node<'tree>),
+) {
     al_syntax::traversal::walk_with_ancestors(root, |node, _| {
         match node.kind() {
             "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    if al_syntax::node_text_clean(name, source)
-                        .is_some_and(|s| s.is_identifier(target))
-                    {
-                        named.push(name);
+                    if let Some(value) = al_syntax::node_text_clean(name, source) {
+                        visit(&value, name);
                     }
                 }
             }
@@ -463,7 +554,6 @@ pub(super) fn procedure_names_in_scope<'tree>(
         }
         true
     });
-    named
 }
 
 /// True when `node` is the target of an `extends`/`implements` clause, e.g. the

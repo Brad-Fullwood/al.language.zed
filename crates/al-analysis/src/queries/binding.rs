@@ -72,15 +72,13 @@ fn resolved_decl_loc(
     if let Some(key) = enclosing_declaration_name(workspace, uri, pos) {
         return Ok(Some(key));
     }
-    Ok(super::definition::definition(workspace, uri, pos)?
-        .and_then(|locs| locs.into_iter().next())
-        .map(|loc| {
-            (
-                loc.uri.to_string(),
-                loc.range.start.line,
-                loc.range.start.character,
-            )
-        }))
+    Ok(super::definition::definition(workspace, uri, pos)?.and_then(first_location))
+}
+
+fn first_location(locations: Vec<crate::queries::Location>) -> Option<BindKey> {
+    let first = locations.into_iter().next()?;
+    let start = first.range.start;
+    Some((first.uri.to_string(), start.line, start.character))
 }
 
 /// Per-query memo for [`decl_loc`].
@@ -111,15 +109,17 @@ impl DeclLocCache {
         Self::default()
     }
 
-    /// [`decl_loc`] for the occurrence spanning `reference`, memoized.
-    pub(crate) fn decl_loc_for_reference(
+    /// Resolve an occurrence against the immutable file the caller is walking.
+    /// Never reopen a newer revision halfway through a reference search.
+    pub(super) fn bind_in<'tree>(
         &mut self,
         workspace: &Workspace,
         uri: &Url,
-        text: &str,
-        tree: &tree_sitter::Tree,
+        file: &mut super::definition::DefinitionSource<'tree>,
         reference: &tree_sitter::Range,
     ) -> Result<BindKey, WorkspaceStateError> {
+        let text = file.text;
+        let tree = file.tree;
         let range: Range = al_syntax::ts_range_to_syntax(reference, text.as_bytes()).into();
         let position: Position = range.start;
         let node = tree
@@ -144,7 +144,20 @@ impl DeclLocCache {
         );
         let binding = match self.entries.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(resolved_decl_loc(workspace, uri, position)?),
+            Entry::Vacant(entry) => {
+                let point = reference.start_point;
+                let resolved = match tree.root_node().descendant_for_point_range(point, point) {
+                    None => None,
+                    Some(at) => match declaration_name_at(uri, text, at) {
+                        Some(key) => Some(key),
+                        None => {
+                            super::definition::definition_at(workspace, uri, file, at, position)?
+                                .and_then(first_location)
+                        }
+                    },
+                };
+                entry.insert(resolved)
+            }
         };
         // In particular, two ambiguous calls do not bind to one another.
         Ok(binding
@@ -368,6 +381,10 @@ pub(crate) fn enclosing_declaration_name(
                 .map(|(text, tree)| (text.into(), tree))
         })?;
     let node = al_syntax::find_node_at_position(&tree, &text, pos.into())?;
+    declaration_name_at(uri, &text, node)
+}
+
+fn declaration_name_at(uri: &Url, text: &str, node: tree_sitter::Node<'_>) -> Option<BindKey> {
     if let Some(name) = procedure_keyword_name(node, text.as_bytes()) {
         let range: Range = al_syntax::ts_range_to_syntax(&name.range(), text.as_bytes()).into();
         return Some((uri.to_string(), range.start.line, range.start.character));
@@ -538,13 +555,10 @@ mod tests {
         );
 
         let mut cache = super::DeclLocCache::new();
+        let mut file = crate::queries::definition::DefinitionSource::batch(&tree, &text);
         let cached: Vec<BindKey> = refs
             .iter()
-            .map(|r| {
-                cache
-                    .decl_loc_for_reference(&workspace, &uri, &text, &tree, r)
-                    .unwrap()
-            })
+            .map(|r| cache.bind_in(&workspace, &uri, &mut file, r).unwrap())
             .collect();
         let uncached: Vec<BindKey> = refs
             .iter()
@@ -558,6 +572,60 @@ mod tests {
             cached, uncached,
             "memoized binder must agree with the uncached binder"
         );
+    }
+
+    #[test]
+    fn batch_bindings_match_individual_queries_across_scopes_and_overloads() {
+        let uri = Url::parse("file:///test/batch.al").unwrap();
+        let source = r#"codeunit 50100 First
+{
+    procedure Post() begin end;
+    procedure Post(Value: Integer) begin end;
+    procedure "Über ""quote"""() begin end;
+    procedure Check()
+    var Value: Integer;
+    begin
+        Value := 1;
+        Post();
+        Post(Value);
+        "Über ""quote"""();
+    end;
+}
+codeunit 50101 Second
+{
+    procedure Post(Value: Integer) begin end;
+    procedure Post(Value: Text) begin end;
+    procedure Check(Value: Integer)
+    var Target: Codeunit First;
+    begin
+        Target.Post();
+        Target.Post(Value);
+        Post(Value);
+        Post(Value);
+    end;
+}"#;
+        let workspace = Workspace::new();
+        crate::queries::transaction_lint::tests::open_and_index(&workspace, &uri, source);
+        let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, &uri).unwrap();
+        let mut cache = super::DeclLocCache::new();
+        let mut file = crate::queries::definition::DefinitionSource::batch(&tree, &text);
+        for name in ["Value", "Post", "Über \"quote\"", "Target", "Check"] {
+            let refs = al_syntax::find_variable_references(&tree, &text, name);
+            assert!(refs.len() >= 2, "missing occurrences of {name}");
+            for occurrence in &refs {
+                let position: Range =
+                    al_syntax::ts_range_to_syntax(occurrence, text.as_bytes()).into();
+                let expected = decl_loc(&workspace, &uri, position.start);
+                assert_eq!(
+                    cache
+                        .bind_in(&workspace, &uri, &mut file, occurrence)
+                        .unwrap(),
+                    expected,
+                    "{name} at {:?}",
+                    position.start,
+                );
+            }
+        }
     }
 
     /// Repeated occurrences in the same scope resolve identically whether or
@@ -585,12 +653,11 @@ mod tests {
 
         let refs = al_syntax::find_variable_references(&tree, &text, "Total");
         let mut cache = super::DeclLocCache::new();
+        let mut file = crate::queries::definition::DefinitionSource::batch(&tree, &text);
         for r in &refs {
             let range: Range = al_syntax::ts_range_to_syntax(r, text.as_bytes()).into();
             assert_eq!(
-                cache
-                    .decl_loc_for_reference(&workspace, &uri, &text, &tree, r)
-                    .unwrap(),
+                cache.bind_in(&workspace, &uri, &mut file, r).unwrap(),
                 super::decl_loc(&workspace, &uri, range.start).unwrap()
             );
         }

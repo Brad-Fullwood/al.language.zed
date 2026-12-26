@@ -259,6 +259,7 @@ fn rename_edits(
             // A `Name` after `Customer.` is a record member, and a same-named
             // local must not rewrite it.
             let mut binder = binding::DeclLocCache::new();
+            let mut definitions = super::definition::DefinitionSource::batch(&tree, &text);
             let file = capture::File::new(workspace, uri, &text, &tree);
             if let Some(scope) = tree
                 .root_node()
@@ -276,9 +277,7 @@ fn rename_edits(
                     .root_node()
                     .descendant_for_byte_range(r.start_byte, r.end_byte)
                     .is_some_and(is_member_access);
-                if is_member
-                    || binder.decl_loc_for_reference(workspace, uri, &text, &tree, r)?
-                        != cursor_decl
+                if is_member || binder.bind_in(workspace, uri, &mut definitions, r)? != cursor_decl
                 {
                     continue;
                 }
@@ -328,6 +327,7 @@ fn rename_edits(
     // Memoize binder lookups: without it every occurrence in every workspace
     // file runs a full go-to-definition query.
     let mut binder = binding::DeclLocCache::new();
+    let mut definitions = super::definition::DefinitionSource::batch(&tree, &text);
 
     // An `[EventSubscriber]` names its target with string literals and a
     // `Type::Name` scope reference, which the identifier walk below cannot
@@ -341,7 +341,7 @@ fn rename_edits(
     declared.check_record_uses(&file, names)?;
     let mut edits = Vec::new();
     for r in &refs {
-        if !targets.contains(&binder.decl_loc_for_reference(workspace, uri, &text, &tree, r)?) {
+        if !targets.contains(&binder.bind_in(workspace, uri, &mut definitions, r)?) {
             continue;
         }
         declared.check_edited_use(&file, r, names)?;
@@ -389,10 +389,9 @@ fn rename_edits(
         let file = capture::File::new(workspace, &file_uri, file_text, file_tree);
         declared.check_record_uses(&file, names)?;
         let mut edits = Vec::new();
+        let mut definitions = super::definition::DefinitionSource::batch(file_tree, file_text);
         for r in &refs {
-            if !targets.contains(
-                &binder.decl_loc_for_reference(workspace, &file_uri, file_text, file_tree, r)?,
-            ) {
+            if !targets.contains(&binder.bind_in(workspace, &file_uri, &mut definitions, r)?) {
                 continue;
             }
             declared.check_edited_use(&file, r, names)?;
