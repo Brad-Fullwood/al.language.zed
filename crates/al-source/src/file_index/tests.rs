@@ -721,6 +721,10 @@ fn utf16_source_is_indexed_and_refused_for_edits() {
         assert_eq!(index.get_content(&file).as_deref(), Some(text));
         assert_eq!(index.object_infos_in(&file)[0].name, "Größe 😀");
         assert!(index.is_utf16(&file));
+        assert!(index.holds_text(&file, text));
+        assert!(!index.holds_text(&file, text.trim_end()));
+        let utf8 = SourceText::decode(text.as_bytes().to_vec()).unwrap();
+        assert!(!index.holds_source(&file, &utf8));
         let error = read_source_file(&file).unwrap_err();
         assert!(error.to_string().contains("save it as UTF-8"), "{error}");
     }
@@ -813,6 +817,8 @@ fn a_save_during_the_read_is_read_again() {
         .unwrap();
     assert_eq!(index.gaps()[0].reason, GapReason::ChangedWhileRead);
     assert_eq!(index.object_infos_in(&file)[0].id, Some(50102));
+    let last_settled = index.get_content(&file).unwrap();
+    assert!(!index.holds_text(&file, &last_settled));
 
     index.incremental_scan(dir.path()).unwrap();
     assert!(index.is_complete());

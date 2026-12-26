@@ -649,11 +649,15 @@ async fn publish_complete_generation(
     // new file index.
     let mut published_project = workspace.project.write().await;
     for uri in workspace.documents.open_uris() {
-        let (Ok(path), Some(text)) = (uri.to_file_path(), workspace.documents.get_text(&uri))
+        let (Ok(path), Some(text)) = (uri.to_file_path(), workspace.documents.get_text_arc(&uri))
         else {
             continue;
         };
-        staged_files.add_file(path, text);
+        // The scan already parsed saved tabs with the new project settings.
+        // Only new or changed overlays need parsing under the generation lock.
+        if !staged_files.holds_text(&path, &text) {
+            staged_files.add_file(path, Arc::unwrap_or_clone(text));
+        }
     }
 
     workspace.file_index.replace_with(staged_files);

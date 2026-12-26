@@ -945,12 +945,17 @@ impl FileIndex {
 
     /// Whether the index holds `source` as the text of `path`.
     pub fn holds_source(&self, path: &Path, source: &SourceText) -> bool {
+        self.utf16.contains(path) == source.utf16 && self.holds_text(path, &source.text)
+    }
+
+    /// Compare a decoded editor buffer without cloning the indexed text.
+    /// An incomplete entry must still be replaced, even when its text matches.
+    pub fn holds_text(&self, path: &Path, text: &str) -> bool {
         !self.file_gaps.contains_key(path)
-            && self.utf16.contains(path) == source.utf16
             && self
                 .files
                 .get(path)
-                .is_some_and(|indexed| *indexed.value() == source.text)
+                .is_some_and(|indexed| indexed.value() == text)
     }
 
     /// Add a source [`Self::stage_source`] parsed. It is parsed again when
