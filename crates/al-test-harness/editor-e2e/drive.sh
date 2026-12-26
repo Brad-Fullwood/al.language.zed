@@ -23,7 +23,8 @@
 #   drive.sh --source-index DIR           # a prebuilt al-lsp source-index store (host dir) linked as the container's <data dir>/al-lsp/source-index
 #   drive.sh --no-settings-prompt         # pre-create al-lsp's .settings-prompt-shown file in the container
 #   drive.sh --toolchain                  # read-only DOTNET_ROOT and AL_TOOL_PATH, requires --symbols
-#   drive.sh --prebuilt                   # use this checkout's prepared WASM and target/debug binaries
+#   drive.sh --prebuilt                   # use prepared WASM and binaries from Cargo's target directory
+#   drive.sh --bin-dir DIR                # test installed/staged al-lsp, al-explorer and bridge together
 #   drive.sh --symbols DIR                # symbol packages for a project that has none in .alpackages
 #   drive.sh --line TEXT                  # text that must be readable in the frame (default: one of the
 #                                         #   longest lines at the top of the file)
@@ -35,6 +36,10 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$PWD/$TARGET_DIR"
+export CARGO_TARGET_DIR="$TARGET_DIR"
+BIN_DIR=""
 IMG="${AL_ZED_IMAGE:-al-zed:latest}"
 MODE="zed"
 OPEN_FILE="src/HelloWorld.al"
@@ -61,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --out)         OUT="$2"; shift 2 ;;
     --toolchain)   TOOLCHAIN=1; shift ;;
     --prebuilt)    PREBUILT=1; shift ;;
+    --bin-dir)     BIN_DIR="$(cd "$2" && pwd -P)" || exit 2; shift 2 ;;
     --build-image) BUILD_IMAGE=1; shift ;;
     --keys)        KEYS="$2"; shift 2 ;;
     --proj)        PROJ="$2"; shift 2 ;;
@@ -111,10 +117,14 @@ rm -f "${OUT%.png}.failed.log"
 #    compiles Rust extensions for wasm32-wasip2; using a stale artifact (or a
 #    wasm32-wasip1 core module) can make a screenshot look highlighted while
 #    the extension code and every LSP/DAP/MCP adapter actually failed to load.
+if [[ -n "$BIN_DIR" && ! -x "$BIN_DIR/al-lsp" ]]; then
+  echo "ERROR: --bin-dir lacks an executable al-lsp"; exit 2
+fi
+BIN_DIR="${BIN_DIR:-$TARGET_DIR/debug}"
 if [[ "$MODE" != vscode && $PREBUILT == 1 ]]; then
   "$ROOT/scripts/check-zed-wasm-component.sh" "$ROOT/extension.wasm" || exit 1
-  [[ -s "$ROOT/grammars/al.wasm" && -x "$ROOT/target/debug/al-lsp" &&
-     -x "$ROOT/target/debug/gen-zed-index" ]] || { echo "ERROR: incomplete prebuilt extension"; exit 2; }
+  [[ -s "$ROOT/grammars/al.wasm" && -x "$BIN_DIR/al-lsp" &&
+     -x "$TARGET_DIR/debug/gen-zed-index" ]] || { echo "ERROR: incomplete prebuilt extension"; exit 2; }
 elif [[ "$MODE" != vscode ]]; then
   command -v tree-sitter >/dev/null 2>&1 || {
     echo "ERROR: tree-sitter CLI is required to build the current grammar WASM."
@@ -125,7 +135,7 @@ elif [[ "$MODE" != vscode ]]; then
     cd "$ROOT" &&
       rustup target add wasm32-wasip2 >/dev/null &&
       cargo build -q -p zed-al --target wasm32-wasip2 --release &&
-      install -m 0644 target/wasm32-wasip2/release/zed_al.wasm extension.wasm
+      install -m 0644 "$TARGET_DIR/wasm32-wasip2/release/zed_al.wasm" extension.wasm
   ) || { echo "Zed extension component build failed"; exit 1; }
   mkdir -p "$ROOT/grammars"
   (
@@ -137,7 +147,7 @@ elif [[ "$MODE" != vscode ]]; then
     exit 1
   }
   # al-lsp native binary (runs inside the container; the extension spawns it).
-  if [[ ! -x "$ROOT/target/debug/al-lsp" ]]; then
+  if [[ ! -x "$BIN_DIR/al-lsp" ]]; then
     echo "=== building al-lsp (needed by the extension inside Zed) ==="
     ( cd "$ROOT" && cargo build -p al-lsp --bin al-lsp ) || { echo "al-lsp build failed"; exit 1; }
   fi
@@ -157,7 +167,7 @@ INDEX_ENV=()
 if [[ "$MODE" != "vscode" ]]; then
   echo "=== generating Zed extensions/index.json (gen-zed-index) ==="
   if [[ $PREBUILT == 1 ]]; then
-    "$ROOT/target/debug/gen-zed-index" "$ROOT"
+    "$TARGET_DIR/debug/gen-zed-index" "$ROOT"
   else
     ( cd "$ROOT" && cargo run -q -p al-test-harness --bin gen-zed-index -- "$ROOT" )
   fi > "$OUTDIR/zed-index.json" \
@@ -172,13 +182,12 @@ fi
 EXTRA_ENV=()
 # The image tag is shared between checkouts, so the scripts come from this one.
 MOUNTS+=(-v "$HERE/container:/opt/al:ro")
-# `target` is often a symlink to a build cache outside the repo. Inside the
-# container that link dangles, so run-zed.sh could not copy target/debug/al-lsp
-# into the extension work dir. Mount the real
-# directory at its host path so the link resolves.
-if [[ -L "$ROOT/target" ]]; then
-  TARGET_REAL="$(readlink -f "$ROOT/target")"
-  MOUNTS+=(-v "$TARGET_REAL:$TARGET_REAL:ro")
+# A separate read-only mount also covers out-of-tree Cargo builds, without
+# writing a target symlink into the checkout or changing the host install.
+if [[ "$MODE" != vscode ]]; then
+  BIN_DIR="$(cd "$BIN_DIR" && pwd -P)" || exit 2
+  MOUNTS+=(-v "$BIN_DIR:/opt/al-bin:ro")
+  EXTRA_ENV+=(-e AL_E2E_BIN_DIR=/opt/al-bin)
 fi
 if [[ -n "$PROJ_DIR" ]]; then
   MOUNTS+=(-v "$PROJ_DIR:/extproj:$PROJ_MODE"); EXTRA_ENV+=(-e EXT_PROJ=/extproj)

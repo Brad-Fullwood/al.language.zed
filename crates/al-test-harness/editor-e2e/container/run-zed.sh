@@ -36,10 +36,10 @@ rm -rf "$EXT/installed/al"; mkdir -p "$EXT/installed/al/grammars"
 cp    "$REPO/extension.toml"   "$EXT/installed/al/"
 cp    "$REPO/extension.wasm"   "$EXT/installed/al/"
 cp    "$REPO/grammars/al.wasm" "$EXT/installed/al/grammars/"
-cp -r "$REPO/languages"        "$EXT/installed/al/"
-cp -r "$REPO/themes"           "$EXT/installed/al/"
-cp -r "$REPO/snippets"         "$EXT/installed/al/"
-cp -r "$REPO/debug_adapter_schemas" "$EXT/installed/al/"
+cp -R "$REPO/languages"        "$EXT/installed/al/"
+cp -R "$REPO/themes"           "$EXT/installed/al/"
+cp -R "$REPO/snippets"         "$EXT/installed/al/"
+cp -R "$REPO/debug_adapter_schemas" "$EXT/installed/al/"
 # index.json is generated on the host (gen-zed-index, Rust) and mounted in — the
 # container ships no Python. Fall back to letting Zed regenerate it if absent.
 if [ -n "${ZED_INDEX_JSON:-}" ] && [ -f "$ZED_INDEX_JSON" ]; then
@@ -77,11 +77,15 @@ echo "=== managed al-lsp in the extension work dir (what make install writes) ==
 # PATH. cp -p keeps size and mtime, which a dirty build's --version hashes.
 DEV="$HOME/.local/share/zed/extensions/work/al/dev"
 rm -rf "$HOME/.local/share/zed/extensions/work/al"; mkdir -p "$DEV"
-cp -p "$REPO/target/debug/al-lsp" "$DEV/al-lsp"
-[ -x "$REPO/target/debug/al-explorer" ] && cp -p "$REPO/target/debug/al-explorer" "$DEV/al-explorer"
-# shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
-bridge=$(ls -dt "$REPO"/target/debug/build/al-semantic-*/out/bridge "$REPO"/target/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1)
-[ -n "$bridge" ] && cp -rp "$bridge" "$DEV/bridge"
+BIN_DIR="${AL_E2E_BIN_DIR:-$REPO/target/debug}"
+cp -p "$BIN_DIR/al-lsp" "$DEV/al-lsp" || exit 2
+[ -x "$BIN_DIR/al-explorer" ] && cp -p "$BIN_DIR/al-explorer" "$DEV/al-explorer"
+bridge="$BIN_DIR/bridge"
+if [[ ! -s "$bridge/AlBridge.dll" ]]; then
+  # shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
+  bridge=$(ls -dt "$BIN_DIR"/build/al-semantic-*/out/bridge "$BIN_DIR"/build/al-semantic/*/out/bridge 2>/dev/null | head -1)
+fi
+[ -n "$bridge" ] && cp -Rp "$bridge" "$DEV/bridge"
 "$DEV/al-lsp" --version > "$DEV/BUILD" || exit 2
 echo "  dev/BUILD: $(cat "$DEV/BUILD")"
 if [ "${ZED_SHELL:-}" = fish ]; then
@@ -131,7 +135,7 @@ sleep "$SETTLE"
 for attempt in 1 2 3 4 5 6; do
   wtype -k Return 2>/dev/null
   sleep 3
-  if pgrep -af al-lsp | grep -q -- --stdio; then
+  if grep -q -- --stdio < <(pgrep -af al-lsp); then
     echo "  trusted — al-lsp started after $attempt Enter attempt(s)"
     break
   fi

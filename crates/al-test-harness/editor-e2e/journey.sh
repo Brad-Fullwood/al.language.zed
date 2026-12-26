@@ -42,8 +42,7 @@ ALC_DLL=""
 HAVE_BRIDGE=0
 export ROOT OUT PROJ TARGET_DIR ALX ALLSP ALC_DLL HAVE_BRIDGE OFFLINE
 
-# drive.sh looks for $ROOT/target/debug/al-lsp
-if [[ ! -e "$ROOT/target" ]]; then ln -s "$TARGET_DIR" "$ROOT/target"; fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
 
 jlog() { printf '%s %s\n' "$(date +%H:%M)" "$*" >> "$LOGFILE"; }
 
@@ -80,7 +79,7 @@ done
 # shellcheck disable=SC2012 # newest by mtime needs ls -t, cargo build directory names hold no spaces
 BRIDGE_SRC=$(ls -dt "$TARGET_DIR"/debug/build/al-semantic-*/out/bridge "$TARGET_DIR"/debug/build/al-semantic/*/out/bridge 2>/dev/null | head -1 || true)
 if [[ -n "$BRIDGE_SRC" && -f "$BRIDGE_SRC/AlBridge.dll" ]]; then
-  rm -rf "$(dirname "$ALLSP")/bridge" && cp -rp "$BRIDGE_SRC" "$(dirname "$ALLSP")/bridge"
+  rm -rf "$(dirname "$ALLSP")/bridge" && cp -Rp "$BRIDGE_SRC" "$(dirname "$ALLSP")/bridge"
   HAVE_BRIDGE=1
   BUILD_TAG="$BUILD_TAG bridge=found"
   jlog "bridge: copied $BRIDGE_SRC beside $ALLSP"
