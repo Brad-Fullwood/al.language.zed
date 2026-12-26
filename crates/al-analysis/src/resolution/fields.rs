@@ -4,7 +4,7 @@
 //! parenthesized block even if an unfinished property above `fields` means
 //! the surrounding body is still represented as a recovery block.
 
-use crate::queries::{Position, Range};
+use crate::queries::Range;
 use al_syntax::IdentifierText;
 
 use super::type_text::parse_type_expr;
@@ -28,14 +28,21 @@ pub(super) fn field_decl_nodes_under<'a>(
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        // Table fields cannot be declared in a procedure. Keep descending
+        // into malformed declarations for the grammar's recovery blocks.
+        if matches!(
+            node.kind(),
+            "procedure_declaration" | "trigger_declaration" | "event_procedure_declaration"
+        ) && !node.has_error()
+        {
+            continue;
+        }
         if is_field_header(node, src) {
             out.push(node);
             continue;
         }
         let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
+        stack.extend(node.named_children(&mut cursor));
     }
     out
 }
@@ -56,29 +63,8 @@ fn is_field_header(node: tree_sitter::Node, source: &[u8]) -> bool {
     false
 }
 
-/// Byte offset → LSP `Position` (line + UTF-16 column) within `content`.
-pub(super) fn byte_to_position(content: &str, byte: usize) -> Position {
-    let byte = byte.min(content.len());
-    let mut line = 0u32;
-    let mut line_start = 0usize;
-    for (i, ch) in content.char_indices() {
-        if i >= byte {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            line_start = i + ch.len_utf8();
-        }
-    }
-    let col = content[line_start..byte].encode_utf16().count() as u32;
-    Position {
-        line,
-        character: col,
-    }
-}
-
 /// Parse a field declaration `node` into `(name_part, type_str)` plus the byte
-/// range of the name within `content`.
+/// range of the name within `content` and its row and column in the tree.
 ///
 /// The header parses as `(<id> ; <name> ; <type…>)`, so the name is the token
 /// between the first and second `;` and the type is everything from the second
@@ -89,7 +75,7 @@ pub(super) fn byte_to_position(content: &str, byte: usize) -> Position {
 pub(super) fn parse_field_node<'a>(
     node: tree_sitter::Node<'_>,
     content: &'a str,
-) -> Option<(&'a str, &'a str, usize, usize)> {
+) -> Option<(&'a str, &'a str, tree_sitter::Range)> {
     let mut header_cursor = node.walk();
     let parts: Vec<_> = node
         .named_children(&mut header_cursor)
@@ -111,8 +97,7 @@ pub(super) fn parse_field_node<'a>(
     Some((
         content.get(name.start_byte()..name.end_byte())?,
         content.get(type_start..type_end)?,
-        name.start_byte(),
-        name.end_byte(),
+        name.range(),
     ))
 }
 
@@ -139,8 +124,8 @@ pub(crate) fn field_header_at<'a>(
     let source = content.as_bytes();
     let header =
         std::iter::successors(Some(node), |n| n.parent()).find(|&n| is_field_header(n, source))?;
-    let (name, ty, start, end) = parse_field_node(header, content)?;
-    if node.start_byte() < start || node.end_byte() > end {
+    let (name, ty, span) = parse_field_node(header, content)?;
+    if node.start_byte() < span.start_byte || node.end_byte() > span.end_byte {
         return None;
     }
     let mut cursor = header.walk();
@@ -153,11 +138,28 @@ pub(crate) fn field_header_at<'a>(
         id,
         name,
         ty,
-        range: Range {
-            start: byte_to_position(content, start),
-            end: byte_to_position(content, end),
-        },
+        range: al_syntax::ts_range_to_syntax(&span, source).into(),
     })
+}
+
+/// The same field selection as `find_field_under`, for binding many names
+/// against a single table snapshot. Keep the first match in traversal order,
+/// including when an incomplete edit leaves duplicate field names.
+pub(crate) fn field_ranges_under(
+    content: &str,
+    root: tree_sitter::Node<'_>,
+) -> std::collections::HashMap<String, Range> {
+    let mut fields = std::collections::HashMap::new();
+    let src = content.as_bytes();
+    for node in field_decl_nodes_under(root, src) {
+        let Some((name, _, span)) = parse_field_node(node, content) else {
+            continue;
+        };
+        fields
+            .entry(al_syntax::clean_identifier(name).identifier_key())
+            .or_insert_with(|| al_syntax::ts_range_to_syntax(&span, src).into());
+    }
+    fields
 }
 
 /// [`find_workspace_field`] restricted to one object declaration.
@@ -168,16 +170,13 @@ pub(crate) fn find_field_under(
 ) -> Option<(ResolvedType, Range)> {
     let src = content.as_bytes();
     for node in field_decl_nodes_under(root, src) {
-        let Some((name_part, ty, start, end)) = parse_field_node(node, content) else {
+        let Some((name_part, ty, span)) = parse_field_node(node, content) else {
             continue;
         };
         if !al_syntax::clean_identifier(name_part).is_identifier(field_name) {
             continue;
         }
-        let range = Range {
-            start: byte_to_position(content, start),
-            end: byte_to_position(content, end),
-        };
+        let range = al_syntax::ts_range_to_syntax(&span, src).into();
         return Some((parse_type_expr(ty), range));
     }
     None
@@ -266,8 +265,8 @@ mod tests {
         let mut fields: Vec<(usize, &str, &str)> = field_decl_nodes(&tree, content.as_bytes())
             .into_iter()
             .filter_map(|node| {
-                let (name, ty, start, _) = parse_field_node(node, content)?;
-                Some((start, name, ty))
+                let (name, ty, span) = parse_field_node(node, content)?;
+                Some((span.start_byte, name, ty))
             })
             .collect();
         fields.sort_by_key(|(start, _, _)| *start);

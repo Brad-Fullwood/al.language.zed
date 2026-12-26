@@ -628,6 +628,45 @@ codeunit 50101 Second
         }
     }
 
+    #[test]
+    fn batch_field_bindings_are_object_local_and_respect_parameter_shadowing() {
+        let uri = Url::parse("file:///test/implicit-fields.al").unwrap();
+        let source = r#"table 50102 Items
+{
+    fields { field(1; "Qty. (Base)"; Decimal) { } field(2; Units; Integer) { } }
+    procedure Update() begin Units := 3; "Qty. (Base)" := Units; end;
+    procedure Shadow(Units: Integer) begin Units := 4; end;
+}
+table 50103 Orders
+{
+    fields { field(1; Units; Integer) { } }
+    procedure Update() begin Units := 5; end;
+}"#;
+        let workspace = Workspace::new();
+        crate::queries::transaction_lint::tests::open_and_index(&workspace, &uri, source);
+        let (text, tree) = al_source::parsing::get_or_parse(&workspace.documents, &uri).unwrap();
+        let mut cache = super::DeclLocCache::new();
+        let mut file = crate::queries::definition::DefinitionSource::batch(&tree, &text);
+        let mut uses = vec![];
+        for name in ["Units", "Qty. (Base)"] {
+            for span in al_syntax::find_variable_references(&tree, &text, name) {
+                let range: Range = al_syntax::ts_range_to_syntax(&span, text.as_bytes()).into();
+                let key = cache.bind_in(&workspace, &uri, &mut file, &span).unwrap();
+                assert_eq!(
+                    key,
+                    decl_loc(&workspace, &uri, range.start),
+                    "{name}: {range:?}"
+                );
+                if matches!(range.start.line, 3 | 4 | 9) {
+                    uses.push((range.start.line, key.1));
+                }
+            }
+        }
+        assert!(uses.contains(&(3, 2)), "{uses:?}");
+        assert!(uses.contains(&(4, 4)), "{uses:?}");
+        assert!(uses.contains(&(9, 8)), "{uses:?}");
+    }
+
     /// Repeated occurrences in the same scope resolve identically whether or
     /// not the memo is used.
     #[test]

@@ -1,5 +1,7 @@
 //! Go-to-definition query.
 
+use std::collections::HashMap;
+
 use al_symbols::SymbolEntry;
 use al_syntax::IdentifierText;
 use url::Url;
@@ -36,15 +38,22 @@ pub fn definition(
 
 /// The tree, declarations and scopes used by a definition lookup. A batch of
 /// references belongs to one immutable file snapshot. Sharing its type resolver
-/// and procedure index avoids walking every member once per call site.
+/// and its per-object field and procedure indexes avoids walking every
+/// member once per call site.
 pub(super) struct DefinitionSource<'tree> {
     pub(super) tree: &'tree tree_sitter::Tree,
     pub(super) text: &'tree str,
     resolver: al_syntax::TypeResolver<'tree>,
-    by_object: Option<std::collections::HashMap<usize, ProcedureNames<'tree>>>,
+    by_object: Option<HashMap<usize, ObjectBindings<'tree>>>,
 }
 
-type ProcedureNames<'tree> = std::collections::HashMap<String, Vec<tree_sitter::Node<'tree>>>;
+type ProcedureNames<'tree> = HashMap<String, Vec<tree_sitter::Node<'tree>>>;
+
+#[derive(Default)]
+struct ObjectBindings<'tree> {
+    procedures: Option<ProcedureNames<'tree>>,
+    fields: Option<HashMap<String, Range>>,
+}
 
 impl<'tree> DefinitionSource<'tree> {
     fn single(tree: &'tree tree_sitter::Tree, text: &'tree str) -> Self {
@@ -63,6 +72,19 @@ impl<'tree> DefinitionSource<'tree> {
         }
     }
 
+    fn local_field(&mut self, object: tree_sitter::Node<'tree>, target: &str) -> Option<Range> {
+        let Some(scopes) = &mut self.by_object else {
+            return resolution::find_field_under(self.text, object, target).map(|(_, range)| range);
+        };
+        scopes
+            .entry(object.id())
+            .or_default()
+            .fields
+            .get_or_insert_with(|| resolution::fields::field_ranges_under(self.text, object))
+            .get(&target.identifier_key())
+            .copied()
+    }
+
     fn local_procedure(
         &mut self,
         target: &str,
@@ -74,13 +96,17 @@ impl<'tree> DefinitionSource<'tree> {
             return find_same_file_procedure_decl(self.tree, source, target, at, arguments);
         };
         let root = procedure_scope(self.tree, at);
-        let members = scopes.entry(root.id()).or_insert_with(|| {
-            let mut names = ProcedureNames::default();
-            visit_procedure_names(root, source, |key, name| {
-                names.entry(key.identifier_key()).or_default().push(name);
+        let members = scopes
+            .entry(root.id())
+            .or_default()
+            .procedures
+            .get_or_insert_with(|| {
+                let mut names = ProcedureNames::default();
+                visit_procedure_names(root, source, |key, name| {
+                    names.entry(key.identifier_key()).or_default().push(name);
+                });
+                names
             });
-            names
-        });
         let candidates = members
             .get(&target.identifier_key())
             .into_iter()
@@ -255,7 +281,7 @@ pub(super) fn definition_at<'tree>(
     // Locals and parameters shadow a field, which is why this sits below the
     // type resolver.
     if let Some(object) = enclosing_record_object(node) {
-        if let Some((_, def_range)) = resolution::find_field_under(text, object, clean_name) {
+        if let Some(def_range) = file.local_field(object, clean_name) {
             if def_range.start != position {
                 return Ok(Some(vec![Location {
                     uri: uri.clone(),

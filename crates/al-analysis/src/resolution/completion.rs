@@ -547,7 +547,7 @@ fn workspace_field_items_where(
         .into_iter()
         .filter(|node| keep(*node))
         .filter_map(|node| {
-            let (name_part, ty, _, _) = parse_field_node(node, content)?;
+            let (name_part, ty, _) = parse_field_node(node, content)?;
             Some(CompletionCandidate {
                 label: al_syntax::clean_identifier(name_part),
                 kind: CompletionCandidateKind::Field,
