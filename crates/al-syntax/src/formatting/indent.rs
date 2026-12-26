@@ -85,6 +85,9 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
     // lines are indented one level past the opener instead of being
     // collapsed to the property's own level.
     let mut in_property_continuation = false;
+    // Microsoft's formatter leaves the columns of permission entries
+    // untouched, including lists whose first entry follows a bare '='.
+    let mut in_permissions = false;
 
     // A property statement whose `;` is on a later line, and whether its last
     // code line was a bare `else`. The `if` and `else` of a conditional
@@ -229,17 +232,10 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         // An object-level `var` section has no closing `begin`; it
         // ends at the next member declaration: an attribute line
         // (`[EventSubscriber(...)]`) or a procedure/trigger header.
-        if in_var_section {
-            let is_member_start = code.starts_with('[')
-                || code_lower.starts_with("procedure ")
-                || code_lower.starts_with("local ")
-                || code_lower.starts_with("internal ")
-                || code_lower.starts_with("protected ")
-                || code_lower.starts_with("trigger ");
-            if is_member_start {
-                indent_level = (indent_level - 1).max(0);
-                in_var_section = false;
-            }
+        let opens_var = is_var_header(&code_lower);
+        if in_var_section && starts_member(&code_lower) {
+            indent_level = (indent_level - 1).max(0);
+            in_var_section = false;
         }
 
         // A `begin` on the line after a case's bare `else` takes the `else`'s
@@ -400,7 +396,16 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
                     && case_stack
                         .last()
                         .is_some_and(|frame| frame.in_body && frame.begin_depth == 0);
-                if case_end {
+                // Documentation before a procedure, attribute or a second
+                // var section belongs to that member. Documentation before
+                // another variable stays at the variable's indentation.
+                if in_var_section
+                    && (starts_member(&next_lower)
+                        || next_lower == "begin"
+                        || next_lower.starts_with('}'))
+                {
+                    Some(indent_level - 1)
+                } else if case_end {
                     Some(indent_level - slots.len() as i32 - 2)
                 } else if in_branch_body
                     && (case_else || (!case_stack.is_empty() && is_case_label_code(&next_code)))
@@ -423,6 +428,8 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         let level_cols = indent_level.max(0) as usize * options.tab_size;
         let print_cols = if let Some(level) = comment_level {
             level.max(0) as usize * options.tab_size
+        } else if in_permissions && !code.starts_with('}') {
+            old_cols
         } else if continuation {
             (anchor.1 as i64 + old_cols as i64 - anchor.0 as i64).max(0) as usize
         } else if code.is_empty()
@@ -460,9 +467,12 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             } else if block_stack.is_empty() && paren_depth == 0 {
                 let statement = code.rsplit('{').next().unwrap_or_default().trim();
                 in_property_value = is_property_opener(statement);
+                in_permissions =
+                    in_property_value && first_word(statement).eq_ignore_ascii_case("permissions");
             }
             if paren_depth_after(paren_depth, &code) == 0 && (code.ends_with([';', '{', '}'])) {
                 in_property_value = false;
+                in_permissions = false;
                 after_property_else = false;
             }
 
@@ -532,7 +542,8 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         if in_property_continuation && (code.ends_with(';') || is_close) {
             indent_level = (indent_level - 1).max(0);
             in_property_continuation = false;
-        } else if !in_property_continuation && !is_comment && code.ends_with(',') {
+        } else if !in_permissions && !in_property_continuation && !is_comment && code.ends_with(',')
+        {
             indent_level += 1;
             in_property_continuation = true;
         }
@@ -545,7 +556,7 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
         let is_block_opener = code.ends_with('{')
             || code_lower == "begin"
             || code_lower.ends_with(" begin")
-            || code_lower == "var"
+            || opens_var
             || code_lower == "repeat"
             || opens_case;
         let is_single_stmt_opener = is_single_statement_opener(&code_lower) || wrapped_close;
@@ -642,7 +653,7 @@ fn format_al_inner(text: &str, options: &FormatOptions, keep_line_count: bool) -
             if let Some(frame) = case_stack.last_mut() {
                 frame.begin_depth += 1;
             }
-        } else if code_lower == "var" {
+        } else if opens_var {
             indent_level += 1;
             in_var_section = true;
         } else if code_lower == "repeat" {
@@ -752,6 +763,19 @@ fn first_word(code: &str) -> &str {
     code.split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
         .unwrap_or_default()
+}
+
+fn is_var_header(code: &str) -> bool {
+    code == "var" || code.split_whitespace().eq(["protected", "var"])
+}
+
+fn starts_member(code: &str) -> bool {
+    code.starts_with('[')
+        || is_var_header(code)
+        || matches!(
+            code.split_whitespace().next(),
+            Some("procedure" | "local" | "internal" | "protected" | "trigger")
+        )
 }
 
 /// The next line after `index` that is not blank, a `//` comment or a
@@ -1885,6 +1909,56 @@ codeunit 50100 Test
     }
 
     #[test]
+    fn protected_variables_and_member_documentation_match_microsoft() {
+        let source = r#"page 50100 "Demo Page"
+{
+    var
+        Flag: Boolean;
+
+    protected var
+        /// <summary> Shared variable. </summary>
+        SharedCode: Code[20];
+
+    /// <summary>
+    /// Demo procedure.
+    /// </summary>
+    procedure RunDemo()
+    begin
+    end;
+}
+"#;
+        assert_eq!(format_al(source, &FormatOptions::default()), source);
+        let left = source
+            .lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(format_al(&left, &FormatOptions::default()), source);
+    }
+
+    #[test]
+    fn permission_columns_and_wrapped_condition_match_microsoft() {
+        let source = r#"codeunit 50100 "Demo Runner"
+{
+    Permissions = tabledata "Demo Item" = r,
+                  tabledata "Demo Log" = ri;
+
+    procedure Check(A: Boolean; B: Boolean)
+    begin
+        if A and
+           B
+        then
+            if B then
+                exit;
+    end;
+}
+"#;
+        assert_eq!(format_al(source, &FormatOptions::default()), source);
+        let split = source.replace("Permissions = ", "Permissions =\n                  ");
+        assert_eq!(format_al(&split, &FormatOptions::default()), split);
+    }
+
+    #[test]
     fn attribute_after_object_var_and_property_continuation() {
         let input = r#"codeunit 50104 "AUK Data Management Event Subs"
 {
@@ -1916,10 +1990,10 @@ codeunit 50100 Test
             pass1.contains("\n    local procedure OnAfterWarehouseShipmentLineInsert"),
             "procedure header must be at member indentation, got:\n{pass1}"
         );
-        // The Permissions continuation stays indented past the opener.
+        // Microsoft preserves alignment with the first tabledata keyword.
         assert!(
-            pass1.contains("\n        tabledata \"Warehouse Shipment Line\" = r;"),
-            "property continuation must keep extra indentation, got:\n{pass1}"
+            pass1.contains("\n                  tabledata \"Warehouse Shipment Line\" = r;"),
+            "property continuation must keep its alignment, got:\n{pass1}"
         );
         // And the property after the continuation is unaffected.
         assert!(

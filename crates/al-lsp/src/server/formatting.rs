@@ -38,7 +38,7 @@ pub(crate) fn handle_formatting_with_config(
 
     let format_options = format_options(config, options);
 
-    let formatted = al_syntax::format_al(&text, &format_options);
+    let formatted = format_document(&text, &format_options, options);
 
     if formatted == text {
         return Some(Vec::new());
@@ -54,6 +54,37 @@ pub(crate) fn handle_formatting_with_config(
         },
         new_text: formatted,
     }])
+}
+
+fn format_document(
+    text: &str,
+    format_options: &al_syntax::FormatOptions,
+    options: &FormattingOptions,
+) -> String {
+    let mut formatted = al_syntax::format_al(text, format_options);
+    // The line-based formatter terminates every line. In the editor, keep
+    // the source's EOF convention unless the client asks for a final newline.
+    if !text.ends_with('\n') && options.insert_final_newline != Some(true) {
+        remove_line_ending(&mut formatted);
+    } else if options.trim_final_newlines == Some(true) && formatted.ends_with('\n') {
+        let eol = if formatted.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        formatted.truncate(formatted.trim_end_matches(['\r', '\n']).len());
+        formatted.push_str(eol);
+    }
+    formatted
+}
+
+fn remove_line_ending(text: &mut String) {
+    if let Some(prefix) = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+    {
+        text.truncate(prefix.len());
+    }
 }
 
 /// The LSP position one past the last character of `text`.
@@ -104,21 +135,54 @@ pub(crate) fn handle_range_formatting_with_config(
 
     let format_options = format_options(config, options);
 
-    al_syntax::format_range(&text, range.start.line, range.end.line, &format_options).map(|edits| {
+    format_selection(&text, range, &format_options)
+}
+
+fn format_selection(
+    text: &str,
+    range: Range,
+    options: &al_syntax::FormatOptions,
+) -> Option<Vec<TextEdit>> {
+    // The syntax formatter uses inclusive line numbers. LSP ranges are
+    // half-open and may end at column zero of the next procedure. Only
+    // rewrite complete lines; the previous line's terminator is optional.
+    if range.start >= range.end {
+        return Some(Vec::new());
+    }
+    let start = range
+        .start
+        .line
+        .saturating_add(u32::from(range.start.character != 0));
+    let end_width = if range.end.character == 0 {
+        None
+    } else {
+        text.lines()
+            .nth(range.end.line as usize)
+            .map(|line| al_syntax::byte_col_to_utf16_col(line, line.len()))
+    };
+    let end = if end_width.is_some_and(|width| range.end.character >= width) {
+        range.end.line
+    } else if range.end.line > start {
+        range.end.line - 1
+    } else {
+        return Some(Vec::new());
+    };
+    if start > end {
+        return Some(Vec::new());
+    }
+    al_syntax::format_range(text, start, end, options).map(|edits| {
         edits
             .into_iter()
-            .map(|e| TextEdit {
-                range: Range {
-                    start: Position {
-                        line: e.start_line,
-                        character: e.start_character,
-                    },
-                    end: Position {
-                        line: e.end_line,
-                        character: e.end_character,
-                    },
-                },
-                new_text: e.new_text,
+            .map(|mut e| {
+                let mut end = Position::new(e.end_line, e.end_character);
+                if end > range.end {
+                    end = Position::new(range.end.line, end_width.unwrap_or_default());
+                    remove_line_ending(&mut e.new_text);
+                }
+                TextEdit {
+                    range: Range::new(Position::new(e.start_line, e.start_character), end),
+                    new_text: e.new_text,
+                }
             })
             .collect()
     })
@@ -127,6 +191,60 @@ pub(crate) fn handle_range_formatting_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_the_existing_eof_unless_the_client_requests_a_newline() {
+        let format = al_syntax::FormatOptions::default();
+        for eol in ["\n", "\r\n"] {
+            let source = ["codeunit 50100 Demo", "{", "}"].join(eol);
+            let mut options = FormattingOptions::default();
+            assert_eq!(format_document(&source, &format, &options), source);
+            let one = format!("{source}{eol}");
+            assert_eq!(format_document(&one, &format, &options), one);
+            options.insert_final_newline = Some(true);
+            assert_eq!(format_document(&source, &format, &options), one);
+            options.trim_final_newlines = Some(true);
+            assert_eq!(
+                format_document(&format!("{one}{eol}"), &format, &options),
+                one
+            );
+        }
+    }
+
+    #[test]
+    fn formatting_a_range_stops_before_the_next_procedure() {
+        let opts = al_syntax::FormatOptions::default();
+        let input = "codeunit 50100 Demo\n{\nprocedure A()\nbegin\nexit;\nend;\n\nprocedure B()\nbegin\nexit;\nend;\n}\n";
+        let range = Range::new(Position::new(2, 0), Position::new(7, 0));
+        let edits = format_selection(input, range, &opts).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].range, range);
+        assert_eq!(
+            edits[0].new_text,
+            "    procedure A()\n    begin\n        exit;\n    end;\n\n"
+        );
+        assert!(
+            format_selection(input, Range::new(range.end, range.end), &opts)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_boundaries_use_utf16_and_preserve_unselected_crlf() {
+        let opts = al_syntax::FormatOptions::default();
+        let input =
+            "codeunit 50100 Demo\r\n{\r\nprocedure A()\r\nbegin\r\nMessage('𝄞');\r\nend;\r\n}\r\n";
+        let range = Range::new(Position::new(2, 1), Position::new(4, 14));
+        let edits = format_selection(input, range, &opts).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].range, Range::new(Position::new(3, 0), range.end));
+        assert_eq!(edits[0].new_text, "    begin\r\n        Message('𝄞');");
+        let partial = Range::new(Position::new(3, 0), Position::new(4, 12));
+        let edits = format_selection(input, partial, &opts).unwrap();
+        assert_eq!(edits[0].range.end, Position::new(4, 0));
+        assert_eq!(edits[0].new_text, "    begin\r\n");
+    }
 
     #[test]
     fn full_document_end_is_in_bounds_for_a_trailing_newline() {
