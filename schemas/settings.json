@@ -159,7 +159,7 @@
     "al.useOnlyCustomFeeds": {
       "type": "boolean",
       "default": false,
-      "description": "When true, ONLY the feeds in al.nugetFeeds are used; the built-in public Microsoft feeds (MSSymbols, AppSourceSymbols, BCPublic) are skipped."
+      "description": "When true, ONLY the feeds in al.nugetFeeds are used; the built-in public Microsoft feeds (MSAppsV2, MSApps, MSSymbolsV2, AppSourceSymbols, MSSymbols) are skipped."
     },
     "al.symbolsCountryRegion": {
       "type": ["string", "null"],

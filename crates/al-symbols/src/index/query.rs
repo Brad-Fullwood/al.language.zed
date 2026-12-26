@@ -2,7 +2,7 @@
 
 use super::{fold_name, SymbolIndex};
 use super::{read_derived_cache, write_derived_cache};
-use crate::model::{ObjectKind, SymbolEntry};
+use crate::model::{without_target_app_id, ObjectKind, SymbolEntry};
 use al_syntax::IdentifierText;
 use std::sync::Arc;
 
@@ -196,6 +196,45 @@ impl SymbolIndex {
             .unwrap_or_default()
     }
 
+    /// The table that `property` of `entry` names, such as `SourceTable` or
+    /// `TableNo`, without quotes and namespace.
+    ///
+    /// A package stores the table's object id (`"36"`), its name, or for a
+    /// table of another app `#<app id>#No. Series`. Workspace source stores the
+    /// name. Read these properties through this method: a comparison of the
+    /// raw value with a table name misses every page of every package.
+    pub fn table_property(&self, entry: &SymbolEntry, property: &str) -> Option<String> {
+        let value = entry
+            .properties
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(property))?
+            .value
+            .trim();
+        let value = without_target_app_id(value);
+        match value.parse::<i32>() {
+            Ok(id) => self
+                .get_by_id(ObjectKind::Table, id)
+                .first()
+                .map(|table| table.name.clone()),
+            // A package drops the quotes, and a table name can hold dots:
+            // `Pstd.Exp.Invt.Order.Tracking`.
+            Err(_) => {
+                let whole = value.unquote_identifier();
+                let is_table = self
+                    .get_by_name(&whole)
+                    .iter()
+                    .any(|entry| entry.kind == ObjectKind::Table);
+                Some(if is_table {
+                    whole.into_owned()
+                } else {
+                    al_syntax::name_without_namespace(value)
+                        .unquote_identifier()
+                        .into_owned()
+                })
+            }
+        }
+    }
+
     /// Lowercase names of the procedures that the interfaces `interfaces`
     /// declare. An object that `implements` them owns these procedures
     /// because the interface dispatches to them. Dead-code analysis and the
@@ -375,6 +414,46 @@ mod tests {
 
         assert!(index.search("drop", 10).is_empty());
         assert_eq!(index.search("keep", 10).len(), 1);
+    }
+
+    #[test]
+    fn a_table_property_names_the_table_by_id_or_by_name() {
+        let index = SymbolIndex::new();
+        index.add_entries(&[make_entry(ObjectKind::Table, 21, "Cust. Ledger Entry")]);
+        let named = |value: &str| {
+            let mut page = make_entry(ObjectKind::Page, 25, "Customer Ledger Entries");
+            page.properties = vec![crate::PropertyValue {
+                name: "SourceTable".into(),
+                value: value.into(),
+            }];
+            index.table_property(&page, "sourcetable")
+        };
+
+        for value in [
+            "21",
+            "\"Cust. Ledger Entry\"",
+            "Cust. Ledger Entry",
+            "Microsoft.Sales.Receivables.\"Cust. Ledger Entry\"",
+            "#f3552374a1f24356848e196002525837#Cust. Ledger Entry",
+        ] {
+            assert_eq!(
+                named(value).as_deref(),
+                Some("Cust. Ledger Entry"),
+                "{value}"
+            );
+        }
+        assert_eq!(named("99"), None, "an id that no loaded table has");
+        index.add_entries(&[make_entry(
+            ObjectKind::Table,
+            6027,
+            "Pstd.Exp.Invt.Order.Tracking",
+        )]);
+        assert_eq!(
+            named("Pstd.Exp.Invt.Order.Tracking").as_deref(),
+            Some("Pstd.Exp.Invt.Order.Tracking")
+        );
+        let codeunit = make_entry(ObjectKind::Codeunit, 1, "None");
+        assert_eq!(index.table_property(&codeunit, "TableNo"), None);
     }
 
     #[test]

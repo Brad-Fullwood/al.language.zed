@@ -378,13 +378,11 @@ pub fn cmd_subscribers(event: &str, json: bool) -> ExitCode {
                 }
                 print!("{}", subscribers_text(subs));
                 eprintln!("\n{}", count_text(subs.len(), "subscriber"));
-                // be explicit about coverage — Microsoft symbol
-                // packages strip EventSubscriber attributes, so package
-                // subscribers are fundamentally invisible to any tool.
+                // Symbol metadata leaves out the EventSubscriber attribute, so
+                // a package without AL source has no subscribers to list.
                 eprintln!(
-                    "Note: covers source code in this workspace. Symbol (.app) packages do \
-                     not carry subscriber metadata, so subscribers living in referenced \
-                     packages cannot be listed (platform limitation)."
+                    "Note: covers this workspace and the packages that hold AL source. \
+                     'download-symbols --source nuget' gets Microsoft's apps with source."
                 );
             }
             ExitCode::SUCCESS
@@ -400,12 +398,16 @@ fn subscribers_text(subscribers: &[serde_json::Value]) -> String {
     for s in subscribers {
         let obj = text_field(s, "objectName", "?");
         let method = text_field(s, "methodName", "?");
-        let target_type = text_field(s, "targetObjectType", "?");
+        // Empty for a subscriber found in a package's AL source.
+        let mut target_type = text_field(s, "targetObjectType", "");
+        if !target_type.is_empty() {
+            target_type.push_str("::");
+        }
         let target_name = text_field(s, "targetObjectName", "?");
         let target_event = text_field(s, "targetEventName", "?");
         let _ = writeln!(
             out,
-            "{obj}.{method} → {target_type}::{target_name}.{target_event}"
+            "{obj}.{method} → {target_type}{target_name}.{target_event}"
         );
     }
     out
@@ -803,6 +805,22 @@ mod terminal_text_tests {
         assert!(
             text.contains(r"Sec7 Caller\u{1b}]0;pwned\u{7}.OnAfter → Codeunit::Bad\u{1b}[31m Name\u{1b}[0m.OnRun"),
             "got: {text}"
+        );
+        let mut in_package = serde_json::json!({
+            "objectName": "Handler",
+            "methodName": "OnPost",
+            "targetObjectType": "",
+            "targetObjectName": "Sales-Post",
+            "targetEventName": "OnBeforePost"
+        });
+        assert_eq!(
+            subscribers_text(std::slice::from_ref(&in_package)),
+            "Handler.OnPost → Sales-Post.OnBeforePost\n"
+        );
+        in_package["targetObjectType"] = serde_json::json!("Code\u{1b}[2Junit");
+        assert_eq!(
+            subscribers_text(&[in_package]),
+            "Handler.OnPost → Code\\u{1b}[2Junit::Sales-Post.OnBeforePost\n"
         );
 
         let result = serde_json::json!({

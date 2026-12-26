@@ -113,9 +113,20 @@ Two download backends:
   buffering a whole package in RAM. Version resolution is numeric and deterministic. A requested
   release line never silently falls forward to an unrelated major/minor. The inner `.app` is
   size-capped, identity/version-validated against the requested dependency, and atomically published.
-  Built-in feeds, in order: `MSSymbolsV2`, `AppSourceSymbols` (the two Microsoft's client uses,
-  `NuGetPackageDownloader.cs:47,49`), then `MSApps` and the older `MSSymbols`, which are not in
-  Microsoft's list. The first feed that serves the package wins.
+  Built-in feeds, in order: `MSAppsV2` (versions 26 on) and `MSApps` (17 on), which hold Microsoft's
+  apps with their AL source under IDs without `.symbols`, then `MSSymbolsV2` and `AppSourceSymbols`
+  (the two Microsoft's client uses, `NuGetPackageDownloader.cs:47,49`), then the older `MSSymbols`.
+  The first feed that serves the package wins, so an exact build that only a later feed has can be
+  replaced by a newer build of the same release. Other publishers are not asked for on the source
+  feeds. Microsoft ships its large apps from version 26 as a ready to run package: an outer `.app`
+  with `readytorunappmanifest.json`, the ordinary `.app` and compiled server files. Only the ordinary
+  `.app` is kept.
+  A package already in the project's package folder satisfies its dependency and is not requested
+  again. The run then looks for Microsoft packages there without AL source and swaps each one for the
+  same build from a source feed (`source_upgrade.rs`). The swap needs `SymbolReference.json` to have
+  the same size and CRC in both, as a localized app shares its app ID and version with the worldwide
+  one. The country for the request comes from the manifest's `Brief`, `Base Application (GB)`. A
+  package without a match stays as it was, and the run says why.
   NuGet serves Microsoft and published AppSource apps. An app published only to a tenant is a 404
   there, and the run prints which dependencies need `--source server`. The two sources can resolve
   different builds of the same app (symbol-only package on NuGet, full package on the server).

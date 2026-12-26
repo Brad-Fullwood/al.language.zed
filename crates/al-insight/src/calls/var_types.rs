@@ -399,14 +399,31 @@ pub(super) fn parse_type_reference_for_record(
             if let Ok(text) = child.utf8_text(source) {
                 type_keyword = text.unquote_identifier().into_owned();
             }
+        } else if kind == "of_clause" {
+            // `array[5] of Record Customer`: the element type is the type.
+            let mut of_cursor = child.walk();
+            let element = child
+                .named_children(&mut of_cursor)
+                .find(|part| matches!(part.kind(), "type_keyword" | "name_or_keyword"));
+            if let Some(text) = element.and_then(|part| part.utf8_text(source).ok()) {
+                type_keyword = text.unquote_identifier().into_owned();
+            }
         } else if !type_keyword.is_empty()
             && matches!(
                 kind,
-                "name_or_keyword" | "name" | "quoted_identifier" | "identifier" | "string"
+                "name_or_keyword"
+                    | "name"
+                    | "quoted_identifier"
+                    | "identifier"
+                    | "string"
+                    | "qualified_name"
             )
         {
             if let Ok(text) = child.utf8_text(source) {
-                let clean = text.trim_matches('"').trim_matches('\'').to_string();
+                let clean = al_syntax::name_without_namespace(text)
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
                 if !clean.is_empty() {
                     subtype = Some(clean);
                 }

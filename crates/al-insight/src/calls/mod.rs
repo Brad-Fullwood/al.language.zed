@@ -195,6 +195,7 @@ mod sorted_map;
 mod summary;
 #[cfg(test)]
 mod summary_tests;
+mod table_references;
 #[cfg(test)]
 mod tests;
 mod var_types;
@@ -210,4 +211,5 @@ use object_symbols::*;
 pub use rows::*;
 pub use sorted_map::SortedMap;
 pub use summary::*;
+pub use table_references::*;
 pub use var_types::*;

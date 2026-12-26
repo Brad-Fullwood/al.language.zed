@@ -916,6 +916,33 @@ pub(in crate::server::daemon) async fn dispatch_download_symbols(
     };
 
     let mut result = result;
+    if source == "nuget" {
+        let upgrades = crate::server::workspace::add_source_to_present_packages(
+            workspace,
+            &project_root,
+            &configured_packages,
+            &dest,
+        )
+        .await;
+        for upgrade in upgrades {
+            let path = upgrade.path.display().to_string();
+            skipped.retain(|entry| entry["path"].as_str() != Some(&path));
+            match upgrade.result {
+                Ok(()) => result.push(serde_json::json!({
+                    "name": upgrade.name,
+                    "status": "ok",
+                    "path": path,
+                    "note": "the same build, now with AL source",
+                })),
+                Err(reason) => skipped.push(serde_json::json!({
+                    "name": upgrade.name,
+                    "status": "skipped",
+                    "path": path,
+                    "note": format!("already present without AL source: {reason}"),
+                })),
+            }
+        }
+    }
     let skipped_count = skipped.len();
     // Skipped entries lead the list so users see what was already covered.
     skipped.append(&mut result);

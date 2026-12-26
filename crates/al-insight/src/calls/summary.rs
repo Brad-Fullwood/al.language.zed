@@ -49,6 +49,8 @@ pub struct ObjectSummary {
     /// order [`node_effect_sites`] finds them. Transaction lint credits them
     /// to this object.
     pub effects: Box<[ProcedureEffectSites]>,
+    /// The tables that only the source of this object names.
+    pub table_references: Box<[TableReference]>,
 }
 
 impl SourceFileSummary {
@@ -90,6 +92,7 @@ impl SourceFileSummary {
                     calls: calls.into_iter().collect(),
                     head_calls: ProcedureCalls::from_object_heads(&scope),
                     effects: node_effect_sites(node, tree, source).into_boxed_slice(),
+                    table_references: table_references_in_node(node, bytes).into_boxed_slice(),
                 }
             })
             .collect();
@@ -199,6 +202,12 @@ impl SourceFileSummary {
                     + calls(&object.head_calls)
                     + vec(&object.effects)
                     + object.effects.iter().map(procedure_effects).sum::<usize>()
+                    + vec(&object.table_references)
+                    + object
+                        .table_references
+                        .iter()
+                        .map(|reference| name(&reference.table) + name(&reference.within))
+                        .sum::<usize>()
             })
             .sum();
         size_of::<Self>() + vec(&self.objects) + self.archive_path.capacity() + objects

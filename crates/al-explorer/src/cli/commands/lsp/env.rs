@@ -425,10 +425,13 @@ fn download_results_text(result: &serde_json::Value) -> String {
         let path = text_field(r, "path", "");
         match r.get("status").and_then(|v| v.as_str()).unwrap_or("?") {
             "ok" => {
-                let _ = writeln!(out, "[OK] {name} -> {path}");
+                let note = text_field(r, "note", "");
+                let gap = if note.is_empty() { "" } else { ": " };
+                let _ = writeln!(out, "[OK] {name} -> {path}{gap}{note}");
             }
             "skipped" => {
-                let _ = writeln!(out, "[--] {name} — already in .alpackages ({path})");
+                let note = text_field(r, "note", "already present");
+                let _ = writeln!(out, "[--] {name}: {note} ({path})");
             }
             _ => {
                 let err = text_field(r, "error", "unknown");
@@ -447,6 +450,7 @@ mod terminal_text_tests {
     fn download_symbols_prints_package_names_and_errors_escaped() {
         let result = serde_json::json!({"results": [
             {"name": "Sec7 Tests\u{1b}[2J", "status": "ok", "path": ".alpackages/a.app"},
+            {"name": "Base", "status": "ok", "path": "d.app", "note": "now with\u{7} source"},
             {"name": "Bad\u{1b}[31m Name\u{1b}[0m", "status": "skipped", "path": "b\u{7}.app"},
             {"name": "c", "status": "failed", "error": "Sec7 Caller\u{1b}]0;pwned\u{7}"}
         ]});
@@ -458,7 +462,8 @@ mod terminal_text_tests {
         assert_eq!(
             text,
             "[OK] Sec7 Tests\\u{1b}[2J -> .alpackages/a.app\n\
-             [--] Bad\\u{1b}[31m Name\\u{1b}[0m — already in .alpackages (b\\u{7}.app)\n\
+             [OK] Base -> d.app: now with\\u{7} source\n\
+             [--] Bad\\u{1b}[31m Name\\u{1b}[0m: already present (b\\u{7}.app)\n\
              [!!] c — Sec7 Caller\\u{1b}]0;pwned\\u{7}\n"
         );
     }

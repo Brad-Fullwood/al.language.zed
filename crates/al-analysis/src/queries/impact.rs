@@ -131,7 +131,7 @@ pub fn impact(workspace: &Workspace, symbol: &str) -> Result<Vec<ImpactEntry>, I
 
         for kind in SOURCE_TABLE_KINDS {
             for entry in workspace.symbols.get_by_kind(*kind) {
-                check_source_table(&entry, &object_part, &mut results);
+                check_source_table(&workspace.symbols, &entry, &object_part, &mut results);
             }
         }
     } else {
@@ -148,7 +148,7 @@ pub fn impact(workspace: &Workspace, symbol: &str) -> Result<Vec<ImpactEntry>, I
         for kind in SOURCE_TABLE_KINDS {
             for entry in workspace.symbols.get_by_kind(*kind) {
                 if !al_symbols::source_availability::is_workspace_package(&entry.package) {
-                    check_source_table(&entry, &object_part, &mut results);
+                    check_source_table(&workspace.symbols, &entry, &object_part, &mut results);
                 }
             }
         }
@@ -198,13 +198,14 @@ pub fn impact(workspace: &Workspace, symbol: &str) -> Result<Vec<ImpactEntry>, I
 /// entries included, on each call. A package diff asks about hundreds of
 /// changed symbols and only cares which of them the workspace uses, so this
 /// takes the snapshot once and scans only the workspace's entries.
-pub struct WorkspaceImpactIndex {
+pub struct WorkspaceImpactIndex<'a> {
+    symbols: &'a al_symbols::SymbolIndex,
     sources: Vec<WorkspaceSource>,
     entries: Vec<Arc<SymbolEntry>>,
 }
 
-impl WorkspaceImpactIndex {
-    pub fn new(workspace: &Workspace) -> Result<Self, ImpactError> {
+impl<'a> WorkspaceImpactIndex<'a> {
+    pub fn new(workspace: &'a Workspace) -> Result<Self, ImpactError> {
         let sources = workspace_sources::snapshot(workspace).map_err(|error| {
             ImpactError::IncompleteWorkspace {
                 reason: error.to_string(),
@@ -219,7 +220,11 @@ impl WorkspaceImpactIndex {
                     && al_symbols::source_availability::is_workspace_package(&entry.package)
             })
             .collect();
-        Ok(Self { sources, entries })
+        Ok(Self {
+            symbols: &workspace.symbols,
+            sources,
+            entries,
+        })
     }
 
     /// Workspace consumers of `symbol` (`Object` or `Object.Member`), in
@@ -255,7 +260,7 @@ impl WorkspaceImpactIndex {
                     // `TableRelation` all name a table.
                     if kind_allows(kind, ObjectKind::Table) {
                         if SOURCE_TABLE_KINDS.contains(&entry.kind) {
-                            check_source_table(entry, &object_part, &mut results);
+                            check_source_table(self.symbols, entry, &object_part, &mut results);
                         }
                         check_object_consumers(entry, &object_part, &mut results);
                     }
@@ -373,29 +378,39 @@ fn check_extends(
     }
 }
 
-/// Check a Page/Report/Query entry for a SourceTable property pointing at `target_object`.
+/// Check a Page/Report/Query entry for a SourceTable property or a data item
+/// on `target_object`.
 fn check_source_table(
+    symbols: &al_symbols::SymbolIndex,
     entry: &Arc<SymbolEntry>,
     target_object: &str,
     results: &mut Vec<ImpactEntry>,
 ) {
-    let target_lower = target_object.identifier_key();
-    for prop in &entry.properties {
-        if prop.name.eq_ignore_ascii_case("SourceTable")
-            && prop.value.unquote_identifier().is_identifier(&target_lower)
-        {
-            results.push(ImpactEntry {
-                kind: entry.kind,
-                id: entry.id,
-                name: entry.name.clone(),
-                proc: None,
-                field: None,
-                impact_type: ImpactType::Display,
-                package: Some(entry.package.clone()),
-                confidence: ImpactConfidence::High,
-                note: None,
-            });
-        }
+    let mut push = |impact_type| {
+        results.push(ImpactEntry {
+            kind: entry.kind,
+            id: entry.id,
+            name: entry.name.clone(),
+            proc: None,
+            field: None,
+            impact_type,
+            package: Some(entry.package.clone()),
+            confidence: ImpactConfidence::High,
+            note: None,
+        });
+    };
+    if symbols
+        .table_property(entry, "SourceTable")
+        .is_some_and(|table| table.is_identifier(target_object))
+    {
+        push(ImpactType::Display);
+    }
+    if entry
+        .data_item_tables
+        .iter()
+        .any(|table| table.is_identifier(target_object))
+    {
+        push(ImpactType::Read);
     }
 }
 
@@ -1449,6 +1464,38 @@ codeunit 50101 "Ship Consumer"
                 .any(|r| r.name == "Customer Card" && r.impact_type == ImpactType::Display),
             "Expected page with SourceTable=Customer to be found. Got: {:?}",
             results
+        );
+    }
+
+    /// A package stores the id of the source table, and lists the tables of
+    /// report data items apart from the properties.
+    #[test]
+    fn impact_finds_packaged_pages_and_reports_on_a_table() {
+        let ws = Workspace::new();
+        let mut report = make_table(205, "Order Confirmation");
+        report.kind = ObjectKind::Report;
+        report.data_item_tables = vec!["Customer".to_string()];
+        ws.symbols.add_entries(&[
+            make_table(18, "Customer"),
+            make_table(27, "Item"),
+            make_page_for_table(22, "Customer List", "18"),
+            make_page_for_table(31, "Item List", "27"),
+            report,
+        ]);
+
+        let mut found: Vec<_> = impact(&ws, "Customer")
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.name, entry.impact_type))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            found,
+            [
+                ("Customer List".to_string(), ImpactType::Display),
+                ("Order Confirmation".to_string(), ImpactType::Read),
+            ]
         );
     }
 

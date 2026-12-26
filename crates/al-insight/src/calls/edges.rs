@@ -658,7 +658,7 @@ impl Receivers<'_> {
                 .get_by_name(page)
                 .into_iter()
                 .filter(|entry| entry.kind == ObjectKind::Page)
-                .find_map(|entry| source_table_of_page(&entry, self.symbols))
+                .find_map(|entry| self.symbols.table_property(&entry, "SourceTable"))
                 .map(|table| record_targets(&table, self.symbols))
                 .unwrap_or_default()
                 .into(),
@@ -755,12 +755,14 @@ fn self_targets(
     let table = match object_kind {
         ObjectKind::Table => object_name.to_string(),
         ObjectKind::TableExtension => find(object_kind, object_name)?.extends.clone()?,
-        ObjectKind::Page => source_table_of_page(&*find(object_kind, object_name)?, symbols)?,
+        ObjectKind::Page => {
+            symbols.table_property(&*find(object_kind, object_name)?, "SourceTable")?
+        }
         ObjectKind::PageExtension => {
             let page = find(object_kind, object_name)?.extends.clone()?;
-            source_table_of_page(
+            symbols.table_property(
                 &*find(ObjectKind::Page, page.unquote_identifier().as_ref())?,
-                symbols,
+                "SourceTable",
             )?
         }
         _ => return None,
@@ -781,23 +783,6 @@ fn record_targets(table: &str, symbols: &SymbolIndex) -> Vec<(ObjectKind, String
             .map(|entry| (ObjectKind::TableExtension, entry.name.clone())),
     );
     targets
-}
-
-/// A page from a dependency package stores `SourceTable` as the table's
-/// object id, a workspace page stores the name.
-fn source_table_of_page(page: &SymbolEntry, symbols: &SymbolIndex) -> Option<String> {
-    let value = &page
-        .properties
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("SourceTable"))?
-        .value;
-    match value.parse::<i32>() {
-        Ok(id) => symbols
-            .get_by_id(ObjectKind::Table, id)
-            .first()
-            .map(|table| table.name.clone()),
-        Err(_) => Some(value.clone()),
-    }
 }
 
 /// Add edges from `caller_id` to table `table`'s OnBefore/OnAfter event of

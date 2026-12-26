@@ -2,6 +2,7 @@
 //!
 //! BC NuGet packages follow the pattern:
 //! - Package ID: `{publisher}.{name}.symbols.{app_id}` (lowercase, spaces→dots)
+//! - Microsoft's source feeds use the same ID without `.symbols`
 //! - The `.nupkg` is a ZIP containing the `.app` file
 
 use std::collections::HashMap;
@@ -82,21 +83,39 @@ fn shown(url: &str) -> String {
 pub struct PackageRef {
     /// NuGet package ID (e.g., "microsoft.application.symbols.437dbf0e-84ff-417a-965d-ed2bb9650972")
     pub id: String,
+    /// The ID on a feed that holds AL source: `id` without `.symbols`. `None`
+    /// for an app Microsoft did not publish, as those feeds do not have it.
+    pub source_id: Option<String>,
     /// Desired version (e.g., "24.0.12345.0"), or None for latest.
     pub version: Option<String>,
     pub display_name: String,
     pub app_id: String,
 }
 
+impl PackageRef {
+    /// The ID to ask `feed` for, or `None` when the feed cannot have the app.
+    fn id_on(&self, feed: &NuGetFeed) -> Option<&str> {
+        if feed.microsoft_source {
+            self.source_id.as_deref()
+        } else {
+            Some(&self.id)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NuGetFeed {
     pub index_url: String,
+    /// The feed holds Microsoft's apps with their AL source, under IDs without
+    /// `.symbols`. It answers a `.symbols` ID with 404.
+    pub microsoft_source: bool,
 }
 
 impl Default for NuGetFeed {
     fn default() -> Self {
         Self {
             index_url: "https://api.nuget.org/v3/index.json".to_string(),
+            microsoft_source: false,
         }
     }
 }
@@ -104,7 +123,7 @@ impl Default for NuGetFeed {
 pub use al_types::AppDependency;
 
 /// Well-known BC core package GUIDs that use special naming on the MSSymbols feed.
-const APPLICATION_APP_ID: &str = "c1335042-3002-4257-bf8a-75c898ccb1b8";
+pub(crate) const APPLICATION_APP_ID: &str = "c1335042-3002-4257-bf8a-75c898ccb1b8";
 const BASE_APPLICATION_APP_ID: &str = "437dbf0e-84ff-417a-965d-ed2bb9650972";
 const BUSINESS_FOUNDATION_APP_ID: &str = "f3552374-a1f2-4356-848e-196002525837";
 const SYSTEM_APPLICATION_APP_ID: &str = "63ca2fa4-4f03-4f2b-a480-172fef340d3f";
@@ -128,60 +147,53 @@ pub fn resolve_dependencies(deps: &[AppDependency], country: Option<&str>) -> Ve
         .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("w1"))
         .map(str::to_uppercase);
     deps.iter()
-        .map(|dep| {
-            let id = resolve_package_id(dep, cc.as_deref());
-            PackageRef {
-                id,
-                version: Some(dep.version.clone()),
-                display_name: dep.name.clone(),
-                app_id: dep.id.clone(),
-            }
+        .map(|dep| PackageRef {
+            id: resolve_package_id(dep, cc.as_deref(), ".symbols"),
+            source_id: dep
+                .publisher
+                .eq_ignore_ascii_case("Microsoft")
+                .then(|| resolve_package_id(dep, cc.as_deref(), "")),
+            version: Some(dep.version.clone()),
+            display_name: dep.name.clone(),
+            app_id: dep.id.clone(),
         })
         .collect()
 }
 
-/// Resolve a single dependency to its NuGet package ID.
+/// Resolve a single dependency to its NuGet package ID. `kind` is `.symbols`,
+/// or empty for the ID on a source feed.
 ///
 /// The core BC packages have hardcoded names because Microsoft's MSSymbols feed
 /// uses inconsistent naming:
 /// - Application (Base App): `Microsoft.Application.symbols` (no GUID)
 /// - System Application: `Microsoft.SystemApplication.symbols.{guid}` (no space, with GUID)
 /// - System (Platform): `Microsoft.Platform.symbols` (no GUID, different name)
-fn resolve_package_id(dep: &AppDependency, country: Option<&str>) -> String {
+fn resolve_package_id(dep: &AppDependency, country: Option<&str>, kind: &str) -> String {
     let id_lower = dep.id.to_lowercase();
 
     // These were found empirically — Microsoft is inconsistent about GUID inclusion.
     match id_lower.as_str() {
         APPLICATION_APP_ID => match country {
-            Some(cc) => format!("Microsoft.Application.{cc}.symbols"),
-            None => "Microsoft.Application.symbols".to_string(),
+            Some(cc) => format!("Microsoft.Application.{cc}{kind}"),
+            None => format!("Microsoft.Application{kind}"),
         },
         BASE_APPLICATION_APP_ID => match country {
-            Some(cc) => format!(
-                "Microsoft.BaseApplication.{cc}.symbols.{}",
-                BASE_APPLICATION_APP_ID
-            ),
-            None => format!(
-                "Microsoft.BaseApplication.symbols.{}",
-                BASE_APPLICATION_APP_ID
-            ),
+            Some(cc) => format!("Microsoft.BaseApplication.{cc}{kind}.{BASE_APPLICATION_APP_ID}"),
+            None => format!("Microsoft.BaseApplication{kind}.{BASE_APPLICATION_APP_ID}"),
         },
-        BUSINESS_FOUNDATION_APP_ID => format!(
-            "Microsoft.BusinessFoundation.symbols.{}",
-            BUSINESS_FOUNDATION_APP_ID
-        ),
-        SYSTEM_APPLICATION_APP_ID => format!(
-            "Microsoft.SystemApplication.symbols.{}",
-            SYSTEM_APPLICATION_APP_ID
-        ),
-        SYSTEM_APP_ID => "Microsoft.Platform.symbols".to_string(),
+        BUSINESS_FOUNDATION_APP_ID => {
+            format!("Microsoft.BusinessFoundation{kind}.{BUSINESS_FOUNDATION_APP_ID}")
+        }
+        SYSTEM_APPLICATION_APP_ID => {
+            format!("Microsoft.SystemApplication{kind}.{SYSTEM_APPLICATION_APP_ID}")
+        }
+        SYSTEM_APP_ID => format!("Microsoft.Platform{kind}"),
         // General pattern: {Publisher}.{AppName}.symbols.{AppId}
         // Spaces are removed (not replaced with dots) to match ADO feed convention
         _ => format!(
-            "{}.{}.symbols.{}",
+            "{}.{}{kind}.{id_lower}",
             dep.publisher.replace(' ', ""),
             dep.name.replace(' ', ""),
-            id_lower
         ),
     }
 }
@@ -251,6 +263,9 @@ pub fn is_acceptable_feed_url(url: &str) -> bool {
         _ => false,
     }
 }
+
+/// A package can be hundreds of MB once unpacked, so few are held at a time.
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 
 impl NuGetClient {
     pub fn new(feeds: Vec<NuGetFeed>) -> Result<Self, NuGetError> {
@@ -348,7 +363,18 @@ impl NuGetClient {
 
         let mut last_err = None;
         for feed in &self.feeds {
-            match download(&self.client, &self.base_address_cache, feed, pkg, dest).await {
+            let Some(id) = pkg.id_on(feed) else { continue };
+            match download(
+                &self.client,
+                &self.base_address_cache,
+                feed,
+                id,
+                pkg,
+                dest,
+                false,
+            )
+            .await
+            {
                 Ok(path) => {
                     self.completed_downloads
                         .lock()
@@ -365,6 +391,43 @@ impl NuGetClient {
         Err(last_err.unwrap_or(NuGetError::NoBaseAddress))
     }
 
+    pub(crate) fn has_source_feed(&self) -> bool {
+        self.feeds.iter().any(|feed| feed.microsoft_source)
+    }
+
+    /// Download the exact build of each app, for its country, from the feeds
+    /// that hold AL source. One result per app, in order.
+    pub(crate) async fn download_source_builds(
+        &self,
+        apps: &[(AppDependency, Option<String>)],
+        dest: &Path,
+    ) -> Vec<Result<PathBuf, NuGetError>> {
+        let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
+        let semaphore = &tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS);
+        let downloads = apps.iter().map(|(app, country)| async move {
+            let country = country.as_deref().or(self.country.as_deref());
+            let pkg = resolve_dependencies(std::slice::from_ref(app), country).remove(0);
+            let (http, bases) = (&self.client, &self.base_address_cache);
+            crate::within_download_deadline(deadline, async {
+                let _permit = semaphore
+                    .acquire()
+                    .await
+                    .expect("the download semaphore is never closed");
+                let mut last = NuGetError::NoBaseAddress;
+                for feed in self.feeds.iter().filter(|feed| feed.microsoft_source) {
+                    let Some(id) = pkg.id_on(feed) else { continue };
+                    match download(http, bases, feed, id, &pkg, dest, true).await {
+                        Ok(path) => return Ok(path),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(last)
+            })
+            .await?
+        });
+        futures::future::join_all(downloads).await
+    }
+
     /// Download all dependencies concurrently, trying each feed in order for each package.
     ///
     /// Downloads run concurrently, limited to `MAX_CONCURRENT_DOWNLOADS`
@@ -377,7 +440,6 @@ impl NuGetClient {
         dest: &Path,
     ) -> Vec<Result<PathBuf, NuGetError>> {
         let deadline = tokio::time::Instant::now() + crate::DOWNLOAD_LIMIT;
-        const MAX_CONCURRENT_DOWNLOADS: usize = 4;
         let refs = resolve_dependencies(deps, self.country.as_deref());
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
         let futures = refs.iter().map(|pkg_ref| {
@@ -404,8 +466,10 @@ async fn download(
     client: &reqwest::Client,
     cache: &Mutex<HashMap<String, String>>,
     feed: &NuGetFeed,
+    id: &str,
     pkg: &PackageRef,
     dest: &Path,
+    exact: bool,
 ) -> Result<PathBuf, NuGetError> {
     let cached = {
         let guard = cache
@@ -425,22 +489,31 @@ async fn download(
         url
     };
 
-    let id_lower = pkg.id.to_lowercase();
+    let id_lower = id.to_lowercase();
 
     let version_url = format!("{}{}/index.json", base_url, id_lower);
     debug!(url = %shown(&version_url), "Fetching version index");
     let version_index: VersionIndex = fetch_metadata_json(client, &version_url).await?;
 
     if version_index.versions.is_empty() {
-        return Err(NuGetError::NoVersions(pkg.id.clone()));
+        return Err(NuGetError::NoVersions(id.to_string()));
     }
 
-    let version = select_version(&pkg.id, pkg.version.as_deref(), &version_index.versions)?;
+    let version = select_version(id, pkg.version.as_deref(), &version_index.versions)?;
     if pkg.version.as_deref() != Some(version.as_str()) {
+        // The feed lists the platform as `29.0.60382`, its manifest says
+        // `29.0.60382.0`.
+        let same_build = pkg.version.as_deref().map(parse_version) == Some(parse_version(&version));
+        if exact && !same_build {
+            return Err(NuGetError::VersionNotFound {
+                id: id.to_string(),
+                version: pkg.version.clone().unwrap_or_default(),
+            });
+        }
         info!(
             requested = ?pkg.version,
             resolved = %version,
-            "Resolved NuGet symbol package version"
+            "Resolved NuGet package version"
         );
     }
 
@@ -466,7 +539,7 @@ async fn download(
     }
 
     tokio::fs::create_dir_all(dest).await?;
-    let nupkg_tmp = download_temp_path(dest, &pkg.id);
+    let nupkg_tmp = download_temp_path(dest, id);
     let (_partial, mut file) = crate::retry::PartialFile::create(&nupkg_tmp)?;
     let mut received = 0u64;
     while let Some(chunk) = response.chunk().await? {
@@ -820,15 +893,19 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                 out_file.sync_all()?;
                 drop(out_file);
             }
+            // Keep the ordinary app of a ready to run package. The compiled
+            // server files around it are more than half of its size.
+            let inner_path = tmp_path.with_extension("inner.tmp");
+            let _inner_partial = crate::retry::PartialFile(&inner_path);
+            let app_path = if super::app_reader::unwrap_ready_to_run(&tmp_path, &inner_path)? {
+                &inner_path
+            } else {
+                &tmp_path
+            };
             // Reject corrupt/truncated payloads before they become visible in
             // the package folder. Manifest-only validation avoids the much
             // larger SymbolReference parse that normal indexing performs next.
-            let manifest = match super::app_reader::read_app_manifest_file(&tmp_path) {
-                Ok(manifest) => manifest,
-                Err(error) => {
-                    return Err(error.into());
-                }
-            };
+            let manifest = super::app_reader::read_downloaded_manifest(app_path)?;
             if let Some((expected_id, expected_version)) = expected {
                 if !manifest.app_id.eq_ignore_ascii_case(expected_id)
                     || !crate::model::version_at_least(&manifest.version, expected_version)
@@ -842,7 +919,7 @@ fn extract_app_from_nupkg_reader<R: std::io::Read + std::io::Seek>(
                 }
             }
             crate::retry::check_deadline()?;
-            std::fs::rename(&tmp_path, &out_path)?;
+            std::fs::rename(app_path, &out_path)?;
             return Ok(out_path);
         }
     }
@@ -931,6 +1008,7 @@ mod tests {
     fn a_client_whose_every_feed_is_refused_does_not_build() {
         let built = NuGetClient::new(vec![NuGetFeed {
             index_url: "http://10.0.0.5:8081/v3/index.json".to_string(),
+            microsoft_source: false,
         }]);
         match built {
             Err(NuGetError::NoAcceptableFeed(refused)) => {
@@ -986,6 +1064,298 @@ mod tests {
             "Microsoft.SystemApplication.symbols.63ca2fa4-4f03-4f2b-a480-172fef340d3f"
         );
         assert_eq!(refs[0].version.as_deref(), Some("24.0.12345.0"));
+    }
+
+    #[test]
+    fn microsoft_apps_have_an_id_for_the_source_feeds() {
+        let dep = |id: &str, name: &str, publisher: &str| AppDependency {
+            id: id.into(),
+            name: name.into(),
+            publisher: publisher.into(),
+            version: "29.0.0.0".into(),
+        };
+        let deps = [
+            dep(APPLICATION_APP_ID, "Application", "Microsoft"),
+            dep(BASE_APPLICATION_APP_ID, "Base Application", "Microsoft"),
+            dep(
+                BUSINESS_FOUNDATION_APP_ID,
+                "Business Foundation",
+                "Microsoft",
+            ),
+            dep(SYSTEM_APPLICATION_APP_ID, "System Application", "Microsoft"),
+            dep(SYSTEM_APP_ID, "System", "Microsoft"),
+            dep("AAAA", "Email - Outlook REST API", "Microsoft"),
+            dep("BBBB", "Partner App", "Partner"),
+        ];
+        let ids = |country| -> Vec<Option<String>> {
+            resolve_dependencies(&deps, country)
+                .into_iter()
+                .map(|package| package.source_id)
+                .collect()
+        };
+        assert_eq!(
+            ids(None),
+            [
+                Some("Microsoft.Application".to_string()),
+                Some(format!(
+                    "Microsoft.BaseApplication.{BASE_APPLICATION_APP_ID}"
+                )),
+                Some(format!(
+                    "Microsoft.BusinessFoundation.{BUSINESS_FOUNDATION_APP_ID}"
+                )),
+                Some(format!(
+                    "Microsoft.SystemApplication.{SYSTEM_APPLICATION_APP_ID}"
+                )),
+                Some("Microsoft.Platform".to_string()),
+                Some("Microsoft.Email-OutlookRESTAPI.aaaa".to_string()),
+                None,
+            ]
+        );
+        let german = ids(Some("de"));
+        assert_eq!(german[0].as_deref(), Some("Microsoft.Application.DE"));
+        assert_eq!(
+            german[1],
+            Some(format!(
+                "Microsoft.BaseApplication.DE.{BASE_APPLICATION_APP_ID}"
+            ))
+        );
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        for (name, body) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body).unwrap();
+        }
+        zip.finish().unwrap();
+        bytes
+    }
+
+    /// Microsoft's outer package around `inner`, with the NAVX header it has.
+    fn ready_to_run(inner_name: &str, inner: &[u8]) -> Vec<u8> {
+        let manifest = br#"{"EmbeddedAppName":"Test","EmbeddedAppFileName":"inner.app"}"#;
+        let mut app = b"NAVX".to_vec();
+        app.extend_from_slice(&[0u8; 36]);
+        app.extend(zip_of(&[
+            ("readytorunappmanifest.json", manifest),
+            (inner_name, inner),
+            ("publishedartifacts/server.dll", b"compiled"),
+        ]));
+        app
+    }
+
+    #[test]
+    fn a_ready_to_run_package_is_saved_as_its_ordinary_app() {
+        let dest = tempfile::tempdir().unwrap();
+        let inner = valid_app_bytes();
+        let nupkg = zip_of(&[(
+            "Microsoft_Test_1.0.0.0.app",
+            &ready_to_run("inner.app", &inner),
+        )]);
+        let path = extract_app_from_nupkg(&nupkg, dest.path(), "Test").unwrap();
+        assert_eq!(path.file_name().unwrap(), "Microsoft_Test_1.0.0.0.app");
+        assert_eq!(std::fs::read(&path).unwrap(), inner);
+        let left: Vec<_> = std::fs::read_dir(dest.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn a_ready_to_run_package_without_its_app_leaves_nothing_behind() {
+        let dest = tempfile::tempdir().unwrap();
+        let nupkg = zip_of(&[("Test.app", &ready_to_run("other.app", &valid_app_bytes()))]);
+        extract_app_from_nupkg(&nupkg, dest.path(), "Test").unwrap_err();
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+
+    /// Serve one feed at `/{name}/` that holds `id` 1.0.0.0 with `app` inside.
+    async fn mount_feed(server: &wiremock::MockServer, name: &str, id: &str, app: &[u8]) {
+        mount_feed_version(server, name, id, app, "1.0.0.0").await;
+    }
+
+    async fn mount_feed_version(
+        server: &wiremock::MockServer,
+        name: &str,
+        id: &str,
+        app: &[u8],
+        version: &str,
+    ) {
+        use wiremock::{matchers::path, Mock, ResponseTemplate};
+        let nupkg = zip_of(&[("Microsoft_Test_1.0.0.0.app", app)]);
+        let index = format!(
+            r#"{{"resources":[{{"@id":"{}/{name}/flat/","@type":"PackageBaseAddress/3.0.0"}}]}}"#,
+            server.uri()
+        );
+        let answers = [
+            (format!("/{name}/index.json"), index.into_bytes()),
+            (
+                format!("/{name}/flat/{id}/index.json"),
+                format!(r#"{{"versions":["{version}"]}}"#).into_bytes(),
+            ),
+            (
+                format!("/{name}/flat/{id}/{version}/{id}.{version}.nupkg"),
+                nupkg,
+            ),
+        ];
+        for (at, body) in answers {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn requested_paths(server: &wiremock::MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().map(|r| r.url.path().to_string()).collect()
+    }
+
+    fn source_and_symbols_feeds(server: &wiremock::MockServer) -> NuGetClient {
+        let feed = |name: &str, microsoft_source| NuGetFeed {
+            index_url: format!("{}/{name}/index.json", server.uri()),
+            microsoft_source,
+        };
+        NuGetClient::new(vec![feed("source", true), feed("symbols", false)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_microsoft_app_comes_from_the_source_feed() {
+        let server = wiremock::MockServer::start().await;
+        let inner = app_bytes("aaaa", "1.0.0.0");
+        let app = ready_to_run("inner.app", &inner);
+        mount_feed(&server, "source", "microsoft.test.aaaa", &app).await;
+        let dest = tempfile::tempdir().unwrap();
+        let dep = AppDependency {
+            id: "aaaa".into(),
+            name: "Test".into(),
+            publisher: "Microsoft".into(),
+            version: "1.0.0.0".into(),
+        };
+        let client = source_and_symbols_feeds(&server);
+        let result = client.download_all(&[dep], dest.path()).await.remove(0);
+        assert_eq!(std::fs::read(result.unwrap()).unwrap(), inner);
+        let paths = requested_paths(&server).await;
+        assert!(paths.iter().all(|p| p.starts_with("/source/")), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unusable_source_package_falls_back_to_the_symbols_feed() {
+        let server = wiremock::MockServer::start().await;
+        let wrapped = ready_to_run("other.app", &app_bytes("aaaa", "1.0.0.0"));
+        let symbols = app_bytes("aaaa", "1.0.0.0");
+        mount_feed(&server, "source", "microsoft.test.aaaa", &wrapped).await;
+        mount_feed(&server, "symbols", "microsoft.test.symbols.aaaa", &symbols).await;
+        let dest = tempfile::tempdir().unwrap();
+        let dep = AppDependency {
+            id: "aaaa".into(),
+            name: "Test".into(),
+            publisher: "Microsoft".into(),
+            version: "1.0.0.0".into(),
+        };
+        let client = source_and_symbols_feeds(&server);
+        let result = client.download_all(&[dep], dest.path()).await.remove(0);
+        assert_eq!(std::fs::read(result.unwrap()).unwrap(), symbols);
+    }
+
+    #[tokio::test]
+    async fn another_publishers_app_is_not_asked_for_on_a_source_feed() {
+        let server = wiremock::MockServer::start().await;
+        let app = app_bytes("bbbb", "1.0.0.0");
+        mount_feed(&server, "symbols", "partner.test.symbols.bbbb", &app).await;
+        let dest = tempfile::tempdir().unwrap();
+        let dep = AppDependency {
+            id: "bbbb".into(),
+            name: "Test".into(),
+            publisher: "Partner".into(),
+            version: "1.0.0.0".into(),
+        };
+        let client = source_and_symbols_feeds(&server);
+        let result = client.download_all(&[dep], dest.path()).await.remove(0);
+        assert_eq!(std::fs::read(result.unwrap()).unwrap(), app);
+        let paths = requested_paths(&server).await;
+        assert!(
+            paths.iter().all(|p| p.starts_with("/symbols/")),
+            "{paths:?}"
+        );
+    }
+
+    /// An app with `declarations`, and with an AL file when `source` is set.
+    fn microsoft_app(declarations: &str, source: bool) -> Vec<u8> {
+        let manifest = br#"<Package><App Id="aaaa" Name="Test" Publisher="Microsoft" Version="1.0.0.0"/></Package>"#;
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("NavxManifest.xml", manifest),
+            ("SymbolReference.json", declarations.as_bytes()),
+        ];
+        if source {
+            entries.push(("src/Test.al", b"codeunit 1 Test { }"));
+        }
+        let mut app = b"NAVX".to_vec();
+        app.extend_from_slice(&[0u8; 36]);
+        app.extend(zip_of(&entries));
+        app
+    }
+
+    /// Run the upgrade over one present package against one source feed.
+    /// Returns the outcome, the file afterwards and the names left in the folder.
+    async fn upgrade(
+        present: &[u8],
+        on_feed: &[u8],
+        version: &str,
+    ) -> (Vec<Result<(), String>>, Vec<u8>, usize) {
+        let server = wiremock::MockServer::start().await;
+        mount_feed_version(&server, "source", "microsoft.test.aaaa", on_feed, version).await;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Microsoft_Test_1.0.0.0.app");
+        std::fs::write(&path, present).unwrap();
+        let client = source_and_symbols_feeds(&server);
+        let done = client
+            .add_source(std::slice::from_ref(&path), folder.path())
+            .await;
+        (
+            done.into_iter().map(|upgrade| upgrade.result).collect(),
+            std::fs::read(&path).unwrap(),
+            std::fs::read_dir(folder.path()).unwrap().count(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_present_package_gets_the_source_of_its_own_build() {
+        let with_source = microsoft_app("{}", true);
+        let (done, file, left) =
+            upgrade(&microsoft_app("{}", false), &with_source, "1.0.0.0").await;
+        assert_eq!(done, [Ok(())]);
+        assert_eq!(file, with_source);
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test]
+    async fn a_present_package_only_takes_its_own_build() {
+        let present = microsoft_app("{}", false);
+        let with_source = microsoft_app("{}", true);
+        let (done, _, _) = upgrade(&present, &with_source, "1.0.0").await;
+        assert_eq!(done, [Ok(())], "1.0.0 and 1.0.0.0 are one build");
+        let (done, file, _) = upgrade(&present, &with_source, "1.0.1.0").await;
+        assert!(done[0].is_err(), "{done:?}");
+        assert_eq!(file, present);
+    }
+
+    #[tokio::test]
+    async fn a_present_package_stays_when_the_declarations_differ() {
+        let present = microsoft_app("{}", false);
+        let other_country = microsoft_app(r#"{"Tables":[]}"#, true);
+        let (done, file, left) = upgrade(&present, &other_country, "1.0.0.0").await;
+        assert!(done[0].is_err(), "{done:?}");
+        assert_eq!(file, present);
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test]
+    async fn a_present_package_with_source_is_not_downloaded_again() {
+        let present = microsoft_app("{}", true);
+        let (done, file, _) = upgrade(&present, &microsoft_app("{}", true), "1.0.0.0").await;
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(file, present);
     }
 
     /// (`al.symbolsCountryRegion` parity): localized core apps
@@ -1520,6 +1890,7 @@ mod tests {
         ];
         let refused = NuGetFeed {
             index_url: secret("ftp", "feed.invalid"),
+            microsoft_source: false,
         };
         errors.push(NuGetClient::new(vec![refused]).err().unwrap().to_string());
         drop(guard);
@@ -1557,11 +1928,13 @@ mod tests {
         tracing::callsite::rebuild_interest_cache();
         let client = NuGetClient::new(vec![NuGetFeed {
             index_url: format!("{}/v3/index.json", server.uri()),
+            microsoft_source: false,
         }])
         .unwrap();
         let dest = tempfile::tempdir().unwrap();
         let package = PackageRef {
             id: "Publisher.App.symbols".into(),
+            source_id: None,
             version: Some("1.0.0.0".into()),
             display_name: "App".into(),
             app_id: "00000000-0000-0000-0000-000000000001".into(),
@@ -1695,6 +2068,7 @@ mod tests {
         }));
         let package = PackageRef {
             id: "Microsoft.Foo".into(),
+            source_id: None,
             version: Some("1.0.0.0".into()),
             display_name: "Foo".into(),
             app_id: "00000000-0000-0000-0000-000000000000".into(),
@@ -1720,11 +2094,13 @@ mod tests {
             .await;
         let client = NuGetClient::new(vec![NuGetFeed {
             index_url: server.uri(),
+            microsoft_source: false,
         }])
         .unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let package = PackageRef {
             id: "Pkg".into(),
+            source_id: None,
             display_name: "Pkg".into(),
             version: None,
             app_id: "00000000-0000-0000-0000-000000000000".into(),
@@ -1782,6 +2158,7 @@ mod tests {
         let client = NuGetClient::new(vec![]).expect("NuGet client");
         let package = PackageRef {
             id: "Microsoft.Cached.symbols".into(),
+            source_id: None,
             version: Some("1.0.0.0".into()),
             display_name: "Cached".into(),
             app_id: "test-id".into(),
@@ -1810,6 +2187,7 @@ mod tests {
 
         let mut package = PackageRef {
             id: "Microsoft.Cached.symbols".into(),
+            source_id: None,
             version: Some("2.0.0.0".into()),
             display_name: "Cached".into(),
             app_id: "EXPECTED-ID".into(),

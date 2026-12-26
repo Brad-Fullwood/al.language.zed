@@ -253,7 +253,9 @@ fn summary_keeps_every_object_of_a_multi_object_file_and_its_effects() {
             "Fixture Truck",
             "Fixture Dispatcher",
             "Fixture Entry",
-            "Fixture Entries"
+            "Fixture Entries",
+            "Fixture Export",
+            "Fixture Entry Ext"
         ]
     );
     // Each object keeps the effects of its own declaration, which is what
