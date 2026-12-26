@@ -399,10 +399,10 @@ fn subscribers_text(subscribers: &[serde_json::Value]) -> String {
         let obj = text_field(s, "objectName", "?");
         let method = text_field(s, "methodName", "?");
         // Empty for a subscriber found in a package's AL source.
-        let target_type = match text_field(s, "targetObjectType", "") {
-            kind if kind.is_empty() => kind,
-            kind => format!("{kind}::"),
-        };
+        let mut target_type = text_field(s, "targetObjectType", "");
+        if !target_type.is_empty() {
+            target_type.push_str("::");
+        }
         let target_name = text_field(s, "targetObjectName", "?");
         let target_event = text_field(s, "targetEventName", "?");
         let _ = writeln!(
@@ -806,7 +806,7 @@ mod terminal_text_tests {
             text.contains(r"Sec7 Caller\u{1b}]0;pwned\u{7}.OnAfter → Codeunit::Bad\u{1b}[31m Name\u{1b}[0m.OnRun"),
             "got: {text}"
         );
-        let in_package = serde_json::json!({
+        let mut in_package = serde_json::json!({
             "objectName": "Handler",
             "methodName": "OnPost",
             "targetObjectType": "",
@@ -814,8 +814,13 @@ mod terminal_text_tests {
             "targetEventName": "OnBeforePost"
         });
         assert_eq!(
-            subscribers_text(&[in_package]),
+            subscribers_text(std::slice::from_ref(&in_package)),
             "Handler.OnPost → Sales-Post.OnBeforePost\n"
+        );
+        in_package["targetObjectType"] = serde_json::json!("Code\u{1b}[2Junit");
+        assert_eq!(
+            subscribers_text(&[in_package]),
+            "Handler.OnPost → Code\\u{1b}[2Junit::Sales-Post.OnBeforePost\n"
         );
 
         let result = serde_json::json!({
