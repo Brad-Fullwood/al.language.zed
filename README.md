@@ -377,8 +377,9 @@ runnables in `languages/al/runnables.scm`. Every one of them runs `command = "al
 need the directory containing the installed tools on `PATH`. Stable Zed task definitions cannot
 address a binary the extension downloaded into its own work directory. See
 [Language assets](Docs/features/language-assets.md#al-explorer-must-be-on-path) for the install step.
-Run the code action **AL: Doctor** in an AL file to check the setup, including whether the tasks will
-find `al-explorer`. The language server runs it, so it works before anything is installed.
+Run the code action **AL: Doctor** in an AL file to inspect the server's `PATH` without running
+`al-explorer`. To [check the task CLI version](Docs/features/language-assets.md#check-the-task-cli-version),
+run the server path it shows with `--check-task-cli` in Zed's task picker.
 
 Two surfaces cover the same operations with no `PATH` install, because both run the `al-lsp` process
 the extension resolves for itself: LSP execute commands cover compilation, formatting, linting,
@@ -393,7 +394,7 @@ complete shared daemon command catalog.
 The CLI command surface includes:
 
 - Project/setup: `setup`, `doctor`, `diag`, `new`, `packages`, `deps`, `deps-graph`, `clear-cache`, `daemon-shutdown`, `init-debug`, `trust`.
-- Build/toolchain: `compile`, `pack-native`, `package`, `publish`, `download-symbols`, `authenticate`.
+- Build/toolchain: `compile`, `pack-native`, `package`, [`pack-compiled` (inspectable generated AL)](Docs/reference/cli-commands.md#compiled-apps-with-generated-al), `publish`, `download-symbols`, `authenticate`.
 - LSP-style queries: `hover`, `definition`, `references`, `signature`, `completions`, `symbols`, `folding`, `tokens`, `parse`, `rename`, `hints`.
 - Symbols and objects: `search`, `object`, `by-id`, `source`, `location`, `composed`, `builtins`, `rules`, `error-codes`, `generate-completions`, `version`.
 - Events and insight: `events`, `subscribers`, `event-source`, `trace`, `intercept`, `entrypoints`, `graph`, `impact`, `suggest-event`, `insight-stats`.
@@ -528,14 +529,15 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    Microsoft.Dynamics.BusinessCentral.Development.Tools" means `al-lsp` found no Microsoft AL
    compiler (`alc`). The editor keeps working, and builds use the native emitter in place of `alc`.
    To build with `alc`, run that command and restart the language server.
-3. "AL project has N missing symbol packages. Download now?" means packages that `app.json`
-   depends on are not in the package folder (`.alpackages` unless `al.packageCachePath` names
-   another). "From NuGet" downloads them there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
+3. If the package folder (`.alpackages` unless `al.packageCachePath` names another) lacks
+   a required version, the download prompt gives the missing package count and the first
+   missing dependency's name and version from `app.json`.
+   "From NuGet" downloads the packages there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
    them from that Business Central environment. Until the packages are there, references to them
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
-   later. Project diagnostics start after the answer.
+   later. Project diagnostics start before you answer.
 4. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. `make install` puts it
-   in `~/.local/bin`. When a task would not find it, the server says so once, with the install step
+   in `~/.local/bin`. When the server cannot find it on its own `PATH`, it says so once, with the install step
    for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
 
 Auto-download release assets are published for Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64. No 32-bit x86 build is published.

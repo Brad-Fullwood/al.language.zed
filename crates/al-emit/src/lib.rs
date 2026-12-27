@@ -19,6 +19,7 @@ pub mod method_id;
 pub mod package;
 pub mod project;
 mod resources;
+pub mod runtime;
 pub mod symbol_extract;
 pub mod symbol_reference;
 #[cfg(test)]

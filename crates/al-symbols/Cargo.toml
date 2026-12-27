@@ -26,14 +26,18 @@ libc = { workspace = true }
 sha2 = { workspace = true }
 reqwest = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
-# OS secret store for OAuth token persistence; crypto-rust keeps the pure-Rust /
-# no-OpenSSL cross-compile posture. Custom feature set must be preserved.
+
+# keyring 3's async-secret-service pins zbus 4. Use the store built on zbus 6
+# directly to keep encrypted sessions without linking libdbus or OpenSSL.
+# rt-default supplies a runtime on the dedicated keyring thread, outside Tokio.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+keyring-core = { version = "1", optional = true }
+zbus-secret-service-keyring-store = { version = "2", default-features = false, features = ["crypto-rust", "rt-default"], optional = true }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
 keyring = { version = "3", default-features = false, features = [
     "apple-native",
     "windows-native",
-    "async-secret-service",
-    "crypto-rust",
-    "tokio",
 ], optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -43,7 +47,10 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 default = ["nuget"]
 # NuGet/BC symbol download + OAuth. Gates bc_server.rs/nuget.rs/oauth.rs and
 # their network/secret-store deps.
-nuget = ["dep:al-bc", "dep:keyring", "dep:zeroize", "dep:reqwest"]
+nuget = [
+    "dep:al-bc", "dep:keyring", "dep:keyring-core", "dep:zbus-secret-service-keyring-store",
+    "dep:zeroize", "dep:reqwest",
+]
 
 [dev-dependencies]
 proptest = "1"

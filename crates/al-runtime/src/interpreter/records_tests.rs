@@ -1287,7 +1287,7 @@ fn flowfield_exist_true() {
 
 #[test]
 fn flowfield_empty_sum_is_zero() {
-    assert_eq!(ok(run_flow("EmptySum")), Value::Integer(0));
+    assert_eq!(ok(run_flow("EmptySum")), Value::Decimal(dec!(0)));
 }
 
 #[test]

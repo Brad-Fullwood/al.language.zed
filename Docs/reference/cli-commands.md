@@ -105,10 +105,99 @@ and writes paths only inside the project it has loaded. See
 | --- | --- | --- |
 | `compile` | `--project <dir>` | Compile (alias `build`). `alc` when the toolchain is found, else native. `al.useOfficialCompiler` forces either |
 | `package` | | Package compiled app into `.app` |
+| `pack-compiled` | `[--project <dir>] [--out <new.app>] [--require-bytecode] [--json]` | Build a [standard app with inspectable generated AL](#compiled-apps-with-generated-al) in Rust. Excludes the original AL files. Refuses unsupported input and existing destinations |
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
 | `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
 | `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant, and `authenticate clear --tenant <GUID>` clears only that tenant's cached sign-in. `authenticate clear` with no `--tenant` clears every tenant the project's launch configurations name. An empty `--tenant` is refused, and so is a daemon `authenticate` request whose `cmd` is not `login`, `status` or `clear` or whose `tenant` is blank or not a string. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, or `--ask-tenant` to type both, exit code 3 on refusal) |
+
+### Compiled apps with generated AL
+
+Open an AL file and choose **AL: Build Compiled App (Require Bytecode)** to
+require numeric instructions for every routine. **AL: Build Compiled App
+(Generated AL)** also accepts routines that need typed AL expressions.
+Both tasks use the app containing the active file. The CLI accepts the same options.
+
+```sh
+al-explorer pack-compiled
+al-explorer pack-compiled --project "./My App" --out "./Sample.compiled.app" --json
+al-explorer pack-compiled --project "./My App" --require-bytecode --json
+```
+
+The command runs locally in Rust. It reads the selected project's `app.json` and AL,
+compiles supported code to an intermediate representation and generates AL for a
+standard extension package. If it cannot compile an input, it stops without falling
+back to `package` or `pack-native`. It runs no external compiler and never publishes.
+
+Use AL runtime 10.0 or later. The emitter supports a subset of codeunits, Card
+pages and permission sets. Projects with attached resources or user translations
+are unsupported. For routines with implicit record scopes, such as a page with
+`SourceTable` or a codeunit with `TableNo`, qualify record references explicitly
+and enable `NoImplicitWith` in the manifest's `features`. A negative integer
+`case` label such as `-1` works. Signed expressions such as `-(1)` are rejected.
+
+The emitted manifest omits source repository details, original
+build metadata and preprocessor symbols. It sets `allowDebugging`,
+`allowDownloadingSource` and `includeSourceInSymbolFile` to `false`, and
+`applyToDevExtension` to `true`.
+
+The CLI reports two counts, including triggers. The default Zed task allows both.
+
+- `bytecodeProcedures` counts procedures converted to numeric instructions and
+  generated AL that executes them. Within each procedure the return type,
+  parameters and locals must all be Integer or all be Decimal. An app may use
+  both kinds of procedure.
+- `typedProcedures` counts routines whose generated control flow can retain
+  individual AL expressions, including formulas.
+
+Both numeric types support addition, subtraction, multiplication, comparisons,
+assignment, `if` and `exit`. Calls other than the Decimal `Round` form below,
+`var` parameters and mixed declarations require typed AL.
+
+- **Integer** supports `div`, `mod`, `+=`, `-=`, `*=`, `while` and `repeat…until`.
+  Integer `for … to` and `for … downto` loops can use a signed literal end
+  value when the body leaves the counter alone. The compiler refuses an
+  ascending loop ending at 2147483647 and integer literals outside the range
+  of −2147483647 to 2147483647.
+- **Decimal** supports pricing formulas such as
+  `exit(Quantity * UnitPrice * (1 - Discount / 100));` and constants such as
+  `1.175`. Use `Round(Amount * Rate, 0.01)` for explicit precision, optionally
+  with a literal direction (`'='`, `'<'` or `'>'`). Omitted precision can depend
+  on company setup. That form, qualified calls and calls that could refer to a
+  user-defined `Round` require typed AL.
+  Dotted literals may have up to 18 digits in total. The generated
+  evaluator uses AL Decimal arithmetic, including `/`. Each binary arithmetic
+  operation needs at least one Decimal operand. An expression such as
+  `Price * (100 + 1)` needs typed AL because computing the inner sum as a
+  Decimal could change Integer overflow behaviour. Loops, `div` and `mod`
+  also require typed AL in Decimal procedures.
+
+Use **`--require-bytecode`** to refuse the entire build if any routine needs
+typed AL or if there are no compiled procedures. A page trigger also causes
+refusal, even when all codeunit procedures compile to instructions.
+
+**Recipients can inspect the generated AL in both modes.** The original AL files
+are excluded. Object names, public signatures, captions, literals and other
+metadata can remain visible. The instructions can be reverse engineered.
+The file is unencrypted.
+Microsoft's runtime packages use a separate on-premises format. The manifest's
+`resourceExposurePolicy` controls access in Business Central and cannot remove
+files from an archive.
+
+The bytecode task and `--require-bytecode` write to
+`output/<app-id>_<version>.bytecode.app`. The default task writes to
+`output/<app-id>_<version>.compiled.app`. The separate paths keep an older mixed
+build distinct if the bytecode task refuses a new build. Use `--out`
+to choose a new file in an existing directory, relative to the working directory.
+An existing destination stays untouched. JSON success includes `backend`
+(`native-compiled`), `format` (`standard-app`), `sourceDisclosure`, `appId`, `version`,
+`bytes` and `appPath`. The default path is relative to the project. An emission
+failure exits with status 1 and reports `success: false`, `code` and `error`.
+
+Before distribution, inspect the archive's generated sources, manifest and public
+symbols for unexpected disclosures. Test installation and behaviour against the
+original in a disposable sandbox matching the intended Business Central version.
+A successful local build alone does not establish cloud acceptance or equivalence.
 
 ## Format, refactor, codegen
 

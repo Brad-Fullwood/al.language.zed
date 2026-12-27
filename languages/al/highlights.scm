@@ -330,6 +330,19 @@
   keyword: (_) @_section
   (parenthesized_block . [(identifier) (quoted_identifier) (control_keyword)] @type)
   (#match? @_section "^(?i)(field|group|part|repeater|cuegroup|fixed|grid|usercontrol|systempart|label|addfirst|addlast|addafter|addbefore|movefirst|movelast|moveafter|movebefore|modify|action|actionref|separator|customaction|fileuploadaction|systemaction|column|dataitem|filter|view|layout|textelement|fieldelement|fieldattribute|tableelement|fieldgroup)$"))
+; In field(1; Name; Enum Status), the flat argument list has no
+; type_reference node for the enum name.
+(object_section
+  keyword: (_) @_section
+  (parenthesized_block
+    . (integer)
+    . (semicolon)
+    . (_)
+    . (semicolon)
+    . (control_keyword) @_enum
+    . [(identifier) (quoted_identifier)] @type.builtin .)
+  (#match? @_section "^(?i)field$")
+  (#match? @_enum "^(?i)enum$"))
 ; The table of a data item and the page of a part name an object.
 (object_section
   keyword: (_) @_section

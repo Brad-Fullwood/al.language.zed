@@ -637,8 +637,8 @@ impl LspClient {
     /// Wait for `textDocument/publishDiagnostics` for `uri` and `version`, up to
     /// `timeout`.
     ///
-    /// Returns `true` if the diagnostic arrived, `false` on timeout or channel
-    /// close. Notifications consumed while waiting are buffered so tests can
+    /// Returns `true` if the diagnostic arrived, `false` on timeout or transport
+    /// failure. Requests are answered before buffering so tests can
     /// still inspect them via `drain_notifications`. Callers treat `false` as
     /// an assertion failure; it is never a successful test acknowledgement.
     async fn wait_for_diagnostics(
@@ -654,7 +654,10 @@ impl LspClient {
                     let is_our_diag = method == "textDocument/publishDiagnostics"
                         && params.get("uri").and_then(|v| v.as_str()) == Some(uri)
                         && params.get("version").and_then(|v| v.as_i64()) == Some(version.into());
-                    self.buffered_notifications.push((method, params));
+                    if let Err(error) = self.receive(method, params).await {
+                        tracing::error!(uri, %error, "wait_for_diagnostics: failed to answer server request");
+                        return false;
+                    }
                     if is_our_diag {
                         return true;
                     }
@@ -1169,6 +1172,33 @@ impl LspClient {
         self.button = Some(title.to_string());
     }
 
+    /// Wait for a startup prompt, including one already answered during
+    /// initialization. As in initialize, a client with no button dismisses it.
+    pub async fn wait_for_prompt(
+        &mut self,
+        action: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let deadline = tokio::time::Instant::now() + request_timeout();
+        let mut checked = 0;
+        loop {
+            for (method, params) in &self.buffered_notifications[checked..] {
+                if method == "window/showMessageRequest"
+                    && params["actions"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["title"] == action))
+                {
+                    return Ok(params.clone());
+                }
+            }
+            checked = self.buffered_notifications.len();
+            let (method, params) = tokio::time::timeout_at(deadline, self.notifications.recv())
+                .await
+                .map_err(|_| format!("timeout waiting for prompt offering {action}"))?
+                .ok_or("notification channel closed")?;
+            self.receive(method, params).await?;
+        }
+    }
+
     /// `workspace/executeCommand` for a command that asks the editor to do
     /// something (`window/showDocument`, `window/showMessageRequest`) and waits
     /// for the answer. Each such server request is answered with a null result,
@@ -1269,6 +1299,29 @@ impl LspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, Box<dyn std::error::Error>> {
+        let response = self.request_response(method, params, false).await?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("LSP error: {}", error).into());
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Cancel immediately after writing the request. Return the full reply so
+    /// the caller can distinguish a cancellation from any other JSON-RPC error.
+    pub async fn request_then_cancel(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        self.request_response(method, Some(params), true).await
+    }
+
+    async fn request_response(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        cancel: bool,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
         let mut msg = serde_json::json!({
@@ -1290,6 +1343,9 @@ impl LspClient {
 
         let writer = self.writer.as_mut().ok_or("writer closed")?;
         send_message(writer, &msg).await?;
+        if cancel {
+            self.cancel_request(id).await?;
+        }
 
         let response = tokio::time::timeout(request_timeout(), rx)
             .await
@@ -1304,12 +1360,7 @@ impl LspClient {
         // Successful response — read_loop already removed the entry; the
         // cleanup guard's idempotent `.remove(&id)` then becomes a no-op.
         drop(cleanup);
-
-        if let Some(error) = response.get("error") {
-            return Err(format!("LSP error: {}", error).into());
-        }
-
-        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+        Ok(response)
     }
 
     /// Send the LSP `$/cancelRequest` notification with the given
@@ -1517,6 +1568,74 @@ fn scopeguard_remove(
         }
     }
     Guard { pending, id }
+}
+
+#[cfg(all(test, unix))]
+mod prompt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn prompt_answered_during_initialization_is_not_answered_twice() {
+        check_prompt_reply(true).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_received_while_waiting_for_diagnostics_is_answered_once() {
+        check_prompt_reply(false).await;
+    }
+
+    async fn check_prompt_reply(answer_during_init: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let params = json!({"message": "Download now?", "actions": [{"title": "From NuGet"}]});
+        let prompt = json!({
+            "jsonrpc": "2.0", "id": "ask-7", "method": "window/showMessageRequest", "params": params
+        });
+        let uri = "file:///fixture/Route.al";
+        let diagnostics = json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "version": 1, "diagnostics": []}
+        });
+        let mut input = Vec::new();
+        send_message(&mut input, &prompt).await.unwrap();
+        send_message(&mut input, &diagnostics).await.unwrap();
+        std::fs::write(dir.path().join("input"), input).unwrap();
+
+        // Replay both frames in order and record every reply through EOF.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "cat input; cat > replies"])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = LspClient::from_transport(
+            child.stdin.take().unwrap(),
+            BufReader::new(child.stdout.take().unwrap()),
+            child,
+            dir.path().into(),
+        );
+        if answer_during_init {
+            let (method, params) = client.notifications.recv().await.unwrap();
+            client.receive(method, params).await.unwrap();
+        }
+        assert!(
+            client
+                .wait_for_diagnostics(uri, 1, diag_wait_timeout())
+                .await
+        );
+        let first = client.wait_for_prompt("From NuGet").await.unwrap();
+        let second = client.wait_for_prompt("From NuGet").await.unwrap();
+        drop(client.writer.take());
+        assert!(client.child.wait().await.unwrap().success());
+
+        let mut expected = Vec::new();
+        let reply = json!({"jsonrpc": "2.0", "id": "ask-7", "result": null});
+        send_message(&mut expected, &reply).await.unwrap();
+        assert_eq!(std::fs::read(dir.path().join("replies")).unwrap(), expected);
+        assert_eq!(first, params);
+        assert_eq!(second, params);
+    }
 }
 
 #[cfg(test)]

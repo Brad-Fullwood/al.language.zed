@@ -1887,6 +1887,7 @@ fn every_top_level_command_has_a_structured_black_box_path() {
         &["deps"],
         &["compile"],
         &["pack-native", "--out", "output/cli-smoke.app"],
+        &["pack-compiled", "--out", "output/cli-smoke.compiled.app"],
         &["lint", "src/HelloWorld.al"],
         &["format", "src/HelloWorld.al", "--check"],
         &["symbols", "src/HelloWorld.al"],

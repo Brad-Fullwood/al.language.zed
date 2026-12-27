@@ -580,7 +580,7 @@ async fn download_missing_symbols(
     deps: &[al_project::project::AppDependency],
 ) -> bool {
     let has_server = !project.server_configs.is_empty();
-    let Some(source) = prompt_download_symbols(client, deps.len(), has_server).await else {
+    let Some(source) = prompt_download_symbols(client, deps, has_server).await else {
         return false;
     };
     // Resolve the whole dependency closure: a downloaded package's own
@@ -1109,19 +1109,36 @@ fn log_source_availability(packages: &[PathBuf]) {
     }
 }
 
+fn missing_symbol_prompt(deps: &[al_project::project::AppDependency]) -> String {
+    use al_project::trust::one_line;
+
+    let mut message = format!(
+        "AL project has {} missing symbol package{}.",
+        deps.len(),
+        if deps.len() == 1 { "" } else { "s" }
+    );
+    if let Some(first) = deps.first() {
+        if !first.name.trim().is_empty() && !first.version.trim().is_empty() {
+            message.push_str(&format!(
+                " app.json requests {} {}.",
+                one_line(&first.name),
+                one_line(&first.version)
+            ));
+        }
+    }
+    message.push_str(" Download now?");
+    message
+}
+
 /// Prompt the user to choose a download source via `window/showMessageRequest`.
 ///
 /// Returns `Some(source)` if the user picks an option, `None` if dismissed.
 async fn prompt_download_symbols(
     client: &tower_lsp::Client,
-    dep_count: usize,
+    deps: &[al_project::project::AppDependency],
     has_server_config: bool,
 ) -> Option<DownloadSource> {
-    let message = format!(
-        "AL project has {} missing symbol package{}. Download now?",
-        dep_count,
-        if dep_count == 1 { "" } else { "s" }
-    );
+    let message = missing_symbol_prompt(deps);
 
     let mut actions = Vec::new();
     if has_server_config {
@@ -1799,7 +1816,7 @@ async fn offer_settings(client: &Client, session: &Option<LspSessionState>) {
     }
 }
 
-/// Say once per user that the tasks will not find `al-explorer`. The doctor
+/// Say once per user that the server PATH lacks `al-explorer`. The doctor
 /// report repeats the check at any time.
 async fn offer_doctor(
     workspace: &Arc<Workspace>,
@@ -1810,7 +1827,7 @@ async fn offer_doctor(
     let Some(marker) = explorer_notice_marker().filter(|marker| !marker.exists()) else {
         return;
     };
-    if first_check::find_explorer().await != first_check::ExplorerOnPath::Missing
+    if first_check::find_explorer().is_some()
         || session_cancelled(session)
         || !first_check::claim_notice(&marker)
     {

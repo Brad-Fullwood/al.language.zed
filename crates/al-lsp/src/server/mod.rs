@@ -25,5 +25,6 @@ mod scratch_config;
 mod trust_cache;
 pub mod workspace;
 
+pub use first_check::check_task_cli;
 pub(crate) use lsp::WorkspaceInitState;
 pub use lsp::{run_lsp, AlLsp, AlServer};

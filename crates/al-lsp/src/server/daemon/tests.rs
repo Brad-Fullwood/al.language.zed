@@ -491,11 +491,8 @@ mod dispatch_tests {
         let _ = server.await;
 
         let report = crate::toolchain::doctor(&workspace);
-        let doctor = crate::server::first_check::doctor_text(
-            &report,
-            Path::new("/usr/bin/al-lsp"),
-            &crate::server::first_check::ExplorerOnPath::Missing,
-        );
+        let doctor =
+            crate::server::first_check::doctor_text(&report, Path::new("/usr/bin/al-lsp"), None);
         drop(guard);
         let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
 
