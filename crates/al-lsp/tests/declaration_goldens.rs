@@ -139,10 +139,14 @@ fn declarations_and_extension_targets() {
 2:47 @type "Parcel Header"
 6:21 @variable "Tracking No."
 8:12 @property Caption
+10:21 @variable "Delivery Status"
+10:45 @type.builtin "Parcel Status"
+12:12 @property Caption
 0:0-0:27 Namespace Orchard.Dispatch
 2:21-2:38 Class Parcel Tracking
   4:4-4:10 Struct fields
     6:13-6:46 Field Tracking No.
+    10:13-10:61 Field Delivery Status
 "#,
     );
 }

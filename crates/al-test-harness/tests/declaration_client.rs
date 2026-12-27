@@ -29,6 +29,7 @@ async fn check_procedure(client: &mut LspClient, name: &str, absent: &str) {
     assert_eq!(procedures[1]["name"], name);
     assert_eq!(procedures[1]["selectionRange"], declaration);
 
+    // Both names start with "Che", so prefix filtering cannot hide a stale item.
     let items = client.completion(FILE, 6, 11).await;
     assert!(!items.iter().any(|item| item["label"] == absent));
     let item = items
@@ -79,9 +80,9 @@ async fn completion_navigation_and_outline_follow_the_same_procedure() {
     .await
     .unwrap();
     client.open_file(FILE, ROUTER).await;
-    check_procedure(&mut client, "CheckParcel", "ValidateParcel").await;
-    let edited = ROUTER.replace("CheckParcel", "ValidateParcel");
+    check_procedure(&mut client, "CheckParcel", "CheckParcelReady").await;
+    let edited = ROUTER.replace("CheckParcel", "CheckParcelReady");
     client.change_file(FILE, &edited).await;
-    check_procedure(&mut client, "ValidateParcel", "CheckParcel").await;
+    check_procedure(&mut client, "CheckParcelReady", "CheckParcel").await;
     client.shutdown().await;
 }
