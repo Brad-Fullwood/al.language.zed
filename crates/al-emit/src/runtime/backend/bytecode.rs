@@ -28,6 +28,9 @@ enum Op {
     Return,
     Div,
     DivideDecimal,
+    RoundNearest,
+    RoundDown,
+    RoundUp,
 }
 
 use Op::*;
@@ -150,6 +153,37 @@ impl<'a> Program<'a> {
         Some(p)
     }
 
+    // Only bare System.Round calls with an explicit precision can be
+    // represented here. Omitted precision can depend on company setup.
+    fn round_call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
+        let callee = only(node.named_child(0)?)?;
+        let suffix = node.named_child(1)?;
+        if callee.kind() != "name"
+            || !self.text(callee).eq_ignore_ascii_case("Round")
+            || suffix.kind() != "call_suffix"
+        {
+            return None;
+        }
+        let list = only(suffix.child_by_field_name("call")?)?;
+        let mut cursor = list.walk();
+        let mut args = list.children_by_field_name("argument", &mut cursor);
+        let amount = args.next()?;
+        let precision = args.next()?;
+        let op = match args.next().map(|arg| self.text(arg)) {
+            None | Some("'='") => RoundNearest,
+            Some("'<'") => RoundDown,
+            Some("'>'") => RoundUp,
+            _ => return None,
+        };
+        if args.next().is_some() {
+            return None;
+        }
+        self.expression(&[amount], depth)?;
+        self.expression(&[precision], depth)?;
+        self.code.push((op, 0));
+        Some(Number::Decimal)
+    }
+
     // Tree-sitter represents infix operators as a flat sequence. Split at
     // the last weakest operator so subtraction and MOD remain left-associative.
     // Each accepted expression leaves exactly one new value on the stack.
@@ -168,6 +202,11 @@ impl<'a> Program<'a> {
                         _ => return None,
                     }
                     ty
+                }
+                "postfix_expression"
+                    if self.number == Number::Decimal && n.named_child_count() == 2 =>
+                {
+                    self.round_call(*n, depth + 1)?
                 }
                 "unary_expression"
                 | "postfix_expression"
@@ -412,9 +451,19 @@ pub(super) fn compile(
     block: Node<'_>,
     source: &str,
     pc: &str,
+    allow_round: bool,
     allocate: &mut dyn FnMut(Number) -> String,
 ) -> Option<(String, String)> {
     let program = Program::build(block, source)?;
+    if program
+        .code
+        .iter()
+        .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
+        && (!allow_round
+            || !al_syntax::binding::implicit_records(block, source.as_bytes()).is_empty())
+    {
+        return None;
+    }
     let mut fresh = || allocate(program.number);
     let (sp, arg, opcode, ops, args, cells) =
         (fresh(), fresh(), fresh(), fresh(), fresh(), fresh());
@@ -474,6 +523,9 @@ pub(super) fn compile(
         Return,
         Div,
         DivideDecimal,
+        RoundNearest,
+        RoundDown,
+        RoundUp,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -485,6 +537,9 @@ pub(super) fn compile(
             Neg => format!("{top} := -{top};"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
+            RoundNearest => format!("{pop} {top} := Round({top}, {scratch});"),
+            RoundDown => format!("{pop} {top} := Round({top}, {scratch}, '<');"),
+            RoundUp => format!("{pop} {top} := Round({top}, {scratch}, '>');"),
             Add | Sub | Mul | Mod | Div | DivideDecimal => {
                 let symbol = match op {
                     Add => "+",
@@ -592,7 +647,7 @@ mod tests {
                     ]
                 );
                 let mut i = 0;
-                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
+                let (vars, body) = compile(block, source, "PcNo", true, &mut |_| {
                     i += 1;
                     format!("Tmp{i}")
                 })
@@ -650,7 +705,7 @@ mod tests {
                     ]
                 );
                 let mut i = 0;
-                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
+                let (vars, body) = compile(block, source, "PcNo", true, &mut |_| {
                     i += 1;
                     format!("Tmp{i}")
                 })
@@ -702,7 +757,7 @@ mod tests {
         ] {
             check(proc, |block, source| {
                 assert!(
-                    compile(block, source, "PcNo", &mut |_| panic!(
+                    compile(block, source, "PcNo", true, &mut |_| panic!(
                         "unexpected allocation"
                     ))
                     .is_none(),
@@ -781,7 +836,7 @@ mod tests {
                 );
                 assert_eq!((Return as u8, Div as u8), (16, 17));
                 let mut i = 0;
-                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
+                let (vars, body) = compile(block, source, "PcNo", true, &mut |_| {
                     i += 1;
                     format!("Tmp{i}")
                 })
@@ -879,7 +934,7 @@ mod tests {
             &format!("procedure F(A: Integer): Integer begin {large} exit(A); end;"),
         ] {
             check(proc, |block, source| {
-                assert!(compile(block, source, "PcNo", &mut |_| panic!(
+                assert!(compile(block, source, "PcNo", true, &mut |_| panic!(
                     "unexpected allocation"
                 ))
                 .is_none());

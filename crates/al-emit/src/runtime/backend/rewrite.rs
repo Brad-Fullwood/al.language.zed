@@ -23,6 +23,7 @@ struct Names {
     reserved: HashSet<String>,
     next: usize,
     next_decimal: usize,
+    round_shadowed: bool,
 }
 
 impl Names {
@@ -130,6 +131,10 @@ fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String>
         }
         let parent = path.last().map(Node::kind);
         let text = &source[node.byte_range()];
+        // Check original names before local renaming can hide a declaration.
+        if node.kind() == "name" && !binding::is_call(node) && key(text) == "round" {
+            names.round_shadowed = true;
+        }
         let field = |name: &str| {
             node.child_by_field_name(name)
                 .map(|n| &source[n.byte_range()])
@@ -350,9 +355,13 @@ pub(super) fn compile_unit(
         out.push_str(&format!("{pc}: Integer;\n"));
         // Numeric routines can use the portable instruction set. A routine
         // requiring other AL expressions must be explicitly allowed below.
-        if let Some((decls, program)) =
-            super::bytecode::compile(routine.block, &renamed, &pc, &mut |ty| names.temporary(ty))
-        {
+        if let Some((decls, program)) = super::bytecode::compile(
+            routine.block,
+            &renamed,
+            &pc,
+            !names.round_shadowed,
+            &mut |ty| names.temporary(ty),
+        ) {
             counts.bytecode += 1;
             out.push_str(&decls);
             out.push_str(&program);
@@ -376,6 +385,34 @@ mod tests {
 
     fn compile(source: &str) -> Result<String, String> {
         compile_unit(source, &mut ProcedureCounts::default(), false)
+    }
+
+    #[test]
+    fn decimal_round_requires_an_unambiguous_builtin_and_explicit_precision() {
+        let source = |call: &str, extra: &str| {
+            format!(
+                "codeunit 50100 Probe {{
+            procedure Score(A: Decimal): Decimal begin exit({call}); end;
+            {extra}
+        }}"
+            )
+        };
+        for (call, extra) in [
+            ("Round(A)", ""),
+            ("Round(A, 0.01, '?')", ""),
+            ("Round(A, 0.01, A)", ""),
+            ("Round(A, 0.01, '=', 1)", ""),
+            ("Other.Round(A, 0.01)", ""),
+            ("\"Round\"(A, 0.01)", ""),
+            ("Round(A, 0.01)", "local procedure \"rOuNd\"(A: Decimal; B: Decimal): Decimal begin exit(A + B); end;"),
+        ] {
+            let unit = source(call, extra);
+            let reason = compile_unit(&unit, &mut ProcedureCounts::default(), true).unwrap_err();
+            assert!(reason.contains("inspectable"), "{unit}: {reason}");
+            let mut counts = ProcedureCounts::default();
+            compile_unit(&unit, &mut counts, false).unwrap();
+            assert_eq!(counts.typed, 1, "{unit}");
+        }
     }
 
     #[test]

@@ -151,8 +151,8 @@ The CLI reports two counts, including triggers. The default Zed task allows both
   individual AL expressions, including formulas.
 
 Both numeric types support addition, subtraction, multiplication, comparisons,
-assignment, `if` and `exit`. Calls, `var` parameters and mixed declarations require
-typed AL. Further limits depend on the type.
+assignment, `if` and `exit`. Calls other than the Decimal `Round` form below,
+`var` parameters and mixed declarations require typed AL.
 
 - **Integer** supports `div`, `mod`, `+=`, `-=`, `*=`, `while` and `repeat…until`.
   Integer `for … to` and `for … downto` loops can use a signed literal end
@@ -161,7 +161,11 @@ typed AL. Further limits depend on the type.
   of −2147483647 to 2147483647.
 - **Decimal** supports pricing formulas such as
   `exit(Quantity * UnitPrice * (1 - Discount / 100));` and constants such as
-  `1.175`. Dotted literals may have up to 18 digits in total. The generated
+  `1.175`. Use `Round(Amount * Rate, 0.01)` for explicit precision, optionally
+  with a literal direction (`'='`, `'<'` or `'>'`). Omitted precision can depend
+  on company setup. That form, qualified calls and calls that could refer to a
+  user-defined `Round` require typed AL.
+  Dotted literals may have up to 18 digits in total. The generated
   evaluator uses AL Decimal arithmetic, including `/`. Each binary arithmetic
   operation needs at least one Decimal operand. An expression such as
   `Price * (100 + 1)` needs typed AL because computing the inner sum as a

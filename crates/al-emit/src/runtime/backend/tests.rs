@@ -457,6 +457,57 @@ fn counted_loop_archive_preserves_empty_ranges_last_values_and_nested_exit() {
 }
 
 #[test]
+fn decimal_round_executes_from_the_strict_archive() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let decimal = |value: &str| Value::Decimal(value.parse().unwrap());
+            for (suffix, expected) in [
+                ("0.01", ["1.01", "-1.01", "1", "-1.01"]),
+                ("0.01, '='", ["1.01", "-1.01", "1", "-1.01"]),
+                ("0.01, '<'", ["1", "-1", "1", "-1"]),
+                ("0.01, '>'", ["1.01", "-1.01", "1.01", "-1.01"]),
+                ("Round(Rate, 0.005)", ["1.01", "-1.01", "1", "-1.01"]),
+            ] {
+                let source = format!(
+                    "codeunit 50100 Probe {{
+                    procedure Score(Amount: Decimal; Rate: Decimal): Decimal
+                    begin
+                        // PrivateRoundingRule
+                        exit(rOuNd(Amount * Rate, {suffix}));
+                    end;
+                }}"
+                );
+                let (dir, app) = project(&source);
+                let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+                assert_eq!((compiled, typed), (1, 0));
+                let generated = inspect(&bytes, &["PrivateRoundingRule", "Amount * Rate"]);
+                for program in [&source, &generated] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), program.to_owned());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (input, want) in ["100.5", "-100.5", "100.4", "-100.6"]
+                        .into_iter()
+                        .zip(expected)
+                    {
+                        let args = vec![decimal(input), decimal("0.01")];
+                        match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                            Eval::Normal(v) | Eval::Exit(v) => {
+                                assert_eq!(v, decimal(want), "{input} {suffix}")
+                            }
+                            result => panic!("Unexpected result for {input} {suffix}: {result:?}"),
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn decimal_pricing_executes_from_the_strict_archive() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)
