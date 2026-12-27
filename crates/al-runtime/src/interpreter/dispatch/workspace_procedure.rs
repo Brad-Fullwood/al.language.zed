@@ -577,7 +577,7 @@ fn run_declaration_body(
         let val = if param.is_var {
             val
         } else {
-            match coerce_code_value(&param.type_name, val) {
+            match coerce_declared_value(&param.type_name, val) {
                 Ok(val) => val,
                 Err(message) => return eval_error(message),
             }
@@ -699,35 +699,44 @@ fn run_declaration_body(
     // value: BC gives the caller the return type's default, so a Boolean
     // function whose last statement is `Rec.Insert()` returns false.
     let return_type = return_decl.as_ref().map_or("", |r| r.type_name.as_str());
-    match result {
-        Eval::Exit(Value::Empty) => Eval::Normal(fallthrough_value),
+    let value = match result {
+        Eval::Exit(Value::Empty) | Eval::Normal(_) => fallthrough_value,
         Eval::Exit(mut v) => {
             if let Err(kind) = v.bind_interface(returned_interface) {
                 return crate::interpreter::unsupported_error(format!(
                     "the {kind} value '{procedure}' returns as an interface"
                 ));
             }
-            match coerce_code_value(return_type, v) {
-                Ok(v) => Eval::Normal(v),
-                Err(message) => eval_error(message),
-            }
+            v
         }
-        Eval::Normal(_) => Eval::Normal(fallthrough_value),
-        Eval::Break => eval_error("break statement not inside a loop"),
-        Eval::Continue => eval_error("continue statement not inside a loop"),
-        other => other,
+        Eval::Break => return eval_error("break statement not inside a loop"),
+        Eval::Continue => return eval_error("continue statement not inside a loop"),
+        other => return other,
+    };
+    match coerce_declared_value(return_type, value) {
+        Ok(v) => Eval::Normal(v),
+        Err(message) => eval_error(message),
     }
 }
 
-/// Converts a by-value `Code` argument or return value the way a local `:=`
-/// does (`Value::coerce_into_slot`): trimmed, upper-cased, length checked.
-/// Other declared types pass through unchanged.
-fn coerce_code_value(type_text: &str, val: Value) -> Result<Value, String> {
-    match default_for_declared_type(type_text) {
-        Some(slot @ Value::Code(_)) => {
-            Value::coerce_into_slot(&slot, val, declared_text_length(type_text))
+/// Promote by-value arguments before arithmetic, and honour both named
+/// and explicit return types without changing intermediate expressions.
+fn coerce_declared_value(type_text: &str, val: Value) -> Result<Value, String> {
+    match (default_for_declared_type(type_text), val) {
+        (Some(slot @ (Value::Code(_) | Value::Decimal(_))), value) => {
+            Value::coerce_into_slot(&slot, value, declared_text_length(type_text))
         }
-        _ => Ok(val),
+        (Some(slot @ (Value::Integer(_) | Value::BigInteger(_))), Value::Decimal(n)) => {
+            // rust_decimal truncates fractional digits. Only pass whole values
+            // to the usual slot conversion, which also checks the Integer range.
+            if !n.fract().is_zero() {
+                return Err(format!("value {n} is not a whole number"));
+            }
+            let whole = i64::try_from(n)
+                .map_err(|_| format!("value {n} is outside the BigInteger range"))?;
+            Value::coerce_into_slot(&slot, Value::BigInteger(whole), None)
+        }
+        (_, value) => Ok(value),
     }
 }
 
@@ -1317,6 +1326,60 @@ mod tests {
             Value::Integer(1),
             "the callback into instance A must read A's X, not B's"
         );
+    }
+
+    #[test]
+    fn whole_decimal_results_respect_the_declared_integer_width() {
+        let convert =
+            |ty: &str, n: &str| coerce_declared_value(ty, Value::Decimal(n.parse().unwrap()));
+        assert_eq!(convert("Integer", "-60.00").unwrap(), Value::Integer(-60));
+        assert_eq!(
+            convert("Integer", "2147483647").unwrap(),
+            Value::Integer(i32::MAX.into())
+        );
+        assert!(convert("Integer", "2147483648").is_err());
+        assert_eq!(
+            convert("BigInteger", "2147483648").unwrap(),
+            Value::BigInteger(2147483648)
+        );
+        assert!(convert("BigInteger", "9223372036854775808").is_err());
+        assert!(convert("Integer", "-2.5").is_err());
+        assert!(convert("BigInteger", "0.00001").is_err());
+    }
+
+    #[test]
+    fn decimal_parameters_widen_before_arithmetic_and_keep_decimal_results() {
+        let ws = Arc::new(Workspace::new());
+        ws.file_index.add_file(
+            std::path::PathBuf::from("/test/Pricing.al"),
+            r#"codeunit 50993 Pricing {
+                procedure Net(Quantity: Decimal; Price: Decimal): Decimal
+                begin
+                    exit(Quantity * Price);
+                end;
+                procedure Whole(): Decimal
+                begin
+                    exit(42);
+                end;
+            }"#
+            .into(),
+        );
+        let mut ctx = DispatchCtx::new_pure(ws);
+        for (procedure, args, expected) in [
+            ("Net", vec![Value::Integer(50_000); 2], 2_500_000_000i128),
+            (
+                "Net",
+                vec![Value::BigInteger(i64::MAX), Value::Integer(2)],
+                i128::from(i64::MAX) * 2,
+            ),
+            ("Whole", vec![], 42),
+        ] {
+            let result = ok(dispatch_call(Some("Pricing"), procedure, args, &mut ctx));
+            let Value::Decimal(amount) = result else {
+                panic!("expected a Decimal result, got {result:?}");
+            };
+            assert_eq!(amount.to_string(), expected.to_string());
+        }
     }
 
     #[test]
