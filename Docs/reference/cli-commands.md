@@ -105,10 +105,50 @@ and writes paths only inside the project it has loaded. See
 | --- | --- | --- |
 | `compile` | `--project <dir>` | Compile (alias `build`). `alc` when the toolchain is found, else native. `al.useOfficialCompiler` forces either |
 | `package` | | Package compiled app into `.app` |
+| `pack-compiled` | `[--project <dir>] [--out <new.app>] [--json]` | Build a [standard app with inspectable generated AL](#compiled-apps-with-generated-al) in Rust. Excludes the original AL files. Refuses unsupported input and existing destinations |
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
 | `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
 | `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant, and `authenticate clear --tenant <GUID>` clears only that tenant's cached sign-in. `authenticate clear` with no `--tenant` clears every tenant the project's launch configurations name. An empty `--tenant` is refused, and so is a daemon `authenticate` request whose `cmd` is not `login`, `status` or `clear` or whose `tenant` is blank or not a string. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, or `--ask-tenant` to type both, exit code 3 on refusal) |
+
+### Compiled apps with generated AL
+
+Open an AL file and run **AL: Build Compiled App (Generated AL)** in Zed, or run
+
+```sh
+al-explorer pack-compiled
+al-explorer pack-compiled --project "./My App" --out "./Sample.compiled.app" --json
+```
+
+The command runs locally in Rust. It reads the selected project's `app.json` and AL,
+compiles supported code to an intermediate representation and generates AL for a
+standard extension package. If it cannot compile an input, it stops without falling
+back to `package` or `pack-native`. It runs no external compiler and never publishes.
+
+Use AL runtime 10.0 or later. The emitter supports a subset of codeunits, Card
+pages and permission sets. Projects with attached resources or user translations
+are unsupported. The emitted manifest omits source repository details, original
+build metadata and preprocessor symbols. It sets `allowDebugging`,
+`allowDownloadingSource` and `includeSourceInSymbolFile` to `false`, and
+`applyToDevExtension` to `true`.
+
+**Recipients can inspect the generated AL.** The original AL files are excluded.
+Names, literals and business logic can still be visible. The file has no encryption
+or guarantee against reverse engineering. Microsoft's runtime packages are a
+separate on-premises format. The manifest's `resourceExposurePolicy` controls
+access in Business Central and cannot remove files from an archive.
+
+By default the project gets `output/<app-id>_<version>.compiled.app`. Use `--out`
+to choose a new file in an existing directory, relative to the working directory.
+An existing destination stays untouched. JSON success includes `backend`
+(`native-compiled`), `format` (`standard-app`), `sourceDisclosure`, `appId`, `version`,
+`bytes` and `appPath`. The default path is relative to the project. An emission
+failure exits with status 1 and reports `success: false`, `code` and `error`.
+
+Before distribution, inspect the archive's generated sources, manifest and public
+symbols for unexpected disclosures. Test installation and behaviour against the
+original in a disposable sandbox matching the intended Business Central version.
+A successful local build alone does not establish cloud acceptance or equivalence.
 
 ## Format, refactor, codegen
 

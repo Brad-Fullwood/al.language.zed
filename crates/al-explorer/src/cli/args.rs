@@ -496,6 +496,18 @@ Examples:
     },
     /// Compile AL project into .app file
     Package,
+    /// Build a standard .app with inspectable generated AL, excluding original AL files
+    ///
+    /// Runs locally in Rust. Unsupported inputs fail without a source fallback.
+    /// This is not an encrypted file or a Business Central on-premises runtime package.
+    PackCompiled {
+        /// Directory containing app.json (default: discover from the working directory)
+        #[arg(short, long)]
+        project: Option<std::path::PathBuf>,
+        /// New .app file (default: output/ID_VERSION.compiled.app under the project)
+        #[arg(short, long, visible_alias = "output")]
+        out: Option<std::path::PathBuf>,
+    },
     /// Compile the project and publish the .app to the Business Central dev API
     ///
     /// Reads the server from `.vscode/launch.json` or `.zed/debug.json`.

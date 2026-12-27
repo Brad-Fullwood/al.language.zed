@@ -39,6 +39,11 @@ The inline test button starts in the [open file's directory](https://zed.dev/doc
 The CLI looks for the nearest parent with an `app.json`. This lets you run a single test in a
 worktree with several apps, even if two apps use the same codeunit ID.
 
+**AL: Build Compiled App (Generated AL)** uses the same directory rule. It runs
+[`al-explorer pack-compiled`](../reference/cli-commands.md#compiled-apps-with-generated-al)
+locally. The standard `.app` contains inspectable generated AL and excludes the
+original AL files. **AL: Package (.app)** keeps its ordinary build behaviour.
+
 **AL: Dependency Graph** prints Graphviz DOT with an edge for each dependency. Use
 `al-explorer deps` for a list of direct dependencies. **AL: Check Toolchain** reports missing
 tools and prints the commands to install them.

@@ -31,6 +31,14 @@ pub fn run(cli: Cli) -> ExitCode {
     let fields = cli.projection_fields();
     commands::set_projection_override(cli.limit, cli.offset, fields, cli.scope.as_deref());
     let use_json = cli.json || cli.compact || !fields.is_empty();
+    if matches!(cli.command, Commands::PackCompiled { .. })
+        && (cli.ask_tenant || cli.tenant.is_some() || cli.purpose.is_some())
+    {
+        return commands::report_error(
+            "pack-compiled runs offline. Omit --tenant, --ask-tenant and --purpose.",
+            use_json,
+        );
+    }
     let (tenant, purpose) = if cli.ask_tenant {
         commands::tenant_prompt::fill_in(cli.tenant, cli.purpose)
     } else {
@@ -236,6 +244,9 @@ pub fn run(cli: Cli) -> ExitCode {
             role_id,
         } => lsp::cmd_permissions(&format, &name, id, &role_id, cli.json),
         Commands::Package => build::cmd_package(cli.json),
+        Commands::PackCompiled { project, out } => {
+            build::cmd_pack_compiled(project.as_deref(), out.as_deref(), cli.json)
+        }
         Commands::Publish {
             config,
             incremental,

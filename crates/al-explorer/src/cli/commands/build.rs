@@ -219,6 +219,54 @@ pub fn cmd_package(json: bool) -> ExitCode {
     }
 }
 
+/// Compiled app emission never contacts the daemon or reads project tool settings.
+pub fn cmd_pack_compiled(
+    project: Option<&std::path::Path>,
+    out: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    const DISCLOSURE: &str = "Includes inspectable generated AL. Original AL files are excluded.";
+    let fail = |code: &str, error: &str| {
+        if json {
+            print_json(&serde_json::json!({
+                "success": false, "backend": "native-compiled", "code": code, "error": error,
+            }));
+        } else {
+            eprintln!("Compiled app not written: {}", terminal_text(error));
+        }
+        ExitCode::FAILURE
+    };
+    let root = match project {
+        Some(dir) => dir.to_owned(),
+        None => match task_project_root() {
+            Ok(dir) => dir,
+            Err(_) => {
+                return fail(
+                    "invalidProject",
+                    "Cannot select a single AL project. Use --project to select the app directory.",
+                );
+            }
+        },
+    };
+    let package = match al_emit::runtime::build_runtime_package(&root, out) {
+        Ok(package) => package,
+        Err(error) => return fail(error.code, &error.to_string()),
+    };
+    if json {
+        // Keep implicit project paths out of CI logs.
+        let path = out.unwrap_or_else(|| package.path.strip_prefix(&root).unwrap_or(&package.path));
+        print_json(&serde_json::json!({
+            "success": true, "backend": "native-compiled", "appId": package.app_id,
+            "format": "standard-app", "sourceDisclosure": DISCLOSURE,
+            "version": package.version, "appPath": path.to_string_lossy(), "bytes": package.bytes,
+        }));
+    } else {
+        println!("Standard app: {}", super::path_text(&package.path));
+        println!("{DISCLOSURE}");
+    }
+    ExitCode::SUCCESS
+}
+
 /// Build a deployable `.app` natively (pure Rust, no Microsoft `alc`): extract
 /// symbols, emit `SymbolReference.json`, and package the NAVX/ZIP. Writes to
 /// `--out`, or `<project>/output/<publisher>_<name>_<version>.app`.

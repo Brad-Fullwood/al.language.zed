@@ -12,6 +12,13 @@
     "tags": ["al-package"]
   },
   {
+    "label": "AL: Build Compiled App (Generated AL)",
+    "command": "al-explorer",
+    "args": ["pack-compiled"],
+    "cwd": "$ZED_DIRNAME",
+    "tags": ["al-pack-compiled"]
+  },
+  {
     "label": "AL: Debug Start",
     "command": "al-explorer",
     "args": ["debug", "start", "--ask-tenant"],

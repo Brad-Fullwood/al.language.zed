@@ -393,7 +393,7 @@ complete shared daemon command catalog.
 The CLI command surface includes:
 
 - Project/setup: `setup`, `doctor`, `diag`, `new`, `packages`, `deps`, `deps-graph`, `clear-cache`, `daemon-shutdown`, `init-debug`, `trust`.
-- Build/toolchain: `compile`, `pack-native`, `package`, `publish`, `download-symbols`, `authenticate`.
+- Build/toolchain: `compile`, `pack-native`, `package`, [`pack-compiled` (inspectable generated AL)](Docs/reference/cli-commands.md#compiled-apps-with-generated-al), `publish`, `download-symbols`, `authenticate`.
 - LSP-style queries: `hover`, `definition`, `references`, `signature`, `completions`, `symbols`, `folding`, `tokens`, `parse`, `rename`, `hints`.
 - Symbols and objects: `search`, `object`, `by-id`, `source`, `location`, `composed`, `builtins`, `rules`, `error-codes`, `generate-completions`, `version`.
 - Events and insight: `events`, `subscribers`, `event-source`, `trace`, `intercept`, `entrypoints`, `graph`, `impact`, `suggest-event`, `insight-stats`.
