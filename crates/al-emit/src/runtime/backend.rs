@@ -170,11 +170,26 @@ fn unit_name(n: usize) -> String {
     format!("Generated/Unit{n:04}.al")
 }
 
-pub(super) fn emit_with_options(
+pub(super) struct Draft {
+    bytes: Vec<u8>,
+    sources: Vec<SourceFile>,
+    counts: rewrite::ProcedureCounts,
+}
+
+impl Draft {
+    /// Only release the archive after matching it to the generated program
+    /// checked by the AL verifier. Drop the snapshot before writing to disk.
+    pub(super) fn verified(self, app: &AppJson) -> Result<(Vec<u8>, usize, usize), String> {
+        verify(&self.bytes, &app.id, &app.version, &self.sources)?;
+        Ok((self.bytes, self.counts.bytecode, self.counts.typed))
+    }
+}
+
+pub(super) fn compile(
     project: &Path,
     original: &AppJson,
     require_bytecode: bool,
-) -> Result<(Vec<u8>, usize, usize), String> {
+) -> Result<Draft, String> {
     let app = compiled_manifest(project, original)?;
     let mut counts = rewrite::ProcedureCounts::default();
     let mut files = Vec::new();
@@ -244,12 +259,16 @@ pub(super) fn emit_with_options(
     )
     .map_err(|_| "Cannot assemble the generated program as a standard app.")?;
     require_valid("Package", &verify_artifact(&bytes, &sources, &meta))?;
-    Ok((bytes, counts.bytecode, counts.typed))
+    Ok(Draft {
+        bytes,
+        sources,
+        counts,
+    })
 }
 
 /// Reopen the actual bytes before creating a file. The ordinary artifact check
 /// accepts resources and original source, both of which this path excludes.
-pub(super) fn verify(bytes: &[u8], app_id: &str, version: &str) -> Result<(), String> {
+fn verify(bytes: &[u8], app_id: &str, version: &str, sources: &[SourceFile]) -> Result<(), String> {
     const INVALID: &str = "Invalid generated app container.";
     let package = al_symbols::app_reader::read_app_bytes(bytes).map_err(|_| INVALID)?;
     if !package.app_id.eq_ignore_ascii_case(app_id) || package.version != version {
@@ -257,7 +276,8 @@ pub(super) fn verify(bytes: &[u8], app_id: &str, version: &str) -> Result<(), St
     }
     let mut zip =
         zip::ZipArchive::new(Cursor::new(bytes.get(40..).ok_or(INVALID)?)).map_err(|_| INVALID)?;
-    let mut count = 0;
+    let mut expected = sources.iter();
+    let mut content = Vec::new();
     let mut policy = false;
     let entitlement = format!("entitlement/{app_id}.xml");
     for index in 0..zip.len() {
@@ -278,13 +298,27 @@ pub(super) fn verify(bytes: &[u8], app_id: &str, version: &str) -> Result<(), St
             | "navigation.xml" => {}
             name if name == entitlement => {}
             name if name.starts_with("src/") => {
-                count += 1;
-                if name != crate::package::source_entry_path(&unit_name(count)) {
+                let source = expected
+                    .next()
+                    .ok_or("Unexpected source in compiled app.")?;
+                if name != source.archive_path {
                     return Err("Unexpected source path in compiled app.".into());
                 }
-                let mut banner = [0u8; BANNER.len()];
-                entry.read_exact(&mut banner).map_err(|_| INVALID)?;
-                if banner != BANNER.as_bytes() || entry.size() <= BANNER.len() as u64 {
+                // verify_artifact checks paths and identity. A banner alone
+                // would also accept a copy of the input appended after it.
+                let program = source.content.as_bytes();
+                if !program.starts_with(BANNER.as_bytes())
+                    || program.len() <= BANNER.len()
+                    || entry.size() != program.len() as u64
+                {
+                    return Err("Unexpected source content in compiled app.".into());
+                }
+                content.clear();
+                entry
+                    .take(program.len() as u64 + 1)
+                    .read_to_end(&mut content)
+                    .map_err(|_| INVALID)?;
+                if content != program {
                     return Err("Unexpected source content in compiled app.".into());
                 }
             }
@@ -293,7 +327,7 @@ pub(super) fn verify(bytes: &[u8], app_id: &str, version: &str) -> Result<(), St
             _ => return Err("Unexpected resource in compiled app.".into()),
         }
     }
-    if !policy || count == 0 {
+    if !policy || sources.is_empty() || expected.next().is_some() {
         return Err("Missing generated program or incomplete source exposure policy.".into());
     }
     Ok(())

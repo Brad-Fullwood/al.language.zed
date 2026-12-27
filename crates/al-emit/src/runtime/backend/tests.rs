@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 const ID: &str = "09694c9e-1dde-452a-b007-e732fa02c901";
 const VERSION: &str = "1.0.0.0";
 
+fn emit_with_options(
+    project: &Path,
+    app: &AppJson,
+    strict: bool,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    compile(project, app, strict)?.verified(app)
+}
+
 fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String> {
     emit_with_options(project, original, false).map(|(bytes, _, _)| bytes)
 }
@@ -40,7 +48,6 @@ fn project(source: &str) -> (tempfile::TempDir, AppJson) {
 }
 
 fn inspect(bytes: &[u8], canaries: &[&str]) -> String {
-    verify(bytes, ID, VERSION).unwrap();
     let files = list_app_entries(bytes).unwrap();
     assert!(files.has_source());
     assert!(!files.has_compiled_code());
@@ -238,10 +245,21 @@ fn ordinary_packages_and_packages_with_extraneous_entries_are_refused() {
     let ordinary =
         crate::project::build_app_from_project(dir.path(), "1.0.0.0", "2026-01-01T00:00:00Z")
             .unwrap();
-    assert!(verify(&ordinary.bytes, ID, VERSION).is_err());
-    let bytes = emit(dir.path(), &app).unwrap();
-    assert!(verify(&bytes, ID, "1.0.0.1").is_err());
-    assert!(verify(&bytes, "00000000-0000-0000-0000-000000000000", VERSION).is_err());
+    let Draft { bytes, sources, .. } = compile(dir.path(), &app, false).unwrap();
+    assert!(verify(&ordinary.bytes, ID, VERSION, &sources).is_err());
+    assert!(verify(&bytes, ID, "1.0.0.1", &sources).is_err());
+    assert!(verify(
+        &bytes,
+        "00000000-0000-0000-0000-000000000000",
+        VERSION,
+        &sources
+    )
+    .is_err());
+    verify(&bytes, ID, VERSION, &sources).unwrap();
+    assert!(verify(&bytes, ID, VERSION, &[]).is_err());
+    let mut missing = sources.clone();
+    missing.push(SourceFile::from_project_path(&unit_name(2), "missing"));
+    assert!(verify(&bytes, ID, VERSION, &missing).is_err());
     let parts = list_app_entries(&bytes).unwrap().entries;
     let mut entries: Vec<_> = parts
         .iter()
@@ -254,8 +272,27 @@ fn ordinary_packages_and_packages_with_extraneous_entries_are_refused() {
         .collect();
     entries.push(("SourceBackup.al".into(), b"private".to_vec()));
     let extra = crate::write_app_package(&entries, [1; 16]).unwrap();
-    assert!(verify(&extra, ID, VERSION).is_err());
+    assert!(verify(&extra, ID, VERSION, &sources).is_err());
     entries.pop();
+    let i = entries
+        .iter()
+        .position(|(path, _)| path.starts_with("src/"))
+        .unwrap();
+    let clean = entries[i].1.clone();
+    for append in [false, true] {
+        entries[i].1 = clean.clone();
+        if append {
+            entries[i].1.extend_from_slice(b"// PrivateSource");
+        } else {
+            entries[i].1[BANNER.len()] ^= 1;
+        }
+        let changed = crate::write_app_package(&entries, [3; 16]).unwrap();
+        assert_eq!(
+            verify(&changed, ID, VERSION, &sources).unwrap_err(),
+            "Unexpected source content in compiled app."
+        );
+    }
+    entries[i].1 = clean;
     let manifest = &mut entries
         .iter_mut()
         .find(|(name, _)| name == "NavxManifest.xml")
@@ -266,7 +303,7 @@ fn ordinary_packages_and_packages_with_extraneous_entries_are_refused() {
         .replace("AllowDebugging=\"false\"", "AllowDebugging=\"true\"")
         .into_bytes();
     let insecure = crate::write_app_package(&entries, [2; 16]).unwrap();
-    assert!(verify(&insecure, ID, VERSION).is_err());
+    assert!(verify(&insecure, ID, VERSION, &sources).is_err());
 }
 
 fn execute(program: &str, args: &[i64]) -> Vec<i64> {

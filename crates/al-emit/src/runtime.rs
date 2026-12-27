@@ -113,16 +113,10 @@ pub fn build_runtime_package_with_options(
         Err(e) => return Err(RuntimeError::write(e)),
     }
 
-    let (bytes, bytecode_procedures, typed_procedures) =
-        backend::emit_with_options(project, &app, require_bytecode)
-            .map_err(|message| RuntimeError::new("compiledEmissionFailed", message))?;
-    if bytes.is_empty() {
-        return Err(RuntimeError::new(
-            "invalidArtifact",
-            "The compiled app is empty.",
-        ));
-    }
-    backend::verify(&bytes, &app.id, &app.version)
+    let draft = backend::compile(project, &app, require_bytecode)
+        .map_err(|message| RuntimeError::new("compiledEmissionFailed", message))?;
+    let (bytes, bytecode_procedures, typed_procedures) = draft
+        .verified(&app)
         .map_err(|message| RuntimeError::new("invalidArtifact", message))?;
 
     if output.is_none() {
