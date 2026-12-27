@@ -141,7 +141,10 @@ build metadata and preprocessor symbols. It sets `allowDebugging`,
 The CLI reports two counts, including triggers. The default Zed task allows both.
 
 - `bytecodeProcedures` counts supported integer procedures converted to numeric
-  instructions and generated AL that executes them.
+  instructions and generated AL that executes them. These procedures return an
+  Integer and use Integer parameters and locals. Supported operations include
+  `div`, `mod`, `+=`, `-=`, `*=`, comparisons, `if`, `while` and `repeat…until`.
+  Decimal division, calls and `var` parameters require typed AL.
 - `typedProcedures` counts routines whose generated control flow can retain
   individual AL expressions, including formulas.
 

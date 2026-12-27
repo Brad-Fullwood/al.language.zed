@@ -330,6 +330,41 @@ fn generated_program_matches_the_original_and_an_independent_oracle() {
 }
 
 #[test]
+fn bytecode_executes_post_test_loops_and_integer_compound_assignments() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = r#"codeunit 50100 Probe {
+                procedure Score(Input: Integer): Integer
+                var PrivateIndex, PrivateScore: Integer;
+                begin
+                    PrivateScore := 3;
+                    repeat
+                        PrivateIndex += 1;
+                        PrivateScore *= 2;
+                        PrivateScore -= PrivateIndex div 2;
+                        if PrivateIndex = 7 then
+                            exit(PrivateScore);
+                    until PrivateIndex >= Input;
+                    exit(PrivateScore + 1);
+                end;
+            }"#;
+            let (dir, app) = project(source);
+            let inputs = [-3, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            // Always run at least once. The seventh iteration exits before the +1.
+            let expected = [7, 7, 7, 12, 22, 41, 79, 154, 303, 303];
+            assert_eq!(execute(source, &inputs), expected);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (1, 0));
+            let generated = inspect(&bytes, &["PrivateIndex", "PrivateScore"]);
+            assert_eq!(execute(&generated, &inputs), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn typed_control_flow_preserves_repeat_case_and_early_exit() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)

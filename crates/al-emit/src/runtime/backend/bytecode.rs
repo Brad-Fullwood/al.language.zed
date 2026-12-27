@@ -26,6 +26,7 @@ enum Op {
     Ge,
     Jump,
     Return,
+    Div,
 }
 
 use Op::*;
@@ -162,6 +163,7 @@ impl<'a> Program<'a> {
                         "-" => Sub,
                         "*" => Mul,
                         s if s.eq_ignore_ascii_case("mod") => Mod,
+                        s if s.eq_ignore_ascii_case("div") => Div,
                         _ => return None,
                     };
                     if matches!(op, Add | Sub) {
@@ -202,9 +204,13 @@ impl<'a> Program<'a> {
             }
             "expression_statement" => {
                 let parts = children(only(n)?);
-                if self.text(*parts.get(1)?) != ":=" {
-                    return None;
-                }
+                let compound = match self.text(*parts.get(1)?) {
+                    ":=" => None,
+                    "+=" => Some(Add),
+                    "-=" => Some(Sub),
+                    "*=" => Some(Mul),
+                    _ => return None,
+                };
                 // A member assignment must not alias a quoted local such as
                 // "Record.Amount" simply because its spelling matches.
                 let name = only(only(only(parts[0])?)?)?;
@@ -212,11 +218,25 @@ impl<'a> Program<'a> {
                     return None;
                 }
                 let target = self.slot(name)?;
+                if compound.is_some() {
+                    self.code.push((Load, target));
+                }
                 self.expression(&parts[2..], 0)?;
+                if let Some(op) = compound {
+                    self.code.push((op, 0));
+                }
                 self.code.push((Store, target));
             }
-            "if_statement" | "while_statement" => {
+            "if_statement" | "while_statement" | "repeat_statement" => {
                 let start = self.code.len();
+                if n.kind() == "repeat_statement" {
+                    if let Some(body) = children(n)
+                        .into_iter()
+                        .find(|c| c.kind() == "statement_list")
+                    {
+                        self.statement(body, depth + 1)?;
+                    }
+                }
                 let parts = children(field("condition")?);
                 let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
                     let op = match self.text(*n) {
@@ -233,6 +253,10 @@ impl<'a> Program<'a> {
                 self.expression(&parts[..i], 0)?;
                 self.expression(&parts[i + 1..], 0)?;
                 // Comparisons consume both operands and jump on false.
+                if n.kind() == "repeat_statement" {
+                    self.code.push((test, start as i32 + 1));
+                    return Some(());
+                }
                 let branch = self.code.len();
                 self.code.push((test, 0));
                 if n.kind() == "while_statement" {
@@ -291,7 +315,7 @@ pub(super) fn compile(
     let top = format!("{cells}[{sp}]");
     let pop = format!("{scratch} := {top}; {sp} := {sp} - 1;");
     for op in [
-        Push, Load, Store, Add, Sub, Mul, Mod, Neg, Eq, Ne, Lt, Le, Gt, Ge, Jump, Return,
+        Push, Load, Store, Add, Sub, Mul, Mod, Neg, Eq, Ne, Lt, Le, Gt, Ge, Jump, Return, Div,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -303,11 +327,12 @@ pub(super) fn compile(
             Neg => format!("{top} := -{top};"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
-            Add | Sub | Mul | Mod => {
+            Add | Sub | Mul | Mod | Div => {
                 let symbol = match op {
                     Add => "+",
                     Sub => "-",
                     Mul => "*",
+                    Div => "div",
                     _ => "mod",
                 };
                 format!("{pop} {top} := {top} {symbol} {scratch};")
@@ -448,6 +473,62 @@ mod tests {
     }
 
     #[test]
+    fn repeat_branches_back_to_its_first_instruction_after_compound_updates() {
+        check(
+            "procedure F(A: Integer; B: Integer): Integer begin
+            A := 1;
+            repeat
+                A += B DiV 2 * 3;
+                B -= 1;
+                A *= B + 2;
+            until B <= 0;
+            exit(A);
+        end;",
+            |block, source| {
+                assert_eq!(
+                    Program::build(block, source).unwrap().code,
+                    [
+                        (Push, 1),
+                        (Store, 1),
+                        (Load, 1),
+                        (Load, 2),
+                        (Push, 2),
+                        (Div, 0),
+                        (Push, 3),
+                        (Mul, 0),
+                        (Add, 0),
+                        (Store, 1),
+                        (Load, 2),
+                        (Push, 1),
+                        (Sub, 0),
+                        (Store, 2),
+                        (Load, 1),
+                        (Load, 2),
+                        (Push, 2),
+                        (Add, 0),
+                        (Mul, 0),
+                        (Store, 1),
+                        (Load, 2),
+                        (Push, 0),
+                        (Le, 3),
+                        (Load, 1),
+                        (Return, 0)
+                    ]
+                );
+                assert_eq!((Return as u8, Div as u8), (16, 17));
+                let mut i = 0;
+                let (vars, body) = compile(block, source, "PcNo", &mut || {
+                    i += 1;
+                    format!("Tmp{i}")
+                })
+                .unwrap();
+                assert!(body.contains(" div "));
+                check(&format!("procedure F(A: Integer; B: Integer): Integer var PcNo: Integer; {vars} {body};"), |_, _| {});
+            },
+        );
+    }
+
+    #[test]
     fn declines_aliases_unknown_types_calls_and_oversized_input_before_allocating_names() {
         let large = "A := A + 1;".repeat(160);
         for proc in [
@@ -456,6 +537,11 @@ mod tests {
             "procedure F(A: Integer): Integer var a: Integer; begin exit(A); end;",
             "procedure F(A: Integer): Integer begin exit(A + B); end;",
             "procedure F(A: Integer): Integer begin exit(A + G()); end;",
+            "procedure F(A: Integer): Integer begin exit(A / 2); end;",
+            "procedure F(A: Integer): Integer begin A /= 2; exit(A); end;",
+            "procedure F(A: Integer): Integer begin A += G(); exit(A); end;",
+            "procedure F(A: Integer): Integer begin repeat A -= 1 until Done(); exit(A); end;",
+            r#"procedure F("Obj.A": Integer): Integer begin Obj.A *= 2; exit(1); end;"#,
             r#"procedure F("Obj.A": Integer): Integer begin Obj.A := 1; exit(1); end;"#,
             "procedure F(A: Integer): Integer begin exit(2147483648); end;",
             &format!("procedure F(A: Integer): Integer begin {large} exit(A); end;"),
