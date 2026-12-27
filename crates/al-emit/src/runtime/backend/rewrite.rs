@@ -305,7 +305,17 @@ fn rename(source: &str, root: Node, names: &mut Names) -> Result<String, String>
     Ok(out)
 }
 
-pub(super) fn compile(source: &str) -> Result<String, String> {
+#[derive(Default)]
+pub(super) struct ProcedureCounts {
+    pub bytecode: usize,
+    pub typed: usize,
+}
+
+pub(super) fn compile_unit(
+    source: &str,
+    counts: &mut ProcedureCounts,
+    require_bytecode: bool,
+) -> Result<String, String> {
     let mut names = Names::default();
     let clean = tokens(parse(source)?.root_node(), source, &mut names)?;
     if clean.is_empty() {
@@ -327,9 +337,14 @@ pub(super) fn compile(source: &str) -> Result<String, String> {
         if let Some((decls, program)) =
             super::bytecode::compile(routine.block, &renamed, &pc, &mut || names.fresh())
         {
+            counts.bytecode += 1;
             out.push_str(&decls);
             out.push_str(&program);
         } else {
+            if require_bytecode {
+                return Err("A procedure or trigger requires inspectable AL expressions. The bytecode-only build was stopped.".into());
+            }
+            counts.typed += 1;
             out.push_str(&super::lower::lower(routine.block, &renamed, &pc)?);
         }
         start = routine.block.end_byte();
@@ -342,6 +357,10 @@ pub(super) fn compile(source: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compile(source: &str) -> Result<String, String> {
+        compile_unit(source, &mut ProcedureCounts::default(), false)
+    }
 
     #[test]
     fn regenerates_signatures_and_strips_comment_subtrees() {

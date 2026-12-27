@@ -170,8 +170,13 @@ fn unit_name(n: usize) -> String {
     format!("Generated/Unit{n:04}.al")
 }
 
-pub(super) fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String> {
+pub(super) fn emit_with_options(
+    project: &Path,
+    original: &AppJson,
+    require_bytecode: bool,
+) -> Result<(Vec<u8>, usize, usize), String> {
     let app = compiled_manifest(project, original)?;
+    let mut counts = rewrite::ProcedureCounts::default();
     let mut files = Vec::new();
     collect_al_files(project, &mut files).map_err(|_| "Cannot enumerate project sources.")?;
     files.sort();
@@ -191,8 +196,8 @@ pub(super) fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String
         let text = text.trim_start_matches('\u{feff}');
         let active =
             active_source(text, original).map_err(|e| format!("Source unit {}: {e}", index + 1))?;
-        let body =
-            rewrite::compile(&active).map_err(|e| format!("Source unit {}: {e}", index + 1))?;
+        let body = rewrite::compile_unit(&active, &mut counts, require_bytecode)
+            .map_err(|e| format!("Source unit {}: {e}", index + 1))?;
         let name = unit_name(sources.len() + 1);
         let old = checked_objects(&active, &name)?;
         if old.is_empty() && body.trim().is_empty() {
@@ -212,6 +217,9 @@ pub(super) fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String
     }
     if generated_objects.is_empty() {
         return Err("The project contains no supported AL objects.".into());
+    }
+    if require_bytecode && counts.bytecode == 0 {
+        return Err("A bytecode-only build requires at least one compiled procedure.".into());
     }
     let external =
         load_external_symbols(project).map_err(|_| "Cannot read dependencies from .alpackages.")?;
@@ -236,7 +244,7 @@ pub(super) fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String
     )
     .map_err(|_| "Cannot assemble the generated program as a standard app.")?;
     require_valid("Package", &verify_artifact(&bytes, &sources, &meta))?;
-    Ok(bytes)
+    Ok((bytes, counts.bytecode, counts.typed))
 }
 
 /// Reopen the actual bytes before creating a file. The ordinary artifact check

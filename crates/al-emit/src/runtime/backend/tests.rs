@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 const ID: &str = "09694c9e-1dde-452a-b007-e732fa02c901";
 const VERSION: &str = "1.0.0.0";
 
+fn emit(project: &Path, original: &AppJson) -> Result<Vec<u8>, String> {
+    emit_with_options(project, original, false).map(|(bytes, _, _)| bytes)
+}
+
 fn project(source: &str) -> (tempfile::TempDir, AppJson) {
     let dir = tempfile::tempdir().unwrap();
     let manifest = json!({
@@ -105,6 +109,26 @@ codeunit 50100 Probe
         source
     );
     assert!(app.resource_exposure_policy.allow_downloading_source);
+}
+
+#[test]
+fn strict_mode_requires_instructions_for_every_routine_across_all_units() {
+    let (dir, app) = project(
+        "codeunit 50100 Probe { procedure Score(N: Integer): Integer begin exit(N * 5 + 3); end; }",
+    );
+    let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+    assert_eq!((compiled, typed), (1, 0));
+    assert!(inspect(&bytes, &["N * 5", "PrivateFileName"]).contains("array["));
+    fs::write(dir.path().join("Second.al"),
+        "page 50101 Example { PageType = Card; trigger OnOpenPage() begin Message('PrivateLiteral'); end; }").unwrap();
+    let (_, compiled, typed) = emit_with_options(dir.path(), &app, false).unwrap();
+    assert_eq!((compiled, typed), (1, 1));
+    let err = emit_with_options(dir.path(), &app, true).unwrap_err();
+    assert!(err.contains("bytecode-only") && !err.contains("Private"));
+    let (dir, app) = project("codeunit 50100 Empty { }");
+    assert!(emit_with_options(dir.path(), &app, true)
+        .unwrap_err()
+        .contains("at least one"));
 }
 
 #[test]
