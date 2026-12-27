@@ -244,6 +244,9 @@ pub(crate) fn doctor_text(
             ),
         ),
     }
+    for note in &report.launch_targets {
+        lines.push(format!("[info] {note}"));
+    }
     lines.push(String::new());
     lines.join("\n")
 }
@@ -271,6 +274,7 @@ mod tests {
             toolchain: None,
             toolchain_validation: None,
             project: None,
+            launch_targets: Vec::new(),
             dotnet_version: Some("8.0.100".to_string()),
             indexed_symbols: 0,
             workspace_files: 0,
@@ -351,6 +355,16 @@ mod tests {
             windows.contains("`Path`") && !windows.contains("export"),
             "{windows}"
         );
+    }
+
+    #[test]
+    fn launch_differences_are_informational() {
+        let mut report = report();
+        report
+            .launch_targets
+            .push("Different environmentName.".into());
+        let text = doctor_text(&report, Path::new("al-lsp"), &ExplorerOnPath::Missing);
+        assert!(text.contains("[info] Different environmentName."));
     }
 
     #[test]

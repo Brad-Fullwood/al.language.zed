@@ -298,6 +298,11 @@ pub fn cmd_doctor(json: bool) -> ExitCode {
         );
         transient_loading = true;
     }
+    if let Some(notes) = result["launchTargets"].as_array() {
+        for note in notes.iter().filter_map(serde_json::Value::as_str) {
+            println!("[info] {}", terminal_text(note));
+        }
+    }
     debug_assert_eq!(
         exit_code,
         if any_failed {
@@ -496,6 +501,7 @@ mod clear_cache_tests {
     #[test]
     fn doctor_status_is_identical_for_human_and_json_callers() {
         let healthy = serde_json::json!({
+            "launchTargets": ["Different environmentName."],
             "altoolInstalled": true,
             "dotnetVersion": "10.0.100",
             "project": {},
