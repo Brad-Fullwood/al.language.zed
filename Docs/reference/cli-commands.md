@@ -133,10 +133,13 @@ build metadata and preprocessor symbols. It sets `allowDebugging`,
 `applyToDevExtension` to `true`.
 
 **Recipients can inspect the generated AL.** The original AL files are excluded.
-Names, literals and business logic can still be visible. The file has no encryption
-or guarantee against reverse engineering. Microsoft's runtime packages are a
-separate on-premises format. The manifest's `resourceExposurePolicy` controls
-access in Business Central and cannot remove files from an archive.
+For supported integer calculations, the emitter generates numeric instructions
+and AL that executes them. Other supported routines use generated control flow
+and can retain individual AL expressions. Names, literals and business logic can
+still be visible. The file is unencrypted and can be reverse engineered.
+Microsoft's runtime packages use a separate on-premises format. The manifest's
+`resourceExposurePolicy` controls access in Business Central and cannot remove
+files from an archive.
 
 By default the project gets `output/<app-id>_<version>.compiled.app`. Use `--out`
 to choose a new file in an existing directory, relative to the working directory.

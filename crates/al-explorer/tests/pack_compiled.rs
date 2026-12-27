@@ -135,7 +135,7 @@ fn json_describes_a_standard_package_with_generated_source_and_public_symbols() 
         && object.methods.iter().any(|method| method.name == "Add")));
     let contents = al_symbols::app_inspect::list_app_entries(&bytes).unwrap();
     assert!(contents.has_source());
-    let mut lowered = false;
+    let mut generated = false;
     for entry in contents.entries {
         let data = al_symbols::app_inspect::read_app_entry(&bytes, &entry.name).unwrap();
         let text = String::from_utf8_lossy(&data);
@@ -151,10 +151,15 @@ fn json_describes_a_standard_package_with_generated_source_and_public_symbols() 
             }
         }
         if entry.name.ends_with(".al") {
-            lowered |= text.contains("while ") && text.contains("case ");
+            // The integer-only fixture should compile to instructions. A
+            // control flow loop alone could still contain the original sum.
+            let compact: String = text.split_whitespace().collect();
+            assert!(!compact.contains("exit(A+B)"));
+            generated |=
+                text.contains("while ") && text.contains("case ") && compact.contains("array[");
         }
     }
-    assert!(lowered, "expected a generated control flow loop");
+    assert!(generated, "expected a generated integer instruction loop");
     assert_eq!(fs::read_to_string(manifest).unwrap(), input.to_string());
     assert!(!dir.join("output").exists());
 }
