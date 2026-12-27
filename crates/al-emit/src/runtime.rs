@@ -15,6 +15,9 @@ pub struct RuntimePackage {
     pub app_id: String,
     pub version: String,
     pub bytes: usize,
+    pub bytecode_procedures: usize,
+    /// Includes triggers and other routines that can retain AL expressions.
+    pub typed_procedures: usize,
 }
 
 /// Safe to render in build logs. Keep manifest values and project paths out.
@@ -56,6 +59,16 @@ impl RuntimeError {
 pub fn build_runtime_package(
     project: &Path,
     output: Option<&Path>,
+) -> Result<RuntimePackage, RuntimeError> {
+    build_runtime_package_with_options(project, output, false)
+}
+
+/// With `require_bytecode`, emit only if at least one procedure compiles to
+/// instructions and no procedure or trigger needs typed AL control flow.
+pub fn build_runtime_package_with_options(
+    project: &Path,
+    output: Option<&Path>,
+    require_bytecode: bool,
 ) -> Result<RuntimePackage, RuntimeError> {
     let (app, problems) = AppJson::load(project).map_err(|_| {
         RuntimeError::new(
@@ -100,8 +113,9 @@ pub fn build_runtime_package(
         Err(e) => return Err(RuntimeError::write(e)),
     }
 
-    let bytes = backend::emit(project, &app)
-        .map_err(|message| RuntimeError::new("compiledEmissionFailed", message))?;
+    let (bytes, bytecode_procedures, typed_procedures) =
+        backend::emit_with_options(project, &app, require_bytecode)
+            .map_err(|message| RuntimeError::new("compiledEmissionFailed", message))?;
     if bytes.is_empty() {
         return Err(RuntimeError::new(
             "invalidArtifact",
@@ -122,6 +136,8 @@ pub fn build_runtime_package(
         app_id: app.id,
         version: app.version,
         bytes: bytes.len(),
+        bytecode_procedures,
+        typed_procedures,
     })
 }
 

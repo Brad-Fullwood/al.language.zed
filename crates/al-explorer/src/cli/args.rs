@@ -507,6 +507,10 @@ Examples:
         /// New .app file (default: output/ID_VERSION.compiled.app under the project)
         #[arg(short, long, visible_alias = "output")]
         out: Option<std::path::PathBuf>,
+        /// Require at least one procedure and bytecode for every procedure and trigger.
+        /// Generated AL, metadata and instructions remain inspectable.
+        #[arg(long)]
+        require_bytecode: bool,
     },
     /// Compile the project and publish the .app to the Business Central dev API
     ///

@@ -105,7 +105,7 @@ and writes paths only inside the project it has loaded. See
 | --- | --- | --- |
 | `compile` | `--project <dir>` | Compile (alias `build`). `alc` when the toolchain is found, else native. `al.useOfficialCompiler` forces either |
 | `package` | | Package compiled app into `.app` |
-| `pack-compiled` | `[--project <dir>] [--out <new.app>] [--json]` | Build a [standard app with inspectable generated AL](#compiled-apps-with-generated-al) in Rust. Excludes the original AL files. Refuses unsupported input and existing destinations |
+| `pack-compiled` | `[--project <dir>] [--out <new.app>] [--require-bytecode] [--json]` | Build a [standard app with inspectable generated AL](#compiled-apps-with-generated-al) in Rust. Excludes the original AL files. Refuses unsupported input and existing destinations |
 | `publish` | `--config <name> [--incremental]` | Compile and publish the `.app` to the BC dev endpoint named in `.vscode/launch.json` or `.zed/debug.json`. `--incremental` uses the RAD API |
 | `pack-native` | `--project <dir> --out <path> [--validate [--analyzers <list>]]` | Verified pure-Rust `.app` build. Rejects syntax/manifest/project/binding/artifact errors and writes nothing on failure. Global `--json` returns exact native ranges. `--validate` compiles the source with `alc` after the native checks and compares the two packages (`microsoftSourceCompiled` and `microsoftPackageComparison` in the JSON), with the project's `al.codeAnalyzers` or the `--analyzers` list (a custom analyzer file the repository supplies, found in its own folders or named by a path into it, is refused unless the project is trusted and its trust record lists that file) |
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
@@ -118,6 +118,7 @@ Open an AL file and run **AL: Build Compiled App (Generated AL)** in Zed, or run
 ```sh
 al-explorer pack-compiled
 al-explorer pack-compiled --project "./My App" --out "./Sample.compiled.app" --json
+al-explorer pack-compiled --project "./My App" --require-bytecode --json
 ```
 
 The command runs locally in Rust. It reads the selected project's `app.json` and AL,
@@ -127,16 +128,31 @@ back to `package` or `pack-native`. It runs no external compiler and never publi
 
 Use AL runtime 10.0 or later. The emitter supports a subset of codeunits, Card
 pages and permission sets. Projects with attached resources or user translations
-are unsupported. The emitted manifest omits source repository details, original
+are unsupported. For routines with implicit record scopes, such as a page with
+`SourceTable` or a codeunit with `TableNo`, qualify record references explicitly
+and enable `NoImplicitWith` in the manifest's `features`. A negative integer
+`case` label such as `-1` works. Signed expressions such as `-(1)` are rejected.
+
+The emitted manifest omits source repository details, original
 build metadata and preprocessor symbols. It sets `allowDebugging`,
 `allowDownloadingSource` and `includeSourceInSymbolFile` to `false`, and
 `applyToDevExtension` to `true`.
 
-**Recipients can inspect the generated AL.** The original AL files are excluded.
-For supported integer calculations, the emitter generates numeric instructions
-and AL that executes them. Other supported routines use generated control flow
-and can retain individual AL expressions. Names, literals and business logic can
-still be visible. The file is unencrypted and can be reverse engineered.
+The CLI reports two counts, including triggers. The default Zed task allows both.
+
+- `bytecodeProcedures` counts supported integer procedures converted to numeric
+  instructions and generated AL that executes them.
+- `typedProcedures` counts routines whose generated control flow can retain
+  individual AL expressions, including formulas.
+
+Use **`--require-bytecode`** to refuse the entire build if any routine needs
+typed AL or if there are no compiled procedures. A page trigger also causes
+refusal, even when all codeunit procedures compile to instructions.
+
+**Recipients can inspect the generated AL in both modes.** The original AL files
+are excluded. Object names, public signatures, captions, literals and other
+metadata can remain visible. The instructions can be reverse engineered.
+The file is unencrypted.
 Microsoft's runtime packages use a separate on-premises format. The manifest's
 `resourceExposurePolicy` controls access in Business Central and cannot remove
 files from an archive.

@@ -40,7 +40,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn failure(dir: &Path, args: &[&str], code: &str) {
+fn failure(dir: &Path, args: &[&str], code: &str) -> String {
     let output = run(dir, args);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -50,6 +50,7 @@ fn failure(dir: &Path, args: &[&str], code: &str) {
     assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(result.get("appPath").is_none());
     assert!(!result.to_string().contains(dir.to_str().unwrap()));
+    result["error"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -75,7 +76,9 @@ fn installed_task_uses_the_active_app_and_preserves_existing_files() {
     let args = [task["args"][0].as_str().unwrap()];
     let built = run(&root.join("src"), &args);
     assert!(built.status.success(), "{built:?}");
-    assert!(String::from_utf8_lossy(&built.stdout).contains("inspectable generated AL"));
+    let report = String::from_utf8_lossy(&built.stdout);
+    assert!(report.contains("inspectable generated AL"));
+    assert!(report.contains("1 bytecode, 0 typed"));
     let previous = fs::read(&path).unwrap();
     let output = run(&root.join("src"), &args);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -110,13 +113,21 @@ fn json_describes_a_standard_package_with_generated_source_and_public_symbols() 
     fs::write(&manifest, input.to_string()).unwrap();
     let output = run(
         dir,
-        &["pack-compiled", "--compact", "--out", "my build.app"],
+        &[
+            "pack-compiled",
+            "--require-bytecode",
+            "--compact",
+            "--out",
+            "my build.app",
+        ],
     );
     assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["success"], true);
     assert_eq!(result["format"], "standard-app");
     assert_eq!(result["backend"], "native-compiled");
+    assert_eq!(result["bytecodeProcedures"], 1);
+    assert_eq!(result["typedProcedures"], 0);
     assert!(
         result["sourceDisclosure"]
             .as_str()
@@ -162,6 +173,56 @@ fn json_describes_a_standard_package_with_generated_source_and_public_symbols() 
     assert!(generated, "expected a generated integer instruction loop");
     assert_eq!(fs::read_to_string(manifest).unwrap(), input.to_string());
     assert!(!dir.join("output").exists());
+}
+
+#[test]
+fn strict_mode_refuses_typed_routines_page_triggers_and_apps_without_procedures() {
+    let typed = "codeunit 50101 Greeting { procedure Hello(): Text begin exit('Hello'); end; }";
+    let page =
+        "page 50102 Preview { PageType = Card; trigger OnOpenPage() begin Message('Hi'); end; }";
+    for (source, bytecode, typed_count) in [
+        (typed, 0, 1),
+        (typed, 1, 1),
+        (page, 1, 1),
+        ("page 50102 Preview { PageType = Card; }", 0, 0),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        project(dir);
+        let name = if bytecode == 0 {
+            "Sample.al"
+        } else {
+            "Extra.al"
+        };
+        fs::write(dir.join("src").join(name), source).unwrap();
+        let error = failure(
+            dir,
+            &["pack-compiled", "--require-bytecode", "--json"],
+            "compiledEmissionFailed",
+        );
+        let reason = if typed_count == 0 {
+            "at least one compiled procedure"
+        } else {
+            "inspectable AL expressions"
+        };
+        assert!(error.contains(reason), "{error}");
+        assert!(!dir.join("output").exists());
+
+        // The very same inputs must still build in the default Zed mode.
+        let output = run(dir, &["pack-compiled", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["bytecodeProcedures"], bytecode, "{result}");
+        assert_eq!(result["typedProcedures"], typed_count, "{result}");
+        if typed_count > 0 {
+            assert!(
+                result["sourceDisclosure"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AL expressions")
+            );
+        }
+    }
 }
 
 #[test]

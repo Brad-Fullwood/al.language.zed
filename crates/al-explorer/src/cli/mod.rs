@@ -244,9 +244,16 @@ pub fn run(cli: Cli) -> ExitCode {
             role_id,
         } => lsp::cmd_permissions(&format, &name, id, &role_id, cli.json),
         Commands::Package => build::cmd_package(cli.json),
-        Commands::PackCompiled { project, out } => {
-            build::cmd_pack_compiled(project.as_deref(), out.as_deref(), cli.json)
-        }
+        Commands::PackCompiled {
+            project,
+            out,
+            require_bytecode,
+        } => build::cmd_pack_compiled(
+            project.as_deref(),
+            out.as_deref(),
+            require_bytecode,
+            cli.json,
+        ),
         Commands::Publish {
             config,
             incremental,

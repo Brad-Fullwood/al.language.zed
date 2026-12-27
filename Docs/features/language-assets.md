@@ -42,7 +42,10 @@ worktree with several apps, even if two apps use the same codeunit ID.
 **AL: Build Compiled App (Generated AL)** uses the same directory rule. It runs
 [`al-explorer pack-compiled`](../reference/cli-commands.md#compiled-apps-with-generated-al)
 locally. The standard `.app` contains inspectable generated AL and excludes the
-original AL files. **AL: Package (.app)** keeps its ordinary build behaviour.
+original AL files. The task reports bytecode and typed routine counts. Typed
+routines can retain AL expressions. Run `al-explorer pack-compiled --require-bytecode`
+in a terminal to refuse these builds. Metadata and generated instructions remain
+inspectable. **AL: Package (.app)** keeps its ordinary build behaviour.
 
 **AL: Dependency Graph** prints Graphviz DOT with an edge for each dependency. Use
 `al-explorer deps` for a list of direct dependencies. **AL: Check Toolchain** reports missing
