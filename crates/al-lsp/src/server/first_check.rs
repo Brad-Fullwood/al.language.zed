@@ -59,9 +59,16 @@ fn search(path: &OsStr, names: &[String]) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // Mode bits alone cannot tell whether this user can execute the file.
+    // SAFETY: name is a live, nul-terminated path for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -90,8 +97,7 @@ pub async fn check_task_cli() -> String {
     {
         return format!("{header}\nCLI present, version unavailable for a shell script.");
     }
-    let timeout = std::time::Duration::from_secs(3);
-    let version = match tokio::time::timeout(timeout, cli_version(&path)).await {
+    let version = match cli_version(&path).await {
         Err(_) => return format!("{header}\nCLI present, --version timed out after 3 seconds."),
         Ok(None) => {
             return format!(
@@ -113,18 +119,38 @@ pub async fn check_task_cli() -> String {
     )
 }
 
-/// Clap prints one product name and a numeric release. Cap the read before
-/// waiting and never echo arbitrary stdout or error text from PATH.
-async fn cli_version(path: &Path) -> Option<String> {
-    use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new(path)
+async fn cli_version(path: &Path) -> Result<Option<String>, tokio::time::error::Elapsed> {
+    let mut command = tokio::process::Command::new(path);
+    // kill_on_drop covers only the direct child. A wrapper can start helpers
+    // that inherit its output pipe and keep the probe waiting for EOF.
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok(mut child) = command
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
+    let timeout = std::time::Duration::from_secs(3);
+    let result = tokio::time::timeout(timeout, read_cli_version(&mut child)).await;
+    // On timeout or an aborted read, signal the private group before reaping
+    // its leader. After a completed wait Tokio clears the id, which may be reused.
+    #[cfg(unix)]
+    if let Some(group) = child.id().filter(|&id| id > 1) {
+        // SAFETY: process_group(0) made this child the leader of its own group.
+        unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+    }
+    result
+}
+
+/// Clap prints one product name and a numeric release. Cap the read before
+/// waiting and never echo arbitrary stdout or error text from PATH.
+async fn read_cli_version(child: &mut tokio::process::Child) -> Option<String> {
+    use tokio::io::AsyncReadExt;
     let mut output = String::new();
     child
         .stdout

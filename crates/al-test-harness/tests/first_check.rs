@@ -227,6 +227,18 @@ fn task_check(shim: Option<&str>) -> String {
             ),
         );
     }
+    let text = run_task_check(&profile, &bin);
+    if shim.is_some() {
+        assert!(
+            text.contains(&bin.join("al-explorer").display().to_string()),
+            "{text}"
+        );
+    }
+    text
+}
+
+fn run_task_check(profile: &Profile, bin: &Path) -> String {
+    let home = profile.dir.path();
     let result = std::process::Command::new("/bin/sh")
         .args([
             "-c",
@@ -234,7 +246,7 @@ fn task_check(shim: Option<&str>) -> String {
             "task",
         ])
         .arg(al_test_harness::al_lsp_binary())
-        .arg(&bin)
+        .arg(bin)
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
@@ -251,14 +263,25 @@ fn task_check(shim: Option<&str>) -> String {
         )),
         "{text}"
     );
-    if shim.is_some() {
-        assert!(
-            text.contains(&bin.join("al-explorer").display().to_string()),
-            "{text}"
-        );
-    }
     assert!(!text.contains("private"), "{text}");
     text
+}
+
+#[test]
+fn task_cli_skips_a_program_only_other_users_can_execute() {
+    let profile = Profile::new();
+    let first = profile.script("al-explorer", "echo 'al-explorer 0.1.0'");
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o655)).unwrap();
+    let second = profile.script("bin/al-explorer", "echo 'al-explorer 0.2.0'");
+    // A privileged test runner may still be able to execute the first file.
+    let (expected, version) = match std::process::Command::new(&first).env_clear().output() {
+        Ok(_) => (first, "0.1.0"),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (second, "0.2.0"),
+        Err(e) => panic!("unexpected execution error: {e}"),
+    };
+    let report = run_task_check(&profile, profile.dir.path());
+    let expected = format!("Task CLI: {}\nal-explorer {version} ", expected.display());
+    assert!(report.contains(&expected), "{report}");
 }
 
 #[test]
@@ -297,6 +320,32 @@ fn task_cli_distinguishes_missing_legacy_and_unrecognised_output() {
 fn task_cli_bounds_a_hung_version_check() {
     let report = task_check(Some("exec /bin/sleep 30"));
     assert!(report.contains("timed out"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn task_cli_stops_a_wrappers_helper_on_timeout() {
+    let profile = Profile::new();
+    profile.script(
+        "al-explorer",
+        r#"/bin/sleep 9 & echo $! > "$HOME/helper"; wait"#,
+    );
+    let report = run_task_check(&profile, profile.dir.path());
+    assert!(report.contains("timed out"), "{report}");
+    let pid = std::fs::read_to_string(profile.dir.path().join("helper")).unwrap();
+    let status = format!("/proc/{}/status", pid.trim());
+    // The system's reaper may not yet have collected the orphan.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match std::fs::read_to_string(&status) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(text) if text.lines().any(|line| line.starts_with("State:\tZ")) => return,
+            Err(e) => panic!("cannot inspect helper: {e}"),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "helper still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[tokio::test]
