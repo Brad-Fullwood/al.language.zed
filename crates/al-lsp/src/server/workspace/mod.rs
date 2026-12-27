@@ -1799,7 +1799,7 @@ async fn offer_settings(client: &Client, session: &Option<LspSessionState>) {
     }
 }
 
-/// Say once per user that the tasks will not find `al-explorer`. The doctor
+/// Say once per user that the server PATH lacks `al-explorer`. The doctor
 /// report repeats the check at any time.
 async fn offer_doctor(
     workspace: &Arc<Workspace>,
@@ -1810,7 +1810,7 @@ async fn offer_doctor(
     let Some(marker) = explorer_notice_marker().filter(|marker| !marker.exists()) else {
         return;
     };
-    if first_check::find_explorer().await != first_check::ExplorerOnPath::Missing
+    if first_check::find_explorer().is_some()
         || session_cancelled(session)
         || !first_check::claim_notice(&marker)
     {

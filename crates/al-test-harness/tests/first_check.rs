@@ -182,37 +182,121 @@ async fn the_notice_opens_the_report() {
 async fn an_installed_al_explorer_is_reported_and_not_announced() {
     let profile = Profile::new();
     let shell = profile.script("sh-without", "exit 127");
-    let installed = profile.script("bin/al-explorer", "exit 0");
+    let installed = profile.script("bin/al-explorer", r#": > "$HOME/cli-ran""#);
     let mut client = profile.server(&profile.project("one"), &shell).await;
     let shown = wait_for_notices(&mut client, Duration::from_secs(3)).await;
     assert!(shown.is_empty(), "{shown:?}");
     let report = doctor(&mut client).await;
     let expected = format!(
-        "[OK] al-explorer for tasks and run buttons, {}",
+        "[OK] al-explorer on the server PATH, {}",
         installed.display()
     );
     assert!(report.contains(&expected), "{report}");
+    assert!(report.contains("--check-task-cli"), "{report}");
     client.shutdown().await;
+    assert!(!profile.dir.path().join("cli-ran").exists());
 }
 
-/// A desktop start gives Zed a short `PATH`, and a task still finds what the
-/// start files of the user's shell add.
 #[tokio::test]
-async fn an_al_explorer_only_the_shell_finds_is_not_announced() {
+async fn startup_and_doctor_do_not_run_shell_start_files() {
     let profile = Profile::new();
-    let shell = profile.script(
-        "fish",
-        r#"case "$*" in "-l -i -c command -v al-explorer") exit 0;; esac; exit 1"#,
-    );
+    let shell = profile.script("fish", r#": > "$HOME/shell-ran""#);
     let mut client = profile.server(&profile.project("one"), &shell).await;
-    let shown = wait_for_notices(&mut client, Duration::from_secs(3)).await;
-    assert!(shown.is_empty(), "{shown:?}");
     let report = doctor(&mut client).await;
+    client.shutdown().await;
+    assert!(!profile.dir.path().join("shell-ran").exists());
+    assert!(report.contains("--check-task-cli"), "{report}");
+}
+
+/// The task shell, not the editor process, adds the CLI directory to PATH.
+/// Give the check an absolute server path, as shown by the Doctor code action.
+fn task_check(shim: Option<&str>) -> String {
+    let profile = Profile::new();
+    let home = profile.dir.path();
+    let bin = home.join("task bin");
+    std::fs::create_dir(&bin).unwrap();
+    if let Some(body) = shim {
+        // A different installation is visible to the editor before the task
+        // shell prepends its own directory.
+        profile.script("bin/al-explorer", "echo 'al-explorer 0.0.1'");
+        profile.script(
+            "task bin/al-explorer",
+            &format!(
+                r#"[ "$#" = 1 ] && [ "$1" = --version ] || exit 99
+{body}"#
+            ),
+        );
+    }
+    let result = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"PATH="$2:$PATH" exec "$1" --check-task-cli"#,
+            "task",
+        ])
+        .arg(al_test_harness::al_lsp_binary())
+        .arg(&bin)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("PATH", profile.bin())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success(), "{text}");
     assert!(
-        report.contains("[OK] al-explorer") && report.contains("/fish sets"),
+        text.contains(&format!(
+            "Expected release: {}",
+            al_protocol::identity::DAEMON_VERSION
+        )),
+        "{text}"
+    );
+    if shim.is_some() {
+        assert!(
+            text.contains(&bin.join("al-explorer").display().to_string()),
+            "{text}"
+        );
+    }
+    assert!(!text.contains("private"), "{text}");
+    text
+}
+
+#[test]
+fn task_cli_reports_matching_and_older_releases() {
+    let version = al_protocol::identity::DAEMON_VERSION;
+    let report = task_check(Some(&format!("echo 'al-explorer {version}'")));
+    assert!(
+        report.contains("matches") && report.contains(&format!("al-explorer {version}")),
         "{report}"
     );
-    client.shutdown().await;
+    let report = task_check(Some("echo 'al-explorer 0.1.0'"));
+    assert!(
+        report.contains("older") && report.contains("al-explorer 0.1.0"),
+        "{report}"
+    );
+    assert!(report.contains("advisory"), "{report}");
+    let report = task_check(Some("echo 'al-explorer 10.0.0'"));
+    assert!(report.contains("newer"), "{report}");
+}
+
+#[test]
+fn task_cli_distinguishes_missing_legacy_and_unrecognised_output() {
+    assert!(task_check(None).contains("not found"));
+    for shim in [
+        "echo 'private: unsupported --version' >&2; exit 2",
+        "echo 'private'",
+        "echo 'al-explorer 0.1.0'; exit 2",
+        "echo 'al-explorer 0.1.0'; echo private",
+        "printf '%1000s' private",
+    ] {
+        assert!(task_check(Some(shim)).contains("version unavailable"));
+    }
+}
+
+#[test]
+fn task_cli_bounds_a_hung_version_check() {
+    let report = task_check(Some("exec /bin/sleep 30"));
+    assert!(report.contains("timed out"), "{report}");
 }
 
 #[tokio::test]
