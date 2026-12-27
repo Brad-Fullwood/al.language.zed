@@ -609,33 +609,13 @@ pub fn build_verified_app_from_project_with_packages(
     }
 
     let emission_started = std::time::Instant::now();
-    let meta = SymbolRefMeta {
-        runtime_version: app.runtime.clone(),
-        app_id: app.id.clone(),
-        name: app.name.clone(),
-        publisher: app.publisher.clone(),
-        version: app.version.clone(),
-    };
-    let manifest = AppManifest::new(app, compiler_version, build_timestamp);
-    let mut symbol_reference = build_symbol_reference_with_internals(
-        &objects,
-        &meta,
-        external.as_ref(),
-        &manifest.app.internals_visible_to,
-    );
-    if !manifest.app.alternate_ids.is_empty() {
-        symbol_reference["AlternateIds"] = serde_json::json!(manifest.app.alternate_ids);
-    }
-    let symbol_json = serde_json::to_vec(&symbol_reference)
-        .map_err(|e| EmitError::Project(format!("serializing SymbolReference.json: {e}")))?;
-
-    let bytes = assemble_app(
-        &manifest,
+    let (bytes, meta) = assemble_verified_sources(
+        app,
+        compiler_version,
+        build_timestamp,
         &sources,
         &objects,
         external.as_ref(),
-        &symbol_json,
-        random_package_guid()?,
         Some(project_dir),
     )?;
     timings.package_emission_ns = elapsed_ns(emission_started);
@@ -668,6 +648,49 @@ pub fn build_verified_app_from_project_with_packages(
     })
 }
 
+/// Both emitters build symbols and the archive from the same verified snapshot.
+/// A generated build deliberately supplies no filesystem root for resources.
+pub(super) fn assemble_verified_sources(
+    app: AppJson,
+    compiler_version: &str,
+    build_timestamp: &str,
+    sources: &[SourceFile],
+    objects: &[EmitObject],
+    external: &ExternalSymbols,
+    project_root: Option<&Path>,
+) -> Result<(Vec<u8>, SymbolRefMeta), EmitError> {
+    let meta = SymbolRefMeta {
+        runtime_version: app.runtime.clone(),
+        app_id: app.id.clone(),
+        name: app.name.clone(),
+        publisher: app.publisher.clone(),
+        version: app.version.clone(),
+    };
+    let manifest = AppManifest::new(app, compiler_version, build_timestamp);
+    let mut symbol_reference = build_symbol_reference_with_internals(
+        objects,
+        &meta,
+        external,
+        &manifest.app.internals_visible_to,
+    );
+    if !manifest.app.alternate_ids.is_empty() {
+        symbol_reference["AlternateIds"] = serde_json::json!(manifest.app.alternate_ids);
+    }
+    let symbol_json = serde_json::to_vec(&symbol_reference)
+        .map_err(|e| EmitError::Project(format!("serializing SymbolReference.json: {e}")))?;
+
+    let bytes = assemble_app(
+        &manifest,
+        sources,
+        objects,
+        external,
+        &symbol_json,
+        random_package_guid()?,
+        project_root,
+    )?;
+    Ok((bytes, meta))
+}
+
 fn elapsed_ns(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -687,7 +710,7 @@ fn elapsed_ns(started: std::time::Instant) -> u64 {
 /// build used to follow them, so a clone could ship `src/shared` as a link to
 /// a sibling checkout and have that source compiled into the `.app` and
 /// published, while the index and every query showed nothing there.
-fn collect_al_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), EmitError> {
+pub(super) fn collect_al_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), EmitError> {
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current_dir) = stack.pop() {

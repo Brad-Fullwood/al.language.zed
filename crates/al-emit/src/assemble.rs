@@ -196,7 +196,7 @@ fn translation_files(
 
 /// The `.lcl`, `.xlf` and `.xliff` files in the project's `Translations`
 /// folder, in that order and by name.
-fn project_translation_files(
+pub(crate) fn project_translation_files(
     project_root: Option<&std::path::Path>,
 ) -> Result<Vec<std::path::PathBuf>, EmitError> {
     let Some(folder) = project_root.map(|root| root.join("Translations")) else {

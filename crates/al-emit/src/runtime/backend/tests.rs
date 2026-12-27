@@ -1,0 +1,338 @@
+use super::*;
+use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+use al_runtime::{Eval, Value};
+use al_source::file_index::FileIndex;
+use al_symbols::app_inspect::{list_app_entries, read_app_entry};
+use serde_json::json;
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ID: &str = "09694c9e-1dde-452a-b007-e732fa02c901";
+const VERSION: &str = "1.0.0.0";
+
+fn project(source: &str) -> (tempfile::TempDir, AppJson) {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = json!({
+        "name": "Generated Test", "id": ID, "version": VERSION, "publisher": "Tests",
+        "runtime": "17.0", "target": "Cloud", "platform": "28.0.0.0",
+        "preprocessorSymbols": ["PRIVATE_BUILD_SWITCH"],
+        "resourceExposurePolicy": {
+            "allowDebugging": true, "allowDownloadingSource": true,
+            "includeSourceInSymbolFile": true, "applyToDevExtension": false
+        }
+    });
+    fs::write(dir.path().join("app.json"), manifest.to_string()).unwrap();
+    fs::write(dir.path().join("PrivateFileName.al"), source).unwrap();
+    let (mut app, problems) = AppJson::load(dir.path()).unwrap();
+    assert!(!problems
+        .iter()
+        .any(|p| p.kind == al_types::app_json::ProblemKind::Error));
+    app.source_repository_url = "https://example.invalid/PrivateRepo".into();
+    app.source_commit = "PrivateCommit".into();
+    app.build_by = "PrivateBuilder".into();
+    app.build_url = "https://example.invalid/PrivateBuild".into();
+    (dir, app)
+}
+
+fn inspect(bytes: &[u8], canaries: &[&str]) -> String {
+    verify(bytes, ID, VERSION).unwrap();
+    let files = list_app_entries(bytes).unwrap();
+    assert!(files.has_source());
+    assert!(!files.has_compiled_code());
+    let mut programs = vec![];
+    for entry in files.entries {
+        let body = String::from_utf8(read_app_entry(bytes, &entry.name).unwrap()).unwrap();
+        for canary in canaries {
+            assert!(
+                !entry.name.contains(canary) && !body.contains(canary),
+                "found {canary} in {}",
+                entry.name
+            );
+        }
+        if entry.name.ends_with(".al") {
+            assert!(body.starts_with(BANNER));
+            programs.push(body);
+        }
+    }
+    assert_eq!(programs.len(), 1);
+    programs.remove(0)
+}
+
+#[test]
+fn strips_omitted_branches_docs_paths_and_metadata_from_all_parts() {
+    let source = "\u{feff}".to_owned()
+        + r#"/// <summary>PrivateDocs</summary>
+codeunit 50100 Probe
+{
+    procedure Score(Input: Integer): Integer
+    var
+        PrivateAmount: Integer;
+    begin
+#if PRIVATE_BUILD_SWITCH
+        PrivateAmount := Input + 6; /* PrivateInline */
+#else
+        Error('PrivateInactive');
+#endif
+        exit(PrivateAmount);
+    end;
+}"#;
+    let (dir, app) = project(&source);
+    fs::write(dir.path().join("Hidden.al"), "// PrivateElsewhere").unwrap();
+    let original = fs::read(dir.path().join("app.json")).unwrap();
+    let bytes = emit(dir.path(), &app).unwrap();
+    let generated = inspect(
+        &bytes,
+        &[
+            "PrivateFileName",
+            "PrivateDocs",
+            "PrivateAmount",
+            "PrivateInline",
+            "PrivateInactive",
+            "PrivateElsewhere",
+            "PRIVATE_BUILD_SWITCH",
+            "PrivateRepo",
+            "PrivateCommit",
+            "PrivateBuilder",
+            "PrivateBuild",
+        ],
+    );
+    assert!(generated.contains("while ") && generated.contains("case "));
+    assert!(!generated.contains("#if"));
+    assert_eq!(fs::read(dir.path().join("app.json")).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("PrivateFileName.al")).unwrap(),
+        source
+    );
+    assert!(app.resource_exposure_policy.allow_downloading_source);
+}
+
+#[test]
+fn translation_notes_never_reach_any_archive_part() {
+    for source in [
+        "codeunit 50100 Probe { procedure Say(): Text var Msg: Label 'OK', Comment = 'PrivateCanary', Locked = true; begin exit(Msg); end; }",
+        "page 50100 Probe { PageType = Card; Caption = 'OK', cOmMeNt = 'PrivateCanary', Locked = true; }",
+        "page 50100 Probe { PageType = Card; Caption = 'OK', Locked = true, Comment /*note*/ = 'PrivateCanary'; }",
+    ] {
+        let (dir, mut app) = project(source);
+        app.features.push("TranslationFile".into());
+        let body = inspect(&emit(dir.path(), &app).unwrap(), &["PrivateCanary", "/*note*/"]);
+        assert!(body.contains("'OK'") && body.contains("Locked = true"));
+    }
+}
+
+#[test]
+fn opaque_case_labels_are_refused_but_signed_integers_work() {
+    let source = "codeunit 50100 Probe { procedure Score(N: Integer): Integer begin case N of -(1 /* PrivateCanary */): exit(3); end; exit(4); end; }";
+    let (dir, app) = project(source);
+    assert!(emit(dir.path(), &app).is_err());
+    let (dir, app) = project(&source.replace("-(1 /* PrivateCanary */)", "-1"));
+    assert!(inspect(&emit(dir.path(), &app).unwrap(), &["PrivateCanary"]).contains("-1"));
+}
+
+#[test]
+fn implicit_record_scopes_require_unambiguous_binding() {
+    // Seed a local table symbol. Otherwise testing a page would also fail
+    // ordinary dependency verification, independently of the binding check.
+    let (symbols, _) =
+        project("table 18 Customer { fields { field(1; PrivateName; Integer) { } } }");
+    let manifest = symbols.path().join("app.json");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace(ID, "badb27a9-c801-4128-b642-1598d6aac540"),
+    )
+    .unwrap();
+    let table =
+        crate::project::build_app_from_project(symbols.path(), "1.0.0.0", "2026-01-01T00:00:00Z")
+            .unwrap();
+    for source in [
+        "codeunit 50100 Probe { TableNo = Customer; trigger OnRun() var PrivateName: Integer; begin PrivateName := 7; end; }",
+        "page 50100 Probe { PageType = Card; SourceTable = Customer; procedure Score() var PrivateName: Integer; begin PrivateName := 7; end; }",
+    ] {
+        let (dir, mut app) = project(source);
+        let packages = dir.path().join(".alpackages");
+        fs::create_dir(&packages).unwrap();
+        fs::write(packages.join("Local.app"), &table.bytes).unwrap();
+        assert!(emit(dir.path(), &app).unwrap_err().contains("NoImplicitWith"));
+        app.features.push("NoImplicitWith".into());
+        inspect(&emit(dir.path(), &app).unwrap(), &["PrivateName"]);
+    }
+}
+
+#[test]
+fn invalid_declaration_and_expression_operators_are_refused() {
+    for signature in [
+        "Score(): Integer var X = Integer; begin exit(0); end;",
+        "Score(X = Integer): Integer begin exit(X); end;",
+        "Score() = Integer begin exit(0); end;",
+        "Score(): Integer begin exit(1 $ 2); end;",
+        "Score(): Boolean begin exit(!false); end;",
+    ] {
+        let (dir, app) = project(&format!("codeunit 50100 Probe {{ procedure {signature} }}"));
+        assert!(emit(dir.path(), &app).is_err(), "{signature}");
+    }
+}
+
+#[test]
+fn refusal_never_packages_original_input_or_names_it_in_errors() {
+    for source in ["", "// PrivateItem", "table 50101 PrivateItem { fields { } }",
+        "codeunit 50100 PrivateItem { procedure Score(",
+        "codeunit 50100 PrivateItem { procedure Score() begin for i := 0 to 8 do Message('PrivateItem'); end; }",
+        "codeunit 50100 PrivateItem { procedure Score() begin #error PrivateItem\nend; }"] {
+        let (dir, _) = project(source);
+        let e = crate::runtime::build_runtime_package(dir.path(), None).unwrap_err();
+        assert_eq!(e.code,"compiledEmissionFailed");
+        assert!(!e.to_string().contains("Private"));
+        assert!(!dir.path().join("output").exists());
+    }
+}
+
+#[test]
+fn never_copies_project_resources_or_weakens_old_policy() {
+    let (dir, mut app) = project("codeunit 50100 Probe { procedure Hello() begin exit; end; }");
+    app.resource_folders = Some(vec!["src".into()]);
+    assert!(emit(dir.path(), &app).unwrap_err().contains("resources"));
+    app.resource_folders = None;
+    app.runtime = "9.0".into();
+    assert!(emit(dir.path(), &app).unwrap_err().contains("10.0"));
+    app.runtime = "17.0".into();
+    fs::create_dir(dir.path().join("Translations")).unwrap();
+    assert!(emit(dir.path(), &app).is_ok());
+    fs::write(
+        dir.path().join("Translations/customer.xlf"),
+        "PrivateTranslation",
+    )
+    .unwrap();
+    assert!(emit(dir.path(), &app).unwrap_err().contains("translations"));
+}
+
+#[test]
+fn ordinary_packages_and_packages_with_extraneous_entries_are_refused() {
+    let (dir, app) = project("codeunit 50100 Probe { procedure Hello() begin exit; end; }");
+    let ordinary =
+        crate::project::build_app_from_project(dir.path(), "1.0.0.0", "2026-01-01T00:00:00Z")
+            .unwrap();
+    assert!(verify(&ordinary.bytes, ID, VERSION).is_err());
+    let bytes = emit(dir.path(), &app).unwrap();
+    assert!(verify(&bytes, ID, "1.0.0.1").is_err());
+    assert!(verify(&bytes, "00000000-0000-0000-0000-000000000000", VERSION).is_err());
+    let parts = list_app_entries(&bytes).unwrap().entries;
+    let mut entries: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            (
+                part.name.clone(),
+                read_app_entry(&bytes, &part.name).unwrap(),
+            )
+        })
+        .collect();
+    entries.push(("SourceBackup.al".into(), b"private".to_vec()));
+    let extra = crate::write_app_package(&entries, [1; 16]).unwrap();
+    assert!(verify(&extra, ID, VERSION).is_err());
+    entries.pop();
+    let manifest = &mut entries
+        .iter_mut()
+        .find(|(name, _)| name == "NavxManifest.xml")
+        .unwrap()
+        .1;
+    *manifest = String::from_utf8(manifest.clone())
+        .unwrap()
+        .replace("AllowDebugging=\"false\"", "AllowDebugging=\"true\"")
+        .into_bytes();
+    let insecure = crate::write_app_package(&entries, [2; 16]).unwrap();
+    assert!(verify(&insecure, ID, VERSION).is_err());
+}
+
+fn execute(program: &str, args: &[i64]) -> Vec<i64> {
+    let index = Arc::new(FileIndex::new());
+    index.add_file("Probe.al".into(), program.into());
+    let mut ctx = DispatchCtx::new_pure(index);
+    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+    args.iter()
+        .map(
+            |n| match dispatch_call(Some("Probe"), "Score", vec![Value::Integer(*n)], &mut ctx) {
+                Eval::Normal(Value::Integer(v)) | Eval::Exit(Value::Integer(v)) => v,
+                result => panic!("Unexpected interpreter result: {result:?}"),
+            },
+        )
+        .collect()
+}
+
+// Execute what came back out of the archive. Parsing alone cannot detect that
+// the compiler jumped to the wrong loop, inverted a branch or lost an exit.
+#[test]
+fn generated_program_matches_the_original_and_an_independent_oracle() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let src = r#"codeunit 50100 Probe {
+          procedure Score(Input: Integer): Integer
+          var PrivateTotal, PrivateIndex: Integer;
+          begin
+            PrivateIndex := 1;
+            while PrivateIndex <= Input do begin
+              if (PrivateIndex mod 2) = 0 then
+                PrivateTotal := PrivateTotal + PrivateIndex * 2
+              else
+                PrivateTotal := PrivateTotal + PrivateIndex;
+              PrivateIndex := PrivateIndex + 1;
+            end;
+            exit(PrivateTotal + 2);
+          end;
+        }"#;
+            let (dir, app) = project(src);
+            let result = inspect(
+                &emit(dir.path(), &app).unwrap(),
+                &["PrivateTotal", "PrivateIndex"],
+            );
+            let inputs = [-8, 0, 1, 2, 3, 7, 8, 9, 18, 31];
+            assert!(result.contains("array[") && !result.contains(" mod 2"));
+            let values: Vec<_> = inputs
+                .iter()
+                .map(|n| {
+                    2 + (1..=*n)
+                        .map(|i| if i % 2 == 0 { i * 2 } else { i })
+                        .sum::<i64>()
+                })
+                .collect();
+            assert_eq!(execute(src, &inputs), values);
+            assert_eq!(execute(&result, &inputs), values);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn typed_control_flow_preserves_repeat_case_and_early_exit() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = r#"codeunit 50100 Probe {
+                procedure Score(Input: Integer): Integer
+                var PrivateCount: Integer;
+                begin
+                    repeat
+                        PrivateCount := PrivateCount + 1;
+                        case Input of
+                            0: exit(7);
+                            1, 2: exit(PrivateCount + Input);
+                            else Input := Input - 1;
+                        end;
+                    until PrivateCount = 4;
+                    exit(9);
+                end;
+            }"#;
+            let (dir, app) = project(source);
+            let generated = inspect(&emit(dir.path(), &app).unwrap(), &["PrivateCount"]);
+            let input = [-1, 0, 1, 2, 3, 4, 5, 6];
+            let expected = [9, 7, 2, 3, 4, 5, 6, 9];
+            assert_eq!(execute(source, &input), expected);
+            assert_eq!(execute(&generated, &input), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
