@@ -273,6 +273,26 @@ fn download_source_display_names() {
 }
 
 #[test]
+fn missing_symbol_prompt_limits_manifest_text_to_the_first_dependency() {
+    let first = al_project::project::AppDependency {
+        id: "app-a".into(),
+        name: format!("Freight\n{}", "é".repeat(200)),
+        publisher: "Orchard".into(),
+        version: "2.3.0.0\r".into(),
+    };
+    let second = al_project::project::AppDependency {
+        id: "app-b".into(),
+        name: "Other package".into(),
+        ..first.clone()
+    };
+    let message = missing_symbol_prompt(&[first, second]);
+    assert!(message.starts_with("AL project has 2 missing symbol packages. Freight\\n"));
+    assert!(message.ends_with("… 2.3.0.0\\r or later is required. Download now?"));
+    assert!(!message.contains("Other package"));
+    assert_eq!(message.lines().count(), 1);
+}
+
+#[test]
 fn dependency_check_does_not_treat_one_cached_package_as_all_dependencies() {
     let dependencies = vec![
         al_project::project::AppDependency {

@@ -1169,6 +1169,33 @@ impl LspClient {
         self.button = Some(title.to_string());
     }
 
+    /// Wait for a startup prompt, including one already answered during
+    /// initialization. As in initialize, a client with no button dismisses it.
+    pub async fn wait_for_prompt(
+        &mut self,
+        action: &str,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let deadline = tokio::time::Instant::now() + request_timeout();
+        let mut checked = 0;
+        loop {
+            for (method, params) in &self.buffered_notifications[checked..] {
+                if method == "window/showMessageRequest"
+                    && params["actions"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["title"] == action))
+                {
+                    return Ok(params.clone());
+                }
+            }
+            checked = self.buffered_notifications.len();
+            let (method, params) = tokio::time::timeout_at(deadline, self.notifications.recv())
+                .await
+                .map_err(|_| format!("timeout waiting for prompt offering {action}"))?
+                .ok_or("notification channel closed")?;
+            self.receive(method, params).await?;
+        }
+    }
+
     /// `workspace/executeCommand` for a command that asks the editor to do
     /// something (`window/showDocument`, `window/showMessageRequest`) and waits
     /// for the answer. Each such server request is answered with a null result,
@@ -1269,6 +1296,29 @@ impl LspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, Box<dyn std::error::Error>> {
+        let response = self.request_response(method, params, false).await?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("LSP error: {}", error).into());
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Cancel immediately after writing the request. Return the full reply so
+    /// the caller can distinguish a cancellation from any other JSON-RPC error.
+    pub async fn request_then_cancel(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        self.request_response(method, Some(params), true).await
+    }
+
+    async fn request_response(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        cancel: bool,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
         let mut msg = serde_json::json!({
@@ -1290,6 +1340,9 @@ impl LspClient {
 
         let writer = self.writer.as_mut().ok_or("writer closed")?;
         send_message(writer, &msg).await?;
+        if cancel {
+            self.cancel_request(id).await?;
+        }
 
         let response = tokio::time::timeout(request_timeout(), rx)
             .await
@@ -1304,12 +1357,7 @@ impl LspClient {
         // Successful response — read_loop already removed the entry; the
         // cleanup guard's idempotent `.remove(&id)` then becomes a no-op.
         drop(cleanup);
-
-        if let Some(error) = response.get("error") {
-            return Err(format!("LSP error: {}", error).into());
-        }
-
-        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+        Ok(response)
     }
 
     /// Send the LSP `$/cancelRequest` notification with the given

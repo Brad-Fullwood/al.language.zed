@@ -529,12 +529,13 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    Microsoft.Dynamics.BusinessCentral.Development.Tools" means `al-lsp` found no Microsoft AL
    compiler (`alc`). The editor keeps working, and builds use the native emitter in place of `alc`.
    To build with `alc`, run that command and restart the language server.
-3. "AL project has N missing symbol packages. Download now?" means packages that `app.json`
-   depends on are not in the package folder (`.alpackages` unless `al.packageCachePath` names
-   another). "From NuGet" downloads them there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
+3. If the package folder (`.alpackages` unless `al.packageCachePath` names another) lacks
+   a required version, the download prompt gives the missing package count and the first
+   missing dependency's name and minimum version from `app.json`.
+   "From NuGet" downloads the packages there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
    them from that Business Central environment. Until the packages are there, references to them
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same
-   later. Project diagnostics start after the answer.
+   later. Project diagnostics start before you answer.
 4. The AL tasks and the run buttons beside tests need `al-explorer` on `PATH`. `make install` puts it
    in `~/.local/bin`. When the server cannot find it on its own `PATH`, it says so once, with the install step
    for the platform. The code action "AL: Doctor" in an AL file repeats the check at any time.
