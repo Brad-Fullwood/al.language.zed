@@ -28,10 +28,8 @@ check() {
 }
 
 check Cargo.toml --workspace check
-# These two graphs have no zbus, so its exceptions in deny.toml match nothing
-# there.
-check tree-sitter-al/Cargo.toml check --allow advisory-not-detected advisories
-check tree-sitter-al/generator/Cargo.toml check --allow advisory-not-detected advisories
+check tree-sitter-al/Cargo.toml check advisories
+check tree-sitter-al/generator/Cargo.toml check advisories
 
 if [ "${#failed[@]}" -gt 0 ]; then
     echo "check-dependency-policy: the policy fails for ${failed[*]}. Update the named crates, or add an exception with its reason to deny.toml." >&2

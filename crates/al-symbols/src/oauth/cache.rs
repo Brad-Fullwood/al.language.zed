@@ -2,6 +2,8 @@
 //! available, a mode-0600 file otherwise.
 
 use super::{AuthSettings, CachedToken, TokenResponse};
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use keyring_core as keyring;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
@@ -24,6 +26,28 @@ pub fn token_cache_path(tenant: &str) -> PathBuf {
 /// Keyring service name (the `account`/`user` is the tenant).
 const KEYRING_SERVICE: &str = "al-lsp-oauth";
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+fn secret_service_entry(
+    store: &dyn keyring::api::CredentialStoreApi,
+    tenant: &str,
+) -> keyring::Result<keyring::Entry> {
+    // keyring 3 set target=default on every entry. Omitting the modifier
+    // with the new store would also match entries in other collections.
+    let modifiers = std::collections::HashMap::from([("target", "default")]);
+    store.build(KEYRING_SERVICE, tenant, Some(&modifiers))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+fn keyring_entry(tenant: &str) -> keyring::Result<keyring::Entry> {
+    let store = zbus_secret_service_keyring_store::Store::new()?;
+    secret_service_entry(store.as_ref(), tenant)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+fn keyring_entry(tenant: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, tenant)
+}
+
 /// Whether to use the OS keyring. Disabled under `cfg!(test)` (unit tests assert
 /// on file behavior and run without a backend) and via `AL_OAUTH_DISABLE_KEYRING`
 /// (lets a user — e.g. on a shared CI account — force the file path).
@@ -33,7 +57,7 @@ pub(super) fn keyring_enabled() -> bool {
 
 /// Run a keyring operation on a dedicated OS thread.
 ///
-/// keyring's `async-secret-service` backend blocks on an internal async runtime;
+/// The Secret Service store blocks on an internal async runtime;
 /// al-lsp calls token save/load from within tokio, where that nested block-on
 /// would panic. A fresh `std::thread` has no ambient runtime, so the backend can
 /// manage its own; `join()` additionally turns any panic into `None`, so a
@@ -59,7 +83,7 @@ fn keyring_get(tenant: &str) -> Option<String> {
     }
     let tenant = tenant.to_string();
     keyring_op(move || {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &tenant).ok()?;
+        let entry = keyring_entry(&tenant).ok()?;
         entry.get_password().ok()
     })
 }
@@ -72,7 +96,7 @@ fn keyring_set(tenant: &str, json: &str) -> bool {
     let tenant = tenant.to_string();
     let json = json.to_string();
     keyring_op(move || {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &tenant).ok()?;
+        let entry = keyring_entry(&tenant).ok()?;
         entry.set_password(&json).ok()
     })
     .is_some()
@@ -85,7 +109,7 @@ fn keyring_delete(tenant: &str) -> bool {
     }
     let tenant = tenant.to_string();
     keyring_op(move || {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &tenant).ok()?;
+        let entry = keyring_entry(&tenant).ok()?;
         match entry.delete_credential() {
             Ok(()) => Some(true),
             Err(keyring::Error::NoEntry) => Some(false),
@@ -520,6 +544,46 @@ mod cache_io_tests {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    #[test]
+    fn secret_service_preserves_the_keyring_3_lookup() {
+        use keyring::api::CredentialStoreApi;
+        use std::collections::HashMap;
+
+        // The in-memory store only accepts service and user. Check the
+        // Secret Service target here before delegating to it.
+        struct LegacyStore(std::sync::Arc<keyring::mock::Store>);
+        impl CredentialStoreApi for LegacyStore {
+            fn vendor(&self) -> String {
+                "fixture".into()
+            }
+            fn id(&self) -> String {
+                "fixture".into()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> keyring::Result<keyring::Entry> {
+                assert_eq!(modifiers, Some(&HashMap::from([("target", "default")])));
+                self.0.build(service, user, None)
+            }
+        }
+        let store = LegacyStore(keyring::mock::Store::new().unwrap());
+        let old = store.0.build("al-lsp-oauth", "demo-tenant", None).unwrap();
+        old.set_password("original").unwrap();
+        let entry = secret_service_entry(&store, "demo-tenant").unwrap();
+        assert_eq!(entry.get_password().unwrap(), "original");
+        entry.set_password("updated").unwrap();
+        assert_eq!(old.get_password().unwrap(), "updated");
+        entry.delete_credential().unwrap();
+        assert!(matches!(old.get_password(), Err(keyring::Error::NoEntry)));
+    }
 
     #[cfg(unix)]
     #[test]
