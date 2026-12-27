@@ -455,12 +455,13 @@ pub(super) fn compile(
     allocate: &mut dyn FnMut(Number) -> String,
 ) -> Option<(String, String)> {
     let program = Program::build(block, source)?;
-    if program
-        .code
-        .iter()
-        .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
-        && (!allow_round
-            || !al_syntax::binding::implicit_records(block, source.as_bytes()).is_empty())
+    // active_source already rejects implicit record bindings unless the
+    // project disables them with NoImplicitWith.
+    if !allow_round
+        && program
+            .code
+            .iter()
+            .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
     {
         return None;
     }

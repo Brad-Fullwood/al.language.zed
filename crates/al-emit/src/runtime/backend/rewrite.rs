@@ -23,7 +23,6 @@ struct Names {
     reserved: HashSet<String>,
     next: usize,
     next_decimal: usize,
-    round_shadowed: bool,
 }
 
 impl Names {
@@ -131,10 +130,6 @@ fn tokens(root: Node, source: &str, names: &mut Names) -> Result<String, String>
         }
         let parent = path.last().map(Node::kind);
         let text = &source[node.byte_range()];
-        // Check original names before local renaming can hide a declaration.
-        if node.kind() == "name" && !binding::is_call(node) && key(text) == "round" {
-            names.round_shadowed = true;
-        }
         let field = |name: &str| {
             node.child_by_field_name(name)
                 .map(|n| &source[n.byte_range()])
@@ -277,9 +272,47 @@ fn routines(root: Node<'_>) -> Result<Vec<Routine<'_>>, String> {
     valid.then_some(result).ok_or_else(|| UNSUPPORTED.into())
 }
 
-fn rename(source: &str, root: Node, names: &mut Names) -> Result<String, String> {
+// ObjectNames resolves implicit calls. Round has explicit arguments, so
+// check just the identifiers declared by each enclosing scope before rename.
+fn round_shadows(root: Node, source: &str) -> HashSet<usize> {
+    let mut shadows = HashSet::new();
+    walk_with_ancestors(root, |node, path| {
+        if node.kind() == "begin_end_block" {
+            return false;
+        }
+        if matches!(
+            node.kind(),
+            "procedure_declaration"
+                | "regular_variable_declaration"
+                | "label_declaration"
+                | "parameter"
+        ) {
+            let mut cursor = node.walk();
+            if node
+                .children_by_field_name("name", &mut cursor)
+                .any(|name| key(&source[name.byte_range()]) == "round")
+            {
+                if let Some(scope) = path.iter().rev().find(|n| {
+                    matches!(
+                        n.kind(),
+                        "object_declaration" | "procedure_declaration" | "trigger_declaration"
+                    )
+                }) {
+                    shadows.insert(scope.id());
+                }
+            }
+        }
+        true
+    });
+    shadows
+}
+
+fn rename(source: &str, root: Node, names: &mut Names) -> Result<(String, Vec<bool>), String> {
     let mut edits = Vec::new();
+    let shadows = round_shadows(root, source);
+    let mut allow_round = Vec::new();
     for routine in routines(root)? {
+        allow_round.push(!binding::ancestors(routine.block).any(|n| shadows.contains(&n.id())));
         let Some(vars) = routine.vars else { continue };
         let mut locals = HashMap::new();
         let mut safe = true;
@@ -323,7 +356,7 @@ fn rename(source: &str, root: Node, names: &mut Names) -> Result<String, String>
         start = range.end;
     }
     out.push_str(&source[start..]);
-    Ok(out)
+    Ok((out, allow_round))
 }
 
 #[derive(Default)]
@@ -342,11 +375,16 @@ pub(super) fn compile_unit(
     if clean.is_empty() {
         return Ok(clean);
     }
-    let renamed = rename(&clean, parse(&clean)?.root_node(), &mut names)?;
+    let (renamed, allow_round) = rename(&clean, parse(&clean)?.root_node(), &mut names)?;
     let tree = parse(&renamed)?;
+    // Renaming changes byte offsets but must preserve the order of routines.
+    let routines = routines(tree.root_node())?;
+    if routines.len() != allow_round.len() {
+        return Err(AMBIGUOUS.into());
+    }
     let mut out = String::new();
     let mut start = 0;
-    for routine in routines(tree.root_node())? {
+    for (routine, allow_round) in routines.into_iter().zip(allow_round) {
         let pc = names.fresh();
         out.push_str(&renamed[start..routine.block.start_byte()]);
         if routine.vars.is_none() {
@@ -355,13 +393,11 @@ pub(super) fn compile_unit(
         out.push_str(&format!("{pc}: Integer;\n"));
         // Numeric routines can use the portable instruction set. A routine
         // requiring other AL expressions must be explicitly allowed below.
-        if let Some((decls, program)) = super::bytecode::compile(
-            routine.block,
-            &renamed,
-            &pc,
-            !names.round_shadowed,
-            &mut |ty| names.temporary(ty),
-        ) {
+        if let Some((decls, program)) =
+            super::bytecode::compile(routine.block, &renamed, &pc, allow_round, &mut |ty| {
+                names.temporary(ty)
+            })
+        {
             counts.bytecode += 1;
             out.push_str(&decls);
             out.push_str(&program);
@@ -385,6 +421,38 @@ mod tests {
 
     fn compile(source: &str) -> Result<String, String> {
         compile_unit(source, &mut ProcedureCounts::default(), false)
+    }
+
+    #[test]
+    fn decimal_round_only_observes_declarations_in_scope() {
+        let score = "procedure Score(A: Decimal): Decimal begin exit(Round(A, 0.01)); end;";
+        let source = format!(
+            "codeunit 50100 Probe {{
+                {score}
+                procedure Other(\"Round\": Decimal): Decimal begin exit(0); end;
+                procedure More(): Decimal var Round: Decimal; begin exit(Round); end;
+            }}
+            codeunit 50101 Different {{
+                procedure Round(A: Decimal; B: Decimal): Decimal begin exit(A + B); end;
+            }}"
+        );
+        let mut counts = ProcedureCounts::default();
+        compile_unit(&source, &mut counts, true).unwrap();
+        assert_eq!((counts.bytecode, counts.typed), (4, 0));
+        for unit in [
+            format!("codeunit 50100 Probe {{ var \"Round\": Decimal; {score} }}"),
+            format!(
+                "codeunit 50100 Probe {{ {} }}",
+                score.replace("(A: Decimal)", "(A: Decimal; Round: Decimal)")
+            ),
+            format!(
+                "codeunit 50100 Probe {{ {} }}",
+                score.replace("begin", "var Round: Decimal; begin")
+            ),
+        ] {
+            let reason = compile_unit(&unit, &mut ProcedureCounts::default(), true).unwrap_err();
+            assert!(reason.contains("inspectable"), "{unit}: {reason}");
+        }
     }
 
     #[test]

@@ -190,6 +190,16 @@ fn implicit_record_scopes_require_unambiguous_binding() {
         app.features.push("NoImplicitWith".into());
         inspect(&emit(dir.path(), &app).unwrap(), &["PrivateName"]);
     }
+    let (dir, mut app) = project("page 50100 Probe { PageType = Card; SourceTable = Customer; procedure Score(A: Decimal): Decimal begin exit(Round(A, 0.01)); end; }");
+    let packages = dir.path().join(".alpackages");
+    fs::create_dir(&packages).unwrap();
+    fs::write(packages.join("Local.app"), &table.bytes).unwrap();
+    assert!(emit_with_options(dir.path(), &app, true)
+        .unwrap_err()
+        .contains("NoImplicitWith"));
+    app.features.push("NoImplicitWith".into());
+    let (_, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+    assert_eq!((compiled, typed), (1, 0));
 }
 
 #[test]
