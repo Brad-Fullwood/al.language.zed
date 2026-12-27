@@ -122,7 +122,7 @@ fn bytecode_task_cannot_mistake_a_previous_mixed_build_for_its_output() {
     let src = root.join("src");
     let file = src.join("Sample.al");
     let integer = fs::read_to_string(&file).unwrap();
-    fs::write(&file, integer.replace("Integer", "Decimal")).unwrap();
+    fs::write(&file, integer.replace("Integer", "Text")).unwrap();
     let mixed = run(&src, &["pack-compiled"]);
     assert!(mixed.status.success(), "{mixed:?}");
     let previous = root.join(format!("output/{ID}_1.2.3.4.compiled.app"));
@@ -141,6 +141,34 @@ fn bytecode_task_cannot_mistake_a_previous_mixed_build_for_its_output() {
     assert_eq!(run(&src, &args).status.code(), Some(1));
     assert_eq!(fs::read(output).unwrap(), artifact);
     assert_eq!(fs::read(previous).unwrap(), saved);
+}
+
+#[test]
+fn strict_pricing_app_uses_instructions_for_both_numeric_types() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    project(root);
+    let pricing = root.join("src/Price.al");
+    let code = "codeunit 50101 Pricing {
+        procedure Net(Price: Decimal; Discount: Decimal): Decimal
+        begin
+            exit(Price * (1 - Discount / 100));
+        end;
+    }";
+    let args = ["pack-compiled", "--require-bytecode", "--json"];
+    fs::write(&pricing, code.replace("Price: Decimal", "Price: Integer")).unwrap();
+    let reason = failure(root, &args, "compiledEmissionFailed");
+    assert!(reason.contains("inspectable AL expressions"));
+    assert!(!root.join("output").exists());
+
+    fs::write(pricing, code).unwrap();
+    let output = run(root, &args);
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["bytecodeProcedures"], 2);
+    assert_eq!(result["typedProcedures"], 0);
+    let package = root.join(result["appPath"].as_str().unwrap());
+    assert!(package.is_file() && package.ends_with(format!("{ID}_1.2.3.4.bytecode.app")));
 }
 
 #[test]

@@ -143,17 +143,30 @@ build metadata and preprocessor symbols. It sets `allowDebugging`,
 
 The CLI reports two counts, including triggers. The default Zed task allows both.
 
-- `bytecodeProcedures` counts supported integer procedures converted to numeric
-  instructions and generated AL that executes them. These procedures return an
-  Integer and use Integer parameters and locals. Supported operations include
-  `div`, `mod`, `+=`, `-=`, `*=`, comparisons, `if`, `while` and `repeat…until`.
-  Integer `for … to` and `for … downto` loops can use a signed literal end
-  value, provided the body leaves the counter alone. The compiler refuses
-  an ascending loop ending at 2147483647 or a literal outside the supported
-  range of −2147483647 to 2147483647. Decimal division, calls and `var`
-  parameters require typed AL.
+- `bytecodeProcedures` counts procedures converted to numeric instructions and
+  generated AL that executes them. Within each procedure the return type,
+  parameters and locals must all be Integer or all be Decimal. An app may use
+  both kinds of procedure.
 - `typedProcedures` counts routines whose generated control flow can retain
   individual AL expressions, including formulas.
+
+Both numeric types support addition, subtraction, multiplication, comparisons,
+assignment, `if` and `exit`. Calls, `var` parameters and mixed declarations require
+typed AL. Further limits depend on the type.
+
+- **Integer** supports `div`, `mod`, `+=`, `-=`, `*=`, `while` and `repeat…until`.
+  Integer `for … to` and `for … downto` loops can use a signed literal end
+  value when the body leaves the counter alone. The compiler refuses an
+  ascending loop ending at 2147483647 and integer literals outside the range
+  of −2147483647 to 2147483647.
+- **Decimal** supports pricing formulas such as
+  `exit(Quantity * UnitPrice * (1 - Discount / 100));` and constants such as
+  `1.175`. Dotted literals may have up to 18 digits in total. The generated
+  evaluator uses AL Decimal arithmetic, including `/`. Each binary arithmetic
+  operation needs at least one Decimal operand. An expression such as
+  `Price * (100 + 1)` needs typed AL because computing the inner sum as a
+  Decimal could change Integer overflow behaviour. Loops, `div` and `mod`
+  also require typed AL in Decimal procedures.
 
 Use **`--require-bytecode`** to refuse the entire build if any routine needs
 typed AL or if there are no compiled procedures. A page trigger also causes

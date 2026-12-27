@@ -5,6 +5,8 @@ use al_syntax::{binding, traversal::walk_with_ancestors, AlParser, IdentifierTex
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
+use super::bytecode::Number;
+
 const UNSUPPORTED: &str = "Unsupported AL construct in the compiled app.";
 const AMBIGUOUS: &str = "Cannot resolve a local variable safely in this AL construct.";
 
@@ -20,14 +22,28 @@ fn parse(source: &str) -> Result<Tree, String> {
 struct Names {
     reserved: HashSet<String>,
     next: usize,
+    next_decimal: usize,
 }
 
 impl Names {
     fn fresh(&mut self) -> String {
+        Self::allocate(&mut self.reserved, &mut self.next, "zrt")
+    }
+
+    fn temporary(&mut self, number: Number) -> String {
+        // Decimal routines previously used only the shared program counter.
+        // Keep later Integer routines byte-stable while avoiding user names.
+        match number {
+            Number::Integer => self.fresh(),
+            Number::Decimal => Self::allocate(&mut self.reserved, &mut self.next_decimal, "zrtd"),
+        }
+    }
+
+    fn allocate(reserved: &mut HashSet<String>, next: &mut usize, prefix: &str) -> String {
         loop {
-            self.next += 1;
-            let name = format!("zrt{}", self.next);
-            if self.reserved.insert(name.clone()) {
+            *next += 1;
+            let name = format!("{prefix}{next}");
+            if reserved.insert(name.clone()) {
                 return name;
             }
         }
@@ -332,10 +348,10 @@ pub(super) fn compile_unit(
             out.push_str("var ");
         }
         out.push_str(&format!("{pc}: Integer;\n"));
-        // Integer-only formulas can use a closed, portable instruction set.
-        // Other types keep their native AL expression and evaluation semantics.
+        // Numeric routines can use the portable instruction set. A routine
+        // requiring other AL expressions must be explicitly allowed below.
         if let Some((decls, program)) =
-            super::bytecode::compile(routine.block, &renamed, &pc, &mut || names.fresh())
+            super::bytecode::compile(routine.block, &renamed, &pc, &mut |ty| names.temporary(ty))
         {
             counts.bytecode += 1;
             out.push_str(&decls);
@@ -360,6 +376,21 @@ mod tests {
 
     fn compile(source: &str) -> Result<String, String> {
         compile_unit(source, &mut ProcedureCounts::default(), false)
+    }
+
+    #[test]
+    fn decimal_temporaries_do_not_renumber_following_integer_code() {
+        let source = "codeunit 50100 Probe {
+            procedure Rate(zrtd1: Decimal): Decimal begin exit(zrtd1); end;
+            procedure CountIt(N: Integer): Integer begin exit(N); end;
+        }";
+        // A call forces the original typed path for the first routine.
+        let baseline = compile(&source.replace("exit(zrtd1)", "exit(Abs(zrtd1))")).unwrap();
+        let compiled = compile(source).unwrap();
+        let suffix = |code: String| code.split_once("procedure CountIt").unwrap().1.to_owned();
+        assert!(compiled.contains("] of Decimal;"));
+        assert!(!compiled.contains("zrtd1: array["));
+        assert_eq!(suffix(compiled), suffix(baseline));
     }
 
     #[test]

@@ -457,6 +457,76 @@ fn counted_loop_archive_preserves_empty_ranges_last_values_and_nested_exit() {
 }
 
 #[test]
+fn decimal_pricing_executes_from_the_strict_archive() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = r#"codeunit 50100 Probe {
+                procedure Score(Quantity: Decimal; UnitPrice: Decimal; Discount: Decimal): Decimal
+                var PrivateNet: Decimal;
+                begin
+                    // PrivatePricingRule
+                    PrivateNet := Quantity * UnitPrice * (1 - Discount / 100);
+                    if PrivateNet < 0 then
+                        exit(-PrivateNet);
+                    exit(PrivateNet * 1.175);
+                end;
+            }"#;
+            let cases = [
+                (["3", "19.95", "20"], "56.259"),
+                (["0", "123.45", "0"], "0"),
+                (["1", "0.000001", "12.5"], "0.000001028125"),
+                (["-2.5", "10.2", "10"], "22.95"),
+                (["1", "90071992547409.93", "0"], "105834591243206.66775"),
+                (["2", "123", "100"], "0"),
+            ];
+            let decimal = |value: &str| Value::Decimal(value.parse().unwrap());
+            let check = |program: &str| {
+                let index = Arc::new(FileIndex::new());
+                index.add_file("Probe.al".into(), program.into());
+                let mut ctx = DispatchCtx::new_pure(index);
+                ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                for (args, expected) in cases {
+                    let values = args.into_iter().map(decimal).collect();
+                    match dispatch_call(Some("Probe"), "Score", values, &mut ctx) {
+                        Eval::Normal(v) | Eval::Exit(v) => {
+                            assert_eq!(v, decimal(expected), "{args:?}")
+                        }
+                        result => panic!("Unexpected result for {args:?}: {result:?}"),
+                    }
+                }
+                let args = vec![
+                    Value::Integer(50_000),
+                    Value::Integer(50_000),
+                    Value::Integer(0),
+                ];
+                match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                    Eval::Normal(v) | Eval::Exit(v) => assert_eq!(v, decimal("2937500000")),
+                    result => panic!("Unexpected result for Integer arguments: {result:?}"),
+                }
+            };
+            check(source);
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (1, 0));
+            let program = inspect(
+                &bytes,
+                &[
+                    "PrivatePricingRule",
+                    "PrivateNet",
+                    "Discount / 100",
+                    " * 1.175",
+                ],
+            );
+            assert!(program.contains("] of Decimal;"));
+            check(&program);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn typed_control_flow_preserves_repeat_case_and_early_exit() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)

@@ -1,6 +1,6 @@
-//! A small, closed Integer instruction set. AL has no portable executable
+//! A small, closed numeric instruction set. AL has no portable executable
 //! section for an ordinary package. Emit immutable instructions as numeric
-//! initialisers and let native AL Integer operations perform the arithmetic.
+//! initialisers and let native AL operations perform the arithmetic.
 //! This is inspectable code, not a security boundary.
 
 use al_syntax::IdentifierText;
@@ -27,13 +27,31 @@ enum Op {
     Jump,
     Return,
     Div,
+    DivideDecimal,
 }
 
 use Op::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Number {
+    Integer,
+    Decimal,
+}
+
+impl Number {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "Integer",
+            Self::Decimal => "Decimal",
+        }
+    }
+}
+
 struct Program<'a> {
     source: &'a str,
+    number: Number,
     slots: Vec<&'a str>,
+    constants: Vec<String>,
     code: Vec<(Op, i32)>,
 }
 
@@ -66,7 +84,7 @@ impl<'a> Program<'a> {
     fn declare(&mut self, decl: Node<'_>) -> Option<()> {
         if !self
             .text(decl.child_by_field_name("type")?)
-            .eq_ignore_ascii_case("Integer")
+            .eq_ignore_ascii_case(self.number.name())
             || decl.child_by_field_name("assign").is_some()
             || children(decl).iter().any(|n| n.kind() == "kw_var")
         {
@@ -90,14 +108,18 @@ impl<'a> Program<'a> {
             || proc.end_byte() > source.len()
             || proc.has_error()
             || proc.child_by_field_name("return_var").is_some()
-            || !source[proc.child_by_field_name("return_type")?.byte_range()]
-                .eq_ignore_ascii_case("Integer")
             || !al_syntax::walk_tree_until(proc, &mut |n| !n.is_extra())
         {
             return None;
         }
+        let result = &source[proc.child_by_field_name("return_type")?.byte_range()];
+        let number = [Number::Integer, Number::Decimal]
+            .into_iter()
+            .find(|ty| result.eq_ignore_ascii_case(ty.name()))?;
         let mut p = Self {
             source,
+            number,
+            constants: Vec::new(),
             slots: Vec::new(),
             code: Vec::new(),
         };
@@ -131,28 +153,51 @@ impl<'a> Program<'a> {
     // Tree-sitter represents infix operators as a flat sequence. Split at
     // the last weakest operator so subtraction and MOD remain left-associative.
     // Each accepted expression leaves exactly one new value on the stack.
-    fn expression(&mut self, parts: &[Node<'_>], depth: usize) -> Option<()> {
+    fn expression(&mut self, parts: &[Node<'_>], depth: usize) -> Option<Number> {
         if depth > 48 {
             return None;
         }
-        match parts {
+        Some(match parts {
             [n] => match n.kind() {
                 "unary_expression" if n.named_child_count() == 2 => {
                     let sign = self.text(n.named_child(0)?);
-                    self.expression(&[n.named_child(1)?], depth + 1)?;
+                    let ty = self.expression(&[n.named_child(1)?], depth + 1)?;
                     match sign {
                         "-" => self.code.push((Neg, 0)),
                         "+" => (),
                         _ => return None,
                     }
+                    ty
                 }
                 "unary_expression"
                 | "postfix_expression"
                 | "primary_expression"
                 | "parenthesized_expression" => self.expression(&[only(*n)?], depth + 1)?,
                 "expression" => self.expression(&children(*n), depth + 1)?,
-                "name" => self.code.push((Load, self.slot(*n)?)),
-                "integer" => self.code.push((Push, self.text(*n).parse::<i32>().ok()?)),
+                "name" => {
+                    self.code.push((Load, self.slot(*n)?));
+                    self.number
+                }
+                "integer" => {
+                    self.code.push((Push, self.text(*n).parse::<i32>().ok()?));
+                    Number::Integer
+                }
+                "decimal" if self.number == Number::Decimal => {
+                    // AL has native dotted literals. Keep up to 18 digits exactly,
+                    // including fractional scale, without floats or locale conversion.
+                    let (whole, fraction) = self.text(*n).split_once('.')?;
+                    if whole.len() + fraction.len() > 18 {
+                        return None;
+                    }
+                    let value = whole.parse::<u64>().ok()?;
+                    let digits = fraction.parse::<u64>().ok()?;
+                    self.constants
+                        .push(format!("{value}.{digits:0width$}", width = fraction.len()));
+                    // The immutable constant pool follows the writable slots.
+                    self.code
+                        .push((Load, (self.slots.len() + self.constants.len()) as i32));
+                    Number::Decimal
+                }
                 _ => return None,
             },
             _ => {
@@ -162,8 +207,9 @@ impl<'a> Program<'a> {
                         "+" => Add,
                         "-" => Sub,
                         "*" => Mul,
-                        s if s.eq_ignore_ascii_case("mod") => Mod,
-                        s if s.eq_ignore_ascii_case("div") => Div,
+                        "/" if self.number == Number::Decimal => DivideDecimal,
+                        s if self.number == Number::Integer && s.eq_ignore_ascii_case("mod") => Mod,
+                        s if self.number == Number::Integer && s.eq_ignore_ascii_case("div") => Div,
                         _ => return None,
                     };
                     if matches!(op, Add | Sub) {
@@ -173,12 +219,20 @@ impl<'a> Program<'a> {
                     split.get_or_insert((i, op));
                 }
                 let (i, op) = split?;
-                self.expression(&parts[..i], depth + 1)?;
-                self.expression(&parts[i + 1..], depth + 1)?;
+                let lhs = self.expression(&parts[..i], depth + 1)?;
+                let rhs = self.expression(&parts[i + 1..], depth + 1)?;
+                // Widening literal leaves is exact. Widening an entire Integer
+                // subexpression could silently suppress an overflow in AL.
+                if self.number == Number::Decimal
+                    && lhs == Number::Integer
+                    && rhs == Number::Integer
+                {
+                    return None;
+                }
                 self.code.push((op, 0));
+                self.number
             }
-        }
-        Some(())
+        })
     }
 
     fn counted_loop(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
@@ -252,6 +306,11 @@ impl<'a> Program<'a> {
         }
         let field = |name: &str| n.child_by_field_name(name);
         match n.kind() {
+            "for_statement" | "while_statement" | "repeat_statement"
+                if self.number == Number::Decimal =>
+            {
+                return None
+            }
             "for_statement" => self.counted_loop(n, depth)?,
             "statement" => self.statement(only(n)?, depth + 1)?,
             "begin_end_block" | "statement_list" => {
@@ -275,6 +334,7 @@ impl<'a> Program<'a> {
                     "+=" => Some(Add),
                     "-=" => Some(Sub),
                     "*=" => Some(Mul),
+                    "/=" if self.number == Number::Decimal => Some(DivideDecimal),
                     _ => return None,
                 };
                 // A member assignment must not alias a quoted local such as
@@ -352,23 +412,31 @@ pub(super) fn compile(
     block: Node<'_>,
     source: &str,
     pc: &str,
-    fresh: &mut dyn FnMut() -> String,
+    allocate: &mut dyn FnMut(Number) -> String,
 ) -> Option<(String, String)> {
     let program = Program::build(block, source)?;
-    let (sp, arg, scratch, ops, args, cells) =
+    let mut fresh = || allocate(program.number);
+    let (sp, arg, opcode, ops, args, cells) =
         (fresh(), fresh(), fresh(), fresh(), fresh(), fresh());
     let count = program.code.len();
-    let base = program.slots.len();
+    let base = program.slots.len() + program.constants.len();
+    let ty = program.number.name();
     // Slots occupy the bottom of the frame. Every statement consumes its
     // operands, including both paths of a branch, so loops have zero net
     // stack effect. Each instruction pushes at most one cell.
     let size = base + count;
-    let vars = format!(
+    let mut vars = format!(
         "{ops}: array[{count}] of Integer;\n{args}: array[{count}] of Integer;\n\
-         {cells}: array[{size}] of Integer;\n{sp}: Integer;\n{arg}: Integer;\n{scratch}: Integer;\n"
+         {cells}: array[{size}] of {ty};\n{sp}: Integer;\n{arg}: Integer;\n{opcode}: Integer;\n"
     );
     let mut out = String::from("begin\n");
-    for (i, name) in program.slots.iter().enumerate() {
+    for (i, name) in program
+        .slots
+        .iter()
+        .copied()
+        .chain(program.constants.iter().map(String::as_str))
+        .enumerate()
+    {
         writeln!(out, "    {cells}[{}] := {name};", i + 1).ok()?;
     }
     for (i, &(op, operand)) in program.code.iter().enumerate() {
@@ -377,11 +445,35 @@ pub(super) fn compile(
             writeln!(out, "    {args}[{}] := {operand};", i + 1).ok()?;
         }
     }
-    writeln!(out, "    {sp} := {base};\n    {pc} := 1;\n    while {pc} <= {count} do begin\n        {arg} := {args}[{pc}];\n        {scratch} := {ops}[{pc}];\n        {pc} := {pc} + 1;\n        case {scratch} of").ok()?;
+    writeln!(out, "    {sp} := {base};\n    {pc} := 1;\n    while {pc} <= {count} do begin\n        {arg} := {args}[{pc}];\n        {opcode} := {ops}[{pc}];\n        {pc} := {pc} + 1;\n        case {opcode} of").ok()?;
     let top = format!("{cells}[{sp}]");
+    let scratch = if program.number == Number::Decimal {
+        let temp = fresh();
+        writeln!(vars, "{temp}: Decimal;").ok()?;
+        temp
+    } else {
+        opcode
+    };
     let pop = format!("{scratch} := {top}; {sp} := {sp} - 1;");
     for op in [
-        Push, Load, Store, Add, Sub, Mul, Mod, Neg, Eq, Ne, Lt, Le, Gt, Ge, Jump, Return, Div,
+        Push,
+        Load,
+        Store,
+        Add,
+        Sub,
+        Mul,
+        Mod,
+        Neg,
+        Eq,
+        Ne,
+        Lt,
+        Le,
+        Gt,
+        Ge,
+        Jump,
+        Return,
+        Div,
+        DivideDecimal,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -393,12 +485,13 @@ pub(super) fn compile(
             Neg => format!("{top} := -{top};"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
-            Add | Sub | Mul | Mod | Div => {
+            Add | Sub | Mul | Mod | Div | DivideDecimal => {
                 let symbol = match op {
                     Add => "+",
                     Sub => "-",
                     Mul => "*",
                     Div => "div",
+                    DivideDecimal => "/",
                     _ => "mod",
                 };
                 format!("{pop} {top} := {top} {symbol} {scratch};")
@@ -499,7 +592,7 @@ mod tests {
                     ]
                 );
                 let mut i = 0;
-                let (vars, body) = compile(block, source, "PcNo", &mut || {
+                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
                     i += 1;
                     format!("Tmp{i}")
                 })
@@ -512,6 +605,111 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn decimal_pricing_preserves_order_and_uses_integer_addresses() {
+        let signature = "procedure Net(Quantity: Decimal; UnitPrice: Decimal; Discount: Decimal): Decimal var Due: Decimal;";
+        check(
+            &format!(
+                "{signature} begin
+                Due := Quantity * UnitPrice * (1 - Discount / 100);
+                if Due > 0 then Due *= 1.175 else Due := -Due;
+                exit(Due);
+            end;"
+            ),
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.constants, ["1.175"]);
+                assert_eq!(
+                    p.code,
+                    [
+                        (Load, 1),
+                        (Load, 2),
+                        (Mul, 0),
+                        (Push, 1),
+                        (Load, 3),
+                        (Push, 100),
+                        (DivideDecimal, 0),
+                        (Sub, 0),
+                        (Mul, 0),
+                        (Store, 4),
+                        (Load, 4),
+                        (Push, 0),
+                        (Gt, 19),
+                        (Load, 4),
+                        (Load, 5),
+                        (Mul, 0),
+                        (Store, 4),
+                        (Jump, 22),
+                        (Load, 4),
+                        (Neg, 0),
+                        (Store, 4),
+                        (Load, 4),
+                        (Return, 0),
+                    ]
+                );
+                let mut i = 0;
+                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
+                    i += 1;
+                    format!("Tmp{i}")
+                })
+                .unwrap();
+                assert!(vars.contains("Tmp4: array[23] of Integer;"));
+                assert!(vars.contains("Tmp5: array[23] of Integer;"));
+                assert!(vars.contains("Tmp6: array[28] of Decimal;"));
+                assert!(vars.contains("Tmp7: Decimal;"));
+                assert!(body.contains("Tmp6[5] := 1.175;"));
+                assert!(body.contains("Tmp1 := 5;"));
+                assert!(body.contains("Tmp6[Tmp1] := Tmp6[Tmp1] / Tmp7;"));
+                assert!(body.contains("if Tmp6[Tmp1] <= Tmp7 then PcNo := Tmp2;"));
+                check(
+                    &format!("{signature} PcNo: Integer; {vars} {body};"),
+                    |_, _| {},
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn decimal_constants_preserve_scale_and_cannot_overlap_the_stack() {
+        check("procedure F(Price: Decimal): Decimal begin Price /= 0.00010; exit(+Price + 1.00); end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.constants, ["0.00010", "1.00"]);
+                assert_eq!(p.code, [
+                    (Load, 1), (Load, 2), (DivideDecimal, 0), (Store, 1),
+                    (Load, 1), (Load, 3), (Add, 0), (Return, 0),
+                ]);
+            });
+    }
+
+    #[test]
+    fn decimal_declines_unproven_conversions_integer_subexpressions_and_loops() {
+        for proc in [
+            "procedure F(A: Integer): Decimal begin exit(A); end;",
+            "procedure F(A: Decimal): Decimal var B: Integer; begin B := A; exit(B); end;",
+            "procedure F(var A: Decimal): Decimal begin exit(A); end;",
+            "procedure F(A: Decimal): Decimal begin exit(A * (2147483647 + 1)); end;",
+            "procedure F(A: Decimal): Decimal begin exit(A * (1 / 2)); end;",
+            "procedure F(A: Decimal): Decimal begin exit(A * 123456789012345678.9); end;",
+            "procedure F(A: Decimal): Decimal begin exit(A div 2); end;",
+            "procedure F(A: Decimal): Decimal begin exit(A mod 2); end;",
+            "procedure F(A: Decimal): Decimal begin while A > 0 do A -= 1; exit(A); end;",
+            "procedure F(A: Decimal): Decimal begin repeat A -= 1 until A = 0; exit(A); end;",
+            "procedure F(A: Decimal): Decimal begin for A := 1 to 2 do exit(A); end;",
+            "procedure F(A: Integer): Integer begin exit(A * 1.175); end;",
+        ] {
+            check(proc, |block, source| {
+                assert!(
+                    compile(block, source, "PcNo", &mut |_| panic!(
+                        "unexpected allocation"
+                    ))
+                    .is_none(),
+                    "{proc}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -583,7 +781,7 @@ mod tests {
                 );
                 assert_eq!((Return as u8, Div as u8), (16, 17));
                 let mut i = 0;
-                let (vars, body) = compile(block, source, "PcNo", &mut || {
+                let (vars, body) = compile(block, source, "PcNo", &mut |_| {
                     i += 1;
                     format!("Tmp{i}")
                 })
@@ -681,7 +879,7 @@ mod tests {
             &format!("procedure F(A: Integer): Integer begin {large} exit(A); end;"),
         ] {
             check(proc, |block, source| {
-                assert!(compile(block, source, "PcNo", &mut || panic!(
+                assert!(compile(block, source, "PcNo", &mut |_| panic!(
                     "unexpected allocation"
                 ))
                 .is_none());
