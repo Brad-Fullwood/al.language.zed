@@ -5,7 +5,7 @@ use std::path::Path;
 
 use al_dap::dap::bc_debug::BcDebugConfig;
 use al_dap::dap::config::{
-    launch_files, onprem_origin, setting_segment, DebugConfigFile, EnvironmentType,
+    active_launch_files, onprem_origin, setting_segment, DebugConfigFile, EnvironmentType,
 };
 use al_dap::dap::request_mode::{request_mode, requested_command, RequestMode};
 
@@ -14,13 +14,13 @@ const VSCODE: &str = ".vscode/launch.json";
 
 // Keep values local. Only fixed field names and counts belong in the report.
 // Labels and file order cannot identify pairs. Different entries can even
-// point to the same target.
+// point to the same target. Sort by endpoint before optional fields.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
     kind: String,
-    tenant: Option<String>,
     server: Option<String>,
     name: String,
+    tenant: Option<String>,
     company: Option<String>,
 }
 
@@ -32,16 +32,10 @@ fn known(value: &str) -> Option<String> {
 
 type Choices = BTreeMap<(&'static str, bool), BTreeSet<Target>>;
 
-fn choices(file: &DebugConfigFile, key: &str) -> Result<Choices, ()> {
+fn choices(file: &DebugConfigFile) -> Result<Choices, ()> {
     let mut choices = Choices::new();
     for entry in &file.configs {
         let args = &entry.debug_args;
-        if args.get(key).is_some_and(|kind| kind != "al")
-            || args["disabled"] == true
-            || args["enabled"] == false
-        {
-            continue;
-        }
         let command = requested_command(args).map_err(|_| ())?;
         let request = match request_mode(command, args).map_err(|_| ())? {
             RequestMode::Launch => "launch",
@@ -65,9 +59,9 @@ fn choices(file: &DebugConfigFile, key: &str) -> Result<Choices, ()> {
         };
         let target = Target {
             kind: cfg.environment_type.to_ascii_lowercase(),
-            tenant: known(&cfg.tenant).filter(|tenant| on_prem || tenant != "default"),
             server,
             name: setting_segment("target", &known(name).ok_or(())?).map_err(|_| ())?,
+            tenant: known(&cfg.tenant).filter(|tenant| on_prem || tenant != "default"),
             company: if request == "launch" && cfg.launch_browser {
                 cfg.startup_company.as_deref().and_then(known)
             } else {
@@ -107,21 +101,21 @@ fn differences(a: &Target, b: &Target) -> Vec<&'static str> {
 }
 
 pub(super) fn compare(root: &Path) -> Vec<String> {
-    // find_launch_config deliberately selects one editor. launch_files reads
+    // find_launch_config deliberately selects one editor. active_launch_files reads
     // both independently and retains errors even when the other file worked.
     let mut notes = Vec::new();
     let mut editors = [None, None];
-    for file in launch_files(root) {
+    for file in active_launch_files(root) {
         let path = match &file {
             Ok(file) => &file.path,
             Err(error) => &error.path,
         };
-        let (index, source, key) = if path.ends_with(ZED) {
-            (0, ZED, "adapter")
+        let (index, source) = if path.ends_with(ZED) {
+            (0, ZED)
         } else {
-            (1, VSCODE, "type")
+            (1, VSCODE)
         };
-        match file.as_ref().ok().and_then(|file| choices(file, key).ok()) {
+        match file.as_ref().ok().and_then(|file| choices(file).ok()) {
             Some(targets) => editors[index] = Some(targets),
             None => notes.push(format!(
                 "Cannot read AL targets in {source}. Check the launch configuration."
@@ -143,14 +137,29 @@ pub(super) fn compare(root: &Path) -> Vec<String> {
             }
             continue;
         };
-        if left == right {
-            continue;
-        }
         let kind = if on_prem { "on-premises" } else { "cloud" };
         if left.len() > 1 || right.len() > 1 {
+            if left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| differences(a, b).is_empty())
+            {
+                continue;
+            }
+            // Set intersection is exact only when every choice specifies
+            // the same fields. An unknown company or tenant can match several.
+            let fields = |t: &Target| (t.tenant.is_some(), t.company.is_some());
+            let mut coverage = left.iter().chain(right).map(fields);
+            let shared = match coverage.next() {
+                Some(first) if coverage.all(|item| item == first) => {
+                    format!(", {} shared", left.intersection(right).count())
+                }
+                _ => String::new(),
+            };
             notes.push(format!(
-                "Multiple {kind} {request} targets: {} in {ZED}, {} in {VSCODE}, {} shared. Check the selected configuration in each editor.",
-                left.len(), right.len(), left.intersection(right).count()
+                "Multiple {kind} {request} targets: {} in {ZED}, {} in {VSCODE}{shared}. Check the selected configuration in each editor.",
+                left.len(), right.len()
             ));
         } else if let (Some(a), Some(b)) = (left.first(), right.first()) {
             let fields = differences(a, b);
@@ -200,6 +209,71 @@ mod tests {
             assert!(compare_files(zed, OTHER).is_empty(), "{zed}");
         }
         assert!(compare_files(LAUNCH, "").is_empty());
+    }
+
+    #[test]
+    fn inactive_entries_cannot_hide_an_active_mismatch() {
+        for extra in [
+            r#"{"adapter":"al","disabled":true}"#,
+            r#"{"adapter":"al","enabled":false,"port":"invalid"}"#,
+            r#"{"adapter":"other","environmentType":"development"}"#,
+        ] {
+            let zed = format!(
+                r#"[ // unrelated or disabled
+                {extra}, {{"adapter":"al","environmentType":"Sandbox"}},
+            ]"#
+            );
+            let vscode = format!(
+                r#"{{"configurations":[
+                {}, {{"type":"al","environmentType":"Sandbox","environmentName":"Other"}}
+            ]}}"#,
+                extra.replace("adapter", "type")
+            );
+            let expected = [
+                ".zed/debug.json and .vscode/launch.json differ for cloud launch: environmentName.",
+            ];
+            assert_eq!(compare_files(&zed, OTHER), expected);
+            assert_eq!(compare_files(LAUNCH, &vscode), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_active_entries_still_prevent_comparison() {
+        let zed = r#"[{"adapter":"al","environmentType":"Sandbox"},{"adapter":"al"}]"#;
+        let vscode = r#"{"configurations":[{"type":"al","environmentType":"Sandbox"},
+            {"type":"al","environmentType":"private value"}]}"#;
+        assert_eq!(
+            compare_files(zed, OTHER),
+            ["Cannot read AL targets in .zed/debug.json. Check the launch configuration."]
+        );
+        assert_eq!(
+            compare_files(LAUNCH, vscode),
+            ["Cannot read AL targets in .vscode/launch.json. Check the launch configuration."]
+        );
+    }
+
+    #[test]
+    fn multiple_targets_compare_only_known_optional_fields() {
+        let zed = r#"[
+            {"adapter":"al","environmentType":"Sandbox","environmentName":"East","startupCompany":"Private A"},
+            {"adapter":"al","environmentType":"Sandbox","environmentName":"West","startupCompany":"Private B"}
+        ]"#;
+        let vscode = r#"{"configurations":[
+            {"type":"al","environmentType":"Sandbox","environmentName":"West"},
+            {"type":"al","environmentType":"Sandbox","environmentName":"East"}
+        ]}"#;
+        assert!(compare_files(zed, vscode).is_empty());
+        let tenants = zed
+            .replace("startupCompany", "tenant")
+            .replace("Private A", "z.example")
+            .replace("Private B", "a.example");
+        assert!(compare_files(&tenants, vscode).is_empty());
+        let partial = compare_files(zed, &vscode.replace("East", "North"));
+        assert_eq!(partial.len(), 1);
+        assert!(!partial[0].contains("shared"));
+        assert!(!partial[0].contains("Private"));
+        let known = vscode.replace(r#""East""#, r#""East","startupCompany":"Private C""#);
+        assert_eq!(compare_files(zed, &known), partial);
     }
 
     #[test]
