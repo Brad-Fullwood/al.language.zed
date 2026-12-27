@@ -256,6 +256,13 @@ fn main() {
 }
 
 async fn run() {
+    // Only a standalone task can request this probe. No server mode, project
+    // setting or LSP command takes a path or arguments for it.
+    if env::args_os().skip(1).eq(["--check-task-cli"]) {
+        println!("{}", al_lsp::server::check_task_cli().await);
+        return;
+    }
+
     // Before the log file, the tracing registry and everything else: a client
     // runs this to decide whether an `al-lsp` it found on PATH matches it, and
     // that check must be cheap and must not touch the user's log directory.

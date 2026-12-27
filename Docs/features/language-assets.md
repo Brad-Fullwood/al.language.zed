@@ -67,18 +67,34 @@ resolve only once `al-explorer` is on `PATH`. Run `make install`, which copies `
 `al-lsp-*` version directory breaks on upgrade: the extension deletes other version directories when
 it installs a release (`prune_release_dirs` in `src/lib.rs`).
 
-Until that is done the task entries appear in the picker and fail with "command not found". The
-server looks for `al-explorer` when a project opens: on the `PATH` Zed gives it, and on Linux and
-macOS also through the login shell that runs the tasks. When neither has it, one message per user
-gives the install step for the platform and shell and a button that opens the
-report described below. The task **AL: Doctor** is an `al-explorer`
+When a project opens, the server checks its own `PATH` without launching a shell or the CLI.
+If it cannot find `al-explorer`, one message per user gives the install step and a button to
+open the report. The task **AL: Doctor** is an `al-explorer`
 command too, so a new install starts with the code action of the same name in an AL file
 (`al.doctor`). It opens a report about the server, the project, ALTool, the .NET SDK, the index and
 `al-explorer`, with the install step for what is missing. Remove `al-lsp/.explorer-notice-shown` in
 the user data folder to see the message again.
 
-The same operations are also available without `PATH` through LSP commands (`al.downloadSymbols`,
+The AL tasks also have alternatives that work without `PATH` through LSP commands (`al.downloadSymbols`,
 `al.compile`, …) and the resolved **AL Tools** MCP server, neither of which needs the sidecar.
+
+### Check the task CLI version
+
+Your task shell can add directories to `PATH` or change their order. To check the executable
+that a task finds, use the same Zed worktree and task shell as the AL tasks.
+
+1. Open the **AL: Doctor** code action. Copy the absolute `al-lsp` path on the language server line.
+2. In Zed's task picker, run that path with `--check-task-cli` as a one-off command. For example,
+   in a POSIX shell use `'/path with spaces/al-lsp' --check-task-cli`. In PowerShell use
+   `& 'C:\path with spaces\al-lsp.exe' --check-task-cli`. Substitute the trusted path from step 1.
+3. Compare the reported `al-explorer` path and version with the expected server release.
+
+Only run this check if you trust the task's `PATH`. It runs the first executable on absolute
+PATH entries with `--version` and waits up to three seconds. It skips shell aliases, functions
+and relative directories. On Windows it reports a selected batch file without running it.
+A missing CLI, a timeout and an unavailable version have separate messages. Older CLIs can
+reject `--version`. The check never falls back to a daemon command. A difference is advisory,
+and a match cannot prove identical builds or protocol compatibility.
 
 ## Snippets
 

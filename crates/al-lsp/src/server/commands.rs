@@ -778,12 +778,12 @@ pub(super) async fn doctor(
     workspace: Arc<al_workspace::Workspace>,
     client: &tower_lsp::Client,
 ) -> Result<serde_json::Value, String> {
-    let explorer = super::first_check::find_explorer().await;
+    let explorer = super::first_check::find_explorer();
     let report = tokio::task::spawn_blocking(move || crate::toolchain::doctor(&workspace))
         .await
         .map_err(|error| format!("al.doctor worker failed: {error}"))?;
     let executable = std::env::current_exe().unwrap_or_default();
-    let text = super::first_check::doctor_text(&report, &executable, &explorer);
+    let text = super::first_check::doctor_text(&report, &executable, explorer.as_deref());
     // One file per project, so two open projects keep their own report.
     let root = report.project.map(|project| project.root);
     let name = report_file_name("doctor", &short_hash(root.as_deref().unwrap_or_default()));

@@ -280,22 +280,47 @@ pub fn launch_file_paths(project_root: &Path) -> [PathBuf; 2] {
 /// fails to parse is an `Err` entry beside the others.
 #[must_use]
 pub fn launch_files(project_root: &Path) -> Vec<Result<DebugConfigFile, LaunchConfigError>> {
+    launch_files_with(project_root, is_al_debug_config)
+}
+
+/// Doctor compares only active AL choices. Apply this restriction before
+/// deserialization so disabled or other-adapter settings cannot fail the file.
+/// Discovery and trust still use the full set from [`launch_files`].
+#[must_use]
+pub fn active_launch_files(project_root: &Path) -> Vec<Result<DebugConfigFile, LaunchConfigError>> {
+    launch_files_with(project_root, |value, key| {
+        value.get(key).is_none_or(|kind| kind == "al")
+            && value["disabled"] != true
+            && value["enabled"] != false
+            && is_al_debug_config(value, key)
+    })
+}
+
+type EntryFilter = fn(&serde_json::Value, &str) -> bool;
+
+fn launch_files_with(
+    project_root: &Path,
+    include: EntryFilter,
+) -> Vec<Result<DebugConfigFile, LaunchConfigError>> {
     let [zed, vscode] = launch_file_paths(project_root);
     let parsers: [(PathBuf, ParseLaunchFile); 2] = [
-        (zed, parse_zed_debug_file),
-        (vscode, parse_vscode_launch_file),
+        (zed, parse_zed_debug_file_with),
+        (vscode, parse_vscode_launch_file_with),
     ];
     parsers
         .into_iter()
         .filter_map(|(path, parse)| match launch_file_exists(&path) {
             Ok(false) => None,
-            Ok(true) => Some(parse(&path).map_err(|error| LaunchConfigError::new(&path, error))),
+            Ok(true) => {
+                Some(parse(&path, include).map_err(|error| LaunchConfigError::new(&path, error)))
+            }
             Err(error) => Some(Err(error)),
         })
         .collect()
 }
 
-type ParseLaunchFile = fn(&Path) -> Result<DebugConfigFile, Box<dyn std::error::Error>>;
+type ParseLaunchFile =
+    fn(&Path, EntryFilter) -> Result<DebugConfigFile, Box<dyn std::error::Error>>;
 
 fn launch_file_exists(path: &Path) -> Result<bool, LaunchConfigError> {
     match std::fs::metadata(path) {
@@ -552,6 +577,13 @@ fn is_snapshot_replay_only(value: &serde_json::Value) -> bool {
 }
 
 fn parse_zed_debug_file(path: &Path) -> Result<DebugConfigFile, Box<dyn std::error::Error>> {
+    parse_zed_debug_file_with(path, is_al_debug_config)
+}
+
+fn parse_zed_debug_file_with(
+    path: &Path,
+    include: EntryFilter,
+) -> Result<DebugConfigFile, Box<dyn std::error::Error>> {
     let content = read_launch_file_capped(path)?;
     let clean = strip_json_comments(&content);
     let configs_raw: Vec<serde_json::Value> = serde_json::from_str(&clean)?;
@@ -559,7 +591,7 @@ fn parse_zed_debug_file(path: &Path) -> Result<DebugConfigFile, Box<dyn std::err
     let configs: Vec<BcServerConfig> = configs_raw
         .into_iter()
         .enumerate()
-        .filter(|(_, debug_args)| is_al_debug_config(debug_args, "adapter"))
+        .filter(|(_, debug_args)| include(debug_args, "adapter"))
         .map(|(index, debug_args)| {
             let config: ZedDebugConfigJson = serde_json::from_value(debug_args.clone())
                 .map_err(|error| format!("configuration {index}: {error}"))?;
@@ -575,6 +607,13 @@ fn parse_zed_debug_file(path: &Path) -> Result<DebugConfigFile, Box<dyn std::err
 }
 
 fn parse_vscode_launch_file(path: &Path) -> Result<DebugConfigFile, Box<dyn std::error::Error>> {
+    parse_vscode_launch_file_with(path, is_al_debug_config)
+}
+
+fn parse_vscode_launch_file_with(
+    path: &Path,
+    include: EntryFilter,
+) -> Result<DebugConfigFile, Box<dyn std::error::Error>> {
     let content = read_launch_file_capped(path)?;
     let clean = strip_json_comments(&content);
     let raw_value: serde_json::Value = serde_json::from_str(&clean)?;
@@ -587,7 +626,7 @@ fn parse_vscode_launch_file(path: &Path) -> Result<DebugConfigFile, Box<dyn std:
     let configs: Vec<BcServerConfig> = raw_configs
         .into_iter()
         .enumerate()
-        .filter(|(_, debug_args)| is_al_debug_config(debug_args, "type"))
+        .filter(|(_, debug_args)| include(debug_args, "type"))
         .map(|(index, debug_args)| {
             let config: VsCodeLaunchConfigJson = serde_json::from_value(debug_args.clone())
                 .map_err(|error| format!("configuration {index}: {error}"))?;
@@ -1063,6 +1102,24 @@ mod tests {
         let vscode = files[1].as_ref().unwrap_err();
         assert!(vscode.path.ends_with(".vscode/launch.json"));
         assert!(vscode.message.contains("Bogus"), "{}", vscode.message);
+    }
+
+    #[test]
+    fn active_filter_does_not_change_launch_discovery() {
+        let dir = make_tempdir("active-filter");
+        std::fs::create_dir_all(dir.join(".zed")).unwrap();
+        std::fs::write(
+            dir.join(".zed/debug.json"),
+            r#"[{"adapter":"al","disabled":true},{"environmentType":"Sandbox"}]"#,
+        )
+        .unwrap();
+
+        assert!(find_launch_config(&dir).is_err());
+        assert!(launch_files(&dir)[0].is_err());
+        let active = active_launch_files(&dir);
+        let configs = &active[0].as_ref().unwrap().configs;
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].environment_type, EnvironmentType::Sandbox);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Standard route checked: the `AL: Doctor` task. It runs `al-explorer` by
 //! name, and a Zed task cannot address the copy the extension downloaded, so
 //! it fails with "command not found" exactly when a new user needs it. The
-//! report here needs no `al-explorer` and says whether the tasks will find one.
+//! report here needs no `al-explorer`. Only the explicit task checks its version.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -15,34 +15,11 @@ const RELEASES: &str = "https://github.com/Brad-Fullwood/al.language.zed/release
 /// The title of the code action and of the button on the notice.
 pub(crate) const DOCTOR: &str = "AL: Doctor";
 
-/// The longest the login shell may take to answer. Its start files run first.
-#[cfg(unix)]
-const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Where a task would find `al-explorer`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExplorerOnPath {
-    At(PathBuf),
-    /// Only this shell's start files put it on `PATH`.
-    ThroughShell(String),
-    Missing,
-}
-
-/// Look where a task looks: on the `PATH` Zed gave this server, which is the
-/// one it gives a task, then through the user's shell, which runs the task and
-/// can extend `PATH` in its start files.
-pub(crate) async fn find_explorer() -> ExplorerOnPath {
+/// Startup and Doctor inspect the server's PATH without running a shell.
+/// The explicit probe inherits PATH from the actual Zed task instead.
+pub(crate) fn find_explorer() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(found) = search(&path, &executable_names()) {
-        return ExplorerOnPath::At(found);
-    }
-    #[cfg(unix)]
-    if let Some(shell) = std::env::var_os("SHELL").filter(|shell| !shell.is_empty()) {
-        if shell_finds_explorer(&shell).await {
-            return ExplorerOnPath::ThroughShell(shell.to_string_lossy().into_owned());
-        }
-    }
-    ExplorerOnPath::Missing
+    search(&path, &executable_names())
 }
 
 /// The file names `al-explorer` can have. Windows takes the extensions of
@@ -66,7 +43,7 @@ fn windows_names(extensions: &str) -> Vec<String> {
     extensions
         .split(';')
         .map(str::trim)
-        .filter(|extension| !extension.is_empty())
+        .filter(|extension| extension.starts_with('.') && !extension.contains(['/', '\\']))
         .map(|extension| format!("al-explorer{}", extension.to_ascii_lowercase()))
         .collect()
 }
@@ -82,9 +59,16 @@ fn search(path: &OsStr, names: &[String]) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // Mode bits alone cannot tell whether this user can execute the file.
+    // SAFETY: name is a live, nul-terminated path for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -92,33 +76,101 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// `command -v` is in POSIX shells and in fish. The shell is started as a
-/// login and interactive one, as Zed does, so every start file is read.
-#[cfg(unix)]
-async fn shell_finds_explorer(shell: &OsStr) -> bool {
-    let mut command = tokio::process::Command::new(shell);
-    command
-        .args(["-l", "-i", "-c", "command -v al-explorer"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    // An interactive shell takes over the terminal of its session. In a session
-    // of its own it has none to take.
-    // SAFETY: `setsid` is async-signal-safe and allocates nothing.
-    unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-    let Ok(mut child) = command.spawn() else {
-        return false;
+/// Called only by the standalone `al-lsp --check-task-cli` invocation.
+/// A server-side login shell cannot reproduce a task's shell settings.
+pub async fn check_task_cli() -> String {
+    let expected = al_protocol::identity::DAEMON_VERSION;
+    let header = format!("Expected release: {expected}");
+    let Some(path) = find_explorer() else {
+        return format!(
+            "{header}\nal-explorer not found on the task PATH (absolute entries only)."
+        );
     };
-    matches!(
-        tokio::time::timeout(SHELL_TIMEOUT, child.wait()).await,
-        Ok(Ok(status)) if status.success()
+    let display = al_project::trust::escape_controls(&path.to_string_lossy());
+    let header = format!("{header}\nTask CLI: {display}");
+    // Windows can resolve batch files through PATHEXT. Do not invoke cmd.exe.
+    if cfg!(windows)
+        && !matches!(
+            path.extension().and_then(OsStr::to_str),
+            Some("exe" | "com")
+        )
+    {
+        return format!("{header}\nCLI present, version unavailable for a shell script.");
+    }
+    let version = match cli_version(&path).await {
+        Err(_) => return format!("{header}\nCLI present, --version timed out after 3 seconds."),
+        Ok(None) => {
+            return format!(
+                "{header}\nCLI present, version unavailable. Older releases may reject --version."
+            )
+        }
+        Ok(Some(version)) => version,
+    };
+    let comparison = if version == expected {
+        "matches the server release"
+    } else if al_symbols::model::version_at_least(&version, expected) {
+        "newer than the server release"
+    } else {
+        "older than the server release"
+    };
+    format!(
+        "{header}\nal-explorer {version} {comparison}.\n\
+         This comparison is advisory. It cannot establish build identity or protocol compatibility."
     )
+}
+
+async fn cli_version(path: &Path) -> Result<Option<String>, tokio::time::error::Elapsed> {
+    let mut command = tokio::process::Command::new(path);
+    // kill_on_drop covers only the direct child. A wrapper can start helpers
+    // that inherit its output pipe and keep the probe waiting for EOF.
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok(mut child) = command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let timeout = std::time::Duration::from_secs(3);
+    let result = tokio::time::timeout(timeout, read_cli_version(&mut child)).await;
+    // On timeout or an aborted read, signal the private group before reaping
+    // its leader. After a completed wait Tokio clears the id, which may be reused.
+    #[cfg(unix)]
+    if let Some(group) = child.id().filter(|&id| id > 1) {
+        // SAFETY: process_group(0) made this child the leader of its own group.
+        unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+    }
+    result
+}
+
+/// Clap prints one product name and a numeric release. Cap the read before
+/// waiting and never echo arbitrary stdout or error text from PATH.
+async fn read_cli_version(child: &mut tokio::process::Child) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut output = String::new();
+    child
+        .stdout
+        .take()?
+        .take(257)
+        .read_to_string(&mut output)
+        .await
+        .ok()?;
+    if output.len() > 256 || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    let version = output.trim().strip_prefix("al-explorer ")?;
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.parse::<u64>().ok()?.to_string() != part {
+            return None;
+        }
+    }
+    parts.next().is_none().then(|| version.to_owned())
 }
 
 /// How to put `al-explorer` on `PATH` on this machine.
@@ -164,18 +216,14 @@ fn instruction_for(os: &str, arch: &str, shell: &str) -> String {
 /// The one notice about a missing `al-explorer`.
 pub(crate) fn missing_explorer_notice() -> String {
     format!(
-        "The AL tasks and the run buttons beside tests need al-explorer on PATH, and it is not \
-         there. {} The code action \"{DOCTOR}\" in an AL file repeats this check.",
+        "The server PATH has no al-explorer. The task shell may add it. \
+         Open \"{DOCTOR}\" for the optional task check. Install only if needed. {}",
         install_instruction()
     )
 }
 
 /// What `AL: Doctor` shows.
-pub(crate) fn doctor_text(
-    report: &DoctorReport,
-    server: &Path,
-    explorer: &ExplorerOnPath,
-) -> String {
+pub(crate) fn doctor_text(report: &DoctorReport, server: &Path, explorer: Option<&Path>) -> String {
     let mut lines = vec![DOCTOR.to_string(), String::new()];
     let mut line = |ok: bool, text: String| {
         lines.push(format!("{} {text}", if ok { "[OK]" } else { "[!!]" }));
@@ -185,7 +233,7 @@ pub(crate) fn doctor_text(
         format!(
             "Language server {}, {}",
             al_protocol::identity::DAEMON_VERSION,
-            server.display()
+            al_project::trust::escape_controls(&server.to_string_lossy())
         ),
     );
     match &report.project {
@@ -227,22 +275,29 @@ pub(crate) fn doctor_text(
         ),
     );
     match explorer {
-        ExplorerOnPath::At(path) => line(
+        Some(path) => line(
             true,
-            format!("al-explorer for tasks and run buttons, {}", path.display()),
+            format!(
+                "al-explorer on the server PATH, {}",
+                al_project::trust::escape_controls(&path.to_string_lossy())
+            ),
         ),
-        ExplorerOnPath::ThroughShell(shell) => line(
-            true,
-            format!("al-explorer for tasks and run buttons, on the PATH {shell} sets"),
-        ),
-        ExplorerOnPath::Missing => line(
+        None => line(
             false,
             format!(
-                "al-explorer is not on PATH, so AL tasks and the run buttons beside tests end \
-                 with \"command not found\". {}",
+                "al-explorer is not on PATH for the server. Install only if needed. {}",
                 install_instruction()
             ),
         ),
+    }
+    lines.push(
+        "[info] The task shell may have a different PATH. To check it, run the language server \
+         path above with --check-task-cli as a Zed task. This runs al-explorer --version. \
+         Only do this on a trusted PATH."
+            .into(),
+    );
+    for note in &report.launch_targets {
+        lines.push(format!("[info] {note}"));
     }
     lines.push(String::new());
     lines.join("\n")
@@ -271,6 +326,7 @@ mod tests {
             toolchain: None,
             toolchain_validation: None,
             project: None,
+            launch_targets: Vec::new(),
             dotnet_version: Some("8.0.100".to_string()),
             indexed_symbols: 0,
             workspace_files: 0,
@@ -354,9 +410,19 @@ mod tests {
     }
 
     #[test]
+    fn launch_differences_are_informational() {
+        let mut report = report();
+        report
+            .launch_targets
+            .push("Different environmentName.".into());
+        let text = doctor_text(&report, Path::new("al-lsp"), None);
+        assert!(text.contains("[info] Different environmentName."));
+    }
+
+    #[test]
     fn the_report_names_what_is_missing_and_what_is_there() {
         let server = Path::new("managed/al-lsp");
-        let missing = doctor_text(&report(), server, &ExplorerOnPath::Missing);
+        let missing = doctor_text(&report(), server, None);
         assert!(
             missing.contains("[!!] al-explorer is not on PATH"),
             "{missing}"
@@ -369,8 +435,7 @@ mod tests {
         assert!(missing.contains("[OK] .NET SDK 8.0.100"), "{missing}");
         assert!(missing.contains("managed/al-lsp"), "{missing}");
 
-        let found = ExplorerOnPath::At(PathBuf::from("bin/al-explorer"));
-        let found = doctor_text(&report(), server, &found);
+        let found = doctor_text(&report(), server, Some(Path::new("bin/al-explorer")));
         assert!(found.contains("[OK] al-explorer"), "{found}");
         assert!(!found.contains(RELEASES), "{found}");
     }

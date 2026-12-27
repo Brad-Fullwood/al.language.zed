@@ -273,6 +273,56 @@ fn download_source_display_names() {
 }
 
 #[test]
+fn missing_symbol_prompt_does_not_promise_a_newer_preview_will_match() {
+    let dependency = al_project::project::AppDependency {
+        id: "app-a".into(),
+        name: "Freight Rates".into(),
+        publisher: "Orchard".into(),
+        version: "2.3-preview".into(),
+    };
+    let mut package = al_symbols::model::SymbolPackage {
+        app_id: dependency.id.clone(),
+        name: dependency.name.clone(),
+        publisher: dependency.publisher.clone(),
+        version: "2.4.0.0".into(),
+        objects: vec![],
+        object_count: 0,
+    };
+    let missing = missing_dependencies(
+        std::slice::from_ref(&dependency),
+        std::slice::from_ref(&package),
+    );
+    assert_eq!(missing.len(), 1);
+    package.version = "2.3-PREVIEW".into();
+    assert!(package.satisfies_dependency(&dependency));
+    assert_eq!(
+        missing_symbol_prompt(&missing),
+        "AL project has 1 missing symbol package. app.json requests Freight Rates 2.3-preview. Download now?"
+    );
+}
+
+#[test]
+fn missing_symbol_prompt_limits_manifest_text_to_the_first_dependency() {
+    let first = al_project::project::AppDependency {
+        id: "app-a".into(),
+        name: format!("Freight\n{}", "é".repeat(200)),
+        publisher: "Orchard".into(),
+        version: "2.3.0.0\r".into(),
+    };
+    let second = al_project::project::AppDependency {
+        id: "app-b".into(),
+        name: "Other package".into(),
+        ..first.clone()
+    };
+    let message = missing_symbol_prompt(&[first, second]);
+    assert!(message
+        .starts_with("AL project has 2 missing symbol packages. app.json requests Freight\\n"));
+    assert!(message.ends_with("… 2.3.0.0\\r. Download now?"));
+    assert!(!message.contains("Other package"));
+    assert_eq!(message.lines().count(), 1);
+}
+
+#[test]
 fn dependency_check_does_not_treat_one_cached_package_as_all_dependencies() {
     let dependencies = vec![
         al_project::project::AppDependency {
