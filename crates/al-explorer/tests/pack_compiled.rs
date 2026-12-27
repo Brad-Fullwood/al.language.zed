@@ -95,6 +95,55 @@ fn installed_task_uses_the_active_app_and_preserves_existing_files() {
 }
 
 #[test]
+fn bytecode_task_cannot_mistake_a_previous_mixed_build_for_its_output() {
+    let tasks: Vec<Value> =
+        serde_json::from_str(include_str!("../../../languages/al/tasks.json")).unwrap();
+    let strict = tasks
+        .iter()
+        .find(|t| t["tags"] == json!(["al-pack-bytecode"]))
+        .expect("Zed should offer the bytecode-only mode");
+    assert_eq!(strict["label"], "AL: Build Compiled App (Require Bytecode)");
+    assert_eq!(strict["cwd"], "$ZED_DIRNAME");
+    assert_eq!(strict["command"], "al-explorer");
+    assert_eq!(
+        strict["args"],
+        json!(["pack-compiled", "--require-bytecode"])
+    );
+    let args: Vec<_> = strict["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("app with spaces");
+    project(&root);
+    let src = root.join("src");
+    let file = src.join("Sample.al");
+    let integer = fs::read_to_string(&file).unwrap();
+    fs::write(&file, integer.replace("Integer", "Decimal")).unwrap();
+    let mixed = run(&src, &["pack-compiled"]);
+    assert!(mixed.status.success(), "{mixed:?}");
+    let previous = root.join(format!("output/{ID}_1.2.3.4.compiled.app"));
+    let saved = fs::read(&previous).unwrap();
+    let output = root.join(format!("output/{ID}_1.2.3.4.bytecode.app"));
+    let refused = run(&src, &args);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("inspectable AL expressions"));
+    assert!(!output.exists());
+
+    fs::write(file, integer).unwrap();
+    let built = run(&src, &args);
+    assert!(built.status.success(), "{built:?}");
+    assert!(String::from_utf8_lossy(&built.stdout).contains("1 bytecode, 0 typed"));
+    let artifact = fs::read(&output).unwrap();
+    assert_eq!(run(&src, &args).status.code(), Some(1));
+    assert_eq!(fs::read(output).unwrap(), artifact);
+    assert_eq!(fs::read(previous).unwrap(), saved);
+}
+
+#[test]
 fn json_describes_a_standard_package_with_generated_source_and_public_symbols() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();

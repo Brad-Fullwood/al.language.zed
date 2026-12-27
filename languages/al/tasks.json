@@ -19,6 +19,13 @@
     "tags": ["al-pack-compiled"]
   },
   {
+    "label": "AL: Build Compiled App (Require Bytecode)",
+    "command": "al-explorer",
+    "args": ["pack-compiled", "--require-bytecode"],
+    "cwd": "$ZED_DIRNAME",
+    "tags": ["al-pack-bytecode"]
+  },
+  {
     "label": "AL: Debug Start",
     "command": "al-explorer",
     "args": ["debug", "start", "--ask-tenant"],

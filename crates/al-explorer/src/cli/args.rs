@@ -504,7 +504,7 @@ Examples:
         /// Directory containing app.json (default: discover from the working directory)
         #[arg(short, long)]
         project: Option<std::path::PathBuf>,
-        /// New .app file (default: output/ID_VERSION.compiled.app under the project)
+        /// New .app file (default: output/ID_VERSION.compiled.app, or .bytecode.app with --require-bytecode)
         #[arg(short, long, visible_alias = "output")]
         out: Option<std::path::PathBuf>,
         /// Require at least one procedure and bytecode for every procedure and trigger.

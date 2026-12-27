@@ -181,12 +181,78 @@ impl<'a> Program<'a> {
         Some(())
     }
 
+    fn counted_loop(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
+        let field = |name: &str| n.child_by_field_name(name);
+        if self.text(field("assign")?) != ":=" {
+            return None;
+        }
+        let counter = self.slot(field("iterator")?)?;
+        let (in_range, can_step, step) = match field("direction")?.kind() {
+            "kw_to" => (Le, Lt, Add),
+            "kw_downto" => (Ge, Gt, Sub),
+            _ => return None,
+        };
+
+        // Only a signed literal can be reused as an immediate without
+        // resampling a mutable stop expression. The server fixtures do not
+        // establish behaviour when stepping past the Integer limits.
+        let text = self.text(field("to")?);
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text).trim_start();
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let magnitude = digits.parse::<i32>().ok()?;
+        let stop = if text.starts_with('-') {
+            -magnitude
+        } else {
+            magnitude
+        };
+        if stop == i32::MAX && step == Add {
+            return None;
+        }
+
+        // runtime_server.txt stmt.for.empty, stmt.for.after, stmt.for.downto:
+        // assign the start even for an empty range and never advance beyond
+        // the final in-range value. A back edge goes straight to the body.
+        self.expression(&[field("from")?], 0)?;
+        self.code.extend([
+            (Store, counter),
+            (Load, counter),
+            (Push, stop),
+            (in_range, 0),
+        ]);
+        let body = self.code.len();
+        if let Some(statement) = field("body") {
+            self.statement(statement, depth + 1)?;
+        }
+        // All accepted writes, including nested loops, use Store. No var
+        // aliases or calls can mutate the counter behind the evaluator.
+        if self.code[body..].contains(&(Store, counter)) {
+            return None;
+        }
+        self.code
+            .extend([(Load, counter), (Push, stop), (can_step, 0)]);
+        let advance = self.code.len();
+        self.code.extend([
+            (Load, counter),
+            (Push, 1),
+            (step, 0),
+            (Store, counter),
+            (Jump, body as i32 + 1),
+        ]);
+        let after = self.code.len() as i32 + 1;
+        self.code[body - 1].1 = after;
+        self.code[advance - 1].1 = after;
+        Some(())
+    }
+
     fn statement(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
         if depth > 48 {
             return None;
         }
         let field = |name: &str| n.child_by_field_name(name);
         match n.kind() {
+            "for_statement" => self.counted_loop(n, depth)?,
             "statement" => self.statement(only(n)?, depth + 1)?,
             "begin_end_block" | "statement_list" => {
                 for part in children(n) {
@@ -526,6 +592,74 @@ mod tests {
                 check(&format!("procedure F(A: Integer; B: Integer): Integer var PcNo: Integer; {vars} {body};"), |_, _| {});
             },
         );
+    }
+
+    #[test]
+    fn counted_loops_bind_start_and_check_before_advancing() {
+        for (from, direction, stop, range, guard, step) in [
+            (1_i32, "to", 3, Le, Lt, Add),
+            (5, "downto", 3, Ge, Gt, Sub),
+            (5, "to", 3, Le, Lt, Add),
+            (1, "downto", 3, Ge, Gt, Sub),
+            (-2, "downto", -2, Ge, Gt, Sub),
+        ] {
+            let proc = format!(
+                "procedure F(StartAt: Integer): Integer var I, S: Integer;
+                begin for I := StartAt + ({from}) {direction} {stop} do S += I; exit(I); end;"
+            );
+            check(&proc, |block, source| {
+                let p = Program::build(block, source).unwrap();
+                let mut expected = vec![(Load, 1), (Push, from.abs())];
+                if from < 0 {
+                    expected.push((Neg, 0));
+                }
+                expected.push((Add, 0));
+                let first = expected.len() as i32 + 5;
+                let after = first + 12;
+                expected.extend([
+                    (Store, 2),
+                    (Load, 2),
+                    (Push, stop),
+                    (range, after),
+                    (Load, 3),
+                    (Load, 2),
+                    (Add, 0),
+                    (Store, 3),
+                    (Load, 2),
+                    (Push, stop),
+                    (guard, after),
+                    (Load, 2),
+                    (Push, 1),
+                    (step, 0),
+                    (Store, 2),
+                    (Jump, first),
+                    (Load, 2),
+                    (Return, 0),
+                ]);
+                assert_eq!(p.code, expected);
+            });
+        }
+    }
+
+    #[test]
+    fn counted_loops_reject_mutable_bounds_extremes_and_counter_writes() {
+        for header_and_body in [
+            "1 to S do S += I",
+            "1 to 2 + 3 do S += I",
+            "1 to 2147483647 do S += I",
+            "1 downto -2147483648 do S += I",
+            "1 to 3 do if S > 1 then i += 1",
+            "1 to 3 do for I := 2 downto 1 do S += I",
+            "1 to 3 do break",
+        ] {
+            let proc = format!(
+                "procedure F(): Integer var I, S: Integer;
+                begin for I := {header_and_body}; exit(I); end;"
+            );
+            check(&proc, |block, source| {
+                assert!(Program::build(block, source).is_none(), "{header_and_body}");
+            });
+        }
     }
 
     #[test]

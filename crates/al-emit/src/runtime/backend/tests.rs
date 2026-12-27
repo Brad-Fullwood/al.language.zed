@@ -402,6 +402,61 @@ fn bytecode_executes_post_test_loops_and_integer_compound_assignments() {
 }
 
 #[test]
+fn counted_loop_archive_preserves_empty_ranges_last_values_and_nested_exit() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            // The three stmt.for.* server fixtures keep the start for an empty
+            // range and the last visited value after a completed loop.
+            let inputs: [i64; 7] = [-2, -1, 0, 1, 2, 3, 5];
+            let ascending = inputs.map(|n| (n..=3).sum::<i64>() * 10 + n.max(3));
+            let descending = inputs.map(|n| (3..=n).sum::<i64>() * 10 + n.min(3));
+            let nested = inputs.map(|n| {
+                if n > 2 {
+                    return n;
+                }
+                let mut sum = 0;
+                for i in n..=2 {
+                    for j in (-1..=i).rev() {
+                        if j == 1 {
+                            return sum + 100;
+                        }
+                        sum += j;
+                    }
+                }
+                sum + 2
+            });
+            for (body, expected) in [
+                ("for PrivateI := Input to 3 do PrivateSum += PrivateI; exit(PrivateSum * 10 + PrivateI);", ascending),
+                ("for PrivateI := Input downto 3 do PrivateSum += PrivateI; exit(PrivateSum * 10 + PrivateI);", descending),
+                ("for PrivateI := Input to 2 do
+                     for PrivateJ := PrivateI downto -1 do begin
+                         if PrivateJ = 1 then exit(PrivateSum + 100);
+                         PrivateSum += PrivateJ;
+                     end;
+                  exit(PrivateSum + PrivateI);", nested),
+            ] {
+                let src = format!(
+                    "codeunit 50100 Probe {{
+                         procedure Score(Input: Integer): Integer
+                         var PrivateI, PrivateJ, PrivateSum: Integer;
+                         begin {body} end;
+                     }}"
+                );
+                let (dir, app) = project(&src);
+                let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+                assert_eq!((compiled, typed), (1, 0));
+                let generated = inspect(&bytes, &["PrivateI", "PrivateJ", "PrivateSum"]);
+                assert_eq!(execute(&generated, &inputs), expected, "{body}");
+                assert_eq!(execute(&src, &inputs), expected, "{body}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn typed_control_flow_preserves_repeat_case_and_early_exit() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)

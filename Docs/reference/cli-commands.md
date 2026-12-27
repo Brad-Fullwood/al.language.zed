@@ -113,7 +113,10 @@ and writes paths only inside the project it has loaded. See
 
 ### Compiled apps with generated AL
 
-Open an AL file and run **AL: Build Compiled App (Generated AL)** in Zed, or run
+Open an AL file and choose **AL: Build Compiled App (Require Bytecode)** to
+require numeric instructions for every routine. **AL: Build Compiled App
+(Generated AL)** also accepts routines that need typed AL expressions.
+Both tasks use the app containing the active file. The CLI accepts the same options.
 
 ```sh
 al-explorer pack-compiled
@@ -144,7 +147,11 @@ The CLI reports two counts, including triggers. The default Zed task allows both
   instructions and generated AL that executes them. These procedures return an
   Integer and use Integer parameters and locals. Supported operations include
   `div`, `mod`, `+=`, `-=`, `*=`, comparisons, `if`, `while` and `repeat…until`.
-  Decimal division, calls and `var` parameters require typed AL.
+  Integer `for … to` and `for … downto` loops can use a signed literal end
+  value, provided the body leaves the counter alone. The compiler refuses
+  an ascending loop ending at 2147483647 or a literal outside the supported
+  range of −2147483647 to 2147483647. Decimal division, calls and `var`
+  parameters require typed AL.
 - `typedProcedures` counts routines whose generated control flow can retain
   individual AL expressions, including formulas.
 
@@ -160,7 +167,10 @@ Microsoft's runtime packages use a separate on-premises format. The manifest's
 `resourceExposurePolicy` controls access in Business Central and cannot remove
 files from an archive.
 
-By default the project gets `output/<app-id>_<version>.compiled.app`. Use `--out`
+The bytecode task and `--require-bytecode` write to
+`output/<app-id>_<version>.bytecode.app`. The default task writes to
+`output/<app-id>_<version>.compiled.app`. The separate paths keep an older mixed
+build distinct if the bytecode task refuses a new build. Use `--out`
 to choose a new file in an existing directory, relative to the working directory.
 An existing destination stays untouched. JSON success includes `backend`
 (`native-compiled`), `format` (`standard-app`), `sourceDisclosure`, `appId`, `version`,

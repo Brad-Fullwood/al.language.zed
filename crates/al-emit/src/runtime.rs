@@ -105,7 +105,14 @@ pub fn build_runtime_package_with_options(
     } else {
         let dir = project.join("output");
         check_output_dir(&dir)?;
-        dir.join(format!("{}_{}.compiled.app", app.id, app.version))
+        // A failed strict build must not point users at a previous mixed
+        // build of the same app version in the output folder.
+        let mode = if require_bytecode {
+            "bytecode"
+        } else {
+            "compiled"
+        };
+        dir.join(format!("{}_{}.{mode}.app", app.id, app.version))
     };
     match fs::symlink_metadata(&path) {
         Ok(_) => return Err(RuntimeError::output_exists()),
