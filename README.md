@@ -531,7 +531,7 @@ After a pull, click **Rebuild** on the AL extension in Zed's Extensions panel (o
    To build with `alc`, run that command and restart the language server.
 3. If the package folder (`.alpackages` unless `al.packageCachePath` names another) lacks
    a required version, the download prompt gives the missing package count and the first
-   missing dependency's name and minimum version from `app.json`.
+   missing dependency's name and version from `app.json`.
    "From NuGet" downloads the packages there from the NuGet feeds. "From Server" appears when the project has a launch configuration and downloads
    them from that Business Central environment. Until the packages are there, references to them
    stay unresolved. "AL: Download Symbols (NuGet)" and "AL: Download Symbols (Server)" do the same

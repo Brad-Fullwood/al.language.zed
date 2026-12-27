@@ -1120,7 +1120,7 @@ fn missing_symbol_prompt(deps: &[al_project::project::AppDependency]) -> String 
     if let Some(first) = deps.first() {
         if !first.name.trim().is_empty() && !first.version.trim().is_empty() {
             message.push_str(&format!(
-                " {} {} or later is required.",
+                " app.json requests {} {}.",
                 one_line(&first.name),
                 one_line(&first.version)
             ));

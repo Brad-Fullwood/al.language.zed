@@ -117,7 +117,7 @@ async fn open_dispatch_app(home: &std::path::Path, name: &str, id: &str) -> LspC
     let prompt = client.wait_for_prompt("From NuGet").await.unwrap();
     assert_eq!(
         prompt["message"],
-        "AL project has 1 missing symbol package. Freight Rates 2.3.0.0 or later is required. Download now?"
+        "AL project has 1 missing symbol package. app.json requests Freight Rates 2.3.0.0. Download now?"
     );
 
     let first = client

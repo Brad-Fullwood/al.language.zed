@@ -637,8 +637,8 @@ impl LspClient {
     /// Wait for `textDocument/publishDiagnostics` for `uri` and `version`, up to
     /// `timeout`.
     ///
-    /// Returns `true` if the diagnostic arrived, `false` on timeout or channel
-    /// close. Notifications consumed while waiting are buffered so tests can
+    /// Returns `true` if the diagnostic arrived, `false` on timeout or transport
+    /// failure. Requests are answered before buffering so tests can
     /// still inspect them via `drain_notifications`. Callers treat `false` as
     /// an assertion failure; it is never a successful test acknowledgement.
     async fn wait_for_diagnostics(
@@ -654,7 +654,10 @@ impl LspClient {
                     let is_our_diag = method == "textDocument/publishDiagnostics"
                         && params.get("uri").and_then(|v| v.as_str()) == Some(uri)
                         && params.get("version").and_then(|v| v.as_i64()) == Some(version.into());
-                    self.buffered_notifications.push((method, params));
+                    if let Err(error) = self.receive(method, params).await {
+                        tracing::error!(uri, %error, "wait_for_diagnostics: failed to answer server request");
+                        return false;
+                    }
                     if is_our_diag {
                         return true;
                     }
@@ -1565,6 +1568,74 @@ fn scopeguard_remove(
         }
     }
     Guard { pending, id }
+}
+
+#[cfg(all(test, unix))]
+mod prompt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn prompt_answered_during_initialization_is_not_answered_twice() {
+        check_prompt_reply(true).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_received_while_waiting_for_diagnostics_is_answered_once() {
+        check_prompt_reply(false).await;
+    }
+
+    async fn check_prompt_reply(answer_during_init: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let params = json!({"message": "Download now?", "actions": [{"title": "From NuGet"}]});
+        let prompt = json!({
+            "jsonrpc": "2.0", "id": "ask-7", "method": "window/showMessageRequest", "params": params
+        });
+        let uri = "file:///fixture/Route.al";
+        let diagnostics = json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "version": 1, "diagnostics": []}
+        });
+        let mut input = Vec::new();
+        send_message(&mut input, &prompt).await.unwrap();
+        send_message(&mut input, &diagnostics).await.unwrap();
+        std::fs::write(dir.path().join("input"), input).unwrap();
+
+        // Replay both frames in order and record every reply through EOF.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "cat input; cat > replies"])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = LspClient::from_transport(
+            child.stdin.take().unwrap(),
+            BufReader::new(child.stdout.take().unwrap()),
+            child,
+            dir.path().into(),
+        );
+        if answer_during_init {
+            let (method, params) = client.notifications.recv().await.unwrap();
+            client.receive(method, params).await.unwrap();
+        }
+        assert!(
+            client
+                .wait_for_diagnostics(uri, 1, diag_wait_timeout())
+                .await
+        );
+        let first = client.wait_for_prompt("From NuGet").await.unwrap();
+        let second = client.wait_for_prompt("From NuGet").await.unwrap();
+        drop(client.writer.take());
+        assert!(client.child.wait().await.unwrap().success());
+
+        let mut expected = Vec::new();
+        let reply = json!({"jsonrpc": "2.0", "id": "ask-7", "result": null});
+        send_message(&mut expected, &reply).await.unwrap();
+        assert_eq!(std::fs::read(dir.path().join("replies")).unwrap(), expected);
+        assert_eq!(first, params);
+        assert_eq!(second, params);
+    }
 }
 
 #[cfg(test)]
