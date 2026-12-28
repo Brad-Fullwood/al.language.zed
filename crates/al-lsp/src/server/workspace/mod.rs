@@ -122,6 +122,7 @@ struct StagedIndexes {
 }
 
 async fn stage_project_indexes(
+    workspace_root: &Path,
     project: &al_project::project::AlProject,
     controls: &InitControls,
     client: &Client,
@@ -131,6 +132,7 @@ async fn stage_project_indexes(
     // workspace. A failed reindex must not publish new source files
     // alongside the previous package/project generation.
     let source_root = project.root.clone();
+    let workspace_root = workspace_root.to_path_buf();
     // Waits for a blocking scan or load of an earlier reindex to finish. The guard
     // moves into the closure, so it is released when the closure returns, even if
     // this task was aborted.
@@ -151,12 +153,17 @@ async fn stage_project_indexes(
             }
         }
         let staged = al_source::file_index::FileIndex::new();
-        staged
-            .scan_reporting_in(
-                &source_root,
-                al_symbols::index_pool::index_pool().as_deref(),
-            )
-            .map(|(count, _)| (staged, count))
+        let pool = al_symbols::index_pool::index_pool();
+        // Discovery picks one project for commands and packages. When the
+        // editor opened its parent, source navigation spans the sibling apps.
+        let scan = if source_root.parent() == Some(workspace_root.as_path()) {
+            staged.scan_child_trees_in(&workspace_root, pool.as_deref(), |child| {
+                child == source_root || al_project::project::load_app_manifest(child).is_ok()
+            })
+        } else {
+            staged.scan_reporting_in(&source_root, pool.as_deref())
+        };
+        scan.map(|(count, _)| (staged, count))
     });
     let (staged_files, count) = match scan.await {
         Ok(Ok(staged)) => staged,
@@ -345,7 +352,8 @@ pub(crate) async fn initialize_workspace(
             // symbols load. Let a verified preview run through both stages.
             // select! drops it (and any publication guard) before the index
             // swap. A slow cache or client never delays readiness.
-            let staging = stage_project_indexes(&project, controls, &client, &session);
+            let staging =
+                stage_project_indexes(&workspace_root, &project, controls, &client, &session);
             let indexes = if let Some((startup, _)) = diagnostic_state
                 .as_ref()
                 .and_then(|state| state.startup.as_ref())

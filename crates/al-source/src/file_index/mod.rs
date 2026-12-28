@@ -661,7 +661,20 @@ impl FileIndex {
         root: &Path,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        self.scan_files(root, pool)
+        self.scan_files(root, pool, None)
+            .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
+    }
+
+    /// Scan only selected immediate child trees, without loose files at the root.
+    /// Repeated single-root scans prune each other's entries. One walk keeps
+    /// the file limit, publication order and skipped files workspace-wide.
+    pub fn scan_child_trees_in(
+        &self,
+        root: &Path,
+        pool: Option<&rayon::ThreadPool>,
+        include: impl Fn(&Path) -> bool,
+    ) -> Result<(usize, Vec<IndexGap>), ScanError> {
+        self.scan_files(root, pool, Some(&include))
             .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
     }
 
@@ -669,8 +682,9 @@ impl FileIndex {
         &self,
         root: &Path,
         pool: Option<&rayon::ThreadPool>,
+        children: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        let paths = collect_al_files(root)?;
+        let paths = collect_selected_files(root, children)?;
         let staged = stage_files(&paths, &self.racy)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
 
@@ -1690,6 +1704,13 @@ fn has_scanned_parent(root: &Path, path: &Path) -> bool {
 /// directory: consumers must be able to compare discovery results with the
 /// paths stored in the index.
 pub fn collect_al_files(root: &Path) -> Result<Vec<PathBuf>, ScanError> {
+    collect_selected_files(root, None)
+}
+
+fn collect_selected_files(
+    root: &Path,
+    children: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<Vec<PathBuf>, ScanError> {
     let mut directories = vec![root.to_path_buf()];
     let mut files = Vec::new();
 
@@ -1709,6 +1730,7 @@ pub fn collect_al_files(root: &Path) -> Result<Vec<PathBuf>, ScanError> {
             .collect::<Result<Vec<_>, _>>()?;
         entries.sort_unstable_by_key(std::fs::DirEntry::path);
 
+        let filter = children.filter(|_| directory == root);
         let mut child_directories = Vec::new();
         for entry in entries {
             let path = entry.path();
@@ -1720,11 +1742,14 @@ pub fn collect_al_files(root: &Path) -> Result<Vec<PathBuf>, ScanError> {
                 continue;
             }
             if file_type.is_dir() {
-                if is_skipped_directory(&entry.file_name().to_string_lossy()) {
+                if is_skipped_directory(&entry.file_name().to_string_lossy())
+                    || filter.is_some_and(|include| !include(&path))
+                {
                     continue;
                 }
                 child_directories.push(path);
-            } else if file_type.is_file()
+            } else if filter.is_none()
+                && file_type.is_file()
                 && path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("al"))

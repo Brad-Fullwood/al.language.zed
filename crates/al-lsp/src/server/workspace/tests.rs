@@ -1899,6 +1899,81 @@ async fn reindex_drops_pre_download_errors_before_the_native_fallback() {
 }
 
 #[tokio::test]
+async fn sibling_apps_share_one_source_index_but_keep_the_selected_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (i, folder) in [
+        "B",
+        "A",
+        ".hidden",
+        "node_modules",
+        "other/nested",
+        "broken",
+        "loose",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let app = root.join(folder);
+        std::fs::create_dir_all(&app).unwrap();
+        let manifest = json!({
+            "id": format!("00000000-0000-0000-0000-{i:012}"),
+            "name": folder, "publisher": "Test", "version": "1.0.0.0"
+        });
+        match *folder {
+            "loose" => (),
+            "broken" => std::fs::write(app.join("app.json"), "{").unwrap(),
+            _ => std::fs::write(app.join("app.json"), manifest.to_string()).unwrap(),
+        }
+        std::fs::write(
+            app.join("File.al"),
+            format!("codeunit {} App{i} {{ }}", 50100 + i),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("Loose.al"), "codeunit 50200 Loose { }").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("A"), root.join("Alias")).unwrap();
+
+    let selected = al_project::project::find_project(root).unwrap().root;
+    let service = test_server();
+    let server = service.inner();
+    let scan = || async {
+        initialize_workspace(
+            Arc::clone(&server.workspace),
+            server.client.clone(),
+            Some(Url::from_directory_path(root).unwrap()),
+            None,
+            None,
+            &server.init_controls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            server.workspace.project.read().await.as_ref().unwrap().root,
+            selected
+        );
+        let mut names: Vec<_> = handle_workspace_symbol(&server.workspace, "")
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(scan().await, ["App0", "App1"]);
+    server
+        .workspace
+        .documents
+        .open(
+            Url::from_file_path(root.join("B/File.al")).unwrap(),
+            "codeunit 50100 Unsaved { }".to_string(),
+        )
+        .unwrap();
+    assert_eq!(scan().await, ["App1", "Unsaved"]);
+}
+
+#[tokio::test]
 async fn successful_reindex_reapplies_unsaved_open_documents_at_commit() {
     let root = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(
