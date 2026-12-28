@@ -18,6 +18,28 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    /// Register before reading. A newer batch removes its registration on
+    /// completion, so a missing entry at publication must also lose.
+    pub(super) fn register_inferred(&self, server: &super::AlServer, number: u64) {
+        if self.inferred.is_empty() {
+            return;
+        }
+        let mut watched = server
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, manifest) in &self.inferred {
+            // Cancellation may already have dropped the manifest registration.
+            if watched.1.get(manifest) == Some(&number) {
+                watched
+                    .1
+                    .entry(path.clone())
+                    .and_modify(|v| *v = (*v).max(number))
+                    .or_insert(number);
+            }
+        }
+    }
+
     /// A manifest removal supersedes older reads under the same app, even
     /// for newly created files that were not indexed when removal started.
     pub(super) fn retain_current(
@@ -36,39 +58,77 @@ impl Membership {
         if !removed.is_empty() {
             let in_removed = |path: &Path| path.ancestors().any(|dir| removed.contains(dir));
             watched.retain(|path, version| *version >= number || !in_removed(path));
-            // Include sources published since staging. A deletion stages no disk read.
-            let explicit: HashSet<_> = staged.iter().map(|change| &change.path).collect();
+            // Publishing the manifest first changes ownership and invalidates
+            // staged removals. The standard stale-read fallback would then
+            // read these excluded sources back from disk. Stage fresh deletes
+            // under the lock and publish them before any manifest.
+            staged.retain(|change| {
+                !in_removed(&change.path)
+                    || change
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == "app.json")
+            });
             let paths: Vec<_> = workspace
                 .file_index
                 .files
                 .iter()
                 .filter(|file| {
                     in_removed(file.key())
-                        && !explicit.contains(file.key())
                         && watched
                             .get(file.key())
                             .is_none_or(|version| *version <= number)
                 })
                 .map(|file| file.key().clone())
                 .collect();
+            let mut deletes = Vec::with_capacity(paths.len() + staged.len());
             for path in paths {
                 watched.insert(path.clone(), number);
-                staged.push(StagedDiskChange::read(workspace, path, true));
+                deletes.push(StagedDiskChange::read(workspace, path, true));
             }
+            deletes.append(staged);
+            *staged = deletes;
         }
         staged.retain(|change| {
-            if let Some(manifest) = self.inferred.get(&change.path) {
-                return watched.get(manifest) == Some(&number)
-                    && watched
-                        .get(&change.path)
-                        .is_none_or(|version| *version <= number)
-                    && change.is_current(workspace);
-            }
             watched.get(&change.path) == Some(&number)
+                && self.inferred.get(&change.path).is_none_or(|manifest| {
+                    watched.get(manifest) == Some(&number) && change.is_current(workspace)
+                })
         });
         self.selected_removed
             .is_some_and(|path| watched.get(&path) == Some(&number))
     }
+}
+
+/// Match initialize_workspace's fallback only for an absent URI.
+pub(super) fn workspace_root(uri: Option<&super::Url>) -> Option<PathBuf> {
+    match uri {
+        Some(uri) => uri.to_file_path().ok(),
+        None => std::env::current_dir().ok(),
+    }
+}
+
+fn child_root(parent: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.parent()?.strip_prefix(parent).ok()?;
+    Some(parent.join(relative.iter().next()?))
+}
+
+/// A closed overlay can become disk text only if startup would index it.
+pub(super) fn restore_in_scope(
+    project: Option<&Path>,
+    workspace: Option<&Path>,
+    path: &Path,
+) -> bool {
+    let (Some(root), Some(parent)) = (project, workspace) else {
+        return true;
+    };
+    if root.parent() != Some(parent) {
+        return true;
+    }
+    is_scanned_path(parent, path)
+        && child_root(parent, path).is_some_and(|child| {
+            child == root || al_project::project::load_app_manifest(&child).is_ok()
+        })
 }
 
 pub(super) fn filter(
@@ -93,15 +153,9 @@ pub(super) fn filter(
         if !is_scanned_path(parent, path) && !is_scanned_manifest(parent, path) {
             return false;
         }
-        // The parent checks above already rule out traversal and symlinked directories.
-        let Some(first) = path
-            .parent()
-            .and_then(|dir| dir.strip_prefix(parent).ok())
-            .and_then(|dir| dir.iter().next())
-        else {
+        let Some(child) = child_root(parent, path) else {
             return false; // Loose files at the workspace root.
         };
-        let child = parent.join(first);
         if child == root {
             if *deleted && path == &root.join("app.json") {
                 membership.selected_removed = Some(path.clone());
@@ -144,7 +198,10 @@ pub(super) fn filter(
         }
         events.extend(additions);
     }
-    if members.values().any(|member| *member) {
+    if events
+        .iter()
+        .any(|(path, deleted)| !deleted && path.file_name().is_some_and(|name| name != "app.json"))
+    {
         check_limits(index, events, &membership.removed)?;
     }
     Ok(membership)

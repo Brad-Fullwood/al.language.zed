@@ -161,9 +161,50 @@ async fn watched_sibling_sources_follow_scan_scope_and_preserve_open_buffers() {
     let removal = DidChangeWatchedFilesParams {
         changes: vec![event(&app, FileChangeType::DELETED)],
     };
+    {
+        let cancelled = server.did_change_watched_files(removal.clone());
+        tokio::pin!(cancelled);
+        pause_after_staging(server, cancelled.as_mut()).await;
+    }
+    assert!(server.watched.lock().unwrap().1.is_empty());
+    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
+    server.did_change_watched_files(removal).await;
+    assert!(index.cached_parse_entry(&added).is_none());
+    assert!(index.holds_text(&opened, dirty));
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(Url::from_file_path(&opened).unwrap()),
+        })
+        .await;
+    assert!(index.cached_parse_entry(&opened).is_none());
+
+    std::fs::write(&app, manifest).unwrap();
+    let restore = server.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: vec![event(&app, FileChangeType::CREATED)],
+    });
+    tokio::pin!(restore);
+    pause_after_staging(server, restore.as_mut()).await;
+    // Keep the older future unpolled until the newer batch has published
+    // and dropped its registration. Both index snapshots of added are None.
+    std::fs::remove_file(&added).unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![event(&added, FileChangeType::DELETED)],
+        })
+        .await;
+    restore.await;
+    assert!(index.cached_parse_entry(&added).is_none());
+    assert!(index.holds_text(&opened, "codeunit 50101 Disk { }"));
+    assert_eq!(
+        server.workspace.project.read().await.as_ref().unwrap().root,
+        selected
+    );
+}
+
+async fn pause_after_staging(server: &AlLsp, batch: impl std::future::Future<Output = ()>) {
     let pause = crate::server::cancel::test_pause::pause_workspace(&server.workspace);
     tokio::select! {
-        () = server.did_change_watched_files(removal.clone()) => panic!("batch did not pause"),
+        () = batch => panic!("batch did not pause"),
         () = async {
             while pause.arrived() == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -171,22 +212,33 @@ async fn watched_sibling_sources_follow_scan_scope_and_preserve_open_buffers() {
         } => {},
         () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("watcher did not reach staging"),
     }
-    drop(pause);
-    assert!(server.watched.lock().unwrap().1.is_empty());
-    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
-    server.did_change_watched_files(removal).await;
-    assert!(index.cached_parse_entry(&added).is_none());
-    assert!(index.holds_text(&opened, dirty));
-    std::fs::write(&app, manifest).unwrap();
-    server
-        .did_change_watched_files(DidChangeWatchedFilesParams {
-            changes: vec![event(&app, FileChangeType::CREATED)],
-        })
-        .await;
-    assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
-    assert!(index.holds_text(&opened, dirty));
-    assert_eq!(
-        server.workspace.project.read().await.as_ref().unwrap().root,
-        selected
-    );
+}
+
+#[test]
+fn watched_sibling_selected_app_addition_obeys_combined_limit() {
+    use al_source::file_index::{FileIndex, ScanError, MAX_WORKSPACE_FILES};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let selected = root.join("A");
+    let index = FileIndex::new();
+    // Only the source inventory is needed for this preflight.
+    for i in 0..MAX_WORKSPACE_FILES {
+        let app = if i % 2 == 0 { "A" } else { "B" };
+        index
+            .files
+            .insert(root.join(app).join(format!("{i}.al")), String::new());
+    }
+    let mut events = vec![(selected.join("Added.al"), false)];
+    assert!(matches!(
+        watched_files::filter(&index, Some(&selected), Some(root), &mut events),
+        Err(ScanError::FileLimit { .. })
+    ));
+}
+
+#[test]
+fn watched_sibling_rootless_uses_startup_working_directory() {
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(watched_files::workspace_root(None), Some(cwd));
+    let remote = Url::parse("untitled:workspace").unwrap();
+    assert_eq!(watched_files::workspace_root(Some(&remote)), None);
 }

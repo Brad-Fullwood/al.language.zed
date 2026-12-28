@@ -1784,12 +1784,7 @@ impl LanguageServer for AlLsp {
             .await
             .as_ref()
             .map(|p| p.root.clone());
-        let workspace_root = self
-            .root_uri
-            .read()
-            .await
-            .as_ref()
-            .and_then(|uri| uri.to_file_path().ok());
+        let root_uri = self.root_uri.read().await.clone();
         if events.is_empty() {
             return;
         }
@@ -1797,7 +1792,10 @@ impl LanguageServer for AlLsp {
         // go on meanwhile. The lock is held only to publish what was read.
         let staging = Arc::clone(&self.workspace);
         let started = std::time::Instant::now();
+        let server = Arc::clone(&self.0);
+        let number = batch.number;
         let (staged, membership) = match tokio::task::spawn_blocking(move || {
+            let workspace_root = watched_files::workspace_root(root_uri.as_ref());
             if let Some(root) = project_root.as_deref() {
                 if params.changes.iter().any(|event| {
                     !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
@@ -1813,6 +1811,7 @@ impl LanguageServer for AlLsp {
                 workspace_root.as_deref(),
                 &mut events,
             )?;
+            membership.register_inferred(&server, number);
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
@@ -2237,11 +2236,24 @@ impl LanguageServer for AlLsp {
             // know the index must actually change.
             self.workspace.mark_generation_changed();
             drop(generation);
+            let root_uri = self.root_uri.read().await.clone();
             let (generation, disk_source) = loop {
+                let root_uri = root_uri.clone();
                 let read_path = path.clone();
                 let workspace = Arc::clone(&self.workspace);
                 let staged = tokio::task::spawn_blocking(move || {
-                    al_workspace::StagedDiskChange::read(&workspace, read_path, false)
+                    let root = watched_files::workspace_root(root_uri.as_ref());
+                    let project = workspace
+                        .project
+                        .blocking_read()
+                        .as_ref()
+                        .map(|p| p.root.clone());
+                    let included = watched_files::restore_in_scope(
+                        project.as_deref(),
+                        root.as_deref(),
+                        &read_path,
+                    );
+                    al_workspace::StagedDiskChange::read(&workspace, read_path, !included)
                 })
                 .await;
                 let generation = self.workspace.generation_lock.write().await;
