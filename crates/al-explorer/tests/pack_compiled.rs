@@ -547,13 +547,19 @@ fn strict_eligible_preserves_boolean_api_and_hides_parameter_comparisons() {
         procedure Eligible(Quantity: Decimal; Minimum: Decimal): Boolean
         begin
             // EligibilityCanary
+            if -0.01 > Quantity then
+                exit(Quantity >= 1.0);
             if Quantity < Minimum then
                 exit(Quantity = Minimum);
             exit(Quantity >= Minimum);
         end;
     }";
     let args = ["pack-compiled", "--require-bytecode", "--json"];
-    for invalid in ["Quantity >= 1.0", "Quantity + Minimum >= Minimum"] {
+    for invalid in [
+        "Quantity >= 1.000000000000000000",
+        "Quantity >= 2147483648",
+        "Quantity + Minimum >= Minimum",
+    ] {
         fs::write(&file, source.replace("Quantity >= Minimum", invalid)).unwrap();
         failure(root, &args, "compiledEmissionFailed");
         assert!(!root.join("output").exists());
@@ -588,6 +594,8 @@ fn strict_eligible_preserves_boolean_api_and_hides_parameter_comparisons() {
             .to_ascii_lowercase();
         for marker in [
             "eligibilitycanary",
+            "-0.01>quantity",
+            "quantity>=1.0",
             "quantity<minimum",
             "quantity=minimum",
             "quantity>=minimum",

@@ -949,11 +949,14 @@ mod tests {
                     let mut counts = ProcedureCounts::default();
                     let generated = compile_unit(&source, &mut counts, true).unwrap();
                     assert_eq!((counts.bytecode, counts.typed), (1, 0));
+                    let mut mixed_counts = ProcedureCounts::default();
+                    let mixed = compile_unit(&source, &mut mixed_counts, false).unwrap();
+                    assert_eq!((mixed_counts.bytecode, mixed_counts.typed), (0, 1));
                     let value = |s: &str| match ty {
                         "Integer" => Value::Integer(s.parse().unwrap()),
                         _ => Value::Decimal(s.parse().unwrap()),
                     };
-                    for unit in [&source, &generated] {
+                    for unit in [&source, &generated, &mixed] {
                         let index = Arc::new(FileIndex::new());
                         index.add_file("Probe.al".into(), unit.to_owned());
                         let mut ctx = DispatchCtx::new_pure(index);
@@ -995,6 +998,10 @@ mod tests {
                 let decimals = ["-0.011", "-0.010", "-0.009"];
                 verify("Decimal", decimals, "exit(-0.010 >= Quantity)", [true, true, false]);
                 verify("Decimal", decimals, "if Quantity < -0.01 then exit(Quantity <> 0)", [true, false, false]);
+                verify("Decimal", ["0", "0.00000000000000001", "0.00000000000000002"],
+                    "exit(+0.00000000000000001 <= Quantity)", [false, true, true]);
+                verify("Decimal", ["-99999999999999999.9", "-99999999999999999.8", "0"],
+                    "exit(Quantity = -99999999999999999.9)", [true, false, false]);
             })
             .unwrap()
             .join()
