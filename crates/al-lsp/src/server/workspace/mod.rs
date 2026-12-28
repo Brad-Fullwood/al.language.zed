@@ -422,15 +422,15 @@ pub(crate) async fn initialize_workspace(
             retried = true;
             continue;
         }
-        let initializing = init_state
+        let needs_recovery = init_state
             .as_ref()
-            .is_some_and(|state| matches!(*state.borrow(), WorkspaceInitState::Initializing));
-        if !initializing && !controls.rediscovery_pending.load(Ordering::Acquire) {
+            .is_some_and(|state| !matches!(*state.borrow(), WorkspaceInitState::Ready));
+        if !needs_recovery && !controls.rediscovery_pending.load(Ordering::Acquire) {
             return Err(WorkspaceInitError(
                 "Files continued changing during indexing. The current index was kept. Run al.reindex when changes settle.".into(),
             ));
         }
-        // Startup and selected-project removal have no usable fallback.
+        // Startup, failed-start recovery and project removal have no usable fallback.
         // Keep one pending scan in this cancellable task. Continuous changes
         // only reset the quiet interval, never enqueue additional scans.
         quiet = (quiet * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));

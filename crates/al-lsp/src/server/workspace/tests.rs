@@ -1095,7 +1095,10 @@ async fn files_missing_from_the_index_are_named_once_to_the_user() {
 /// of the cause needs no restart of the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watched_change_repairs_a_failed_start() {
-    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::lsp_types::{
+        DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+        FileChangeType, FileEvent, TextDocumentIdentifier, TextDocumentItem,
+    };
     use tower_lsp::LanguageServer;
 
     let root = tempfile::tempdir().expect("temporary workspace");
@@ -1109,6 +1112,22 @@ async fn a_watched_change_repairs_a_failed_start() {
     server
         .workspace_init_state
         .send_replace(WorkspaceInitState::Failed("app.json is broken".to_string()));
+
+    let mut tabs = Vec::new();
+    for i in 0..2 {
+        let path = manifest.with_file_name(format!("Clean{i}.al"));
+        let text = format!("codeunit 5011{i} Clean{i} {{ }}");
+        std::fs::write(&path, &text).unwrap();
+        let uri = Url::from_file_path(path).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text),
+            })
+            .await;
+        tabs.push(uri);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.init_controls.before_publish.set(tx).unwrap();
 
     std::fs::write(
         &manifest,
@@ -1124,15 +1143,25 @@ async fn a_watched_change_repairs_a_failed_start() {
         })
         .await;
 
-    for _ in 0..500 {
-        if matches!(
-            *server.workspace_init_state.borrow(),
-            WorkspaceInitState::Ready
-        ) {
-            break;
+    let mut recovery = server.reindex_task.lock().await.take().unwrap();
+    let mut attempts = 0;
+    loop {
+        let resume = tokio::select! {
+            result = &mut recovery => { result.unwrap(); break; },
+            pause = rx.recv() => pause.unwrap(),
+        };
+        attempts += 1;
+        assert!(attempts <= 3);
+        if let Some(uri) = tabs.pop() {
+            server
+                .did_close(DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier::new(uri),
+                })
+                .await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        resume.send(()).unwrap();
     }
+    assert_eq!(attempts, 3);
     assert!(matches!(
         *server.workspace_init_state.borrow(),
         WorkspaceInitState::Ready

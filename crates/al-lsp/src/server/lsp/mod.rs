@@ -1934,15 +1934,24 @@ impl LanguageServer for AlLsp {
             if published || reindex {
                 server.init_controls.note_disk_publication();
             }
-            Ok::<_, al_source::file_index::ScanError>((
-                count,
-                reindex,
-                lock_wait_ms,
-                applying.elapsed().as_secs_f64() * 1000.0,
-            ))
+            let apply_ms = applying.elapsed().as_secs_f64() * 1000.0;
+            drop(_generation);
+            drop(_manifest_batch);
+            // A started blocking worker outlives a cancelled notification.
+            // Schedule rediscovery here so a committed removal always gets
+            // its follow-up, even if the caller drops the join handle.
+            let rediscovery = reindex.then(|| {
+                let server = Arc::clone(server);
+                tokio::spawn(async move {
+                    if !server.session.is_cancelled() {
+                        commands::reindex(&server).await;
+                    }
+                })
+            });
+            Ok::<_, al_source::file_index::ScanError>((count, rediscovery, lock_wait_ms, apply_ms))
         })
         .await;
-        let (count, reindex, lock_wait_ms, apply_ms) = match applied {
+        let (count, rediscovery, lock_wait_ms, apply_ms) = match applied {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 self.client
@@ -1965,8 +1974,10 @@ impl LanguageServer for AlLsp {
             apply_ms,
             "watched files staged and published"
         );
-        if reindex {
-            commands::reindex(&self.0).await;
+        if let Some(task) = rediscovery {
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "could not schedule project rediscovery");
+            }
             return;
         }
         if count == 0 {

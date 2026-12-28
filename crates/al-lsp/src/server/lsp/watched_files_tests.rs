@@ -730,6 +730,15 @@ async fn reindex_disk_race_one_manifest_batch_costs_one_retry() {
 
 #[tokio::test]
 async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent() {
+    selected_manifest_deletion(false).await;
+}
+
+#[tokio::test]
+async fn reindex_disk_race_cancelled_notification_still_rediscovers_selected_project() {
+    selected_manifest_deletion(true).await;
+}
+
+async fn selected_manifest_deletion(cancel_notification: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let a = root.join("A");
@@ -760,14 +769,41 @@ async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent(
     server.init_controls.before_publish.set(tx).unwrap();
     let manifest = selected.join("app.json");
     std::fs::remove_file(&manifest).unwrap();
-    server
-        .did_change_watched_files(DidChangeWatchedFilesParams {
+    let mut watcher = Box::pin(
+        server.did_change_watched_files(DidChangeWatchedFilesParams {
             changes: vec![FileEvent::new(
                 Url::from_file_path(manifest).unwrap(),
                 FileChangeType::DELETED,
             )],
+        }),
+    );
+    if cancel_notification {
+        pause_after_staging(server, watcher.as_mut()).await;
+        // A queued writer excludes new readers. Drop the handler only once
+        // its blocking worker has started and is waiting to publish.
+        let lock = &server.workspace.generation_lock;
+        let reader = lock.read().await;
+        tokio::select! {
+            () = &mut watcher => panic!("watcher finished before publication"),
+            () = async {
+                while lock.try_read().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("writer never queued"),
+        }
+        drop(watcher);
+        drop(reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server.reindex_task.lock().await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         })
-        .await;
+        .await
+        .expect("committed removal lost its rediscovery task");
+    } else {
+        watcher.await;
+    }
     let mut task = server
         .reindex_task
         .lock()
