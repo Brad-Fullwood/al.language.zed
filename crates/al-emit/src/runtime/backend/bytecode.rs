@@ -484,7 +484,13 @@ impl<'a> Program<'a> {
             };
             for operand in [lhs, rhs] {
                 let name = only(only(only(*operand)?)?)?;
-                if name.kind() != "name" {
+                // AL recognises Boolean literals before identifier unquoting.
+                // Only quoted references can bind parameters named True or False.
+                let raw = self.text(name);
+                if name.kind() != "name"
+                    || raw.eq_ignore_ascii_case("true")
+                    || raw.eq_ignore_ascii_case("false")
+                {
                     return None;
                 }
                 self.code.push((Load, self.slot(name)?));
@@ -809,6 +815,68 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_quoted_parameters_execute_as_numbers() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = r#"codeunit 50100 Probe {
+                procedure Eligible("True": Integer; "False": Integer): Boolean
+                begin exit("True" = "False"); end;
+            }"#;
+                let generated =
+                    compile_unit(source, &mut ProcedureCounts::default(), true).unwrap();
+                for unit in [source, &generated] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), unit.into());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    for (rhs, expected) in [(7, true), (8, false)] {
+                        let args = vec![Value::Integer(7), Value::Integer(rhs)];
+                        match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
+                            Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) => {
+                                assert_eq!(
+                                    v,
+                                    expected,
+                                    "input (7, {rhs}), generated = {}",
+                                    unit == generated
+                                )
+                            }
+                            other => panic!("Unexpected result {other:?}"),
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_distinguish_boolean_literals_from_quoted_parameters() {
+        let compile = |body: &str| {
+            let source = format!(
+                r#"codeunit 50100 Probe {{
+                procedure Eligible("True": Integer; "False": Integer): Boolean
+                begin {body}; end;
+            }}"#
+            );
+            compile_unit(&source, &mut ProcedureCounts::default(), true)
+        };
+        compile(r#"if "True" >= "False" then exit("tRuE" = "FALSE")"#).unwrap();
+        for body in [
+            "exit(true = false)",
+            r#"exit("True" = FaLsE)"#,
+            r#"if TrUe = "False" then exit("True" = "False")"#,
+            r#"if "True" = false then exit("True" = "False")"#,
+        ] {
+            assert!(compile(body).is_err(), "accepted {body}");
+        }
     }
 
     #[test]
