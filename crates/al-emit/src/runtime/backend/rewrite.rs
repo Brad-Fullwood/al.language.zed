@@ -5,7 +5,7 @@ use al_syntax::{binding, traversal::walk_with_ancestors, AlParser, IdentifierTex
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
-use super::bytecode::Number;
+use super::bytecode::{self, Number};
 
 const UNSUPPORTED: &str = "Unsupported AL construct in the compiled app.";
 const AMBIGUOUS: &str = "Cannot resolve a local variable safely in this AL construct.";
@@ -272,37 +272,13 @@ fn routines(root: Node<'_>) -> Result<Vec<Routine<'_>>, String> {
     valid.then_some(result).ok_or_else(|| UNSUPPORTED.into())
 }
 
-// ObjectNames resolves implicit calls. Round has explicit arguments, so
-// check just the identifiers declared by each enclosing scope before rename.
+// Resolve on the clean tree so local renaming cannot erase a shadow.
 fn round_shadows(root: Node, source: &str) -> HashSet<usize> {
     let mut shadows = HashSet::new();
-    walk_with_ancestors(root, |node, path| {
-        if node.kind() == "begin_end_block" {
-            return false;
+    super::helpers::declarations(root, source, |scope, _, name| {
+        if name == "round" {
+            shadows.insert(scope.id());
         }
-        if matches!(
-            node.kind(),
-            "procedure_declaration"
-                | "regular_variable_declaration"
-                | "label_declaration"
-                | "parameter"
-        ) {
-            let mut cursor = node.walk();
-            if node
-                .children_by_field_name("name", &mut cursor)
-                .any(|name| key(&source[name.byte_range()]) == "round")
-            {
-                if let Some(scope) = path.iter().rev().find(|n| {
-                    matches!(
-                        n.kind(),
-                        "object_declaration" | "procedure_declaration" | "trigger_declaration"
-                    )
-                }) {
-                    shadows.insert(scope.id());
-                }
-            }
-        }
-        true
     });
     shadows
 }
@@ -375,16 +351,31 @@ pub(super) fn compile_unit(
     if clean.is_empty() {
         return Ok(clean);
     }
-    let (renamed, allow_round) = rename(&clean, parse(&clean)?.root_node(), &mut names)?;
+    const STRICT: &str = "A procedure or trigger requires inspectable AL expressions. The bytecode-only build was stopped.";
+    let original = parse(&clean)?;
+    let root = original.root_node();
+    let links = if require_bytecode {
+        let blocks: Vec<_> = routines(root)?.iter().map(|r| r.block).collect();
+        Some(super::helpers::resolve(root, &clean, &blocks).ok_or(STRICT)?)
+    } else {
+        None
+    };
+    let (renamed, allow_round) = rename(&clean, root, &mut names)?;
     let tree = parse(&renamed)?;
     // Renaming changes byte offsets but must preserve the order of routines.
     let routines = routines(tree.root_node())?;
     if routines.len() != allow_round.len() {
         return Err(AMBIGUOUS.into());
     }
+    let strict = if let Some(links) = links {
+        let blocks: Vec<_> = routines.iter().map(|r| r.block).collect();
+        Some(super::helpers::prepare(&blocks, &renamed, &links, &allow_round).ok_or(STRICT)?)
+    } else {
+        None
+    };
     let mut out = String::new();
     let mut start = 0;
-    for (routine, allow_round) in routines.into_iter().zip(allow_round) {
+    for (i, routine) in routines.into_iter().enumerate() {
         let pc = names.fresh();
         out.push_str(&renamed[start..routine.block.start_byte()]);
         if routine.vars.is_none() {
@@ -393,17 +384,18 @@ pub(super) fn compile_unit(
         out.push_str(&format!("{pc}: Integer;\n"));
         // Numeric routines can use the portable instruction set. A routine
         // requiring other AL expressions must be explicitly allowed below.
-        if let Some((decls, program)) =
-            super::bytecode::compile(routine.block, &renamed, &pc, allow_round, &mut |ty| {
-                names.temporary(ty)
-            })
-        {
+        let mut allocate = |ty| names.temporary(ty);
+        let numeric = match &strict {
+            Some(programs) => bytecode::emit(&programs[i], &pc, &mut allocate),
+            None => bytecode::compile(routine.block, &renamed, &pc, allow_round[i], &mut allocate),
+        };
+        if let Some((decls, program)) = numeric {
             counts.bytecode += 1;
             out.push_str(&decls);
             out.push_str(&program);
         } else {
             if require_bytecode {
-                return Err("A procedure or trigger requires inspectable AL expressions. The bytecode-only build was stopped.".into());
+                return Err(STRICT.into());
             }
             counts.typed += 1;
             out.push_str(&super::lower::lower(routine.block, &renamed, &pc)?);

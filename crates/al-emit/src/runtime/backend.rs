@@ -2,6 +2,7 @@
 //! package loader. No project files are copied to the package. The on-premises
 //! server's runtime container is a different, incompatible format.
 mod bytecode;
+mod helpers;
 mod lower;
 mod rewrite;
 #[cfg(test)]

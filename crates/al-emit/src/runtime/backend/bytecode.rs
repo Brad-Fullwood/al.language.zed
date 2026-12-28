@@ -4,7 +4,7 @@
 //! This is inspectable code, not a security boundary.
 
 use al_syntax::IdentifierText;
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write, rc::Rc};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +35,9 @@ enum Op {
 
 use Op::*;
 
+const MAX_SLOTS: usize = 64;
+const MAX_INSTRUCTIONS: usize = 512;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Number {
     Integer,
@@ -50,11 +53,15 @@ impl Number {
     }
 }
 
-struct Program<'a> {
+pub(super) struct Program<'a> {
+    helpers: HashMap<String, Rc<Program<'a>>>,
+    parameters: usize,
+    frame_slots: usize,
+    pub(super) inlined_instructions: usize,
     source: &'a str,
     number: Number,
     slots: Vec<&'a str>,
-    constants: Vec<String>,
+    data: Vec<String>,
     code: Vec<(Op, i32)>,
 }
 
@@ -95,7 +102,7 @@ impl<'a> Program<'a> {
         }
         let mut cursor = decl.walk();
         for name in decl.children_by_field_name("name", &mut cursor) {
-            if self.slots.len() == 64 || self.slot(name).is_some() {
+            if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
                 return None;
             }
             self.slots.push(self.text(name));
@@ -103,7 +110,17 @@ impl<'a> Program<'a> {
         Some(())
     }
 
+    #[cfg(test)]
     fn build(block: Node<'_>, source: &'a str) -> Option<Self> {
+        Self::lower(block, source, true, HashMap::new())
+    }
+
+    pub(super) fn lower(
+        block: Node<'_>,
+        source: &'a str,
+        allow_round: bool,
+        helpers: HashMap<String, Rc<Self>>,
+    ) -> Option<Self> {
         let proc = block.parent()?;
         if block.kind() != "begin_end_block"
             || proc.kind() != "procedure_declaration"
@@ -122,7 +139,11 @@ impl<'a> Program<'a> {
         let mut p = Self {
             source,
             number,
-            constants: Vec::new(),
+            data: Vec::new(),
+            parameters: 0,
+            frame_slots: 0,
+            inlined_instructions: 0,
+            helpers,
             slots: Vec::new(),
             code: Vec::new(),
         };
@@ -131,6 +152,7 @@ impl<'a> Program<'a> {
                 p.declare(param)?;
             }
         }
+        p.parameters = p.slots.len();
         for section in children(proc) {
             if section.kind() != "var_section" {
                 continue;
@@ -146,24 +168,97 @@ impl<'a> Program<'a> {
                 p.declare(decl)?;
             }
         }
+        p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
-        if p.code.len() > 512 || !p.code.iter().any(|(op, _)| *op == Return) {
+        p.helpers.clear();
+        if !allow_round
+            && p.code
+                .iter()
+                .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
+        {
+            return None;
+        }
+        if p.code.len() > MAX_INSTRUCTIONS || !p.code.iter().any(|(op, _)| *op == Return) {
             return None;
         }
         Some(p)
     }
 
-    // Only bare System.Round calls with an explicit precision can be
-    // represented here. Omitted precision can depend on company setup.
-    fn round_call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
-        let callee = only(node.named_child(0)?)?;
+    fn call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
+        let name = only(node.named_child(0)?)?;
         let suffix = node.named_child(1)?;
-        if callee.kind() != "name"
-            || !self.text(callee).eq_ignore_ascii_case("Round")
-            || suffix.kind() != "call_suffix"
+        if name.kind() != "name" || suffix.kind() != "call_suffix" {
+            return None;
+        }
+        if self.number == Number::Decimal && self.text(name).eq_ignore_ascii_case("Round") {
+            return self.round_call(suffix, depth);
+        }
+        let helper = Rc::clone(self.helpers.get(&key(self.text(name)))?);
+        if helper.number != self.number {
+            return None;
+        }
+        let args = suffix.child_by_field_name("call")?;
+        let mut count = 0;
+        if args.named_child_count() != 0 {
+            let list = only(args)?;
+            let mut cursor = list.walk();
+            for arg in list.children_by_field_name("argument", &mut cursor) {
+                if count == helper.parameters || self.expression(&[arg], depth)? != self.number {
+                    return None;
+                }
+                count += 1;
+            }
+        }
+        if count != helper.parameters {
+            return None;
+        }
+        self.inline(&helper)?;
+        Some(self.number)
+    }
+
+    fn inline(&mut self, helper: &Self) -> Option<()> {
+        let locals = helper.slots.len() - helper.parameters;
+        let added = helper.parameters + 2 * locals + helper.code.len() + 1;
+        if self.code.len() + added > MAX_INSTRUCTIONS
+            || self.frame_slots + helper.frame_slots > MAX_SLOTS
         {
             return None;
         }
+        self.frame_slots += helper.frame_slots;
+        self.inlined_instructions += added;
+        // Append a private frame after existing literals. Earlier load addresses
+        // stay valid. Nested frames and their initialisers move by the same offset.
+        let base = (self.slots.len() + self.data.len()) as i32;
+        self.data
+            .resize(self.data.len() + helper.slots.len(), "0".into());
+        self.data.extend_from_slice(&helper.data);
+        // Arguments are already on the stack in source order. Pop in reverse,
+        // then initialise locals on every visit (including a caller loop).
+        for i in (1..=helper.parameters).rev() {
+            self.code.push((Store, base + i as i32));
+        }
+        for i in helper.parameters + 1..=helper.slots.len() {
+            self.code.extend([(Push, 0), (Store, base + i as i32)]);
+        }
+        let start = self.code.len() as i32;
+        let join = start + helper.code.len() as i32 + 2;
+        for &(op, arg) in &helper.code {
+            self.code.push(match op {
+                Load | Store => (op, base + arg),
+                Eq | Ne | Lt | Le | Gt | Ge | Jump => (op, start + arg),
+                Return => (Jump, join),
+                _ => (op, arg),
+            });
+        }
+        // An unnamed numeric return defaults to zero on fallthrough. Explicit
+        // exits skip this instruction and leave their value on the stack.
+        self.code.push((Push, 0));
+        Some(())
+    }
+
+    // Only bare System.Round calls with an explicit precision can be
+    // represented here. Omitted precision can depend on company setup.
+    fn round_call(&mut self, suffix: Node<'_>, depth: usize) -> Option<Number> {
         let list = only(suffix.child_by_field_name("call")?)?;
         let mut cursor = list.walk();
         let mut args = list.children_by_field_name("argument", &mut cursor);
@@ -203,11 +298,7 @@ impl<'a> Program<'a> {
                     }
                     ty
                 }
-                "postfix_expression"
-                    if self.number == Number::Decimal && n.named_child_count() == 2 =>
-                {
-                    self.round_call(*n, depth + 1)?
-                }
+                "postfix_expression" if n.named_child_count() == 2 => self.call(*n, depth + 1)?,
                 "unary_expression"
                 | "postfix_expression"
                 | "primary_expression"
@@ -230,11 +321,11 @@ impl<'a> Program<'a> {
                     }
                     let value = whole.parse::<u64>().ok()?;
                     let digits = fraction.parse::<u64>().ok()?;
-                    self.constants
+                    self.data
                         .push(format!("{value}.{digits:0width$}", width = fraction.len()));
-                    // The immutable constant pool follows the writable slots.
+                    // Literals share the initialisation area with inlined frames.
                     self.code
-                        .push((Load, (self.slots.len() + self.constants.len()) as i32));
+                        .push((Load, (self.slots.len() + self.data.len()) as i32));
                     Number::Decimal
                 }
                 _ => return None,
@@ -454,22 +545,20 @@ pub(super) fn compile(
     allow_round: bool,
     allocate: &mut dyn FnMut(Number) -> String,
 ) -> Option<(String, String)> {
-    let program = Program::build(block, source)?;
-    // active_source already rejects implicit record bindings unless the
-    // project disables them with NoImplicitWith.
-    if !allow_round
-        && program
-            .code
-            .iter()
-            .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
-    {
-        return None;
-    }
+    let program = Program::lower(block, source, allow_round, HashMap::new())?;
+    emit(&program, pc, allocate)
+}
+
+pub(super) fn emit(
+    program: &Program<'_>,
+    pc: &str,
+    allocate: &mut dyn FnMut(Number) -> String,
+) -> Option<(String, String)> {
     let mut fresh = || allocate(program.number);
     let (sp, arg, opcode, ops, args, cells) =
         (fresh(), fresh(), fresh(), fresh(), fresh(), fresh());
     let count = program.code.len();
-    let base = program.slots.len() + program.constants.len();
+    let base = program.slots.len() + program.data.len();
     let ty = program.number.name();
     // Slots occupy the bottom of the frame. Every statement consumes its
     // operands, including both paths of a branch, so loops have zero net
@@ -484,7 +573,7 @@ pub(super) fn compile(
         .slots
         .iter()
         .copied()
-        .chain(program.constants.iter().map(String::as_str))
+        .chain(program.data.iter().map(String::as_str))
         .enumerate()
     {
         writeln!(out, "    {cells}[{}] := {name};", i + 1).ok()?;
@@ -676,7 +765,7 @@ mod tests {
             ),
             |block, source| {
                 let p = Program::build(block, source).unwrap();
-                assert_eq!(p.constants, ["1.175"]);
+                assert_eq!(p.data, ["1.175"]);
                 assert_eq!(
                     p.code,
                     [
@@ -732,7 +821,7 @@ mod tests {
         check("procedure F(Price: Decimal): Decimal begin Price /= 0.00010; exit(+Price + 1.00); end;",
             |block, source| {
                 let p = Program::build(block, source).unwrap();
-                assert_eq!(p.constants, ["0.00010", "1.00"]);
+                assert_eq!(p.data, ["0.00010", "1.00"]);
                 assert_eq!(p.code, [
                     (Load, 1), (Load, 2), (DivideDecimal, 0), (Store, 1),
                     (Load, 1), (Load, 3), (Add, 0), (Return, 0),

@@ -618,3 +618,118 @@ fn typed_control_flow_preserves_repeat_case_and_early_exit() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn strict_local_pricing_matches_integer_oracle() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = include_str!("../../../tests/fixtures/strict-pricing/Probe.al");
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (3, 0));
+            let generated = inspect(&bytes, &["PrivateSubtotal", "Synthetic arithmetic"]);
+            let decimal = |s: &str| Value::Decimal(s.parse().unwrap());
+            for program in [source, &generated] {
+                let index = Arc::new(FileIndex::new());
+                index.add_file("Probe.al".into(), program.into());
+                let mut ctx = DispatchCtx::new_pure(index);
+                ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                for (qty, cents, discount) in [
+                    (3, 1995, 20),
+                    (-1, 20, 0),
+                    (1, 20, 0),
+                    (0, 93, 5),
+                    (2, 123, 100),
+                    (3, 101, 105),
+                    (7, 137, 13),
+                ] {
+                    // Exact integer cents, including half-cent ties away from zero.
+                    let scaled: i64 = qty * cents * (100 - discount).max(0) * 1175;
+                    let want = (scaled.abs() + 50_000) / 100_000;
+                    let sign = if scaled < 0 { "-" } else { "" };
+                    let args = vec![
+                        decimal(&qty.to_string()),
+                        decimal(&format!("{}.{:02}", cents / 100, cents % 100)),
+                        decimal(&discount.to_string()),
+                    ];
+                    match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                        Eval::Normal(v) | Eval::Exit(v) => assert_eq!(
+                            v,
+                            decimal(&format!("{sign}{}.{:02}", want / 100, want % 100)),
+                            "{qty} {cents} {discount}"
+                        ),
+                        result => panic!("Unexpected pricing result: {result:?}"),
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn helper_frames_reset_on_back_edges_and_preserve_outer_operands() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = "codeunit 50100 Probe {
+            procedure Score(Input: Integer): Integer
+            var I, S: Integer;
+            begin
+                while I < Input do begin
+                    I += 1;
+                    if Twice(I) > 2 then
+                        S += I - Difference(Twice(I), I)
+                    else
+                        S += Difference(I, 0);
+                end;
+                exit(S + Input + Difference(0, Input));
+            end;
+            local procedure Twice(Input: Integer): Integer
+            begin exit(Difference(Input, -Input)); end;
+            local procedure Difference(Input: Integer; I: Integer): Integer
+            var S: Integer;
+            begin
+                if Input = 4 then exit(9);
+                S += Input;
+                Input := 0;
+                if S > 0 then exit(S - I);
+            end;
+        }";
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (3, 0));
+            let generated = inspect(&bytes, &["Difference(Twice", "S += Input"]);
+            let inputs = [0, 1, 2, 3, 4, 5, 9];
+            let expected: Vec<_> = inputs
+                .iter()
+                .map(|&n| {
+                    let diff = |a, b| {
+                        if a == 4 {
+                            9
+                        } else if a > 0 {
+                            a - b
+                        } else {
+                            0
+                        }
+                    };
+                    n + (1..=n)
+                        .map(|i| {
+                            let twice = diff(i, -i);
+                            if twice > 2 {
+                                i - diff(twice, i)
+                            } else {
+                                diff(i, 0)
+                            }
+                        })
+                        .sum::<i64>()
+                })
+                .collect();
+            assert_eq!(execute(&generated, &inputs), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
