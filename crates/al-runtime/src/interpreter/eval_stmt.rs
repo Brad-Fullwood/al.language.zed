@@ -653,31 +653,52 @@ fn eval_case(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Di
     }
 }
 
-fn eval_exit(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut DispatchCtx) -> Eval {
-    if let Some(expr) = named_stmt_child(node, 0) {
-        // The AL grammar represents `exit(value)` as:
-        //   exit_statement → argument_list → [expression_list →] expression
-        // Unwrap containers to reach the actual expression.
-        let inner = unwrap_exit_expr(expr);
-        match eval_expr(inner, source, stack, ctx) {
-            Eval::Normal(v) => Eval::Exit(v),
-            other => other,
+// Recovery can put a stray ')' beside the enclosing statement instead of
+// inside exit_statement. Stop at the first real token (including ';'), so an
+// error in a later statement cannot invalidate this exit.
+fn exit_has_trailing_error(mut node: Node<'_>) -> bool {
+    loop {
+        if let Some(next) = node.next_sibling() {
+            if next.is_error() || next.is_missing() {
+                return true;
+            }
+            if !next.is_extra() {
+                return false;
+            }
+            node = next;
+        } else if let Some(parent) = node.parent() {
+            if parent.kind() == "begin_end_block" {
+                return false;
+            }
+            node = parent;
+        } else {
+            return false;
         }
-    } else {
-        Eval::Exit(Value::Empty)
     }
 }
 
-/// Unwrap `argument_list` / `expression_list` wrappers that the grammar inserts
-/// around the `exit(value)` argument, returning the innermost expression node.
-fn unwrap_exit_expr(node: Node<'_>) -> Node<'_> {
-    match node.kind() {
-        "argument_list" | "expression_list" => {
-            // Get first named child; if absent, return the node itself so
-            // eval_expr produces a meaningful error rather than panicking.
-            node.named_child(0).map(unwrap_exit_expr).unwrap_or(node)
+fn eval_exit(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut DispatchCtx) -> Eval {
+    if node.has_error() || exit_has_trailing_error(node) {
+        return crate::interpreter::unsupported_error("malformed exit statement");
+    }
+
+    // The general argument collector skips commas and collects a Vec. Here each
+    // wrapper must have at most one payload, checked before any side effects.
+    let mut inner = node;
+    let mut cursor = node.walk();
+    for expected in ["argument_list", "expression_list", "expression"] {
+        let mut children = inner
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra() && child.kind() != "kw_exit");
+        match (children.next(), children.next()) {
+            (None, None) if inner.kind() != "expression_list" => return Eval::Exit(Value::Empty),
+            (Some(child), None) if child.kind() == expected => inner = child,
+            _ => return crate::interpreter::unsupported_error("invalid exit argument list"),
         }
-        _ => node,
+    }
+    match eval_expr(inner, source, stack, ctx) {
+        Eval::Normal(v) => Eval::Exit(v),
+        other => other,
     }
 }
 
@@ -1528,6 +1549,10 @@ mod tests {
     ///
     /// Wraps `source_snippet` in a full codeunit so the AL parser accepts it.
     fn run_stmt(source_snippet: &str) -> (Eval, ScopeStack) {
+        run_stmt_in(source_snippet, &mut ctx())
+    }
+
+    fn run_stmt_in(source_snippet: &str, ctx: &mut DispatchCtx) -> (Eval, ScopeStack) {
         let wrapper = format!(
             "codeunit 50100 \"X\"\n{{\n    procedure Test()\n    var\n        x: Integer;\n        y: BigInteger;\n        s: Text;\n    begin\n        {source_snippet}\n    end;\n}}"
         );
@@ -1545,8 +1570,7 @@ mod tests {
         frame.bind("s", Value::Text(String::new()));
         stack.push(frame);
 
-        let mut ctx = ctx();
-        let eval = eval_stmt(body, bytes, &mut stack, &mut ctx);
+        let eval = eval_stmt(body, bytes, &mut stack, ctx);
         (eval, stack)
     }
 
@@ -1656,6 +1680,82 @@ mod tests {
             "expected Exit(Empty), got {:?}",
             eval
         );
+    }
+
+    #[test]
+    fn exit_uses_the_procedure_result_unless_given_an_expression() {
+        use crate::interpreter::dispatch::dispatch_call;
+
+        for (signature, body, expected) in [
+            ("R: Integer", "R := 7; exit; R := 99;", 7),
+            ("R: Integer", "R := 7; exit(); R := 99;", 7),
+            ("R: Integer", "R := 7; exit(/* empty */);", 7),
+            ("R: Integer", "exit(// empty\n);", 0),
+            (": Integer", "exit();", 0),
+            ("R: Integer", "R := 7; exit(/* value */ 9);", 9),
+            ("R: Integer", "R := 7; exit(Add(Bump(X), X));", 4),
+        ] {
+            let ws = Arc::new(Workspace::new());
+            ws.file_index.add_file(
+                "case.al".into(),
+                format!(
+                    "codeunit 50100 Example {{
+                        procedure F(X: Integer) {signature} begin {body} end;
+                        local procedure Bump(var N: Integer): Integer begin N += 1; exit(N); end;
+                        local procedure Add(A: Integer; B: Integer): Integer begin exit(A + B); end;
+                    }}"
+                ),
+            );
+            let mut ctx = DispatchCtx::new_pure(ws);
+            let result = dispatch_call(Some("Example"), "F", vec![Value::Integer(1)], &mut ctx);
+            assert!(
+                matches!(result, Eval::Normal(Value::Integer(n)) if n == expected),
+                "{body} expected {expected}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_ignores_inactive_conditional_code() {
+        let (result, _) = run_stmt("exit(42\n#if FEATURE\n + 1\n#endif\n);");
+        assert!(
+            matches!(result, Eval::Exit(Value::Integer(42))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn exit_rejects_trailing_recovery_before_var_writeback() {
+        let ws = Arc::new(Workspace::new());
+        ws.file_index.add_file(
+            "helper.al".into(),
+            "codeunit 50100 X {
+                local procedure Bump(var N: Integer): Integer begin N += 1; exit(N); end;
+            }"
+            .into(),
+        );
+        let mut ctx = DispatchCtx::new_pure(ws);
+        let (valid, stack) = run_stmt_in("exit(Bump(X));", &mut ctx);
+        assert!(matches!(valid, Eval::Exit(Value::Integer(1))), "{valid:?}");
+        assert_eq!(stack.lookup("x"), Some(&Value::Integer(1)));
+
+        for stmt in ["exit(Bump(X)));", "exit(Bump(X)) /* comment */ );"] {
+            let (result, stack) = run_stmt_in(stmt, &mut ctx);
+            assert!(result.is_error(), "{stmt} got {result:?}");
+            assert_eq!(stack.lookup("x"), Some(&Value::Integer(0)), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn exit_rejects_invalid_arguments_before_evaluation() {
+        for stmt in ["exit(,);", "exit(1,);", "exit(1, 2);", "exit(1 div 0, 2);"] {
+            let (result, _) = run_stmt(stmt);
+            assert!(
+                matches!(&result, Eval::Error(e) if e.error_type.as_deref() == Some(ERROR_TYPE_UNSUPPORTED)),
+                "{stmt} got {result:?}"
+            );
+        }
+        assert!(run_stmt("exit(1 div 0);").0.is_error());
     }
 
     #[test]

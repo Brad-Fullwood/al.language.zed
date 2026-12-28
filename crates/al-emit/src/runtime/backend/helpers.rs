@@ -93,6 +93,16 @@ pub(super) fn resolve(root: Node, source: &str, blocks: &[Node]) -> Option<Vec<L
             .or_insert(target);
     });
 
+    // Register results before local renaming can hide a duplicate or a
+    // shadow of a helper or built-in in the caller's frame.
+    for block in blocks {
+        let proc = block.parent()?;
+        if let Some(result) = proc.child_by_field_name("return_var") {
+            if names.insert((proc.id(), key(result)), None).is_some() {
+                return None;
+            }
+        }
+    }
     if duplicate_local {
         return None;
     }
@@ -253,6 +263,15 @@ mod tests {
             local procedure Adjust(B: Decimal): Decimal begin exit(B); end;
         }";
         strict(valid).unwrap();
+        for body in ["exit(B)", "Result := B", "Result := B; exit()"] {
+            let named = valid
+                .replace(
+                    "Adjust(B: Decimal): Decimal",
+                    "Adjust(B: Decimal) Result: Decimal",
+                )
+                .replace("exit(B)", body);
+            strict(&named).unwrap();
+        }
         for (from, to) in [
             ("local procedure", "procedure"),
             ("local procedure", "internal procedure"),
@@ -277,7 +296,11 @@ mod tests {
             ("Adjust(B: Decimal): Decimal", "Adjust(B: Integer): Integer"),
             (
                 "Adjust(B: Decimal): Decimal",
-                "Adjust(B: Decimal) Result: Decimal",
+                "Adjust(B: Decimal) b: Decimal",
+            ),
+            (
+                "Score(A: Decimal): Decimal",
+                "Score(A: Decimal) Adjust: Decimal",
             ),
             ("exit(B)", "Message('private'); exit(B)"),
             ("begin exit(B)", "var b: Decimal; begin exit(B)"),
