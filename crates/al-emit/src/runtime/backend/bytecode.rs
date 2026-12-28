@@ -578,22 +578,32 @@ impl<'a> Program<'a> {
             Some((i, op))
         })?;
         if self.predicate {
-            // Only direct parameter comparisons. No calls, arithmetic,
-            // conversions or chained comparisons in either branch or exit.
+            // Require a bare parameter on at least one side. The other may
+            // be a single literal with an optional unary sign. The general
+            // expression lowerer alone would also admit calls and arithmetic.
             let [lhs, _, rhs] = parts.as_slice() else {
                 return None;
             };
+            let mut has_parameter = false;
             for operand in [lhs, rhs] {
-                let name = only(only(only(*operand)?)?)?;
-                if name.kind() != "name" {
-                    return None;
+                let signed = operand.named_child_count() == 2;
+                let atom = if signed {
+                    operand.named_child(1)?
+                } else {
+                    *operand
+                };
+                match only(only(only(atom)?)?)?.kind() {
+                    "name" if !signed => has_parameter = true,
+                    "integer" | "decimal" => (),
+                    _ => return None,
                 }
-                self.code.push((Load, self.slot(name)?));
             }
-        } else {
-            self.expression(&parts[..i], 0)?;
-            self.expression(&parts[i + 1..], 0)?;
+            if !has_parameter {
+                return None;
+            }
         }
+        self.expression(&parts[..i], 0)?;
+        self.expression(&parts[i + 1..], 0)?;
         Some(test)
     }
 
@@ -931,6 +941,33 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(INTERP_STACK_BYTES)
             .spawn(|| {
+                let verify = |ty: &str, inputs: [&str; 3], body: &str, expected: [bool; 3]| {
+                    let source = format!("codeunit 50100 Probe {{
+                        procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
+                        begin {body}; end;
+                    }}");
+                    let mut counts = ProcedureCounts::default();
+                    let generated = compile_unit(&source, &mut counts, true).unwrap();
+                    assert_eq!((counts.bytecode, counts.typed), (1, 0));
+                    let value = |s: &str| match ty {
+                        "Integer" => Value::Integer(s.parse().unwrap()),
+                        _ => Value::Decimal(s.parse().unwrap()),
+                    };
+                    for unit in [&source, &generated] {
+                        let index = Arc::new(FileIndex::new());
+                        index.add_file("Probe.al".into(), unit.to_owned());
+                        let mut ctx = DispatchCtx::new_pure(index);
+                        ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                        for (input, want) in inputs.into_iter().zip(expected) {
+                            let args = vec![value(input), value(inputs[1])];
+                            match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
+                                Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) =>
+                                    assert_eq!(v, want, "{body} at {input} in {unit}"),
+                                other => panic!("Unexpected result {other:?} in {unit}"),
+                            }
+                        }
+                    }
+                };
                 // Expectations in order of Quantity below, at and above Minimum.
                 for (body, expected) in [
                     ("exit(Quantity >= Minimum)", [false, true, true]),
@@ -947,37 +984,80 @@ mod tests {
                         ("Integer", ["-2147483647", "0", "2147483647"]),
                         ("Decimal", ["-0.0011", "-0.0010", "-0.0009"]),
                     ] {
-                        let source = format!("codeunit 50100 Probe {{
-                            procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
-                            begin {body}; end;
-                        }}");
-                        let mut counts = ProcedureCounts::default();
-                        let generated = compile_unit(&source, &mut counts, true).unwrap();
-                        assert_eq!((counts.bytecode, counts.typed), (1, 0));
-                        let value = |s: &str| match ty {
-                            "Integer" => Value::Integer(s.parse().unwrap()),
-                            _ => Value::Decimal(s.parse().unwrap()),
-                        };
-                        for unit in [&source, &generated] {
-                            let index = Arc::new(FileIndex::new());
-                            index.add_file("Probe.al".into(), unit.to_owned());
-                            let mut ctx = DispatchCtx::new_pure(index);
-                            ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
-                            for (input, want) in inputs.into_iter().zip(expected) {
-                                let args = vec![value(input), value(inputs[1])];
-                                match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
-                                    Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) =>
-                                        assert_eq!(v, want, "{body} at {input} in {unit}"),
-                                    other => panic!("Unexpected result {other:?} in {unit}"),
-                                }
-                            }
-                        }
+                        verify(ty, inputs, body, expected);
                     }
                 }
+                let integers = ["-2147483647", "0", "2147483647"];
+                verify("Integer", integers, "exit(Quantity > 0)", [false, false, true]);
+                verify("Integer", integers, "exit(-2147483647 = Quantity)", [true, false, false]);
+                verify("Integer", integers, "exit(Quantity < +2147483647)", [true, true, false]);
+                verify("Decimal", ["-0.01", "0.00", "0.01"], "exit(0 <= Quantity)", [false, true, true]);
+                let decimals = ["-0.011", "-0.010", "-0.009"];
+                verify("Decimal", decimals, "exit(-0.010 >= Quantity)", [true, true, false]);
+                verify("Decimal", decimals, "if Quantity < -0.01 then exit(Quantity <> 0)", [true, false, false]);
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_preserve_threshold_scale_and_default_mode() {
+        check(
+            "procedure Eligible(Balance: Decimal): Boolean begin
+                if Balance < -0.01000000000000000 then exit(0 >= Balance);
+            end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.data, ["0.01000000000000000"]);
+                assert_eq!(
+                    p.code,
+                    [
+                        (Load, 1),
+                        (Load, 2),
+                        (Neg, 0),
+                        (Lt, 10),
+                        (Push, 0),
+                        (Load, 1),
+                        (Ge, 9),
+                        (ReturnTrue, 0),
+                        (ReturnFalse, 0),
+                    ]
+                );
+                let mut counts = ProcedureCounts::default();
+                compile_unit(source, &mut counts, false).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (0, 1));
+            },
+        );
+    }
+
+    #[test]
+    fn strict_predicates_reject_unsafe_thresholds() {
+        for (ty, expr) in [
+            ("Integer", "A < 0.0"),
+            ("Integer", "-2147483648 <= A"),
+            ("Integer", "A > 2147483648"),
+            ("Decimal", "A = 2147483648"),
+            ("Decimal", "A < -0.010000000000000000"),
+            ("Decimal", "0 < 1"),
+            ("Decimal", "A < -A"),
+            ("Decimal", "A < -(-1)"),
+            ("Decimal", "A < - -1"),
+            ("Decimal", "A < 0 + 1"),
+            ("Decimal", "Abs(A) > 0"),
+            ("Decimal", "A > 0 = A"),
+            ("Decimal", "A = true"),
+        ] {
+            let source = format!(
+                "codeunit 50100 Probe {{
+                    procedure Eligible(A: {ty}): Boolean begin exit({expr}); end;
+                }}"
+            );
+            assert!(
+                compile_unit(&source, &mut ProcedureCounts::default(), true).is_err(),
+                "{source}"
+            );
+        }
     }
 
     #[test]
