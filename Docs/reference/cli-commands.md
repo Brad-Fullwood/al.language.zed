@@ -187,7 +187,13 @@ Use **`--require-bytecode`** to refuse the entire build if any routine needs
 typed AL or if there are no compiled procedures. A page trigger also causes
 refusal, even when all codeunit procedures compile to instructions.
 
-Strict mode adds two numeric forms that default mode keeps in typed AL.
+Strict mode adds numeric forms that default mode keeps in typed AL.
+
+- **Integer and Decimal** procedures can assign a named result. It starts
+  at zero on each call. Reaching the end, `exit;` and `exit();` all
+  return the current value of the named result. For an unnamed numeric
+  result, all three paths return zero.
+  An explicit `exit(value)` returns that value instead.
 
 - **Decimal** accepts the unqualified built-in `Abs` with one Decimal
   expression, for example `Round(Abs(Actual - Target), 0.01)`. Integer
@@ -218,7 +224,7 @@ in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount
 can use Decimal helpers. Arguments must match the parameter types exactly.
 Use `1.0` for a Decimal argument. Each call evaluates its arguments once and
 gets fresh locals. Qualified calls, overloads, shadowed names, recursion,
-named returns and side effects outside the procedure are unsupported.
+and side effects outside the procedure are unsupported.
 The compiler allows up to eight helper calls along a call chain, 64 writable
 slots and 512 instructions per expanded procedure. The 16,384-byte limit applies
 to each input procedure after token cleanup and local renaming. Generated AL
