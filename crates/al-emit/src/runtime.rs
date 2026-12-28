@@ -70,12 +70,20 @@ pub fn build_runtime_package_with_options(
     output: Option<&Path>,
     require_bytecode: bool,
 ) -> Result<RuntimePackage, RuntimeError> {
-    let (app, problems) = AppJson::load(project).map_err(|_| {
+    // AppJson::load discards repeated keys. Check the same capped input as
+    // pack-native, but never expose manifest content in compiled build logs.
+    let text = crate::project::read_manifest_text(project).map_err(|_| {
         RuntimeError::new(
             "invalidManifest",
             "Cannot read app.json. Select an AL project with a valid JSON manifest.",
         )
     })?;
+    let value = serde_json::from_str(&text).map_err(|error| {
+        let code = crate::project::manifest_source_problem(&text, Some(&error))
+            .map_or("ALN0100", |problem| problem.code);
+        RuntimeError::new("invalidManifest", format!("Invalid app.json ({code})."))
+    })?;
+    let (app, problems) = AppJson::read(&value);
     if let Some(problem) = problems.iter().find(|p| p.kind == ProblemKind::Error) {
         let reason = match problem.path.as_str() {
             "id" => "id must be a non-empty GUID",
@@ -85,6 +93,13 @@ pub fn build_runtime_package_with_options(
         return Err(RuntimeError::new(
             "invalidManifest",
             format!("Invalid app.json ({}): {reason}.", problem.code),
+        ));
+    }
+
+    if let Some(problem) = crate::project::manifest_source_problem(&text, None) {
+        return Err(RuntimeError::new(
+            "invalidManifest",
+            format!("Invalid app.json ({}): duplicate property.", problem.code),
         ));
     }
 

@@ -607,3 +607,73 @@ fn strict_eligible_preserves_boolean_api_and_hides_parameter_comparisons() {
     assert_eq!(report["typedProcedures"], 1);
     assert_eq!(report["bytecodeProcedures"], 0);
 }
+
+#[test]
+fn strict_pricing_helpers_and_native_manifest_checks_share_a_project() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let manifest = include_str!("../../al-emit/tests/fixtures/strict-pricing/app.json");
+    fs::write(
+        root.join("Probe.al"),
+        r#"codeunit 50100 Probe {
+            procedure Variance(Actual: Decimal; Target: Decimal): Decimal
+            begin
+                exit(Round(Abs(Delta(Actual, Target)), 0.01));
+            end;
+            local procedure Delta(Actual: Decimal; Target: Decimal): Decimal
+            begin
+                exit(Actual - Target);
+            end;
+            procedure Points(Tier: Integer; Units: Integer): Integer
+            begin
+                exit(Weight(Tier) * Units);
+            end;
+            local procedure Weight(Tier: Integer): Integer
+            begin
+                case Tier of
+                    1: exit(2);
+                    2, 3: exit(4);
+                    else exit(1);
+                end;
+            end;
+        }"#,
+    )
+    .unwrap();
+    let native = [
+        "pack-native",
+        "--project",
+        ".",
+        "--out",
+        "native.app",
+        "--json",
+    ];
+    let path = root.join("app.json");
+    for (prefix, code) in [
+        (r#""name":"Duplicate","#, "AL0317"),
+        ("/* comment */", "AL1156"),
+        ("]", "ALN0100"),
+    ] {
+        fs::write(&path, manifest.replacen('{', &format!("{{{prefix}"), 1)).unwrap();
+        let output = run(root, &native);
+        assert!(!output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["diagnostics"][0]["code"], code, "{report}");
+        assert!(!root.join("native.app").exists());
+        let message = failure(
+            root,
+            &["pack-compiled", "--require-bytecode", "--json"],
+            "invalidManifest",
+        );
+        assert!(message.contains(code), "{message}");
+        assert!(!message.contains("Duplicate"));
+        assert!(!root.join("output").exists());
+    }
+    fs::write(&path, manifest).unwrap();
+    let output = run(root, &native);
+    assert!(output.status.success(), "{output:?}");
+    let output = run(root, &["pack-compiled", "--require-bytecode", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["bytecodeProcedures"], 4);
+    assert_eq!(report["typedProcedures"], 0);
+}

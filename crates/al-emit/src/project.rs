@@ -20,10 +20,25 @@ use al_symbols::model::ObjectKind;
 use al_syntax::AlParser;
 use al_types::app_json::{AppJson, ProblemKind};
 
+pub(crate) fn read_manifest_text(project_dir: &Path) -> Result<String, EmitError> {
+    let app_json_path = project_dir.join("app.json");
+    al_types::regular_file::read_regular_text_file(
+        &app_json_path,
+        al_types::regular_file::MAX_APP_JSON_BYTES,
+    )
+    .map_err(|e| EmitError::Project(format!("reading {}: {e}", app_json_path.display())))?
+    .ok_or_else(|| {
+        EmitError::Project(format!(
+            "reading {}: file not found",
+            app_json_path.display()
+        ))
+    })
+}
+
 /// Value collapses repeated keys. Revisit only object boundaries and quoted
 /// tokens, letting serde_json handle escapes. On malformed input only classify
 /// a comment at serde's first error, never accept JSONC or mask earlier errors.
-fn manifest_source_problem(
+pub(crate) fn manifest_source_problem(
     text: &str,
     syntax_error: Option<&serde_json::Error>,
 ) -> Option<VerificationDiagnostic> {
@@ -503,18 +518,7 @@ pub fn build_verified_app_from_project_with_packages(
     let total_started = std::time::Instant::now();
     let input_started = std::time::Instant::now();
     let mut timings = BuildTimings::default();
-    let app_json_path = project_dir.join("app.json");
-    let app_json_text = al_types::regular_file::read_regular_text_file(
-        &app_json_path,
-        al_types::regular_file::MAX_APP_JSON_BYTES,
-    )
-    .map_err(|e| EmitError::Project(format!("reading {}: {e}", app_json_path.display())))?
-    .ok_or_else(|| {
-        EmitError::Project(format!(
-            "reading {}: file not found",
-            app_json_path.display()
-        ))
-    })?;
+    let app_json_text = read_manifest_text(project_dir)?;
     let app_json: serde_json::Value = match serde_json::from_str(&app_json_text) {
         Ok(value) => value,
         Err(error) => {
