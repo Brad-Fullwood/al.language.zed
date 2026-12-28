@@ -1095,7 +1095,10 @@ async fn files_missing_from_the_index_are_named_once_to_the_user() {
 /// of the cause needs no restart of the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watched_change_repairs_a_failed_start() {
-    use tower_lsp::lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent};
+    use tower_lsp::lsp_types::{
+        DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+        FileChangeType, FileEvent, TextDocumentIdentifier, TextDocumentItem,
+    };
     use tower_lsp::LanguageServer;
 
     let root = tempfile::tempdir().expect("temporary workspace");
@@ -1109,6 +1112,22 @@ async fn a_watched_change_repairs_a_failed_start() {
     server
         .workspace_init_state
         .send_replace(WorkspaceInitState::Failed("app.json is broken".to_string()));
+
+    let mut tabs = Vec::new();
+    for i in 0..2 {
+        let path = manifest.with_file_name(format!("Clean{i}.al"));
+        let text = format!("codeunit 5011{i} Clean{i} {{ }}");
+        std::fs::write(&path, &text).unwrap();
+        let uri = Url::from_file_path(path).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text),
+            })
+            .await;
+        tabs.push(uri);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.init_controls.before_publish.set(tx).unwrap();
 
     std::fs::write(
         &manifest,
@@ -1124,15 +1143,25 @@ async fn a_watched_change_repairs_a_failed_start() {
         })
         .await;
 
-    for _ in 0..500 {
-        if matches!(
-            *server.workspace_init_state.borrow(),
-            WorkspaceInitState::Ready
-        ) {
-            break;
+    let mut recovery = server.reindex_task.lock().await.take().unwrap();
+    let mut attempts = 0;
+    loop {
+        let resume = tokio::select! {
+            result = &mut recovery => { result.unwrap(); break; },
+            pause = rx.recv() => pause.unwrap(),
+        };
+        attempts += 1;
+        assert!(attempts <= 3);
+        if let Some(uri) = tabs.pop() {
+            server
+                .did_close(DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier::new(uri),
+                })
+                .await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        resume.send(()).unwrap();
     }
+    assert_eq!(attempts, 3);
     assert!(matches!(
         *server.workspace_init_state.borrow(),
         WorkspaceInitState::Ready
@@ -1899,6 +1928,244 @@ async fn reindex_drops_pre_download_errors_before_the_native_fallback() {
 }
 
 #[tokio::test]
+async fn sibling_apps_share_one_source_index_but_keep_the_selected_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (i, folder) in [
+        "B",
+        "A",
+        ".hidden",
+        "node_modules",
+        "other/nested",
+        "broken",
+        "loose",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let app = root.join(folder);
+        std::fs::create_dir_all(&app).unwrap();
+        let manifest = json!({
+            "id": format!("00000000-0000-0000-0000-{i:012}"),
+            "name": folder, "publisher": "Test", "version": "1.0.0.0"
+        });
+        match *folder {
+            "loose" => (),
+            "broken" => std::fs::write(app.join("app.json"), "{").unwrap(),
+            _ => std::fs::write(app.join("app.json"), manifest.to_string()).unwrap(),
+        }
+        std::fs::write(
+            app.join("File.al"),
+            format!("codeunit {} App{i} {{ }}", 50100 + i),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("Loose.al"), "codeunit 50200 Loose { }").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("A"), root.join("Alias")).unwrap();
+
+    let selected = al_project::project::find_project(root).unwrap().root;
+    let service = test_server();
+    let server = service.inner();
+    let scan = || async {
+        initialize_workspace(
+            Arc::clone(&server.workspace),
+            server.client.clone(),
+            Some(Url::from_directory_path(root).unwrap()),
+            None,
+            None,
+            &server.init_controls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            server.workspace.project.read().await.as_ref().unwrap().root,
+            selected
+        );
+        let mut names: Vec<_> = handle_workspace_symbol(&server.workspace, "")
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(scan().await, ["App0", "App1"]);
+    server
+        .workspace
+        .documents
+        .open(
+            Url::from_file_path(root.join("B/File.al")).unwrap(),
+            "codeunit 50100 Unsaved { }".to_string(),
+        )
+        .unwrap();
+    assert_eq!(scan().await, ["App1", "Unsaved"]);
+}
+
+#[derive(Clone, Copy)]
+enum DiskEvent {
+    Watch,
+    Close,
+    WatchAgain,
+}
+
+/// Stop just before each commit, so a real watcher or close publishes after
+/// the scan read the file. No filesystem timing or large filler app needed.
+async fn race_reindex(event: DiskEvent, delete: bool) {
+    use tower_lsp::LanguageServer;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let alpha = root.join("Alpha");
+    let beta = root.join("Beta");
+    std::fs::create_dir(&alpha).unwrap();
+    std::fs::create_dir(&beta).unwrap();
+    let manifest = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Alpha","publisher":"Test","version":"1.0.0.0"}"#;
+    std::fs::write(alpha.join("app.json"), manifest).unwrap();
+    let path = alpha.join("Route.al");
+    let other = beta.join("Other.al");
+    let original = "codeunit 50100 Original { }";
+    let saved = "codeunit 50100 Saved { }";
+    let dirty = "codeunit 50101 Dirty { }";
+    std::fs::write(&path, original).unwrap();
+    std::fs::write(&other, "codeunit 50101 Disk { }").unwrap();
+
+    let service = test_server();
+    let server = service.inner();
+    let workspace = &server.workspace;
+    let controls = &server.init_controls;
+    let root_uri = Url::from_directory_path(&alpha).unwrap();
+    *server.root_uri.write().await = Some(root_uri.clone());
+    controls
+        .source_folders
+        .set(vec![alpha, beta].into())
+        .unwrap();
+    let scan = || {
+        initialize_workspace(
+            Arc::clone(workspace),
+            server.client.clone(),
+            Some(root_uri.clone()),
+            Some(server.workspace_init_state.clone()),
+            None,
+            controls,
+        )
+    };
+    scan().await.unwrap();
+    let index = &workspace.file_index;
+    assert!(index.holds_text(&path, original));
+    let uri = Url::from_file_path(&path).unwrap();
+    if matches!(event, DiskEvent::Close) {
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    uri.clone(),
+                    "al".into(),
+                    1,
+                    "codeunit 50100 Buffer { }".into(),
+                ),
+            })
+            .await;
+    }
+
+    let watched = |typ| {
+        server.did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent::new(uri.clone(), typ)],
+        })
+    };
+    let expected = (!delete).then_some(saved);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    controls.before_publish.set(tx).unwrap();
+    let reindex = scan();
+    tokio::pin!(reindex);
+    let mut attempts = 0;
+    let result = loop {
+        let resume = tokio::select! {
+            result = &mut reindex => break result,
+            pause = rx.recv() => pause.unwrap(),
+        };
+        attempts += 1;
+        assert!(attempts <= 2, "a busy disk must not keep the scan running");
+        if attempts == 1 {
+            let kind = if delete {
+                std::fs::remove_file(&path).unwrap();
+                FileChangeType::DELETED
+            } else {
+                std::fs::write(&path, saved).unwrap();
+                FileChangeType::CHANGED
+            };
+            if matches!(event, DiskEvent::Close) {
+                server
+                    .did_close(DidCloseTextDocumentParams {
+                        text_document: TextDocumentIdentifier::new(uri.clone()),
+                    })
+                    .await;
+            } else {
+                watched(kind).await;
+            }
+            assert_eq!(index.get_content(&path).as_deref(), expected);
+        } else {
+            assert_eq!(
+                index.get_content(&path).as_deref(),
+                expected,
+                "stale scan became visible"
+            );
+            if matches!(event, DiskEvent::WatchAgain) {
+                std::fs::remove_file(&path).unwrap();
+                watched(FileChangeType::DELETED).await;
+                assert!(index.get_content(&path).is_none());
+            } else {
+                // An editor update on the retry must win without a third scan.
+                server
+                    .did_open(DidOpenTextDocumentParams {
+                        text_document: TextDocumentItem::new(
+                            Url::from_file_path(&other).unwrap(),
+                            "al".into(),
+                            1,
+                            dirty.into(),
+                        ),
+                    })
+                    .await;
+            }
+        }
+        resume.send(()).unwrap();
+    };
+    assert_eq!(attempts, 2);
+    if matches!(event, DiskEvent::WatchAgain) {
+        assert!(result.unwrap_err().to_string().contains("al.reindex"));
+        assert!(index.get_content(&path).is_none());
+    } else {
+        result.unwrap();
+        assert_eq!(index.get_content(&path).as_deref(), expected);
+        assert!(index.holds_text(&other, dirty));
+    }
+}
+
+#[tokio::test]
+async fn reindex_disk_race_keeps_watched_edit_and_latest_overlay() {
+    race_reindex(DiskEvent::Watch, false).await;
+}
+
+#[tokio::test]
+async fn reindex_disk_race_keeps_deletion_when_retry_also_conflicts() {
+    race_reindex(DiskEvent::WatchAgain, false).await;
+}
+
+#[tokio::test]
+async fn reindex_disk_race_keeps_save_followed_by_close() {
+    race_reindex(DiskEvent::Close, false).await;
+}
+
+#[tokio::test]
+async fn reindex_disk_race_keeps_watched_deletion() {
+    race_reindex(DiskEvent::Watch, true).await;
+}
+
+#[tokio::test]
+async fn reindex_disk_race_keeps_deletion_on_close() {
+    race_reindex(DiskEvent::Close, true).await;
+}
+
+#[tokio::test]
 async fn successful_reindex_reapplies_unsaved_open_documents_at_commit() {
     let root = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(
@@ -2212,13 +2479,17 @@ async fn an_aborted_publication_never_leaves_a_half_swapped_generation() {
     let publisher = tokio::spawn({
         let workspace = std::sync::Arc::clone(&workspace);
         async move {
-            publish_complete_generation(
+            let _ = publish_complete_generation(
                 &workspace,
-                staged_files,
-                &staged_symbols,
+                &InitControls::default(),
+                0,
+                StagedIndexes {
+                    staged_files,
+                    staged_symbols,
+                    loaded_packages: Vec::new(),
+                    failures: Vec::new(),
+                },
                 Some(project),
-                &[],
-                Vec::new(),
             )
             .await;
         }

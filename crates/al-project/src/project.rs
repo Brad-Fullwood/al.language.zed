@@ -507,7 +507,10 @@ pub fn project_files_fingerprint(project_root: &Path) -> u64 {
 
 fn try_load_project(dir: &Path) -> Result<Option<AlProject>, DiscoveryError> {
     let app_json_path = dir.join("app.json");
-    if !app_json_path.is_file() {
+    // is_file() treats a dangling link or directory as a missing manifest.
+    // Only skip absent entries. Let the manifest reader diagnose the rest.
+    if matches!(app_json_path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(None);
     }
 
@@ -896,6 +899,60 @@ mod tests {
 
         let project = find_project(&start).expect("valid sibling project must be discovered");
         assert_eq!(project.app_json.name, "Valid Project");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_project_reports_dangling_root_manifest_before_valid_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("app.json");
+        std::os::unix::fs::symlink("missing.json", &manifest).unwrap();
+        write_valid_manifest(&tmp.path().join("child"), "Child");
+
+        assert!(matches!(
+            find_project(tmp.path()),
+            Err(DiscoveryError::InvalidAppJson { path, .. }) if path == manifest
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_project_reports_a_stale_manifest_link_unless_a_valid_sibling_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = tmp.path();
+        let broken = start.join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        let manifest = broken.join("app.json");
+        std::os::unix::fs::symlink("missing.json", &manifest).unwrap();
+        write_valid_manifest(&start.join(".alpackages"), "Cached");
+        write_valid_manifest(&start.join("NODE_MODULES"), "Dependency");
+        let nested = start.join("group/nested");
+        write_valid_manifest(&nested, "Nested");
+
+        // Discovery only scans immediate children. Opening the group finds its app.
+        assert_eq!(find_project(&start.join("group")).unwrap().root, nested);
+        assert!(matches!(
+            find_project(start),
+            Err(DiscoveryError::InvalidAppJson { path, .. }) if path == manifest
+        ));
+
+        let valid = start.join("valid");
+        write_valid_manifest(&valid, "Valid");
+        assert_eq!(find_project(start).unwrap().root, valid);
+    }
+
+    #[test]
+    fn find_project_rejects_a_manifest_directory_before_selecting_a_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("app.json");
+        std::fs::create_dir(&manifest).unwrap();
+        write_valid_manifest(&tmp.path().join("child"), "Child");
+
+        assert!(matches!(
+            find_project(tmp.path()),
+            Err(DiscoveryError::InvalidAppJson { path, error })
+                if path == manifest && error.contains("not a regular file")
+        ));
     }
 
     /// The start directory's own malformed manifest is the user's project and

@@ -10,6 +10,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 mod restores;
+mod watched_files;
 
 use super::commands;
 use super::completions;
@@ -138,6 +139,18 @@ pub(crate) enum WorkspaceInitState {
     Initializing,
     Ready,
     Failed(String),
+}
+
+/// A concurrent reindex can already have published Ready. Only the task
+/// that transitions startup to Failed may withdraw the startup preview.
+fn fail_startup(state: &watch::Sender<WorkspaceInitState>, message: String) -> bool {
+    state.send_if_modified(|current| {
+        if !matches!(current, WorkspaceInitState::Initializing) {
+            return false;
+        }
+        *current = WorkspaceInitState::Failed(message);
+        true
+    })
 }
 
 /// Shared cancellation state for every task owned by one LSP session.
@@ -343,6 +356,16 @@ impl AlLsp {
 }
 
 impl AlServer {
+    /// The caller holds the generation write lock. An unchanged fingerprint
+    /// leaves the generation alone, so ordinary commands do not restart scans.
+    async fn refresh_disk_manifest(&self) {
+        let before = self.workspace.generation_revision();
+        al_workspace::refresh_manifest_files(&self.workspace).await;
+        if self.workspace.generation_revision() != before {
+            self.init_controls.note_disk_publication();
+        }
+    }
+
     /// Use the same saved-buffer queue and native fallback as a disk change.
     /// A concurrent save keeps its pending files and a running pass can finish.
     pub(super) async fn recheck_after_reindex(self: Arc<Self>) {
@@ -1366,6 +1389,26 @@ impl LanguageServer for AlLsp {
 
         tracing::info!(root_uri = ?root_uri, "initialize: storing root URI");
 
+        // Never infer a common parent: it can contain unrelated apps. Path
+        // order puts descendants immediately after their ancestor, so a
+        // nested folder cannot double-count files or bypass scan exclusions.
+        let mut folders: Vec<_> = params
+            .workspace_folders
+            .iter()
+            .flatten()
+            .filter_map(|folder| folder.uri.to_file_path().ok())
+            .collect();
+        let primary = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok());
+        // Decide before collapsing descendants. Discovery may select an app
+        // above the outer folder, which would widen the single-root scan.
+        if folders
+            .iter()
+            .any(|folder| Some(folder) != primary.as_ref())
+        {
+            folders.sort_unstable();
+            folders.dedup_by(|next, previous| next.starts_with(previous.as_path()));
+            let _ = self.init_controls.source_folders.set(folders.into());
+        }
         *self.root_uri.write().await = root_uri;
 
         // Only emit `LocationLink[]` from go-to-definition when the client opted
@@ -1605,8 +1648,9 @@ impl LanguageServer for AlLsp {
                 .await;
                 if let Err(error) = &result {
                     tracing::error!(%error, "workspace initialization failed");
-                    init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
-                    startup.discard_preview().await;
+                    if fail_startup(&init_state, error.to_string()) {
+                        startup.discard_preview().await;
+                    }
                 }
                 // An init that returned before it reset the semantic cache
                 // (no project, a cancelled session) starts the pass here.
@@ -1742,13 +1786,22 @@ impl LanguageServer for AlLsp {
                 .await
                 .assembly_probing_paths
                 .clone();
-            if invalid_path
-                || crate::server::trust_cache::events_change_trust(
-                    root.as_deref(),
-                    &probing,
-                    events.iter().map(|(path, _)| path.as_path()),
-                )
-            {
+            let trust = tokio::task::spawn_blocking(move || {
+                let clear = invalid_path
+                    || crate::server::trust_cache::events_change_trust(
+                        root.as_deref(),
+                        &probing,
+                        events.iter().map(|(path, _)| path.as_path()),
+                    );
+                (events, clear)
+            })
+            .await;
+            let Ok((paths, clear)) = trust else {
+                self.trust_cache.clear();
+                return;
+            };
+            events = paths;
+            if clear {
                 self.trust_cache.clear();
             }
         }
@@ -1767,37 +1820,14 @@ impl LanguageServer for AlLsp {
                 return;
             }
         }
-        // The root the startup scan indexed: the project, or without one the
-        // editor's workspace folder.
         let project_root = self
             .workspace
             .project
             .read()
             .await
             .as_ref()
-            .map(|project| project.root.clone());
-        if let Some(root) = project_root.as_deref() {
-            if params.changes.iter().any(|event| {
-                !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
-            }) {
-                let publication = self.workspace.generation_lock.write().await;
-                al_workspace::refresh_manifest_files(&self.workspace).await;
-                drop(publication);
-            }
-        }
-        let scan_root = match project_root {
-            Some(root) => root,
-            None => match self
-                .root_uri
-                .read()
-                .await
-                .as_ref()
-                .and_then(|uri| uri.to_file_path().ok())
-            {
-                Some(root) => root,
-                None => return,
-            },
-        };
+            .map(|p| p.root.clone());
+        let root_uri = self.root_uri.read().await.clone();
         if events.is_empty() {
             return;
         }
@@ -1805,31 +1835,59 @@ impl LanguageServer for AlLsp {
         // go on meanwhile. The lock is held only to publish what was read.
         let staging = Arc::clone(&self.workspace);
         let started = std::time::Instant::now();
-        let staged = match tokio::task::spawn_blocking(move || {
-            events.retain(|(path, _)| {
-                al_source::file_index::is_scanned_path(&scan_root, path)
-                    || al_source::file_index::is_scanned_manifest(&scan_root, path)
-            });
+        let server = Arc::clone(&self.0);
+        let number = batch.number;
+        let batch_result = match tokio::task::spawn_blocking(move || {
+            let workspace_root = watched_files::workspace_root(root_uri.as_ref());
+            let mut manifest_batch = None;
+            if let Some(root) = project_root.as_deref() {
+                if params.changes.iter().any(|event| {
+                    !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
+                }) {
+                    manifest_batch = Some(server.init_controls.manifest_batches.subscribe());
+                    let _publication = staging.generation_lock.blocking_write();
+                    tokio::runtime::Handle::current().block_on(server.refresh_disk_manifest());
+                }
+            }
+            let membership = watched_files::filter(
+                &staging,
+                project_root.as_deref(),
+                workspace_root.as_deref(),
+                server.init_controls.source_folders.get().map(AsRef::as_ref),
+                &mut events,
+            )?;
+            membership.register_inferred(&server, number);
             let staged = al_workspace::stage_disk_changes(&staging, events);
             #[cfg(test)]
             if let Some(pause) = crate::server::cancel::test_pause::pause_for_workspace(&staging) {
                 pause.note(staged.len());
                 pause.wait();
             }
-            staged
+            Ok::<_, al_source::file_index::ScanError>((staged, membership, manifest_batch))
         })
         .await
         {
-            Ok(staged) => staged,
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!("AL watched files could not be indexed: {error}"),
+                    )
+                    .await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
                 return;
             }
         };
+        let (staged, mut membership, manifest_batch) = batch_result;
         let read_ms = started.elapsed().as_secs_f64() * 1000.0;
         // The worker itself holds the guard. Dropping an awaiting handler
         // must not expose half a batch while the worker finishes.
         let applied = tokio::task::spawn_blocking(move || {
+            let _manifest_batch = manifest_batch;
             let server = &batch.server;
             let workspace = &server.workspace;
             let waited = std::time::Instant::now();
@@ -1837,27 +1895,73 @@ impl LanguageServer for AlLsp {
             let lock_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
             let applying = std::time::Instant::now();
             let mut staged = staged;
-            {
-                let watched = server
+            membership.discard_restored(&mut staged);
+            let bounded = membership.bounded;
+            let reindex = {
+                let mut watched = server
                     .watched
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                staged.retain(|change| watched.1.get(&change.path) == Some(&batch.number));
+                membership.retain_current(&mut staged, workspace, &mut watched.1, batch.number)
+            };
+            // Rebuilding a URL from a path can lose the client's percent
+            // encoding (e.g. Part%281%29.al). Compare paths under the same
+            // generation lock so buffers opened during staging also win.
+            let open_paths: std::collections::HashSet<_> = workspace
+                .documents
+                .open_uris()
+                .into_iter()
+                .filter_map(|uri| uri.to_file_path().ok())
+                .collect();
+            staged.retain(|change| !open_paths.contains(&change.path));
+            if bounded {
+                watched_files::check_publication(
+                    workspace,
+                    &mut staged,
+                    server.init_controls.source_folders.get().map(AsRef::as_ref),
+                )?;
             }
-            staged.retain(|change| {
-                Url::from_file_path(&change.path)
-                    .map_or(true, |uri| !workspace.documents.contains(&uri))
-            });
+            // Even a confirmation can supersede a scan that saw a temporary
+            // edit before the file returned to its indexed contents.
+            let published = !staged.is_empty();
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
-            (
-                count,
-                lock_wait_ms,
-                applying.elapsed().as_secs_f64() * 1000.0,
-            )
+            if reindex {
+                server
+                    .init_controls
+                    .rediscovery_pending
+                    .store(true, Ordering::Release);
+            }
+            if published || reindex {
+                server.init_controls.note_disk_publication();
+            }
+            let apply_ms = applying.elapsed().as_secs_f64() * 1000.0;
+            drop(_generation);
+            drop(_manifest_batch);
+            // A started blocking worker outlives a cancelled notification.
+            // Schedule rediscovery here so a committed removal always gets
+            // its follow-up, even if the caller drops the join handle.
+            let rediscovery = reindex.then(|| {
+                let server = Arc::clone(server);
+                tokio::spawn(async move {
+                    if !server.session.is_cancelled() {
+                        commands::reindex(&server).await;
+                    }
+                })
+            });
+            Ok::<_, al_source::file_index::ScanError>((count, rediscovery, lock_wait_ms, apply_ms))
         })
         .await;
-        let (count, lock_wait_ms, apply_ms) = match applied {
-            Ok(result) => result,
+        let (count, rediscovery, lock_wait_ms, apply_ms) = match applied {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!("AL watched files could not be indexed: {error}"),
+                    )
+                    .await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
                 return;
@@ -1870,6 +1974,12 @@ impl LanguageServer for AlLsp {
             apply_ms,
             "watched files staged and published"
         );
+        if let Some(task) = rediscovery {
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "could not schedule project rediscovery");
+            }
+            return;
+        }
         if count == 0 {
             return;
         }
@@ -2214,11 +2324,26 @@ impl LanguageServer for AlLsp {
             // know the index must actually change.
             self.workspace.mark_generation_changed();
             drop(generation);
+            let root_uri = self.root_uri.read().await.clone();
             let (generation, disk_source) = loop {
+                let root_uri = root_uri.clone();
                 let read_path = path.clone();
+                let folders = self.init_controls.source_folders.get().cloned();
                 let workspace = Arc::clone(&self.workspace);
                 let staged = tokio::task::spawn_blocking(move || {
-                    al_workspace::StagedDiskChange::read(&workspace, read_path, false)
+                    let root = watched_files::workspace_root(root_uri.as_ref());
+                    let project = workspace
+                        .project
+                        .blocking_read()
+                        .as_ref()
+                        .map(|p| p.root.clone());
+                    let included = watched_files::restore_in_scope(
+                        project.as_deref(),
+                        root.as_deref(),
+                        folders.as_deref(),
+                        &read_path,
+                    );
+                    al_workspace::StagedDiskChange::read(&workspace, read_path, !included)
                 })
                 .await;
                 let generation = self.workspace.generation_lock.write().await;
@@ -2239,10 +2364,31 @@ impl LanguageServer for AlLsp {
             };
 
             let error_message = match disk_source {
-                Ok(staged) => staged.restore_closed(&self.workspace, &uri).err().map(|error| {
-                    tracing::error!(%error, "closed AL document could not be restored from disk");
-                    format!("Closed AL document was removed from the index because its saved source could not be read: {error}")
-                }),
+                Ok(mut staged) => {
+                    // A larger saved file can exceed the shared budget even
+                    // when the discarded buffer fitted at the last scan.
+                    let budget = if let Some(folders) = self.init_controls.source_folders.get() {
+                        watched_files::check_publication(
+                            &self.workspace,
+                            std::slice::from_mut(&mut staged),
+                            Some(folders),
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = budget {
+                        al_workspace::on_document_close(&self.workspace, &uri);
+                        self.workspace.file_index.record_unread_file(&path, &error);
+                        Some(format!(
+                            "Closed AL document exceeds workspace source limits: {error}"
+                        ))
+                    } else {
+                        staged.restore_closed(&self.workspace, &uri).err().map(|error| {
+                            tracing::error!(%error, "closed AL document could not be restored from disk");
+                            format!("Closed AL document was removed from the index because its saved source could not be read: {error}")
+                        })
+                    }
+                }
                 Err(error) => {
                     al_workspace::on_document_close(&self.workspace, &uri);
                     self.workspace.file_index.remove_file(&path);
@@ -2252,6 +2398,9 @@ impl LanguageServer for AlLsp {
                     ))
                 }
             };
+            // A save followed by a close no longer has an open overlay to
+            // protect the restored disk text at full-index publication.
+            self.init_controls.note_disk_publication();
             let unchanged =
                 closed_version == 0 && self.workspace.file_index.holds_text(&path, &closed_text);
             drop(restore);
@@ -3368,7 +3517,7 @@ impl LanguageServer for AlLsp {
         // watcher, or deliver the event for a save after the command.
         {
             let _publication = self.workspace.generation_lock.write().await;
-            al_workspace::refresh_manifest_files(&self.workspace).await;
+            self.refresh_disk_manifest().await;
         }
 
         let start = std::time::Instant::now();
@@ -3668,3 +3817,5 @@ mod semantic_tokens_tests;
 mod startup_diagnostics_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watched_files_tests;
