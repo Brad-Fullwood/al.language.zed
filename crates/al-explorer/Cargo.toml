@@ -47,5 +47,7 @@ tempfile = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+al-runtime = { path = "../al-runtime", version = "0.1.0" }
+al-source = { path = "../al-source", version = "0.1.0" }
 regex = { workspace = true }
 serial_test = "3"

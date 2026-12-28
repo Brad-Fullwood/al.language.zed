@@ -3,8 +3,8 @@
 //! initialisers and let native AL operations perform the arithmetic.
 //! This is inspectable code, not a security boundary.
 
-use al_syntax::IdentifierText;
-use std::fmt::Write;
+use super::helpers::reference_key;
+use std::{collections::HashMap, fmt::Write, rc::Rc};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,9 +31,14 @@ enum Op {
     RoundNearest,
     RoundDown,
     RoundUp,
+    ReturnTrue,
+    ReturnFalse,
 }
 
 use Op::*;
+
+const MAX_SLOTS: usize = 64;
+const MAX_INSTRUCTIONS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Number {
@@ -50,11 +55,16 @@ impl Number {
     }
 }
 
-struct Program<'a> {
+pub(super) struct Program<'a> {
+    helpers: HashMap<String, Rc<Program<'a>>>,
+    parameters: usize,
+    frame_slots: usize,
+    pub(super) inlined_instructions: usize,
     source: &'a str,
     number: Number,
+    predicate: bool,
     slots: Vec<&'a str>,
-    constants: Vec<String>,
+    data: Vec<String>,
     code: Vec<(Op, i32)>,
 }
 
@@ -67,20 +77,16 @@ fn only(n: Node<'_>) -> Option<Node<'_>> {
     (n.named_child_count() == 1).then(|| n.named_child(0))?
 }
 
-fn key(name: &str) -> String {
-    name.unquote_identifier().identifier_key()
-}
-
 impl<'a> Program<'a> {
     fn text(&self, node: Node<'_>) -> &'a str {
         &self.source[node.byte_range()]
     }
 
     fn slot(&self, name: Node<'_>) -> Option<i32> {
-        let name = key(self.text(name));
+        let name = reference_key(self.text(name))?;
         self.slots
             .iter()
-            .position(|s| key(s) == name)
+            .position(|s| reference_key(s).as_ref() == Some(&name))
             .map(|i| (i + 1) as i32)
     }
 
@@ -95,7 +101,8 @@ impl<'a> Program<'a> {
         }
         let mut cursor = decl.walk();
         for name in decl.children_by_field_name("name", &mut cursor) {
-            if self.slots.len() == 64 || self.slot(name).is_some() {
+            reference_key(self.text(name))?;
+            if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
                 return None;
             }
             self.slots.push(self.text(name));
@@ -103,7 +110,27 @@ impl<'a> Program<'a> {
         Some(())
     }
 
+    #[cfg(test)]
     fn build(block: Node<'_>, source: &'a str) -> Option<Self> {
+        Self::lower(block, source, true, HashMap::new())
+    }
+
+    pub(super) fn lower(
+        block: Node<'_>,
+        source: &'a str,
+        allow_round: bool,
+        helpers: HashMap<String, Rc<Self>>,
+    ) -> Option<Self> {
+        Self::lower_body(block, source, allow_round, helpers, true)
+    }
+
+    fn lower_body(
+        block: Node<'_>,
+        source: &'a str,
+        allow_round: bool,
+        helpers: HashMap<String, Rc<Self>>,
+        strict: bool,
+    ) -> Option<Self> {
         let proc = block.parent()?;
         if block.kind() != "begin_end_block"
             || proc.kind() != "procedure_declaration"
@@ -116,24 +143,43 @@ impl<'a> Program<'a> {
             return None;
         }
         let result = &source[proc.child_by_field_name("return_type")?.byte_range()];
+        let params = children(proc.child_by_field_name("parameters")?);
+        let predicate = strict && result.eq_ignore_ascii_case("Boolean");
+        // Predicates have numeric input cells only. declare checks every
+        // parameter against the first one's type, including unused inputs.
+        let cell_type = if predicate {
+            let first = params.iter().find(|n| n.kind() == "parameter")?;
+            &source[first.child_by_field_name("type")?.byte_range()]
+        } else {
+            result
+        };
         let number = [Number::Integer, Number::Decimal]
             .into_iter()
-            .find(|ty| result.eq_ignore_ascii_case(ty.name()))?;
+            .find(|ty| cell_type.eq_ignore_ascii_case(ty.name()))?;
         let mut p = Self {
             source,
             number,
-            constants: Vec::new(),
+            predicate,
+            data: Vec::new(),
+            parameters: 0,
+            frame_slots: 0,
+            inlined_instructions: 0,
+            helpers,
             slots: Vec::new(),
             code: Vec::new(),
         };
-        for param in children(proc.child_by_field_name("parameters")?) {
+        for param in params {
             if param.kind() == "parameter" {
                 p.declare(param)?;
             }
         }
+        p.parameters = p.slots.len();
         for section in children(proc) {
             if section.kind() != "var_section" {
                 continue;
+            }
+            if predicate {
+                return None;
             }
             for var in children(section) {
                 if var.kind() == "kw_var" {
@@ -146,24 +192,102 @@ impl<'a> Program<'a> {
                 p.declare(decl)?;
             }
         }
+        p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
-        if p.code.len() > 512 || !p.code.iter().any(|(op, _)| *op == Return) {
+        p.helpers.clear();
+        if !allow_round
+            && p.code
+                .iter()
+                .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
+        {
+            return None;
+        }
+        if p.code.len() > MAX_INSTRUCTIONS
+            || !p
+                .code
+                .iter()
+                .any(|(op, _)| matches!(op, Return | ReturnTrue | ReturnFalse))
+        {
             return None;
         }
         Some(p)
     }
 
-    // Only bare System.Round calls with an explicit precision can be
-    // represented here. Omitted precision can depend on company setup.
-    fn round_call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
-        let callee = only(node.named_child(0)?)?;
+    fn call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
+        let name = only(node.named_child(0)?)?;
         let suffix = node.named_child(1)?;
-        if callee.kind() != "name"
-            || !self.text(callee).eq_ignore_ascii_case("Round")
-            || suffix.kind() != "call_suffix"
+        if name.kind() != "name" || suffix.kind() != "call_suffix" {
+            return None;
+        }
+        if self.number == Number::Decimal && self.text(name).eq_ignore_ascii_case("Round") {
+            return self.round_call(suffix, depth);
+        }
+        let helper = Rc::clone(self.helpers.get(&reference_key(self.text(name))?)?);
+        if helper.predicate || helper.number != self.number {
+            return None;
+        }
+        let args = suffix.child_by_field_name("call")?;
+        let mut count = 0;
+        if args.named_child_count() != 0 {
+            let list = only(args)?;
+            let mut cursor = list.walk();
+            for arg in list.children_by_field_name("argument", &mut cursor) {
+                if count == helper.parameters || self.expression(&[arg], depth)? != self.number {
+                    return None;
+                }
+                count += 1;
+            }
+        }
+        if count != helper.parameters {
+            return None;
+        }
+        self.inline(&helper)?;
+        Some(self.number)
+    }
+
+    fn inline(&mut self, helper: &Self) -> Option<()> {
+        let locals = helper.slots.len() - helper.parameters;
+        let added = helper.parameters + 2 * locals + helper.code.len() + 1;
+        if self.code.len() + added > MAX_INSTRUCTIONS
+            || self.frame_slots + helper.frame_slots > MAX_SLOTS
         {
             return None;
         }
+        self.frame_slots += helper.frame_slots;
+        self.inlined_instructions += added;
+        // Append a private frame after existing literals. Earlier load addresses
+        // stay valid. Nested frames and their initialisers move by the same offset.
+        let base = (self.slots.len() + self.data.len()) as i32;
+        self.data
+            .resize(self.data.len() + helper.slots.len(), "0".into());
+        self.data.extend_from_slice(&helper.data);
+        // Arguments are already on the stack in source order. Pop in reverse,
+        // then initialise locals on every visit (including a caller loop).
+        for i in (1..=helper.parameters).rev() {
+            self.code.push((Store, base + i as i32));
+        }
+        for i in helper.parameters + 1..=helper.slots.len() {
+            self.code.extend([(Push, 0), (Store, base + i as i32)]);
+        }
+        let start = self.code.len() as i32;
+        let join = start + helper.code.len() as i32 + 2;
+        for &(op, arg) in &helper.code {
+            self.code.push(match op {
+                Load | Store => (op, base + arg),
+                Eq | Ne | Lt | Le | Gt | Ge | Jump => (op, start + arg),
+                Return => (Jump, join),
+                _ => (op, arg),
+            });
+        }
+        // An unnamed numeric return defaults to zero on fallthrough. Explicit
+        // exits skip this instruction and leave their value on the stack.
+        self.code.push((Push, 0));
+        Some(())
+    }
+
+    // Only bare System.Round calls with an explicit precision can be
+    // represented here. Omitted precision can depend on company setup.
+    fn round_call(&mut self, suffix: Node<'_>, depth: usize) -> Option<Number> {
         let list = only(suffix.child_by_field_name("call")?)?;
         let mut cursor = list.walk();
         let mut args = list.children_by_field_name("argument", &mut cursor);
@@ -203,11 +327,7 @@ impl<'a> Program<'a> {
                     }
                     ty
                 }
-                "postfix_expression"
-                    if self.number == Number::Decimal && n.named_child_count() == 2 =>
-                {
-                    self.round_call(*n, depth + 1)?
-                }
+                "postfix_expression" if n.named_child_count() == 2 => self.call(*n, depth + 1)?,
                 "unary_expression"
                 | "postfix_expression"
                 | "primary_expression"
@@ -230,11 +350,11 @@ impl<'a> Program<'a> {
                     }
                     let value = whole.parse::<u64>().ok()?;
                     let digits = fraction.parse::<u64>().ok()?;
-                    self.constants
+                    self.data
                         .push(format!("{value}.{digits:0width$}", width = fraction.len()));
-                    // The immutable constant pool follows the writable slots.
+                    // Literals share the initialisation area with inlined frames.
                     self.code
-                        .push((Load, (self.slots.len() + self.constants.len()) as i32));
+                        .push((Load, (self.slots.len() + self.data.len()) as i32));
                     Number::Decimal
                 }
                 _ => return None,
@@ -339,6 +459,40 @@ impl<'a> Program<'a> {
         Some(())
     }
 
+    fn comparison(&mut self, expr: Node<'_>) -> Option<Op> {
+        let parts = children(expr);
+        let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
+            let op = match self.text(*n) {
+                "=" => Eq,
+                "<>" => Ne,
+                "<" => Lt,
+                "<=" => Le,
+                ">" => Gt,
+                ">=" => Ge,
+                _ => return None,
+            };
+            Some((i, op))
+        })?;
+        if self.predicate {
+            // Only direct parameter comparisons. No calls, arithmetic,
+            // conversions or chained comparisons in either branch or exit.
+            let [lhs, _, rhs] = parts.as_slice() else {
+                return None;
+            };
+            for operand in [lhs, rhs] {
+                let name = only(only(only(*operand)?)?)?;
+                if name.kind() != "name" {
+                    return None;
+                }
+                self.code.push((Load, self.slot(name)?));
+            }
+        } else {
+            self.expression(&parts[..i], 0)?;
+            self.expression(&parts[i + 1..], 0)?;
+        }
+        Some(test)
+    }
+
     fn statement(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
         if depth > 48 {
             return None;
@@ -346,7 +500,7 @@ impl<'a> Program<'a> {
         let field = |name: &str| n.child_by_field_name(name);
         match n.kind() {
             "for_statement" | "while_statement" | "repeat_statement"
-                if self.number == Number::Decimal =>
+                if self.predicate || self.number == Number::Decimal =>
             {
                 return None
             }
@@ -363,10 +517,20 @@ impl<'a> Program<'a> {
                 let args = children(n)
                     .into_iter()
                     .find(|c| c.kind() == "argument_list")?;
-                self.expression(&[only(only(args)?)?], 0)?;
-                self.code.push((Return, 0));
+                let value = only(only(args)?)?;
+                if self.predicate {
+                    // Comparisons pop both operands and jump on false.
+                    // Neither exit puts a Boolean into a numeric cell.
+                    let test = self.comparison(value)?;
+                    let on_false = self.code.len() as i32 + 3;
+                    self.code
+                        .extend([(test, on_false), (ReturnTrue, 0), (ReturnFalse, 0)]);
+                } else {
+                    self.expression(&[value], 0)?;
+                    self.code.push((Return, 0));
+                }
             }
-            "expression_statement" => {
+            "expression_statement" if !self.predicate => {
                 let parts = children(only(n)?);
                 let compound = match self.text(*parts.get(1)?) {
                     ":=" => None,
@@ -402,21 +566,7 @@ impl<'a> Program<'a> {
                         self.statement(body, depth + 1)?;
                     }
                 }
-                let parts = children(field("condition")?);
-                let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
-                    let op = match self.text(*n) {
-                        "=" => Eq,
-                        "<>" => Ne,
-                        "<" => Lt,
-                        "<=" => Le,
-                        ">" => Gt,
-                        ">=" => Ge,
-                        _ => return None,
-                    };
-                    Some((i, op))
-                })?;
-                self.expression(&parts[..i], 0)?;
-                self.expression(&parts[i + 1..], 0)?;
+                let test = self.comparison(field("condition")?)?;
                 // Comparisons consume both operands and jump on false.
                 if n.kind() == "repeat_statement" {
                     self.code.push((test, start as i32 + 1));
@@ -454,22 +604,20 @@ pub(super) fn compile(
     allow_round: bool,
     allocate: &mut dyn FnMut(Number) -> String,
 ) -> Option<(String, String)> {
-    let program = Program::build(block, source)?;
-    // active_source already rejects implicit record bindings unless the
-    // project disables them with NoImplicitWith.
-    if !allow_round
-        && program
-            .code
-            .iter()
-            .any(|&(op, _)| matches!(op, RoundNearest | RoundDown | RoundUp))
-    {
-        return None;
-    }
+    let program = Program::lower_body(block, source, allow_round, HashMap::new(), false)?;
+    emit(&program, pc, allocate)
+}
+
+pub(super) fn emit(
+    program: &Program<'_>,
+    pc: &str,
+    allocate: &mut dyn FnMut(Number) -> String,
+) -> Option<(String, String)> {
     let mut fresh = || allocate(program.number);
     let (sp, arg, opcode, ops, args, cells) =
         (fresh(), fresh(), fresh(), fresh(), fresh(), fresh());
     let count = program.code.len();
-    let base = program.slots.len() + program.constants.len();
+    let base = program.slots.len() + program.data.len();
     let ty = program.number.name();
     // Slots occupy the bottom of the frame. Every statement consumes its
     // operands, including both paths of a branch, so loops have zero net
@@ -484,7 +632,7 @@ pub(super) fn compile(
         .slots
         .iter()
         .copied()
-        .chain(program.constants.iter().map(String::as_str))
+        .chain(program.data.iter().map(String::as_str))
         .enumerate()
     {
         writeln!(out, "    {cells}[{}] := {name};", i + 1).ok()?;
@@ -527,6 +675,8 @@ pub(super) fn compile(
         RoundNearest,
         RoundDown,
         RoundUp,
+        ReturnTrue,
+        ReturnFalse,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -538,6 +688,8 @@ pub(super) fn compile(
             Neg => format!("{top} := -{top};"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
+            ReturnTrue => "exit(true);".into(),
+            ReturnFalse => "exit(false);".into(),
             RoundNearest => format!("{pop} {top} := Round({top}, {scratch});"),
             RoundDown => format!("{pop} {top} := Round({top}, {scratch}, '<');"),
             RoundUp => format!("{pop} {top} := Round({top}, {scratch}, '>');"),
@@ -572,6 +724,7 @@ pub(super) fn compile(
 
 #[cfg(test)]
 mod tests {
+    use super::super::rewrite::{compile_unit, ProcedureCounts};
     use super::*;
     use al_syntax::AlParser;
 
@@ -593,6 +746,188 @@ mod tests {
             .find(|n| n.kind() == "begin_end_block")
             .unwrap();
         verify(block, &unit);
+    }
+
+    #[test]
+    fn strict_predicates_match_source_and_boundary_oracles() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                // Expectations in order of Quantity below, at and above Minimum.
+                for (body, expected) in [
+                    ("exit(Quantity >= Minimum)", [false, true, true]),
+                    ("exit(Minimum > Quantity)", [true, false, false]),
+                    ("exit(Quantity = Minimum)", [false, true, false]),
+                    ("exit(Quantity <> Minimum)", [true, false, true]),
+                    ("exit(Quantity < Minimum)", [true, false, false]),
+                    ("exit(Quantity <= Minimum)", [true, true, false]),
+                    ("if Quantity >= Minimum then exit(Minimum < Quantity)", [false, false, true]),
+                    ("if Quantity < Minimum then exit(Quantity <> Minimum); exit(Minimum = Quantity)", [true, true, false]),
+                    ("if Quantity >= Minimum then begin if Quantity > Minimum then exit(Minimum = Quantity) else exit(Quantity = Minimum); end", [false, true, false]),
+                ] {
+                    for (ty, inputs) in [
+                        ("Integer", ["-2147483647", "0", "2147483647"]),
+                        ("Decimal", ["-0.0011", "-0.0010", "-0.0009"]),
+                    ] {
+                        let source = format!("codeunit 50100 Probe {{
+                            procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
+                            begin {body}; end;
+                        }}");
+                        let mut counts = ProcedureCounts::default();
+                        let generated = compile_unit(&source, &mut counts, true).unwrap();
+                        assert_eq!((counts.bytecode, counts.typed), (1, 0));
+                        let value = |s: &str| match ty {
+                            "Integer" => Value::Integer(s.parse().unwrap()),
+                            _ => Value::Decimal(s.parse().unwrap()),
+                        };
+                        for unit in [&source, &generated] {
+                            let index = Arc::new(FileIndex::new());
+                            index.add_file("Probe.al".into(), unit.to_owned());
+                            let mut ctx = DispatchCtx::new_pure(index);
+                            ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                            for (input, want) in inputs.into_iter().zip(expected) {
+                                let args = vec![value(input), value(inputs[1])];
+                                match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
+                                    Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) =>
+                                        assert_eq!(v, want, "{body} at {input} in {unit}"),
+                                    other => panic!("Unexpected result {other:?} in {unit}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_quoted_parameters_execute_as_numbers() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = r#"codeunit 50100 Probe {
+                procedure Eligible("True": Integer; "False": Integer): Boolean
+                begin exit("True" = "False"); end;
+            }"#;
+                let generated =
+                    compile_unit(source, &mut ProcedureCounts::default(), true).unwrap();
+                for unit in [source, &generated] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), unit.into());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    for (rhs, expected) in [(7, true), (8, false)] {
+                        let args = vec![Value::Integer(7), Value::Integer(rhs)];
+                        match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
+                            Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) => {
+                                assert_eq!(
+                                    v,
+                                    expected,
+                                    "input (7, {rhs}), generated = {}",
+                                    unit == generated
+                                )
+                            }
+                            other => panic!("Unexpected result {other:?}"),
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_distinguish_boolean_literals_from_quoted_parameters() {
+        let compile = |body: &str| {
+            let source = format!(
+                r#"codeunit 50100 Probe {{
+                procedure Eligible("True": Integer; "False": Integer): Boolean
+                begin {body}; end;
+            }}"#
+            );
+            compile_unit(&source, &mut ProcedureCounts::default(), true)
+        };
+        compile(r#"if "True" >= "False" then exit("tRuE" = "FALSE")"#).unwrap();
+        for body in [
+            "exit(true = false)",
+            r#"exit("True" = FaLsE)"#,
+            r#"if TrUe = "False" then exit("True" = "False")"#,
+            r#"if "True" = false then exit("True" = "False")"#,
+        ] {
+            assert!(compile(body).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn strict_predicates_reject_unsupported_inputs_and_numeric_calls() {
+        let predicate =
+            "local procedure Eligible(A: Integer; B: Integer): Boolean begin exit(A >= B); end;";
+        let mut counts = ProcedureCounts::default();
+        compile_unit(
+            &format!("codeunit 50100 Probe {{ {predicate} }}"),
+            &mut counts,
+            false,
+        )
+        .unwrap();
+        assert_eq!((counts.bytecode, counts.typed), (0, 1));
+
+        for proc in [
+            predicate.replace("B: Integer", "B: Decimal"),
+            predicate.replace("A: Integer", "var A: Integer"),
+            predicate.replace("): Boolean", ") Result: Boolean"),
+            predicate.replace("A >= B", "A"),
+            predicate.replace("A >= B", "A >= B = A"),
+            predicate.replace("A >= B", "A >= Unknown"),
+            predicate.replace("A >= B", "A + B >= B"),
+            predicate.replace("begin", "begin A := B;"),
+            predicate.replace("begin", "begin while A < B do"),
+            predicate.replace("begin", "begin if A then"),
+            predicate.replace("begin", "var C: Integer; begin"),
+            predicate.replace("exit(A >= B);", &"exit(A >= B);".repeat(103)),
+            format!("{predicate} procedure Score(X: Integer): Integer begin exit(1 + Eligible(X, X)); end;"),
+        ] {
+            let unit = format!("codeunit 50100 Probe {{ {proc} }}");
+            let reason = compile_unit(&unit, &mut ProcedureCounts::default(), true).unwrap_err();
+            assert!(reason.contains("inspectable"), "{proc}: {reason}");
+        }
+    }
+
+    #[test]
+    fn call_evaluates_even_unused_arguments_once_in_source_order() {
+        check(
+            "local procedure Twice(A: Integer; Unused: Integer): Integer begin exit(A + A); end;",
+            |helper, source| {
+                let twice = Rc::new(Program::build(helper, source).unwrap());
+                check(
+                    "procedure Score(X: Integer): Integer begin exit(7 - Twice(X + 1, 9 div X)); end;",
+                    |block, caller| {
+                        let helpers = HashMap::from([("twice".to_owned(), twice)]);
+                        let p = Program::lower(block, caller, true, helpers).unwrap();
+                        assert_eq!(p.code, [
+                            (Push, 7),
+                            (Load, 1), (Push, 1), (Add, 0),
+                            (Push, 9), (Load, 1), (Div, 0),
+                            (Store, 3), (Store, 2),
+                            (Load, 2), (Load, 2), (Add, 0),
+                            (Jump, 15), (Push, 0),
+                            (Sub, 0), (Return, 0)
+                        ]);
+                    },
+                );
+            },
+        );
     }
 
     #[test]
@@ -676,7 +1011,7 @@ mod tests {
             ),
             |block, source| {
                 let p = Program::build(block, source).unwrap();
-                assert_eq!(p.constants, ["1.175"]);
+                assert_eq!(p.data, ["1.175"]);
                 assert_eq!(
                     p.code,
                     [
@@ -732,7 +1067,7 @@ mod tests {
         check("procedure F(Price: Decimal): Decimal begin Price /= 0.00010; exit(+Price + 1.00); end;",
             |block, source| {
                 let p = Program::build(block, source).unwrap();
-                assert_eq!(p.constants, ["0.00010", "1.00"]);
+                assert_eq!(p.data, ["0.00010", "1.00"]);
                 assert_eq!(p.code, [
                     (Load, 1), (Load, 2), (DivideDecimal, 0), (Store, 1),
                     (Load, 1), (Load, 3), (Add, 0), (Return, 0),

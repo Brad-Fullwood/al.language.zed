@@ -508,6 +508,8 @@ Examples:
         #[arg(short, long, visible_alias = "output")]
         out: Option<std::path::PathBuf>,
         /// Require at least one procedure and bytecode for every procedure and trigger.
+        /// Enables bounded calls to same-codeunit local numeric helpers with exact argument types.
+        /// Boolean procedures can compare bare parameters of a single numeric type.
         /// Generated AL, metadata and instructions remain inspectable.
         #[arg(long)]
         require_bytecode: bool,

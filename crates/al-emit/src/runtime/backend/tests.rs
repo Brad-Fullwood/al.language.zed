@@ -139,6 +139,63 @@ fn strict_mode_requires_instructions_for_every_routine_across_all_units() {
 }
 
 #[test]
+fn strict_card_archive_preserves_the_display_calls() {
+    let (dir, app) = project(
+        r#"codeunit 50100 Calc {
+            procedure Score(N: Integer): Integer begin exit(N * 5 + 3); end;
+            procedure Price(Amount: Decimal): Decimal begin exit(Amount * 2.0); end;
+        }
+        page 50101 P {
+            PageType = Card;
+            layout { area(Content) {
+                field(Result; Engine.Score(/* PrivateNote */ 7)) {
+                    Caption = 'Score', Comment = 'PrivateCaption';
+                    ApplicationArea = All;
+                }
+                field(GrossAmount; Engine.Price(19.95)) { ApplicationArea = All; }
+            } }
+            var Engine: Codeunit Calc;
+        }"#,
+    );
+    let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+    assert_eq!((compiled, typed), (2, 0));
+    let generated = inspect(
+        &bytes,
+        &[
+            "PrivateFileName",
+            "PrivateNote",
+            "PrivateCaption",
+            "N * 5",
+            "Amount * 2.0",
+        ],
+    );
+    assert!(generated.contains("Caption = 'Score';"));
+    assert!(generated.contains("array["));
+    let payload =
+        String::from_utf8(read_app_entry(&bytes, "SymbolReference.json").unwrap()).unwrap();
+    let symbols: serde_json::Value =
+        serde_json::from_str(payload.trim_start_matches('\u{feff}')).unwrap();
+    let fields = symbols["Pages"][0]["Controls"][0]["Controls"]
+        .as_array()
+        .unwrap();
+    for (name, display) in [
+        ("Result", "Engine.Score(7)"),
+        ("GrossAmount", "Engine.Price(19.95)"),
+    ] {
+        assert!(generated.contains(display));
+        let field = fields.iter().find(|field| field["Name"] == name).unwrap();
+        let expressions: Vec<_> = field["Properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["Name"] == "SourceExpression")
+            .map(|p| p["Value"].as_str().unwrap())
+            .collect();
+        assert_eq!(expressions, [display]);
+    }
+}
+
+#[test]
 fn translation_notes_never_reach_any_archive_part() {
     for source in [
         "codeunit 50100 Probe { procedure Say(): Text var Msg: Label 'OK', Comment = 'PrivateCanary', Locked = true; begin exit(Msg); end; }",
@@ -613,6 +670,193 @@ fn typed_control_flow_preserves_repeat_case_and_early_exit() {
             let expected = [9, 7, 2, 3, 4, 5, 6, 9];
             assert_eq!(execute(source, &input), expected);
             assert_eq!(execute(&generated, &input), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn strict_local_pricing_matches_integer_oracle() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = include_str!("../../../tests/fixtures/strict-pricing/Probe.al");
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (3, 0));
+            let generated = inspect(&bytes, &["PrivateSubtotal", "Synthetic arithmetic"]);
+            let decimal = |s: &str| Value::Decimal(s.parse().unwrap());
+            for program in [source, &generated] {
+                let index = Arc::new(FileIndex::new());
+                index.add_file("Probe.al".into(), program.into());
+                let mut ctx = DispatchCtx::new_pure(index);
+                ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                for (qty, cents, discount) in [
+                    (3, 1995, 20),
+                    (-1, 20, 0),
+                    (1, 20, 0),
+                    (0, 93, 5),
+                    (2, 123, 100),
+                    (3, 101, 105),
+                    (7, 137, 13),
+                ] {
+                    // Exact integer cents, including half-cent ties away from zero.
+                    let scaled: i64 = qty * cents * (100 - discount).max(0) * 1175;
+                    let want = (scaled.abs() + 50_000) / 100_000;
+                    let sign = if scaled < 0 { "-" } else { "" };
+                    let args = vec![
+                        decimal(&qty.to_string()),
+                        decimal(&format!("{}.{:02}", cents / 100, cents % 100)),
+                        decimal(&discount.to_string()),
+                    ];
+                    match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                        Eval::Normal(v) | Eval::Exit(v) => assert_eq!(
+                            v,
+                            decimal(&format!("{sign}{}.{:02}", want / 100, want % 100)),
+                            "{qty} {cents} {discount}"
+                        ),
+                        result => panic!("Unexpected pricing result: {result:?}"),
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn helper_frames_reset_on_back_edges_and_preserve_outer_operands() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = "codeunit 50100 Probe {
+            procedure Score(Input: Integer): Integer
+            var I, S: Integer;
+            begin
+                while I < Input do begin
+                    I += 1;
+                    if Twice(I) > 2 then
+                        S += I - Difference(Twice(I), I)
+                    else
+                        S += Difference(I, 0);
+                end;
+                exit(S + Input + Difference(0, Input));
+            end;
+            local procedure Twice(Input: Integer): Integer
+            begin exit(Difference(Input, -Input)); end;
+            local procedure Difference(Input: Integer; I: Integer): Integer
+            var S: Integer;
+            begin
+                if Input = 4 then exit(9);
+                S += Input;
+                Input := 0;
+                if S > 0 then exit(S - I);
+            end;
+        }";
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (3, 0));
+            let generated = inspect(&bytes, &["Difference(Twice", "S += Input"]);
+            let inputs = [0, 1, 2, 3, 4, 5, 9];
+            let expected: Vec<_> = inputs
+                .iter()
+                .map(|&n| {
+                    let diff = |a, b| {
+                        if a == 4 {
+                            9
+                        } else if a > 0 {
+                            a - b
+                        } else {
+                            0
+                        }
+                    };
+                    n + (1..=n)
+                        .map(|i| {
+                            let twice = diff(i, -i);
+                            if twice > 2 {
+                                i - diff(twice, i)
+                            } else {
+                                diff(i, 0)
+                            }
+                        })
+                        .sum::<i64>()
+                })
+                .collect();
+            assert_eq!(execute(&generated, &inputs), expected);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn numeric_boolean_literals_survive_typed_fallback() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            for ty in ["Integer", "Decimal"] {
+                for locals in [false, true] {
+                    let (params, vars, init) = if locals {
+                        (
+                            "",
+                            r#"var "True", "False": TYPE;"#,
+                            r#""True" := 7; "False" := 7;"#,
+                        )
+                    } else {
+                        (r#""True": TYPE; "False": TYPE"#, "", "")
+                    };
+                    let source = format!(
+                        r#"codeunit 50100 Probe {{
+                    procedure Score({params}): TYPE {vars}
+                    begin {init}
+                        if TrUe = fAlSe then exit(1);
+                        exit(0);
+                    end;
+                }}"#
+                    )
+                    .replace("TYPE", ty);
+                    let (dir, app) = project(&source);
+                    let (bytes, numeric, typed) =
+                        emit_with_options(dir.path(), &app, false).unwrap();
+                    let generated = inspect(&bytes, &[]);
+                    let value = |v: i64| {
+                        if ty == "Integer" {
+                            Value::Integer(v)
+                        } else {
+                            Value::Decimal(v.into())
+                        }
+                    };
+                    let check = |program: &str, expected| {
+                        let index = Arc::new(FileIndex::new());
+                        index.add_file("Probe.al".into(), program.to_owned());
+                        let mut ctx = DispatchCtx::new_pure(index);
+                        let args = if locals {
+                            vec![]
+                        } else {
+                            vec![value(7), value(7)]
+                        };
+                        match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                            Eval::Normal(v) | Eval::Exit(v) => {
+                                assert_eq!(v, value(expected), "{ty}, locals={locals}, {program}")
+                            }
+                            other => panic!("unexpected result {other:?}"),
+                        }
+                    };
+                    check(&source, 0);
+                    check(&generated, 0);
+                    assert_eq!((numeric, typed), (0, 1));
+                    assert!(emit_with_options(dir.path(), &app, true).is_err());
+                    let quoted = source.replace("TrUe = fAlSe", r#""TrUe" = "fAlSe""#);
+                    let (dir, app) = project(&quoted);
+                    let (bytes, numeric, typed) =
+                        emit_with_options(dir.path(), &app, true).unwrap();
+                    assert_eq!((numeric, typed), (1, 0));
+                    check(&quoted, 1);
+                    check(&inspect(&bytes, &[]), 1);
+                }
+            }
         })
         .unwrap()
         .join()
