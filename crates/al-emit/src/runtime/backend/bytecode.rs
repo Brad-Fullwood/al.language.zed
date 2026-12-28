@@ -232,15 +232,16 @@ impl<'a> Program<'a> {
         {
             return None;
         }
-        if p.code.len() > MAX_INSTRUCTIONS
-            || !p
-                .code
-                .iter()
-                .any(|(op, _)| matches!(op, Return | ReturnTrue | ReturnFalse))
+        if !p
+            .code
+            .iter()
+            .any(|(op, _)| matches!(op, Return | ReturnTrue | ReturnFalse))
         {
-            return None;
+            // Even an empty numeric body needs a nonempty instruction array.
+            // Only strict numeric routines have an implicit result.
+            p.code.extend([p.implicit_result?, (Return, 0)]);
         }
-        Some(p)
+        (p.code.len() <= MAX_INSTRUCTIONS).then_some(p)
     }
 
     pub(super) fn uses_abs(&self) -> bool {
@@ -936,6 +937,59 @@ mod tests {
                                 assert_eq!(v, expected, "{unit} at {n}");
                             }
                             other => panic!("Unexpected result {other:?} in {unit}"),
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_results_execute_empty_exits_and_unset_returns() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = "codeunit 50100 Probe {
+                    procedure Assigned() R: Integer begin R := 7; exit(); R := 9; end;
+                    procedure Unset(): Integer begin end;
+                    procedure Unnamed(): Integer begin exit(); exit(9); end;
+                    procedure ViaHelper(): Integer begin exit(3 + Zero()); end;
+                    local procedure Zero(): Integer begin end;
+                }";
+                // Check the generated programs against independent values.
+                // Neither oracle depends on interpreting the source exit().
+                for strict in [true, false] {
+                    let mut counts = ProcedureCounts::default();
+                    let generated = compile_unit(source, &mut counts, strict).unwrap();
+                    assert_eq!(
+                        (counts.bytecode, counts.typed),
+                        if strict { (5, 0) } else { (0, 5) }
+                    );
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), generated);
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (name, expected) in [
+                        ("Assigned", 7),
+                        ("Unset", 0),
+                        ("Unnamed", 0),
+                        ("ViaHelper", 3),
+                    ] {
+                        match dispatch_call(Some("Probe"), name, vec![], &mut ctx) {
+                            Eval::Normal(Value::Integer(v)) | Eval::Exit(Value::Integer(v)) => {
+                                assert_eq!(v, expected, "{name} strict={strict}");
+                            }
+                            other => {
+                                panic!("Unexpected result {other:?} for {name} strict={strict}")
+                            }
                         }
                     }
                 }
