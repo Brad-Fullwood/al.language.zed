@@ -654,30 +654,27 @@ fn eval_case(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut Di
 }
 
 fn eval_exit(node: Node<'_>, source: &[u8], stack: &mut ScopeStack, ctx: &mut DispatchCtx) -> Eval {
-    if let Some(expr) = named_stmt_child(node, 0) {
-        // The AL grammar represents `exit(value)` as:
-        //   exit_statement → argument_list → [expression_list →] expression
-        // Unwrap containers to reach the actual expression.
-        let inner = unwrap_exit_expr(expr);
-        match eval_expr(inner, source, stack, ctx) {
-            Eval::Normal(v) => Eval::Exit(v),
-            other => other,
-        }
-    } else {
-        Eval::Exit(Value::Empty)
+    if node.has_error() {
+        return crate::interpreter::unsupported_error("malformed exit statement");
     }
-}
 
-/// Unwrap `argument_list` / `expression_list` wrappers that the grammar inserts
-/// around the `exit(value)` argument, returning the innermost expression node.
-fn unwrap_exit_expr(node: Node<'_>) -> Node<'_> {
-    match node.kind() {
-        "argument_list" | "expression_list" => {
-            // Get first named child; if absent, return the node itself so
-            // eval_expr produces a meaningful error rather than panicking.
-            node.named_child(0).map(unwrap_exit_expr).unwrap_or(node)
+    // The general argument collector skips commas and collects a Vec. Here each
+    // wrapper must have at most one payload, checked before any side effects.
+    let mut inner = node;
+    let mut cursor = node.walk();
+    for expected in ["argument_list", "expression_list", "expression"] {
+        let mut children = inner
+            .named_children(&mut cursor)
+            .filter(|child| !matches!(child.kind(), "kw_exit" | "comment"));
+        match (children.next(), children.next()) {
+            (None, None) if inner.kind() != "expression_list" => return Eval::Exit(Value::Empty),
+            (Some(child), None) if child.kind() == expected => inner = child,
+            _ => return crate::interpreter::unsupported_error("invalid exit argument list"),
         }
-        _ => node,
+    }
+    match eval_expr(inner, source, stack, ctx) {
+        Eval::Normal(v) => Eval::Exit(v),
+        other => other,
     }
 }
 
@@ -1656,6 +1653,51 @@ mod tests {
             "expected Exit(Empty), got {:?}",
             eval
         );
+    }
+
+    #[test]
+    fn exit_uses_the_procedure_result_unless_given_an_expression() {
+        use crate::interpreter::dispatch::dispatch_call;
+
+        for (signature, body, expected) in [
+            ("R: Integer", "R := 7; exit; R := 99;", 7),
+            ("R: Integer", "R := 7; exit(); R := 99;", 7),
+            ("R: Integer", "R := 7; exit(/* empty */);", 7),
+            ("R: Integer", "exit(// empty\n);", 0),
+            (": Integer", "exit();", 0),
+            ("R: Integer", "R := 7; exit(/* value */ 9);", 9),
+            ("R: Integer", "R := 7; exit(Add(Bump(X), X));", 4),
+        ] {
+            let ws = Arc::new(Workspace::new());
+            ws.file_index.add_file(
+                "case.al".into(),
+                format!(
+                    "codeunit 50100 Example {{
+                        procedure F(X: Integer) {signature} begin {body} end;
+                        local procedure Bump(var N: Integer): Integer begin N += 1; exit(N); end;
+                        local procedure Add(A: Integer; B: Integer): Integer begin exit(A + B); end;
+                    }}"
+                ),
+            );
+            let mut ctx = DispatchCtx::new_pure(ws);
+            let result = dispatch_call(Some("Example"), "F", vec![Value::Integer(1)], &mut ctx);
+            assert!(
+                matches!(result, Eval::Normal(Value::Integer(n)) if n == expected),
+                "{body} expected {expected}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_rejects_invalid_arguments_before_evaluation() {
+        for stmt in ["exit(,);", "exit(1,);", "exit(1, 2);", "exit(1 div 0, 2);"] {
+            let (result, _) = run_stmt(stmt);
+            assert!(
+                matches!(&result, Eval::Error(e) if e.error_type.as_deref() == Some(ERROR_TYPE_UNSUPPORTED)),
+                "{stmt} got {result:?}"
+            );
+        }
+        assert!(run_stmt("exit(1 div 0);").0.is_error());
     }
 
     #[test]
