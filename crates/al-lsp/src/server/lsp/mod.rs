@@ -1844,10 +1844,16 @@ impl LanguageServer for AlLsp {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 staged.retain(|change| watched.1.get(&change.path) == Some(&batch.number));
             }
-            staged.retain(|change| {
-                Url::from_file_path(&change.path)
-                    .map_or(true, |uri| !workspace.documents.contains(&uri))
-            });
+            // Rebuilding a URL from a path can lose the client's percent
+            // encoding (e.g. Part%281%29.al). Compare paths under the same
+            // generation lock so buffers opened during staging also win.
+            let open_paths: std::collections::HashSet<_> = workspace
+                .documents
+                .open_uris()
+                .into_iter()
+                .filter_map(|uri| uri.to_file_path().ok())
+                .collect();
+            staged.retain(|change| !open_paths.contains(&change.path));
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
             (
                 count,
@@ -3668,3 +3674,5 @@ mod semantic_tokens_tests;
 mod startup_diagnostics_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watched_files_tests;
