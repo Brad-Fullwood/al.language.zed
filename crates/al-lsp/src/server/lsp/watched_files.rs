@@ -128,8 +128,12 @@ fn child_root(parent: &Path, path: &Path) -> Option<PathBuf> {
 pub(super) fn restore_in_scope(
     project: Option<&Path>,
     workspace: Option<&Path>,
+    folders: Option<&[PathBuf]>,
     path: &Path,
 ) -> bool {
+    if let Some(folders) = folders {
+        return folders.iter().any(|root| is_scanned_path(root, path));
+    }
     let (Some(root), Some(parent)) = (project, workspace) else {
         return true;
     };
@@ -146,9 +150,20 @@ pub(super) fn filter(
     index: &FileIndex,
     project: Option<&Path>,
     workspace: Option<&Path>,
+    folders: Option<&[PathBuf]>,
     events: &mut Events,
 ) -> Result<Membership, ScanError> {
     let mut membership = Membership::default();
+    if let Some(folders) = folders {
+        membership.bounded = true;
+        events.retain(|(path, _)| {
+            folders
+                .iter()
+                .any(|root| is_scanned_path(root, path) || is_scanned_manifest(root, path))
+        });
+        check_events(index, events, &[])?;
+        return Ok(membership);
+    }
     let Some(root) = project.or(workspace) else {
         events.clear();
         return Ok(membership);
@@ -210,6 +225,11 @@ pub(super) fn filter(
         }
         events.extend(additions);
     }
+    check_events(index, events, &membership.removed)?;
+    Ok(membership)
+}
+
+fn check_events(index: &FileIndex, events: &Events, removed: &[PathBuf]) -> Result<(), ScanError> {
     if events
         .iter()
         .any(|(path, deleted)| !*deleted && !is_manifest(path))
@@ -230,9 +250,9 @@ pub(super) fn filter(
                 (path.as_path(), bytes)
             })
             .collect();
-        check_limits(index, sizes, &membership.removed)?;
+        check_limits(index, sizes, removed)?;
     }
-    Ok(membership)
+    Ok(())
 }
 
 fn is_manifest(path: &Path) -> bool {

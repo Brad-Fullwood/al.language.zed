@@ -1367,6 +1367,21 @@ impl LanguageServer for AlLsp {
 
         tracing::info!(root_uri = ?root_uri, "initialize: storing root URI");
 
+        // Never infer a common parent: it can contain unrelated apps. Path
+        // order puts descendants immediately after their ancestor, so a
+        // nested folder cannot double-count files or bypass scan exclusions.
+        let mut folders: Vec<_> = params
+            .workspace_folders
+            .iter()
+            .flatten()
+            .filter_map(|folder| folder.uri.to_file_path().ok())
+            .collect();
+        folders.sort_unstable();
+        folders.dedup_by(|next, previous| next.starts_with(previous.as_path()));
+        let primary = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok());
+        if !folders.is_empty() && folders.as_slice() != primary.as_slice() {
+            let _ = self.init_controls.source_folders.set(folders.into());
+        }
         *self.root_uri.write().await = root_uri;
 
         // Only emit `LocationLink[]` from go-to-definition when the client opted
@@ -1809,6 +1824,7 @@ impl LanguageServer for AlLsp {
                 &staging.file_index,
                 project_root.as_deref(),
                 workspace_root.as_deref(),
+                server.init_controls.source_folders.get().map(AsRef::as_ref),
                 &mut events,
             )?;
             membership.register_inferred(&server, number);
@@ -2254,6 +2270,7 @@ impl LanguageServer for AlLsp {
             let (generation, disk_source) = loop {
                 let root_uri = root_uri.clone();
                 let read_path = path.clone();
+                let folders = self.init_controls.source_folders.get().cloned();
                 let workspace = Arc::clone(&self.workspace);
                 let staged = tokio::task::spawn_blocking(move || {
                     let root = watched_files::workspace_root(root_uri.as_ref());
@@ -2265,6 +2282,7 @@ impl LanguageServer for AlLsp {
                     let included = watched_files::restore_in_scope(
                         project.as_deref(),
                         root.as_deref(),
+                        folders.as_deref(),
                         &read_path,
                     );
                     al_workspace::StagedDiskChange::read(&workspace, read_path, !included)
@@ -2288,10 +2306,30 @@ impl LanguageServer for AlLsp {
             };
 
             let error_message = match disk_source {
-                Ok(staged) => staged.restore_closed(&self.workspace, &uri).err().map(|error| {
-                    tracing::error!(%error, "closed AL document could not be restored from disk");
-                    format!("Closed AL document was removed from the index because its saved source could not be read: {error}")
-                }),
+                Ok(mut staged) => {
+                    // A larger saved file can exceed the shared budget even
+                    // when the discarded buffer fitted at the last scan.
+                    let budget = if self.init_controls.source_folders.get().is_some() {
+                        watched_files::check_publication(
+                            &self.workspace,
+                            std::slice::from_mut(&mut staged),
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = budget {
+                        al_workspace::on_document_close(&self.workspace, &uri);
+                        self.workspace.file_index.remove_file(&path);
+                        Some(format!(
+                            "Closed AL document exceeds workspace source limits: {error}"
+                        ))
+                    } else {
+                        staged.restore_closed(&self.workspace, &uri).err().map(|error| {
+                            tracing::error!(%error, "closed AL document could not be restored from disk");
+                            format!("Closed AL document was removed from the index because its saved source could not be read: {error}")
+                        })
+                    }
+                }
                 Err(error) => {
                     al_workspace::on_document_close(&self.workspace, &uri);
                     self.workspace.file_index.remove_file(&path);

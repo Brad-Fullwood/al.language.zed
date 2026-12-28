@@ -19,6 +19,9 @@ use super::{diagnostics, AlServer, WorkspaceInitState};
 /// Initialization state that belongs to one server, not to the process.
 #[derive(Debug, Default)]
 pub(crate) struct InitControls {
+    /// Fixed at initialize. Only source navigation spans explicit workspace
+    /// folders; project discovery, settings and commands still use root_uri.
+    pub(crate) source_folders: std::sync::OnceLock<Arc<[PathBuf]>>,
     /// True while a settings prompt is open. One prompt at a time per server.
     pub(crate) settings_prompt_open: Arc<AtomicBool>,
     /// A reindex can replace the caller while the editor still shows its
@@ -131,6 +134,7 @@ async fn stage_project_indexes(
     // Stage source and package indexes independently from the active
     // workspace. A failed reindex must not publish new source files
     // alongside the previous package/project generation.
+    let folders = controls.source_folders.get().cloned();
     let source_root = project.root.clone();
     let workspace_root = workspace_root.to_path_buf();
     // Waits for a blocking scan or load of an earlier reindex to finish. The guard
@@ -156,7 +160,9 @@ async fn stage_project_indexes(
         let pool = al_symbols::index_pool::index_pool();
         // Discovery picks one project for commands and packages. When the
         // editor opened its parent, source navigation spans the sibling apps.
-        let scan = if source_root.parent() == Some(workspace_root.as_path()) {
+        let scan = if let Some(folders) = folders {
+            staged.scan_folders_in(&folders, pool.as_deref())
+        } else if source_root.parent() == Some(workspace_root.as_path()) {
             staged.scan_child_trees_in(&workspace_root, pool.as_deref(), |child| {
                 child == source_root || al_project::project::load_app_manifest(child).is_ok()
             })
@@ -302,7 +308,9 @@ pub(crate) async fn initialize_workspace(
 
     let workspace_root = match root_uri.as_ref() {
         Some(uri) => match uri.to_file_path() {
-            Ok(path) => path,
+            Ok(path) => Some(path),
+            // Local source folders cannot supply a command project for a remote root.
+            Err(()) if controls.source_folders.get().is_some() => None,
             Err(()) => {
                 warn!(%uri, "non-file workspace URI; starting in open-document syntax mode");
                 client
@@ -317,18 +325,40 @@ pub(crate) async fn initialize_workspace(
                 return Ok(());
             }
         },
-        None => std::env::current_dir().map_err(|error| {
+        None => Some(std::env::current_dir().map_err(|error| {
             WorkspaceInitError(format!(
                 "workspace root was not supplied and the current directory is unavailable: {error}"
             ))
-        })?,
+        })?),
     };
 
     // Asked after the startup diagnostics are out, since the editor may leave
     // the prompt open and the project needs no answer to be checked.
     let mut download_prompt = None;
-    match al_project::project::find_project(&workspace_root) {
-        Ok(mut project) => {
+    let project = match workspace_root
+        .as_deref()
+        .map(al_project::project::find_project)
+        .transpose()
+    {
+        Ok(project) => project,
+        Err(e @ al_project::errors::DiscoveryError::NoProjectFound { .. }) => {
+            warn!(error = %e, "No AL project found (continuing without packages)");
+            client
+                .show_message(MessageType::INFO, format!("No AL project found: {e}"))
+                .await;
+            None
+        }
+        Err(error) => {
+            tracing::error!(%error, "AL project discovery failed");
+            let message = format!("AL workspace initialization failed: {error}");
+            client
+                .show_message(MessageType::ERROR, message.clone())
+                .await;
+            return Err(WorkspaceInitError(message));
+        }
+    };
+    match (workspace_root.as_deref(), project) {
+        (Some(root), Some(mut project)) => {
             let symbol_config = workspace.config.read().await.clone();
             if let Err(error) = project.apply_symbol_settings(&symbol_config) {
                 tracing::error!(%error, "configured symbol package folders could not be scanned");
@@ -352,8 +382,7 @@ pub(crate) async fn initialize_workspace(
             // symbols load. Let a verified preview run through both stages.
             // select! drops it (and any publication guard) before the index
             // swap. A slow cache or client never delays readiness.
-            let staging =
-                stage_project_indexes(&workspace_root, &project, controls, &client, &session);
+            let staging = stage_project_indexes(root, &project, controls, &client, &session);
             let indexes = if let Some((startup, _)) = diagnostic_state
                 .as_ref()
                 .and_then(|state| state.startup.as_ref())
@@ -413,22 +442,18 @@ pub(crate) async fn initialize_workspace(
 
             log_source_availability(&project.packages);
         }
-        Err(e @ al_project::errors::DiscoveryError::NoProjectFound { .. }) => {
-            warn!(error = %e, "No AL project found (continuing without packages)");
-            client
-                .show_message(MessageType::INFO, format!("No AL project found: {e}"))
-                .await;
-
-            let source_root = workspace_root.clone();
+        _ => {
+            let folders = controls
+                .source_folders
+                .get()
+                .cloned()
+                .unwrap_or_else(|| workspace_root.iter().cloned().collect());
             let build_lock = controls.index_build.clone().lock_owned().await;
             let (staged_files, count) = match tokio::task::spawn_blocking(move || {
                 let _build_lock = build_lock;
                 let staged = al_source::file_index::FileIndex::new();
                 staged
-                    .scan_reporting_in(
-                        &source_root,
-                        al_symbols::index_pool::index_pool().as_deref(),
-                    )
+                    .scan_folders_in(&folders, al_symbols::index_pool::index_pool().as_deref())
                     .map(|(count, _)| (staged, count))
             })
             .await
@@ -476,14 +501,6 @@ pub(crate) async fn initialize_workspace(
             // don't block forever waiting for initialization.
             publish_ready(&init_state);
             warn_incomplete_index(&workspace, &client, controls).await;
-        }
-        Err(error) => {
-            tracing::error!(%error, "AL project discovery failed");
-            let message = format!("AL workspace initialization failed: {error}");
-            client
-                .show_message(MessageType::ERROR, message.clone())
-                .await;
-            return Err(WorkspaceInitError(message));
         }
     }
 

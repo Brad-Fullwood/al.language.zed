@@ -853,6 +853,35 @@ fn utf16_source_is_indexed_and_refused_for_edits() {
     }
 }
 
+#[test]
+fn multi_root_byte_limit_rejects_the_whole_scan_before_reading_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = [dir.path().join("A"), dir.path().join("B")];
+    for root in &roots {
+        fs::create_dir(root).unwrap();
+    }
+    let index = FileIndex::new();
+    let saved = roots[0].join("Saved.al");
+    let text = "codeunit 50100 Saved { }";
+    fs::write(&saved, text).unwrap();
+    index.scan_folders_in(&roots, None).unwrap();
+
+    // Sparse files exercise the metadata preflight without allocating the
+    // workspace budget. Each folder fits separately.
+    for i in 0..=MAX_WORKSPACE_SOURCE_BYTES / MAX_AL_FILE_BYTES {
+        fs::File::create(roots[(i % 2) as usize].join(format!("{i}.al")))
+            .unwrap()
+            .set_len(MAX_AL_FILE_BYTES)
+            .unwrap();
+    }
+    assert!(matches!(
+        index.scan_folders_in(&roots, None),
+        Err(ScanError::WorkspaceTooLarge { .. })
+    ));
+    assert_eq!(index.len(), 1);
+    assert!(index.holds_text(&saved, text));
+}
+
 /// Past the file limit the index keeps the last complete scan and says it is
 /// incomplete. Back under the limit the next scan clears that.
 #[test]

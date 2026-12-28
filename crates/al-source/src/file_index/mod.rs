@@ -661,7 +661,7 @@ impl FileIndex {
         root: &Path,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        self.scan_files(root, pool, None)
+        self.scan_files([root], pool, None)
             .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
     }
 
@@ -674,17 +674,36 @@ impl FileIndex {
         pool: Option<&rayon::ThreadPool>,
         include: impl Fn(&Path) -> bool,
     ) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        self.scan_files(root, pool, Some(&include))
+        self.scan_files([root], pool, Some(&include))
             .inspect_err(|error| self.record_scan_failure(IndexGap::new(root, error)))
     }
 
-    fn scan_files(
+    /// Scan disjoint editor folders as one generation. A scan per folder
+    /// would reset the file and byte limits and prune the preceding folder.
+    pub fn scan_folders_in(
         &self,
-        root: &Path,
+        folders: &[PathBuf],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(usize, Vec<IndexGap>), ScanError> {
+        self.scan_files(folders.iter().map(PathBuf::as_path), pool, None)
+            .inspect_err(|error| {
+                if let Some(root) = folders.first() {
+                    self.record_scan_failure(IndexGap::new(root, error));
+                }
+            })
+    }
+
+    fn scan_files<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Path>,
         pool: Option<&rayon::ThreadPool>,
         children: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<(usize, Vec<IndexGap>), ScanError> {
-        let paths = collect_selected_files(root, children)?;
+        let mut paths = Vec::new();
+        for root in roots {
+            collect_selected_files(root, children, &mut paths)?;
+        }
+        paths.sort_unstable();
         let staged = stage_files(&paths, &self.racy)?;
         let on_disk: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
 
@@ -1704,15 +1723,18 @@ fn has_scanned_parent(root: &Path, path: &Path) -> bool {
 /// directory: consumers must be able to compare discovery results with the
 /// paths stored in the index.
 pub fn collect_al_files(root: &Path) -> Result<Vec<PathBuf>, ScanError> {
-    collect_selected_files(root, None)
+    let mut files = Vec::new();
+    collect_selected_files(root, None, &mut files)?;
+    files.sort_unstable();
+    Ok(files)
 }
 
 fn collect_selected_files(
     root: &Path,
     children: Option<&dyn Fn(&Path) -> bool>,
-) -> Result<Vec<PathBuf>, ScanError> {
+    files: &mut Vec<PathBuf>,
+) -> Result<(), ScanError> {
     let mut directories = vec![root.to_path_buf()];
-    let mut files = Vec::new();
 
     while let Some(directory) = directories.pop() {
         let read_dir =
@@ -1767,8 +1789,7 @@ fn collect_selected_files(
         directories.extend(child_directories);
     }
 
-    files.sort_unstable();
-    Ok(files)
+    Ok(())
 }
 
 fn strict_file_metadata(path: &Path) -> Result<FileMetadata, ScanError> {

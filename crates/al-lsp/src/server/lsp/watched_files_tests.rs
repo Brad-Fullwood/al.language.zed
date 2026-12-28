@@ -258,7 +258,19 @@ fn watched_sibling_selected_app_addition_obeys_combined_limit() {
     }
     let mut events = vec![(selected.join("Added.al"), false)];
     assert!(matches!(
-        watched_files::filter(&index, Some(&selected), Some(root), &mut events),
+        watched_files::filter(&index, Some(&selected), Some(root), None, &mut events),
+        Err(ScanError::FileLimit { .. })
+    ));
+    let folders = [selected.clone(), root.join("B")];
+    let mut secondary = vec![(folders[1].join("Added.al"), false)];
+    assert!(matches!(
+        watched_files::filter(
+            &index,
+            Some(&selected),
+            Some(&selected),
+            Some(&folders),
+            &mut secondary
+        ),
         Err(ScanError::FileLimit { .. })
     ));
 }
@@ -337,4 +349,181 @@ async fn watched_sibling_publication_counts_a_buffer_opened_during_removal() {
     assert!(index.holds_text(&opened, dirty));
     assert!(index.files.contains_key(&added));
     assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+}
+
+#[tokio::test]
+async fn multi_root_indexes_only_explicit_folders_before_open_and_keeps_primary() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = root.join("North");
+    let b = root.join("South");
+    let sentinel = root.join("Unrelated");
+    for (i, app) in [&a, &b, &sentinel].into_iter().enumerate() {
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let name = app.file_name().unwrap().to_str().unwrap();
+        let manifest = serde_json::json!({
+            "id": format!("00000000-0000-0000-0000-{i:012}"),
+            "name": name, "publisher": "Test", "version": "1.0.0.0"
+        });
+        std::fs::write(app.join("app.json"), manifest.to_string()).unwrap();
+        std::fs::write(
+            app.join("src/File.al"),
+            format!("codeunit {} {name} {{ }}", 50100 + i),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("Loose.al"), "codeunit 50103 Loose { }").unwrap();
+
+    // A legacy rootUri may even be the common parent. Its project choice
+    // stays unchanged, but it must not widen the explicit source list.
+    for (first, second, requested) in [(&a, &b, Some(&a)), (&b, &a, None), (&a, &b, Some(&root))] {
+        let (service, mut socket) = LspService::new(AlLsp::new);
+        tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+        let server = service.inner();
+        let primary = requested.unwrap_or(first);
+        let selected = al_project::project::find_project(primary).unwrap().root;
+        let primary = Url::from_directory_path(primary).unwrap();
+        let mut folders: Vec<_> = [
+            first.clone(),
+            second.join("src"),
+            second.clone(),
+            first.clone(),
+        ]
+        .into_iter()
+        .map(|path| WorkspaceFolder {
+            uri: Url::from_directory_path(path).unwrap(),
+            name: "Synthetic".into(),
+        })
+        .collect();
+        folders.push(WorkspaceFolder {
+            uri: Url::parse("untitled:remote").unwrap(),
+            name: "Remote".into(),
+        });
+        server
+            .initialize(InitializeParams {
+                root_uri: requested.map(|_| primary.clone()),
+                workspace_folders: Some(folders),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(server.root_uri.read().await.as_ref(), Some(&primary));
+        assert_eq!(
+            server.init_controls.source_folders.get().unwrap().as_ref(),
+            &[a.clone(), b.clone()]
+        );
+        workspace::initialize_workspace(
+            Arc::clone(&server.workspace),
+            server.client.clone(),
+            Some(primary),
+            Some(server.workspace_init_state.clone()),
+            None,
+            &server.init_controls,
+        )
+        .await
+        .unwrap();
+        let mut names: Vec<_> = workspace::handle_workspace_symbol(&server.workspace, "")
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["North", "South"]);
+        assert_eq!(
+            server.workspace.project.read().await.as_ref().unwrap().root,
+            selected
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_root_watches_secondary_and_restores_only_in_scope_after_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = root.join("A");
+    let b = root.join("B");
+    let sentinel = root.join("C/File.al");
+    for path in [&a, &b, &root.join("C")] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    let folders = [&a, &b]
+        .into_iter()
+        .map(|path| WorkspaceFolder {
+            uri: Url::from_directory_path(path).unwrap(),
+            name: "Synthetic".into(),
+        })
+        .collect();
+    server
+        .initialize(InitializeParams {
+            workspace_folders: Some(folders),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    workspace::initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(Url::from_directory_path(&a).unwrap()),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    )
+    .await
+    .unwrap();
+    let saved = b.join("File.al");
+    let disk = "codeunit 50100 Saved { }";
+    let dirty = "codeunit 50100 Dirty { }";
+    let latest = "codeunit 50100 Latest { }";
+    let index = &server.workspace.file_index;
+    let notify = |typ| {
+        server.did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: [&saved, &sentinel]
+                .into_iter()
+                .map(|path| FileEvent::new(Url::from_file_path(path).unwrap(), typ))
+                .collect(),
+        })
+    };
+    for path in [&saved, &sentinel] {
+        std::fs::write(path, disk).unwrap();
+    }
+    notify(FileChangeType::CREATED).await;
+    assert!(index.holds_text(&saved, disk));
+    assert!(!index.files.contains_key(&sentinel));
+    for path in [&saved, &sentinel] {
+        let uri = Url::from_file_path(path).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, disk.into()),
+            })
+            .await;
+        server
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: dirty.into(),
+                }],
+            })
+            .await;
+        std::fs::write(path, latest).unwrap();
+        notify(FileChangeType::CHANGED).await;
+        assert!(index.holds_text(path, dirty));
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(uri),
+            })
+            .await;
+        assert!(index.holds_text(&saved, latest));
+        assert!(!index.files.contains_key(&sentinel));
+    }
+    std::fs::remove_file(&saved).unwrap();
+    notify(FileChangeType::DELETED).await;
+    assert!(!index.files.contains_key(&saved));
 }
