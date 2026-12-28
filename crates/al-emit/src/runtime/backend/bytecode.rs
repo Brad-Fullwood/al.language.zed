@@ -44,6 +44,7 @@ use Op::*;
 
 const MAX_SLOTS: usize = 64;
 const MAX_INSTRUCTIONS: usize = 512;
+const MAX_EXPRESSION_DEPTH: usize = 48;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Number {
@@ -361,7 +362,7 @@ impl<'a> Program<'a> {
     // the last weakest operator so subtraction and MOD remain left-associative.
     // Each accepted expression leaves exactly one new value on the stack.
     fn expression(&mut self, parts: &[Node<'_>], depth: usize) -> Option<Number> {
-        if depth > 48 {
+        if depth > MAX_EXPRESSION_DEPTH {
             return None;
         }
         Some(match parts {
@@ -584,19 +585,44 @@ impl<'a> Program<'a> {
         Some(())
     }
 
-    fn comparison(&mut self, expr: Node<'_>) -> Option<Op> {
-        let parts = children(expr);
-        let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
-            let op = match self.text(*n) {
-                "=" => Eq,
-                "<>" => Ne,
-                "<" => Lt,
-                "<=" => Le,
-                ">" => Gt,
-                ">=" => Ge,
+    fn comparison(&mut self, mut expr: Node<'_>) -> Option<Op> {
+        // Peel only wrappers around a whole predicate. In particular, the
+        // NOT in "not A < B" belongs to A and must fail the operand checks.
+        let mut negated = false;
+        let mut depth = 0;
+        while self.predicate && !(expr.kind() == "expression" && expr.named_child_count() == 3) {
+            depth += 1;
+            if depth > MAX_EXPRESSION_DEPTH {
+                return None;
+            }
+            expr = match expr.kind() {
+                "unary_expression" if expr.named_child_count() == 2 => {
+                    if only(expr.named_child(0)?)?.kind() != "op_not" {
+                        return None;
+                    }
+                    negated = !negated;
+                    expr.named_child(1)?
+                }
+                "expression"
+                | "unary_expression"
+                | "postfix_expression"
+                | "primary_expression"
+                | "parenthesized_expression" => only(expr)?,
                 _ => return None,
             };
-            Some((i, op))
+        }
+        let parts = children(expr);
+        let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
+            let (op, inverse) = match self.text(*n) {
+                "=" => (Eq, Ne),
+                "<>" => (Ne, Eq),
+                "<" => (Lt, Ge),
+                "<=" => (Le, Gt),
+                ">" => (Gt, Le),
+                ">=" => (Ge, Lt),
+                _ => return None,
+            };
+            Some((i, if negated { inverse } else { op }))
         })?;
         if self.predicate {
             // Require a bare parameter on at least one side. The other may
@@ -623,8 +649,8 @@ impl<'a> Program<'a> {
                 return None;
             }
         }
-        self.expression(&parts[..i], 0)?;
-        self.expression(&parts[i + 1..], 0)?;
+        self.expression(&parts[..i], depth)?;
+        self.expression(&parts[i + 1..], depth)?;
         Some(test)
     }
 
@@ -1190,6 +1216,15 @@ mod tests {
                     ("exit(Quantity <> Minimum)", [true, false, true]),
                     ("exit(Quantity < Minimum)", [true, false, false]),
                     ("exit(Quantity <= Minimum)", [true, true, false]),
+                    ("exit(not (Quantity < Minimum))", [false, true, true]),
+                    ("exit(NOT ((Quantity <= Minimum)))", [false, false, true]),
+                    ("exit(not (Quantity > Minimum))", [true, true, false]),
+                    ("exit(not (Quantity >= Minimum))", [true, false, false]),
+                    ("exit(not (Quantity = Minimum))", [true, false, true]),
+                    ("exit(not (Quantity <> Minimum))", [false, true, false]),
+                    ("exit(not not (Quantity < Minimum))", [true, false, false]),
+                    ("exit(((Quantity = Minimum)))", [false, true, false]),
+                    ("if not (Quantity < Minimum) then exit(Quantity <> Minimum)", [false, false, true]),
                     ("if Quantity >= Minimum then exit(Minimum < Quantity)", [false, false, true]),
                     ("if Quantity < Minimum then exit(Quantity <> Minimum); exit(Minimum = Quantity)", [true, true, false]),
                     ("if Quantity >= Minimum then begin if Quantity > Minimum then exit(Minimum = Quantity) else exit(Quantity = Minimum); end", [false, true, false]),
@@ -1207,6 +1242,7 @@ mod tests {
                 verify("Integer", integers, "exit(Quantity < +2147483647)", [true, true, false]);
                 verify("Decimal", ["-0.01", "0.00", "0.01"], "exit(0 <= Quantity)", [false, true, true]);
                 let decimals = ["-0.011", "-0.010", "-0.009"];
+                verify("Decimal", decimals, "exit(not (not (Quantity >= -0.010)))", [false, true, true]);
                 verify("Decimal", decimals, "exit(-0.010 >= Quantity)", [true, true, false]);
                 verify("Decimal", decimals, "if Quantity < -0.01 then exit(Quantity <> 0)", [true, false, false]);
                 verify("Decimal", ["0", "0.00000000000000001", "0.00000000000000002"],
@@ -1361,6 +1397,12 @@ mod tests {
             predicate.replace("A >= B", "A >= B = A"),
             predicate.replace("A >= B", "A >= Unknown"),
             predicate.replace("A >= B", "A + B >= B"),
+            predicate.replace("A >= B", "not A >= B"),
+            predicate.replace("A >= B", "not (A + B >= B)"),
+            predicate.replace("A >= B", "not (Abs(A) >= B)"),
+            predicate.replace("A >= B", "not (A < B) and (A = B)"),
+            predicate.replace("A >= B", "not ((A < B) or (A = B))"),
+            predicate.replace("A >= B", &format!("{}(A >= B)", "not ".repeat(49))),
             predicate.replace("begin", "begin A := B;"),
             predicate.replace("begin", "begin while A < B do"),
             predicate.replace("begin", "begin if A then"),
