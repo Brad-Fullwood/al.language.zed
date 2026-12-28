@@ -144,7 +144,7 @@ build metadata and preprocessor symbols. It sets `allowDebugging`,
 The CLI reports two counts, including triggers. The default Zed task allows both.
 
 - `bytecodeProcedures` counts procedures converted to numeric instructions and
-  generated AL that executes them. Within each procedure the return type,
+  generated AL that executes them. In a numeric procedure the return type,
   parameters and locals must all be Integer or all be Decimal. An app may use
   both kinds of procedure.
 - `typedProcedures` counts routines whose generated control flow can retain
@@ -176,6 +176,15 @@ Use **`--require-bytecode`** to refuse the entire build if any routine needs
 typed AL or if there are no compiled procedures. A page trigger also causes
 refusal, even when all codeunit procedures compile to instructions.
 
+Strict mode also supports a limited Boolean return type. A procedure such as
+`Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
+`exit(Quantity >= Minimum);`. All parameters must be passed by value and share
+one type, Integer or Decimal. Each `if` condition and `exit` must compare two
+bare parameters using `=`, `<>`, `<`, `<=`, `>` or `>=`. Falling through returns
+false. Locals, assignments, loops, calls, literals and arithmetic are unsupported
+in these predicates. Numeric procedures cannot call them. Default mode keeps
+predicates in typed AL.
+
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
 can use Decimal helpers. Arguments must match the parameter types exactly.
@@ -183,8 +192,9 @@ Use `1.0` for a Decimal argument. Each call evaluates its arguments once and
 gets fresh locals. Qualified calls, overloads, shadowed names, recursion,
 named returns and side effects outside the procedure are unsupported.
 The compiler allows up to eight helper calls along a call chain, 64 writable
-slots and 512 instructions per expanded procedure. Each procedure is limited
-to 16,384 bytes after rewriting. A source file can add at most 16,384 instructions
+slots and 512 instructions per expanded procedure. The 16,384-byte limit applies
+to each input procedure after token cleanup and local renaming. Generated AL
+can be larger. A source file can add at most 16,384 instructions
 through helper expansion.
 
 Try the [synthetic pricing project](../../crates/al-emit/tests/fixtures/strict-pricing)

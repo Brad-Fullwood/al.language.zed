@@ -536,3 +536,74 @@ fn strict_local_pricing_artifacts_are_repeatable_and_fail_closed() {
     assert_eq!(report["bytecodeProcedures"], 2);
     assert_eq!(report["typedProcedures"], 1);
 }
+
+#[test]
+fn strict_eligible_preserves_boolean_api_and_hides_parameter_comparisons() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    project(root);
+    let file = root.join("src/Sample.al");
+    let source = "codeunit 50100 Sample {
+        procedure Eligible(Quantity: Decimal; Minimum: Decimal): Boolean
+        begin
+            // EligibilityCanary
+            if Quantity < Minimum then
+                exit(Quantity = Minimum);
+            exit(Quantity >= Minimum);
+        end;
+    }";
+    let args = ["pack-compiled", "--require-bytecode", "--json"];
+    for invalid in ["Quantity >= 1.0", "Quantity + Minimum >= Minimum"] {
+        fs::write(&file, source.replace("Quantity >= Minimum", invalid)).unwrap();
+        failure(root, &args, "compiledEmissionFailed");
+        assert!(!root.join("output").exists());
+    }
+
+    fs::write(file, source).unwrap();
+    let built = run(root, &args);
+    assert!(built.status.success(), "{built:?}");
+    let result: Value = serde_json::from_slice(&built.stdout).unwrap();
+    assert_eq!(result["bytecodeProcedures"], 1);
+    assert_eq!(result["typedProcedures"], 0);
+    let bytes = fs::read(root.join(result["appPath"].as_str().unwrap())).unwrap();
+    let app = al_symbols::app_reader::read_app_bytes(&bytes).unwrap();
+    let method = &app.objects[0].methods[0];
+    assert_eq!(method.name, "Eligible");
+    assert_eq!(method.return_type.as_deref(), Some("Boolean"));
+    assert_eq!(method.parameters.len(), 2);
+    for (arg, name) in method.parameters.iter().zip(["Quantity", "Minimum"]) {
+        assert_eq!(arg.name, name);
+        assert_eq!(arg.type_name, "Decimal");
+        assert!(!arg.is_var);
+    }
+    let mut generated = false;
+    for entry in al_symbols::app_inspect::list_app_entries(&bytes)
+        .unwrap()
+        .entries
+    {
+        let data = al_symbols::app_inspect::read_app_entry(&bytes, &entry.name).unwrap();
+        let compact = String::from_utf8_lossy(&data)
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        for marker in [
+            "eligibilitycanary",
+            "quantity<minimum",
+            "quantity=minimum",
+            "quantity>=minimum",
+        ] {
+            assert!(!compact.contains(marker), "{marker} in {}", entry.name);
+        }
+        if entry.name.ends_with(".al") {
+            assert!(compact.contains("exit(true)") && compact.contains("exit(false)"));
+            assert!(compact.contains("array[") && compact.contains("while"));
+            generated = true;
+        }
+    }
+    assert!(generated);
+    let mixed = run(root, &["pack-compiled", "--json"]);
+    assert!(mixed.status.success(), "{mixed:?}");
+    let report: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(report["typedProcedures"], 1);
+    assert_eq!(report["bytecodeProcedures"], 0);
+}
