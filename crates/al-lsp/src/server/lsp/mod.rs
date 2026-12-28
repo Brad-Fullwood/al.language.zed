@@ -1376,10 +1376,15 @@ impl LanguageServer for AlLsp {
             .flatten()
             .filter_map(|folder| folder.uri.to_file_path().ok())
             .collect();
-        folders.sort_unstable();
-        folders.dedup_by(|next, previous| next.starts_with(previous.as_path()));
         let primary = root_uri.as_ref().and_then(|uri| uri.to_file_path().ok());
-        if !folders.is_empty() && folders.as_slice() != primary.as_slice() {
+        // Decide before collapsing descendants. Discovery may select an app
+        // above the outer folder, which would widen the single-root scan.
+        if folders
+            .iter()
+            .any(|folder| Some(folder) != primary.as_ref())
+        {
+            folders.sort_unstable();
+            folders.dedup_by(|next, previous| next.starts_with(previous.as_path()));
             let _ = self.init_controls.source_folders.set(folders.into());
         }
         *self.root_uri.write().await = root_uri;
@@ -1884,7 +1889,11 @@ impl LanguageServer for AlLsp {
                 .collect();
             staged.retain(|change| !open_paths.contains(&change.path));
             if bounded {
-                watched_files::check_publication(workspace, &mut staged)?;
+                watched_files::check_publication(
+                    workspace,
+                    &mut staged,
+                    server.init_controls.source_folders.get().map(AsRef::as_ref),
+                )?;
             }
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
             Ok::<_, al_source::file_index::ScanError>((
@@ -2309,17 +2318,18 @@ impl LanguageServer for AlLsp {
                 Ok(mut staged) => {
                     // A larger saved file can exceed the shared budget even
                     // when the discarded buffer fitted at the last scan.
-                    let budget = if self.init_controls.source_folders.get().is_some() {
+                    let budget = if let Some(folders) = self.init_controls.source_folders.get() {
                         watched_files::check_publication(
                             &self.workspace,
                             std::slice::from_mut(&mut staged),
+                            Some(folders),
                         )
                     } else {
                         Ok(())
                     };
                     if let Err(error) = budget {
                         al_workspace::on_document_close(&self.workspace, &uri);
-                        self.workspace.file_index.remove_file(&path);
+                        self.workspace.file_index.record_unread_file(&path, &error);
                         Some(format!(
                             "Closed AL document exceeds workspace source limits: {error}"
                         ))

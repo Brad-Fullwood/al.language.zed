@@ -156,12 +156,23 @@ pub(super) fn filter(
     let mut membership = Membership::default();
     if let Some(folders) = folders {
         membership.bounded = true;
+        // The selected manifest may be above the explicit source folders.
+        // Rediscover through the original root, subject to the same watcher
+        // version check as a selected sibling removal.
+        membership.selected_removed =
+            project
+                .map(|root| root.join("app.json"))
+                .filter(|manifest| {
+                    events
+                        .iter()
+                        .any(|(path, deleted)| *deleted && path == manifest)
+                });
         events.retain(|(path, _)| {
             folders
                 .iter()
                 .any(|root| is_scanned_path(root, path) || is_scanned_manifest(root, path))
         });
-        check_events(index, events, &[])?;
+        check_events(index, events, &[], Some(folders))?;
         return Ok(membership);
     }
     let Some(root) = project.or(workspace) else {
@@ -225,11 +236,16 @@ pub(super) fn filter(
         }
         events.extend(additions);
     }
-    check_events(index, events, &membership.removed)?;
+    check_events(index, events, &membership.removed, None)?;
     Ok(membership)
 }
 
-fn check_events(index: &FileIndex, events: &Events, removed: &[PathBuf]) -> Result<(), ScanError> {
+fn check_events(
+    index: &FileIndex,
+    events: &Events,
+    removed: &[PathBuf],
+    folders: Option<&[PathBuf]>,
+) -> Result<(), ScanError> {
     if events
         .iter()
         .any(|(path, deleted)| !*deleted && !is_manifest(path))
@@ -250,7 +266,7 @@ fn check_events(index: &FileIndex, events: &Events, removed: &[PathBuf]) -> Resu
                 (path.as_path(), bytes)
             })
             .collect();
-        check_limits(index, sizes, removed)?;
+        check_limits(index, sizes, removed, folders)?;
     }
     Ok(())
 }
@@ -264,6 +280,7 @@ fn is_manifest(path: &Path) -> bool {
 pub(super) fn check_publication(
     workspace: &al_workspace::Workspace,
     staged: &mut [StagedDiskChange],
+    folders: Option<&[PathBuf]>,
 ) -> Result<(), ScanError> {
     // Ownership changes can invalidate reads, triggering a disk reread.
     staged.sort_by_key(|change| is_manifest(&change.path));
@@ -275,13 +292,14 @@ pub(super) fn check_publication(
             (change.path.as_path(), bytes)
         })
         .collect();
-    check_limits(&workspace.file_index, sizes, &[])
+    check_limits(&workspace.file_index, sizes, &[], folders)
 }
 
 fn check_limits(
     index: &FileIndex,
     sizes: HashMap<&Path, Option<u64>>,
     removed: &[PathBuf],
+    folders: Option<&[PathBuf]>,
 ) -> Result<(), ScanError> {
     if !sizes.values().any(Option::is_some) {
         return Ok(());
@@ -290,7 +308,10 @@ fn check_limits(
     let mut size = 0u64;
     let removed: HashSet<_> = removed.iter().filter_map(|path| path.parent()).collect();
     for file in index.files.iter() {
+        // Open buffers outside the explicit roots are transient. They
+        // cannot become disk entries on close or displace a saved source.
         if !sizes.contains_key(file.key().as_path())
+            && folders.is_none_or(|roots| roots.iter().any(|root| file.key().starts_with(root)))
             && (removed.is_empty() || !file.key().ancestors().any(|dir| removed.contains(dir)))
         {
             count += 1;

@@ -446,33 +446,8 @@ async fn multi_root_watches_secondary_and_restores_only_in_scope_after_edits() {
     for path in [&a, &b, &root.join("C")] {
         std::fs::create_dir(path).unwrap();
     }
-    let (service, mut socket) = LspService::new(AlLsp::new);
-    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let service = start_explicit_folders([&a, &b], None).await;
     let server = service.inner();
-    let folders = [&a, &b]
-        .into_iter()
-        .map(|path| WorkspaceFolder {
-            uri: Url::from_directory_path(path).unwrap(),
-            name: "Synthetic".into(),
-        })
-        .collect();
-    server
-        .initialize(InitializeParams {
-            workspace_folders: Some(folders),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    workspace::initialize_workspace(
-        Arc::clone(&server.workspace),
-        server.client.clone(),
-        Some(Url::from_directory_path(&a).unwrap()),
-        Some(server.workspace_init_state.clone()),
-        None,
-        &server.init_controls,
-    )
-    .await
-    .unwrap();
     let saved = b.join("File.al");
     let disk = "codeunit 50100 Saved { }";
     let dirty = "codeunit 50100 Dirty { }";
@@ -526,4 +501,181 @@ async fn multi_root_watches_secondary_and_restores_only_in_scope_after_edits() {
     std::fs::remove_file(&saved).unwrap();
     notify(FileChangeType::DELETED).await;
     assert!(!index.files.contains_key(&saved));
+}
+
+async fn start_explicit_folders(
+    roots: [&std::path::Path; 2],
+    root_uri: Option<Url>,
+) -> LspService<AlLsp> {
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    let folders = roots
+        .into_iter()
+        .map(|path| WorkspaceFolder {
+            uri: Url::from_directory_path(path).unwrap(),
+            name: "Synthetic".into(),
+        })
+        .collect();
+    server
+        .initialize(InitializeParams {
+            root_uri,
+            workspace_folders: Some(folders),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let primary = server.root_uri.read().await.clone();
+    workspace::initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        primary,
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    )
+    .await
+    .unwrap();
+    service
+}
+
+#[tokio::test]
+async fn multi_root_overlapping_folders_never_expand_to_the_command_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = directory.path().canonicalize().unwrap();
+    let src = app.join("src");
+    let feature = src.join("Feature");
+    std::fs::create_dir_all(&feature).unwrap();
+    std::fs::create_dir(app.join("tests")).unwrap();
+    std::fs::write(app.join("app.json"), r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Test","publisher":"Test","version":"1.0.0.0"}"#).unwrap();
+    let outer = app.join("tests/Outer.al");
+    let inner = feature.join("Inner.al");
+    std::fs::write(&outer, "codeunit 50100 Outer { }").unwrap();
+    std::fs::write(&inner, "codeunit 50101 Inner { }").unwrap();
+    std::fs::write(src.join("Base.al"), "codeunit 50102 BaseApp { }").unwrap();
+    for (first, second) in [(&src, &feature), (&feature, &src)] {
+        for root_uri in [None, Some(Url::from_directory_path(first).unwrap())] {
+            let service = start_explicit_folders([first, second], root_uri).await;
+            let server = service.inner();
+            let index = &server.workspace.file_index;
+            assert_eq!(
+                server.workspace.project.read().await.as_ref().unwrap().root,
+                app
+            );
+            assert_eq!(index.len(), 2);
+            assert!(index.files.contains_key(&inner));
+            server
+                .did_change_watched_files(DidChangeWatchedFilesParams {
+                    changes: vec![FileEvent::new(
+                        Url::from_file_path(&outer).unwrap(),
+                        FileChangeType::CHANGED,
+                    )],
+                })
+                .await;
+            assert!(!index.files.contains_key(&outer));
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = root.join("A");
+    let b = root.join("B");
+    for (i, path) in [&a, &b].into_iter().enumerate() {
+        std::fs::create_dir(path).unwrap();
+        let manifest = serde_json::json!({
+            "id": format!("00000000-0000-0000-0000-{i:012}"),
+            "name": format!("App{i}"), "publisher": "Test", "version": "1.0.0.0"
+        });
+        std::fs::write(path.join("app.json"), manifest.to_string()).unwrap();
+    }
+    let primary = Url::from_directory_path(&root).unwrap();
+    let service = start_explicit_folders([&a, &b], Some(primary.clone())).await;
+    let server = service.inner();
+    let selected = server
+        .workspace
+        .project
+        .read()
+        .await
+        .as_ref()
+        .unwrap()
+        .root
+        .clone();
+    let manifest = selected.join("app.json");
+    std::fs::remove_file(&manifest).unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent::new(
+                Url::from_file_path(manifest).unwrap(),
+                FileChangeType::DELETED,
+            )],
+        })
+        .await;
+    let task = server
+        .reindex_task
+        .lock()
+        .await
+        .take()
+        .expect("selected app removal must reindex");
+    task.await.unwrap();
+    assert_eq!(server.root_uri.read().await.as_ref(), Some(&primary));
+    assert_eq!(
+        server.workspace.project.read().await.as_ref().unwrap().root,
+        if selected == a { b } else { a }
+    );
+}
+
+#[tokio::test]
+async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
+    use al_source::file_index::{GapReason, MAX_WORKSPACE_FILES};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = root.join("A");
+    let b = root.join("B");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let saved = a.join("Saved.al");
+    let outside = root.join("Outside.al");
+    let extra = b.join("Extra.al");
+    let text = "codeunit 50100 Saved { }";
+    std::fs::write(&saved, text).unwrap();
+    let service = start_explicit_folders([&a, &b], None).await;
+    let server = service.inner();
+    let index = &server.workspace.file_index;
+    for i in 1..MAX_WORKSPACE_FILES {
+        index.files.insert(b.join(format!("{i}.al")), String::new());
+    }
+    let open = |path: &std::path::Path| {
+        server.did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(
+                Url::from_file_path(path).unwrap(),
+                "al".into(),
+                1,
+                text.into(),
+            ),
+        })
+    };
+    let close = |path: &std::path::Path| {
+        server.did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(Url::from_file_path(path).unwrap()),
+        })
+    };
+    open(&outside).await;
+    open(&saved).await;
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES + 1);
+    close(&saved).await;
+    close(&outside).await;
+    assert!(index.holds_text(&saved, text));
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+    assert!(index.is_complete());
+
+    // An actual extra saved source must still fail and leave a visible gap.
+    std::fs::write(&extra, text).unwrap();
+    open(&extra).await;
+    close(&extra).await;
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+    assert!(!index.files.contains_key(&extra));
+    assert_eq!(index.gaps()[0].reason, GapReason::FileLimit);
 }
