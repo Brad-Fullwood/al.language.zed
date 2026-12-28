@@ -139,6 +139,61 @@ fn strict_mode_requires_instructions_for_every_routine_across_all_units() {
 }
 
 #[test]
+fn strict_card_archive_preserves_the_display_calls() {
+    let (dir, app) = project(
+        r#"codeunit 50100 Calc {
+            procedure Score(N: Integer): Integer begin exit(N * 5 + 3); end;
+            procedure Price(Amount: Decimal): Decimal begin exit(Amount * 2.0); end;
+        }
+        page 50101 P {
+            PageType = Card;
+            layout { area(Content) {
+                field(Result; Engine.Score(/* PrivateNote */ 7)) {
+                    Caption = 'Score', Comment = 'PrivateCaption';
+                    ApplicationArea = All;
+                }
+                field(GrossAmount; Engine.Price(19.95)) { ApplicationArea = All; }
+            } }
+            var Engine: Codeunit Calc;
+        }"#,
+    );
+    let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+    assert_eq!((compiled, typed), (2, 0));
+    let generated = inspect(
+        &bytes,
+        &[
+            "PrivateFileName",
+            "PrivateNote",
+            "PrivateCaption",
+            "N * 5",
+            "Amount * 2.0",
+        ],
+    );
+    assert!(generated.contains("Caption = 'Score';"));
+    assert!(generated.contains("array["));
+    let symbols: serde_json::Value =
+        serde_json::from_slice(&read_app_entry(&bytes, "SymbolReference.json").unwrap()).unwrap();
+    let fields = symbols["Pages"][0]["Controls"][0]["Controls"]
+        .as_array()
+        .unwrap();
+    for (name, display) in [
+        ("Result", "Engine.Score(7)"),
+        ("GrossAmount", "Engine.Price(19.95)"),
+    ] {
+        assert!(generated.contains(display));
+        let field = fields.iter().find(|field| field["Name"] == name).unwrap();
+        let expressions: Vec<_> = field["Properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["Name"] == "SourceExpression")
+            .map(|p| p["Value"].as_str().unwrap())
+            .collect();
+        assert_eq!(expressions, [display]);
+    }
+}
+
+#[test]
 fn translation_notes_never_reach_any_archive_part() {
     for source in [
         "codeunit 50100 Probe { procedure Say(): Text var Msg: Label 'OK', Comment = 'PrivateCanary', Locked = true; begin exit(Msg); end; }",

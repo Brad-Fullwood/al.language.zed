@@ -75,7 +75,7 @@ fn card_codeunits(page: Node, source: &str) -> HashSet<String> {
         let global = decl.kind() == "regular_variable_declaration"
             && parents
                 .next()
-                .is_some_and(|n| n.kind() == "object_variable_declaration")
+                .is_some_and(|n| n.kind() == "object_variable_declaration" && parts(n).len() == 1)
             && parents
                 .next()
                 .is_some_and(|n| n.kind() == "object_var_section")
@@ -164,6 +164,53 @@ fn numeric_arguments(args: Node, source: &str) -> bool {
         })
 }
 
+// Property values are flat atom lists. A computed field must not introduce
+// another source expression, an executable property or a nested declaration.
+fn display_property(property: Node, source: &str) -> bool {
+    if property.kind() != "property_assignment" {
+        return false;
+    }
+    let children = parts(property);
+    let [name, value, qualifiers @ .., end] = children.as_slice() else {
+        return false;
+    };
+    let boolean = |n: Node| {
+        matches!(
+            source[n.byte_range()].to_ascii_lowercase().as_str(),
+            "true" | "false"
+        )
+    };
+    let string = |n: Node| matches!(n.kind(), "string" | "verbatim_string");
+    if end.kind() != "semicolon" {
+        return false;
+    }
+    match key(&source[name.byte_range()]).as_str() {
+        "caption" | "tooltip" => {
+            string(*value)
+                && qualifiers.chunks(4).all(|chunk| {
+                    let [comma, qualifier, op, literal] = chunk else {
+                        return false;
+                    };
+                    comma.kind() == "comma"
+                        && &source[op.byte_range()] == "="
+                        && match source[qualifier.byte_range()].to_ascii_lowercase().as_str() {
+                            "comment" => string(*literal),
+                            "locked" => boolean(*literal),
+                            "maxlength" => literal.kind() == "integer",
+                            _ => false,
+                        }
+                })
+        }
+        "applicationarea" | "importance" | "style" => {
+            qualifiers.is_empty() && binding::is_name_node(*value)
+        }
+        "visible" | "editable" | "enabled" | "showcaption" | "blankzero" | "multiline" => {
+            qualifiers.is_empty() && boolean(*value)
+        }
+        _ => false,
+    }
+}
+
 fn page_section(node: Node, source: &str, cards: &mut HashMap<usize, HashSet<String>>) -> bool {
     let children = parts(node);
     let Some(kw) = node.child_by_field_name("keyword") else {
@@ -202,10 +249,9 @@ fn page_section(node: Node, source: &str, cards: &mut HashMap<usize, HashSet<Str
                         && method.kind() == "identifier"
                         && super::helpers::reference_key(&source[method.byte_range()]).is_some()
                         && numeric_arguments(*arguments, source)
-                        && !parts(*body).iter().any(|n| {
-                            n.child_by_field_name("name")
-                                .is_some_and(|p| key(&source[p.byte_range()]) == "sourceexpr")
-                        })
+                        && parts(*body)
+                            .into_iter()
+                            .all(|p| display_property(p, source))
                         && card_page(node, source).is_some_and(|page| {
                             cards
                                 .entry(page.id())
@@ -732,7 +778,8 @@ mod tests {
                 field(ComputedValue; Engine.Score(/* PrivateArgument */ 7)) {
                     ApplicationArea = All;
                     Caption = 'Value', Comment = 'PrivateTranslation';
-                    ToolTip = 'Calculated value';
+                    ToolTip = 'Calculated value', Locked = true, MaxLength = 40;
+                    Visible = true;
                 }
                 field(GrossAmount; engine.Price(3, 19.95, 20)) {}
                 field(BelowLimit; Engine.AtLimit(9.99, 10)) {}
@@ -751,7 +798,8 @@ mod tests {
             "ExistingValue)",
             "ApplicationArea = All;",
             "Caption = 'Value';",
-            "ToolTip = 'Calculated value';",
+            "ToolTip = 'Calculated value', Locked = true, MaxLength = 40;",
+            "Visible = true;",
             "Editable = false;",
         ] {
             assert!(out.contains(expected), "{expected}");
@@ -820,6 +868,21 @@ mod tests {
         reject(card.replace("area(Content)", "area(FactBoxes)"));
         reject(card.replace("field(Result;", "group(Result;"));
         reject(card.replace("Caption =", "SourceExpr = Other; Caption ="));
+        reject(card.replace("Caption =", "SourceExpression = Other; Caption ="));
+        reject(card.replace("Caption =", "Visible = PrivateMargin > 20; Caption ="));
+        reject(card.replace(
+            "var Engine: Codeunit Calc;",
+            "var Other: Codeunit Calc; [Probe(Other.Score(1 + 2))] Engine: Codeunit Calc;",
+        ));
+        reject(card.replace(
+            "var Engine: Codeunit Calc;",
+            "var Other: Codeunit Calc; [Probe(Other.Score(1))] Engine: Codeunit Calc;",
+        ));
+        reject(card.replace("Caption =", "Visible = PrivateMargin; Caption ="));
+        reject(card.replace(
+            "Caption =",
+            "Caption = 'x', Locked = PrivateMargin; Caption =",
+        ));
         reject(
             card.replace("var Engine: Codeunit Calc;", "")
                 + " codeunit 50103 Other { var Engine: Codeunit Calc; }",
