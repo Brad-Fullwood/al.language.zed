@@ -44,6 +44,7 @@ use Op::*;
 
 const MAX_SLOTS: usize = 64;
 const MAX_INSTRUCTIONS: usize = 512;
+const MAX_EXPRESSION_DEPTH: usize = 48;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Number {
@@ -68,6 +69,7 @@ pub(super) struct Program<'a> {
     source: &'a str,
     number: Number,
     predicate: bool,
+    implicit_result: Option<(Op, i32)>,
     slots: Vec<&'a str>,
     data: Vec<String>,
     code: Vec<(Op, i32)>,
@@ -95,6 +97,15 @@ impl<'a> Program<'a> {
             .map(|i| (i + 1) as i32)
     }
 
+    fn add_slot(&mut self, name: Node<'_>) -> Option<i32> {
+        reference_key(self.text(name))?;
+        if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
+            return None;
+        }
+        self.slots.push(self.text(name));
+        Some(self.slots.len() as i32)
+    }
+
     fn declare(&mut self, decl: Node<'_>) -> Option<()> {
         if !self
             .text(decl.child_by_field_name("type")?)
@@ -106,11 +117,7 @@ impl<'a> Program<'a> {
         }
         let mut cursor = decl.walk();
         for name in decl.children_by_field_name("name", &mut cursor) {
-            reference_key(self.text(name))?;
-            if self.slots.len() == MAX_SLOTS || self.slot(name).is_some() {
-                return None;
-            }
-            self.slots.push(self.text(name));
+            self.add_slot(name)?;
         }
         Some(())
     }
@@ -142,7 +149,6 @@ impl<'a> Program<'a> {
             || proc.byte_range().len() > 16_384
             || proc.end_byte() > source.len()
             || proc.has_error()
-            || proc.child_by_field_name("return_var").is_some()
             || !al_syntax::walk_tree_until(proc, &mut |n| {
                 !n.is_extra() && (strict || n.kind() != "case_statement")
             })
@@ -167,6 +173,7 @@ impl<'a> Program<'a> {
             source,
             number,
             predicate,
+            implicit_result: (strict && !predicate).then_some((Push, 0)),
             data: Vec::new(),
             parameters: 0,
             frame_slots: 0,
@@ -181,6 +188,16 @@ impl<'a> Program<'a> {
             }
         }
         p.parameters = p.slots.len();
+        let mut allow_round = allow_round;
+        if let Some(name) = proc.child_by_field_name("return_var") {
+            if !strict || predicate {
+                return None;
+            }
+            // A result is a writable local, never an argument. Inlined calls
+            // reset it with the other locals on every visit.
+            allow_round &= reference_key(p.text(name))? != "round";
+            p.implicit_result = Some((Load, p.add_slot(name)?));
+        }
         for section in children(proc) {
             if section.kind() != "var_section" {
                 continue;
@@ -201,6 +218,10 @@ impl<'a> Program<'a> {
         }
         p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
+        // Branch targets at the old end now land on the result load.
+        if let Some(load @ (Load, _)) = p.implicit_result {
+            p.code.extend([load, (Return, 0)]);
+        }
         p.helpers.clear();
         if !strict && p.uses_abs() {
             return None;
@@ -212,15 +233,16 @@ impl<'a> Program<'a> {
         {
             return None;
         }
-        if p.code.len() > MAX_INSTRUCTIONS
-            || !p
-                .code
-                .iter()
-                .any(|(op, _)| matches!(op, Return | ReturnTrue | ReturnFalse))
+        if !p
+            .code
+            .iter()
+            .any(|(op, _)| matches!(op, Return | ReturnTrue | ReturnFalse))
         {
-            return None;
+            // Even an empty numeric body needs a nonempty instruction array.
+            // Only strict numeric routines have an implicit result.
+            p.code.extend([p.implicit_result?, (Return, 0)]);
         }
-        Some(p)
+        (p.code.len() <= MAX_INSTRUCTIONS).then_some(p)
     }
 
     pub(super) fn uses_abs(&self) -> bool {
@@ -340,7 +362,7 @@ impl<'a> Program<'a> {
     // the last weakest operator so subtraction and MOD remain left-associative.
     // Each accepted expression leaves exactly one new value on the stack.
     fn expression(&mut self, parts: &[Node<'_>], depth: usize) -> Option<Number> {
-        if depth > 48 {
+        if depth > MAX_EXPRESSION_DEPTH {
             return None;
         }
         Some(match parts {
@@ -563,37 +585,72 @@ impl<'a> Program<'a> {
         Some(())
     }
 
-    fn comparison(&mut self, expr: Node<'_>) -> Option<Op> {
-        let parts = children(expr);
-        let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
-            let op = match self.text(*n) {
-                "=" => Eq,
-                "<>" => Ne,
-                "<" => Lt,
-                "<=" => Le,
-                ">" => Gt,
-                ">=" => Ge,
+    fn comparison(&mut self, mut expr: Node<'_>) -> Option<Op> {
+        // Peel only wrappers around a whole predicate. In particular, the
+        // NOT in "not A < B" belongs to A and must fail the operand checks.
+        let mut negated = false;
+        let mut depth = 0;
+        while self.predicate && !(expr.kind() == "expression" && expr.named_child_count() == 3) {
+            depth += 1;
+            if depth > MAX_EXPRESSION_DEPTH {
+                return None;
+            }
+            expr = match expr.kind() {
+                "unary_expression" if expr.named_child_count() == 2 => {
+                    if only(expr.named_child(0)?)?.kind() != "op_not" {
+                        return None;
+                    }
+                    negated = !negated;
+                    expr.named_child(1)?
+                }
+                "expression"
+                | "unary_expression"
+                | "postfix_expression"
+                | "primary_expression"
+                | "parenthesized_expression" => only(expr)?,
                 _ => return None,
             };
-            Some((i, op))
+        }
+        let parts = children(expr);
+        let (i, test) = parts.iter().enumerate().find_map(|(i, n)| {
+            let (op, inverse) = match self.text(*n) {
+                "=" => (Eq, Ne),
+                "<>" => (Ne, Eq),
+                "<" => (Lt, Ge),
+                "<=" => (Le, Gt),
+                ">" => (Gt, Le),
+                ">=" => (Ge, Lt),
+                _ => return None,
+            };
+            Some((i, if negated { inverse } else { op }))
         })?;
         if self.predicate {
-            // Only direct parameter comparisons. No calls, arithmetic,
-            // conversions or chained comparisons in either branch or exit.
+            // Require a bare parameter on at least one side. The other may
+            // be a single literal with an optional unary sign. The general
+            // expression lowerer alone would also admit calls and arithmetic.
             let [lhs, _, rhs] = parts.as_slice() else {
                 return None;
             };
+            let mut has_parameter = false;
             for operand in [lhs, rhs] {
-                let name = only(only(only(*operand)?)?)?;
-                if name.kind() != "name" {
-                    return None;
+                let signed = operand.named_child_count() == 2;
+                let atom = if signed {
+                    operand.named_child(1)?
+                } else {
+                    *operand
+                };
+                match only(only(only(atom)?)?)?.kind() {
+                    "name" if !signed => has_parameter = true,
+                    "integer" | "decimal" => (),
+                    _ => return None,
                 }
-                self.code.push((Load, self.slot(name)?));
             }
-        } else {
-            self.expression(&parts[..i], 0)?;
-            self.expression(&parts[i + 1..], 0)?;
+            if !has_parameter {
+                return None;
+            }
         }
+        self.expression(&parts[..i], depth)?;
+        self.expression(&parts[i + 1..], depth)?;
         Some(test)
     }
 
@@ -621,9 +678,24 @@ impl<'a> Program<'a> {
             "exit_statement" => {
                 let args = children(n)
                     .into_iter()
-                    .find(|c| c.kind() == "argument_list")?;
+                    .find(|c| c.kind() == "argument_list");
+                let Some(args) = args.filter(|a| a.named_child_count() != 0) else {
+                    self.code.extend([self.implicit_result?, (Return, 0)]);
+                    return Some(());
+                };
                 let value = only(only(args)?)?;
                 if self.predicate {
+                    // Match the entire raw argument. Quoted "True" and "False"
+                    // are numeric names, and conditions still require comparisons.
+                    let raw = self.text(value);
+                    if raw.eq_ignore_ascii_case("true") {
+                        self.code.push((ReturnTrue, 0));
+                        return Some(());
+                    }
+                    if raw.eq_ignore_ascii_case("false") {
+                        self.code.push((ReturnFalse, 0));
+                        return Some(());
+                    }
                     // Comparisons pop both operands and jump on false.
                     // Neither exit puts a Boolean into a numeric cell.
                     let test = self.comparison(value)?;
@@ -856,6 +928,192 @@ mod tests {
     }
 
     #[test]
+    fn strict_results_reset_in_loops_and_exit_only_the_inlined_call() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = "codeunit 50100 Probe {
+                    procedure Score(N: Integer) Total: Integer
+                    var I: Integer;
+                    begin
+                        I := 0;
+                        while I < N do begin
+                            I += 1;
+                            Total += Part(I);
+                        end;
+                    end;
+                    local procedure Part(X: Integer) Amount: Integer
+                    begin
+                        if X = 2 then exit;
+                        Amount += 4;
+                        if X = 1 then exit;
+                        if X = 3 then exit(9);
+                    end;
+                }";
+                let mut counts = ProcedureCounts::default();
+                let strict = compile_unit(source, &mut counts, true).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (2, 0));
+                let mut counts = ProcedureCounts::default();
+                let mixed = compile_unit(source, &mut counts, false).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (0, 2));
+                for unit in [source, &strict, &mixed] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), unit.to_owned());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (n, expected) in [(0, 0), (1, 4), (2, 4), (3, 13), (4, 17)] {
+                        let args = vec![Value::Integer(n)];
+                        match dispatch_call(Some("Probe"), "Score", args, &mut ctx) {
+                            Eval::Normal(Value::Integer(v)) | Eval::Exit(Value::Integer(v)) => {
+                                assert_eq!(v, expected, "{unit} at {n}");
+                            }
+                            other => panic!("Unexpected result {other:?} in {unit}"),
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_results_execute_empty_exits_and_unset_returns() {
+        use al_runtime::interpreter::dispatch::{dispatch_call, DispatchCtx, INTERP_STACK_BYTES};
+        use al_runtime::{Eval, Value};
+        use al_source::file_index::FileIndex;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        std::thread::Builder::new()
+            .stack_size(INTERP_STACK_BYTES)
+            .spawn(|| {
+                let source = "codeunit 50100 Probe {
+                    procedure Assigned() R: Integer begin R := 7; exit(); R := 9; end;
+                    procedure Unset(): Integer begin end;
+                    procedure Unnamed(): Integer begin exit(); exit(9); end;
+                    procedure ViaHelper(): Integer begin exit(3 + Zero()); end;
+                    local procedure Zero(): Integer begin end;
+                }";
+                // Check the generated programs against independent values.
+                // Neither oracle depends on interpreting the source exit().
+                for strict in [true, false] {
+                    let mut counts = ProcedureCounts::default();
+                    let generated = compile_unit(source, &mut counts, strict).unwrap();
+                    assert_eq!(
+                        (counts.bytecode, counts.typed),
+                        if strict { (5, 0) } else { (0, 5) }
+                    );
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Probe.al".into(), generated);
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (name, expected) in [
+                        ("Assigned", 7),
+                        ("Unset", 0),
+                        ("Unnamed", 0),
+                        ("ViaHelper", 3),
+                    ] {
+                        match dispatch_call(Some("Probe"), name, vec![], &mut ctx) {
+                            Eval::Normal(Value::Integer(v)) | Eval::Exit(Value::Integer(v)) => {
+                                assert_eq!(v, expected, "{name} strict={strict}");
+                            }
+                            other => {
+                                panic!("Unexpected result {other:?} for {name} strict={strict}")
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strict_results_share_numeric_cells_and_preserve_decimal_scale() {
+        check(
+            r#"procedure F(A: Decimal) "Net Total": Decimal begin
+                "net total" := A;
+                if A < 0 then exit();
+                "Net Total" += 0.0100;
+            end;"#,
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.data, ["0.0100"]);
+                assert_eq!(
+                    p.code,
+                    [
+                        (Load, 1),
+                        (Store, 2),
+                        (Load, 1),
+                        (Push, 0),
+                        (Lt, 8),
+                        (Load, 2),
+                        (Return, 0),
+                        (Load, 2),
+                        (Load, 3),
+                        (Add, 0),
+                        (Store, 2),
+                        (Load, 2),
+                        (Return, 0),
+                    ]
+                );
+            },
+        );
+        check(
+            "procedure F(): Integer begin exit; end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.code, [(Push, 0), (Return, 0)]);
+                assert!(compile(block, source, "PcNo", true, &mut |_| panic!()).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn strict_results_reject_ambiguous_bindings_and_unsafe_values() {
+        for proc in [
+            "procedure F(A: Integer) a: Integer begin exit; end;",
+            r#"procedure F() R: Integer var "r": Integer; begin R := 1; end;"#,
+            "procedure F(A: Integer) R: Boolean begin exit(A = 1); end;",
+            "procedure F(A: Integer): Boolean begin exit; end;",
+            "procedure F() R: Text begin exit; end;",
+            "procedure F() R: Integer begin R := 1.5; end;",
+            "procedure F() R: Integer begin R := 2147483648; end;",
+            "procedure F() R: Decimal begin R := 2147483647 + 1; end;",
+            "procedure F() R: Integer begin exit(1, 2); end;",
+            "procedure F(A: Decimal) Round: Decimal begin exit(Round(A, 0.1)); end;",
+            "procedure F(A: Decimal) Abs: Decimal begin exit(Magnitude(A)); end;
+             local procedure Magnitude(A: Decimal): Decimal begin exit(Abs(A)); end;",
+        ] {
+            let unit = format!("codeunit 50100 Probe {{ {proc} }}");
+            assert!(
+                compile_unit(&unit, &mut ProcedureCounts::default(), true).is_err(),
+                "{proc}"
+            );
+        }
+        for count in [MAX_SLOTS - 1, MAX_SLOTS] {
+            let vars = (0..count)
+                .map(|i| format!("V{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let proc = format!(
+                "procedure F() R: Integer var {vars}: Integer; begin R := 2147483647; end;"
+            );
+            check(&proc, |block, source| {
+                assert_eq!(Program::build(block, source).is_some(), count < MAX_SLOTS);
+            });
+        }
+    }
+
+    #[test]
     fn strict_case_samples_selector_once_and_keeps_default_mode_typed() {
         for (labels, fallback) in [("2, 3", "else exit(0);"), ("2", "else exit(0);"), ("2", "")] {
             let proc = format!(
@@ -931,6 +1189,36 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(INTERP_STACK_BYTES)
             .spawn(|| {
+                let verify = |ty: &str, inputs: [&str; 3], body: &str, expected: [bool; 3]| {
+                    let source = format!("codeunit 50100 Probe {{
+                        procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
+                        begin {body}; end;
+                    }}");
+                    let mut counts = ProcedureCounts::default();
+                    let generated = compile_unit(&source, &mut counts, true).unwrap();
+                    assert_eq!((counts.bytecode, counts.typed), (1, 0));
+                    let mut mixed_counts = ProcedureCounts::default();
+                    let mixed = compile_unit(&source, &mut mixed_counts, false).unwrap();
+                    assert_eq!((mixed_counts.bytecode, mixed_counts.typed), (0, 1));
+                    let value = |s: &str| match ty {
+                        "Integer" => Value::Integer(s.parse().unwrap()),
+                        _ => Value::Decimal(s.parse().unwrap()),
+                    };
+                    for unit in [&source, &generated, &mixed] {
+                        let index = Arc::new(FileIndex::new());
+                        index.add_file("Probe.al".into(), unit.to_owned());
+                        let mut ctx = DispatchCtx::new_pure(index);
+                        ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                        for (input, want) in inputs.into_iter().zip(expected) {
+                            let args = vec![value(input), value(inputs[1])];
+                            match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
+                                Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) =>
+                                    assert_eq!(v, want, "{body} at {input} in {unit}"),
+                                other => panic!("Unexpected result {other:?} in {unit}"),
+                            }
+                        }
+                    }
+                };
                 // Expectations in order of Quantity below, at and above Minimum.
                 for (body, expected) in [
                     ("exit(Quantity >= Minimum)", [false, true, true]),
@@ -939,6 +1227,15 @@ mod tests {
                     ("exit(Quantity <> Minimum)", [true, false, true]),
                     ("exit(Quantity < Minimum)", [true, false, false]),
                     ("exit(Quantity <= Minimum)", [true, true, false]),
+                    ("exit(not (Quantity < Minimum))", [false, true, true]),
+                    ("exit(NOT ((Quantity <= Minimum)))", [false, false, true]),
+                    ("exit(not (Quantity > Minimum))", [true, true, false]),
+                    ("exit(not (Quantity >= Minimum))", [true, false, false]),
+                    ("exit(not (Quantity = Minimum))", [true, false, true]),
+                    ("exit(not (Quantity <> Minimum))", [false, true, false]),
+                    ("exit(not not (Quantity < Minimum))", [true, false, false]),
+                    ("exit(((Quantity = Minimum)))", [false, true, false]),
+                    ("if not (Quantity < Minimum) then exit(Quantity <> Minimum)", [false, false, true]),
                     ("if Quantity >= Minimum then exit(Minimum < Quantity)", [false, false, true]),
                     ("if Quantity < Minimum then exit(Quantity <> Minimum); exit(Minimum = Quantity)", [true, true, false]),
                     ("if Quantity >= Minimum then begin if Quantity > Minimum then exit(Minimum = Quantity) else exit(Quantity = Minimum); end", [false, true, false]),
@@ -947,37 +1244,88 @@ mod tests {
                         ("Integer", ["-2147483647", "0", "2147483647"]),
                         ("Decimal", ["-0.0011", "-0.0010", "-0.0009"]),
                     ] {
-                        let source = format!("codeunit 50100 Probe {{
-                            procedure Eligible(Quantity: {ty}; Minimum: {ty}): Boolean
-                            begin {body}; end;
-                        }}");
-                        let mut counts = ProcedureCounts::default();
-                        let generated = compile_unit(&source, &mut counts, true).unwrap();
-                        assert_eq!((counts.bytecode, counts.typed), (1, 0));
-                        let value = |s: &str| match ty {
-                            "Integer" => Value::Integer(s.parse().unwrap()),
-                            _ => Value::Decimal(s.parse().unwrap()),
-                        };
-                        for unit in [&source, &generated] {
-                            let index = Arc::new(FileIndex::new());
-                            index.add_file("Probe.al".into(), unit.to_owned());
-                            let mut ctx = DispatchCtx::new_pure(index);
-                            ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
-                            for (input, want) in inputs.into_iter().zip(expected) {
-                                let args = vec![value(input), value(inputs[1])];
-                                match dispatch_call(Some("Probe"), "Eligible", args, &mut ctx) {
-                                    Eval::Normal(Value::Boolean(v)) | Eval::Exit(Value::Boolean(v)) =>
-                                        assert_eq!(v, want, "{body} at {input} in {unit}"),
-                                    other => panic!("Unexpected result {other:?} in {unit}"),
-                                }
-                            }
-                        }
+                        verify(ty, inputs, body, expected);
                     }
                 }
+                let integers = ["-2147483647", "0", "2147483647"];
+                verify("Integer", integers, "if Quantity <= 0 then exit(false); exit(true)", [false, false, true]);
+                verify("Decimal", ["-1", "0", "1"], "if Quantity < 0 then exit(FaLsE); exit(Quantity >= Minimum)", [false, true, true]);
+                verify("Integer", integers, "if Quantity > Minimum then exit(TrUe) else exit(Quantity = Minimum)", [false, true, true]);
+                verify("Integer", integers, "exit(Quantity > 0)", [false, false, true]);
+                verify("Integer", integers, "exit(-2147483647 = Quantity)", [true, false, false]);
+                verify("Integer", integers, "exit(Quantity < +2147483647)", [true, true, false]);
+                verify("Decimal", ["-0.01", "0.00", "0.01"], "exit(0 <= Quantity)", [false, true, true]);
+                let decimals = ["-0.011", "-0.010", "-0.009"];
+                verify("Decimal", decimals, "exit(not (not (Quantity >= -0.010)))", [false, true, true]);
+                verify("Decimal", decimals, "exit(-0.010 >= Quantity)", [true, true, false]);
+                verify("Decimal", decimals, "if Quantity < -0.01 then exit(Quantity <> 0)", [true, false, false]);
+                verify("Decimal", ["0", "0.00000000000000001", "0.00000000000000002"],
+                    "exit(+0.00000000000000001 <= Quantity)", [false, true, true]);
+                verify("Decimal", ["-99999999999999999.9", "-99999999999999999.8", "0"],
+                    "exit(Quantity = -99999999999999999.9)", [true, false, false]);
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn strict_predicates_preserve_threshold_scale_and_default_mode() {
+        check(
+            "procedure Eligible(Balance: Decimal): Boolean begin
+                if Balance < -0.01000000000000000 then exit(0 >= Balance);
+            end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.data, ["0.01000000000000000"]);
+                assert_eq!(
+                    p.code,
+                    [
+                        (Load, 1),
+                        (Load, 2),
+                        (Neg, 0),
+                        (Lt, 10),
+                        (Push, 0),
+                        (Load, 1),
+                        (Ge, 9),
+                        (ReturnTrue, 0),
+                        (ReturnFalse, 0),
+                    ]
+                );
+                let mut counts = ProcedureCounts::default();
+                compile_unit(source, &mut counts, false).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (0, 1));
+            },
+        );
+    }
+
+    #[test]
+    fn strict_predicates_reject_unsafe_thresholds() {
+        for (ty, expr) in [
+            ("Integer", "A < 0.0"),
+            ("Integer", "-2147483648 <= A"),
+            ("Integer", "A > 2147483648"),
+            ("Decimal", "A = 2147483648"),
+            ("Decimal", "A < -0.010000000000000000"),
+            ("Decimal", "0 < 1"),
+            ("Decimal", "A < -A"),
+            ("Decimal", "A < -(-1)"),
+            ("Decimal", "A < - -1"),
+            ("Decimal", "A < 0 + 1"),
+            ("Decimal", "Abs(A) > 0"),
+            ("Decimal", "A > 0 = A"),
+            ("Decimal", "A = true"),
+        ] {
+            let source = format!(
+                "codeunit 50100 Probe {{
+                    procedure Eligible(A: {ty}): Boolean begin exit({expr}); end;
+                }}"
+            );
+            assert!(
+                compile_unit(&source, &mut ProcedureCounts::default(), true).is_err(),
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -1032,7 +1380,17 @@ mod tests {
             compile_unit(&source, &mut ProcedureCounts::default(), true)
         };
         compile(r#"if "True" >= "False" then exit("tRuE" = "FALSE")"#).unwrap();
+        compile(r#"if "True" >= "False" then exit(TrUe); exit(false)"#).unwrap();
         for body in [
+            r#"exit("True")"#,
+            r#"exit("False")"#,
+            "exit('true')",
+            "exit(true, false)",
+            "exit(true())",
+            "exit(not false)",
+            "exit((true))",
+            "if true then exit(false)",
+            "exit(true); exit(1 + 1 = 2)",
             "exit(true = false)",
             r#"exit("True" = FaLsE)"#,
             r#"if TrUe = "False" then exit("True" = "False")"#,
@@ -1063,6 +1421,12 @@ mod tests {
             predicate.replace("A >= B", "A >= B = A"),
             predicate.replace("A >= B", "A >= Unknown"),
             predicate.replace("A >= B", "A + B >= B"),
+            predicate.replace("A >= B", "not A >= B"),
+            predicate.replace("A >= B", "not (A + B >= B)"),
+            predicate.replace("A >= B", "not (Abs(A) >= B)"),
+            predicate.replace("A >= B", "not (A < B) and (A = B)"),
+            predicate.replace("A >= B", "not ((A < B) or (A = B))"),
+            predicate.replace("A >= B", &format!("{}(A >= B)", "not ".repeat(49))),
             predicate.replace("begin", "begin A := B;"),
             predicate.replace("begin", "begin while A < B do"),
             predicate.replace("begin", "begin if A then"),

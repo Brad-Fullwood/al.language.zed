@@ -187,7 +187,13 @@ Use **`--require-bytecode`** to refuse the entire build if any routine needs
 typed AL or if there are no compiled procedures. A page trigger also causes
 refusal, even when all codeunit procedures compile to instructions.
 
-Strict mode adds two numeric forms that default mode keeps in typed AL.
+Strict mode adds numeric forms that default mode keeps in typed AL.
+
+- **Integer and Decimal** procedures can assign a named result. It starts
+  at zero on each call. Reaching the end, `exit;` and `exit();` all
+  return the current value of the named result. For an unnamed numeric
+  result, all three paths return zero.
+  An explicit `exit(value)` returns that value instead.
 
 - **Decimal** accepts the unqualified built-in `Abs` with one Decimal
   expression, for example `Round(Abs(Actual - Target), 0.01)`. Integer
@@ -203,18 +209,24 @@ Strict mode adds two numeric forms that default mode keeps in typed AL.
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
 `exit(Quantity >= Minimum);`. All parameters must be passed by value and share
-one type, Integer or Decimal. Each `if` condition and `exit` must compare two
-bare parameters using `=`, `<>`, `<`, `<=`, `>` or `>=`. Falling through returns
-false. Locals, assignments, loops, calls, literals and arithmetic are unsupported
-in these predicates. Numeric procedures cannot call them. Default mode keeps
-predicates in typed AL.
+one type, Integer or Decimal. Each `if` condition must compare a bare parameter
+with another parameter or a numeric literal on either side using `=`, `<>`,
+`<`, `<=`, `>` or `>=`. An `exit` can return such a comparison or the bare
+literal `true` or `false`, as in `if Quantity <= 0 then exit(false); exit(true);`.
+Other examples include `exit(0 <= Quantity);`
+and `if Balance < -0.01 then exit(Balance <> 0);`. Numeric literals allow one optional
+sign and follow the limits above. Decimal parameters accept Integer literals.
+Integer parameters reject dotted literals. Falling through returns false.
+Locals, assignments, loops, calls and arithmetic are unsupported in these
+predicates. Numeric procedures cannot call them. Default mode keeps predicates
+in typed AL.
 
 Strict mode also compiles explicit calls to unique `local` numeric procedures
 in the same codeunit. For example, `Round(Net(Amount, Discount) + Tax(Net(Amount, Discount)), 0.01)`
 can use Decimal helpers. Arguments must match the parameter types exactly.
 Use `1.0` for a Decimal argument. Each call evaluates its arguments once and
 gets fresh locals. Qualified calls, overloads, shadowed names, recursion,
-named returns and side effects outside the procedure are unsupported.
+and side effects outside the procedure are unsupported.
 The compiler allows up to eight helper calls along a call chain, 64 writable
 slots and 512 instructions per expanded procedure. The 16,384-byte limit applies
 to each input procedure after token cleanup and local renaming. Generated AL
