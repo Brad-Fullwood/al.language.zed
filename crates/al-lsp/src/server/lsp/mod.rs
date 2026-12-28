@@ -1794,7 +1794,7 @@ impl LanguageServer for AlLsp {
         let started = std::time::Instant::now();
         let server = Arc::clone(&self.0);
         let number = batch.number;
-        let (staged, membership) = match tokio::task::spawn_blocking(move || {
+        let (staged, mut membership) = match tokio::task::spawn_blocking(move || {
             let workspace_root = watched_files::workspace_root(root_uri.as_ref());
             if let Some(root) = project_root.as_deref() {
                 if params.changes.iter().any(|event| {
@@ -1848,6 +1848,8 @@ impl LanguageServer for AlLsp {
             let lock_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
             let applying = std::time::Instant::now();
             let mut staged = staged;
+            membership.discard_restored(&mut staged);
+            let bounded = membership.bounded;
             let reindex = {
                 let mut watched = server
                     .watched
@@ -1865,17 +1867,29 @@ impl LanguageServer for AlLsp {
                 .filter_map(|uri| uri.to_file_path().ok())
                 .collect();
             staged.retain(|change| !open_paths.contains(&change.path));
+            if bounded {
+                watched_files::check_publication(workspace, &mut staged)?;
+            }
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
-            (
+            Ok::<_, al_source::file_index::ScanError>((
                 count,
                 reindex,
                 lock_wait_ms,
                 applying.elapsed().as_secs_f64() * 1000.0,
-            )
+            ))
         })
         .await;
         let (count, reindex, lock_wait_ms, apply_ms) = match applied {
-            Ok(result) => result,
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!("AL watched files could not be indexed: {error}"),
+                    )
+                    .await;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "watched file worker failed");
                 return;

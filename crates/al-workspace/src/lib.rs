@@ -2313,7 +2313,10 @@ enum StagedRead {
     Unchanged,
     Confirmed(al_source::file_index::FileMetadata),
     Manifest(al_source::file_index::StagedManifest),
-    Source(al_source::file_index::StagedSource),
+    Source {
+        staged: al_source::file_index::StagedSource,
+        bytes: usize,
+    },
     Removed,
     Unread(al_source::file_index::ScanError),
 }
@@ -2344,11 +2347,12 @@ fn stage_read(workspace: &Workspace, path: &Path, deleted: bool) -> StagedRead {
         Ok(Some((source, metadata))) if workspace.file_index.holds_source(path, &source) => {
             StagedRead::Confirmed(metadata)
         }
-        Ok(Some((source, metadata))) => StagedRead::Source(workspace.file_index.stage_source(
-            path.to_path_buf(),
-            source,
-            Some(metadata),
-        )),
+        Ok(Some((source, metadata))) => StagedRead::Source {
+            bytes: source.text.len(),
+            staged: workspace
+                .file_index
+                .stage_source(path.to_path_buf(), source, Some(metadata)),
+        },
         Ok(None) => StagedRead::Removed,
         Err(error) => StagedRead::Unread(error),
     }
@@ -2374,6 +2378,32 @@ impl StagedDiskChange {
             (Some(now), Some(then)) => Arc::ptr_eq(&now, then),
             (None, None) => true,
             _ => false,
+        }
+    }
+
+    /// Source size after publication, or None for a removal. Under the
+    /// generation write lock, refresh stale reads before budgeting them so
+    /// the same bytes are checked and applied. Publish sources before manifests.
+    pub fn projected_source_bytes(&mut self, workspace: &Workspace) -> Option<usize> {
+        if !self.is_current(workspace) {
+            *self = Self::read(workspace, self.path.clone(), false);
+        }
+        match &self.read {
+            StagedRead::Source { bytes, .. } => Some(*bytes),
+            StagedRead::Removed => None,
+            StagedRead::Unread(error)
+                if !matches!(
+                    error,
+                    al_source::file_index::ScanError::ChangedDuringScan { .. }
+                ) =>
+            {
+                None
+            }
+            _ => workspace
+                .file_index
+                .files
+                .get(&self.path)
+                .map(|text| text.len()),
         }
     }
 
@@ -2429,7 +2459,7 @@ impl StagedRead {
                     Published::Unchanged
                 };
             }
-            Self::Source(staged) => index.add_staged(staged),
+            Self::Source { staged, .. } => index.add_staged(staged),
             Self::Removed => index.remove_file(path),
             Self::Unread(error) => {
                 tracing::warn!(path = %path.display(), %error, "workspace: changed AL file not read");

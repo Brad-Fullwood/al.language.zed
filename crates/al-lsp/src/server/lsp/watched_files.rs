@@ -11,6 +11,7 @@ type Events = Vec<(PathBuf, bool)>;
 
 #[derive(Default)]
 pub(super) struct Membership {
+    pub(super) bounded: bool,
     // The manifest that caused each implicit source addition or removal.
     inferred: HashMap<PathBuf, PathBuf>,
     removed: Vec<PathBuf>,
@@ -40,6 +41,26 @@ impl Membership {
         }
     }
 
+    /// A valid source notification can arrive after the app returns but
+    /// before its manifest notification. Recheck on the blocking publisher
+    /// before taking the watcher mutex so that restore cannot be undone.
+    pub(super) fn discard_restored(&mut self, staged: &mut Vec<StagedDiskChange>) {
+        self.removed.retain(|manifest| {
+            let Some(child) = manifest.parent() else {
+                return false;
+            };
+            if child
+                .parent()
+                .is_some_and(|parent| is_scanned_manifest(parent, manifest))
+                && al_project::project::load_app_manifest(child).is_ok()
+            {
+                staged.retain(|change| &change.path != manifest);
+                return false;
+            }
+            true
+        });
+    }
+
     /// A manifest removal supersedes older reads under the same app, even
     /// for newly created files that were not indexed when removal started.
     pub(super) fn retain_current(
@@ -49,6 +70,12 @@ impl Membership {
         watched: &mut HashMap<PathBuf, u64>,
         number: u64,
     ) -> bool {
+        staged.retain(|change| {
+            watched.get(&change.path) == Some(&number)
+                && self.inferred.get(&change.path).is_none_or(|manifest| {
+                    watched.get(manifest) == Some(&number) && change.is_current(workspace)
+                })
+        });
         let removed = self
             .removed
             .into_iter()
@@ -62,39 +89,23 @@ impl Membership {
             // staged removals. The standard stale-read fallback would then
             // read these excluded sources back from disk. Stage fresh deletes
             // under the lock and publish them before any manifest.
-            staged.retain(|change| {
-                !in_removed(&change.path)
-                    || change
-                        .path
-                        .file_name()
-                        .is_some_and(|name| name == "app.json")
-            });
+            staged.retain(|change| !in_removed(&change.path) || is_manifest(&change.path));
             let paths: Vec<_> = workspace
                 .file_index
                 .files
                 .iter()
-                .filter(|file| {
-                    in_removed(file.key())
-                        && watched
-                            .get(file.key())
-                            .is_none_or(|version| *version <= number)
-                })
+                // A newer source registration may be filtered out. Do not
+                // let it veto the removal or overwrite its version.
+                .filter(|file| in_removed(file.key()))
                 .map(|file| file.key().clone())
                 .collect();
             let mut deletes = Vec::with_capacity(paths.len() + staged.len());
             for path in paths {
-                watched.insert(path.clone(), number);
                 deletes.push(StagedDiskChange::read(workspace, path, true));
             }
             deletes.append(staged);
             *staged = deletes;
         }
-        staged.retain(|change| {
-            watched.get(&change.path) == Some(&number)
-                && self.inferred.get(&change.path).is_none_or(|manifest| {
-                    watched.get(manifest) == Some(&number) && change.is_current(workspace)
-                })
-        });
         self.selected_removed
             .is_some_and(|path| watched.get(&path) == Some(&number))
     }
@@ -147,6 +158,7 @@ pub(super) fn filter(
         return Ok(membership);
     };
 
+    membership.bounded = true;
     let mut members = HashMap::new();
     let mut manifests = Vec::new();
     events.retain(|(path, deleted)| {
@@ -200,42 +212,74 @@ pub(super) fn filter(
     }
     if events
         .iter()
-        .any(|(path, deleted)| !deleted && path.file_name().is_some_and(|name| name != "app.json"))
+        .any(|(path, deleted)| !*deleted && !is_manifest(path))
     {
-        check_limits(index, events, &membership.removed)?;
+        let sizes = events
+            .iter()
+            .map(|(path, deleted)| {
+                let bytes = if *deleted || is_manifest(path) {
+                    None
+                } else {
+                    Some(
+                        std::fs::symlink_metadata(path)
+                            .ok()
+                            .filter(|meta| meta.is_file() && meta.len() <= MAX_AL_FILE_BYTES)
+                            .map_or(0, |meta| meta.len()),
+                    )
+                };
+                (path.as_path(), bytes)
+            })
+            .collect();
+        check_limits(index, sizes, &membership.removed)?;
     }
     Ok(membership)
 }
 
-// stage_disk_changes bounds individual reads. Unlike a scan it has no
-// workspace budget, so check the projected sibling batch before parsing.
+fn is_manifest(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "app.json")
+}
+
+/// Preflight cannot see intervening publications or which removals will
+/// be suppressed by open overlays. Budget only the surviving source changes.
+pub(super) fn check_publication(
+    workspace: &al_workspace::Workspace,
+    staged: &mut [StagedDiskChange],
+) -> Result<(), ScanError> {
+    // Ownership changes can invalidate reads, triggering a disk reread.
+    staged.sort_by_key(|change| is_manifest(&change.path));
+    let sizes = staged
+        .iter_mut()
+        .take_while(|change| !is_manifest(&change.path))
+        .map(|change| {
+            let bytes = change.projected_source_bytes(workspace).map(|n| n as u64);
+            (change.path.as_path(), bytes)
+        })
+        .collect();
+    check_limits(&workspace.file_index, sizes, &[])
+}
+
 fn check_limits(
     index: &FileIndex,
-    events: &[(PathBuf, bool)],
+    sizes: HashMap<&Path, Option<u64>>,
     removed: &[PathBuf],
 ) -> Result<(), ScanError> {
+    if !sizes.values().any(Option::is_some) {
+        return Ok(());
+    }
     let mut count = 0usize;
     let mut size = 0u64;
-    let replacing: HashSet<_> = events.iter().map(|(path, _)| path).collect();
     let removed: HashSet<_> = removed.iter().filter_map(|path| path.parent()).collect();
     for file in index.files.iter() {
-        if !replacing.contains(file.key())
+        if !sizes.contains_key(file.key().as_path())
             && (removed.is_empty() || !file.key().ancestors().any(|dir| removed.contains(dir)))
         {
             count += 1;
             size += file.value().len() as u64;
         }
     }
-    for (path, deleted) in events {
-        if *deleted || path.file_name().is_some_and(|name| name == "app.json") {
-            continue;
-        }
+    for bytes in sizes.into_values().flatten() {
         count += 1;
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.is_file() && meta.len() <= MAX_AL_FILE_BYTES {
-                size += meta.len();
-            }
-        }
+        size += bytes;
     }
     if count > MAX_WORKSPACE_FILES {
         return Err(ScanError::FileLimit {

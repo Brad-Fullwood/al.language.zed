@@ -168,7 +168,19 @@ async fn watched_sibling_sources_follow_scan_scope_and_preserve_open_buffers() {
     }
     assert!(server.watched.lock().unwrap().1.is_empty());
     assert!(index.holds_text(&added, "codeunit 50102 Added { }"));
-    server.did_change_watched_files(removal).await;
+    // A newer source event registers before discovering that B is excluded.
+    // Publish the manifest removal while that registration is still live.
+    let removing = server.did_change_watched_files(removal);
+    tokio::pin!(removing);
+    pause_after_staging(server, removing.as_mut()).await;
+    let ignored = server.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: vec![event(&added, FileChangeType::CHANGED)],
+    });
+    tokio::pin!(ignored);
+    pause_after_staging(server, ignored.as_mut()).await;
+    removing.await;
+    assert!(server.watched.lock().unwrap().1.contains_key(&added));
+    ignored.await;
     assert!(index.cached_parse_entry(&added).is_none());
     assert!(index.holds_text(&opened, dirty));
     server
@@ -195,6 +207,22 @@ async fn watched_sibling_sources_follow_scan_scope_and_preserve_open_buffers() {
     restore.await;
     assert!(index.cached_parse_entry(&added).is_none());
     assert!(index.holds_text(&opened, "codeunit 50101 Disk { }"));
+    // A valid source event may arrive before the restored manifest event.
+    std::fs::remove_file(&app).unwrap();
+    let obsolete = server.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: vec![event(&app, FileChangeType::DELETED)],
+    });
+    tokio::pin!(obsolete);
+    pause_after_staging(server, obsolete.as_mut()).await;
+    std::fs::write(&app, manifest).unwrap();
+    std::fs::write(&opened, new).unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![event(&opened, FileChangeType::CHANGED)],
+        })
+        .await;
+    obsolete.await;
+    assert!(index.holds_text(&opened, new));
     assert_eq!(
         server.workspace.project.read().await.as_ref().unwrap().root,
         selected
@@ -241,4 +269,72 @@ fn watched_sibling_rootless_uses_startup_working_directory() {
     assert_eq!(watched_files::workspace_root(None), Some(cwd));
     let remote = Url::parse("untitled:workspace").unwrap();
     assert_eq!(watched_files::workspace_root(Some(&remote)), None);
+}
+
+#[tokio::test]
+async fn watched_sibling_publication_counts_a_buffer_opened_during_removal() {
+    use al_source::file_index::MAX_WORKSPACE_FILES;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let selected = root.join("A");
+    let sibling = root.join("B");
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(selected.join("app.json"), r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Test","publisher":"Test","version":"1.0.0.0"}"#).unwrap();
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    *server.root_uri.write().await = Some(Url::from_directory_path(&root).unwrap());
+    *server.workspace.project.write().await =
+        Some(al_project::project::find_project(&root).unwrap());
+    server
+        .workspace_init_state
+        .send_replace(WorkspaceInitState::Ready);
+    let index = &server.workspace.file_index;
+    let opened = sibling.join("Open.al");
+    let added = selected.join("New.al");
+    std::fs::write(&added, "codeunit 50102 Added { }").unwrap();
+    index.add_file(opened.clone(), "codeunit 50101 Disk { }".into());
+    for i in 1..MAX_WORKSPACE_FILES {
+        index
+            .files
+            .insert(selected.join(format!("{i}.al")), String::new());
+    }
+    let changes = DidChangeWatchedFilesParams {
+        changes: vec![
+            FileEvent::new(
+                Url::from_file_path(sibling.join("app.json")).unwrap(),
+                FileChangeType::DELETED,
+            ),
+            FileEvent::new(
+                Url::from_file_path(&added).unwrap(),
+                FileChangeType::CREATED,
+            ),
+        ],
+    };
+    let watch = server.did_change_watched_files(changes.clone());
+    tokio::pin!(watch);
+    pause_after_staging(server, watch.as_mut()).await;
+    let dirty = "codeunit 50101 Dirty { }";
+    server
+        .did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(
+                Url::from_file_path(&opened).unwrap(),
+                "al".into(),
+                1,
+                dirty.into(),
+            ),
+        })
+        .await;
+    watch.await;
+    assert!(index.holds_text(&opened, dirty));
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES);
+    assert!(!index.files.contains_key(&added));
+
+    // The same batch fits once a different source leaves the inventory.
+    index.remove_file(&selected.join("1.al"));
+    server.did_change_watched_files(changes).await;
+    assert!(index.holds_text(&opened, dirty));
+    assert!(index.files.contains_key(&added));
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES);
 }
