@@ -141,6 +141,18 @@ pub(crate) enum WorkspaceInitState {
     Failed(String),
 }
 
+/// A concurrent reindex can already have published Ready. Only the task
+/// that transitions startup to Failed may withdraw the startup preview.
+fn fail_startup(state: &watch::Sender<WorkspaceInitState>, message: String) -> bool {
+    state.send_if_modified(|current| {
+        if !matches!(current, WorkspaceInitState::Initializing) {
+            return false;
+        }
+        *current = WorkspaceInitState::Failed(message);
+        true
+    })
+}
+
 /// Shared cancellation state for every task owned by one LSP session.
 ///
 /// tower-lsp closes its client transport as soon as it receives `exit`, but
@@ -1636,8 +1648,9 @@ impl LanguageServer for AlLsp {
                 .await;
                 if let Err(error) = &result {
                     tracing::error!(%error, "workspace initialization failed");
-                    init_state.send_replace(WorkspaceInitState::Failed(error.to_string()));
-                    startup.discard_preview().await;
+                    if fail_startup(&init_state, error.to_string()) {
+                        startup.discard_preview().await;
+                    }
                 }
                 // An init that returned before it reset the semantic cache
                 // (no project, a cancelled session) starts the pass here.
@@ -1824,12 +1837,14 @@ impl LanguageServer for AlLsp {
         let started = std::time::Instant::now();
         let server = Arc::clone(&self.0);
         let number = batch.number;
-        let (staged, mut membership) = match tokio::task::spawn_blocking(move || {
+        let batch_result = match tokio::task::spawn_blocking(move || {
             let workspace_root = watched_files::workspace_root(root_uri.as_ref());
+            let mut manifest_batch = None;
             if let Some(root) = project_root.as_deref() {
                 if params.changes.iter().any(|event| {
                     !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
                 }) {
+                    manifest_batch = Some(server.init_controls.manifest_batches.subscribe());
                     let _publication = staging.generation_lock.blocking_write();
                     tokio::runtime::Handle::current().block_on(server.refresh_disk_manifest());
                 }
@@ -1848,7 +1863,7 @@ impl LanguageServer for AlLsp {
                 pause.note(staged.len());
                 pause.wait();
             }
-            Ok::<_, al_source::file_index::ScanError>((staged, membership))
+            Ok::<_, al_source::file_index::ScanError>((staged, membership, manifest_batch))
         })
         .await
         {
@@ -1867,10 +1882,12 @@ impl LanguageServer for AlLsp {
                 return;
             }
         };
+        let (staged, mut membership, manifest_batch) = batch_result;
         let read_ms = started.elapsed().as_secs_f64() * 1000.0;
         // The worker itself holds the guard. Dropping an awaiting handler
         // must not expose half a batch while the worker finishes.
         let applied = tokio::task::spawn_blocking(move || {
+            let _manifest_batch = manifest_batch;
             let server = &batch.server;
             let workspace = &server.workspace;
             let waited = std::time::Instant::now();
@@ -1908,7 +1925,13 @@ impl LanguageServer for AlLsp {
             // edit before the file returned to its indexed contents.
             let published = !staged.is_empty();
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
-            if published {
+            if reindex {
+                server
+                    .init_controls
+                    .rediscovery_pending
+                    .store(true, Ordering::Release);
+            }
+            if published || reindex {
                 server.init_controls.note_disk_publication();
             }
             Ok::<_, al_source::file_index::ScanError>((

@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use al_workspace::Workspace;
 use tower_lsp::lsp_types::*;
@@ -32,6 +33,11 @@ pub(crate) struct InitControls {
     /// The generation revision also advances on every keystroke. Only disk
     /// publications can obsolete a scan: open buffers are replayed at commit.
     disk_revision: std::sync::atomic::AtomicU64,
+    /// A receiver spans both publications of a project-file notification.
+    /// Dropping the last receiver also releases waiters on errors or abort.
+    pub(crate) manifest_batches: tokio::sync::watch::Sender<()>,
+    /// Survives replacement of an automatic reindex by a manual one.
+    pub(crate) rediscovery_pending: AtomicBool,
     #[cfg(test)]
     pub(crate) before_publish:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
@@ -47,6 +53,28 @@ pub(crate) struct InitControls {
 }
 
 impl InitControls {
+    /// Wait outside the generation lock. A project-file notification can
+    /// publish twice, first the command manifest, then the source settings.
+    /// Never spend the retry between those two publications.
+    async fn scan_revision(&self, quiet: Duration) -> u64 {
+        loop {
+            let revision = self.disk_revision.load(Ordering::Acquire);
+            if !self.manifest_batches.is_closed() {
+                self.manifest_batches.closed().await;
+                continue;
+            }
+            if !quiet.is_zero() {
+                tokio::time::sleep(quiet).await;
+                if revision != self.disk_revision.load(Ordering::Acquire)
+                    || !self.manifest_batches.is_closed()
+                {
+                    continue;
+                }
+            }
+            return revision;
+        }
+    }
+
     /// Called under the generation write lock, alongside the disk update.
     pub(crate) fn note_disk_publication(&self) {
         self.disk_revision.fetch_add(1, Ordering::Release);
@@ -348,8 +376,17 @@ pub(crate) async fn initialize_workspace(
     // Rediscover the project as well as its sources on a conflict. A manifest
     // can change scan scope, preprocessor settings and packages together.
     let mut retried = false;
+    let mut quiet = Duration::ZERO;
     let (project, loaded_packages) = loop {
-        let revision = controls.disk_revision.load(Ordering::Acquire);
+        let revision = if let Some(session) = &session {
+            tokio::select! {
+                biased;
+                () = session.until_cancelled() => return Ok(()),
+                revision = controls.scan_revision(quiet) => revision,
+            }
+        } else {
+            controls.scan_revision(quiet).await
+        };
         let startup = diagnostic_state
             .as_ref()
             .and_then(|state| state.startup.as_ref())
@@ -381,12 +418,22 @@ pub(crate) async fn initialize_workspace(
         {
             break (project, packages);
         }
-        if retried {
+        if !retried {
+            retried = true;
+            continue;
+        }
+        let initializing = init_state
+            .as_ref()
+            .is_some_and(|state| matches!(*state.borrow(), WorkspaceInitState::Initializing));
+        if !initializing && !controls.rediscovery_pending.load(Ordering::Acquire) {
             return Err(WorkspaceInitError(
                 "Files continued changing during indexing. The current index was kept. Run al.reindex when changes settle.".into(),
             ));
         }
-        retried = true;
+        // Startup and selected-project removal have no usable fallback.
+        // Keep one pending scan in this cancellable task. Continuous changes
+        // only reset the quiet interval, never enqueue additional scans.
+        quiet = (quiet * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
     };
     publish_ready(&init_state);
     warn_incomplete_index(&workspace, &client, controls).await;
@@ -843,6 +890,7 @@ async fn publish_complete_generation(
     *published_project = project;
     set_package_info(workspace, &loaded_packages, failures);
     finish_index_publication(workspace);
+    controls.rediscovery_pending.store(false, Ordering::Release);
     Some(loaded_packages)
 }
 

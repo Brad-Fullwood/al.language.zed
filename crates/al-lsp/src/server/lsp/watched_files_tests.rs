@@ -578,6 +578,156 @@ async fn multi_root_overlapping_folders_never_expand_to_the_command_project() {
     }
 }
 
+#[test]
+fn reindex_disk_race_late_startup_failure_keeps_newer_ready() {
+    let (state, _) = watch::channel(WorkspaceInitState::Initializing);
+    state.send_replace(WorkspaceInitState::Ready);
+    assert!(!fail_startup(&state, "older scan failed".into()));
+    assert_eq!(*state.borrow(), WorkspaceInitState::Ready);
+}
+
+#[tokio::test]
+async fn reindex_disk_race_startup_recovers_after_two_clean_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (service, mut socket) = LspService::new(AlLsp::new);
+    tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+    let server = service.inner();
+    let primary = Url::from_directory_path(&root).unwrap();
+    *server.root_uri.write().await = Some(primary.clone());
+    let mut tabs = Vec::new();
+    for i in 0..2 {
+        let path = root.join(format!("Clean{i}.al"));
+        let text = format!("codeunit 5010{i} Clean{i} {{ }}");
+        std::fs::write(&path, &text).unwrap();
+        let uri = Url::from_file_path(path).unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "al".into(), 1, text),
+            })
+            .await;
+        tabs.push(uri);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.init_controls.before_publish.set(tx).unwrap();
+    let startup = workspace::initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(primary),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    );
+    tokio::pin!(startup);
+    let mut attempts = 0;
+    loop {
+        let resume = tokio::select! {
+            result = &mut startup => { result.unwrap(); break; },
+            pause = rx.recv() => pause.unwrap(),
+        };
+        attempts += 1;
+        assert!(attempts <= 3);
+        if let Some(uri) = tabs.pop() {
+            server
+                .did_close(DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier::new(uri),
+                })
+                .await;
+        }
+        resume.send(()).unwrap();
+    }
+    assert_eq!(attempts, 3);
+    assert_eq!(
+        *server.workspace_init_state.borrow(),
+        WorkspaceInitState::Ready
+    );
+    assert_eq!(server.workspace.file_index.len(), 2);
+}
+
+#[tokio::test]
+async fn reindex_disk_race_one_manifest_batch_costs_one_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let other = root.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let manifest = root.join("app.json");
+    let original = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Before","publisher":"Test","version":"1.0.0.0"}"#;
+    std::fs::write(&manifest, original).unwrap();
+    let removed = root.join("Missed.al");
+    std::fs::write(&removed, "codeunit 50101 Missed { }").unwrap();
+    let primary = Url::from_directory_path(&root).unwrap();
+    let service = start_explicit_folders([&root, &other], Some(primary.clone())).await;
+    let server = service.inner();
+    assert!(server.workspace.file_index.get_content(&removed).is_some());
+    std::fs::remove_file(&removed).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.init_controls.before_publish.set(tx).unwrap();
+    let scan = workspace::initialize_workspace(
+        Arc::clone(&server.workspace),
+        server.client.clone(),
+        Some(primary),
+        Some(server.workspace_init_state.clone()),
+        None,
+        &server.init_controls,
+    );
+    tokio::pin!(scan);
+    let first = tokio::select! {
+        result = &mut scan => panic!("scan ended early: {result:?}"),
+        pause = rx.recv() => pause.unwrap(),
+    };
+    std::fs::write(&manifest, original.replace("Before", "AfterEdit")).unwrap();
+    let watcher = server.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent::new(
+            Url::from_file_path(manifest).unwrap(),
+            FileChangeType::CHANGED,
+        )],
+    });
+    tokio::pin!(watcher);
+    pause_after_staging(server, watcher.as_mut()).await;
+    assert_eq!(
+        server
+            .workspace
+            .project
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .app_json
+            .name,
+        "AfterEdit"
+    );
+    first.send(()).unwrap();
+    // The scan sees the conflict but must wait for the second publication.
+    assert!(futures::poll!(scan.as_mut()).is_pending());
+    assert!(!server.init_controls.manifest_batches.is_closed());
+    assert!(server.init_controls.index_build.try_lock().is_ok());
+    watcher.await;
+    assert!(server.init_controls.manifest_batches.is_closed());
+    let second = tokio::select! {
+        result = &mut scan => panic!("missing retry: {result:?}"),
+        pause = rx.recv() => pause.unwrap(),
+    };
+    second.send(()).unwrap();
+    tokio::select! {
+        result = &mut scan => result.unwrap(),
+        _ = rx.recv() => panic!("one notification forced a third scan"),
+    }
+    assert!(server.workspace.file_index.get_content(&removed).is_none());
+    assert_eq!(
+        server
+            .workspace
+            .project
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .app_json
+            .name,
+        "AfterEdit"
+    );
+}
+
 #[tokio::test]
 async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent() {
     let directory = tempfile::tempdir().unwrap();
@@ -592,6 +742,8 @@ async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent(
         });
         std::fs::write(path.join("app.json"), manifest.to_string()).unwrap();
     }
+    let confirmation = a.join("Unrelated.al");
+    std::fs::write(&confirmation, "codeunit 50102 Unrelated { }").unwrap();
     let primary = Url::from_directory_path(&root).unwrap();
     let service = start_explicit_folders([&a, &b], Some(primary.clone())).await;
     let server = service.inner();
@@ -604,6 +756,8 @@ async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent(
         .unwrap()
         .root
         .clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.init_controls.before_publish.set(tx).unwrap();
     let manifest = selected.join("app.json");
     std::fs::remove_file(&manifest).unwrap();
     server
@@ -614,13 +768,37 @@ async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent(
             )],
         })
         .await;
-    let task = server
+    let mut task = server
         .reindex_task
         .lock()
         .await
         .take()
         .expect("selected app removal must reindex");
-    task.await.unwrap();
+    let mut attempts = 0;
+    loop {
+        let resume = tokio::select! {
+            result = &mut task => { result.unwrap(); break; },
+            pause = rx.recv() => pause.unwrap(),
+        };
+        attempts += 1;
+        assert!(attempts <= 3);
+        if attempts <= 2 {
+            server
+                .did_change_watched_files(DidChangeWatchedFilesParams {
+                    changes: vec![FileEvent::new(
+                        Url::from_file_path(&confirmation).unwrap(),
+                        FileChangeType::CHANGED,
+                    )],
+                })
+                .await;
+        }
+        resume.send(()).unwrap();
+    }
+    assert_eq!(attempts, 3);
+    assert!(!server
+        .init_controls
+        .rediscovery_pending
+        .load(Ordering::Acquire));
     assert_eq!(server.root_uri.read().await.as_ref(), Some(&primary));
     assert_eq!(
         server.workspace.project.read().await.as_ref().unwrap().root,
