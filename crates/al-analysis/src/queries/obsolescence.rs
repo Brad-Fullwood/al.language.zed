@@ -826,6 +826,7 @@ mod tests {
                     ],
                 }],
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         }];

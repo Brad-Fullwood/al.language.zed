@@ -598,6 +598,7 @@ mod tests {
             parameters: vec![],
             return_type: None,
             is_local: false,
+            is_internal: false,
             attributes: vec![AttributeSymbol {
                 name: "IntegrationEvent".to_string(),
                 arguments: vec!["false".to_string(), "false".to_string()],
@@ -616,6 +617,7 @@ mod tests {
             parameters: vec![],
             return_type: None,
             is_local: false,
+            is_internal: false,
             attributes: vec![AttributeSymbol {
                 name: "EventSubscriber".to_string(),
                 arguments: vec![
@@ -636,6 +638,7 @@ mod tests {
             parameters: vec![],
             return_type: None,
             is_local: false,
+            is_internal: false,
             attributes: vec![],
         }
     }

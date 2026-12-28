@@ -278,6 +278,9 @@ pub struct MethodSymbol {
     /// Whether the method is local (not part of public API).
     #[serde(default)]
     pub is_local: bool,
+    /// Internal methods remain callable within the app and by its friends.
+    #[serde(default)]
+    pub is_internal: bool,
 }
 
 impl fmt::Display for MethodSymbol {
@@ -749,6 +752,8 @@ pub(crate) struct MethodJson {
     pub attributes: Vec<AttributeJson>,
     #[serde(alias = "IsLocal", default)]
     pub is_local: bool,
+    #[serde(alias = "IsInternal", default)]
+    pub is_internal: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1220,6 +1225,7 @@ impl MethodJson {
             return_type: self.return_type.map(TypeDefJson::into_full_type),
             attributes: self.attributes.into_iter().map(|a| a.into_attr()).collect(),
             is_local: self.is_local,
+            is_internal: self.is_internal,
         }
     }
 }
@@ -1323,6 +1329,27 @@ impl EnumValueJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn method_visibility_survives_package_and_cache_deserialization() {
+        let json = r#"{"Codeunits":[{"Name":"Batch","Methods":[
+            {"Name":"Hidden","IsInternal":true,"Id":-184629189},
+            {"Name":"Public"},
+            {"Name":"Local","IsLocal":true,"IsInternal":false}
+        ]}]}"#;
+        let entries = serde_json::from_str::<SymbolReferenceJson>(json)
+            .unwrap()
+            .into_entries("App");
+        let cached = serde_json::to_vec(&entries[0]).unwrap();
+        let restored: SymbolEntry = serde_json::from_slice(&cached).unwrap();
+        for entry in [&entries[0], &restored] {
+            let methods = &entry.methods;
+            assert_eq!(methods.len(), 3);
+            assert!(methods[0].is_internal && !methods[0].is_local);
+            assert!(!methods[1].is_internal && !methods[1].is_local);
+            assert!(!methods[2].is_internal && methods[2].is_local);
+        }
+    }
 
     #[test]
     fn report_and_query_data_items_keep_their_tables() {
@@ -1622,6 +1649,7 @@ mod tests {
             return_type: Some("Boolean".to_string()),
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         };
         assert_eq!(
             format!("{}", method),
@@ -1637,6 +1665,7 @@ mod tests {
             return_type: None,
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         };
         assert_eq!(format!("{}", method), "NoReturn()");
     }

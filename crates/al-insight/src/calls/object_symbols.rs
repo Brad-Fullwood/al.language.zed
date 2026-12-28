@@ -345,7 +345,7 @@ pub(super) fn extract_method_symbol(
         return None;
     }
 
-    let is_local = has_local_modifier(proc_node, source);
+    let is_local = has_method_modifier(proc_node, source, "local");
     let attributes = procedure_attribute_nodes(proc_node, source)
         .map(|(name, node)| al_symbols::AttributeSymbol {
             name: name.to_owned(),
@@ -363,6 +363,7 @@ pub(super) fn extract_method_symbol(
         return_type,
         attributes,
         is_local,
+        is_internal: has_method_modifier(proc_node, source, "internal"),
     })
 }
 

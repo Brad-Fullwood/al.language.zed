@@ -35,6 +35,7 @@
 
 use al_syntax::IdentifierText;
 use al_types::profile_timing::TimingSource;
+use std::collections::HashMap;
 use url::Url;
 
 use crate::queries::code_lens::CodeLensEntry;
@@ -75,6 +76,13 @@ pub use al_types::{ProfilerHint, ProfilerSession};
 /// skipped, as are internal nodes (`(root)`, `(idle)`, `(garbage collector)`,
 /// `(program)`).
 pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHintError> {
+    read_hints(profile_json, None)
+}
+
+fn read_hints(
+    profile_json: &str,
+    workspace: Option<&Workspace>,
+) -> Result<Vec<ProfilerHint>, ProfilerHintError> {
     let json: serde_json::Value = serde_json::from_str(profile_json)?;
 
     let reading =
@@ -88,6 +96,7 @@ pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHi
     let times = al_types::profile_timing::node_times(&json, nodes);
 
     let mut hints = Vec::new();
+    let mut definitions = Vec::new();
     for node_val in nodes {
         let hit_count = node_val
             .get("hitCount")
@@ -124,6 +133,9 @@ pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHi
             .unwrap_or("")
             .to_string();
 
+        if workspace.is_some() {
+            definitions.push(node_val.get("applicationDefinition"));
+        }
         hints.push(ProfilerHint {
             procedure: function_name,
             object: url,
@@ -132,10 +144,18 @@ pub fn parse_profile(profile_json: &str) -> Result<Vec<ProfilerHint>, ProfilerHi
             hit_count,
             estimated,
             file: None,
-            line: None,
+            // Chrome frame rows are zero-based. Keep the candidate with its
+            // frame through sorting, never expose it as a resolved location.
+            line: workspace
+                .and_then(|_| cf?.get("lineNumber")?.as_u64())
+                .and_then(|row| u32::try_from(row).ok()?.checked_add(1)),
         });
     }
 
+    // Resolve before sorting so each retained frame uses its own definition.
+    if let Some(workspace) = workspace {
+        resolve_source_locations(workspace, &mut hints, &definitions)?;
+    }
     hints.sort_by(|a, b| {
         b.self_time_ms
             .partial_cmp(&a.self_time_ms)
@@ -215,7 +235,7 @@ pub fn profiler_hints(
         });
     }
 
-    resolve_source_locations(workspace, &mut hints)?;
+    resolve_source_locations(workspace, &mut hints, &[])?;
     Ok(hints)
 }
 
@@ -227,34 +247,43 @@ pub fn profile_hints_with_locations(
     workspace: &Workspace,
     profile_json: &str,
 ) -> Result<Vec<ProfilerHint>, ProfilerHintError> {
-    let mut hints = parse_profile(profile_json)?;
-    resolve_source_locations(workspace, &mut hints)?;
-    Ok(hints)
+    read_hints(profile_json, Some(workspace))
+}
+
+struct Location<'a> {
+    file: &'a std::path::Path,
+    object: &'a al_syntax::ObjectInfo,
+    line: u32,
+}
+
+type Locations<'a> = HashMap<String, Vec<Location<'a>>>;
+
+fn definition_identity(value: &serde_json::Value) -> Option<(&str, i64)> {
+    Some((
+        value.get("objectType")?.as_str()?,
+        value.get("objectId")?.as_i64()?,
+    ))
 }
 
 fn resolve_source_locations(
     workspace: &Workspace,
     hints: &mut [ProfilerHint],
+    definitions: &[Option<&serde_json::Value>],
 ) -> Result<(), super::WorkspaceQueryError> {
     if hints.is_empty() {
         return Ok(());
     }
     let sources = crate::workspace_sources::snapshot(workspace)?;
 
-    // Qualified names disambiguate procedures shared by multiple objects. The
-    // unqualified index contains only names that are unique in the workspace.
-    let mut qualified: std::collections::HashMap<(String, String), (String, u32)> =
-        std::collections::HashMap::new();
-    let mut fallback: std::collections::HashMap<String, (String, u32)> =
-        std::collections::HashMap::new();
-    let mut ambiguous = std::collections::HashSet::new();
+    // A qualified key can still have overloads or namesakes. Keep all
+    // declarations so neither workspace nor syntax traversal order wins.
+    let mut locations = Locations::new();
 
-    for source in sources {
+    for source in &sources {
         // Per object declaration: in a multi-object file every procedure used
         // to be qualified with the first object's name, so a hint for the
         // second object's procedure never matched.
         let bytes = source.text.as_bytes();
-        let file_path = source.path.to_string_lossy();
         let mut declarations = Vec::new();
         al_syntax::walk_tree(source.tree.root_node(), &mut |node| {
             if matches!(node.kind(), "procedure_declaration" | "trigger_declaration") {
@@ -269,69 +298,92 @@ fn resolve_source_locations(
             else {
                 continue;
             };
-            let object_name = source.object_at_byte(start_byte).info.name.identifier_key();
-            collect_proc_location(
-                node,
-                bytes,
-                &file_path,
-                &object_name,
-                &mut qualified,
-                &mut fallback,
-                &mut ambiguous,
-            );
+            let object = &source.object_at_byte(start_byte).info;
+            collect_proc_location(node, bytes, &source.path, object, &mut locations);
         }
     }
 
-    for hint in hints.iter_mut() {
-        let proc_lc = hint.procedure.identifier_key();
-        let obj_lc = hint.object.identifier_key();
-
-        // `callFrame.url` is the file URI of the source (CpuProfileGenerator.cs:
-        // 316-352), so the file plus the procedure name picks the right object
-        // even when other objects declare a procedure of the same name. A url that
-        // is an object name (older profiles, hand written ones) uses the object
-        // lookup. Only a name unique in the workspace may match without either.
-        let by_file = file_uri_path(&hint.object)
-            .and_then(|file| qualified.get(&(file_key(&file), proc_lc.clone())));
-        let location = if by_file.is_some() {
-            by_file
-        } else if !obj_lc.is_empty() && !obj_lc.contains("://") {
-            qualified
-                .get(&(obj_lc, proc_lc.clone()))
-                .or_else(|| fallback.get(&proc_lc))
-        } else {
-            fallback.get(&proc_lc)
+    for (index, hint) in hints.iter_mut().enumerate() {
+        let frame_line = hint.line.take();
+        let procedure = al_syntax::clean_identifier(&hint.procedure).identifier_key();
+        let Some(candidates) = locations.get(&procedure) else {
+            continue;
         };
-
-        if let Some((file, line)) = location {
-            hint.file = Some(file.clone());
-            hint.line = Some(*line);
+        let object = hint.object.trim();
+        let url = Url::parse(object).ok();
+        let mut identity = None;
+        if let Some(Some(definition)) = definitions.get(index) {
+            let Some(pair) = definition_identity(definition) else {
+                continue;
+            };
+            identity = Some(pair);
         }
+        let mut file = None;
+        let mut name = None;
+        match url.as_ref().map(Url::scheme) {
+            Some("file") => {
+                let Some(path) = url.as_ref().and_then(|u| u.to_file_path().ok()) else {
+                    continue;
+                };
+                file = Some(path);
+            }
+            Some("al-preview") => {
+                // A decompiled preview row need not match the local source.
+                // Its /Kind/Id/... path must agree with any node definition.
+                let Some(mut parts) = url.as_ref().and_then(Url::path_segments) else {
+                    continue;
+                };
+                let (Some(kind), Some(id)) = (
+                    parts.next(),
+                    parts.next().and_then(|s| s.parse::<i64>().ok()),
+                ) else {
+                    continue;
+                };
+                if identity.is_some_and(|(ty, n)| !ty.eq_ignore_ascii_case(kind) || n != id) {
+                    continue;
+                }
+                identity = Some((kind, id));
+            }
+            _ if object.is_empty() || (url.is_some() && object.contains("://")) => {}
+            _ => name = Some(al_syntax::clean_identifier(object)),
+        }
+        let matches = candidates.iter().filter(|loc| {
+            file.as_ref().is_none_or(|path| path.as_path() == loc.file)
+                && name
+                    .as_ref()
+                    .is_none_or(|n| loc.object.name.is_identifier(n))
+                && identity.is_none_or(|(kind, id)| {
+                    loc.object.kind.eq_ignore_ascii_case(kind) && loc.object.id == Some(id)
+                })
+        });
+        let mut possible = matches.clone();
+        let selected = match (possible.next(), possible.next()) {
+            (Some(only), None) => only,
+            (Some(_), Some(_)) if file.is_some() && frame_line.is_some() => {
+                let mut exact = matches.filter(|loc| Some(loc.line) == frame_line);
+                let (Some(only), None) = (exact.next(), exact.next()) else {
+                    continue;
+                };
+                only
+            }
+            _ => continue,
+        };
+        hint.file = Some(selected.file.to_string_lossy().into_owned());
+        hint.line = Some(selected.line);
     }
     Ok(())
 }
 
-fn file_key(path: &str) -> String {
-    format!("file:{path}")
+fn declaration_line(node: tree_sitter::Node<'_>) -> u32 {
+    al_syntax::procedure_keyword_row(node).unwrap_or_else(|| node.start_position().row) as u32 + 1
 }
 
-/// The local path of a `file://` URI, or `None` for any other text.
-fn file_uri_path(text: &str) -> Option<String> {
-    let url = Url::parse(text).ok()?;
-    let path = url.to_file_path().ok()?;
-    Some(path.to_string_lossy().into_owned())
-}
-
-/// Record one procedure/trigger declaration's file and line under both the
-/// object-qualified key and the bare name.
-fn collect_proc_location(
+fn collect_proc_location<'a>(
     node: tree_sitter::Node<'_>,
     source: &[u8],
-    file_path: &str,
-    object_name: &str,
-    qualified: &mut std::collections::HashMap<(String, String), (String, u32)>,
-    fallback: &mut std::collections::HashMap<String, (String, u32)>,
-    ambiguous: &mut std::collections::HashSet<String>,
+    file: &'a std::path::Path,
+    object: &'a al_syntax::ObjectInfo,
+    locations: &mut Locations<'a>,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
@@ -343,28 +395,14 @@ fn collect_proc_location(
     if name.is_empty() {
         return;
     }
-    let line = al_syntax::procedure_keyword_row(node).unwrap_or_else(|| node.start_position().row)
-        as u32
-        + 1;
-    let loc = (file_path.to_string(), line);
-    let name_key = name.identifier_key();
-    if !object_name.is_empty() {
-        qualified.insert((object_name.to_string(), name_key.clone()), loc.clone());
-    }
-    // Keyed by the source file too: Microsoft's `callFrame.url` is that file's URI.
-    qualified.insert((file_key(file_path), name_key.clone()), loc.clone());
-    if ambiguous.contains(&name_key) {
-        return;
-    }
-    if fallback
-        .get(&name_key)
-        .is_some_and(|existing| existing != &loc)
-    {
-        fallback.remove(&name_key);
-        ambiguous.insert(name_key);
-    } else {
-        fallback.entry(name_key).or_insert(loc);
-    }
+    locations
+        .entry(name.identifier_key())
+        .or_default()
+        .push(Location {
+            file,
+            object,
+            line: declaration_line(node),
+        });
 }
 
 /// Build `CodeLensEntry` items for an open document from a set of active profiler hints.
@@ -390,13 +428,15 @@ pub fn profiler_code_lenses(
         Err(_) => return vec![],
     };
 
-    let mut by_proc: std::collections::HashMap<String, &ProfilerHint> =
-        std::collections::HashMap::new();
+    let mut by_proc = HashMap::new();
     for hint in active_hints {
         if let Some(ref hint_file) = hint.file {
             if hint_file == &file_path {
                 by_proc
-                    .entry(hint.procedure.identifier_key())
+                    .entry((
+                        al_syntax::clean_identifier(&hint.procedure).identifier_key(),
+                        hint.line,
+                    ))
                     .or_insert(hint);
             }
         }
@@ -407,6 +447,24 @@ pub fn profiler_code_lenses(
     }
 
     let source = text.as_bytes();
+    // Legacy callers may supply only a file. Discard those keys when a
+    // second declaration in the document makes the target ambiguous.
+    if by_proc.keys().any(|(_, line)| line.is_none()) {
+        let mut seen = std::collections::HashSet::new();
+        al_syntax::walk_tree(tree.root_node(), &mut |node| {
+            if matches!(node.kind(), "procedure_declaration" | "trigger_declaration") {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                {
+                    let key = al_syntax::clean_identifier(name).identifier_key();
+                    if !seen.insert(key.clone()) {
+                        by_proc.remove(&(key, None));
+                    }
+                }
+            }
+        });
+    }
     let lines = al_syntax::SourceLines::new(source);
     let mut lenses = Vec::new();
     collect_profiler_lenses(tree.root_node(), source, &lines, &by_proc, &mut lenses);
@@ -417,7 +475,7 @@ fn collect_profiler_lenses(
     root: tree_sitter::Node,
     source: &[u8],
     lines: &al_syntax::SourceLines<'_>,
-    by_proc: &std::collections::HashMap<String, &ProfilerHint>,
+    by_proc: &HashMap<(String, Option<u32>), &ProfilerHint>,
     lenses: &mut Vec<CodeLensEntry>,
 ) {
     let mut stack = vec![root];
@@ -427,7 +485,11 @@ fn collect_profiler_lenses(
                 if let Ok(name_text) = name_node.utf8_text(source) {
                     let name_clean = name_text.unquote_identifier();
                     let name_lc = name_clean.identifier_key();
-                    if let Some(hint) = by_proc.get(&name_lc) {
+                    let line = declaration_line(node);
+                    if let Some(hint) = by_proc
+                        .get(&(name_lc.clone(), Some(line)))
+                        .or_else(|| by_proc.get(&(name_lc, None)))
+                    {
                         let start_row = name_node.start_position().row as u32;
                         let row_text = lines.line(name_node.start_position().row);
                         let start_col = al_syntax::byte_col_to_utf16_col(
@@ -497,8 +559,7 @@ pub fn load_profile_file(
     })?;
     let json = String::from_utf8(data)?;
 
-    let mut hints = parse_profile(&json)?;
-    resolve_source_locations(workspace, &mut hints)?;
+    let hints = profile_hints_with_locations(workspace, &json)?;
     let mapped = hints.iter().filter(|h| h.file.is_some()).count();
 
     let session = ProfilerSession::new(profile_path.to_string(), hints);
@@ -935,6 +996,138 @@ mod tests {
         assert_eq!(alpha.line, Some(3));
         // A file the workspace does not hold must not borrow another object's line.
         assert_eq!(gamma.file, None);
+    }
+
+    const GROUPED: &str = r#"codeunit 50110 "First Unit"
+{
+    procedure SharedName() begin end;
+    procedure Choose(Value: Integer) begin end;
+    procedure Choose(Value: Text) begin end;
+}
+codeunit 50111 "Second Unit"
+{
+    procedure SharedName() begin end;
+    procedure "Say ""Hi"""() begin end;
+}"#;
+    const OTHER: &str = r#"codeunit 50112 "First Unit"
+{
+    procedure SharedName() begin end;
+    procedure OnlyHere() begin end;
+}"#;
+
+    #[test]
+    fn profiler_locations_require_unique_matches_within_the_given_scope() {
+        let a = ("/src/Group.al", GROUPED);
+        let b = ("/src/Other.al", OTHER);
+        for files in [vec![a, b], vec![b, a]] {
+            let ws = workspace_with(files);
+            let cases = [
+                ("Choose", "First Unit", None),
+                ("SharedName", "First Unit", None),
+                ("SharedName", "file:///src/Group.al", None),
+                ("OnlyHere", "Second Unit", None),
+                ("OnlyHere", "Missing", None),
+                ("OnlyHere", "file:///src/Group.al", None),
+                ("OnlyHere", "file:///src/Missing.al", None),
+                ("OnlyHere", "", Some((b.0, 4))),
+                ("OnlyHere", "al://runtime", Some((b.0, 4))),
+                ("SharedName", "file:///src/Other.al", Some((b.0, 3))),
+                ("sharedname", r#""SECOND UNIT""#, Some((a.0, 9))),
+                (r#""Say ""Hi""""#, "Second Unit", Some((a.0, 10))),
+            ];
+            let hotspots: Vec<_> = cases
+                .iter()
+                .map(|(name, object, _)| make_hotspot(name, object, 1.0, 1.0, 1))
+                .collect();
+            let hints = profiler_hints(&ws, &hotspots).unwrap();
+            assert_eq!(hints.len(), cases.len());
+            for (hint, (name, object, expected)) in hints.iter().zip(cases) {
+                assert_eq!(
+                    (hint.file.as_deref(), hint.line),
+                    (expected.map(|x| x.0), expected.map(|x| x.1)),
+                    "{object}.{name}"
+                );
+            }
+            let parsed = AlParser::parse_quick(GROUPED);
+            let uri = Url::parse("file:///src/Group.al").unwrap();
+            let lenses = profiler_code_lenses(&hints, &uri, GROUPED, &parsed.tree);
+            let mut rows: Vec<_> = lenses.iter().map(|lens| lens.range.start.line).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [8, 9]);
+        }
+    }
+
+    #[test]
+    fn profiler_locations_use_exact_frame_rows_for_file_overloads() {
+        let a = ("/src/Group.al", GROUPED);
+        let b = ("/src/Other.al", OTHER);
+        let profile = r#"{"nodes":[
+            {"id":1,"hitCount":6,"callFrame":{"functionName":"Choose","url":"file:///src/Group.al","lineNumber":3}},
+            {"id":2,"hitCount":5,"callFrame":{"functionName":"Choose","url":"file:///src/Group.al","lineNumber":4}},
+            {"id":3,"hitCount":4,"callFrame":{"functionName":"Choose","url":"file:///src/Group.al"}},
+            {"id":4,"hitCount":3,"callFrame":{"functionName":"Choose","url":"file:///src/Group.al","lineNumber":2}},
+            {"id":5,"hitCount":2,"callFrame":{"functionName":"OnlyHere","url":"file:///src/Group.al","lineNumber":3}},
+            {"id":6,"hitCount":1,"callFrame":{"functionName":"SharedName","url":"First Unit"}}
+        ]}"#;
+        assert!(parse_profile(profile)
+            .unwrap()
+            .iter()
+            .all(|hint| hint.line.is_none()));
+        let locations = [vec![a, b], vec![b, a]].map(|files| {
+            let ws = workspace_with(files);
+            profile_hints_with_locations(&ws, profile)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.file, h.line))
+                .collect::<Vec<_>>()
+        });
+        let expected = vec![
+            (Some(a.0.to_string()), Some(4)),
+            (Some(a.0.to_string()), Some(5)),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ];
+        assert_eq!(locations, [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn profiler_locations_keep_preview_identity_when_sorted() {
+        let a = (
+            "/src/A.al",
+            "codeunit 7771 A { procedure IsEnabled() begin end; }",
+        );
+        let b = (
+            "/src/B.al",
+            "codeunit 7772 B { procedure IsEnabled() begin end; }",
+        );
+        let profile = r#"{"nodes":[
+            {"id":1,"hitCount":1,"callFrame":{"functionName":"IsEnabled","url":"al-preview://allang/Codeunit/7771/Codeunit_7771.dal"},
+             "applicationDefinition":{"objectType":"CodeUnit","objectId":7771}},
+            {"id":2,"hitCount":4,"callFrame":{"functionName":"IsEnabled","url":"al-preview://allang/Codeunit/7772/Codeunit_7772.dal"},
+             "applicationDefinition":{"objectType":"CodeUnit","objectId":7772}},
+            {"id":3,"hitCount":3,"callFrame":{"functionName":"IsEnabled","url":""},
+             "applicationDefinition":{"objectType":"Page","objectId":7771}},
+            {"id":4,"hitCount":2,"callFrame":{"functionName":"IsEnabled","url":""},
+             "applicationDefinition":{"objectType":"CodeUnit","objectId":7771}},
+            {"id":5,"hitCount":5,"callFrame":{"functionName":"IsEnabled","url":"al-preview://allang/Codeunit/7772/Codeunit_7772.dal"},
+             "applicationDefinition":{"objectType":"CodeUnit","objectId":7771}}
+        ]}"#;
+        for files in [vec![a], vec![a, b], vec![b, a]] {
+            let second = (files.len() == 2).then_some(b.0);
+            let hints = profile_hints_with_locations(&workspace_with(files), profile).unwrap();
+            let paths: Vec<_> = hints.iter().map(|h| h.file.as_deref()).collect();
+            assert_eq!(paths, [None, second, None, Some(a.0), Some(a.0)]);
+        }
+    }
+
+    #[test]
+    fn profiler_locations_reject_line_less_lenses_for_overloads() {
+        let uri = Url::parse("file:///src/Group.al").unwrap();
+        let parsed = AlParser::parse_quick(GROUPED);
+        let hint = make_hint_with_file("Choose", "/src/Group.al", 5.0, 5);
+        assert!(profiler_code_lenses(&[hint], &uri, GROUPED, &parsed.tree).is_empty());
     }
 
     #[test]

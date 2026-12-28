@@ -226,14 +226,15 @@ pub(super) async fn get_status(server: &AlServer) -> Result<serde_json::Value, S
 
 /// `al.reindex` — re-run workspace initialization in the background,
 /// aborting any in-flight previous reindex.
-pub(super) async fn reindex(server: &AlServer) {
+pub(super) async fn reindex(server: &Arc<AlServer>) {
     let root_uri = server.root_uri.read().await.clone();
     if let Some(uri) = &root_uri {
         tracing::info!(root = %uri, "Reindexing workspace (background)");
         let ws = Arc::clone(&server.workspace);
         let client = server.client.clone();
         let uri_cloned = uri.clone();
-        let diagnostic_state = server.diagnostic_publication_state();
+        let mut diagnostic_state = server.diagnostic_publication_state();
+        diagnostic_state.reindex = Arc::downgrade(server);
         let session = diagnostic_state.session.clone();
         // A successful reindex sets the state to Ready, which also ends a
         // Failed state from the first initialization.

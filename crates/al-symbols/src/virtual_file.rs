@@ -1241,6 +1241,7 @@ mod tests {
                 return_type: Some("Boolean".to_string()),
                 attributes: Vec::new(),
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         }
@@ -1273,6 +1274,7 @@ mod tests {
                 return_type: None,
                 attributes: Vec::new(),
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         };
@@ -1377,6 +1379,7 @@ mod tests {
                 return_type: Some("Boolean".to_string()),
                 attributes: Vec::new(),
                 is_local: false,
+                is_internal: false,
             }],
             ..Default::default()
         };

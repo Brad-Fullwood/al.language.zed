@@ -18,7 +18,7 @@ use al_symbols::{ObjectKind, SymbolEntry};
 use super::breaking_changes::{
     analyze_breaking_changes_checked, BreakingChange, BreakingChangeKind,
 };
-use super::impact::{ImpactConfidence, ImpactEntry, ImpactError, WorkspaceImpactIndex};
+use super::impact::{ImpactConfidence, ImpactEntry, ImpactError, ImpactType, WorkspaceImpactIndex};
 
 /// One package version, as the report names it.
 #[derive(Debug, Clone, Serialize)]
@@ -50,8 +50,7 @@ pub struct PackageChange {
     pub change: BreakingChange,
     /// Workspace code whose receiver resolves to the changed object.
     pub uses: Vec<ImpactEntry>,
-    /// Name matches whose receiver did not resolve: `Cust.Picture` counts for
-    /// Customer, but a `Picture` on a variable of another type is only this.
+    /// Name matches whose receiver or overload could not be resolved.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub possible_uses: Vec<ImpactEntry>,
 }
@@ -67,8 +66,7 @@ pub struct PackageDiffReport {
     pub breaking_changes: usize,
     /// Changes the workspace's code uses, breaking or not.
     pub affecting_workspace: usize,
-    /// Changes the workspace may use: a name matches, the receiver did not
-    /// resolve.
+    /// Changes with only unresolved receiver or overload matches.
     pub possibly_affecting: usize,
     /// The changes the workspace uses, or every change when asked for all.
     pub changes: Vec<PackageChange>,
@@ -95,7 +93,8 @@ pub fn package_diff(
     include_unused: bool,
 ) -> Result<PackageDiffReport, PackageDiffError> {
     let old_surface = surface(from);
-    let mut changes = analyze_breaking_changes_checked(&old_surface, &surface(to))
+    let new_surface = surface(to);
+    let mut changes = analyze_breaking_changes_checked(&old_surface, &new_surface)
         .map_err(PackageDiffError::Surface)?;
     for change in &mut changes {
         if change.is_breaking && already_removed(&old_surface, change) {
@@ -105,6 +104,7 @@ pub fn package_diff(
                 .push_str(" (it was already ObsoleteState = Removed, so nothing could use it)");
         }
     }
+    let revision = workspace.generation_revision();
     let index = WorkspaceImpactIndex::new(workspace)?;
 
     let total_changes = changes.len();
@@ -113,8 +113,15 @@ pub fn package_diff(
     let mut possibly_affecting = 0;
     let mut kept = Vec::new();
     for change in changes {
-        let (uses, possible_uses): (Vec<_>, Vec<_>) = index
-            .consumers(&symbol_for(&change), Some(change.object_kind))
+        let mut consumers = index.consumers(&symbol_for(&change), Some(change.object_kind));
+        if procedure_change(&change) && !consumers.is_empty() {
+            // The impact index emits a separate row for the declaring object.
+            consumers.retain(|consumer| consumer.impact_type != ImpactType::Declares);
+            if let Some(family) = overloads(&change, &old_surface, &new_surface) {
+                consumers.retain_mut(|consumer| family.applies(workspace, &change, consumer));
+            }
+        }
+        let (uses, possible_uses): (Vec<_>, Vec<_>) = consumers
             .into_iter()
             .partition(|consumer| consumer.confidence != ImpactConfidence::Low);
         if !uses.is_empty() {
@@ -129,6 +136,13 @@ pub fn package_diff(
                 possible_uses,
             });
         }
+    }
+    // Overload lookups use cached parses alongside the impact snapshot.
+    if workspace.generation_revision() != revision {
+        return Err(ImpactError::IncompleteWorkspace {
+            reason: crate::workspace_sources::WorkspaceSourceError::GenerationChanged.to_string(),
+        }
+        .into());
     }
     // Confirmed uses first, then possible ones, then the rest; breaking before
     // not within each.
@@ -160,6 +174,197 @@ pub fn package_diff(
         changes: kept,
         warning,
     })
+}
+
+fn procedure_change(change: &BreakingChange) -> bool {
+    use BreakingChangeKind::{
+        ParameterRenamed, ProcedureRemoved, ReturnTypeChanged, SignatureChanged,
+    };
+    matches!(
+        change.kind,
+        ProcedureRemoved | SignatureChanged | ReturnTypeChanged | ParameterRenamed
+    )
+}
+
+/// Impact groups references by object and member. The change does not carry
+/// the old signature, so ask the same comparator which baseline overloads
+/// changed, without interpreting its human-readable descriptions.
+struct Overloads<'a> {
+    member: &'a str,
+    old: Vec<usize>,
+    changed: Vec<usize>,
+}
+
+fn overloads<'a>(
+    change: &'a BreakingChange,
+    old: &[SymbolEntry],
+    new: &[SymbolEntry],
+) -> Option<Overloads<'a>> {
+    use BreakingChangeKind::{ProcedureRemoved, SignatureChanged};
+    let member = change.member.as_deref()?;
+    let target = |entry: &&SymbolEntry| {
+        entry.kind == change.object_kind && entry.name.is_identifier(&change.object)
+    };
+    let mut objects = old.iter().filter(target);
+    let object = objects.next()?;
+    // A change does not disambiguate namesakes in different namespaces.
+    if objects.next().is_some() {
+        return None;
+    }
+    let public =
+        |method: &&al_symbols::MethodSymbol| !method.is_local && method.name.is_identifier(member);
+    let methods: Vec<_> = object.methods.iter().filter(public).collect();
+    if methods.len() < 2 {
+        return None;
+    }
+    let current = new
+        .iter()
+        .filter(target)
+        .find(|entry| entry.namespace.is_identifier(&object.namespace))?;
+    let family = SymbolEntry {
+        kind: object.kind,
+        name: object.name.clone(),
+        // Replay an individual removal against an empty family. Otherwise
+        // the comparator could pair it with a surviving sibling.
+        methods: if change.kind == ProcedureRemoved {
+            Vec::new()
+        } else {
+            current.methods.iter().filter(public).cloned().collect()
+        },
+        ..Default::default()
+    };
+    let mut old = Vec::new();
+    let mut changed = Vec::new();
+    let mut unmatched = Vec::new();
+    for method in methods {
+        old.push(method.parameters.len());
+        let single = SymbolEntry {
+            kind: object.kind,
+            name: object.name.clone(),
+            methods: vec![method.clone()],
+            ..Default::default()
+        };
+        let differences = super::breaking_changes::analyze_breaking_changes(
+            &[single],
+            std::slice::from_ref(&family),
+        );
+        // Use the comparator's complete output as an opaque key. No parsing
+        // of method labels or assumptions about their sort order.
+        if differences
+            .iter()
+            .any(|diff| diff.kind == change.kind && diff.description == change.description)
+        {
+            changed.push(method.parameters.len());
+        } else if change.kind == SignatureChanged
+            && differences.iter().any(|diff| diff.kind == SignatureChanged)
+        {
+            unmatched.push(method.parameters.len());
+        }
+    }
+    // Reserving siblings can change the comparator's diagnostic from
+    // ambiguous to one-to-one. Keep all unmatched candidates in that case.
+    if changed.is_empty() {
+        changed = unmatched;
+    }
+    (!changed.is_empty()).then_some(Overloads {
+        member,
+        old,
+        changed,
+    })
+}
+
+impl Overloads<'_> {
+    // Only exclude a reference when its old overload survived or a scoped
+    // declaration identifies a different receiver. Unknowns stay possible.
+    fn matches_call(
+        &self,
+        change: &BreakingChange,
+        resolver: &al_syntax::TypeResolver<'_>,
+        node: tree_sitter::Node<'_>,
+        text: &str,
+        reference: &tree_sitter::Range,
+    ) -> Option<bool> {
+        let name = al_syntax::binding::outermost_name(
+            node.descendant_for_byte_range(reference.start_byte, reference.end_byte)?,
+        );
+        let count = crate::resolution::calls::argument_count(name)?;
+        if !self.old.contains(&count) {
+            return None;
+        }
+        if !self.changed.contains(&count) {
+            return Some(false);
+        }
+        let receiver = crate::resolution::access_path::member_receiver(name, text)?;
+        let position = al_syntax::ts_range_to_syntax(reference, text.as_bytes()).start;
+        let decl = resolver.resolve_type(&receiver.unquote_identifier(), position)?;
+        if decl.subtype_is_qualified {
+            return None;
+        }
+        let kind = al_syntax::object_kind_to_al_type(change.object_kind.al_keyword());
+        if !decl.type_subtype.as_deref()?.is_identifier(&change.object)
+            || !decl.type_keyword().eq_ignore_ascii_case(&kind)
+        {
+            return Some(false);
+        }
+        (self.changed.len() == 1 && self.old.iter().filter(|&&arity| arity == count).count() == 1)
+            .then_some(true)
+    }
+
+    fn applies(
+        &self,
+        workspace: &Workspace,
+        change: &BreakingChange,
+        consumer: &mut ImpactEntry,
+    ) -> bool {
+        if !matches!(consumer.impact_type, ImpactType::Call | ImpactType::Read) {
+            return true;
+        }
+        let mut possible = false;
+        let mut seen = false;
+        for path in workspace.file_index.object_paths(&consumer.name) {
+            let Some(info) = workspace.file_index.object_info_named(
+                &path,
+                &consumer.name,
+                Some(consumer.kind.al_keyword()),
+            ) else {
+                continue;
+            };
+            if consumer.kind.normalize_declaration_id(info.id).ok() != Some(consumer.id) {
+                continue;
+            }
+            let Some(entry) = workspace.file_index.cached_parse_entry(&path) else {
+                return true;
+            };
+            let (text, tree) = entry.as_ref();
+            let Some(node) = tree
+                .root_node()
+                .descendant_for_byte_range(info.range.start_byte, info.range.end_byte)
+            else {
+                return true;
+            };
+            let resolver = al_syntax::TypeResolver::new(tree, text);
+            for reference in al_syntax::find_variable_references_under(node, text, self.member) {
+                if super::impact::use_of(node, text, &reference).is_none() {
+                    continue;
+                }
+                seen = true;
+                match self.matches_call(change, &resolver, node, text, &reference) {
+                    Some(true) => {
+                        consumer.confidence = ImpactConfidence::High;
+                        consumer.note = None;
+                        return true;
+                    }
+                    Some(false) => (),
+                    None => possible = true,
+                }
+            }
+        }
+        if possible && consumer.confidence != ImpactConfidence::Low {
+            consumer.confidence = ImpactConfidence::Low;
+            consumer.note = Some("Could not uniquely resolve the changed overload".to_string());
+        }
+        possible || !seen
+    }
 }
 
 /// A package's public surface as a dependent sees it: a table's fields and
@@ -326,6 +531,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 })
                 .collect(),
             ..Default::default()
@@ -364,6 +570,146 @@ mod tests {
     end;
 }
 "#;
+
+    fn overloaded(types: &[&str]) -> SymbolEntry {
+        let mut entry = codeunit(&vec!["PostDocument"; types.len()]);
+        for (method, ty) in entry.methods.iter_mut().zip(types) {
+            if !ty.is_empty() {
+                method.parameters.push(al_symbols::ParameterSymbol {
+                    name: "Value".to_string(),
+                    type_name: ty.to_string(),
+                    is_var: false,
+                });
+            }
+        }
+        entry
+    }
+
+    #[test]
+    fn a_surviving_overload_and_another_receiver_do_not_use_the_removed_one() {
+        let workspace = workspace_using(
+            r#"codeunit 50100 Uses
+{
+    procedure Run()
+    var
+        Post: Codeunit "Sales-Post";
+        Other: Codeunit Elsewhere;
+    begin
+        Post.PostDocument();
+        Other.PostDocument(42);
+    end;
+}"#,
+        );
+        let from = package("1", vec![overloaded(&["Integer", ""])]);
+        let to = package("2", vec![overloaded(&[""])]);
+        let used = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!((used.total_changes, used.breaking_changes), (1, 1));
+        assert_eq!((used.affecting_workspace, used.possibly_affecting), (0, 0));
+        assert!(used.changes.is_empty(), "{used:#?}");
+        let all = package_diff(&workspace, &from, &to, true).unwrap();
+        assert_eq!(all.changes.len(), 1);
+        assert_eq!(
+            all.changes[0].change.kind,
+            BreakingChangeKind::ProcedureRemoved
+        );
+        assert!(all.changes[0].uses.is_empty());
+        assert!(all.changes[0].possible_uses.is_empty());
+    }
+
+    #[test]
+    fn removing_two_overloads_reports_only_the_called_signature() {
+        let workspace = workspace_using(&USES_POST.replace("PostDocument()", "PostDocument(42)"));
+        let from = package("1", vec![overloaded(&["", "Integer"])]);
+        let to = package("2", vec![codeunit(&[])]);
+        let report = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!((report.total_changes, report.breaking_changes), (2, 2));
+        assert_eq!(
+            (report.affecting_workspace, report.possibly_affecting),
+            (1, 0)
+        );
+        assert_eq!(report.changes.len(), 1);
+        assert!(report.changes[0]
+            .change
+            .description
+            .contains("PostDocument(Integer)"));
+        assert_eq!(report.changes[0].uses.len(), 1);
+        let all = package_diff(&workspace, &from, &to, true).unwrap();
+        assert_eq!(all.changes.len(), 2);
+        assert!(all.changes[1].change.description.contains("PostDocument()"));
+        assert!(all.changes[1].uses.is_empty());
+        assert!(all.changes[1].possible_uses.is_empty());
+    }
+
+    #[test]
+    fn extending_a_table_does_not_use_every_overload() {
+        let workspace = workspace_using(
+            r#"tableextension 50100 Extra extends Customer
+{
+    procedure Run()
+    begin
+        Rec.PostDocument();
+    end;
+}"#,
+        );
+        let customer = |types: &[&str]| SymbolEntry {
+            methods: overloaded(types).methods,
+            ..table(&[])
+        };
+        let from = package("1", vec![customer(&["", "Integer"])]);
+        let to = package("2", vec![customer(&[""])]);
+        let report = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!(report.total_changes, 1);
+        assert!(report.changes.is_empty(), "{report:#?}");
+    }
+
+    #[test]
+    fn scoped_receiver_across_a_comment_confirms_the_call() {
+        let workspace = workspace_using(&USES_POST.replace(
+            "SalesPost.PostDocument()",
+            "SalesPost /* comment */ . PostDocument(42)",
+        ));
+        let from = package("1", vec![overloaded(&["", "Integer"])]);
+        let to = package("2", vec![overloaded(&[""])]);
+        let report = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!(
+            (report.affecting_workspace, report.possibly_affecting),
+            (1, 0)
+        );
+        let change = &report.changes[0];
+        assert!(change.possible_uses.is_empty());
+        assert_eq!(change.uses.len(), 1);
+        assert_eq!(change.uses[0].confidence, ImpactConfidence::High);
+        assert!(change.uses[0].note.is_none());
+    }
+
+    #[test]
+    fn changed_calls_remain_visible_and_equal_arity_is_uncertain() {
+        let workspace = workspace_using(&USES_POST.replace(
+            "SalesPost.PostDocument();",
+            "SalesPost.PostDocument(); SalesPost.PostDocument(42);",
+        ));
+        let from = package("1", vec![overloaded(&["", "Integer"])]);
+        let to = package("2", vec![overloaded(&["Text", ""])]);
+        let report = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!(report.affecting_workspace, 1, "{report:#?}");
+        assert_eq!(
+            report.changes[0].change.kind,
+            BreakingChangeKind::SignatureChanged
+        );
+        assert_eq!(report.changes[0].uses.len(), 1);
+
+        let from = package("1", vec![overloaded(&["", "Integer", "Text"])]);
+        let report = package_diff(&workspace, &from, &to, false).unwrap();
+        assert_eq!(
+            (report.affecting_workspace, report.possibly_affecting),
+            (0, 1)
+        );
+        assert_eq!(report.changes[0].possible_uses.len(), 1);
+        assert_eq!(
+            report.changes[0].possible_uses[0].confidence,
+            ImpactConfidence::Low
+        );
+    }
 
     #[test]
     fn keeps_only_the_changes_the_workspace_uses_by_default() {

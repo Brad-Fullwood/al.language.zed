@@ -21,6 +21,7 @@
 //! Output is deliberately small. The used set is summarised as counts; the
 //! caller asks for the full list with `include_used`.
 
+use crate::resolution::workspace_objects::{declared_namespace, object_namespace};
 use al_syntax::IdentifierText;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -242,7 +243,7 @@ pub enum FreeIdsError {
     )]
     ObjectNotFound { object: String },
     #[error(
-        "object '{object}' matches several kinds ({kinds}); pass the kind as well to disambiguate"
+        "object '{object}' matches several declarations ({kinds}); specify the kind or qualify the name with its namespace"
     )]
     AmbiguousObject { object: String, kinds: String },
     #[error(
@@ -368,12 +369,32 @@ fn exhausted(domain: &str, ranges: &[IdRange]) -> FreeIdsError {
     ))
 }
 
+// Keep namespace metadata private to the live query. Callers of allocate
+// can still supply plain records without a source index.
+#[derive(Default)]
+struct Scope {
+    namespace: String,
+    target: Option<String>,
+    target_app: Option<String>,
+}
+
+type Member<'a> = (&'a ObjectRecord, &'a Scope);
+
 /// Build the report from an already-collected object set.
 ///
 /// Split from [`free_ids`] so the whole decision is unit-testable without a
 /// `Workspace`, a filesystem or a package index.
 pub fn allocate(
     objects: &[ObjectRecord],
+    ranges: &[IdRange],
+    query: &FreeIdsQuery,
+) -> Result<FreeIdsReport, FreeIdsError> {
+    allocate_scoped(objects, &[], ranges, query)
+}
+
+fn allocate_scoped(
+    objects: &[ObjectRecord],
+    scopes: &[Scope],
     ranges: &[IdRange],
     query: &FreeIdsQuery,
 ) -> Result<FreeIdsReport, FreeIdsError> {
@@ -385,7 +406,16 @@ pub fn allocate(
     }
 
     match &query.object {
-        Some(name) => allocate_members(objects, ranges, name, query, count, warnings),
+        Some(name) => {
+            debug_assert!(scopes.is_empty() || scopes.len() == objects.len());
+            let unknown = Scope::default();
+            let members: Vec<_> = objects
+                .iter()
+                .enumerate()
+                .map(|(i, object)| (object, scopes.get(i).unwrap_or(&unknown)))
+                .collect();
+            allocate_members(&members, ranges, name, query, count, warnings)
+        }
         None => match query.kind {
             Some(kind) => allocate_object_ids(objects, ranges, kind, count, query, warnings),
             None => Ok(summarize(objects, ranges, warnings)),
@@ -500,14 +530,14 @@ fn summarize(objects: &[ObjectRecord], ranges: &[IdRange], warnings: Vec<String>
 
 /// Resolve the named object, then allocate a field number or an enum ordinal.
 fn allocate_members(
-    objects: &[ObjectRecord],
+    objects: &[Member<'_>],
     ranges: &[IdRange],
     name: &str,
     query: &FreeIdsQuery,
     count: usize,
     mut warnings: Vec<String>,
 ) -> Result<FreeIdsReport, FreeIdsError> {
-    let target = resolve_object(objects, name, query.kind)?;
+    let (target, scope) = resolve_object(objects, name, query.kind)?;
 
     // A base object owns its numbering space only when it is this app's own.
     // A table or enum from a dependency gets new members through an
@@ -554,19 +584,34 @@ fn allocate_members(
         FreeIdsMode::Field => (ObjectKind::Table, ObjectKind::TableExtension),
         _ => (ObjectKind::Enum, ObjectKind::EnumExtension),
     };
-    let mut contributors: Vec<&ObjectRecord> = objects
+    let namespace = if target.kind == base_kind {
+        Some(scope.namespace.as_str())
+    } else {
+        scope.target.as_deref()
+    };
+    // An unresolved target can still collide. Exclude only proven namesakes.
+    let contributors: Vec<_> = objects
         .iter()
-        .filter(|object| {
-            (object.kind == base_kind && object.name.is_identifier(&base_name))
-                || (object.kind == extension_kind
-                    && object
-                        .extends
-                        .as_deref()
-                        .is_some_and(|target| target.is_identifier(&base_name)))
+        .copied()
+        .filter_map(|(object, scope)| {
+            let other = if object.kind == base_kind && object.name.is_identifier(&base_name) {
+                Some(scope.namespace.as_str())
+            } else if object.kind == extension_kind
+                && object
+                    .extends
+                    .as_deref()
+                    .is_some_and(|name| name.is_identifier(&base_name))
+            {
+                scope.target.as_deref()
+            } else {
+                return None;
+            };
+            namespace
+                .zip(other)
+                .is_none_or(|(a, b)| a.is_identifier(b))
+                .then_some(object)
         })
         .collect();
-    contributors.sort_by_key(|object| object.source_label());
-    contributors.dedup_by(|a, b| a.source_label() == b.source_label());
 
     let used: BTreeSet<i64> = contributors
         .iter()
@@ -602,7 +647,10 @@ fn allocate_members(
         (free, Vec::new(), None)
     };
 
-    if constrained && !base_name.is_identifier(&target.name) && contributors.len() == 1 {
+    if constrained
+        && !base_name.is_identifier(&target.name)
+        && !contributors.iter().any(|object| object.kind == base_kind)
+    {
         warnings.push(format!(
             "base {} '{base_name}' is not visible in the workspace or any loaded package, \
              so its own numbers could not be checked",
@@ -610,10 +658,14 @@ fn allocate_members(
         ));
     }
 
-    let sources: Vec<String> = contributors
+    // Display labels can coincide even when the member sets differ.
+    let mut sources: Vec<String> = contributors
         .iter()
         .map(|object| object.source_label())
         .collect();
+
+    sources.sort();
+    sources.dedup();
 
     Ok(FreeIdsReport {
         mode,
@@ -637,33 +689,75 @@ fn allocate_members(
     })
 }
 
+fn qualified_name(name: &str) -> Option<(&str, &str)> {
+    let short = al_syntax::name_without_namespace(name);
+    let namespace = name.trim().strip_suffix(short)?.strip_suffix('.')?;
+    Some((namespace, short))
+}
+
 fn resolve_object<'a>(
-    objects: &'a [ObjectRecord],
+    objects: &[Member<'a>],
     name: &str,
     kind: Option<ObjectKind>,
-) -> Result<&'a ObjectRecord, FreeIdsError> {
-    let matches: Vec<&ObjectRecord> = objects
-        .iter()
-        .filter(|object| object.name.is_identifier(name))
-        .filter(|object| kind.is_none_or(|kind| object.kind == kind))
-        .collect();
+) -> Result<Member<'a>, FreeIdsError> {
+    let find = |short: &str, namespace: Option<&str>| {
+        objects
+            .iter()
+            .copied()
+            .filter(|(object, scope)| {
+                object.name.is_identifier(short)
+                    && kind.is_none_or(|kind| object.kind == kind)
+                    && namespace.is_none_or(|ns| ns.is_identifier(&scope.namespace))
+            })
+            .collect::<Vec<_>>()
+    };
+    // A literal dot in a decoded name takes precedence over qualification.
+    let mut matches = find(name, None);
+    if matches.is_empty() && name.starts_with('"') {
+        matches = find(&al_syntax::clean_identifier(name), None);
+    }
+    if matches.is_empty() {
+        if let Some((ns, short)) = qualified_name(name) {
+            matches = find(&al_syntax::clean_identifier(short), Some(ns));
+        }
+    }
     match matches.as_slice() {
         [] => Err(FreeIdsError::ObjectNotFound {
             object: name.to_string(),
         }),
-        [only] => Ok(only),
+        [only] => Ok(*only),
         many => {
             // Several kinds share the name. Prefer a workspace declaration when
             // exactly one exists; otherwise ask the caller to disambiguate.
-            let workspace: Vec<&&ObjectRecord> =
-                many.iter().filter(|object| object.is_workspace()).collect();
+            let workspace: Vec<_> = many
+                .iter()
+                .copied()
+                .filter(|(object, _)| object.is_workspace())
+                .collect();
             if let [only] = workspace.as_slice() {
-                return Ok(**only);
+                return Ok(*only);
             }
-            let mut kinds: Vec<&str> = many.iter().map(|object| object.kind.al_keyword()).collect();
+            let mut kinds: Vec<&str> = many
+                .iter()
+                .map(|(object, _)| object.kind.al_keyword())
+                .collect();
             kinds.sort_unstable();
             kinds.dedup();
-            if kinds.len() == 1 {
+            // Equal extension names need not allocate in the same base.
+            let (first, scope) = many[0];
+            if kinds.len() == 1
+                && many.iter().all(|(other, other_scope)| {
+                    scope.namespace.is_identifier(&other_scope.namespace)
+                        && first.extends.as_deref().map(IdentifierText::identifier_key)
+                            == other.extends.as_deref().map(IdentifierText::identifier_key)
+                        && scope.target.as_deref().map(IdentifierText::identifier_key)
+                            == other_scope
+                                .target
+                                .as_deref()
+                                .map(IdentifierText::identifier_key)
+                        && scope.target_app == other_scope.target_app
+                })
+            {
                 return Ok(many[0]);
             }
             Err(FreeIdsError::AmbiguousObject {
@@ -697,8 +791,72 @@ pub fn free_ids(
     if let Some(warning) = incomplete_index_warning(&workspace.file_index.gaps()) {
         return Err(FreeIdsError::IncompleteIndex(warning));
     }
-    let objects = collect_objects(workspace, &ranges);
-    allocate(&objects, &ranges, query)
+    let (objects, scopes) = collect_objects(workspace, &ranges, query.object.is_some());
+    allocate_scoped(&objects, &scopes, &ranges, query)
+}
+
+/// SymbolReference normally stores a decoded name. Keep literal dots when
+/// a matching base exists, and decode a quoted or qualified reference once.
+fn package_target(
+    workspace: &Workspace,
+    entry: &al_symbols::SymbolEntry,
+    raw: &str,
+) -> (String, Option<String>) {
+    let name = al_syntax::clean_identifier(raw);
+    if entry.extends_app_id.is_none() && !raw.contains('.') {
+        return (name, None);
+    }
+    let candidate = |base: &al_symbols::SymbolEntry| {
+        !base.synthetic && Some(base.kind) == entry.kind.base_kind()
+    };
+    let mut bases: Vec<_> = workspace
+        .symbols
+        .get_by_name(raw)
+        .into_iter()
+        .filter(|base| candidate(base))
+        .collect();
+    // Composition checks the app ID. Even a single literal "Red.Job"
+    // must not shadow Red.Job in the app named by TargetObject.
+    if entry.extends_app_id.is_some() && (bases.len() > 1 || raw.contains('.')) {
+        // Call-graph warm-up adds workspace copies with no app ID.
+        // Composition accepts unknown IDs, so a workspace literal cannot
+        // prove ownership of an app-qualified dotted target.
+        bases.retain(|base| {
+            if raw.contains('.')
+                && al_symbols::source_availability::is_workspace_package(&base.package)
+            {
+                return false;
+            }
+            workspace
+                .symbols
+                .get_composed_for_entry(base)
+                .is_some_and(|view| {
+                    view.extensions
+                        .iter()
+                        .any(|extension| std::ptr::eq(extension.as_ref(), entry))
+                })
+        });
+        if let [base] = bases.as_slice() {
+            return (name, Some(base.namespace.clone()));
+        }
+    }
+    if bases.is_empty() {
+        if let Some((ns, short)) = qualified_name(raw) {
+            let short_name = al_syntax::clean_identifier(short);
+            // With no visible base, a decoded dotted name still has to
+            // collide with other extensions of that same literal target.
+            if short.starts_with('"')
+                || workspace
+                    .symbols
+                    .get_by_name(&short_name)
+                    .iter()
+                    .any(|base| candidate(base) && base.namespace.is_identifier(ns))
+            {
+                return (short_name, Some(ns.to_owned()));
+            }
+        }
+    }
+    (name, None)
 }
 
 /// Every object the allocator must avoid: the whole workspace, plus the package
@@ -710,8 +868,12 @@ pub fn free_ids(
 /// 50000-50099, and keeping 12,000 of them would make every call slow for no
 /// answer. Table and enum extensions are kept regardless of their own ID,
 /// because their *fields* compete for the same numbers as ours.
-fn collect_objects(workspace: &Workspace, ranges: &[IdRange]) -> Vec<ObjectRecord> {
-    let mut objects = workspace_objects(workspace);
+fn collect_objects(
+    workspace: &Workspace,
+    ranges: &[IdRange],
+    with_scopes: bool,
+) -> (Vec<ObjectRecord>, Vec<Scope>) {
+    let (mut objects, mut scopes) = workspace_objects(workspace, with_scopes);
     let in_range = |id: i64| ranges.iter().any(|range| range.contains(id));
     for entry in workspace.symbols.all_entries() {
         // Workspace objects come from the file index above; the symbol index
@@ -745,21 +907,37 @@ fn collect_objects(workspace: &Workspace, ranges: &[IdRange]) -> Vec<ObjectRecor
                 .collect(),
             _ => Vec::new(),
         };
+        let extends = if with_scopes {
+            let (extends, target) = entry
+                .extends
+                .as_deref()
+                .map(|raw| package_target(workspace, &entry, raw))
+                .unzip();
+            scopes.push(Scope {
+                namespace: entry.namespace.clone(),
+                target: target.flatten(),
+                target_app: entry.extends_app_id.clone(),
+            });
+            extends
+        } else {
+            entry.extends.clone()
+        };
         objects.push(ObjectRecord {
             kind: entry.kind,
             id,
             name: entry.name.clone(),
-            extends: entry.extends.clone(),
+            extends,
             members,
             package: entry.package.clone(),
         });
     }
-    objects
+    (objects, scopes)
 }
 
 /// Every object declared in the workspace, including the second and later
 /// declarations in a multi-object file.
-fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
+fn workspace_objects(workspace: &Workspace, with_scopes: bool) -> (Vec<ObjectRecord>, Vec<Scope>) {
+    let mut scopes = Vec::new();
     let mut objects = Vec::new();
     // The iterator holds a shard of the map, so the work runs after it.
     let rows: Vec<_> = workspace
@@ -774,6 +952,13 @@ fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
         };
         let (text, tree) = (parsed.0.as_str(), &parsed.1);
         let source = text.as_bytes();
+        let symbols = if with_scopes {
+            workspace.file_index.cached_symbol_entry(&path)
+        } else {
+            None
+        };
+        let symbols = symbols.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let namespace = declared_namespace(symbols).unwrap_or_default();
         for info in &infos {
             let Ok(kind) = info.kind.parse::<ObjectKind>() else {
                 continue;
@@ -783,7 +968,29 @@ fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
                 Err(_) => continue,
             };
             let node = object_node_at(tree, info.range.start_byte);
-            let extends = node.and_then(|node| al_syntax::object_extends_target(node, source));
+            let header = node.and_then(|node| al_syntax::extension_target(node, source));
+            let extends = header
+                .as_ref()
+                .and_then(|target| al_syntax::clean_identifier_text(target.name));
+            if with_scopes {
+                let target = header.and_then(|header| {
+                    if !header.namespace.is_empty() {
+                        return Some(header.namespace);
+                    }
+                    let keyword = match kind {
+                        ObjectKind::TableExtension => "record",
+                        ObjectKind::EnumExtension => "enum",
+                        _ => return None,
+                    };
+                    object_namespace(workspace, symbols, extends.as_deref()?, keyword)
+                        .map(str::to_owned)
+                });
+                scopes.push(Scope {
+                    namespace: namespace.to_owned(),
+                    target,
+                    target_app: None,
+                });
+            }
             let members = node
                 .map(|node| member_numbers(node, source, kind))
                 .unwrap_or_default();
@@ -797,7 +1004,7 @@ fn workspace_objects(workspace: &Workspace) -> Vec<ObjectRecord> {
             });
         }
     }
-    objects
+    (objects, scopes)
 }
 
 /// The `object_declaration` node that starts at `start_byte`, or the root when
@@ -1549,6 +1756,276 @@ mod tests {
         assert_eq!(report.free.len(), MAX_COUNT);
     }
 
+    #[test]
+    fn member_queries_follow_qualified_and_imported_targets_in_multi_object_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("app.json"),
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"A","publisher":"P",
+                "version":"1.0.0.0","idRanges":[{"from":50100,"to":50105}]}"#,
+        )
+        .unwrap();
+        let workspace = Workspace::new();
+        for (ns, n) in [("Red", 0), ("Blue", 1)] {
+            workspace.file_index.add_file(root.join(format!("{ns}.al")), format!(r#"namespace {ns};
+table 5010{n} "Job Card" {{ fields {{ field(5010{n}; F; Integer) {{ }} }} }}
+enum 5010{n} "Job Card" {{ Extensible = true; value({}; V) {{ }} }}
+tableextension 5010{n} "{ns} Fields" extends {ns}."jOb Card" {{ fields {{ field({}; G; Integer) {{ }} }} }}
+enumextension 5010{n} "{ns} Values" extends {ns}."JOB Card" {{ value({}; W) {{ }} }}"#, 50101-n, 50102+n, 50103-n));
+        }
+        workspace.file_index.add_file(
+            root.join("More.al"),
+            r#"namespace Other;
+using Red;
+tableextension 50104 MoreFields extends "Job Card" { fields { field(50104; H; Integer) { } } }
+enumextension 50104 MoreValues extends "Job Card" { value(50104; U) { } }"#
+                .into(),
+        );
+        let ask = |name: &str, kind| {
+            free_ids(
+                &workspace,
+                Some(root),
+                &FreeIdsQuery {
+                    object: Some(name.into()),
+                    kind,
+                    count: 6,
+                    include_used: true,
+                },
+            )
+        };
+        for (name, used, free) in [
+            (
+                "red fields",
+                vec![50100, 50102, 50104],
+                vec![50101, 50103, 50105],
+            ),
+            (
+                "Blue Fields",
+                vec![50101, 50103],
+                vec![50100, 50102, 50104, 50105],
+            ),
+            (
+                "Red Values",
+                vec![50101, 50103, 50104],
+                vec![50100, 50102, 50105],
+            ),
+            (
+                "Blue Values",
+                vec![50100, 50102],
+                vec![50101, 50103, 50104, 50105],
+            ),
+        ] {
+            let report = ask(name, None).unwrap();
+            assert_eq!(report.used, used, "{name}");
+            assert_eq!(report.free, free, "{name}");
+        }
+        assert_eq!(
+            ask(r#""MoreFields""#, None).unwrap().used,
+            vec![50100, 50102, 50104]
+        );
+        assert_eq!(
+            ask(r#"blue."Job Card""#, Some(ObjectKind::Enum))
+                .unwrap()
+                .used,
+            vec![50100, 50102]
+        );
+        assert!(matches!(
+            ask("Job Card", Some(ObjectKind::Table)),
+            Err(FreeIdsError::AmbiguousObject { .. })
+        ));
+        let tables = free_ids(&workspace, Some(root), &query(Some(ObjectKind::Table), 2)).unwrap();
+        assert_eq!(tables.free, vec![50102, 50103]);
+    }
+
+    fn load_dotted_package(workspace: &Workspace, n: i32) {
+        use std::io::Write;
+        let app = format!("00000000-0000-0000-0000-00000000001{n}");
+        let manifest = format!(
+            r#"<Package><App Id="{app}" Name="App{n}" Publisher="Tests" Version="1.0.0.0" /></Package>"#
+        );
+        let mut symbols = serde_json::json!({
+            "TableExtensions": [{
+                "Id": 60000+n, "Name": format!("Dotted {n}"),
+                "TargetObject": format!("#{}#Red.Job", app.replace('-', "")),
+                "Fields": [{"Id": 50101-n, "Name": "Taken"}]
+            }]
+        });
+        if n == 0 {
+            symbols["Tables"] = serde_json::json!([{"Id": 18, "Name": "Red.Job"}]);
+        } else {
+            symbols["Namespaces"] =
+                serde_json::json!([{"Name":"Red", "Tables":[{"Id":19,"Name":"Job"}]}]);
+        }
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, text) in [
+            ("NavxManifest.xml", manifest),
+            ("SymbolReference.json", symbols.to_string()),
+        ] {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let mut bytes = b"NAVX".to_vec();
+        bytes.resize(40, 0);
+        bytes.extend(zip.finish().unwrap().into_inner());
+        workspace.symbols.load_package_bytes(&bytes).unwrap();
+    }
+
+    #[test]
+    fn workspace_literal_cannot_claim_an_app_qualified_package_extension() {
+        let workspace = Workspace::new();
+        load_dotted_package(&workspace, 1);
+        workspace.file_index.add_file("/project/Local.al".into(), r#"table 50100 "Red.Job" { fields { field(50101; Literal; Integer) { } } }
+tableextension 50100 QualifiedExt extends Red.Job { fields { field(50103; LocalField; Integer) { } } }
+tableextension 50101 LiteralExt extends "Red.Job" { fields { field(50104; OtherField; Integer) { } } }"#.into());
+
+        // The same query must give the same answer before and after the
+        // call graph publishes its workspace copy to the symbol index.
+        for warm in [false, true] {
+            if warm {
+                workspace.symbols.add_entries(&[al_symbols::SymbolEntry {
+                    kind: ObjectKind::Table,
+                    id: 50100,
+                    name: "Red.Job".into(),
+                    package: "workspace".into(),
+                    ..Default::default()
+                }]);
+            }
+            let ranges = ranges(&[(50100, 50104)]);
+            let (objects, scopes) = collect_objects(&workspace, &ranges, true);
+            for (name, free) in [
+                ("QualifiedExt", vec![50101, 50102, 50104]),
+                ("Dotted 1", vec![50101, 50102, 50104]),
+                ("LiteralExt", vec![50100, 50102, 50103]),
+            ] {
+                let report = allocate_scoped(
+                    &objects,
+                    &scopes,
+                    &ranges,
+                    &FreeIdsQuery {
+                        object: Some(name.into()),
+                        count: 5,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(report.free, free, "{name}, warm={warm}");
+            }
+        }
+    }
+
+    #[test]
+    fn app_id_distinguishes_a_literal_dot_from_a_qualified_target() {
+        let workspace = Workspace::new();
+        for n in [0, 1] {
+            load_dotted_package(&workspace, n);
+        }
+        let ranges = ranges(&[(50100, 50101)]);
+        let (objects, scopes) = collect_objects(&workspace, &ranges, true);
+        for (name, free) in [
+            (r#""Red.Job""#, 50100),
+            (r#"Red."Job""#, 50101),
+            ("Dotted 0", 50100),
+            ("Dotted 1", 50101),
+        ] {
+            let report = allocate_scoped(
+                &objects,
+                &scopes,
+                &ranges,
+                &FreeIdsQuery {
+                    object: Some(name.into()),
+                    count: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(report.free, vec![free], "{name}");
+        }
+    }
+
+    #[test]
+    fn matching_qualified_extension_names_with_different_bases_are_ambiguous() {
+        let workspace = Workspace::new();
+        for (id, base) in [(60000, "One"), (60001, "Two")] {
+            workspace.symbols.add_entries(&[al_symbols::SymbolEntry {
+                kind: ObjectKind::TableExtension,
+                id,
+                name: "Extra".into(),
+                namespace: "Partner".into(),
+                package: format!("App{id}"),
+                extends: Some(base.into()),
+                ..Default::default()
+            }]);
+        }
+        let ranges = ranges(&[(50100, 50101)]);
+        let (objects, scopes) = collect_objects(&workspace, &ranges, true);
+        let query = FreeIdsQuery {
+            kind: Some(ObjectKind::TableExtension),
+            object: Some("Partner.Extra".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            allocate_scoped(&objects, &scopes, &ranges, &query),
+            Err(FreeIdsError::AmbiguousObject { .. })
+        ));
+    }
+
+    #[test]
+    fn quoted_package_targets_and_equal_display_labels_keep_all_ordinals() {
+        use al_symbols::{EnumValueSymbol, SymbolEntry};
+        let workspace = Workspace::new();
+        for (id, package, target, ordinal) in [
+            (18, "Base", None, 50100),
+            (60000, "Partner", Some(r#""Job.Status""#), 50101),
+            (60001, "Partner", Some("Job.Status"), 50102),
+            (60002, "Other", Some(r#"Demo."job.STATUS""#), 50103),
+        ] {
+            workspace.symbols.add_entries(&[SymbolEntry {
+                kind: if target.is_some() {
+                    ObjectKind::EnumExtension
+                } else {
+                    ObjectKind::Enum
+                },
+                id,
+                name: if target.is_some() {
+                    "Extra"
+                } else {
+                    "Job.Status"
+                }
+                .into(),
+                namespace: if target.is_some() {
+                    format!("Ns{id}")
+                } else {
+                    "Demo".into()
+                },
+                package: package.into(),
+                extends: target.map(str::to_owned),
+                enum_values: vec![EnumValueSymbol {
+                    ordinal,
+                    name: format!("V{id}"),
+                }],
+                ..Default::default()
+            }]);
+        }
+        let ranges = ranges(&[(50100, 50105)]);
+        let (objects, scopes) = collect_objects(&workspace, &ranges, true);
+        let report = allocate_scoped(
+            &objects,
+            &scopes,
+            &ranges,
+            &FreeIdsQuery {
+                object: Some("Job.Status".into()),
+                count: 2,
+                include_used: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.used, vec![50100, 50101, 50102, 50103]);
+        assert_eq!(report.free, vec![50104, 50105]);
+    }
+
     /// Every object in a file, not just the first. A second table hidden behind
     /// the first is exactly the collision the allocator exists to prevent.
     #[test]
@@ -1580,7 +2057,7 @@ codeunit 50102 "Third Object"
             .to_string(),
         );
 
-        let objects = workspace_objects(&workspace);
+        let (objects, _) = workspace_objects(&workspace, true);
         let mut named: Vec<(&str, i64)> = objects
             .iter()
             .map(|object| (object.name.as_str(), object.id))
@@ -1680,7 +2157,7 @@ codeunit 50102 "Third Object"
             .to_string(),
         );
 
-        let objects = workspace_objects(&workspace);
+        let (objects, _) = workspace_objects(&workspace, true);
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].extends.as_deref(), Some("Customer"));
         assert_eq!(
@@ -1720,7 +2197,7 @@ codeunit 50102 "Third Object"
             .to_string(),
         );
 
-        let objects = workspace_objects(&workspace);
+        let (objects, _) = workspace_objects(&workspace, true);
         let report = allocate(
             &objects,
             &ranges(&[(50100, 50199)]),

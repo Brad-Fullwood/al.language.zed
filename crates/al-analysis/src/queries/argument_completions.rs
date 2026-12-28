@@ -245,7 +245,15 @@ fn value_items(
             let mut items: Vec<_> = if field_arg {
                 resolution::completion::field_items(workspace, &record.receiver, (uri, position))?
                     .into_iter()
-                    .map(from_lsp_completion)
+                    .map(|field| {
+                        let mut item = from_lsp_completion(field);
+                        // Unlike a member after '.', a field argument stands
+                        // alone. Use rename's reserved-word rules here.
+                        if item.insert_text.is_none() && super::rename::needs_quoting(&item.label) {
+                            item.insert_text = Some(format!("\"{}\"", item.label));
+                        }
+                        item
+                    })
                     .collect()
             } else {
                 let Some(ty) = record.bind_field(site, &call)? else {
@@ -261,6 +269,16 @@ fn value_items(
                 }
                 field_values
             };
+            // The intrinsic competes even with a single declared overload.
+            // Only a closed call with later arguments proves the full arity.
+            if !record.overloads.is_empty() {
+                if let Some(args) = site.other_arguments(&call) {
+                    record.overloads.retain(|sig| sig.accepts_arity(args.len()));
+                }
+            }
+            record
+                .overloads
+                .retain(|sig| sig.parameter_at(index as usize).is_some());
             if !record.overloads.is_empty() {
                 let Some(extra) =
                     site.signature_values(&call, &record.overloads, scope, &values)?
@@ -1085,6 +1103,7 @@ codeunit 50111 Queue
                 return_type: result.map(str::to_owned),
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             });
         }
         workspace_with(vec![table])
@@ -1111,6 +1130,7 @@ codeunit 50111 Queue
                 return_type: result.map(str::to_owned),
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             })
             .collect();
             let ws = workspace_with(vec![SymbolEntry {
@@ -1512,6 +1532,73 @@ codeunit 50111 Queue
                 .unwrap_or_default()
                 .contains("::")));
         }
+    }
+
+    #[test]
+    fn shorter_overload_keeps_repeated_record_field_arguments() {
+        use crate::resolution::test_support::{field, table_entry, workspace_with};
+        let mut table = table_entry(
+            18,
+            "Customer",
+            vec![field(1, "EnD", "Boolean"), field(2, "True", "Boolean")],
+        );
+        table.methods.push(al_symbols::MethodSymbol {
+            name: "SetCurrentKey".into(),
+            parameters: vec![al_symbols::ParameterSymbol {
+                name: "Value".into(),
+                type_name: "Boolean".into(),
+                is_var: false,
+            }],
+            return_type: None,
+            attributes: vec![],
+            is_local: false,
+            is_internal: false,
+        });
+        let ws = workspace_with(vec![table]);
+        let fields = complete(&ws, "Cust.SetRange(|)");
+        let first = complete(&ws, "Cust.SetCurrentKey(|)");
+        let mut expected = labels(&fields);
+        expected.extend(["Enabled", "false", "true"]);
+        expected.sort_unstable();
+        assert_eq!(labels(&first), expected);
+        let quoted = first.iter().find(|item| item.label == "True").unwrap();
+        assert_eq!(quoted.insert_text.as_deref(), Some("\"True\""));
+        let literal = first.iter().find(|item| item.label == "true").unwrap();
+        assert_eq!(literal.kind, CompletionKind::Value);
+        assert_eq!(literal.insert_text, None);
+
+        let earlier = complete(&ws, "Cust.SetCurrentKey(|, SystemId)");
+        assert_eq!(labels(&earlier), labels(&fields));
+
+        let second = complete(&ws, "Cust.SetCurrentKey(SystemId, |)");
+        assert_eq!(labels(&second), labels(&fields));
+        let field = second.iter().find(|item| item.label == "EnD").unwrap();
+        assert_eq!(field.insert_text.as_deref(), Some("\"EnD\""));
+    }
+
+    #[test]
+    fn record_field_arguments_quote_reserved_words_without_changing_values() {
+        use crate::resolution::test_support::{field, table_entry};
+        let ws = Workspace::new();
+        ws.symbols.add_entries(&[
+            table_entry(18, "Customer", vec![field(1, "EnD", "Boolean")]),
+            table_entry(27, "Item", vec![field(1, "OtherOnly", "Integer")]),
+        ]);
+        for call in [
+            "Cust.Validate(|)",
+            "Cust.SetFilter(|)",
+            "Cust.SetRange(|)",
+            "Cust.SetCurrentKey(SystemId, |)",
+        ] {
+            let items = complete(&ws, call);
+            assert!(!labels(&items).contains(&"OtherOnly"), "{call}");
+            let field = items.iter().find(|item| item.label == "EnD").unwrap();
+            assert_eq!(field.insert_text.as_deref(), Some("\"EnD\""), "{call}");
+        }
+        assert_eq!(
+            labels(&complete(&ws, r#"Cust.Validate("EnD", |)"#)),
+            ["Enabled", "false", "true"]
+        );
     }
 
     #[test]

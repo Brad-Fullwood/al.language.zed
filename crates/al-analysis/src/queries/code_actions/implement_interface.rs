@@ -478,6 +478,7 @@ mod tests {
             return_type: return_type.map(|s| s.to_string()),
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }
     }
 

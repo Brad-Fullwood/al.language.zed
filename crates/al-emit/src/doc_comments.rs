@@ -211,6 +211,7 @@ impl Extraction<'_> {
                         return_type: None,
                         attributes: Vec::new(),
                         is_local: false,
+                        is_internal: false,
                     };
                     let id = format!("EV:{path}.{}", escaped_name(&event.name));
                     self.add(child, id, Some(event));

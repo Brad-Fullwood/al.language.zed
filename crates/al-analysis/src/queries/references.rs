@@ -1031,6 +1031,7 @@ mod tests {
                 parameters: vec![],
                 return_type: None,
                 is_local: false,
+                is_internal: false,
                 attributes: vec![al_symbols::AttributeSymbol {
                     name: "IntegrationEvent".into(),
                     arguments: vec![],

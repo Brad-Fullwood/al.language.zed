@@ -105,6 +105,20 @@ fn analyze_proc_text(
     proc_name: &str,
     violations: &mut Vec<SqlPatternViolation>,
 ) {
+    // Parameters and statements must see the same comments masked. Keep
+    // newlines outside the lexer so even a trailing comment preserves rows.
+    let mut masked = String::with_capacity(proc_text.len());
+    let mut in_block_comment = false;
+    for (index, line) in proc_text.split('\n').enumerate() {
+        if index != 0 {
+            masked.push('\n');
+        }
+        let (cleaned, next) =
+            al_syntax::lint::mask_non_code_keep_quoted_identifiers(line, in_block_comment);
+        in_block_comment = next;
+        masked.push_str(&cleaned);
+    }
+
     let mut stack: Vec<Frame> = Vec::new();
     // Filters are tracked *per record variable* and per field: a single
     // procedure-wide flag meant `Customer.SetRange(...); Vendor.FindSet();`
@@ -116,14 +130,13 @@ fn analyze_proc_text(
     // A `var` Record parameter keeps the filters its caller set, so an
     // unfiltered-looking `FindSet` on it is not evidence of a full scan.
     // Only `Reset` on the parameter ends that assumption.
-    let mut caller_filtered: std::collections::HashSet<String> = var_record_parameters(proc_text);
+    let mut caller_filtered: std::collections::HashSet<String> = var_record_parameters(&masked);
     // Record variables that already called `SetAutoCalcFields` in this procedure.
     let mut auto_calc_records: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for (offset, line) in proc_text.lines().enumerate() {
+    for (offset, line) in masked.lines().enumerate() {
         let line_num = start_line + offset as u32;
-        let cleaned = strip_string_literals(strip_line_comment(line));
-        let lower = cleaned.trim().to_lowercase();
+        let lower = line.trim().to_lowercase();
         if lower.is_empty() {
             continue;
         }
@@ -211,7 +224,9 @@ fn analyze_proc_text(
                     line_num,
                 ));
             }
-            if contains_get_call(&lower) {
+            if record_method_sites(&lower).any(|(_, method, end)| {
+                method == "get" && lower[end..].trim_start().starts_with('(')
+            }) {
                 violations.push(make_violation(
                     SqlAntiPattern::GetInLoop,
                     "Get() inside loop causes N+1 queries",
@@ -347,12 +362,21 @@ fn record_method_calls(lower: &str) -> impl Iterator<Item = (&str, &str)> + '_ {
 /// method name, where the argument list starts.
 fn record_method_sites(lower: &str) -> impl Iterator<Item = (&str, &str, usize)> + '_ {
     let bytes = lower.as_bytes();
-    let mut index = 0usize;
+    // The shared mask retains quoted receivers. Only dots outside their
+    // quotes separate members. Doubled quotes toggle twice without a gap.
+    let mut separators = lower.match_indices(['"', '.']);
+    let mut quoted = false;
     std::iter::from_fn(move || {
-        while index < lower.len() {
-            let dot = lower[index..].find('.')? + index;
-            index = dot + 1;
-            let method_start = dot + 1;
+        for (dot, separator) in separators.by_ref() {
+            if separator == "\"" {
+                quoted = !quoted;
+                continue;
+            }
+            if quoted {
+                continue;
+            }
+            // Masked comments can separate either side of the member dot.
+            let method_start = lower.len() - lower[dot + 1..].trim_start().len();
             let mut method_end = method_start;
             while method_end < lower.len()
                 && (bytes[method_end].is_ascii_alphanumeric() || bytes[method_end] == b'_')
@@ -424,10 +448,14 @@ fn filter_call_effect(lower: &str, method_end: usize) -> (String, bool) {
 
 /// The identifier chain immediately preceding the `.` at `dot`.
 fn receiver_before(lower: &str, dot: usize) -> &str {
-    let before = &lower[..dot];
-    if let Some(stripped) = before.strip_suffix('"') {
-        if let Some(open) = stripped.rfind('"') {
-            return &before[open..];
+    let before = lower[..dot].trim_end();
+    if let Some(mut prefix) = before.strip_suffix('"') {
+        // Inside an AL identifier, a doubled quote is part of the name.
+        while let Some(open) = prefix.rfind('"') {
+            let Some(rest) = prefix[..open].strip_suffix('"') else {
+                return &before[open..];
+            };
+            prefix = rest;
         }
     }
     let start = before
@@ -436,67 +464,6 @@ fn receiver_before(lower: &str, dot: usize) -> &str {
         .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '"'))
         .map_or(0, |(index, c)| index + c.len_utf8());
     before[start..].trim_end_matches('.')
-}
-
-fn contains_get_call(lower: &str) -> bool {
-    // Match .Get( but not .GetValue(, .GetResult( etc.
-    if let Some(pos) = lower.find(".get(") {
-        let before = &lower[..pos];
-        let last_word: &str = before
-            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        !last_word.is_empty()
-    } else {
-        false
-    }
-}
-
-/// Replace AL text literal contents (`'...'`) with spaces so that text-pattern
-/// matchers do not see method-call-like substrings buried inside them (e.g.
-/// `if x = 'FindFirst()' then ...`). Quotes themselves are preserved so token
-/// shape is unchanged for downstream loop/begin/end detection. Double-quoted
-/// names are identifiers, so their text stays: `"Sales Line".FindSet()` keeps
-/// its receiver. An apostrophe inside a double-quoted name does not start a
-/// literal.
-fn strip_string_literals(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_single = false;
-    let mut in_double = false;
-    for ch in line.chars() {
-        match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                out.push(ch);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                out.push(ch);
-            }
-            _ if in_single => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// The line up to a `//` that starts a comment. A `//` inside a text literal
-/// or a double-quoted name is not a comment.
-fn strip_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    for (index, &byte) in bytes.iter().enumerate() {
-        match byte {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'/' if !in_single && !in_double && bytes.get(index + 1) == Some(&b'/') => {
-                return &line[..index];
-            }
-            _ => {}
-        }
-    }
-    line
 }
 
 /// Whether `lower` is a `case <expression> of` header. The case closes with its
@@ -946,15 +913,121 @@ codeunit 50101 "Second CU"
     }
 
     #[test]
-    fn comment_marker_in_string_is_text() {
-        assert_eq!(
-            strip_line_comment("Message('see // below'); // Cust.FindSet();"),
-            "Message('see // below'); "
+    fn comments_and_literals_cannot_set_or_clear_filters() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        "A//B".SetRange("No.", '1000');
+        Message('don''t /* Other.FindSet(); // */'); // Other.FindSet();
+        /* "A//B".Reset();
+           Other.SetRange("No.", '1000');
+           Ghost.FindSet();
+        é */ Other.FindSet();
+        "A//B".FindSet();
+    end;"#,
         );
-        assert_eq!(
-            strip_line_comment("\"A//B\".SetRange(1);"),
-            "\"A//B\".SetRange(1);"
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::FindSetWithoutFilters);
+        assert_eq!(violations[0].line, 10);
+    }
+
+    #[test]
+    fn block_comment_does_not_consume_a_single_statement_loop() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        for i := 1 to 2 do
+            /* Ghost.Get(1);
+               Ghost.FindFirst();
+            */ "Sales Line".FindFirst();
+        Other.FindFirst();
+    end;"#,
         );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::FindInLoop);
+        assert_eq!(violations[0].line, 8);
+    }
+
+    #[test]
+    fn dots_inside_quoted_names_are_not_method_calls() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        for i := 1 to 2 do begin
+            Message("Ghost.FindSet()", "Ghost.Get(1)");
+            "Customer's /* Copy */".Get(i);
+        end;
+    end;"#,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::GetInLoop);
+        assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn escaped_quotes_keep_receivers_distinct() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        "A""X".SetRange("No.", '1');
+        "A""X".FindSet();
+        "B""X".FindSet();
+    end;"#,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::FindSetWithoutFilters);
+        assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn get_accepts_a_comment_before_its_arguments() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        for i := 1 to 2 do begin
+            Cust.GetValue(i);
+            Cust.Get/* key */(i);
+        end;
+        Cust.Get(i);
+    end;"#,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::GetInLoop);
+        assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn parameter_comment_preserves_caller_filters_only_for_var_records() {
+        let violations = violations_for(
+            r#"    procedure Scan(/* caller filtered */ var Cust: Record Customer; Other: Record Customer)
+    begin
+        Cust.FindSet();
+        Other.FindSet();
+    end;"#,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].kind, SqlAntiPattern::FindSetWithoutFilters);
+        assert_eq!(violations[0].line, 6);
+    }
+
+    #[test]
+    fn get_accepts_comments_on_either_side_of_the_member_dot() {
+        let violations = violations_for(
+            r#"    procedure Scan()
+    begin
+        for i := 1 to 2 do begin
+            Cust./* key */Get(i);
+            Cust/* key */.Get(i);
+            Cust./* key */GetValue(i);
+        end;
+        Cust/* key */.Get(i);
+    end;"#,
+        );
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        for (violation, line) in violations.iter().zip([6, 7]) {
+            assert_eq!(violation.kind, SqlAntiPattern::GetInLoop);
+            assert_eq!(violation.line, line);
+        }
     }
 
     fn violations_for(body: &str) -> Vec<SqlPatternViolation> {

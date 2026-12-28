@@ -328,7 +328,7 @@ impl ProcedureDecl {
         Some(Self {
             name,
             role: ProcedureRole::from_node(proc_node, source),
-            is_local: has_local_modifier(proc_node, source),
+            is_local: has_method_modifier(proc_node, source, "local"),
         })
     }
 }
@@ -460,12 +460,16 @@ pub fn collect_procedure_attributes(
         .collect()
 }
 
-pub(super) fn has_local_modifier(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
+pub(super) fn has_method_modifier(
+    proc_node: tree_sitter::Node,
+    source: &[u8],
+    modifier: &str,
+) -> bool {
     let mut cursor = proc_node.walk();
     for child in proc_node.children(&mut cursor) {
-        if child.kind() == "member_modifier" {
+        if child.kind() == "member_modifier" || child.kind().starts_with("kw_") {
             if let Ok(text) = child.utf8_text(source) {
-                if text.trim().eq_ignore_ascii_case("local") {
+                if text.trim().eq_ignore_ascii_case(modifier) {
                     return true;
                 }
             }

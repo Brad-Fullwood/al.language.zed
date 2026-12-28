@@ -564,6 +564,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "InternalHelper".to_string(),
@@ -571,6 +572,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: true,
+                    is_internal: false,
                 },
             ],
             ..Default::default()
@@ -697,6 +699,7 @@ mod tests {
                 return_type: None,
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             })
             .collect();
 

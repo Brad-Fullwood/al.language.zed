@@ -1,6 +1,7 @@
 //! Test-to-code coverage mapping — `al test-coverage`.
 //!
-//! Static analysis that maps test procedures to reachable production
+//! Static reachability only, with no evidence of execution at runtime.
+//! Maps test procedures to reachable production
 //! procedures. A conservative direct pass handles uniquely named bare calls;
 //! the resolved workspace call graph supplies qualified member, transitive,
 //! event, trigger, `Codeunit.Run`, and interface-dispatch edges.
@@ -12,8 +13,9 @@
 //! - **event publish sites** cover the bound `[EventSubscriber]` handlers.
 //!
 //! Overloaded/otherwise ambiguous calls are never silently credited. They are
-//! returned in `unresolvedCalls`, so the report remains conservative rather
-//! than turning an unresolved target into a false coverage claim.
+//! returned in `unresolvedCalls`. The graph combines overload bodies, so
+//! traversal stops at ambiguous targets even when argument types could
+//! distinguish them. An overloaded test root is resolved from its own body.
 //!
 //! Output: per-test-procedure list of called production procedures, plus a
 //! reverse map of untested public production procedures.
@@ -23,9 +25,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::Serialize;
 
-use crate::queries::tests::{collect_test_procedures, has_test_subtype};
-use al_insight::graph::NodeKey;
+use crate::queries::tests::{
+    has_test_subtype, is_framework_invoked_attribute, is_test_attribute, procedure_attributes,
+};
+use al_insight::calls::{resolve_procedure_calls, ObjectScope, ProcedureCalls};
+use al_insight::graph::{InsightNode, NodeKey};
 use al_insight::index::{CallGraph, EdgeKind, NodeId};
+use al_symbols::ObjectKind;
 use al_workspace::Workspace;
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +93,7 @@ pub struct CoverageReport {
 
 #[derive(Debug, Clone)]
 struct ProcDef {
+    kind: ObjectKind,
     name: String,
     object: String,
     file: String,
@@ -101,17 +108,26 @@ struct ProcDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProcKey {
+    kind: ObjectKind,
     object: String,
     name: String,
 }
 
 impl ProcKey {
-    fn new(object: &str, name: &str) -> Self {
+    fn new(kind: ObjectKind, object: &str, name: &str) -> Self {
         Self {
+            kind,
             object: object.identifier_key(),
             name: name.identifier_key(),
         }
     }
+}
+
+// Keep typed identities until both passes finish, without changing the report schema.
+struct PendingEntry {
+    root_calls: Option<Box<ProcedureCalls>>,
+    entry: TestCoverageEntry,
+    seen_covered: HashSet<ProcKey>,
 }
 
 pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCoverageError> {
@@ -127,16 +143,15 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
             .or_default()
             .push(p);
         proc_by_key
-            .entry(ProcKey::new(&p.object, &p.name))
+            .entry(ProcKey::new(p.kind, &p.object, &p.name))
             .or_default()
             .push(p);
     }
 
-    let mut coverage: Vec<TestCoverageEntry> = Vec::new();
+    let mut coverage: Vec<PendingEntry> = Vec::new();
     let mut covered_proc_keys: HashSet<ProcKey> = HashSet::new();
 
     for source_file in &sources {
-        let path = source_file.path.to_string_lossy().to_string();
         let source = source_file.text.as_bytes();
         for object in &source_file.objects {
             if !al_syntax::language_data::is_test_container_kind(&object.info.kind) {
@@ -154,22 +169,14 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
                 continue;
             }
 
-            let test_procs = collect_test_procedures(object_node, source);
-            if test_procs.is_empty() {
-                continue;
-            }
-
-            let mut cursor = object_node.walk();
             collect_coverage_from_tree(
                 object_node,
-                source,
+                &source_file.text,
                 &object.info.name,
-                &path,
-                &test_procs,
                 &proc_by_name,
+                &proc_by_key,
                 &mut coverage,
                 &mut covered_proc_keys,
-                &mut cursor,
             );
         }
     }
@@ -189,7 +196,7 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
         .filter(|p| {
             !p.is_local
                 && !p.is_test
-                && !covered_proc_keys.contains(&ProcKey::new(&p.object, &p.name))
+                && !covered_proc_keys.contains(&ProcKey::new(p.kind, &p.object, &p.name))
         })
         .map(|p| UntestedProcedure {
             name: p.name.clone(),
@@ -199,7 +206,10 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
         })
         .collect();
 
-    Ok(CoverageReport { coverage, untested })
+    Ok(CoverageReport {
+        coverage: coverage.into_iter().map(|pending| pending.entry).collect(),
+        untested,
+    })
 }
 
 /// Credit qualified transitive reachability on top of the conservative bare
@@ -213,7 +223,7 @@ pub fn test_coverage(workspace: &Workspace) -> Result<CoverageReport, TestCovera
 fn augment_coverage_with_call_graph(
     workspace: &Workspace,
     proc_by_key: &HashMap<ProcKey, Vec<&ProcDef>>,
-    coverage: &mut [TestCoverageEntry],
+    coverage: &mut [PendingEntry],
     covered_keys: &mut HashSet<ProcKey>,
 ) -> Result<(), al_workspace::CallGraphBuildError> {
     if coverage.is_empty() {
@@ -232,7 +242,12 @@ fn augment_coverage_with_call_graph(
         &mut cg,
     )?;
 
-    for entry in coverage.iter_mut() {
+    for PendingEntry {
+        root_calls,
+        entry,
+        seen_covered,
+    } in coverage.iter_mut()
+    {
         let Some(test_node) = find_procedure_node(&insight, &entry.codeunit, &entry.test_procedure)
         else {
             continue;
@@ -240,16 +255,26 @@ fn augment_coverage_with_call_graph(
 
         let mut seen_nodes = HashSet::from([test_node]);
         let mut queue = VecDeque::new();
-        for edge in cg.callees_of(test_node) {
+        // The workspace graph unions all bodies under one name. Only the
+        // attributed declaration supplies the first hop for an overloaded test.
+        let root_graph = root_calls.as_deref().map(|calls| {
+            let mut graph = cg.with_shared_nodes(&insight);
+            resolve_procedure_calls(
+                calls,
+                ObjectKind::Codeunit,
+                &entry.codeunit,
+                &entry.test_procedure,
+                &workspace.symbols,
+                &insight,
+                &mut graph,
+            );
+            graph
+        });
+        for edge in root_graph.as_ref().unwrap_or(&cg).callees_of(test_node) {
             if is_executable_forward_edge(&edge.kind) && seen_nodes.insert(edge.to) {
                 queue.push_back(edge.to);
             }
         }
-        let mut seen_covered: HashSet<ProcKey> = entry
-            .covers
-            .iter()
-            .map(|covered| ProcKey::new(&covered.object, &covered.name))
-            .collect();
         let mut seen_unresolved: HashSet<String> = entry
             .unresolved_calls
             .iter()
@@ -260,18 +285,16 @@ fn augment_coverage_with_call_graph(
             let Some(info) = cg.node_info(node) else {
                 continue;
             };
-            let key = ProcKey::new(&info.object, &info.name);
-            let definitions = proc_by_key
-                .get(&key)
-                .map(|defs| {
-                    defs.iter()
-                        .copied()
-                        .filter(|definition| !definition.is_test)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-
-            match definitions.as_slice() {
+            let kind = match &insight.graph[petgraph::graph::NodeIndex::new(node.0)] {
+                InsightNode::Procedure { object_kind, .. }
+                | InsightNode::Event { object_kind, .. }
+                | InsightNode::Subscriber { object_kind, .. } => *object_kind,
+                InsightNode::Object { kind, .. } => *kind,
+            };
+            let key = ProcKey::new(kind, &info.object, &info.name);
+            let definitions = proc_by_key.get(&key).map(Vec::as_slice).unwrap_or_default();
+            match definitions {
+                [definition] if definition.is_test => {}
                 [definition] => {
                     covered_keys.insert(key.clone());
                     if seen_covered.insert(key.clone()) {
@@ -311,6 +334,8 @@ fn augment_coverage_with_call_graph(
                                 .to_string(),
                         });
                     }
+                    // Every overload contributes edges to this node.
+                    continue;
                 }
             }
 
@@ -337,23 +362,19 @@ fn is_executable_forward_edge(kind: &EdgeKind) -> bool {
     )
 }
 
-/// Resolve a `(codeunit, procedure)` name pair to its call-graph node,
-/// searching procedure nodes regardless of declaring object kind.
 fn find_procedure_node(
     insight: &al_insight::graph::InsightGraph,
     codeunit: &str,
     procedure: &str,
 ) -> Option<NodeId> {
-    let obj = codeunit.identifier_key();
-    let method = procedure.identifier_key();
-    for (key, indices) in insight.index.iter() {
-        if let NodeKey::Procedure(_, o, m) = key {
-            if *o == obj && *m == method {
-                return indices.first().map(|idx| NodeId::from(*idx));
-            }
-        }
-    }
-    None
+    CallGraph::node_id_for(
+        insight,
+        &NodeKey::Procedure(
+            ObjectKind::Codeunit,
+            codeunit.identifier_key(),
+            procedure.identifier_key(),
+        ),
+    )
 }
 
 fn collect_all_procedures(sources: &[crate::workspace_sources::WorkspaceSource]) -> Vec<ProcDef> {
@@ -379,6 +400,7 @@ fn collect_all_procedures(sources: &[crate::workspace_sources::WorkspaceSource])
 
             collect_procs_recursive(
                 object_node,
+                object.kind,
                 source,
                 &object.info.name,
                 &path,
@@ -393,6 +415,7 @@ fn collect_all_procedures(sources: &[crate::workspace_sources::WorkspaceSource])
 
 fn collect_procs_recursive(
     root: tree_sitter::Node,
+    kind: ObjectKind,
     source: &[u8],
     object: &str,
     file: &str,
@@ -406,7 +429,7 @@ fn collect_procs_recursive(
             let node = cursor.node();
             if node.kind() == "procedure_declaration" {
                 let is_local = has_local_modifier(node, source);
-                let is_test = in_test_codeunit && has_framework_attr_child(node, source);
+                let is_test = in_test_codeunit && has_framework_attribute(node, source);
 
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(name) = name_node.utf8_text(source) {
@@ -418,6 +441,7 @@ fn collect_procs_recursive(
                             as u32
                             + 1;
                         result.push(ProcDef {
+                            kind,
                             name: al_syntax::clean_identifier(name),
                             object: object.to_string(),
                             file: file.to_string(),
@@ -476,37 +500,24 @@ fn has_local_modifier(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
 /// `local`, and nothing calls it — which put every handler in a test suite into
 /// the `untested` list as production code that cannot be covered by
 /// construction.
-fn has_framework_attr_child(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
-    let mut cursor = proc_node.walk();
-    for child in proc_node.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            if let Ok(text) = child.utf8_text(source) {
-                if crate::queries::tests::is_framework_invoked_attribute(text) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+fn has_framework_attribute(proc_node: tree_sitter::Node, source: &[u8]) -> bool {
+    procedure_attributes(proc_node)
+        .iter()
+        .filter_map(|attribute| attribute.utf8_text(source).ok())
+        .any(is_framework_invoked_attribute)
 }
 
-// Eight tree-walk inputs (tree-sitter node, source, workspace, file path,
-// per-file maps for callers / coverage / unresolved, accumulator). Grouping
-// into a struct would not reduce the per-call setup.
-#[allow(clippy::too_many_arguments)]
-fn collect_coverage_from_tree(
-    root: tree_sitter::Node,
-    source: &[u8],
+fn collect_coverage_from_tree<'a>(
+    root: tree_sitter::Node<'a>,
+    text: &'a str,
     codeunit_name: &str,
-    _file: &str,
-    test_procs: &[crate::queries::tests::TestProcedure],
     proc_lookup: &HashMap<String, Vec<&ProcDef>>,
-    coverage: &mut Vec<TestCoverageEntry>,
+    proc_by_key: &HashMap<ProcKey, Vec<&ProcDef>>,
+    coverage: &mut Vec<PendingEntry>,
     covered_keys: &mut HashSet<ProcKey>,
-    _cursor: &mut tree_sitter::TreeCursor,
 ) {
-    let test_names: HashSet<String> = test_procs.iter().map(|p| p.name.identifier_key()).collect();
-
+    let source = text.as_bytes();
+    let mut scope = None;
     let mut cursor = root.walk();
     let mut did_visit = false;
     loop {
@@ -516,21 +527,38 @@ fn collect_coverage_from_tree(
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(raw_name) = name_node.utf8_text(source) {
                         let proc_name = raw_name.unquote_identifier();
-                        if test_names.contains(&proc_name.identifier_key()) {
+                        if procedure_attributes(node)
+                            .iter()
+                            .filter_map(|attribute| attribute.utf8_text(source).ok())
+                            .any(is_test_attribute)
+                        {
+                            let key = ProcKey::new(ObjectKind::Codeunit, codeunit_name, &proc_name);
+                            let root_calls = proc_by_key
+                                .get(&key)
+                                .filter(|defs| defs.len() > 1)
+                                .map(|_| {
+                                    let scope =
+                                        scope.get_or_insert_with(|| ObjectScope::new(root, text));
+                                    Box::new(ProcedureCalls::from_node(node, scope))
+                                });
                             let (called, unresolved_calls) = collect_called_identifiers(
                                 node,
                                 source,
                                 codeunit_name,
                                 proc_lookup,
                             );
-                            for covered in &called {
-                                covered_keys.insert(ProcKey::new(&covered.object, &covered.name));
-                            }
-                            coverage.push(TestCoverageEntry {
-                                codeunit: codeunit_name.to_string(),
-                                test_procedure: proc_name.to_string(),
-                                covers: called,
-                                unresolved_calls,
+                            let (seen_covered, covers): (HashSet<_>, Vec<_>) =
+                                called.into_iter().unzip();
+                            covered_keys.extend(seen_covered.iter().cloned());
+                            coverage.push(PendingEntry {
+                                root_calls,
+                                seen_covered,
+                                entry: TestCoverageEntry {
+                                    codeunit: codeunit_name.to_string(),
+                                    test_procedure: proc_name.to_string(),
+                                    covers,
+                                    unresolved_calls,
+                                },
                             });
                         }
                     }
@@ -558,7 +586,10 @@ fn collect_called_identifiers(
     source: &[u8],
     caller_object: &str,
     proc_lookup: &HashMap<String, Vec<&ProcDef>>,
-) -> (Vec<CoveredProcedure>, Vec<UnresolvedCoverageCall>) {
+) -> (
+    Vec<(ProcKey, CoveredProcedure)>,
+    Vec<UnresolvedCoverageCall>,
+) {
     let mut seen: HashSet<String> = HashSet::new();
     let mut result = Vec::new();
     let mut unresolved = Vec::new();
@@ -580,7 +611,7 @@ fn collect_identifiers_recursive(
     caller_object: &str,
     proc_lookup: &HashMap<String, Vec<&ProcDef>>,
     seen: &mut HashSet<String>,
-    result: &mut Vec<CoveredProcedure>,
+    result: &mut Vec<(ProcKey, CoveredProcedure)>,
     unresolved: &mut Vec<UnresolvedCoverageCall>,
 ) {
     let mut cursor = root.walk();
@@ -596,28 +627,36 @@ fn collect_identifiers_recursive(
                     let key = callee.identifier_key();
                     if seen.insert(key.clone()) {
                         if let Some(defs) = proc_lookup.get(&key) {
-                            let production = defs
-                                .iter()
-                                .copied()
-                                .filter(|definition| !definition.is_test)
-                                .collect::<Vec<_>>();
-                            let same_object = production
-                                .iter()
-                                .copied()
-                                .filter(|definition| definition.object.is_identifier(caller_object))
-                                .collect::<Vec<_>>();
-                            let candidates = if same_object.is_empty() {
-                                production
-                            } else {
-                                same_object
+                            // Resolve scope before excluding framework methods.
+                            // A recursive test call still binds to the test.
+                            let in_caller = |definition: &ProcDef| {
+                                definition.kind == ObjectKind::Codeunit
+                                    && definition.object.is_identifier(caller_object)
                             };
+                            let has_same_object =
+                                defs.iter().any(|definition| in_caller(definition));
+                            let candidates = defs
+                                .iter()
+                                .copied()
+                                .filter(|definition| {
+                                    if has_same_object {
+                                        in_caller(definition)
+                                    } else {
+                                        !definition.is_test
+                                    }
+                                })
+                                .collect::<Vec<_>>();
                             match candidates.as_slice() {
-                                [definition] => result.push(CoveredProcedure {
-                                    name: definition.name.clone(),
-                                    object: definition.object.clone(),
-                                    file: definition.file.clone(),
-                                    line: definition.line,
-                                }),
+                                [definition] if definition.is_test => {}
+                                [definition] => result.push((
+                                    ProcKey::new(definition.kind, &definition.object, &definition.name),
+                                    CoveredProcedure {
+                                        name: definition.name.clone(),
+                                        object: definition.object.clone(),
+                                        file: definition.file.clone(),
+                                        line: definition.line,
+                                    },
+                                )),
                                 [] => {}
                                 many => unresolved.push(UnresolvedCoverageCall {
                                     name: callee.clone(),
@@ -977,7 +1016,12 @@ mod tests {
                     .and_then(|n| n.utf8_text(source).ok())
                     .is_some_and(|name| al_syntax::clean_identifier(name) == proc)
             {
-                return collect_called_identifiers(node, source, caller_object, &lookup);
+                let (called, unresolved) =
+                    collect_called_identifiers(node, source, caller_object, &lookup);
+                return (
+                    called.into_iter().map(|(_, procedure)| procedure).collect(),
+                    unresolved,
+                );
             }
             for child in node.named_children(&mut cursor) {
                 stack.push(child);
@@ -988,6 +1032,7 @@ mod tests {
 
     fn prod_proc(object: &str, name: &str, line: u32) -> ProcDef {
         ProcDef {
+            kind: ObjectKind::Codeunit,
             name: name.to_string(),
             object: object.to_string(),
             file: format!("/src/{object}.al"),
@@ -1340,6 +1385,128 @@ mod tests {
     }
 
     #[test]
+    fn recursive_test_keeps_quoted_helper_reachability_without_crediting_its_namesake() {
+        let ws = workspace_with(&[
+            (
+                "/ws/Recursive.Table.al",
+                r#"table 50100 "Recursive Tests"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+    }
+
+    procedure "Call Target"()
+    begin
+    end;
+
+    procedure CheckResult()
+    begin
+    end;
+}"#,
+            ),
+            (
+                "/ws/Tests.Codeunit.al",
+                r#"codeunit 50100 "Recursive Tests"
+{
+    Subtype = Test;
+    var
+        Entered: Boolean;
+
+    [Test]
+    procedure CheckResult()
+    begin
+        if not Entered then begin
+            Entered := true;
+            CheckResult();
+        end;
+        "Call Target"();
+    end;
+
+    procedure CheckResult(Value: Integer)
+    var
+        Other: Codeunit "Target B";
+    begin
+        Other."Shared Action"();
+    end;
+
+    local procedure "Call Target"()
+    var
+        Target: Codeunit "Target A";
+    begin
+        Target."Shared Action"();
+    end;
+}"#,
+            ),
+            (
+                "/ws/A.Codeunit.al",
+                r#"codeunit 50101 "Target A"
+{
+    procedure "Shared Action"()
+    begin
+    end;
+}"#,
+            ),
+            (
+                "/ws/B.Codeunit.al",
+                r#"codeunit 50102 "Target B"
+{
+    procedure CheckResult()
+    begin
+    end;
+
+    procedure "Shared Action"()
+    begin
+    end;
+}"#,
+            ),
+        ]);
+        let report = test_coverage(&ws).unwrap();
+        assert_eq!(report.coverage.len(), 1);
+        let entry = &report.coverage[0];
+        assert_eq!(entry.test_procedure, "CheckResult");
+        assert_eq!(entry.unresolved_calls.len(), 1);
+        assert_eq!(entry.unresolved_calls[0].name, "CheckResult");
+        assert_eq!(entry.unresolved_calls[0].candidates.len(), 2);
+        assert!(entry.unresolved_calls[0]
+            .candidates
+            .iter()
+            .all(|candidate| candidate.contains("Tests.Codeunit.al")));
+        assert!(report
+            .untested
+            .iter()
+            .any(|p| p.file.ends_with("Tests.Codeunit.al") && p.name == "CheckResult"));
+        assert_eq!(
+            entry
+                .covers
+                .iter()
+                .map(|p| (p.object.as_str(), p.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Recursive Tests", "Call Target"),
+                ("Target A", "Shared Action")
+            ]
+        );
+        assert!(entry.covers[0].file.ends_with("Tests.Codeunit.al"));
+        let mut untested: Vec<_> = report
+            .untested
+            .iter()
+            .map(|p| (p.object.as_str(), p.name.as_str()))
+            .collect();
+        untested.sort_unstable();
+        assert_eq!(
+            untested,
+            [
+                ("Recursive Tests", "Call Target"),
+                ("Recursive Tests", "CheckResult"), // table
+                ("Recursive Tests", "CheckResult"), // unused codeunit overload
+                ("Target B", "CheckResult"),
+                ("Target B", "Shared Action"),
+            ]
+        );
+    }
+
+    #[test]
     fn overloaded_graph_target_is_reported_unresolved_and_not_credited() {
         let target = r#"codeunit 50101 "Overloaded Target"
 {
@@ -1348,6 +1515,11 @@ mod tests {
     end;
 
     procedure Shared(Value: Text)
+    begin
+        OnlyFromText();
+    end;
+
+    procedure OnlyFromText()
     begin
     end;
 }"#;
@@ -1380,6 +1552,10 @@ mod tests {
                 .iter()
                 .any(|covered| covered.object == "Overloaded Target" && covered.name == "Shared"),
             "an unresolved overload must not be falsely credited"
+        );
+        assert!(
+            report.untested.iter().any(|p| p.name == "OnlyFromText"),
+            "an ambiguous graph node must not leak its overloads' callees"
         );
         let unresolved = entry
             .unresolved_calls

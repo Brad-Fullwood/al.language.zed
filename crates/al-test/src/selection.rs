@@ -148,11 +148,6 @@ impl TestSelection {
         packaged: &HashMap<i32, Arc<PackagedTests>>,
         filter: Option<&str>,
     ) -> Result<Self, TestRunnerError> {
-        let mut by_id: HashMap<i32, &Arc<TestCodeunit>> = HashMap::with_capacity(discovered.len());
-        for codeunit in discovered {
-            by_id.entry(codeunit.id).or_insert(codeunit);
-        }
-
         let mut order: Vec<i32> = Vec::new();
         let mut targets: HashMap<i32, Vec<&TestId>> = HashMap::new();
         for target in requested {
@@ -163,6 +158,18 @@ impl TestSelection {
                     Vec::new()
                 })
                 .push(target);
+        }
+
+        // The requested name is a display label. RunTests addresses a
+        // codeunit by ID alone, so even a matching name cannot break a tie.
+        let mut by_id = HashMap::with_capacity(targets.len());
+        for codeunit in discovered {
+            if targets.contains_key(&codeunit.id) && by_id.insert(codeunit.id, codeunit).is_some() {
+                return Err(TestRunnerError::Config(format!(
+                    "test codeunit ID {} is ambiguous: multiple workspace test codeunits have this ID",
+                    codeunit.id
+                )));
+            }
         }
 
         let mut codeunits = Vec::with_capacity(order.len());
@@ -341,6 +348,60 @@ mod tests {
 
     fn names(methods: &[&str]) -> Option<Vec<String>> {
         Some(methods.iter().map(|name| name.to_string()).collect())
+    }
+
+    #[test]
+    fn duplicate_test_ids_are_ambiguous_even_with_a_name_or_method() {
+        let workspace = Workspace::new();
+        let first = Arc::new(codeunit(50110, "First", &["One"]));
+        let second = Arc::new(codeunit(50110, "Second", &["Two"]));
+        let named = TestId {
+            codeunit_name: "Second".to_string(),
+            ..target(50110, None)
+        };
+        let method = TestId {
+            method_name: Some("Two".into()),
+            ..named.clone()
+        };
+        let requests = [target(50110, None), named, method];
+        for discovered in [[first.clone(), second.clone()], [second, first]] {
+            for request in &requests {
+                let error = TestSelection::resolve_in(
+                    &workspace,
+                    std::slice::from_ref(request),
+                    &discovered,
+                    None,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("50110 is ambiguous"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_duplicate_ids_leave_unique_and_packaged_tests_selectable() {
+        let discovered = [
+            codeunit(50110, "First", &["One"]),
+            codeunit(50110, "Second", &["Two"]),
+            codeunit(50111, "Unique", &["Three"]),
+        ]
+        .map(Arc::new);
+        let packaged = Arc::new(PackagedTests {
+            name: "Packaged".into(),
+            package: "Tests.app".into(),
+            methods: vec!["Four".into()],
+        });
+        let selection = TestSelection::select(
+            &[target(50111, None), target(50300, None)],
+            &discovered,
+            &HashMap::from([(50300, packaged)]),
+            None,
+        )
+        .unwrap();
+        let selected = selection.codeunits();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].methods, names(&["Three"]));
+        assert_eq!(selected[1].methods, names(&["Four"]));
     }
 
     #[test]
