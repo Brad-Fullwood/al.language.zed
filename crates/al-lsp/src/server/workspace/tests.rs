@@ -1,6 +1,44 @@
 use super::*;
 use serde_json::json;
 
+#[tokio::test]
+async fn offline_signatures_yield_to_the_first_installed_compiler() {
+    use al_project::toolchain::{AlToolchain, AnalyzerPaths};
+
+    let workspace = Workspace::new();
+    load_offline_builtins(&workspace).await;
+    assert!(workspace.toolchain.read().await.is_none());
+    assert!(workspace.semantic.read().await.is_none());
+    assert!(workspace.error_codes.is_empty());
+    {
+        let cache = workspace.semantic_cache.read().unwrap();
+        assert!(cache.get_method("TextClass", "Split").is_some());
+        assert!(cache.get_method("TableClass", "SetRange").is_some());
+    }
+
+    let compiler = AlToolchain {
+        alc: "alc.dll".into(),
+        aldoc: None,
+        code_analysis: "Microsoft.Dynamics.Nav.CodeAnalysis.dll".into(),
+        analyzers: AnalyzerPaths {
+            code_cop: Default::default(),
+            app_source_cop: Default::default(),
+            ui_cop: Default::default(),
+            per_tenant_cop: Default::default(),
+            common: Default::default(),
+            custom: Vec::new(),
+        },
+        dotnet_root: Default::default(),
+        version: "0.0.0.0".to_string(),
+    };
+    al_workspace::set_toolchain(&workspace, compiler).await;
+    assert!(workspace.builtins.read().unwrap().is_empty());
+    // A slower discovery that found no compiler must not repopulate it.
+    load_offline_builtins(&workspace).await;
+    assert!(workspace.semantic_cache.read().unwrap().is_empty());
+    assert!(workspace.builtins.read().unwrap().is_empty());
+}
+
 fn write_manifest_app(path: &std::path::Path, id: &str, version: &str) {
     use std::io::Write;
 

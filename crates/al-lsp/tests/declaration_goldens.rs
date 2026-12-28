@@ -145,8 +145,8 @@ fn declarations_and_extension_targets() {
 0:0-0:27 Namespace Orchard.Dispatch
 2:21-2:38 Class Parcel Tracking
   4:4-4:10 Struct fields
-    6:13-6:46 Field Tracking No.
-    10:13-10:61 Field Delivery Status
+    6:21-6:35 Field Tracking No.
+    10:21-10:38 Field Delivery Status
 "#,
     );
 }

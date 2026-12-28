@@ -286,6 +286,12 @@ pub(crate) async fn initialize_workspace(
         }
         Err(e) => {
             warn!(error = %e, "AL toolchain not found (continuing without)");
+            if matches!(
+                e,
+                al_project::errors::DiscoveryError::AlToolNotInstalled { .. }
+            ) {
+                load_offline_builtins(&workspace).await;
+            }
             client
                 .show_message(MessageType::WARNING, format!("AL toolchain not found: {e}"))
                 .await;
@@ -640,6 +646,24 @@ async fn download_missing_symbols(
                 .await;
             false
         }
+    }
+}
+
+/// Discovery can finish after another initialization has selected a real
+/// compiler. Hold the selection through publication, just like bridge results.
+async fn load_offline_builtins(workspace: &Workspace) {
+    let selected = workspace.toolchain.read().await;
+    if selected.is_some()
+        || workspace
+            .builtins
+            .read()
+            .is_ok_and(|types| !types.is_empty())
+    {
+        return;
+    }
+    if let Some((version, types)) = crate::semantic::cache::offline_builtins() {
+        info!(%version, count = types.len(), "Loaded offline built-in types");
+        crate::semantic::set_builtins(workspace, types, &version);
     }
 }
 

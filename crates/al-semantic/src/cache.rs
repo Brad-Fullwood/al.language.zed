@@ -233,24 +233,31 @@ pub fn documented_global_available(name: &str, target: al_types::app_json::Targe
         .is_some_and(|restricted| !restricted || target == Target::OnPrem)
 }
 
+/// Built-ins for an editor with no installed compiler. Use the validated
+/// shipped export directly: no installed version exists to key a disk cache.
+pub fn offline_builtins() -> Option<(String, Vec<BuiltinType>)> {
+    let catalog = bundled_catalog()?;
+    super::bridge::validate_builtins(&catalog.types).ok()?;
+    Some((catalog.toolchain_version, catalog.types))
+}
+
 /// The first hover must not queue behind a project compilation on a fresh
 /// install. The compiler used to generate the property catalog also exports
 /// its type signatures. Other toolchains keep using their own live metadata.
 fn bundled_builtins(version: &str) -> Option<Vec<BuiltinType>> {
-    let catalog = bundled_catalog()?;
+    let (pinned, types) = offline_builtins()?;
     // The extension and .NET tool use different package version schemes.
     // Fresh exports of these two builds match byte for byte except for the
     // version label. Scope this exception to both exact builds so moving the
     // catalog pin cannot silently opt a new compiler into old signatures.
     let same_export = matches!(
-        (catalog.toolchain_version.as_str(), version),
+        (pinned.as_str(), version),
         ("18.1.2842859", "18.1.43.24897")
     );
-    if version != catalog.toolchain_version && !same_export {
+    if version != pinned && !same_export {
         return None;
     }
-    super::bridge::validate_builtins(&catalog.types).ok()?;
-    Some(catalog.types)
+    Some(types)
 }
 
 pub fn write_builtins(version: &str, types: &[BuiltinType]) {

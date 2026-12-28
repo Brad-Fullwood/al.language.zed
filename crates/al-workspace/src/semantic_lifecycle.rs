@@ -182,7 +182,8 @@ pub const MAX_RESTARTS: u32 = 3;
 /// [`get_or_init_bridge`], so this does not wait for a running analysis.
 pub async fn set_toolchain(workspace: &Workspace, toolchain: al_project::toolchain::AlToolchain) {
     let mut current = workspace.toolchain.write().await;
-    let changed = current.as_ref().is_some_and(|old| {
+    // The first installed compiler also replaces an offline editor catalog.
+    let changed = current.as_ref().is_none_or(|old| {
         old.code_analysis != toolchain.code_analysis || old.version != toolchain.version
     });
     if changed {
