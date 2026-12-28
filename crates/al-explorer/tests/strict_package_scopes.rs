@@ -1,22 +1,27 @@
 //! Check object-local helper resolution across files through the packaged public API.
+use al_runtime::interpreter::dispatch::{DispatchCtx, INTERP_STACK_BYTES, dispatch_call};
+use al_runtime::{Eval, Value as AlValue};
+use al_source::file_index::FileIndex;
 use al_symbols::app_inspect::{list_app_entries, read_app_entry};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const UNITS: &str = r#"codeunit 50100 "Unit Counter" {
     // CounterCommentCanary
-    procedure "Count Units"(Units: Integer): Integer
+    procedure "Count Units"(Units: Decimal): Decimal
     var
-        CounterLocalCanary: Integer;
+        CounterLocalCanary: Decimal;
     begin
         CounterLocalCanary := "aDjUsT"(Units);
         exit(CounterLocalCanary);
     end;
-    local procedure Adjust(Counted: Integer): Integer
+    local procedure Adjust(Operand: Decimal): Decimal
     begin
-        exit(Counted + 37);
+        exit(Operand + 37);
     end;
 }"#;
 
@@ -26,11 +31,11 @@ const COST: &str = r#"codeunit 50101 "Cost Calculator" {
     begin
         exit(ADJUST(Amount));
     end;
-    local procedure "Adjust"(BaseAmount: Decimal): Decimal
+    local procedure "Adjust"(Operand: Decimal): Decimal
     var
         CostLocalCanary: Decimal;
     begin
-        CostLocalCanary := BaseAmount * 0.625;
+        CostLocalCanary := Operand * 0.625;
         exit(CostLocalCanary);
     end;
 }"#;
@@ -58,27 +63,50 @@ fn pack(root: &Path, destination: &str) -> Value {
     report
 }
 
-fn check_package(bytes: &[u8]) {
+// Use only sources read back from the archive. Neither type nor arity
+// distinguishes the two Adjust implementations.
+fn calculate(index: Arc<FileIndex>) -> [AlValue; 2] {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(move || {
+            let mut ctx = DispatchCtx::new_pure(index);
+            ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+            [("Unit Counter", "Count Units"), ("Cost Calculator", "Cost")].map(
+                |(object, method)| {
+                    let args = vec![AlValue::Decimal("8".parse().unwrap())];
+                    match dispatch_call(Some(object), method, args, &mut ctx) {
+                        Eval::Normal(value) | Eval::Exit(value) => value,
+                        _ => panic!("failed to evaluate {object}.{method}"),
+                    }
+                },
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn check_package(bytes: &[u8]) -> [AlValue; 2] {
     let app = al_symbols::app_reader::read_app_bytes(bytes).unwrap();
     assert_eq!(app.objects.len(), 2);
-    for (object, procedure, parameter, number) in [
-        ("Unit Counter", "Count Units", "Units", "Integer"),
-        ("Cost Calculator", "Cost", "Amount", "Decimal"),
+    for (object, procedure, parameter) in [
+        ("Unit Counter", "Count Units", "Units"),
+        ("Cost Calculator", "Cost", "Amount"),
     ] {
         let unit = app.objects.iter().find(|o| o.name == object).unwrap();
         assert_eq!(unit.methods.len(), 1, "unexpected API on {object}");
         let method = &unit.methods[0];
         assert_eq!(method.name, procedure);
         assert!(!method.is_local);
-        assert_eq!(method.return_type.as_deref(), Some(number));
+        assert_eq!(method.return_type.as_deref(), Some("Decimal"));
         assert_eq!(method.parameters.len(), 1);
         let input = &method.parameters[0];
         assert_eq!(input.name, parameter);
-        assert_eq!(input.type_name, number);
+        assert_eq!(input.type_name, "Decimal");
         assert!(!input.is_var);
     }
 
-    let mut generated = String::new();
+    let index = Arc::new(FileIndex::new());
     for entry in list_app_entries(bytes).unwrap().entries {
         let name = entry.name.to_ascii_lowercase();
         let data = read_app_entry(bytes, &entry.name).unwrap();
@@ -89,8 +117,8 @@ fn check_package(bytes: &[u8]) {
             .to_ascii_lowercase();
         for marker in [
             "canary",
-            "counted+37",
-            "baseamount*0.625",
+            "operand+37",
+            "operand*0.625",
             "adjust(units)",
             "adjust(amount)",
         ] {
@@ -100,15 +128,10 @@ fn check_package(bytes: &[u8]) {
             );
         }
         if name.ends_with(".al") {
-            generated.push_str(&compact);
+            index.add_file(entry.name.into(), String::from_utf8(data).unwrap());
         }
     }
-    for signature in [
-        "procedurecountunits(units:integer):integer",
-        "procedurecost(amount:decimal):decimal",
-    ] {
-        assert!(generated.contains(signature), "missing {signature}");
-    }
+    calculate(index)
 }
 
 #[test]
@@ -135,7 +158,19 @@ fn strict_helpers_stay_in_their_own_codeunit_across_files() {
     assert_eq!(report["typedProcedures"], 0);
     let path = root.join("good.app");
     let good = fs::read(&path).unwrap();
-    check_package(&good);
+    let decimal = |s: &str| AlValue::Decimal(s.parse().unwrap());
+    let expected = [decimal("45"), decimal("5")];
+    assert_eq!(check_package(&good), expected);
+
+    // Negative control: substitute the counter's arithmetic in the cost helper.
+    // The API and procedure counts still match, but the result must differ.
+    fs::write(&cost, COST.replace("Operand * 0.625", "Operand + 37")).unwrap();
+    let mutant = pack(root, "substituted.app");
+    assert_eq!(mutant["success"], true);
+    assert_eq!(mutant["bytecodeProcedures"], 4);
+    let changed = check_package(&fs::read(root.join("substituted.app")).unwrap());
+    assert_eq!(changed, [decimal("45"), decimal("45")]);
+    assert_ne!(changed, expected);
 
     // A collision is checked before compilation. Also use a fresh destination
     // to prove the invalid second file itself prevents partial publication.
