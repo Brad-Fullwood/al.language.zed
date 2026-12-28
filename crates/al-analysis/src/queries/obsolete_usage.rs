@@ -1209,7 +1209,7 @@ table 50110 Twin {
             "Call to obsolete procedure `Extra`. Reason: Workspace. Obsolete tag: 26.0.".to_owned(),
         );
         // No base yet: the short target proves neither A nor B.
-        assert_eq!(calls(), [old.clone()]);
+        assert_eq!(calls().as_slice(), std::slice::from_ref(&old));
         let base = |id, ns: &str| SymbolEntry {
             kind: ObjectKind::Table,
             id,
