@@ -386,3 +386,87 @@ async fn save_all_breaks_then_repairs_every_reference_in_an_unopened_file() {
     }
     client.shutdown().await;
 }
+
+/// No file watcher and no didSave: only al.reindex can tell the server
+/// that a closed provider changed. A later reindex must use the open tab.
+#[tokio::test]
+#[ignore = "requires AL_TOOL_PATH, AL_PACKAGE_CACHE_PATH and a semantic al-lsp"]
+async fn reindex_rechecks_closed_callers_against_disk_then_dirty_text() {
+    let root = project();
+    let packages = std::env::var_os("AL_PACKAGE_CACHE_PATH").expect("AL_PACKAGE_CACHE_PATH");
+    let source = CLEAN.replace('\n', "\r\n");
+    let broken = source.replace("Amount", "Fee");
+    replace(root.path(), SOURCE, &source);
+    let caller = r#"codeunit 50110 Caller
+{
+    procedure Total(): Integer
+    var
+        Api: Codeunit Main;
+    begin
+        MissingMethod();
+        exit(Api.Amount());
+    end;
+}
+"#;
+    replace(root.path(), OTHER, &caller.replace('\n', "\r\n"));
+    let mut client = LspClient::spawn_zed(
+        root.path(),
+        json!({"al": {
+            "packageCachePath": Path::new(&packages), "diagnosticsScope": "project",
+            "diagnosticsTrigger": "onSave", "enableCodeAnalysis": true,
+            "backgroundCodeAnalysis": true, "codeAnalyzers": []
+        }}),
+    )
+    .await
+    .unwrap();
+    let closed = client.file_uri(OTHER);
+    let mut problems = Problems::default();
+    let limit = Duration::from_secs(60);
+    problems
+        .until(&mut client, "initial project", limit, |p| {
+            p.compiler_reports(&closed, 0)
+        })
+        .await;
+
+    replace(root.path(), SOURCE, &broken);
+    for (step, missing) in [("disk change", 1), ("unsaved repair", 0)] {
+        if missing == 0 {
+            assert_eq!(client.open_file_no_wait(SOURCE, &broken).await, 0);
+            assert_eq!(
+                client
+                    .change_range_no_wait(SOURCE, (2, 14)..(2, 17), "Amount")
+                    .await,
+                1
+            );
+        }
+        let result = client
+            .execute_command_answering_requests("al.reindex", json!([]))
+            .await
+            .unwrap();
+        assert!(result.is_null());
+        problems
+            .until(&mut client, step, Duration::from_secs(30), |p| {
+                assert!(
+                    p.has(&closed, None, "AL0118", 1),
+                    "lost unrelated error: {p:?}"
+                );
+                p.compiler_reports(&closed, missing)
+            })
+            .await;
+        if missing == 1 {
+            let expected = json!({
+                "start": {"line": 7, "character": 17},
+                "end": {"line": 7, "character": 23}
+            });
+            assert!(problems.0[&closed]
+                .1
+                .iter()
+                .any(|item| item["code"] == "AL0132" && item["range"] == expected));
+        }
+        assert_eq!(
+            fs::read_to_string(root.path().join(SOURCE)).unwrap(),
+            broken
+        );
+    }
+    client.shutdown().await;
+}

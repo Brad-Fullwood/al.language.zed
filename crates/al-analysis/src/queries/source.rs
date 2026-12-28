@@ -1231,6 +1231,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "GetBalance".to_string(),
@@ -1238,6 +1239,7 @@ mod tests {
                     return_type: Some("Decimal".to_string()),
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 },
             ],
             fields: vec![
@@ -1308,6 +1310,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "OnAfterPost".to_string(),
@@ -1322,6 +1325,7 @@ mod tests {
                         arguments: vec!["false".to_string(), "false".to_string()],
                     }],
                     is_local: false,
+                    is_internal: false,
                 },
                 MethodSymbol {
                     name: "ValidateHeader".to_string(),
@@ -1333,6 +1337,7 @@ mod tests {
                     return_type: Some("Boolean".to_string()),
                     attributes: Vec::new(),
                     is_local: true,
+                    is_internal: false,
                 },
             ],
             variables: vec![VariableSymbol {
@@ -1717,6 +1722,7 @@ mod tests {
             return_type: Some("Boolean".to_string()),
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         };
 
         let sig = render_method_signature(&method);
@@ -1734,6 +1740,7 @@ mod tests {
             return_type: None,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         };
 
         let sig = render_method_signature(&method);

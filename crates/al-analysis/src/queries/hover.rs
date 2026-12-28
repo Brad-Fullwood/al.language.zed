@@ -1050,6 +1050,7 @@ mod tests {
                 return_type: Some("Decimal".to_string()),
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             }],
             fields: vec![al_symbols::FieldSymbol {
                 id: 1,
@@ -1108,6 +1109,7 @@ mod tests {
                     return_type: None,
                     attributes: vec![],
                     is_local: false,
+                    is_internal: false,
                 },
                 al_symbols::MethodSymbol {
                     name: "SecretLocalMethod".to_string(),
@@ -1115,6 +1117,7 @@ mod tests {
                     return_type: None,
                     attributes: vec![],
                     is_local: true,
+                    is_internal: false,
                 },
             ],
             ..Default::default()

@@ -87,6 +87,7 @@ fn method(
         return_type: None,
         attributes,
         is_local: false,
+        is_internal: false,
     }
 }
 

@@ -639,8 +639,30 @@ fn finalize_completion_items(items: &mut Vec<CompletionEntry>) {
             0u8
         }
     });
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|item| seen.insert(item.label.to_lowercase()));
+    // A record overload can offer both the field "True" and the literal
+    // true. Keep their edits distinct without giving keywords a separate key.
+    use std::collections::hash_map::Entry;
+    let mut seen = std::collections::HashMap::new();
+    items.retain(|item| {
+        let quoted_field = item.kind == CompletionKind::Field
+            && item.insert_text.as_deref().is_some_and(|s| s.starts_with('"'));
+        let literal = item.kind == CompletionKind::Value
+            && item.detail.as_deref() == Some("Boolean");
+        let kind = (quoted_field || literal).then_some(item.kind);
+        match seen.entry(item.label.to_lowercase()) {
+            Entry::Vacant(slot) => {
+                slot.insert(kind);
+                true
+            }
+            Entry::Occupied(mut slot)
+                if matches!((*slot.get(), kind), (Some(a), Some(b)) if a != b) =>
+            {
+                slot.insert(None);
+                true
+            }
+            _ => false,
+        }
+    });
 
     for item in items.iter_mut() {
         if item.sort_text.is_some() {

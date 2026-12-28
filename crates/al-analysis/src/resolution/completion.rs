@@ -333,7 +333,7 @@ fn member_items(
         };
         for members in composed_members_for(workspace, subtype, &receiver.type_name, uri) {
             for method in &members.methods {
-                if fields_only || method.is_local {
+                if fields_only || method.is_local || method.is_internal {
                     continue;
                 }
                 index_methods += 1;
@@ -671,6 +671,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 }],
             ),
         ]);
@@ -687,6 +688,27 @@ mod tests {
             "extension field present"
         );
         assert!(labels.contains(&"AddPoints"), "extension method present");
+    }
+
+    #[test]
+    fn dependency_menus_exclude_internal_and_local_methods() {
+        let ws = Workspace::new();
+        let bytes = include_bytes!("../../../al-emit/tests/fixtures/package/alc.app");
+        ws.symbols.load_package_bytes(bytes).unwrap();
+        for (kind, name, public, internal, local) in [
+            ("Codeunit", "Probe Mgt.", "GetLabel", "Hidden", "OnThing"),
+            ("Record", "Doc Tab.A", "P1", "P3", "OnX"),
+        ] {
+            let receiver = ResolvedType {
+                type_name: kind.into(),
+                type_subtype: Some(name.into()),
+            };
+            let items = completion_items_for_receiver(&ws, &receiver);
+            let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+            assert!(labels.contains(&public), "{name}: {labels:?}");
+            assert!(!labels.contains(&internal), "{name}: {labels:?}");
+            assert!(!labels.contains(&local), "{name}: {labels:?}");
+        }
     }
 
     /// Without a Microsoft AL toolchain the semantic cache is empty, which is

@@ -1808,6 +1808,97 @@ async fn opening_an_indexed_file_only_reuses_an_exact_match() {
 }
 
 #[tokio::test]
+async fn reindex_drops_pre_download_errors_before_the_native_fallback() {
+    use futures::StreamExt;
+    use tokio::time::{timeout, Duration};
+    use tower_service::Service;
+
+    let (mut service, mut socket) = tower_lsp::LspService::new(crate::server::AlLsp::new);
+    futures::future::poll_fn(|cx| service.poll_ready(cx))
+        .await
+        .unwrap();
+    let request = tower_lsp::jsonrpc::Request::build("initialize")
+        .params(json!({ "capabilities": {} }))
+        .id(1)
+        .finish();
+    assert!(service.call(request).await.unwrap().unwrap().is_ok());
+    let server = Arc::new(AlServer::new(service.inner().client.clone()));
+    {
+        let mut config = server.workspace.config.write().await;
+        config.diagnostics_scope = al_project::config::DiagnosticsScope::Project;
+        config.enable_code_analysis = true;
+        config.background_code_analysis = true;
+    }
+    let mut state = server.diagnostic_publication_state();
+    state.reindex = Arc::downgrade(&server);
+    let uri = Url::parse("file:///Caller.al").unwrap();
+    let text = "codeunit 50100 Caller { }";
+    server
+        .workspace
+        .documents
+        .open_with_client_version(uri.clone(), text.to_owned(), 1)
+        .unwrap();
+    al_workspace::on_document_change(&server.workspace, &uri, text);
+    state.semantic_cache.lock().await.insert(
+        uri.clone(),
+        diagnostics::CachedSemanticDiagnostics {
+            diagnostics: vec![Diagnostic {
+                code: Some(NumberOrString::String("AL0132".into())),
+                message: "Missing field".into(),
+                ..Default::default()
+            }],
+            compiled_buffer: None,
+            deferred: None,
+        },
+    );
+
+    // Fill the client channel and stop reading. The first pass has merged
+    // AL0132 but cannot record this URI until the notification goes out.
+    let running = server.project_semantic_running.lock().await;
+    // A cold dependency index would schedule a second, unrelated publish.
+    server
+        .workspace
+        .get_or_build_dependency_source_index()
+        .unwrap();
+    server.client.log_message(MessageType::LOG, "hold").await;
+    let first = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { diagnostics::publish_workspace_diagnostics(&server).await }
+    });
+    let limit = Duration::from_secs(10);
+    timeout(limit, async {
+        while server.workspace.diagnostic_publication.try_lock().is_ok() {
+            assert!(!first.is_finished(), "first send did not block");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(state.published_uris.lock().await.is_empty());
+    let refresh = publish_after_symbol_refresh(&server.workspace, &server.client, &state);
+    tokio::pin!(refresh);
+    assert!(futures::poll!(&mut refresh).is_pending());
+    assert!(state.semantic_cache.lock().await.contains_key(&uri));
+
+    assert_eq!(socket.next().await.unwrap().method(), "window/logMessage");
+    let report = timeout(limit, socket.next()).await.unwrap().unwrap();
+    assert_eq!(report.params().unwrap()["diagnostics"][0]["code"], "AL0132");
+    timeout(limit, first).await.unwrap().unwrap();
+    timeout(limit, refresh).await.unwrap();
+    assert!(server.project_semantic_task.lock().await.is_some());
+    assert!(state.published_uris.lock().await.contains(&uri));
+    assert!(state.semantic_cache.lock().await.is_empty());
+
+    // Keep the retry behind the compiler permit. Even if it never succeeds,
+    // the scheduled native preview alone must withdraw the obsolete error.
+    let clear = timeout(limit, socket.next()).await.unwrap().unwrap();
+    assert_eq!(clear.method(), "textDocument/publishDiagnostics");
+    assert_eq!(clear.params().unwrap()["uri"], uri.as_str());
+    assert_eq!(clear.params().unwrap()["diagnostics"], json!([]));
+    drop(running);
+}
+
+#[tokio::test]
 async fn successful_reindex_reapplies_unsaved_open_documents_at_commit() {
     let root = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(

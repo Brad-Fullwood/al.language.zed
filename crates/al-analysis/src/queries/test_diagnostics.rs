@@ -31,8 +31,8 @@ pub enum DiagnosticSeverity {
 pub struct TestDiagnostic {
     /// Absolute file path containing the test procedure.
     pub file: String,
-    /// 1-based line of the procedure declaration, or `None` when the run
-    /// results name a test the static discovery did not see.
+    /// 1-based declaration line, or `None` when discovery cannot identify
+    /// a unique test procedure for this result.
     ///
     /// A numeric sentinel does not survive the LSP boundary: `line` is 1-based
     /// and the conversion subtracts one, so both `0` and `1` became LSP line 0
@@ -57,8 +57,10 @@ pub fn results_to_diagnostics_with_codeunits(
     results: &[TestCodeunitResult],
     codeunits: &[TestCodeunit],
 ) -> Vec<TestDiagnostic> {
-    let discovered_by_id: std::collections::HashMap<i32, &TestCodeunit> =
-        codeunits.iter().map(|cu| (cu.id, cu)).collect();
+    let mut discovered_by_id = std::collections::HashMap::<_, Vec<_>>::new();
+    for cu in codeunits {
+        discovered_by_id.entry(cu.id).or_default().push(cu);
+    }
     results_to_diagnostics_inner(results, &discovered_by_id)
 }
 
@@ -82,14 +84,38 @@ pub fn results_to_diagnostics(
     Ok(results_to_diagnostics_with_codeunits(results, &discovered))
 }
 
+// Discovery already decoded AL quotes. A recording can contain either the
+// decoded name or its source spelling. Neither spelling breaks a tie.
+fn unique_named<'a, T>(
+    recorded: &str,
+    candidates: impl Iterator<Item = (&'a str, T)>,
+) -> Option<T> {
+    let decoded = al_syntax::clean_identifier_text(recorded).filter(|name| name != recorded);
+    let mut matches = candidates.filter(|(name, _)| {
+        name.is_identifier(recorded)
+            || decoded
+                .as_deref()
+                .is_some_and(|other| name.is_identifier(other))
+    });
+    let (_, value) = matches.next()?;
+    matches.next().is_none().then_some(value)
+}
+
 fn results_to_diagnostics_inner(
     results: &[TestCodeunitResult],
-    discovered_by_id: &std::collections::HashMap<i32, &TestCodeunit>,
+    discovered_by_id: &std::collections::HashMap<i32, Vec<&TestCodeunit>>,
 ) -> Vec<TestDiagnostic> {
     let mut diagnostics = Vec::new();
 
     for result in results {
-        let cu_info = discovered_by_id.get(&result.id);
+        // The runner can supply the numeric ID as the name. Only require a
+        // name match when multiple workspace objects share that ID.
+        let cu_info = discovered_by_id
+            .get(&result.id)
+            .and_then(|units| match units.as_slice() {
+                [cu] => Some(*cu),
+                _ => unique_named(&result.name, units.iter().map(|cu| (cu.name.as_str(), *cu))),
+            });
 
         for method in &result.methods {
             if method.status == TestStatus::Pass {
@@ -100,11 +126,10 @@ fn results_to_diagnostics_inner(
             // discovery (added since the last index, or a file whose parse
             // failed) has no line. Say so rather than pick one.
             let (file, line) = if let Some(cu) = cu_info {
-                let proc_line = cu
-                    .tests
-                    .iter()
-                    .find(|p| p.name.is_identifier(&method.name))
-                    .map(|p| p.line);
+                let proc_line = unique_named(
+                    &method.name,
+                    cu.tests.iter().map(|p| (p.name.as_str(), p.line)),
+                );
                 (cu.file.clone(), proc_line)
             } else {
                 (String::new(), None)
@@ -237,6 +262,100 @@ mod tests {
             Some(11),
             "line 10 is the [Test] attribute, line 11 is the procedure"
         );
+    }
+
+    #[test]
+    fn recorded_names_resolve_across_codeunits_and_line_endings() {
+        for newline in ["\n", "\r\n"] {
+            let workspace = Workspace::new();
+            for (id, name) in [(50100, "First"), (50101, "Second")] {
+                workspace.file_index.add_file(
+                    format!("/src/{name}.al").into(),
+                    format!(
+                        r#"codeunit {id} "{name}"
+{{
+    Subtype = Test;
+    [Test]
+    procedure "Vérify ""Total"""()
+    begin
+    end;
+    [Test]
+    procedure """"""()
+    begin
+    end;
+}}"#
+                    )
+                    .replace('\n', newline),
+                );
+            }
+            let results = [
+                make_result(
+                    50100,
+                    "First",
+                    vec![("Vérify \"Total\"", TestStatus::Pass, None)],
+                ),
+                make_result(
+                    50101,
+                    "50101",
+                    vec![
+                        (
+                            r#""VÉRIFY ""Total""""#,
+                            TestStatus::Fail,
+                            Some("wrong total"),
+                        ),
+                        ("Missing", TestStatus::Skip, None),
+                        // Two literal quotes are already decoded in this recording.
+                        ("\"\"", TestStatus::Fail, None),
+                    ],
+                ),
+            ];
+            let diags = results_to_diagnostics(&results, &workspace).unwrap();
+            assert_eq!(diags.len(), 3);
+            assert_eq!(diags[0].file, "/src/Second.al");
+            assert_eq!(diags[0].line, Some(5));
+            assert_eq!(diags[0].message, "wrong total");
+            assert_eq!(diags[1].file, "/src/Second.al");
+            assert_eq!(diags[1].line, None);
+            assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
+            assert_eq!(diags[2].file, "/src/Second.al");
+            assert_eq!(diags[2].line, Some(9));
+        }
+    }
+
+    #[test]
+    fn repeated_ids_and_procedures_never_choose_by_discovery_order() {
+        use crate::queries::tests::TestProcedure;
+
+        let procedure = |line| TestProcedure {
+            name: "Check".into(),
+            line,
+            handler_functions: vec![],
+        };
+        let unit = |name: &str, tests| TestCodeunit {
+            id: 50100,
+            name: name.into(),
+            file: format!("/src/{name}.al"),
+            tests,
+            test_initializers: vec![],
+            test_cleanups: vec![],
+        };
+        let mut units = [
+            unit("Álpha Tests", vec![procedure(7)]),
+            unit("Beta", vec![procedure(12), procedure(18)]),
+        ];
+        let results = [r#""álpha Tests""#, "Beta", "Unknown"]
+            .map(|name| make_result(50100, name, vec![("Check", TestStatus::Fail, None)]));
+        for _ in 0..2 {
+            let diags = results_to_diagnostics_with_codeunits(&results, &units);
+            assert_eq!(diags.len(), 3);
+            assert_eq!(diags[0].file, "/src/Álpha Tests.al");
+            assert_eq!(diags[0].line, Some(7));
+            assert_eq!(diags[1].file, "/src/Beta.al");
+            assert_eq!(diags[1].line, None);
+            assert!(diags[2].file.is_empty());
+            assert_eq!(diags[2].line, None);
+            units.reverse();
+        }
     }
 
     #[test]

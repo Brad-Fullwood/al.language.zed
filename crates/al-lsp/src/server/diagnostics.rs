@@ -77,6 +77,9 @@ pub(crate) struct DiagnosticPublicationState {
     /// The first initialization can preview saved reports. The receiver
     /// completes when the indexed pass finishes checking those reports.
     pub(crate) startup: Option<(Arc<StartupPass>, oneshot::Receiver<()>)>,
+    /// Reindex has no startup compiler task. Borrow the running server only
+    /// when a generation is published, including after a download prompt.
+    pub(super) reindex: std::sync::Weak<AlServer>,
 }
 
 struct Preview {

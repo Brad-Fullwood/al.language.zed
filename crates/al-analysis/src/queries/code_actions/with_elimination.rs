@@ -873,6 +873,7 @@ mod tests {
                 return_type: None,
                 attributes: vec![],
                 is_local: false,
+                is_internal: false,
             });
             entry
         };
@@ -973,6 +974,7 @@ mod tests {
             return_type: None,
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         });
         ws.symbols.add_entries(&[table]);
         for (i, statement) in [

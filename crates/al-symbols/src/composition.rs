@@ -299,6 +299,7 @@ mod tests {
                     return_type: Some("Text".into()),
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 }],
             ),
             make_table_ext(
@@ -317,6 +318,7 @@ mod tests {
                     return_type: Some("Boolean".into()),
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 }],
             ),
             make_table_ext(
@@ -816,6 +818,7 @@ mod tests {
                 return_type: Some("Decimal".into()),
                 attributes: Vec::new(),
                 is_local: false,
+                is_internal: false,
             }],
         )];
 
@@ -836,6 +839,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 }],
             ));
         }
@@ -978,6 +982,7 @@ mod tests {
                 return_type: None,
                 attributes: Vec::new(),
                 is_local: false,
+                is_internal: false,
             }];
 
             if workspace_first {

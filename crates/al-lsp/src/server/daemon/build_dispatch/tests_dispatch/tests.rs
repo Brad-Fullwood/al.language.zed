@@ -741,6 +741,7 @@ fn package_codeunit(id: i32, name: &str, test: bool) -> al_symbols::SymbolEntry 
         parameters: Vec::new(),
         return_type: None,
         is_local: false,
+        is_internal: false,
     };
     let mut methods = vec![method("Helper", &[])];
     let mut properties = Vec::new();

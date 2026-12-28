@@ -1055,6 +1055,7 @@ mod tests {
                 arguments: vec!["false".to_string(), "false".to_string()],
             }],
             is_local: false,
+            is_internal: false,
         }
     }
 
@@ -1065,6 +1066,7 @@ mod tests {
             return_type: None,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }
     }
 

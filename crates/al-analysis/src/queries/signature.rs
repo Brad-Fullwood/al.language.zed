@@ -491,7 +491,9 @@ fn declared_signatures(
                 object
                     .methods
                     .iter()
-                    .filter(|method| !method.is_local && method.name.is_identifier(name))
+                    .filter(|method| {
+                        !method.is_local && !method.is_internal && method.name.is_identifier(name)
+                    })
                     .map(|method| build_signature_info_from_method(method, active)),
             );
         }
@@ -866,6 +868,7 @@ mod tests {
             return_type: return_type.map(|s| s.to_string()),
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         }
     }
 
@@ -1056,12 +1059,21 @@ codeunit 50111 Caller
         let ws = Workspace::new();
         let mut local = make_method("Lookup", vec!["Hidden"], None);
         local.is_local = true;
+        let mut internal = make_method("Lookup", vec!["PrivateKey", "Scope"], None);
+        internal.is_internal = true;
+        let mut internal_only = make_method("PrivateLookup", vec!["Key"], None);
+        internal_only.is_internal = true;
         let entry = |kind, method| al_symbols::SymbolEntry {
             kind,
             id: 50122,
             name: "Buffer".into(),
             package: "Example".into(),
-            methods: vec![method, local.clone()],
+            methods: vec![
+                method,
+                local.clone(),
+                internal.clone(),
+                internal_only.clone(),
+            ],
             ..Default::default()
         };
         ws.symbols.add_entries(&[
@@ -1077,13 +1089,18 @@ codeunit 50111 Caller
         let result = at_marker(&ws, "codeunit 50110 C\n{\n    procedure P(Buf: Record Buffer)\n    begin\n        Buf.Lookup(|);\n    end;\n}").unwrap();
         assert_eq!(result.signatures.len(), 1, "{result:?}");
         assert_eq!(result.signatures[0].label, "Lookup(CorrectTable: Text)");
+        assert!(at_marker(
+            &ws,
+            "codeunit 50110 C { procedure P(Buf: Record Buffer) begin Buf.PrivateLookup(|); end; }"
+        )
+        .is_none());
     }
 
     #[test]
     fn only_accessible_workspace_overloads_are_shown() {
         let ws = Workspace::new();
         ws.file_index.add_file("/test/worker.al".into(),
-            "codeunit 50101 Worker\n{\n    local procedure Act(Secret: Text) begin end;\n    procedure Act(Preview: Boolean) begin end;\n    procedure Act(Amount: Decimal) begin end;\n}".into());
+            "codeunit 50101 Worker\n{\n    local procedure Act(Secret: Text) begin end;\n    procedure Act(Preview: Boolean) begin end;\n    internal procedure Act(Amount: Decimal) begin end;\n}".into());
         let result = at_marker(&ws, "codeunit 50102 C\n{\n    procedure P(W: Codeunit Worker)\n    begin\n        W.Act(|);\n    end;\n}").unwrap();
         assert_eq!(result.signatures.len(), 2, "{result:?}");
         assert!(!result.signatures.iter().any(|s| s.label.contains("Secret")));
@@ -1245,6 +1262,7 @@ codeunit 50111 Caller
             return_type: Some("Boolean".to_string()),
             attributes: vec![],
             is_local: false,
+            is_internal: false,
         };
         let s = build_signature_info_from_method(&m, 0);
 

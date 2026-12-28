@@ -300,7 +300,7 @@ fn detect_obsolete_transitions(
         for method in current_entry
             .methods
             .iter()
-            .filter(|method| !method.is_local)
+            .filter(|method| !method.is_local && !method.is_internal)
         {
             let newly_obsolete = method
                 .attributes
@@ -481,6 +481,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             is_local: false,
+            is_internal: false,
         }
     }
 
@@ -547,6 +548,26 @@ mod tests {
             "{:?}",
             migration[0]
         );
+    }
+
+    #[test]
+    fn obsolete_internal_overloads_do_not_generate_upgrade_warnings() {
+        let app = |internal_obsolete, public_obsolete| {
+            let mut internal = method("Process", "Integer", internal_obsolete);
+            internal.is_internal = true;
+            [make_codeunit(
+                "Batch",
+                vec![internal, method("Process", "Text", public_obsolete)],
+            )]
+        };
+        let baseline = app(false, false);
+        let hidden = upgrade_report_checked(&baseline, &app(true, false)).unwrap();
+        assert!(hidden.is_empty(), "{hidden:?}");
+
+        let mixed = upgrade_report_checked(&baseline, &app(true, true)).unwrap();
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert_eq!(mixed[0].kind, UpgradeIssueKind::ObsoleteSymbol);
+        assert_eq!(mixed[0].member.as_deref(), Some("Process"));
     }
 
     #[test]

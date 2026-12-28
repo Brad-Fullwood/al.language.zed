@@ -868,7 +868,7 @@ fn methods_json(
         .enumerate()
         .filter(|(_, mth)| !mth.is_local || is_event_publisher(mth))
         .map(|(index, mth)| {
-            let is_internal = internal.get(index) == Some(&true);
+            let is_internal = mth.is_internal || internal.get(index) == Some(&true);
             method_json(mth, owner.id, is_internal, owner.kind, resolver)
         })
         .collect()

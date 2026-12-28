@@ -625,22 +625,6 @@ fn search_workspace_files_for_member(
             }
 
             let object_text = object.text(&source.text);
-            let receivers = declared_receivers(node, &source.text, |type_text| {
-                type_target_matches(type_text, object_lower.as_str(), kind)
-            });
-            // A receiver this object declares as something else is a known
-            // non-use: `Cust.Picture` with `Cust: Record Customer` does not
-            // read Vendor.Picture, and `Terms: Record "Payment Terms"` is not
-            // page "Payment Terms".
-            let mut other_receivers = declared_receivers(node, &source.text, |_| true);
-            other_receivers.retain(|name| !receivers.contains(name));
-            let rules_out = |reference: &tree_sitter::Range| {
-                receiver_of(&source.text, reference.start_byte)
-                    .is_some_and(|receiver| other_receivers.contains(&receiver.identifier_key()))
-            };
-            if refs.iter().all(rules_out) {
-                continue;
-            }
             let declares_target = (object.info.name.identifier_key() == object_lower
                 && kind_allows(kind, object.kind))
                 || (extends_target(object_text, &object_lower)
@@ -652,36 +636,60 @@ fn search_workspace_files_for_member(
                 && source_table_of(object_text)
                     .is_some_and(|table| table.identifier_key() == object_lower);
 
-            let bound = refs.iter().any(|reference| {
-                match receiver_of(&source.text, reference.start_byte) {
-                    Some(receiver) => {
-                        let lower = receiver.identifier_key();
-                        lower == object_lower
-                        || receivers.contains(&lower)
-                        // `Rec`/`xRec` inside the target object (or an
-                        // extension of it, or a page bound to it) refer to
-                        // the target itself.
-                        || ((declares_target || source_table_target)
-                            && matches!(lower.as_str(), "rec" | "xrec"))
-                    }
-                    // Unqualified use binds to the enclosing object, or to the
-                    // page's source table when the file has one.
-                    None => declares_target || source_table_target,
-                }
-            });
-
-            // What the object does with the member: a write outweighs a call,
-            // and a call a read. The declaration itself is not a use.
-            let use_type = refs
+            // Resolve at the use: two procedures can give the same local
+            // different types, and a parameter can shadow a global.
+            let resolver = al_syntax::TypeResolver::new(&source.tree, &source.text);
+            let mut declaration = false;
+            let best = refs
                 .iter()
-                .filter(|reference| !rules_out(reference))
-                .filter_map(|reference| use_of(node, &source.text, reference))
-                .max_by_key(|use_type| match use_type {
-                    ImpactType::Write => 3,
-                    ImpactType::Call => 2,
-                    ImpactType::Filter => 1,
-                    _ => 0,
+                .filter_map(|reference| {
+                    let Some(use_type) = use_of(node, &source.text, reference) else {
+                        declaration = true;
+                        return None;
+                    };
+                    let bound = if let Some(receiver) =
+                        receiver_of(node, &source.text, reference.start_byte)
+                    {
+                        let position =
+                            al_syntax::ts_range_to_syntax(reference, source.text.as_bytes()).start;
+                        match resolver
+                            .resolve_type(&receiver, position)
+                            .as_ref()
+                            .and_then(|v| receiver_matches(v, object_name, kind))
+                        {
+                            Some(false) => return None,
+                            Some(true) => true,
+                            None => {
+                                receiver.is_identifier(object_name)
+                                    || ((declares_target || source_table_target)
+                                        && matches!(
+                                            receiver.identifier_key().as_str(),
+                                            "rec" | "xrec"
+                                        ))
+                            }
+                        }
+                    } else {
+                        declares_target || source_table_target
+                    };
+                    Some((bound, use_type))
+                })
+                // An unresolved write must not promote a confirmed read to a write.
+                .max_by_key(|(bound, use_type)| {
+                    (
+                        *bound,
+                        match use_type {
+                            ImpactType::Write => 3,
+                            ImpactType::Call => 2,
+                            ImpactType::Filter => 1,
+                            _ => 0,
+                        },
+                    )
                 });
+            if best.is_none() && !(declares_target && declaration) {
+                continue;
+            }
+            let bound = declares_target || best.is_some_and(|(bound, _)| bound);
+            let use_type = best.map(|(_, use_type)| use_type);
             let impact_type = if declares_target {
                 ImpactType::Declares
             } else if source_table_target && use_type.is_none_or(|t| t == ImpactType::Read) {
@@ -762,10 +770,10 @@ pub(super) fn use_of(
     if is_field_declaration_name(text, reference.start_byte) {
         return None;
     }
-    if let Some((_, use_type)) = field_argument_call(text, reference.start_byte) {
+    if let Some((_, use_type)) = field_argument_call(root, text, reference.start_byte) {
         return Some(use_type);
     }
-    let after = text.get(reference.end_byte..)?.trim_start();
+    let after = al_syntax::context::after_trivia(text.get(reference.end_byte..)?);
     Some(if after.starts_with('(') {
         ImpactType::Call
     } else if [":=", "+=", "-=", "*=", "/="]
@@ -915,55 +923,38 @@ fn extends_target(text: &str, object_lower: &str) -> bool {
     name.identifier_key() == object_lower
 }
 
-/// Lower-cased names of the variables and parameters declared under `root`
-/// whose type text satisfies `accepts` (e.g. `Cust` for `Cust: Record
-/// Customer` when it accepts `Record Customer`).
-fn declared_receivers(
-    root: tree_sitter::Node<'_>,
-    text: &str,
-    accepts: impl Fn(&str) -> bool,
-) -> std::collections::HashSet<String> {
-    let source = text.as_bytes();
-    let mut names = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if matches!(node.kind(), "regular_variable_declaration" | "parameter") {
-            let targets = node
-                .child_by_field_name("type")
-                .and_then(|type_node| type_node.utf8_text(source).ok())
-                .map(&accepts)
-                .unwrap_or(false);
-            if targets {
-                let mut cursor = node.walk();
-                for name in node.children_by_field_name("name", &mut cursor) {
-                    if let Ok(text) = name.utf8_text(source) {
-                        names.insert(text.unquote_identifier().identifier_key());
-                    }
+/// A resolved implicit record can confirm a use (e.g. TableNo in OnRun).
+/// Only explicit bindings rule out the enclosing object and SourceTable fallback.
+fn receiver_matches(
+    variable: &al_syntax::VariableDecl,
+    object_name: &str,
+    kind: Option<ObjectKind>,
+) -> Option<bool> {
+    use al_syntax::VariableScope;
+    if matches!(
+        variable.scope,
+        VariableScope::SelfImplicit | VariableScope::TriggerImplicit
+    ) {
+        return (variable.type_name.eq_ignore_ascii_case("Record")
+            && kind_allows(kind, ObjectKind::Table)
+            && variable
+                .type_subtype
+                .as_deref()
+                .is_some_and(|table| table.is_identifier(object_name)))
+        .then_some(true);
+    }
+    Some(
+        keyword_allows(&variable.type_name, kind)
+            && variable.type_subtype.as_deref().is_some_and(|subtype| {
+                if variable.subtype_is_qualified {
+                    al_syntax::name_without_namespace(subtype)
+                        .unquote_identifier()
+                        .is_identifier(object_name)
+                } else {
+                    subtype.is_identifier(object_name)
                 }
-            }
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-    }
-    names
-}
-
-/// Whether an AL type string such as `Record "Sales Header"` or `Codeunit Foo`
-/// targets `object_lower`.
-fn type_target_matches(type_text: &str, object_lower: &str, kind: Option<ObjectKind>) -> bool {
-    let trimmed = type_text.trim();
-    let Some((keyword, rest)) = trimmed.split_once(char::is_whitespace) else {
-        return false;
-    };
-    if !keyword_allows(keyword, kind) {
-        return false;
-    }
-    let target = rest.trim();
-    let target = target
-        .strip_prefix('"')
-        .and_then(|inner| inner.split('"').next())
-        .unwrap_or_else(|| target.split_whitespace().next().unwrap_or(""));
-    target.identifier_key() == object_lower
+            }),
+    )
 }
 
 /// Record methods whose first argument names a field, and what the call
@@ -984,8 +975,13 @@ const FIELD_ARGUMENT_METHODS: &[(&str, ImpactType)] = &[
 
 /// When the name at `offset` is the first argument of `Receiver.Method(`
 /// and the method takes a field there, the receiver and the use.
-fn field_argument_call(text: &str, offset: usize) -> Option<(String, ImpactType)> {
-    let before = text.get(..offset)?.trim_end().strip_suffix('(')?.trim_end();
+fn field_argument_call(
+    root: tree_sitter::Node<'_>,
+    text: &str,
+    offset: usize,
+) -> Option<(String, ImpactType)> {
+    let before = before_trivia(root, text.get(..offset)?).strip_suffix('(')?;
+    let before = before_trivia(root, before);
     let start = before
         .char_indices()
         .rev()
@@ -995,36 +991,42 @@ fn field_argument_call(text: &str, offset: usize) -> Option<(String, ImpactType)
     let (_, use_type) = FIELD_ARGUMENT_METHODS
         .iter()
         .find(|(name, _)| name.is_identifier(method))?;
-    Some((receiver_before(text, start)?, *use_type))
+    Some((receiver_before(root, text, start)?, *use_type))
 }
 
 /// The record a member at `offset` belongs to: the receiver before its
 /// `.`, or the receiver of the record method it is the field argument of.
-fn receiver_of(text: &str, offset: usize) -> Option<String> {
-    receiver_before(text, offset).or_else(|| field_argument_call(text, offset).map(|(r, _)| r))
+fn receiver_of(root: tree_sitter::Node<'_>, text: &str, offset: usize) -> Option<String> {
+    receiver_before(root, text, offset)
+        .or_else(|| field_argument_call(root, text, offset).map(|(r, _)| r))
+}
+
+/// Backward counterpart of after_trivia. Use the parsed comment ranges so
+/// delimiters inside quoted identifiers and strings remain part of the token.
+fn before_trivia<'a>(root: tree_sitter::Node<'_>, mut prefix: &'a str) -> &'a str {
+    loop {
+        let code = prefix.trim_end();
+        if !code.ends_with("*/") && !prefix[code.len()..].contains(['\r', '\n']) {
+            return code;
+        }
+        // Documentation comments can have nested text and tag nodes.
+        let last = root.descendant_for_byte_range(code.len().saturating_sub(1), code.len());
+        let Some(comment) = std::iter::successors(last, |node| node.parent())
+            .find(|node| node.kind() == "comment" && node.start_byte() < code.len())
+        else {
+            return code;
+        };
+        prefix = &code[..comment.start_byte()];
+    }
 }
 
 /// The receiver identifier immediately preceding the `.` before `offset`, if
 /// the occurrence at `offset` is a member access.
-fn receiver_before(text: &str, offset: usize) -> Option<String> {
-    let before = text.get(..offset)?.trim_end();
-    let before = before.strip_suffix('.')?;
-    let before = before.trim_end();
-    if let Some(stripped) = before.strip_suffix('"') {
-        let open = stripped.rfind('"')?;
-        return Some(stripped[open + 1..].to_string());
-    }
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
-        .map_or(0, |(index, c)| index + c.len_utf8());
-    let receiver = &before[start..];
-    if receiver.is_empty() {
-        None
-    } else {
-        Some(receiver.to_string())
-    }
+fn receiver_before(root: tree_sitter::Node<'_>, text: &str, offset: usize) -> Option<String> {
+    let before = before_trivia(root, text.get(..offset)?).strip_suffix('.')?;
+    let before = before_trivia(root, before);
+    let receiver = al_syntax::context::extract_last_identifier(before);
+    (!receiver.is_empty()).then(|| receiver.replace("\"\"", "\""))
 }
 
 #[cfg(test)]
@@ -1041,10 +1043,12 @@ mod tests {
         for sep in ["\u{a0}", "\u{a7}"] {
             let text = format!("x{sep}Cust.SetRange(\"Name\", 1)");
             let name = text.find("\"Name\"").unwrap();
-            let call = field_argument_call(&text, name).map(|(receiver, _)| receiver);
+            let tree = al_syntax::AlParser::parse_quick(&text).tree;
+            let call =
+                field_argument_call(tree.root_node(), &text, name).map(|(receiver, _)| receiver);
             assert_eq!(call, Some("Cust".to_string()));
             assert_eq!(
-                receiver_before(&text, text.find("SetRange").unwrap()),
+                receiver_before(tree.root_node(), &text, text.find("SetRange").unwrap()),
                 Some("Cust".to_string())
             );
 
@@ -1059,6 +1063,136 @@ mod tests {
             parse_symbol(r#""Cust ""Main"" Rec"."Name""""#),
             ("Cust \"Main\" Rec".to_string(), Some("Name\"".to_string()))
         );
+    }
+
+    #[test]
+    fn qualified_impact_resolves_each_local_and_parameter_at_its_use() {
+        let ws = workspace_with_files(vec![
+            (
+                "/proj/Sales.al",
+                r#"table 50100 "Sales Line" { fields { field(1; "Unit Cost"; Decimal) {} } }"#,
+            ),
+            (
+                "/proj/Purchase.al",
+                r#"table 50101 "Purchase Line" { fields { field(1; "Unit Cost"; Decimal) {} } }"#,
+            ),
+            (
+                "/proj/Mixed.al",
+                r#"codeunit 50110 Mixed {
+                procedure Sales()
+                var "Line Buffer": Record "Sales Line";
+                begin Message('%1', "Line Buffer"."Unit Cost"); end;
+                procedure Purch("Line Buffer": Record "Purchase Line")
+                begin "Line Buffer"."Unit Cost" := 42; end;
+            }"#,
+            ),
+            (
+                "/proj/Purch.al",
+                r#"codeunit 50111 Purchases {
+                var Line: Record "Sales Line";
+                procedure UpdateCost(Line: Record "Purchase Line")
+                begin Line.Validate("Unit Cost", 1); end;
+            }"#,
+            ),
+            (
+                "/proj/Noise.al",
+                r#"codeunit 50112 Noise {
+                procedure Log()
+                begin
+                    // Line."Unit Cost"
+                    Message('Line."Unit Cost"');
+                end;
+            }"#,
+            ),
+        ]);
+        let sales = impact(&ws, r#""Sales Line"."Unit Cost""#).unwrap();
+        assert_eq!(sales.len(), 2, "{sales:?}");
+        assert_eq!(types_of(&sales, "Sales Line"), [ImpactType::Declares]);
+        assert_eq!(types_of(&sales, "Mixed"), [ImpactType::Read]);
+        assert!(sales.iter().all(|r| r.confidence == ImpactConfidence::High));
+
+        let purchase = impact(&ws, r#""Purchase Line"."Unit Cost""#).unwrap();
+        assert_eq!(purchase.len(), 3, "{purchase:?}");
+        assert_eq!(types_of(&purchase, "Purchase Line"), [ImpactType::Declares]);
+        assert_eq!(types_of(&purchase, "Mixed"), [ImpactType::Write]);
+        assert_eq!(types_of(&purchase, "Purchases"), [ImpactType::Write]);
+        assert!(purchase
+            .iter()
+            .all(|r| r.confidence == ImpactConfidence::High));
+    }
+
+    #[test]
+    fn table_no_on_run_write_outranks_a_bound_read() {
+        for statement in [
+            "Rec.Name := C.Name;",
+            "Rec. /* destination */ Name := C.Name;",
+            "Rec /* receiver */ .Name := C.Name;",
+            "Rec // receiver\n . // destination\n Name := C.Name;",
+            "Rec./* one */ /* two */ Name /* assignment */ := C.Name;",
+            "Rec. /* method */ Validate /* call */ ( /* field */ Name, C.Name);",
+        ] {
+            let source = format!(
+                r#"codeunit 50100 CopyCustomer
+{{
+    TableNo = Customer;
+    trigger OnRun()
+    var
+        C: Record Customer;
+    begin
+        {statement}
+    end;
+}}"#
+            );
+            let ws = workspace_with_files(vec![("/proj/CopyCustomer.al", &source)]);
+            let results = impact(&ws, "Customer.Name").unwrap();
+            assert_eq!(results.len(), 1, "{statement}: {results:?}");
+            assert_eq!(results[0].name, "CopyCustomer");
+            assert_eq!(results[0].impact_type, ImpactType::Write, "{statement}");
+            assert_eq!(results[0].confidence, ImpactConfidence::High, "{statement}");
+        }
+    }
+
+    #[test]
+    fn quoted_calls_exclude_other_declarations_but_keep_unknown_receivers() {
+        let ws = workspace_with_files(vec![
+            (
+                "/proj/Sales.al",
+                r#"codeunit 50120 "Sales Service" { procedure "Post Line"() begin end; }"#,
+            ),
+            (
+                "/proj/Purchase.al",
+                r#"codeunit 50121 "Purchase Service" { procedure "Post Line"() begin end; }"#,
+            ),
+            (
+                "/proj/Posting.al",
+                r#"codeunit 50114 Posting {
+                procedure DoSales("Post ""My"" Doc": Codeunit "Sales Service")
+                begin "Post ""My"" Doc"."Post Line"(); end;
+            }"#,
+            ),
+            (
+                "/proj/Unknown.al",
+                r#"codeunit 50115 Unknown {
+                procedure RunIt()
+                begin Service."Post Line"(); end;
+            }"#,
+            ),
+        ]);
+        let sales = impact(&ws, r#""Sales Service"."Post Line""#).unwrap();
+        assert_eq!(sales.len(), 3, "{sales:?}");
+        assert_eq!(types_of(&sales, "Posting"), [ImpactType::Call]);
+        assert!(sales
+            .iter()
+            .any(|r| r.name == "Posting" && r.confidence == ImpactConfidence::High));
+        let purchase = impact(&ws, r#""Purchase Service"."Post Line""#).unwrap();
+        assert_eq!(purchase.len(), 2, "{purchase:?}");
+        assert_eq!(
+            types_of(&purchase, "Purchase Service"),
+            [ImpactType::Declares]
+        );
+        assert!(purchase
+            .iter()
+            .any(|r| r.name == "Unknown" && r.confidence == ImpactConfidence::Low));
     }
 
     const LOYALTY_MGT: &str = r#"codeunit 50101 "Loyalty Mgt"
@@ -1359,6 +1493,7 @@ mod tests {
                     return_type: None,
                     attributes: Vec::new(),
                     is_local: false,
+                    is_internal: false,
                 }],
                 ..Default::default()
             });
@@ -1693,6 +1828,7 @@ codeunit 50101 "Ship Consumer"
             return_type: None,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);
@@ -1773,6 +1909,7 @@ codeunit 50101 "Ship Consumer"
             return_type: None,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);
@@ -1808,6 +1945,7 @@ codeunit 50101 "Ship Consumer"
                 ],
             }],
             is_local: false,
+            is_internal: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), subscriber]);
@@ -1839,6 +1977,7 @@ codeunit 50101 "Ship Consumer"
             return_type: None,
             attributes: Vec::new(),
             is_local: false,
+            is_internal: false,
         }];
         ws.symbols
             .add_entries(&[make_table(18, "Customer"), codeunit]);
