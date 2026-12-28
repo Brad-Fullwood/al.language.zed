@@ -111,6 +111,17 @@ and writes paths only inside the project it has loaded. See
 | `download-symbols` | `--project <dir> --source server\|nuget` | Download dependency symbols |
 | `authenticate [login\|status\|clear]` | `--tenant <tenant>` | BC / Entra authentication and cached-session management. `authenticate status --tenant <GUID>` reports only that tenant, and `authenticate clear --tenant <GUID>` clears only that tenant's cached sign-in. `authenticate clear` with no `--tenant` clears every tenant the project's launch configurations name. An empty `--tenant` is refused, and so is a daemon `authenticate` request whose `cmd` is not `login`, `status` or `clear` or whose `tenant` is blank or not a string. `authenticate login` needs `--tenant <GUID>` and passes the tenant guard (`--purpose` for a customer tenant, or `--ask-tenant` to type both, exit code 3 on refusal) |
 
+### Native manifest checks
+
+`pack-native --json` reports `AL0317` for a repeated property in the same
+JSON object, even if one spelling uses Unicode escapes. A comment at the
+first syntax error gives `AL1156`. Other JSON syntax errors give `ALN0100`.
+The duplicate and comment ranges use one-based UTF-16 columns. Fix syntax
+and field errors before checking for duplicates. Both native packaging
+commands limit `app.json` to 1 MiB. `pack-compiled` refuses the same three
+errors with `invalidManifest` and the diagnostic code, omitting manifest
+values and source locations.
+
 ### Compiled apps with generated AL
 
 Open an AL file and choose **AL: Build Compiled App (Require Bytecode)** to
@@ -175,6 +186,19 @@ in typed AL. `var` parameters and mixed declarations always require typed AL.
 Use **`--require-bytecode`** to refuse the entire build if any routine needs
 typed AL or if there are no compiled procedures. A page trigger also causes
 refusal, even when all codeunit procedures compile to instructions.
+
+Strict mode adds two numeric forms that default mode keeps in typed AL.
+
+- **Decimal** accepts the unqualified built-in `Abs` with one Decimal
+  expression, for example `Round(Abs(Actual - Target), 0.01)`. Integer
+  arguments are refused. A resolved local helper named `Abs` keeps its own
+  meaning. Avoid shadowing the built-in in callers.
+- **Integer** evaluates a `case` selector once. Use distinct signed Integer
+  literals in the range above, optionally grouped with commas. Nested
+  cases and an optional `else` are supported. Ranges, expressions as labels,
+  calls and loops inside the `case` are refused. A local helper containing
+  the entire `case` can be called in an expression. Each `case` consumes
+  one writable slot from the procedure budget.
 
 Strict mode also supports a limited Boolean return type. A procedure such as
 `Eligible(Quantity: Decimal; Minimum: Decimal): Boolean` can use
