@@ -29,6 +29,12 @@ pub(crate) struct InitControls {
     download_prompt: Arc<tokio::sync::Mutex<()>>,
     /// Held by each blocking source scan or package load, so at most one runs per server.
     pub(crate) index_build: Arc<tokio::sync::Mutex<()>>,
+    /// The generation revision also advances on every keystroke. Only disk
+    /// publications can obsolete a scan: open buffers are replayed at commit.
+    disk_revision: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) before_publish:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
     /// The gaps [`warn_incomplete_index`] last told the user about.
     shown_gaps: std::sync::Mutex<Vec<al_source::file_index::IndexGap>>,
     /// Tests hold the source scan here: two waits, one when it starts and
@@ -38,6 +44,13 @@ pub(crate) struct InitControls {
     /// How many source scans have started.
     #[cfg(test)]
     pub(crate) scans_started: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl InitControls {
+    /// Called under the generation write lock, alongside the disk update.
+    pub(crate) fn note_disk_publication(&self) {
+        self.disk_revision.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Clears the prompt flag when dropped, so an aborted or panicking prompt task frees the flag.
@@ -332,176 +345,73 @@ pub(crate) async fn initialize_workspace(
         })?),
     };
 
+    // Rediscover the project as well as its sources on a conflict. A manifest
+    // can change scan scope, preprocessor settings and packages together.
+    let mut retried = false;
+    let (project, loaded_packages) = loop {
+        let revision = controls.disk_revision.load(Ordering::Acquire);
+        let startup = diagnostic_state
+            .as_ref()
+            .and_then(|state| state.startup.as_ref())
+            .map(|(pass, _)| pass.as_ref());
+        let Some((project, indexes)) = stage_workspace_indexes(
+            &workspace,
+            workspace_root.as_deref(),
+            controls,
+            &client,
+            &session,
+            startup,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(pause) = controls.before_publish.get() {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            pause.send(resume).unwrap();
+            wait.await.unwrap();
+        }
+        if session_cancelled(&session) {
+            return Ok(());
+        }
+        if let Some(packages) =
+            publish_complete_generation(&workspace, controls, revision, indexes, project.clone())
+                .await
+        {
+            break (project, packages);
+        }
+        if retried {
+            return Err(WorkspaceInitError(
+                "Files continued changing during indexing. The current index was kept. Run al.reindex when changes settle.".into(),
+            ));
+        }
+        retried = true;
+    };
+    publish_ready(&init_state);
+    warn_incomplete_index(&workspace, &client, controls).await;
+
     // Asked after the startup diagnostics are out, since the editor may leave
     // the prompt open and the project needs no answer to be checked.
     let mut download_prompt = None;
-    let project = match workspace_root
-        .as_deref()
-        .map(al_project::project::find_project)
-        .transpose()
-    {
-        Ok(project) => project,
-        Err(e @ al_project::errors::DiscoveryError::NoProjectFound { .. }) => {
-            warn!(error = %e, "No AL project found (continuing without packages)");
-            client
-                .show_message(MessageType::INFO, format!("No AL project found: {e}"))
-                .await;
-            None
-        }
-        Err(error) => {
-            tracing::error!(%error, "AL project discovery failed");
-            let message = format!("AL workspace initialization failed: {error}");
-            client
-                .show_message(MessageType::ERROR, message.clone())
-                .await;
-            return Err(WorkspaceInitError(message));
-        }
-    };
-    match (workspace_root.as_deref(), project) {
-        (Some(root), Some(mut project)) => {
-            let symbol_config = workspace.config.read().await.clone();
-            if let Err(error) = project.apply_symbol_settings(&symbol_config) {
-                tracing::error!(%error, "configured symbol package folders could not be scanned");
-                let message = format!("AL workspace initialization failed: {error}");
-                client
-                    .show_message(MessageType::ERROR, message.clone())
-                    .await;
-                return Err(WorkspaceInitError(message));
-            }
-            info!(
-                name = %project.app_json.name,
-                packages = project.packages.len(),
-                "Found AL project"
-            );
-            // Read and write the shared dependency source summaries as the
-            // daemon and MCP server do. Without this every editor start parses
-            // every embedded .al file of the dependencies again.
-            crate::server::daemon::persist_dependency_source_summaries(&workspace, &project.root);
-
-            // A small workspace can finish parsing long before its dependency
-            // symbols load. Let a verified preview run through both stages.
-            // select! drops it (and any publication guard) before the index
-            // swap. A slow cache or client never delays readiness.
-            let staging = stage_project_indexes(root, &project, controls, &client, &session);
-            let indexes = if let Some((startup, _)) = diagnostic_state
-                .as_ref()
-                .and_then(|state| state.startup.as_ref())
+    if let Some(project) = project {
+        let deps = missing_dependencies(&project.all_dependencies(), &loaded_packages);
+        if !deps.is_empty() {
+            // A download into this folder would be refused, so the user is
+            // told why the symbols are missing instead of being asked.
+            if let Some(refusal) = refuse_symbol_download_into(&project.root, &project.packages_dir)
             {
-                tokio::pin!(staging);
-                tokio::select! {
-                    result = &mut staging => result,
-                    () = startup.show_while_indexing(&project) => staging.await,
-                }
+                let message = format!(
+                    "AL project has {} missing symbol package(s). {refusal}",
+                    deps.len()
+                );
+                client.show_message(MessageType::WARNING, message).await;
             } else {
-                staging.await
-            };
-            let Some(StagedIndexes {
-                staged_files,
-                staged_symbols,
-                loaded_packages,
-                failures,
-            }) = indexes?
-            else {
-                return Ok(());
-            };
-
-            // Signal readiness. For warm starts the package symbol index is
-            // already populated above; for cold starts (no cached packages
-            // yet) we signal early to avoid blocking on the prompt and load
-            // again after download completes. Publish the valid pre-download
-            // project generation first so requests released by the ready
-            // notification never observe a spurious "no active project".
-            publish_complete_generation(
-                &workspace,
-                staged_files,
-                &staged_symbols,
-                Some(project.clone()),
-                &loaded_packages,
-                failures,
-            )
-            .await;
-            publish_ready(&init_state);
-            warn_incomplete_index(&workspace, &client, controls).await;
-
-            let deps = missing_dependencies(&project.all_dependencies(), &loaded_packages);
-            if !deps.is_empty() {
-                // A download into this folder would be refused, so the user is
-                // told why the symbols are missing instead of being asked.
-                if let Some(refusal) =
-                    refuse_symbol_download_into(&project.root, &project.packages_dir)
-                {
-                    let message = format!(
-                        "AL project has {} missing symbol package(s). {refusal}",
-                        deps.len()
-                    );
-                    client.show_message(MessageType::WARNING, message).await;
-                } else {
-                    download_prompt = Some((project.clone(), deps));
-                }
+                download_prompt = Some((project.clone(), deps));
             }
-
-            log_source_availability(&project.packages);
         }
-        _ => {
-            let folders = controls
-                .source_folders
-                .get()
-                .cloned()
-                .unwrap_or_else(|| workspace_root.iter().cloned().collect());
-            let build_lock = controls.index_build.clone().lock_owned().await;
-            let (staged_files, count) = match tokio::task::spawn_blocking(move || {
-                let _build_lock = build_lock;
-                let staged = al_source::file_index::FileIndex::new();
-                staged
-                    .scan_folders_in(&folders, al_symbols::index_pool::index_pool().as_deref())
-                    .map(|(count, _)| (staged, count))
-            })
-            .await
-            {
-                Ok(Ok(staged)) => staged,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, "AL syntax-only workspace source scan failed");
-                    let message = format!(
-                        "AL workspace initialization failed; no partial source index was published: {error}"
-                    );
-                    client
-                        .show_message(MessageType::ERROR, message.clone())
-                        .await;
-                    return Err(WorkspaceInitError(message));
-                }
-                Err(error) => {
-                    let message = format!("AL workspace source-index worker failed: {error}");
-                    tracing::error!(%error, "AL workspace source-index worker failed");
-                    client
-                        .show_message(MessageType::ERROR, message.clone())
-                        .await;
-                    return Err(WorkspaceInitError(message));
-                }
-            };
-            if session_cancelled(&session) {
-                return Ok(());
-            }
-            if count > 0 {
-                info!(count, "Scanned workspace .al files");
-            }
 
-            let staged_symbols = al_symbols::SymbolIndex::new();
-            staged_symbols.load_runtime_enums();
-            publish_complete_generation(
-                &workspace,
-                staged_files,
-                &staged_symbols,
-                None,
-                &[],
-                Vec::new(),
-            )
-            .await;
-
-            // Signal readiness even without a project so request handlers
-            // don't block forever waiting for initialization.
-            publish_ready(&init_state);
-            warn_incomplete_index(&workspace, &client, controls).await;
-        }
+        log_source_availability(&project.packages);
     }
 
     if session_cancelled(&session) {
@@ -566,6 +476,130 @@ pub(crate) async fn initialize_workspace(
         }
     }
     Ok(())
+}
+
+async fn stage_workspace_indexes(
+    workspace: &Workspace,
+    workspace_root: Option<&Path>,
+    controls: &InitControls,
+    client: &Client,
+    session: &Option<LspSessionState>,
+    startup: Option<&diagnostics::StartupPass>,
+) -> Result<Option<(Option<al_project::project::AlProject>, StagedIndexes)>, WorkspaceInitError> {
+    let project = match workspace_root
+        .map(al_project::project::find_project)
+        .transpose()
+    {
+        Ok(project) => project,
+        Err(e @ al_project::errors::DiscoveryError::NoProjectFound { .. }) => {
+            warn!(error = %e, "No AL project found (continuing without packages)");
+            client
+                .show_message(MessageType::INFO, format!("No AL project found: {e}"))
+                .await;
+            None
+        }
+        Err(error) => {
+            tracing::error!(%error, "AL project discovery failed");
+            let message = format!("AL workspace initialization failed: {error}");
+            client
+                .show_message(MessageType::ERROR, message.clone())
+                .await;
+            return Err(WorkspaceInitError(message));
+        }
+    };
+    match (workspace_root, project) {
+        (Some(root), Some(mut project)) => {
+            let symbol_config = workspace.config.read().await.clone();
+            if let Err(error) = project.apply_symbol_settings(&symbol_config) {
+                tracing::error!(%error, "configured symbol package folders could not be scanned");
+                let message = format!("AL workspace initialization failed: {error}");
+                client
+                    .show_message(MessageType::ERROR, message.clone())
+                    .await;
+                return Err(WorkspaceInitError(message));
+            }
+            info!(
+                name = %project.app_json.name,
+                packages = project.packages.len(),
+                "Found AL project"
+            );
+            // Read and write the shared dependency source summaries as the
+            // daemon and MCP server do. Without this every editor start parses
+            // every embedded .al file of the dependencies again.
+            crate::server::daemon::persist_dependency_source_summaries(workspace, &project.root);
+
+            // A small workspace can finish parsing long before its dependency
+            // symbols load. Let a verified preview run through both stages.
+            // select! drops it (and any publication guard) before the index
+            // swap. A slow cache or client never delays readiness.
+            let staging = stage_project_indexes(root, &project, controls, client, session);
+            let indexes = if let Some(startup) = startup {
+                tokio::pin!(staging);
+                tokio::select! {
+                    result = &mut staging => result,
+                    () = startup.show_while_indexing(&project) => staging.await,
+                }
+            } else {
+                staging.await
+            };
+            Ok(indexes?.map(|indexes| (Some(project), indexes)))
+        }
+        _ => {
+            let folders = controls
+                .source_folders
+                .get()
+                .cloned()
+                .unwrap_or_else(|| workspace_root.into_iter().map(Path::to_owned).collect());
+            let build_lock = controls.index_build.clone().lock_owned().await;
+            let (staged_files, count) = match tokio::task::spawn_blocking(move || {
+                let _build_lock = build_lock;
+                let staged = al_source::file_index::FileIndex::new();
+                staged
+                    .scan_folders_in(&folders, al_symbols::index_pool::index_pool().as_deref())
+                    .map(|(count, _)| (staged, count))
+            })
+            .await
+            {
+                Ok(Ok(staged)) => staged,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "AL syntax-only workspace source scan failed");
+                    let message = format!(
+                        "AL workspace initialization failed; no partial source index was published: {error}"
+                    );
+                    client
+                        .show_message(MessageType::ERROR, message.clone())
+                        .await;
+                    return Err(WorkspaceInitError(message));
+                }
+                Err(error) => {
+                    let message = format!("AL workspace source-index worker failed: {error}");
+                    tracing::error!(%error, "AL workspace source-index worker failed");
+                    client
+                        .show_message(MessageType::ERROR, message.clone())
+                        .await;
+                    return Err(WorkspaceInitError(message));
+                }
+            };
+            if session_cancelled(session) {
+                return Ok(None);
+            }
+            if count > 0 {
+                info!(count, "Scanned workspace .al files");
+            }
+
+            let staged_symbols = al_symbols::SymbolIndex::new();
+            staged_symbols.load_runtime_enums();
+            Ok(Some((
+                None,
+                StagedIndexes {
+                    staged_files,
+                    staged_symbols,
+                    loaded_packages: Vec::new(),
+                    failures: Vec::new(),
+                },
+            )))
+        }
+    }
 }
 
 async fn reset_index_diagnostics(
@@ -765,15 +799,21 @@ async fn load_caches_from_disk(
 
 async fn publish_complete_generation(
     workspace: &Workspace,
-    staged_files: al_source::file_index::FileIndex,
-    staged_symbols: &al_symbols::SymbolIndex,
+    controls: &InitControls,
+    revision: u64,
+    indexes: StagedIndexes,
     project: Option<al_project::project::AlProject>,
-    packages: &[al_symbols::model::SymbolPackage],
-    failures: Vec<al_symbols::PackageLoadFailure>,
-) {
-    // didOpen and didChange take the same write guard, so editor overlays
-    // cannot advance until publication finishes.
+) -> Option<Vec<al_symbols::model::SymbolPackage>> {
     let _publication = workspace.generation_lock.write().await;
+    if controls.disk_revision.load(Ordering::Acquire) != revision {
+        return None;
+    }
+    let StagedIndexes {
+        staged_files,
+        staged_symbols,
+        loaded_packages,
+        failures,
+    } = indexes;
     // The project guard is taken before the first index swap, so the mutation
     // sequence below contains no await point. `al.reindex` aborts any previous
     // reindex task, and an await between swapping the file and symbol indexes
@@ -799,10 +839,11 @@ async fn publish_complete_generation(
     }
 
     workspace.file_index.replace_with(staged_files);
-    workspace.symbols.replace_with(staged_symbols);
+    workspace.symbols.replace_with(&staged_symbols);
     *published_project = project;
-    set_package_info(workspace, packages, failures);
+    set_package_info(workspace, &loaded_packages, failures);
     finish_index_publication(workspace);
+    Some(loaded_packages)
 }
 
 fn finish_index_publication(workspace: &Workspace) {

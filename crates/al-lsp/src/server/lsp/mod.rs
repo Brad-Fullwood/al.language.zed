@@ -344,6 +344,16 @@ impl AlLsp {
 }
 
 impl AlServer {
+    /// The caller holds the generation write lock. An unchanged fingerprint
+    /// leaves the generation alone, so ordinary commands do not restart scans.
+    async fn refresh_disk_manifest(&self) {
+        let before = self.workspace.generation_revision();
+        al_workspace::refresh_manifest_files(&self.workspace).await;
+        if self.workspace.generation_revision() != before {
+            self.init_controls.note_disk_publication();
+        }
+    }
+
     /// Use the same saved-buffer queue and native fallback as a disk change.
     /// A concurrent save keeps its pending files and a running pass can finish.
     pub(super) async fn recheck_after_reindex(self: Arc<Self>) {
@@ -1821,8 +1831,7 @@ impl LanguageServer for AlLsp {
                     !event.uri.path().ends_with(".al") && is_project_file(root, &event.uri)
                 }) {
                     let _publication = staging.generation_lock.blocking_write();
-                    tokio::runtime::Handle::current()
-                        .block_on(al_workspace::refresh_manifest_files(&staging));
+                    tokio::runtime::Handle::current().block_on(server.refresh_disk_manifest());
                 }
             }
             let membership = watched_files::filter(
@@ -1895,7 +1904,13 @@ impl LanguageServer for AlLsp {
                     server.init_controls.source_folders.get().map(AsRef::as_ref),
                 )?;
             }
+            // Even a confirmation can supersede a scan that saw a temporary
+            // edit before the file returned to its indexed contents.
+            let published = !staged.is_empty();
             let count = al_workspace::apply_staged_disk_changes(workspace, staged);
+            if published {
+                server.init_controls.note_disk_publication();
+            }
             Ok::<_, al_source::file_index::ScanError>((
                 count,
                 reindex,
@@ -2349,6 +2364,9 @@ impl LanguageServer for AlLsp {
                     ))
                 }
             };
+            // A save followed by a close no longer has an open overlay to
+            // protect the restored disk text at full-index publication.
+            self.init_controls.note_disk_publication();
             let unchanged =
                 closed_version == 0 && self.workspace.file_index.holds_text(&path, &closed_text);
             drop(restore);
@@ -3465,7 +3483,7 @@ impl LanguageServer for AlLsp {
         // watcher, or deliver the event for a save after the command.
         {
             let _publication = self.workspace.generation_lock.write().await;
-            al_workspace::refresh_manifest_files(&self.workspace).await;
+            self.refresh_disk_manifest().await;
         }
 
         let start = std::time::Instant::now();
