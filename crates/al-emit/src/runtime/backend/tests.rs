@@ -524,6 +524,51 @@ fn counted_loop_archive_preserves_empty_ranges_last_values_and_nested_exit() {
 }
 
 #[test]
+fn decimal_abs_executes_from_the_strict_archive_only() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let decimal = |s: &str| Value::Decimal(s.parse().unwrap());
+            for (expression, small, midpoint) in [
+                ("Abs(Amount - Expected)", "0.00000000000000001", "1.005"),
+                ("aBs(-Round(Abs(Amount - Expected), 0.01))", "0", "1.01"),
+            ] {
+                let source = format!("codeunit 89764 Example {{ procedure Delta(Amount: Decimal; Expected: Decimal): Decimal begin exit({expression}); end; }}");
+                let (dir, app) = project(&source);
+                let (_, compiled, typed) = emit_with_options(dir.path(), &app, false).unwrap();
+                assert_eq!((compiled, typed), (0, 1));
+                let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+                assert_eq!((compiled, typed), (1, 0));
+                let generated = inspect(&bytes, &["Amount - Expected"]);
+                assert!(generated.contains(":= Abs("));
+                for program in [&source, &generated] {
+                    let index = Arc::new(FileIndex::new());
+                    index.add_file("Example.al".into(), program.to_owned());
+                    let mut ctx = DispatchCtx::new_pure(index);
+                    ctx.deadline = Some(Instant::now() + Duration::from_secs(5));
+                    for (a, b, expected) in [
+                        ("4.75", "1.25", "3.5"),
+                        ("1.25", "4.75", "3.5"),
+                        ("2", "2", "0"),
+                        ("-2147483648", "0", "2147483648"),
+                        ("0", "0.00000000000000001", small),
+                        ("0", "1.005", midpoint),
+                    ] {
+                        let args = vec![decimal(a), decimal(b)];
+                        match dispatch_call(Some("Example"), "Delta", args, &mut ctx) {
+                            Eval::Normal(v) | Eval::Exit(v) => assert_eq!(v, decimal(expected), "{expression}: {a}, {b}"),
+                            result => panic!("Unexpected result for {expression}: {result:?}"),
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn decimal_round_executes_from_the_strict_archive() {
     std::thread::Builder::new()
         .stack_size(INTERP_STACK_BYTES)
@@ -638,6 +683,46 @@ fn decimal_pricing_executes_from_the_strict_archive() {
             );
             assert!(program.contains("] of Decimal;"));
             check(&program);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn strict_case_executes_nested_arms_and_fallthrough_from_archive() {
+    std::thread::Builder::new()
+        .stack_size(INTERP_STACK_BYTES)
+        .spawn(|| {
+            let source = r#"codeunit 50100 Probe {
+                procedure Score(Input: Integer): Integer
+                var PrivateUnits: Integer;
+                begin
+                    PrivateUnits := 7;
+                    case Input + 1 of
+                        -1: exit(PrivateUnits);
+                        2, 3: begin
+                            case Input of
+                                1: PrivateUnits := 14;
+                                else PrivateUnits := 21;
+                            end;
+                        end;
+                        else PrivateUnits := 0;
+                    end;
+                    case Input of
+                        0: PrivateUnits := 9;
+                    end;
+                    exit(PrivateUnits);
+                end;
+            }"#;
+            let (dir, app) = project(source);
+            let (bytes, compiled, typed) = emit_with_options(dir.path(), &app, true).unwrap();
+            assert_eq!((compiled, typed), (1, 0));
+            let generated = inspect(&bytes, &["PrivateUnits"]);
+            let input = [-2, -1, 0, 1, 2, 3];
+            let expected = [7, 0, 9, 14, 21, 0];
+            assert_eq!(execute(source, &input), expected);
+            assert_eq!(execute(&generated, &input), expected);
         })
         .unwrap()
         .join()

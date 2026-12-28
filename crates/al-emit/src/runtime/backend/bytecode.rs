@@ -4,7 +4,11 @@
 //! This is inspectable code, not a security boundary.
 
 use super::helpers::reference_key;
-use std::{collections::HashMap, fmt::Write, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    rc::Rc,
+};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +37,7 @@ enum Op {
     RoundUp,
     ReturnTrue,
     ReturnFalse,
+    Abs,
 }
 
 use Op::*;
@@ -138,7 +143,9 @@ impl<'a> Program<'a> {
             || proc.end_byte() > source.len()
             || proc.has_error()
             || proc.child_by_field_name("return_var").is_some()
-            || !al_syntax::walk_tree_until(proc, &mut |n| !n.is_extra())
+            || !al_syntax::walk_tree_until(proc, &mut |n| {
+                !n.is_extra() && (strict || n.kind() != "case_statement")
+            })
         {
             return None;
         }
@@ -195,6 +202,9 @@ impl<'a> Program<'a> {
         p.frame_slots = p.slots.len();
         p.statement(block, 0)?;
         p.helpers.clear();
+        if !strict && p.uses_abs() {
+            return None;
+        }
         if !allow_round
             && p.code
                 .iter()
@@ -213,6 +223,10 @@ impl<'a> Program<'a> {
         Some(p)
     }
 
+    pub(super) fn uses_abs(&self) -> bool {
+        self.code.iter().any(|&(op, _)| op == Abs)
+    }
+
     fn call(&mut self, node: Node<'_>, depth: usize) -> Option<Number> {
         let name = only(node.named_child(0)?)?;
         let suffix = node.named_child(1)?;
@@ -222,7 +236,21 @@ impl<'a> Program<'a> {
         if self.number == Number::Decimal && self.text(name).eq_ignore_ascii_case("Round") {
             return self.round_call(suffix, depth);
         }
-        let helper = Rc::clone(self.helpers.get(&reference_key(self.text(name))?)?);
+        let key = reference_key(self.text(name))?;
+        // Explicitly resolved local helpers keep their own semantics. Never
+        // widen an Integer Abs to Decimal (the minimum Integer overflows).
+        if self.number == Number::Decimal
+            && self.text(name).eq_ignore_ascii_case("Abs")
+            && !self.helpers.contains_key(&key)
+        {
+            let arg = only(only(suffix.child_by_field_name("call")?)?)?;
+            if self.expression(&[arg], depth)? != Number::Decimal {
+                return None;
+            }
+            self.code.push((Abs, 0));
+            return Some(Number::Decimal);
+        }
+        let helper = Rc::clone(self.helpers.get(&key)?);
         if helper.predicate || helper.number != self.number {
             return None;
         }
@@ -394,6 +422,92 @@ impl<'a> Program<'a> {
         })
     }
 
+    fn signed_integer(text: &str) -> Option<i32> {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text).trim_start();
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let magnitude = digits.parse::<i32>().ok()?;
+        Some(if text.starts_with('-') {
+            -magnitude
+        } else {
+            magnitude
+        })
+    }
+
+    fn integer_case(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
+        if self.predicate
+            || self.number != Number::Integer
+            || self.frame_slots >= MAX_SLOTS
+            || !al_syntax::walk_tree_until(n, &mut |part| {
+                !matches!(
+                    part.kind(),
+                    "call_suffix" | "while_statement" | "repeat_statement" | "for_statement"
+                )
+            })
+        {
+            return None;
+        }
+        // Comparisons pop both operands. Keep the selector in a private cell
+        // so every label sees the same value, even in a relocated helper.
+        self.expression(&[n.child_by_field_name("value")?], 0)?;
+        self.frame_slots += 1;
+        self.data.push("0".into());
+        let selector = (self.slots.len() + self.data.len()) as i32;
+        self.code.push((Store, selector));
+
+        let mut seen = HashSet::new();
+        let mut joins = Vec::new();
+        for arm in children(n)
+            .into_iter()
+            .filter(|c| c.kind() == "case_branch")
+        {
+            // The editor grammar permits adjacent arms without a separator.
+            if arm.next_named_sibling()?.kind() != "kw_end" && !self.text(arm).ends_with(';') {
+                return None;
+            }
+            let labels = children(arm.child_by_field_name("labels")?);
+            let mut hits = Vec::new();
+            for label in labels {
+                if label.kind() == "comma" {
+                    continue;
+                }
+                if label.kind() != "case_label_expression" || self.code.len() + 3 > MAX_INSTRUCTIONS
+                {
+                    return None;
+                }
+                let value = Self::signed_integer(self.text(label))?;
+                if !seen.insert(value) {
+                    return None;
+                }
+                self.code.extend([(Load, selector), (Push, value), (Ne, 0)]);
+                hits.push(self.code.len() - 1);
+            }
+            // Ne branches on equality. Only the last comparison needs to
+            // branch on a miss, skipping the shared body and its join jump.
+            let miss = hits.pop()?;
+            let body = self.code.len() as i32 + 1;
+            for hit in hits {
+                self.code[hit].1 = body;
+            }
+            self.statement(arm.child_by_field_name("body")?, depth + 1)?;
+            joins.push(self.code.len());
+            self.code.push((Jump, 0));
+            self.code[miss] = (Eq, self.code.len() as i32 + 1);
+        }
+        if joins.is_empty() {
+            return None;
+        }
+        if children(n).iter().any(|part| part.kind() == "kw_else") {
+            self.statement(n.child_by_field_name("else_body")?, depth + 1)?;
+        }
+        let after = self.code.len() as i32 + 1;
+        for join in joins {
+            self.code[join].1 = after;
+        }
+        Some(())
+    }
+
     fn counted_loop(&mut self, n: Node<'_>, depth: usize) -> Option<()> {
         let field = |name: &str| n.child_by_field_name(name);
         if self.text(field("assign")?) != ":=" {
@@ -409,17 +523,7 @@ impl<'a> Program<'a> {
         // Only a signed literal can be reused as an immediate without
         // resampling a mutable stop expression. The server fixtures do not
         // establish behaviour when stepping past the Integer limits.
-        let text = self.text(field("to")?);
-        let digits = text.strip_prefix(['-', '+']).unwrap_or(text).trim_start();
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let magnitude = digits.parse::<i32>().ok()?;
-        let stop = if text.starts_with('-') {
-            -magnitude
-        } else {
-            magnitude
-        };
+        let stop = Self::signed_integer(self.text(field("to")?))?;
         if stop == i32::MAX && step == Add {
             return None;
         }
@@ -504,6 +608,7 @@ impl<'a> Program<'a> {
             {
                 return None
             }
+            "case_statement" => self.integer_case(n, depth)?,
             "for_statement" => self.counted_loop(n, depth)?,
             "statement" => self.statement(only(n)?, depth + 1)?,
             "begin_end_block" | "statement_list" => {
@@ -677,6 +782,7 @@ pub(super) fn emit(
         RoundUp,
         ReturnTrue,
         ReturnFalse,
+        Abs,
     ] {
         if !program.code.iter().any(|&(used, _)| used == op) {
             continue;
@@ -686,6 +792,7 @@ pub(super) fn emit(
             Load => format!("{sp} := {sp} + 1; {top} := {cells}[{arg}];"),
             Store => format!("{cells}[{arg}] := {top}; {sp} := {sp} - 1;"),
             Neg => format!("{top} := -{top};"),
+            Abs => format!("{top} := Abs({top});"),
             Jump => format!("{pc} := {arg};"),
             Return => format!("exit({top});"),
             ReturnTrue => "exit(true);".into(),
@@ -746,6 +853,71 @@ mod tests {
             .find(|n| n.kind() == "begin_end_block")
             .unwrap();
         verify(block, &unit);
+    }
+
+    #[test]
+    fn strict_case_samples_selector_once_and_keeps_default_mode_typed() {
+        for (labels, fallback) in [("2, 3", "else exit(0);"), ("2", "else exit(0);"), ("2", "")] {
+            let proc = format!(
+                "procedure Rate(Tier: Integer; Units: Integer): Integer begin
+                case Tier of 1: exit(Units); {labels}: exit(Units * 2); {fallback} end;
+            end;"
+            );
+            check(&proc, |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.code.iter().filter(|&&op| op == (Load, 1)).count(), 1);
+                assert_eq!(p.frame_slots, 3);
+                assert!(Program::lower_body(block, source, true, HashMap::new(), false).is_none());
+                let mut counts = ProcedureCounts::default();
+                compile_unit(source, &mut counts, true).unwrap();
+                assert_eq!((counts.bytecode, counts.typed), (1, 0));
+            });
+        }
+    }
+
+    #[test]
+    fn strict_case_rejects_ambiguous_unsafe_and_oversized_inputs() {
+        let reject = |body: &str, ty: &str| {
+            let unit = format!(
+                "codeunit 50101 Probe {{
+                procedure Rate(Tier: {ty}): {ty} begin {body} exit(Tier); end;
+            }}"
+            );
+            assert!(
+                compile_unit(&unit, &mut ProcedureCounts::default(), true).is_err(),
+                "{unit}"
+            );
+        };
+        for arms in [
+            "1, 1: exit(1);",
+            "0: exit(1); -0: exit(2);",
+            "1: exit(1) 2: exit(2);",
+            "1: ;",
+            "1: exit(1); else",
+            "1..3: exit(1);",
+            "1 + 1: exit(1);",
+            "Tier: exit(1);",
+            "-(1): exit(1);",
+            "2147483648: exit(1);",
+            "-2147483648: exit(1);",
+            "1: exit(1); 2: Error('unsafe');",
+            "1: while Tier > 0 do Tier := Tier + 1;",
+            "1: exit(1); else exit(Unknown);",
+            "",
+        ] {
+            reject(&format!("case Tier of {arms} end;"), "Integer");
+        }
+        reject("case Tier of 1: exit(Tier); end;", "Decimal");
+        reject("case NextTier() of 1: exit(1); end;", "Integer");
+        let labels = (0..171)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        reject(&format!("case Tier of {labels}: exit(1); end;"), "Integer");
+        reject(
+            &"case Tier of 1: exit(1); end; ".repeat(MAX_SLOTS),
+            "Integer",
+        );
     }
 
     #[test]
@@ -902,6 +1074,17 @@ mod tests {
             let reason = compile_unit(&unit, &mut ProcedureCounts::default(), true).unwrap_err();
             assert!(reason.contains("inspectable"), "{proc}: {reason}");
         }
+    }
+
+    #[test]
+    fn decimal_abs_evaluates_the_delta_once() {
+        check(
+            "procedure Delta(Amount: Decimal; Expected: Decimal): Decimal begin exit(Abs(Amount - Expected)); end;",
+            |block, source| {
+                let p = Program::build(block, source).unwrap();
+                assert_eq!(p.code, [(Load, 1), (Load, 2), (Sub, 0), (Abs, 0), (Return, 0)]);
+            },
+        );
     }
 
     #[test]
