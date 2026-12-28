@@ -1826,7 +1826,7 @@ impl LanguageServer for AlLsp {
                 }
             }
             let membership = watched_files::filter(
-                &staging.file_index,
+                &staging,
                 project_root.as_deref(),
                 workspace_root.as_deref(),
                 server.init_controls.source_folders.get().map(AsRef::as_ref),

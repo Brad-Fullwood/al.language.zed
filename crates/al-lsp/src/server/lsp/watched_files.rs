@@ -1,7 +1,7 @@
 //! Match the source scope of stage_project_indexes on the watcher's blocking worker.
 use al_source::file_index::{
-    collect_al_files, is_scanned_manifest, is_scanned_path, FileIndex, ScanError,
-    MAX_AL_FILE_BYTES, MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES,
+    collect_al_files, is_scanned_manifest, is_scanned_path, ScanError, MAX_AL_FILE_BYTES,
+    MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES,
 };
 use al_workspace::StagedDiskChange;
 use std::collections::{HashMap, HashSet};
@@ -147,7 +147,7 @@ pub(super) fn restore_in_scope(
 }
 
 pub(super) fn filter(
-    index: &FileIndex,
+    state: &al_workspace::Workspace,
     project: Option<&Path>,
     workspace: Option<&Path>,
     folders: Option<&[PathBuf]>,
@@ -168,11 +168,13 @@ pub(super) fn filter(
                         .any(|(path, deleted)| *deleted && path == manifest)
                 });
         events.retain(|(path, _)| {
-            folders
-                .iter()
-                .any(|root| is_scanned_path(root, path) || is_scanned_manifest(root, path))
+            folders.iter().any(|root| {
+                is_scanned_path(root, path)
+                    || is_scanned_manifest(root, path)
+                    || enclosing_manifest(root, path)
+            })
         });
-        check_events(index, events, &[], Some(folders))?;
+        check_events(state, events, &[], Some(folders))?;
         return Ok(membership);
     }
     let Some(root) = project.or(workspace) else {
@@ -211,7 +213,7 @@ pub(super) fn filter(
             }
             return true;
         }
-        member || (*deleted && index.files.contains_key(path))
+        member || (*deleted && state.file_index.files.contains_key(path))
     });
 
     // A full al.reindex rediscovers the command project in directory order.
@@ -236,12 +238,26 @@ pub(super) fn filter(
         }
         events.extend(additions);
     }
-    check_events(index, events, &membership.removed, None)?;
+    check_events(state, events, &membership.removed, None)?;
     Ok(membership)
 }
 
+// An explicit source folder may start below its app.json. Its settings
+// affect the folder, but its other sources remain out of scope. Check the
+// directories in between so creation and removal work even with a cached owner.
+fn enclosing_manifest(root: &Path, path: &Path) -> bool {
+    is_manifest(path)
+        && path.parent().is_some_and(|dir| {
+            root.starts_with(dir)
+                && !root
+                    .ancestors()
+                    .take_while(|ancestor| *ancestor != dir)
+                    .any(|ancestor| ancestor.join("app.json").is_file())
+        })
+}
+
 fn check_events(
-    index: &FileIndex,
+    workspace: &al_workspace::Workspace,
     events: &Events,
     removed: &[PathBuf],
     folders: Option<&[PathBuf]>,
@@ -266,7 +282,7 @@ fn check_events(
                 (path.as_path(), bytes)
             })
             .collect();
-        check_limits(index, sizes, removed, folders)?;
+        check_limits(workspace, sizes, removed, folders)?;
     }
     Ok(())
 }
@@ -292,11 +308,11 @@ pub(super) fn check_publication(
             (change.path.as_path(), bytes)
         })
         .collect();
-    check_limits(&workspace.file_index, sizes, &[], folders)
+    check_limits(workspace, sizes, &[], folders)
 }
 
 fn check_limits(
-    index: &FileIndex,
+    workspace: &al_workspace::Workspace,
     sizes: HashMap<&Path, Option<u64>>,
     removed: &[PathBuf],
     folders: Option<&[PathBuf]>,
@@ -307,11 +323,22 @@ fn check_limits(
     let mut count = 0usize;
     let mut size = 0u64;
     let removed: HashSet<_> = removed.iter().filter_map(|path| path.parent()).collect();
-    for file in index.files.iter() {
-        // Open buffers outside the explicit roots are transient. They
-        // cannot become disk entries on close or displace a saved source.
+    // Only open overlays can introduce paths that a scan would skip. Check
+    // their parents (including symlinks) without statting every saved file.
+    let transient: HashSet<_> = folders
+        .map(|roots| {
+            workspace
+                .documents
+                .open_uris()
+                .into_iter()
+                .filter_map(|uri| uri.to_file_path().ok())
+                .filter(|path| !roots.iter().any(|root| is_scanned_path(root, path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for file in workspace.file_index.files.iter() {
         if !sizes.contains_key(file.key().as_path())
-            && folders.is_none_or(|roots| roots.iter().any(|root| file.key().starts_with(root)))
+            && !transient.contains(file.key())
             && (removed.is_empty() || !file.key().ancestors().any(|dir| removed.contains(dir)))
         {
             count += 1;

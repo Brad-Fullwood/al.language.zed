@@ -244,28 +244,29 @@ async fn pause_after_staging(server: &AlLsp, batch: impl std::future::Future<Out
 
 #[test]
 fn watched_sibling_selected_app_addition_obeys_combined_limit() {
-    use al_source::file_index::{FileIndex, ScanError, MAX_WORKSPACE_FILES};
+    use al_source::file_index::{ScanError, MAX_WORKSPACE_FILES};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let selected = root.join("A");
-    let index = FileIndex::new();
+    let state = al_workspace::Workspace::new();
     // Only the source inventory is needed for this preflight.
     for i in 0..MAX_WORKSPACE_FILES {
         let app = if i % 2 == 0 { "A" } else { "B" };
-        index
+        state
+            .file_index
             .files
             .insert(root.join(app).join(format!("{i}.al")), String::new());
     }
     let mut events = vec![(selected.join("Added.al"), false)];
     assert!(matches!(
-        watched_files::filter(&index, Some(&selected), Some(root), None, &mut events),
+        watched_files::filter(&state, Some(&selected), Some(root), None, &mut events),
         Err(ScanError::FileLimit { .. })
     ));
     let folders = [selected.clone(), root.join("B")];
     let mut secondary = vec![(folders[1].join("Added.al"), false)];
     assert!(matches!(
         watched_files::filter(
-            &index,
+            &state,
             Some(&selected),
             Some(&selected),
             Some(&folders),
@@ -628,6 +629,53 @@ async fn multi_root_selected_manifest_deletion_rediscovers_from_original_parent(
 }
 
 #[tokio::test]
+async fn multi_root_watches_enclosing_manifest_without_widening_source_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let app = root.join("A");
+    let src = app.join("src");
+    let other = root.join("B");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let manifest = app.join("app.json");
+    let write_manifest = |symbols: &[&str]| {
+        let settings = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "App", "publisher": "Test", "version": "1.0.0.0",
+            "preprocessorSymbols": symbols
+        });
+        std::fs::write(&manifest, settings.to_string()).unwrap();
+    };
+    write_manifest(&[]);
+    std::fs::write(app.join("Outside.al"), "codeunit 50102 Outside { }").unwrap();
+    std::fs::write(
+        src.join("Route.al"),
+        "#if NEWMODE\ncodeunit 50100 Changed { }\n#else\ncodeunit 50100 Original { }\n#endif\n",
+    )
+    .unwrap();
+    let service = start_explicit_folders([&src, &other], None).await;
+    let server = service.inner();
+    let names = || {
+        workspace::handle_workspace_symbol(&server.workspace, "")
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["Original"]);
+    write_manifest(&["NEWMODE"]);
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent::new(
+                Url::from_file_path(&manifest).unwrap(),
+                FileChangeType::CHANGED,
+            )],
+        })
+        .await;
+    assert_eq!(names(), ["Changed"]);
+}
+
+#[tokio::test]
 async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
     use al_source::file_index::{GapReason, MAX_WORKSPACE_FILES};
     let directory = tempfile::tempdir().unwrap();
@@ -638,6 +686,7 @@ async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
     std::fs::create_dir(&b).unwrap();
     let saved = a.join("Saved.al");
     let outside = root.join("Outside.al");
+    let hidden = a.join(".history/Other.al");
     let extra = b.join("Extra.al");
     let text = "codeunit 50100 Saved { }";
     std::fs::write(&saved, text).unwrap();
@@ -663,9 +712,11 @@ async fn multi_root_outside_overlay_cannot_evict_a_saved_file_at_the_limit() {
         })
     };
     open(&outside).await;
+    open(&hidden).await;
     open(&saved).await;
-    assert_eq!(index.len(), MAX_WORKSPACE_FILES + 1);
+    assert_eq!(index.len(), MAX_WORKSPACE_FILES + 2);
     close(&saved).await;
+    close(&hidden).await;
     close(&outside).await;
     assert!(index.holds_text(&saved, text));
     assert_eq!(index.len(), MAX_WORKSPACE_FILES);
